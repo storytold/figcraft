@@ -260,6 +260,71 @@ fn the_file_menu_adds_to_favorites_and_moves_to_a_folder() {
     assert!(std::path::Path::new(&l.post).exists());
 }
 
+/// The colour the last text `text` drawn was painted in.
+fn text_color(s: &[Shape], text: &str) -> egui::Color32 {
+    s.iter()
+        .rev()
+        .find_map(|s| {
+            matches!(s, Shape::Text(t) if t.galley.text() == text).then(|| match s {
+                Shape::Text(t) => t.fallback_color,
+                _ => egui::Color32::TRANSPARENT,
+            })
+        })
+        .unwrap_or_else(|| panic!("no text {text:?}"))
+}
+
+fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    c(a).contrast(c(b))
+}
+
+/// Open `post`'s menu and hover Move to folder until its submenu shows; the menu as drawn before
+/// the hover, and after.
+fn open_move_to_folder(l: &mut Lib) -> (Vec<Shape>, Vec<Shape>) {
+    let s = sidebar(&mut l.u, "All projects");
+    click_with(&mut l.u, text_center(&s, "post"), PointerButton::Secondary);
+    // Past the popup's fade-in, so the colours are the ones it settles on.
+    for _ in 0..30 {
+        l.u.frame(vec![]);
+    }
+    let menu = shapes(&mut l.u);
+    let row = text_center(&menu, "Move to folder");
+    for _ in 0..30 {
+        l.u.frame(vec![Event::PointerMoved(row)]);
+    }
+    (menu, shapes(&mut l.u))
+}
+
+#[test]
+fn move_to_folder_reads_on_the_file_menu_in_both_themes() {
+    // The file menu is the theme's popup; its Move to folder row and submenu used the menu bar's
+    // dark colours, white on white in the light theme and dark on dark in its submenu.
+    for dark in [false, true] {
+        let mut l = lib(if dark { "move-dark" } else { "move-light" });
+        l.u.app.session.execute(if dark { "view.themeDark" } else { "view.themeLight" }, &serde_json::json!({})).unwrap();
+        let (menu, open) = open_move_to_folder(&mut l);
+        let panel = crate::theme::Tokens::get(&l.u.ctx).panel;
+        for (s, label) in [(&menu, "Move to folder"), (&open, "    NORTHWIND BUILDERS"), (&open, "New folder…")] {
+            let ratio = contrast(text_color(s, label), panel);
+            assert!(ratio >= 4.5, "{label} at {ratio:.2}:1 on the popup (dark {dark})");
+        }
+    }
+}
+
+#[test]
+fn the_file_menu_reopens_with_move_to_folder_closed() {
+    let mut l = lib("move-reopen");
+    let (_, open) = open_move_to_folder(&mut l);
+    assert!(has_text(&open, "    NORTHWIND BUILDERS"), "the submenu opened");
+    // A click elsewhere closes the menu; opened again, its submenu stays shut until hovered.
+    let s = sidebar(&mut l.u, "All projects");
+    assert!(!has_text(&s, "    NORTHWIND BUILDERS"), "the menu closed");
+    click_with(&mut l.u, text_center(&s, "post"), PointerButton::Secondary);
+    let s = shapes(&mut l.u);
+    assert!(has_text(&s, "Move to folder"), "the menu opened again");
+    assert!(!has_text(&s, "    NORTHWIND BUILDERS"), "Move to folder reopened by itself");
+}
+
 #[test]
 fn a_file_dragged_onto_a_folder_goes_in_it() {
     let mut l = lib("drag");

@@ -294,17 +294,22 @@ pub(crate) fn favorite_badge(p: &egui::Painter, t: &Tokens, at: egui::Pos2) {
     icons::paint(p, Rect::from_center_size(at, vec2(14.0, 14.0)), Icon::StarFilled, t.warning);
 }
 
+/// What a file's context menu remembers of its Move to folder submenu; forgotten each time the
+/// menu opens, so it reopens with the submenu closed.
+pub(crate) fn file_menu_root() -> egui::Id {
+    egui::Id::unique("home_file_menu")
+}
+
 /// The library part of a file's context menu: favourites, Move to folder, Remove from folder,
 /// Locate file (when it is missing).
 pub(crate) fn file_menu(ui: &mut Ui, p: &Projects, path: &str, missing: bool) -> Option<Action> {
-    let t = Tokens::get(ui.ctx());
     let mut action = None;
     let favorite = p.is_favorite(&Favorite::File(path.to_string()));
     if crate::right::menu_item(ui, if favorite { tr("Remove from favorites") } else { tr("Add to favorites") }, "") {
         action = Some(Action::Favorite(path.to_string(), !favorite));
     }
     let current = p.file(path).and_then(|f| f.folder.clone());
-    let moved = crate::menus::submenu(ui, &format!("home_move_file:{path}"), tr("Move to folder"), &t, |ui| {
+    let moved = crate::menus::popup_submenu(ui, file_menu_root(), &format!("home_move_file:{path}"), tr("Move to folder"), |ui| {
         let mut picked = None;
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
             for f in p.sorted_folders() {
