@@ -58,6 +58,15 @@ fn bad_parameter_names_are_refused() {
     for ps in [vec![param("time", 1.0)], vec![param("a b", 1.0)], vec![param("k", 1.0), param("k", 2.0)]] {
         assert!(ShaderProgram::compile("x", &ps).is_err(), "{ps:?}");
     }
+    // As many as the limit read, the last too; one more is refused, not dropped.
+    let mut ps: Vec<ShaderParam> = (0..crate::MAX_SHADER_PARAMS).map(|k| param(&format!("p{k}"), 1.0)).collect();
+    let last = format!("p{}", crate::MAX_SHADER_PARAMS - 1);
+    assert!(ShaderProgram::compile(&last, &ps).is_ok());
+    ps.push(param("extra", 1.0));
+    assert!(ShaderProgram::compile("x", &ps).unwrap_err().message.contains("parameters"));
+    // And the shader carrying them doesn't show, though it is visible.
+    let s = Shader { pattern: ShaderPattern::Code, source: "x".into(), params: ps, ..Shader::default() };
+    assert!(!crate::Effect { kind: crate::EffectKind::Shader(s), visible: true }.shows());
 }
 
 #[test]

@@ -267,7 +267,7 @@ impl<'a> Exporter<'a> {
         if !affine_ok(xf) {
             return;
         }
-        let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.visible).map(|e| &e.kind).collect();
+        let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.shows()).map(|e| &e.kind).collect();
         let op = n.opacity.clamp(0.0, 1.0);
         // Background blur and glass: an image drawn from what lies under the node, under its
         // content (nothing in a soft mask is seen).

@@ -155,6 +155,25 @@ fn generated_markup_says_a_shader_is_left_out() {
 }
 
 #[test]
+fn shader_code_that_cant_be_drawn_is_kept_and_reported() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    let good = s.execute("effect.add", &json!({"ids": [r], "effect": {"type": "shader", "pattern": "code", "source": "fract(x)"}})).unwrap();
+    assert!(good.get("warnings").is_none(), "{good}");
+    let long = vec!["x"; 300].join(" + ");
+    for (cmd, source, says) in [("effect.set", "sin(x", "character 5"), ("effect.add", long.as_str(), "steps for every pixel")] {
+        let mut p = json!({"ids": [r], "effect": {"type": "shader", "pattern": "code", "source": source}});
+        if cmd == "effect.set" {
+            p["index"] = json!(0);
+        }
+        let reply = s.execute(cmd, &p).unwrap();
+        let warning = reply["warnings"][0].as_str().unwrap_or_default();
+        assert!(warning.contains(says), "{cmd}: {reply}");
+    }
+    assert_eq!(s.doc().unwrap().node(r).unwrap().effects.len(), 2);
+}
+
+#[test]
 fn scaling_a_shader_starts_from_the_period_it_draws() {
     // A period below the range draws at its smallest: doubled, it draws twice that.
     let mut s = Session::new();

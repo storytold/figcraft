@@ -754,7 +754,6 @@ impl Shader {
             params: self
                 .params
                 .iter()
-                .take(crate::MAX_SHADER_PARAMS)
                 .map(|p| ShaderParam { name: p.name.clone(), value: if p.value.is_finite() { p.value } else { 0.0 } })
                 .collect(),
         }
@@ -989,6 +988,11 @@ fn yes() -> bool {
 }
 
 impl Effect {
+    /// Whether the effect draws anything: it is visible, and a code shader's code can be drawn.
+    pub fn shows(&self) -> bool {
+        self.visible && !matches!(&self.kind, EffectKind::Shader(s) if matches!(s.code(), Some(Err(_))))
+    }
+
     /// Effect types in the order the Design panel lists them: (label, type name).
     pub const TYPES: [(&str, &str); 8] = [
         ("Drop shadow", "dropShadow"),

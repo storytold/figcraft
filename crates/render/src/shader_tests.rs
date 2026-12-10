@@ -271,6 +271,33 @@ fn code_that_cant_be_drawn_draws_nothing() {
 }
 
 #[test]
+fn code_that_cant_be_drawn_leaves_a_pass_through_frame_blending_with_its_backdrop() {
+    // A multiply layer in a pass-through frame darkens what lies under the frame; an effect would
+    // isolate the frame, so it multiplied over nothing. A shader that draws nothing must not.
+    use figcraft_color::BlendMode;
+    let mut d = Document::new("pass through");
+    let p = d.first_page().unwrap();
+    let under = d.create(p, NodeKind::Rectangle, "Under", 50.0, 50.0, 100.0, 100.0).unwrap();
+    d.get_mut(under).unwrap().fills = vec![Paint::solid(Color::from_hex("FFCC00").unwrap())];
+    let f = d.create(p, NodeKind::Frame, "F", 50.0, 50.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.fills.clear();
+    n.blend = BlendMode::PassThrough;
+    let kid = d.create(f, NodeKind::Rectangle, "Multiply", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let k = d.get_mut(kid).unwrap();
+    k.fills = vec![Paint::solid(Color::from_hex("8080FF").unwrap())];
+    k.blend = BlendMode::Multiply;
+    let draw = |d: &Document| {
+        let mut pix = Pixmap::new(200, 200).unwrap();
+        render_nodes_into(d, &[under, f], &View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 }, &mut pix);
+        pix.data().to_vec()
+    };
+    let before = draw(&d);
+    d.get_mut(f).unwrap().effects = vec![Effect { kind: EffectKind::Shader(code("0.5 + ")), visible: true }];
+    assert!(draw(&d) == before);
+}
+
+#[test]
 fn parameters_time_and_pointer_change_the_value() {
     let s = Shader { params: vec![figcraft_doc::ShaderParam { name: "k".into(), value: 0.25 }], ..code("fract(k * x + time)") };
     let Some(Ok(p)) = s.code() else { panic!("{:?}", s.code()) };

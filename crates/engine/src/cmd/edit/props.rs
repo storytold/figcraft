@@ -749,6 +749,18 @@ pub(super) fn effect_add(s: &mut Session, p: &Value) -> Result<Value> {
     for i in req_targets("effect.add", s, p)? {
         s.doc_mut()?.get_mut(i)?.effects.push(e.clone());
     }
+    effect_result(&e)
+}
+
+/// The reply to placing effect `e`: `ok`, with a warning when it is a code shader whose code
+/// can't be drawn (it is kept, and draws nothing), saying what is wrong and where.
+pub(super) fn effect_result(e: &Effect) -> Result<Value> {
+    if let figcraft_doc::EffectKind::Shader(sh) = &e.kind
+        && let Some(Err(err)) = sh.code()
+    {
+        let warning = format!("Shader code, at character {}: {}. The shader draws nothing until it is fixed", err.at, err.message);
+        return Ok(json!({"ok": true, "warnings": [warning]}));
+    }
     ok()
 }
 

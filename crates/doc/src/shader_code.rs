@@ -33,7 +33,7 @@ pub const MAX_SHADER_OPS: usize = 256;
 pub const MAX_SHADER_STACK: usize = 32;
 /// The most `let` names a source may give.
 pub const MAX_SHADER_LETS: usize = 32;
-/// The most named parameters a shader carries (more are dropped when it is made safe to draw).
+/// The most named parameters a shader may carry (more are refused).
 pub const MAX_SHADER_PARAMS: usize = 32;
 
 /// A value the renderer supplies for every pixel.
@@ -121,10 +121,14 @@ impl ShaderProgram {
     /// Read and check `source`, with `params` by name: why it can't be drawn otherwise (a
     /// syntax error, an unknown name, or more steps than the budget allows).
     pub fn compile(source: &str, params: &[ShaderParam]) -> Result<ShaderProgram, ExprError> {
-        let s: Vec<char> = source.chars().collect();
-        if s.len() > MAX_SHADER_SOURCE {
+        // Counted before the source is copied, so a huge one costs nothing more.
+        if source.chars().nth(MAX_SHADER_SOURCE).is_some() {
             return Err(ExprError { message: format!("Keep shader code under {MAX_SHADER_SOURCE} characters"), at: 0 });
         }
+        if params.len() > MAX_SHADER_PARAMS {
+            return Err(ExprError { message: format!("Use at most {MAX_SHADER_PARAMS} parameters"), at: 0 });
+        }
+        let s: Vec<char> = source.chars().collect();
         for (k, p) in params.iter().enumerate() {
             let name = &p.name;
             let problem = if !is_name(name) {

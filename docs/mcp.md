@@ -2761,9 +2761,11 @@ through the outlines of its layers.
     with brackets; functions `sin cos tan asin acos atan atan2(y, x) sqrt exp ln pow(a, b) abs
     sign floor ceil round fract min(a, b) max(a, b) clamp(v, lo, hi) mix(a, b, t) step(edge, v)
     smoothstep(lo, hi, v) length(x, y)`. There are no loops: a source is refused when it would
-    take more than 256 steps a pixel or nest more than 32 values deep, or when it is longer than
-    4,000 characters. A source with an error, or one refused, draws nothing; the reason and where
-    it lies come from `Shader::code` in `figcraft-doc`. The four built-in patterns written this
+    take more than 256 steps a pixel or nest more than 32 values deep, when it is longer than
+    4,000 characters, or when the shader has more than 32 `params`. A source with an error, or
+    one refused, is kept but draws nothing (the layer looks and exports as without the effect);
+    `effect.add` and `effect.set` still succeed and say why in `warnings`, with the character
+    where it went wrong. The four built-in patterns written this
     way draw the same pixels, for example rings: `0.5 + 0.5 * sin(tau * length(x, y))`, and
     swirl: `0.5 + 0.5 * sin(tau * (length(x, y) + 3 * atan2(y, x) / tau))`.
 - **Exports:** PNG, PDF and SVG draw the same pixels as the canvas. PDF and SVG keep layers vector
