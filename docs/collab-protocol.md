@@ -257,6 +257,16 @@ gets a level it can't read. This build reads a level it doesn't know (a later on
 both encodings. An older server can't read `Admin createLink` with the `comment` access: the app
 asks for the comment link on a connection of its own and shares without one when it fails.
 
+**Link expiry** came later within version 2 the same way. `Admin createExpiringLink {file, access,
+label, expires}` makes a link that stops opening at `expires` (seconds since 1970, UTC; later than
+now); a hello or library connection with it after that is `Refused` with the date it expired. A
+managing or hosting client that reads a link's expiry says so with the word `link-expiry` in its
+`client_version`, and gets `Admin linksWithExpiry [link]` and `linkWithExpiry {link, token}`, each
+link with `expires` (null: never), in place of `links` and `link`. Those, `published` and `hosted`
+encode a link as before, without it, so an older app reads them unchanged. The app sends
+`createExpiringLink` only when an expiry is asked for: an older server can't read it, and the app
+says the server can't make links that expire.
+
 **Open hosting and reports** came later within version 2 the same way. A connection that opens
 with `OpenHosting` asks a server about its hosting, publishes without the key when the server is
 open to the public, or manages one file with its owner token; a server older than that can't read
@@ -301,7 +311,7 @@ Client → server:
 | `Ack {seq}` | Highest sequence applied (lets the server trim per-client buffers). |
 | `Ping` | Keep-alive. |
 | `Manage {protocol, key, client_version}` | Instead of `Hello`: manage a server's files with its key. |
-| `Admin {publish {name, snapshot} \| files \| links {file} \| createLink {file, access, label} \| revoke {file, link} \| remove {file}}` | A request on a managing connection; each gets one `Admin` reply, in order. |
+| `Admin {publish {name, snapshot} \| files \| links {file} \| createLink {file, access, label} \| createExpiringLink {file, access, label, expires} \| revoke {file, link} \| remove {file}}` | A request on a managing connection; each gets one `Admin` reply, in order. |
 | `OpenLibrary {protocol, file, token, client_version}` | Instead of `Hello`: use a file's team library with one of the file's share links. |
 | `Library {fetch {have?, usage?} \| publish {archive} \| usage \| reportDetached {file, components} \| detached \| reportInserted {file, components} \| actions \| reportAssets {file, styles, variables} \| assets \| reportAssetActions {file, inserted, detached} \| assetActions}` | A request on a library connection; each gets one `Library` reply, in order. `usage` is `{file, components: [(id, instances)]}`; `reportDetached` gives the asking file's detached instances per component the same way (answered `noted`), `detached` asks for every file's. The last two are newer: a server from before them can't read them and refuses the request. |
 | `Signal {kind, text}` | Ephemeral presence, only after the server's `ready`: `chat` (the cursor chat message; empty: closed), `spotlight` (`"on"`, or empty: stopped) or `name` (your new name: the server keeps it, cleaned like a hello's, and sends everyone, you too, your `PeerJoined`; never passed on as a signal). |
@@ -553,7 +563,7 @@ resuming with its offline edits, and leaving the session going back to snapshot 
 
 - "Share" in the right panel opens a popover: your name, a choice between **Online** and **Local
   network**, and **Start sharing**; while sharing, the join code (large), **Copy code** and **Copy
-  link**, what the code lets people do (online: can edit, can comment or can view), who is here, and **Stop
+  link**, what the code lets people do (can edit, can comment or can view), who is here, and **Stop
   sharing**; while joined, **Leave session**. **Join with a code** is one field in the popover, on
   the home screen and in "File ▸ Join live session…": it takes a code of either kind or an invite
   link. Another server, a server key, the port and "this computer only" are under **Advanced**;
@@ -685,15 +695,19 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   `local`), so a local share is protected by 44 bits, not 128: a code is guessed over the network
   at the rate the host accepts connections, which makes 44 bits years of trying, but treat it as
   a secret for the local network, not for the internet. The invite link names the same session.
-  Whoever sees the code learns the host's address. The session has two secrets, so two codes:
-  the **edit code** and a **view-only code** (the same address and port, a 44-bit secret of its
-  own). The host welcomes whoever joins with the view secret as a viewer (`Access::View`): they
-  see every change and everyone's presence, the app makes the file read-only for them, and the
-  session refuses any batch they send anyway, as a server does for its view links. The Share
-  popover picks which code shows (Can edit / Can view, also before sharing starts, so the edit
-  code need never be on screen; `collab.share {access}`, whose `link` and `url` are the ones that
-  go with the code shown, so a view-only share never hands out the edit secret); picking one later changes
-  nothing for who already joined. There is no comment code on the local network. A host without an IPv4
+  Whoever sees the code learns the host's address. The session has three secrets, so three codes:
+  the **edit code**, a **view-only code** and a **comment code** (the same address and port, each
+  a 44-bit secret of its own, never one of the others). The host welcomes whoever joins with the
+  view secret as a viewer (`Access::View`): they see every change and everyone's presence, the
+  app makes the file read-only for them, and the session refuses any batch they send anyway, as a
+  server does for its view links. Whoever joins with the comment secret is welcomed as a
+  commenter (`Access::Comment`), as with a server's comment link: they see every change and
+  presence, get the "Can comment" badge and the comment tool, add, reply to, react to and resolve
+  comment threads, and the session refuses any batch that changes anything else. The Share
+  popover picks which code shows (Can edit / Can comment / Can view, also before sharing starts,
+  so the edit code need never be on screen; `collab.share {access}`, whose `link` and `url` are
+  the ones that go with the code shown, so a view-only or comment share never hands out the edit
+  secret); picking one later changes nothing for who already joined. A host without an IPv4
   address gets no codes and shares its links.
 - **In the browser** a code joins like a link (the page asks the server over its own WebSocket,
   then opens the session's); it shares online through the server in Preferences as the desktop

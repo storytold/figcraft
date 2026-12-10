@@ -717,6 +717,8 @@ struct Desk {
     closing: Vec<ViewportId>,
     /// The unsaved-changes question was on screen in the last pass.
     asks: bool,
+    /// The screen-reader tree the other window published in its last pass, while one runs.
+    tree: Option<egui::accesskit::TreeUpdate>,
 }
 
 impl Desk {
@@ -739,7 +741,7 @@ impl Desk {
             assert_eq!(drawn, Some(true));
         }
         crate::windows::install(app);
-        let mut desk = Desk { ctx, other: crate::windows::viewport(w), draw_other: None, closing: vec![], asks: false };
+        let mut desk = Desk { ctx, other: crate::windows::viewport(w), draw_other: None, closing: vec![], asks: false, tree: None };
         desk.frames(2);
         (desk, w)
     }
@@ -772,6 +774,8 @@ impl Desk {
         self.closing.extend(closing.map(|(window, _)| *window));
         if id == ViewportId::ROOT {
             self.draw_other = out.viewport_output.get(&self.other).and_then(|window| window.viewport_ui_cb.clone());
+        } else {
+            self.tree = out.platform_output.accesskit_update;
         }
     }
 
@@ -820,6 +824,48 @@ fn ctrl_q_in_another_window_asks_about_its_own_files_and_closes_only_it() {
         assert_eq!(names(app), ["B"], "with its file, and the main window keeps its own");
         assert!(!app.ui.quit);
     });
+}
+
+/// With a screen reader running, a file opens in a window of its own (not a tab of the main one),
+/// and that window publishes its own screen-reader tree: its tab strip, its panels and the control
+/// with the keyboard, named.
+#[test]
+fn another_window_publishes_its_own_screen_reader_tree() {
+    use egui::accesskit::Role;
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    ctx.enable_accesskit();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    // Opened from a frame that builds the tree, as File ▸ New window does.
+    let mut opened = None;
+    app.before_input(&ctx);
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
+        app.ui(ui);
+        assert!(crate::a11y::active(ui.ctx()), "a screen reader reads the tree");
+        opened = Some(crate::windows::open(&mut app, ui.ctx(), Some(0), None, None));
+    });
+    out.textures_delta.clear();
+    let w = opened.unwrap().expect("a window of its own");
+    crate::windows::install(app);
+    let mut desk = Desk { ctx, other: crate::windows::viewport(w), draw_other: None, closing: vec![], asks: false, tree: None };
+    desk.frames(2);
+    // F6 in the other window gives a control there the keyboard.
+    let f6 = |pressed| egui::Event::Key { key: egui::Key::F6, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    desk.pass(desk.other, vec![f6(true), f6(false)]);
+    desk.frames(2);
+
+    let tree = desk.tree.take().expect("the other window's own AccessKit update");
+    let named = |role: Role, label: &str| tree.nodes.iter().any(|(_, n)| n.role() == role && n.label() == Some(label));
+    assert!(named(Role::Tab, "A"), "its tab strip shows its file");
+    assert!(!named(Role::Tab, "B"), "not the main window's");
+    assert!(named(Role::Pane, "Layers") && named(Role::Pane, "Design"), "its panels");
+    let focused = tree.nodes.iter().find(|(id, _)| *id == tree.focus).map(|(_, n)| n).expect("the focused node is in the tree");
+    assert!(focused.role() != Role::Window && focused.label().is_some_and(|l| !l.is_empty()), "the control with the keyboard is named: {focused:?}");
 }
 
 /// Asserts another window drawing its own file, or showing Home, leaves "Return to instance"

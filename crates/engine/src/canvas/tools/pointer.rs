@@ -236,6 +236,7 @@ impl Session {
                 }
                 ToolId::Text => self.text_down(ev),
                 ToolId::TextOnPath => self.text_on_path_down(ev),
+                ToolId::Document => self.document_down(ev),
                 ToolId::Pen => self.pen_down(ev),
                 ToolId::Pencil => {
                     // The preview draws in the colour the stroke will have (#1741).
@@ -345,7 +346,9 @@ impl Session {
                 cursor = resize_cursor(&doc, &sel, h);
             } else {
                 let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
-                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some() {
+                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some()
+                    || leaf.and_then(|l| crate::markdown_doc::link_at(&doc, l, ev.p())).is_some()
+                {
                     cursor = Cursor::Pointer;
                 }
                 widget_hover = leaf.map(|l| crate::widgets::hovered_at(&doc, l, ev.p())).unwrap_or_default();

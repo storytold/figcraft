@@ -76,6 +76,10 @@ impl<'d> Exporter<'d> {
                 if let (ImageScaleMode::Crop, Some(c)) = (img.scale_mode, img.crop) {
                     f.push(("transform", matrix(Affine::new(c))));
                 }
+                // The file places a tile grid by its scale and quarter turns only.
+                if img.scale_mode == ImageScaleMode::Tile && img.tile_transform != figcraft_doc::color::IDENTITY6 {
+                    self.warn("tiled images moved, turned or flipped in their layer were written starting upright at the layer's corner");
+                }
                 let x = img.filters.sanitized();
                 if !x.is_identity() {
                     // The file's tint is positive towards magenta, ours towards green; `0.0 -` keeps zero positive.

@@ -25,10 +25,13 @@ pub mod handoff;
 pub mod ids;
 mod image_data;
 pub mod library;
+mod markdown;
 pub mod node;
+pub mod plugin_store;
 pub mod props;
 pub mod proto;
 mod section_tone;
+pub mod shader_code;
 pub mod shared;
 pub mod styles;
 #[cfg(feature = "test-support")]
@@ -56,9 +59,12 @@ pub use font_record::FontRecord;
 pub use handoff::*;
 pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
+pub use markdown::*;
 pub use node::*;
+pub use plugin_store::PluginStore;
 pub use props::*;
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
+pub use shader_code::*;
 pub use shared::Shared;
 pub use styles::*;
 pub use text::*;
@@ -312,6 +318,9 @@ pub struct Document {
     /// [`font_record`]); written when the file is saved, by family and style.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fonts: Vec<FontRecord>,
+    /// Data plugins keep on the document, by plugin id (see [`plugin_store`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_data: PluginStore,
 }
 
 impl Default for Document {
@@ -358,6 +367,7 @@ impl Document {
             vote_history: Vec::new(),
             timelines: BTreeMap::new(),
             fonts: Vec::new(),
+            plugin_data: PluginStore::new(),
         }
     }
 
@@ -1286,6 +1296,12 @@ impl Document {
         issues
     }
 
+    /// The layers' code shaders whose code can't be drawn, each with its layer and why (the
+    /// first hundred): they are kept as written, and draw nothing.
+    pub fn shader_issues(&self) -> Vec<String> {
+        self.nodes.values().flat_map(|n| n.shader_problems()).take(100).collect()
+    }
+
     /// Every node reachable from a page through reciprocal parent/child links, each once (cycles
     /// and repeated children are walked once, so this is linear in the node count).
     fn reachable(&self) -> std::collections::BTreeSet<NodeId> {
@@ -1478,6 +1494,8 @@ mod ids_tests;
 #[cfg(test)]
 mod image_data_tests;
 #[cfg(test)]
+mod markdown_tests;
+#[cfg(test)]
 mod print_tests;
 #[cfg(test)]
 mod proto_expr_mode_tests;
@@ -1489,6 +1507,8 @@ mod proto_expr_tests;
 mod proto_overlay_anchor_tests;
 #[cfg(test)]
 mod section_tone_tests;
+#[cfg(test)]
+mod shader_code_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]

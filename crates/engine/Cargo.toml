@@ -57,3 +57,5 @@ wat = { workspace = true }
 image = { workspace = true }
 # Writes the DNG files the camera raw tests open.
 craft-raw = { workspace = true }
+# Parses the Android layout XML the code tests generate (already in the tree through figcraft-vectordrawable).
+roxmltree = "0.21"

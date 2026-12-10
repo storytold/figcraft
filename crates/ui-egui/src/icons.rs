@@ -258,6 +258,12 @@ icons! {
     /// one coming back into it (return it).
     PopOut,
     PopIn,
+    /// A folder of the project library: a box with a tab at its top left.
+    Folder,
+    /// A new folder: the folder with a plus inside.
+    FolderPlus,
+    /// A favourite: a solid five-pointed star.
+    StarFilled,
 }
 
 /// Points along a circular arc from angle `a0` to `a1` (radians, y down: increasing is clockwise).

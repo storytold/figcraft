@@ -29,7 +29,7 @@ use select_layer::{SELECT_LAYER, select_layer_ask_id, select_layer_menu};
 #[cfg(test)]
 pub(crate) use tree::{AIM_REST, HOVER_DELAY, heading_for, in_triangle};
 use tree::{At, SubmenuOptions, menu_frame, plain_row_hover, set_open, submenu_at};
-pub(crate) use tree::{forget_tree, item, separator, submenu};
+pub(crate) use tree::{forget_tree, item, popup_submenu, separator, submenu};
 
 /// Commands the UI layer implements itself (dialogs and platform actions).
 pub const UI_COMMANDS: &[&str] = &[
@@ -136,6 +136,15 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,
         "file.exportFramesPdf" => export_page_file(app, id, "pdf"),
         "file.exportPrototypeHtml" => export_page_file(app, id, "html"),
+        "file.exportMarkdown" => {
+            let sel = app.session.selection();
+            let doc = app.session.doc().ok();
+            if matches!((doc, &sel[..]), (Some(d), [i]) if figcraft_engine::markdown_doc::document_of(d, *i).is_some()) {
+                export_page_file(app, id, "md");
+            } else {
+                app.toast(tr("Select a document to export it as Markdown"));
+            }
+        }
         "edit.copyAsCss" => {
             let ids = app.session.selection();
             if let (Some(first), Ok(doc)) = (ids.first(), app.session.doc()) {
@@ -200,6 +209,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         "text.link" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Link(String::new())),
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
+        "vector.simplify" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify(crate::dialogs::SIMPLIFY_DEFAULT)),
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
         "object.batchRename" => {
             let ids = app.session.selection();
@@ -268,8 +278,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
 }
 
 /// Every visible top-level frame of the page in one file (`id` writes it, `ext` names it), through
-/// a save dialog or a browser download: a PDF page each, or the prototype as HTML. The toast counts
-/// what was left out.
+/// a save dialog or a browser download: a PDF page each, or the prototype as HTML; or the selected
+/// document's Markdown. The toast counts what was left out.
 fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
     let file = format!("{name}.{ext}");
@@ -459,7 +469,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
             .order(egui::Order::Foreground)
             .constrain_to(tree::vertical_bounds(ctx))
             .show(ctx, |ui| {
-                menu_frame(ui, &t, At { root: main_menu_id(), path: String::new() }, |ui| {
+                menu_frame(ui, &t, At { root: main_menu_id(), path: String::new() }, false, |ui| {
                     // Quick actions search row.
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                     plain_row_hover(ui, &resp);
@@ -487,7 +497,15 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     for top in TOP_MENUS.iter().filter(|top| PLUGINS_RUN || **top != "Plugins") {
                         if submenu_at(
                             ui,
-                            SubmenuOptions { area: Id::unique(("menu", *top)), key: top, label: tr(top), gap: 12.0, constrain: false, tokens: &t },
+                            SubmenuOptions {
+                                area: Id::unique(("menu", *top)),
+                                key: top,
+                                label: tr(top),
+                                gap: 12.0,
+                                constrain: false,
+                                tokens: &t,
+                                themed: false,
+                            },
                             |ui| menu_level(app, ui, top).then_some(()),
                         )
                         .is_some()
@@ -514,7 +532,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
         }
         let mut close = false;
         let area = egui::Area::new(ctx_menu_id()).fixed_pos(pos).order(egui::Order::Foreground).constrain(true).show(ctx, |ui| {
-            menu_frame(ui, &t, At { root: ctx_menu_id(), path: String::new() }, |ui| {
+            menu_frame(ui, &t, At { root: ctx_menu_id(), path: String::new() }, false, |ui| {
                 if select_layer_menu(app, ui, pos, &t) {
                     close = true;
                 }

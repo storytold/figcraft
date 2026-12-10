@@ -120,6 +120,17 @@ pub trait Services {
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// Keep the project library now (folders, favourites); `Err`: why it wasn't kept. Unless
+    /// `overwrite`, a library another app window saved since this one last read or kept it is
+    /// left as it is ([`ProjectsNotSaved::Changed`](crate::ProjectsNotSaved::Changed)).
+    fn save_projects(&mut self, _projects: &figcraft_engine::projects::Projects, _overwrite: bool) -> Result<(), crate::ProjectsNotSaved> {
+        Ok(())
+    }
+    /// The project library as it is kept now (another app window's changes), which later saves
+    /// build on.
+    fn reload_projects(&mut self) -> Result<figcraft_engine::projects::Projects, String> {
+        Err("no library is kept here".into())
+    }
     /// Why the last [`save_prefs`](Self::save_prefs) didn't keep the preferences, once: the app
     /// tells the person ([`FigApp::save_prefs`](crate::FigApp::save_prefs)).
     fn prefs_not_saved(&mut self) -> Option<String> {

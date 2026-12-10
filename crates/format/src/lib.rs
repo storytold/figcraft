@@ -530,10 +530,12 @@ pub fn from_json(text: &str) -> Result<(Document, Vec<String>), FormatError> {
 fn parse_json(text: &str) -> Result<(Document, Vec<String>, ImageIndex), FormatError> {
     let (mut doc, header) = compact::parse_compact_document(text)?;
     let images = header.images.map(|hashes| hashes.into_iter().collect());
-    let issues = doc.validate();
+    let mut issues = doc.validate();
     if !issues.is_empty() {
         doc.repair();
     }
+    // Reported, not repaired: the code stays as written for whoever fixes it.
+    issues.extend(doc.shader_issues());
     Ok((doc, issues, images))
 }
 
@@ -1404,5 +1406,32 @@ mod tests {
         assert!(load_bytes(b"{\"nope\":1}").is_err());
         assert!(matches!(load_bytes(b"{\"version\":999}"), Err(FormatError::Newer(999))));
         assert!(add_image(&mut Document::new("x"), b"zzz".to_vec()).is_err());
+    }
+
+    #[test]
+    fn shader_code_that_cant_be_drawn_is_reported_on_open_and_kept() {
+        use figcraft_doc::{Effect, EffectKind, Shader, ShaderPattern};
+        let mut d = Document::new("shaders");
+        let p = d.first_page().unwrap();
+        let long = vec!["x"; 300].join(" + ");
+        let mut layers = Vec::new();
+        for (name, source) in [("Typo", "sin(x"), ("Long", long.as_str()), ("Fine", "fract(x)")] {
+            let r = d.create(p, NodeKind::Rectangle, name, 0.0, 0.0, 10.0, 10.0).unwrap();
+            let s = Shader { pattern: ShaderPattern::Code, source: source.into(), ..Shader::default() };
+            d.get_mut(r).unwrap().effects = vec![Effect { kind: EffectKind::Shader(s), visible: true }];
+            layers.push(r);
+        }
+        let (back, issues) = load_bytes(&save_bytes(&d, None).unwrap()).unwrap();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("“Typo”") && i.contains("character 5")), "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("“Long”") && i.contains("steps for every pixel")), "{issues:?}");
+        // The code is kept as written.
+        let sources: Vec<&str> = layers
+            .iter()
+            .filter_map(|r| back.node(*r))
+            .flat_map(|n| &n.effects)
+            .filter_map(|e| if let EffectKind::Shader(s) = &e.kind { Some(s.source.as_str()) } else { None })
+            .collect();
+        assert!(sources.contains(&"sin(x") && sources.contains(&long.as_str()), "{sources:?}");
     }
 }

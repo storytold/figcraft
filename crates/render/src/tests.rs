@@ -177,6 +177,7 @@ fn inherited_paint_frames_keep_overlapping_regions_in_vector_masks() {
             winding: WindingRule::EvenOdd,
             fills: None,
             paint_space: Some(figcraft_doc::RegionPaintSpace { width: 20.0, height: 20.0, transform: Affine::translate((x, 0.0)) }),
+            ..Default::default()
         });
     }
     let mask = d.create(group, NodeKind::Vector { network: network.into() }, "Mask", 0.0, 0.0, 30.0, 20.0).unwrap();

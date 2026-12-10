@@ -368,3 +368,38 @@ fn concurrent_edits_on_a_shared_branch_converge_and_echo_to_sender() {
     assert!(!rep.document().contains(rect));
     assert_eq!(rep.document().node(frame).unwrap().name, "Kept");
 }
+
+/// A branch-capable peer built before document plugin data gets shared branches without it: in the
+/// branch list it joins with, and in creations and edits.
+#[test]
+fn branch_messages_leave_plugin_data_out_for_older_peers() {
+    let (d, _, _, _) = doc();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let older = crate::message::client_version().replace(" plugin-data", "");
+    let (old_id, _) = join_as(&mut server, Hello { client_version: older.clone(), ..hello("Old") }, Access::Edit);
+    let a_id = join_editor(&mut server, "Ada");
+    let put = |k: &str| Change::Put { entry: Entry::PluginData("org.example".into(), k.into()), value: Json::of("v").unwrap() };
+    let has = |c: &[Change]| c.iter().any(|c| matches!(c, Change::Put { entry: Entry::PluginData(..), .. }));
+    let sent = |outs: &[Outgoing], to: u32| {
+        outs.iter()
+            .find_map(|o| match o {
+                Outgoing::To(t, ServerMsg::Branch(ev)) if *t == to => match ev.as_ref() {
+                    BranchEvent::Created { branch, .. } => Some(branch.head_diff.clone()),
+                    BranchEvent::Edited { changes, .. } => Some(changes.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap()
+    };
+    let outs = server.receive(a_id, create_req("b1", "Data", server.seq(), Vec::new(), vec![put("k")]));
+    assert!(has(&sent(&outs, a_id)) && !has(&sent(&outs, old_id)), "{outs:?}");
+    let outs = server.receive(a_id, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![put("k2")] })));
+    assert!(has(&sent(&outs, a_id)) && !has(&sent(&outs, old_id)), "{outs:?}");
+    // A newcomer of each build gets the list as it can read it.
+    let list =
+        |outs: Vec<Outgoing>| outs.into_iter().find_map(|o| if let Outgoing::To(_, ServerMsg::Branches(l)) = o { Some(l) } else { None }).unwrap();
+    let old_list = list(join_as(&mut server, Hello { client_version: older, ..hello("Old2") }, Access::Edit).1);
+    let new_list = list(join_as(&mut server, hello("New"), Access::Edit).1);
+    assert!(!has(&old_list[0].head_diff) && has(&new_list[0].head_diff));
+}
