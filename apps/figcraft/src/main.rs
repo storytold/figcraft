@@ -45,6 +45,7 @@ mod profile_root;
 mod projects_store;
 mod recovery;
 mod services;
+mod sound;
 mod start_shift;
 mod startup;
 mod user_name;
@@ -70,6 +71,8 @@ mod restore_tests;
 mod services_tests;
 #[cfg(test)]
 mod settings_dir_tests;
+#[cfg(test)]
+mod sound_tests;
 #[cfg(test)]
 mod startup_tests;
 

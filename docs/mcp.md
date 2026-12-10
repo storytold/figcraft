@@ -1167,6 +1167,15 @@ design file they refuse.
   client counts down on its own clock. `board.timerState {}` reads it: `state` is `off`,
   `running`, `paused` or `done` (it ran out: 0:00 until someone stops it), `left` milliseconds,
   `text` as `m:ss` (or `h:mm:ss`).
+- `board.timerMusic {track?: calm|focus|upbeat, volume?, muted?, reset?}` → `{track, volume, muted,
+  tracks: [{id, name}]}`: the loop this computer plays while a board's timer runs, kept with your
+  preferences rather than in the file (omit everything to read it). `volume` is 0–1 (a number over
+  1 or a `%` string is a percentage); muted, or at volume 0, nothing plays. The loops are made by
+  FigCraft from a few notes each. Each client plays its own music as the shared timer runs: it
+  starts with the timer, stops on pause, stop or 0:00, and goes on through a minute more; nothing
+  about it goes over the network. The desktop app plays it on the default sound output (PulseAudio
+  or PipeWire on Linux and the BSDs), and the browser through Web Audio once the page has had a
+  click or a key; with no sound output the timer stays silent and the timer's popover says so.
 - `board.vote {action: start|cast|retract|end|clear|delete, …}` → the vote as `board.voteResults` gives
   it. One vote at a time: `start {votes? (per person, 1–99, default 3), on?: all|stickies|selection
   (default all), ids? (with selection; default the selected layers), prompt? (the question it asks:
@@ -1191,6 +1200,7 @@ design file they refuse.
 
 ```json
 {"command": "board.timer", "params": {"action": "start", "minutes": 10}}
+{"command": "board.timerMusic", "params": {"track": "focus", "volume": 0.3}}
 {"command": "board.vote", "params": {"action": "start", "votes": 2, "on": "stickies"}}
 {"command": "board.vote", "params": {"action": "cast", "id": 2}}
 {"command": "board.vote", "params": {"action": "end"}}
