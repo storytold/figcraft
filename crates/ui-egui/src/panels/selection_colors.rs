@@ -27,6 +27,14 @@ struct Cache {
     colors: Arc<Vec<SelectionColor>>,
 }
 
+/// The selection whose full list "See all n colors" opened, and the last frame it was shown.
+#[derive(Clone)]
+struct SeeAll {
+    document: u64,
+    ids: Vec<NodeId>,
+    frame: u64,
+}
+
 #[derive(Clone)]
 struct OpacityScrub {
     targets: Vec<PaintTarget>,
@@ -89,9 +97,22 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, ids: &[NodeId
         ui.data_mut(|d| d.remove::<OpacityScrub>(scrub_key));
     }
     let scrubbing = ui.data(|d| d.get_temp::<OpacityScrub>(scrub_key));
-    // "See all" lasts until the selection changes.
+    // "See all" holds while this section keeps showing the same selection of the same document: a
+    // frame without the section (nothing selected, another tab) or another selection closes it.
     let all_key = Id::unique("selection_colors_all");
-    let all = colors.len() <= FIRST_ROWS || ui.data(|d| d.get_temp::<Vec<NodeId>>(all_key)).is_some_and(|s| s == ids);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let opened = ui.data_mut(|d| {
+        let keep = d.get_temp::<SeeAll>(all_key).filter(|s| s.document == uid && s.ids == ids && frame <= s.frame + 1);
+        let opened = keep.is_some();
+        match keep {
+            Some(s) => {
+                d.insert_temp(all_key, SeeAll { frame, ..s });
+            }
+            None => d.remove::<SeeAll>(all_key),
+        };
+        opened
+    });
+    let all = colors.len() <= FIRST_ROWS || opened;
     let shown = if all { &colors[..] } else { &colors[..FIRST_ROWS] };
     ui.add_enabled_ui(!interacting || scrubbing.is_some(), |ui| {
         egui::ScrollArea::vertical().id_salt("selection_colors_rows").max_height(240.0).show_rows(ui, 32.0, shown.len(), |ui, range| {
@@ -204,7 +225,7 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, ids: &[NodeId
             crate::right::row(ui, 32.0, |ui| {
                 let label = trn("See all {n} colors", colors.len(), &[]);
                 if ui.add(egui::Button::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.text)).frame(false)).clicked() {
-                    ui.data_mut(|d| d.insert_temp(all_key, ids.to_vec()));
+                    ui.data_mut(|d| d.insert_temp(all_key, SeeAll { document: uid, ids: ids.to_vec(), frame }));
                 }
             });
         }
@@ -363,8 +384,15 @@ mod tests {
         let texts = p.frame(vec![]);
         assert_eq!(rows(&texts), 4);
         assert!(see_all(&texts).is_none());
+        assert_eq!(rows(&p.frame(vec![])), 4, "the full list stays open while the selection does");
         p.app.run("select.set", json!({"ids":[ids[3], ids[2], a, b]}));
         assert!(see_all(&p.frame(vec![])).is_some(), "another selection starts short again");
+        let (_, pos) = see_all(&p.frame(vec![])).unwrap();
+        p.click(pos);
+        p.app.run("select.set", json!({"ids":[]}));
+        p.frame(vec![]);
+        p.app.run("select.set", json!({"ids":[ids[3], ids[2], a, b]}));
+        assert!(see_all(&p.frame(vec![])).is_some(), "selecting the same layers again starts short");
     }
 
     #[test]
