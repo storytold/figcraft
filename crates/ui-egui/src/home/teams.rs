@@ -537,7 +537,7 @@ fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
                 // with Private on, private to you as soon as it is on the server.
                 let into = project.as_ref().map(|p| p.id.clone());
                 let private = app.ui.teams.new_private && kept(&now);
-                if widgets::button(ui, tr("New board"), false, true).clicked() {
+                if widgets::button(ui, tr("New board"), true, true).clicked() {
                     new_file(app, &team.server, true, into.clone(), private);
                 }
                 if widgets::button(ui, tr("New design file"), true, true).clicked() {
