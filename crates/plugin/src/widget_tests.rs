@@ -160,6 +160,60 @@ fn field_values_are_cleaned_and_bounded() {
 }
 
 #[test]
+fn field_settings_are_checked_and_shape_values() {
+    let field = |extra: Value| {
+        let mut text = json!({"type": "text", "field": "label", "text": ""});
+        text.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        parse(json!({"root": {"type": "frame", "children": [text]}}))
+    };
+    let w = field(json!({"placeholder": "Add a label", "maxLength": 5, "singleLine": true})).unwrap();
+    let o = &w.root.children[0].options;
+    assert!(w.uses_api_14() && w.uses_api_4());
+    assert_eq!((o.placeholder.as_str(), o.max_length, o.single_line), ("Add a label", Some(5), true));
+    assert!(!field(json!({})).unwrap().uses_api_14(), "a plain field is an API 4 one");
+    for (extra, why) in [
+        (json!({"maxLength": 0}), "from 1 to"),
+        (json!({"maxLength": MAX_FIELD_CHARS + 1}), "from 1 to"),
+        (json!({"maxLength": -1}), "widget:"),
+        (json!({"placeholder": "x".repeat(1001)}), "longer than"),
+        (json!({"placeholder": "a\nb", "singleLine": true}), "line break"),
+        (json!({"placeholder": "a\u{7}"}), "control"),
+        (json!({"text": "toolong", "maxLength": 3}), "doesn't fit"),
+        (json!({"text": "two\nlines", "singleLine": true}), "doesn't fit"),
+    ] {
+        let e = field(extra.clone()).unwrap_err();
+        assert!(e.contains(why), "{extra}: {e}");
+    }
+    let e = parse(json!({"root": {"type": "frame", "children": [{"type": "text", "text": "x", "placeholder": "p"}]}})).unwrap_err();
+    assert!(e.contains("editable fields"), "{e}");
+    // Layers showing the same field share its limits; each may have its own placeholder.
+    let twice = |a: Value, b: Value| {
+        let layer = |o: Value| {
+            let mut t = json!({"type": "text", "field": "label", "text": ""});
+            t.as_object_mut().unwrap().extend(o.as_object().unwrap().clone());
+            t
+        };
+        parse(json!({"root": {"type": "frame", "children": [layer(a), {"type": "frame", "children": [layer(b)]}]}}))
+    };
+    assert!(twice(json!({"maxLength": 5, "placeholder": "a"}), json!({"maxLength": 5, "placeholder": "b"})).is_ok());
+    for (a, b) in [
+        (json!({}), json!({"maxLength": 5})),
+        (json!({"maxLength": 4}), json!({"maxLength": 5})),
+        (json!({"singleLine": true}), json!({"placeholder": "p"})),
+    ] {
+        let e = twice(a.clone(), b.clone()).unwrap_err();
+        assert!(e.contains("different"), "{a} {b}: {e}");
+    }
+    // Values: a single line joins lines; a limit refuses a longer value and cuts typing short.
+    let one = crate::FieldOptions { single_line: true, max_length: Some(5), ..Default::default() };
+    assert_eq!(one.clean("a\r\nb").unwrap(), "a b");
+    assert!(one.clean("abcdef").unwrap_err().contains("longer than 5"));
+    assert_eq!((one.fit("x\ny\rzzzz", 4), one.fit("abc", 0)), ("x y ".to_string(), String::new()));
+    let free = crate::FieldOptions { placeholder: "p".into(), ..Default::default() };
+    assert_eq!((free.fit("a\nb", 0), free.clean("a\nb").unwrap()), ("a\nb".to_string(), "a\nb".to_string()), "no limit, lines kept");
+}
+
+#[test]
 fn hover_styles_are_checked_and_normalised() {
     let w = parse(json!({"root": {"type": "frame", "hover": {"opacity": 0.8}, "children": [
         {"type": "rectangle", "target": "go", "fill": "#0D99FF", "hover": {"fill": "0b7fd6", "stroke": "#000"}},

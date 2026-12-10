@@ -49,6 +49,10 @@ pub const UI_COMMANDS: &[&str] = &[
     "file.copyId",
 ];
 
+/// Engine commands that need parameters whose values [`invoke`] asks for in a dialog, so the
+/// Actions palette offers them though no menu lists them.
+pub const ASKED_IN_UI: &[&str] = &["motion.fromStates"];
+
 /// Dev Mode (the Inspect tab) refuses command `id` from the menus, shortcuts, clipboard, the
 /// Pages list, the layers panel, files dropped on the canvas and the Assets panel: it edits the
 /// design ([`figcraft_engine::devinspect::dev_mode_allows`]). Says so when it does.
@@ -211,6 +215,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
         "vector.simplify" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify(crate::dialogs::SIMPLIFY_DEFAULT)),
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
+        "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
         "object.batchRename" => {
             let ids = app.session.selection();
             if !ids.is_empty() {
@@ -605,6 +610,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Ungroup"), "object.ungroup"),
                         (tr("Flatten"), "vector.flatten"),
                         (tr("Outline stroke"), "vector.outlineStroke"),
+                        (tr("Split vector"), "vector.split"),
                         (tr("Use as mask"), "object.mask"),
                         ("-", ""),
                         (tr("Add auto layout"), "layout.add"),
