@@ -2472,6 +2472,18 @@ only: a host stops hosting it, a guest leaves it.
   spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
+- `collab.highFive {peer}` → `{peer, name, answers}` raises your hand at your cursor to `peer`
+  (a client id from `collab.peers`), for everyone in the session to see. `answers` is true when
+  their hand is up for you here, so yours answers it. The host decides, on its own clock,
+  whether the two hands met within 4 seconds and tells everyone, you included, a moment later:
+  then both cursors play a high-five (`clapped` on both hands in `collab.peers`). Otherwise your
+  hand waits 4 seconds for theirs, then fades. At most one a second (sooner
+  is refused, and the host drops it too); never in the file or the undo history. `collab.peers`
+  gives each hand that is up as `highFive: {to, clapped}` (yours at the top level, others' on
+  each peer). It needs a live session whose host takes high-fives (`highFives` in
+  `collab.peers`); a host that reads signals but is older than high-fives is refused with the
+  reason, and nothing is sent. In the app, waving the pointer itself quickly side to side next
+  to someone's cursor does the same (not the view panning under it, and not while dragging).
 - `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared}` plays a
   reaction in the open file's live session, a design file or a board: a few copies float up and
   fade over about 1.5 s at that page point, for you and everyone in the session, shown with your
