@@ -216,6 +216,41 @@ fn a_failed_group_choosing_the_published_page_changes_nothing_on_the_server() {
     assert_eq!(room.s(1).doc().unwrap().current_page, Some(published), "and so is the person's");
 }
 
+/// Choosing the published page goes to the server as one batch with the flag: when the server
+/// refuses that batch nothing of it stays, and undoing an accepted one gives back the file as it was.
+#[test]
+fn choosing_the_published_page_is_refused_or_undone_as_a_whole() {
+    let mut room = Room::new(base(), 2, 9);
+    let published = room.server.document().current_page.unwrap();
+    let (frame, rect) = crate::collab_live_tests::frame_and_rect(room.server.document());
+    let before = room.server.document().clone();
+    // Person 1 deletes the frame; person 0, before hearing of it, chooses the opening page and
+    // renames a layer inside the frame in one group: the server refuses the whole group.
+    ex(room.s(1), "edit.delete", json!({"ids": [frame]}));
+    room.send_up(1);
+    let commands = json!([
+        {"command": "page.setOpening", "params": {"id": published}},
+        {"command": "node.set", "params": {"id": rect, "props": {"name": "Too late"}}},
+    ]);
+    ex(room.s(0), "command.batch", json!({"label": "Choose", "commands": commands}));
+    room.settle();
+    room.check();
+    let doc = room.server.document().clone();
+    let flagged = |d: &Document, p: NodeId| matches!(d.node(p).map(|n| &n.kind), Some(NodeKind::Page { opening: true, .. }));
+    assert!(!flagged(&doc, published), "the refused choice left no flag");
+    assert_eq!(doc.current_page, before.current_page, "nor a current page of its own");
+    assert!(!doc.contains(frame), "the other person's edit stands");
+    // Accepted this time; undone, the file is as it was.
+    let before = room.server.document().clone();
+    ex(room.s(0), "page.setOpening", json!({"id": published}));
+    room.settle();
+    assert!(flagged(room.server.document(), published));
+    assert_eq!(room.s(0).execute("edit.undo", &json!({})).unwrap()["undone"], true);
+    room.settle();
+    room.check();
+    assert_eq!(*room.server.document(), before, "undo gives back the file as it was");
+}
+
 #[test]
 fn a_spotlight_still_takes_a_joiner_to_the_presenter_s_page() {
     let (mut s, [_, two, three], _) = three_pages();

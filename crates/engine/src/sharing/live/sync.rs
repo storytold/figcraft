@@ -60,12 +60,8 @@ impl Session {
         }
         let live = self.live.sessions.get_mut(&id)?;
         let client = live.client.as_mut()?;
-        // An opening page chosen that already is the current page goes out as a change.
-        let cleared = super::events::opening_clear(client, &doc);
         match client.edit_with(&doc, label) {
             Ok(msg) => {
-                self.live.send(id, cleared);
-                let live = self.live.sessions.get_mut(&id)?;
                 let batch_id = match &msg {
                     Some(figcraft_collab::ClientMsg::Changes { batch_id, .. }) => {
                         live.last_batch = Some(*batch_id);

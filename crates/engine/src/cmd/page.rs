@@ -215,8 +215,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     // Already the opening page: nothing changes, so no undo step.
                     return ok();
                 }
-                // In a live session the choice reaches the server as a change also when this
-                // already is the current page (see `opening_clear` where the edit syncs).
+                // In a live session the newly flagged page carries the current page with it, also
+                // when unchanged, so the last of two choices made at once wins (collab's docprops).
                 let doc = s.doc_mut()?;
                 doc.current_page = Some(id);
                 // The flag lives on the page node (so it syncs with the node's kind): one page has it.

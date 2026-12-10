@@ -24,25 +24,6 @@ fn joined_opening_page(doc: &Document) -> Option<NodeId> {
     crate::cmd::page::opening_choice(doc).or_else(|| doc.first_open_page())
 }
 
-/// Before the edit that makes `client`'s file `doc` syncs: when that edit chooses as the opening
-/// page (`page.setOpening`: the page newly flagged `opening`) the page the session's copy already
-/// has as its current page, edits sync as what changed, so the choice would carry no current page
-/// and a different choice made at the same time would stay on the server even when this one
-/// arrives last. The current page goes out cleared just before it, not undoable: the choice then
-/// arrives as a change and the last one wins. Only when the edit is committed (a command, or a
-/// group of them when it ends), so a group that fails and is rolled back sends nothing.
-pub(super) fn opening_clear(client: &mut Client, doc: &Document) -> Option<ClientMsg> {
-    let flagged = |d: &Document, p: NodeId| matches!(d.node(p).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Page { opening: true, .. }));
-    let page = doc.current_page?;
-    let base = client.document();
-    if base.current_page != Some(page) || !flagged(doc, page) || flagged(base, page) {
-        return None;
-    }
-    let mut cleared = base.clone();
-    cleared.current_page = None;
-    client.edit_with(&cleared, None).ok().flatten()
-}
-
 /// A session that starts reconnecting forgets who's here (that comes again with the next welcome;
 /// edits wait for it), and the host's signal support until it says it reads them again (a
 /// spotlight of yours goes out again then).
