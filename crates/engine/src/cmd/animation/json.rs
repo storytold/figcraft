@@ -1,8 +1,8 @@
 //! `motion.export {format: "json"}`: a page's Motion timeline as versioned JSON for developers.
 //!
 //! The file is FigCraft's own format, documented in `docs/mcp.md` (Motion as JSON): the timeline
-//! settings, then every animated layer by id and name with its keyframe tracks and clips as they
-//! play (hidden tracks and clips are left out). Values and easings are written out explicitly
+//! settings, then every animated layer by id and name with its keyframe tracks and clips, hidden
+//! ones included with `visible: false`. Values and easings are written out explicitly
 //! rather than through the document's serde, so the format only changes with its `version`.
 
 use crate::{Result, bad};
@@ -21,7 +21,7 @@ pub(super) fn timeline(doc: &Document, page: NodeId, node: Option<NodeId>, ids: 
     let layers: Vec<Value> = ids.iter().filter_map(|&id| layer(doc, id)).collect();
     if layers.is_empty() {
         let why = node.map_or_else(|| "nothing on this page has an animation".to_string(), |n| format!("layer {} has no animation", n.0));
-        return Err(bad(CMD, format!("{why} to export: add a keyframe or a clip, or show its hidden tracks")));
+        return Err(bad(CMD, format!("{why} to export: add a keyframe or a clip")));
     }
     let t = doc.timelines.get(&page).copied().unwrap_or_default().sanitized();
     Ok(json!({
@@ -33,11 +33,11 @@ pub(super) fn timeline(doc: &Document, page: NodeId, node: Option<NodeId>, ids: 
     }))
 }
 
-/// One layer's visible tracks and clips; `None` when nothing of it plays.
+/// One layer's tracks and clips, hidden ones included; `None` when it has neither.
 fn layer(doc: &Document, id: NodeId) -> Option<Value> {
     let n = doc.node(id)?;
-    let tracks: Vec<Value> = n.motion.tracks.iter().filter(|t| t.visible && !t.is_empty()).map(track).collect();
-    let clips: Vec<Value> = n.motion.clips.iter().filter(|c| c.visible).map(clip).collect();
+    let tracks: Vec<Value> = n.motion.tracks.iter().filter(|t| !t.is_empty()).map(track).collect();
+    let clips: Vec<Value> = n.motion.clips.iter().map(clip).collect();
     (!tracks.is_empty() || !clips.is_empty()).then(|| json!({"id": id.0, "name": n.name, "tracks": tracks, "clips": clips}))
 }
 
@@ -56,7 +56,7 @@ fn track(t: &Track) -> Value {
             v
         })
         .collect();
-    let mut v = json!({"property": t.property.name(), "keyframes": keys});
+    let mut v = json!({"property": t.property.name(), "visible": t.visible, "keyframes": keys});
     if matches!(t.property, AnimProperty::LineHeight | AnimProperty::LetterSpacing) {
         v["unit"] = json!(t.unit.suffix());
     }
@@ -86,6 +86,7 @@ fn clip(c: &Clip) -> Value {
             ClipRepeat::Infinite => json!("infinite"),
         },
         "yoyo": c.yoyo,
+        "visible": c.visible,
         "easing": easing(&c.easing),
     })
 }

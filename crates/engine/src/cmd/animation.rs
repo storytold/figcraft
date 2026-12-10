@@ -71,7 +71,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format, path?, svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: json: the page's timeline (or `node`'s) as a versioned JSON file for developers, every animated layer by id and name with its keyframe tracks (time, value, each segment's easing as bezier control points or a spring's mass, stiffness and damping) and its clips (from, to, delay, duration, repeat, yoyo, easing); hidden tracks and clips are left out and a page with nothing else animated is refused; written to `path`, else returned as `text` → {format, layers} | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)}",
+            "{page?, node?, format, path?, svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: json: the page's timeline (or `node`'s) as a versioned JSON file for developers, every animated layer by id and name with its keyframe tracks (time, value, each segment's easing as bezier control points or a spring's mass, stiffness and damping) and its clips (from, to, delay, duration, repeat, yoyo, easing), each track and clip with `visible` (hidden ones are kept); a page with no track or clip is refused; written to `path`, else returned as `text` → {format, layers} | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)}",
             false,
             motion_export
         ),
@@ -1167,14 +1167,24 @@ mod tests {
     }
 
     #[test]
-    fn json_refuses_a_timeline_with_nothing_playing_and_writes_to_a_path() {
+    fn json_refuses_an_empty_timeline_keeps_hidden_tracks_and_clips_and_writes_to_a_path() {
         let (mut s, id) = card();
         let err = s.execute("motion.export", &json!({"format": "json"})).expect_err("nothing animates").to_string();
         assert!(err.contains("nothing on this page has an animation"), "{err}");
-        key(&mut s, &id, "Opacity", 0, json!({"Scalar": 1.0}));
+        key(&mut s, &id, "Opacity", 0, json!({"Scalar": 0.0}));
+        key(&mut s, &id, "Opacity", 400, json!({"Scalar": 1.0}));
         s.execute("motion.track", &json!({"node": id, "property": "Opacity", "visible": false})).expect("hide");
-        assert!(s.execute("motion.export", &json!({"format": "json"})).is_err(), "a hidden track doesn't play");
-        s.execute("motion.track", &json!({"node": id, "property": "Opacity", "visible": true})).expect("show");
+        let cid = s.execute("motion.clip", &json!({"ids": [id], "kind": "Scale"})).expect("clip")["clips"][0]["id"].clone();
+        let node = figcraft_doc::NodeId(id.as_u64().expect("id"));
+        let mut c = s.doc().expect("doc").node(node).expect("layer").motion.clips[0].clone();
+        c.visible = false;
+        s.execute("motion.clipUpdate", &json!({"node": id, "id": cid, "clip": c})).expect("hide clip");
+        let out = json_of(&mut s, json!({"format": "json"}));
+        let l = &out["layers"][0];
+        let track = &l["tracks"][0];
+        assert_eq!((&l["id"], track["property"].as_str(), track["visible"].as_bool()), (&id, Some("Opacity"), Some(false)));
+        assert_eq!(track["keyframes"].as_array().map(Vec::len), Some(2), "a hidden track keeps its keyframes");
+        assert_eq!((&l["clips"][0]["id"], l["clips"][0]["visible"].as_bool()), (&cid, Some(false)));
 
         let dir = std::env::temp_dir().join(format!("figcraft-motion-json-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");

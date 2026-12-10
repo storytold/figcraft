@@ -678,7 +678,7 @@ whatever FigCraft's settings say, as above.
   timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the
   app, File ▸ Export… lists it as Motion timeline as JSON when the page has an animation. It
   returns `{format: "json", layers}` with the file as `text`, or `path` and `bytes` when written.
-  A page (or `node`) with no keyframe track or clip that plays (hidden ones don't) is refused,
+  A page (or `node`) with no keyframe track or clip is refused,
   saying so. The file, version 1:
 
   ```json
@@ -690,7 +690,7 @@ whatever FigCraft's settings say, as above.
     "layers": [{
       "id": 2, "name": "Card",
       "tracks": [{
-        "property": "Opacity",
+        "property": "Opacity", "visible": true,
         "keyframes": [
           {"time_ms": 0, "value": 0, "easing": {"type": "bezier", "name": "Ease out", "points": [0, 0, 0.58, 1]}},
           {"time_ms": 400, "value": 1}
@@ -698,7 +698,7 @@ whatever FigCraft's settings say, as above.
       }],
       "clips": [{
         "id": 0, "kind": "Position", "mode": "in", "from": {"x": 0, "y": 100}, "to": {"x": 0, "y": 0},
-        "delay_ms": 100, "duration_ms": 500, "repeat": 1, "yoyo": false,
+        "delay_ms": 100, "duration_ms": 500, "repeat": 1, "yoyo": false, "visible": true,
         "easing": {"type": "spring", "name": "Bouncy", "mass": 1, "stiffness": 572.99585, "damping": 14.3624, "elasticity": 0.7}
       }]
     }]
@@ -706,8 +706,9 @@ whatever FigCraft's settings say, as above.
   ```
 
   - `version` goes up only when a reader of an older version would misread the file; new keys
-    may appear without it. Layers come in layer order (parents before children), with the
-    tracks and clips that play: hidden ones are left out.
+    may appear without it. Layers come in layer order (parents before children), with
+    all their tracks and clips. Each track and clip has `visible`: a hidden one (its eye turned
+    off in the timeline) is kept with `false` and plays nothing.
   - `property` is the timeline row's name, as the `motion.*` commands take it (`Position`,
     `Corner radius`, `Stop 1 color`…). `Line height` and `Letter spacing` tracks add `unit`
     (`px` or `%`).
