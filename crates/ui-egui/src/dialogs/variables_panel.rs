@@ -1644,6 +1644,9 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
         let cell = Rect::from_min_max(pos2(x + 4.0, r.center().y - 12.0), pos2(x + MODE_W - 8.0, r.center().y + 12.0));
         value_cell(app, ui, view, v, coll, &m.id, cell);
     }
+    // Before the menu, as the other rows do: after a delete from it, this row is gone when the
+    // focus it asks for is due.
+    focus_row(ui, &resp, r, (v.name.rsplit('/').next().unwrap_or(&v.name), &v.name), selected, st);
     if editable {
         // A drag (with the primary button) carries the selection when the row is part of a
         // selection of several, else the row alone, which it selects.
@@ -1706,7 +1709,6 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
             st.give_back(resp.id);
         }
     }
-    focus_row(ui, &resp, r, (v.name.rsplit('/').next().unwrap_or(&v.name), &v.name), selected, st);
     ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, t.border));
     r
 }
