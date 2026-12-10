@@ -232,6 +232,7 @@ impl Session {
                     }
                     if deselect.is_none() && !(ev.shift || ev.cmd || duplicate) {
                         self.widget_click(start, ev.tol() * 2.0)?;
+                        self.document_link_click(start, ev.tol() * 2.0)?;
                     }
                 }
             }

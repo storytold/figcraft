@@ -247,6 +247,39 @@ page opens on **Home ▸ Online**, and every file made or opened there goes to t
 - **Turning it off** stops publishing without the key at once; files already published that way
   stay on the list while `team_files` is on.
 
+## Embedding a file in another page
+
+A file shared online can be shown inside another site (a documentation tool, a wiki, a blog
+post) read-only and live: whoever made the change, the page shows it at once. In the Share
+popover, while the file is shared, **Copy embed code** opens to **Whole file** (the file, on the
+page it opens on), **Selected frame** (the one layer selected, zoomed to) and **Prototype** (played from
+where Present starts), and copies an `<iframe>` to paste into the other page. Scripts and agents
+get the same code from `collab.embedCode {target: "file" | "frame" | "prototype", id?}`
+([`mcp.md`](mcp.md#live-sessions)).
+
+- **What it needs.** The server's operator sets `web_url` to where the server's browser build is
+  served (see [Deploy on a Linux server](#deploy-on-a-linux-server)); without it, or on a server
+  older than embed codes, the app says so and copies nothing.
+- **What it shows.** The iframe opens `<web_url>embed#join=<the file's view link, escaped>` (with
+  `#play&join=…` for the prototype). The browser build there joins with the link at once and
+  shows the canvas with no tabs, toolbar or panels (they can't be brought back), or the presenter
+  for a prototype. A frame's embed opens zoomed to that frame, with nothing selected. Pan and
+  zoom work; the canvas has no context menu, shortcuts or menus, and nothing changes the file.
+  `/app/embed` is never the editor: without a view link it only says that the address names no
+  file. The link rides in the address's fragment, which the browser never sends to the web host
+  or the framing page's server.
+- **Only view links.** An embed that is opened with a link that could edit or comment leaves the
+  file at once and says why, so a page that frames it never gets a way to change the file.
+- **Who can frame what.** The site's headers let other sites frame `/app/embed` only. Every other
+  page, the editor opened with an edit link included, may be framed by the site's own pages and
+  no others (`Content-Security-Policy: frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`).
+  The Caddy example in `packaging/server/Caddyfile` sets both and serves the editor at
+  `/app/embed`; behind another web server, do the same.
+- **Stopping.** Stop sharing revokes the view link, and every embed of the file stops with it
+  (a playing prototype ends too, and it says why). Sharing again makes a new view link: copy the embed code again.
+- **Who is shown.** Each open embed is in the file as a viewer, under the name its browser has in
+  Preferences, as anyone who joins with the view link is.
+
 ## Joining
 
 A [join code](#sharing-with-a-join-code) is the short way in. Share links look like the desktop
@@ -444,7 +477,7 @@ are errors):
 | `messages_per_second` | 200 | Open: messages an address may send a second (a burst of four seconds' worth) |
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
 | `team_publish` | false | Everyone who reaches the server publishes without the key, straight to the team list, and those files never expire ([a workspace for the team](#a-workspace-for-the-team)); needs `team_files = "edit"`, refused with `open_publish` |
-| `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links point there |
+| `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links and [embed codes](#embedding-a-file-in-another-page) point there |
 
 Each key can also come from the environment, as `FIGCRAFT_SERVER_` and the key in capitals
 (`public_url` is `FIGCRAFT_SERVER_PUBLIC_URL`, `max_file_mb` is `FIGCRAFT_SERVER_MAX_FILE_MB`):
@@ -881,6 +914,9 @@ The editor opens at `https://figcraft.example.com/app/`; the hostname root remai
 browser's `figcraft-server` meta tag as described in the
 [web-hosting guide](../packaging/web/README.md#live-sessions), using the server address without a
 publishing key. That guide also covers browser requirements, fonts and static-file delivery.
+Set `web_url = "https://figcraft.example.com/app/"` for browser links and
+[embed codes](#embedding-a-file-in-another-page); the block lets other sites frame only
+`/app/embed`.
 
 **In Docker instead of systemd.** [`packaging/server/Dockerfile`](../packaging/server/Dockerfile)
 builds a small image (the binary on a distroless base, no shell) that runs as an unprivileged

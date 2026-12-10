@@ -83,6 +83,8 @@ mod code_connect_panel_tests;
 #[cfg(test)]
 mod control_async_tests;
 #[cfg(test)]
+mod embed_tests;
+#[cfg(test)]
 mod emoji_font_tests;
 #[cfg(test)]
 mod eraser_bar_tests;
@@ -213,6 +215,8 @@ mod guide_snap_tests;
 mod header_icon_size_tests;
 #[cfg(test)]
 mod hex_field_target_tests;
+#[cfg(test)]
+mod home_projects_tests;
 #[cfg(test)]
 mod home_recents_tests;
 #[cfg(test)]
@@ -540,6 +544,7 @@ pub use dialogs::sampled_color;
 pub use dialogs::updates_ui;
 pub use dialogs::variables_panel;
 pub use dialogs::version_compare;
+pub use home::home_projects;
 pub use home::home_recents;
 pub use home::online;
 pub use panels::assets_panel;
@@ -586,6 +591,7 @@ use figcraft_engine::Session;
 use serde_json::{Value, json};
 
 pub use control::{ControlReply, ControlRequest, RequestGate, RequestState};
+pub use home_projects::{ProjectsNotSaved, ProjectsNotice};
 
 mod app;
 mod clock;

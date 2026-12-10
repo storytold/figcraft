@@ -180,6 +180,10 @@ impl Session {
                     } else if let Some(k) = keep.filter(|k| sel.as_slice() != [*k]) {
                         self.set_selection(vec![k]);
                     }
+                    // A document's link is followed on the press, as no release ends a gesture here.
+                    if !(ev.shift || ev.cmd || ev.alt) {
+                        self.document_link_click(ev.p(), ev.tol() * 2.0)?;
+                    }
                     return Ok(());
                 }
                 // Locked layers selected in the layers panel stay put.

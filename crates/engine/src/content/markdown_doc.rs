@@ -9,14 +9,15 @@ use std::collections::BTreeSet;
 
 use figcraft_color::Paint;
 use figcraft_doc::{
-    AutoLayout, BoardItem, CODE_FONT, CodeLanguage, Document, LayoutMode, LineHeight, ListStyle, MD_INK, MD_LINK, MD_MAX_CHARS, MD_PAPER, MD_RADIUS,
-    MD_TEXT_SIZE, MdBlock, MdInline, MdItem, MdStyle, Node, NodeId, NodeKind, ParaList, Sizing, StyleRun, TextAutoResize, TextData, TextDecoration,
-    TextStyle, list_item_starts_counting, md_blocks, md_heading_size, md_inline,
+    AutoLayout, BoardItem, CODE_FONT, CodeLanguage, Document, LayoutMode, LineHeight, ListStyle, MD_BROKEN, MD_INK, MD_LINK, MD_MAX_CHARS, MD_PAPER,
+    MD_RADIUS, MD_TEXT_SIZE, MD_VARIABLE_LINK, MdBlock, MdInline, MdItem, MdStyle, MdTarget, Node, NodeId, NodeKind, ParaList, Sizing, StyleRun,
+    TextAutoResize, TextData, TextDecoration, TextStyle, list_item_starts_counting, md_blocks, md_heading_size, md_inline, md_target,
 };
+use figcraft_geom::Point;
 use serde_json::{Value, json};
 
 use crate::tools::{PointerEvent, ToolId};
-use crate::{Result, Session, bad};
+use crate::{CommandSpec, Result, Session, bad, spec};
 
 /// Why a layer can't be put in a document.
 pub(crate) const NO_LAYERS_IN: &str = "a document's layers are made from its Markdown source: edit its `markdown` instead";
@@ -52,7 +53,91 @@ pub fn document_of(doc: &Document, id: NodeId) -> Option<NodeId> {
     std::iter::once(id).chain(doc.ancestors(id)).find(|a| doc.node(*a).is_some_and(|n| n.markdown.is_some()))
 }
 
+/// What a document's layer or variable link finds in `doc`, by its exact id: a layer on a page (not
+/// a page, nor a library copy kept off the pages), or a variable of this file with its collection.
+enum Found {
+    Layer(NodeId),
+    Variable { id: String, collection: String },
+}
+
+fn resolve(doc: &Document, target: &MdTarget) -> Option<Found> {
+    match target {
+        MdTarget::Layer(id) => doc.page_of(*id).filter(|pg| pg != id && doc.pages.contains(pg)).map(|_| Found::Layer(*id)),
+        MdTarget::Variable(id) => doc
+            .variables
+            .get_by_id(id)
+            .filter(|v| !crate::library::is_remote_variable(doc, &v.id))
+            .map(|v| Found::Variable { id: v.id.clone(), collection: v.collection.clone() }),
+        MdTarget::Bad => None,
+    }
+}
+
+/// The link of document text `leaf` at page point `p`, if `leaf` is a document's text and a link is
+/// drawn there.
+pub(crate) fn link_at(doc: &Document, leaf: NodeId, p: Point) -> Option<String> {
+    let n = doc.node(leaf)?;
+    let td = n.kind.text()?;
+    if !td.runs.iter().any(|r| r.style.link.is_some()) || doc.node(n.parent?)?.markdown.is_none() {
+        return None;
+    }
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    let local = doc.world_transform(leaf).inverse() * p;
+    let at = Point::new(local.x, local.y - dy);
+    td.runs.iter().find_map(|r| {
+        let url = r.style.link.as_ref()?;
+        layout.selection_rects(r.start, r.end).iter().any(|b| b.contains(at)).then(|| url.clone())
+    })
+}
+
+/// Follow link `url` of a document: a layer's is selected on its page and zoomed to, a variable's
+/// opens in the Variables window, a web or mail link opens in the browser. One whose layer or
+/// variable is gone is refused and changes nothing.
+fn follow_link(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "document.followLink";
+    let url = crate::params::req_string(CMD, p, "url")?;
+    let found = match md_target(&url) {
+        Some(t) => resolve(s.doc()?, &t).ok_or_else(|| bad(CMD, "the layer or variable this link names is no longer in the file"))?,
+        None if crate::doc_urls::openable(&url) => {
+            s.request_ui("open.url", json!({"url": url}));
+            return Ok(json!({"url": url}));
+        }
+        None => return Err(bad(CMD, format!("`{url}` is not a layer, variable, web or mail link"))),
+    };
+    match found {
+        Found::Layer(id) => {
+            crate::cmd::edit::select_and_page(s, vec![id])?;
+            s.ds_mut()?.zoom_to_selection();
+            Ok(json!({"layer": id}))
+        }
+        Found::Variable { id, collection } => {
+            s.request_ui("variable.open", json!({"id": id, "collection": collection}));
+            Ok(json!({"variable": id}))
+        }
+    }
+}
+
+pub(crate) fn specs() -> Vec<CommandSpec> {
+    vec![spec!(
+        "document.followLink",
+        "Follow link",
+        "{url}  a document's link, as a click on it on the canvas follows it: a layer's (`figcraft://node/<id>`, a component's too) selects that layer on its page and zooms to it; a variable's (`figcraft://variable/<id>`) asks the UI to open it in the Variables window; a web or mail link goes to the UI to open. Ids match exactly. A link whose layer or variable is gone (drawn struck through) is refused and changes nothing → {layer} | {variable} | {url}",
+        false,
+        follow_link
+    )]
+}
+
 impl Session {
+    /// A plain click at `p` on a document's link follows it (`document.followLink`); a broken one
+    /// only says so.
+    pub(crate) fn document_link_click(&mut self, p: Point, tol: f64) -> Result<()> {
+        let (doc, page) = (self.doc()?.clone(), self.page()?);
+        let Some(url) = self.hit(&doc, page, p, tol).and_then(|leaf| link_at(&doc, leaf, p)) else { return Ok(()) };
+        if let Err(e) = self.execute("document.followLink", &json!({"url": url})) {
+            self.message = Some(e.to_string());
+        }
+        Ok(())
+    }
+
     /// A press with the Document tool: a document there, its source field focused to write in.
     pub(crate) fn document_down(&mut self, ev: &PointerEvent) -> Result<()> {
         if self.ds()?.text_edit.is_some() {
@@ -85,16 +170,17 @@ fn base(size: f64, heading: bool) -> TextData {
 }
 
 /// `td` holding `inline`'s text, its marks as style runs.
-fn styled(mut td: TextData, inline: &MdInline) -> TextData {
+fn styled(doc: &Document, mut td: TextData, inline: &MdInline) -> TextData {
     td.characters = inline.text.clone();
-    td.runs = runs(&td.style, inline);
+    td.runs = runs(doc, &td.style, inline);
     td
 }
 
 /// The runs `inline`'s marks make on text styled `base`: strong bold, emphasis italic, code in the
-/// code font, links underlined in the link colour. Touching characters with the same marks share
+/// code font, links underlined in the link colour, or struck through in the broken colour when
+/// the layer or variable they name isn't in `doc`. Touching characters with the same marks share
 /// a run, and nothing is a run that looks like `base`.
-fn runs(base: &TextStyle, inline: &MdInline) -> Vec<StyleRun> {
+fn runs(doc: &Document, base: &TextStyle, inline: &MdInline) -> Vec<StyleRun> {
     let n = inline.text.chars().count();
     // Each character's marks: strong, emphasis, code, and its link (by span).
     let mut marks = vec![(false, false, false, None::<usize>); n];
@@ -127,8 +213,7 @@ fn runs(base: &TextStyle, inline: &MdInline) -> Vec<StyleRun> {
         }
         if let Some((_, _, MdStyle::Link(url))) = m.3.and_then(|k| inline.spans.get(k)) {
             s.link = Some(url.clone());
-            s.decoration = TextDecoration::Underline;
-            s.fills = Some(vec![Paint::solid(MD_LINK)]);
+            link_look(doc, url, &mut s);
         }
         if s != *base {
             out.push(StyleRun { start: i, end: j, style: s });
@@ -138,9 +223,17 @@ fn runs(base: &TextStyle, inline: &MdInline) -> Vec<StyleRun> {
     out
 }
 
+/// Link `url`'s look on `s`: underlined in the link colour, or struck through in the broken colour
+/// when the layer or variable it names isn't in `doc`.
+fn link_look(doc: &Document, url: &str, s: &mut TextStyle) {
+    let broken = md_target(url).is_some_and(|t| resolve(doc, &t).is_none());
+    s.decoration = if broken { TextDecoration::Strikethrough } else { TextDecoration::Underline };
+    s.fills = Some(vec![Paint::solid(if broken { MD_BROKEN } else { MD_LINK })]);
+}
+
 /// One text for a list: an item a paragraph, bulleted or numbered at its level; a numbered item
 /// where counting starts keeps the number written.
-fn list_data(items: &[MdItem]) -> TextData {
+fn list_data(doc: &Document, items: &[MdItem]) -> TextData {
     let mut td = base(MD_TEXT_SIZE, false);
     let mut all = MdInline::default();
     let mut paragraphs = Vec::with_capacity(items.len());
@@ -171,17 +264,17 @@ fn list_data(items: &[MdItem]) -> TextData {
         }
         _ => td.paragraphs = paragraphs,
     }
-    styled(td, &all)
+    styled(doc, td, &all)
 }
 
-/// The layers `source` asks for, in order.
-fn wants(source: &str) -> Vec<Want> {
+/// The layers `source` asks for, in order (its links checked against `doc`).
+fn wants(doc: &Document, source: &str) -> Vec<Want> {
     md_blocks(source)
         .into_iter()
         .map(|b| match b {
-            MdBlock::Heading { level, text } => Want::Text(Box::new(styled(base(md_heading_size(level), true), &md_inline(&text)))),
-            MdBlock::Paragraph(text) => Want::Text(Box::new(styled(base(MD_TEXT_SIZE, false), &md_inline(&text)))),
-            MdBlock::List(items) => Want::Text(Box::new(list_data(&items))),
+            MdBlock::Heading { level, text } => Want::Text(Box::new(styled(doc, base(md_heading_size(level), true), &md_inline(&text)))),
+            MdBlock::Paragraph(text) => Want::Text(Box::new(styled(doc, base(MD_TEXT_SIZE, false), &md_inline(&text)))),
+            MdBlock::List(items) => Want::Text(Box::new(list_data(doc, &items))),
             MdBlock::Code { language, code } => Want::Code(language, code),
         })
         .collect()
@@ -204,6 +297,31 @@ pub(crate) fn settle(doc: &mut Document, before: &Document, touched: &BTreeSet<N
     }
 }
 
+/// In the normalize pass, once layers stopped coming and going (instances synced, empty groups
+/// gone): when a layer came or went, or the variables changed (`revalued`), the links of documents
+/// into the file show broken, or whole again. Only their look changes, never their size.
+pub(crate) fn refresh_links(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>, revalued: bool) {
+    if !revalued && touched.iter().all(|&id| doc.contains(id) == before.contains(id)) {
+        return;
+    }
+    let links = |n: &Node| n.markdown.as_ref().is_some_and(|m| m.contains(NodeId::LINK_PREFIX) || m.contains(MD_VARIABLE_LINK));
+    let texts: Vec<NodeId> = doc.nodes().filter(|n| links(n)).flat_map(|n| n.children.clone()).collect();
+    for c in texts {
+        let Some(td) = doc.node(c).and_then(|n| n.kind.text()) else { continue };
+        let mut runs = td.runs.clone();
+        for r in &mut runs {
+            if let Some(url) = r.style.link.clone().filter(|u| md_target(u).is_some()) {
+                link_look(doc, &url, &mut r.style);
+            }
+        }
+        if runs != td.runs
+            && let Some(td) = doc.node_mut(c).and_then(|n| n.kind.text_mut())
+        {
+            td.runs = runs;
+        }
+    }
+}
+
 /// Document `d`'s layers made what its source asks for; its code blocks go into `blocks`.
 fn build(doc: &mut Document, d: NodeId, blocks: &mut BTreeSet<NodeId>) {
     let Some(n) = doc.node(d) else { return };
@@ -222,7 +340,7 @@ fn build(doc: &mut Document, d: NodeId, blocks: &mut BTreeSet<NodeId>) {
         let pad = n.layout.as_ref().map_or([0.0; 4], |l| l.padding);
         (n.width - pad[1] - pad[3]).max(1.0)
     });
-    let wants = wants(&source);
+    let wants = wants(doc, &source);
     let count = wants.len();
     for (k, want) in wants.into_iter().enumerate() {
         let have = doc.node(d).and_then(|n| n.children.get(k).copied());
