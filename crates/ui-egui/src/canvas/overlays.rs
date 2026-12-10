@@ -269,23 +269,38 @@ fn clip_areas(doc: &Document, c: NodeId, tolerance: f64) -> Option<Vec<ClipArea>
 fn layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, c: NodeId, n: &figcraft_doc::Node, clip: &[ClipArea]) {
     let w = doc.world_transform(c);
     let on_screen = |p: Point| app.to_screen(p.x, p.y);
+    // A line in the frame's coordinates, cut to every clip area.
+    let draw_line = |a: Point, b: Point, col: Color32| {
+        let mut parts = vec![(w * a, w * b)];
+        for area in clip {
+            parts = parts.into_iter().flat_map(|(a, b)| area.segment(a, b)).collect();
+        }
+        for (a, b) in parts {
+            painter.line_segment([on_screen(a), on_screen(b)], stroke(col, 1.0));
+        }
+    };
+    let band_corners = |r: figcraft_geom::Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| Point::new(x, y));
     for g in n.grids.iter().filter(|g| g.visible) {
         let col = doc_c32(painter.ctx(), g.color);
+        let outlined = figcraft_layout::grid_outlined(g);
         for r in figcraft_layout::grid_lines(g, n.width, n.height) {
             if g.kind == figcraft_doc::GridKind::Grid {
-                let mut parts = vec![(w * Point::new(r.x0, r.y0), w * Point::new(r.x1, r.y1))];
-                for area in clip {
-                    parts = parts.into_iter().flat_map(|(a, b)| area.segment(a, b)).collect();
-                }
-                for (a, b) in parts {
-                    painter.line_segment([on_screen(a), on_screen(b)], stroke(col, 1.0));
-                }
+                draw_line(Point::new(r.x0, r.y0), Point::new(r.x1, r.y1), col);
             } else if clip.is_empty() {
-                let (a, b) = (w * Point::new(r.x0, r.y0), w * Point::new(r.x1, r.y1));
-                painter.rect_filled(Rect::from_two_pos(on_screen(a), on_screen(b)), CornerRadius::ZERO, col);
+                let band = Rect::from_two_pos(on_screen(w * Point::new(r.x0, r.y0)), on_screen(w * Point::new(r.x1, r.y1)));
+                if outlined {
+                    // Opaque columns and rows: their edges only, so the artwork stays visible.
+                    painter.rect_stroke(band, CornerRadius::ZERO, stroke(col, 1.0), egui::StrokeKind::Inside);
+                } else {
+                    painter.rect_filled(band, CornerRadius::ZERO, col);
+                }
+            } else if outlined {
+                let c = band_corners(r);
+                for i in 0..4 {
+                    draw_line(c[i], c[(i + 1) % 4], col);
+                }
             } else {
-                let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
-                let mut parts = vec![corners.iter().map(|(x, y)| w * Point::new(*x, *y)).collect::<Vec<_>>()];
+                let mut parts = vec![band_corners(r).iter().map(|p| w * *p).collect::<Vec<_>>()];
                 for area in clip {
                     parts = parts.iter().flat_map(|p| area.polygon(p)).collect();
                 }

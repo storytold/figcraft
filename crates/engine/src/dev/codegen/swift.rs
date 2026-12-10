@@ -1,7 +1,7 @@
 use super::{
-    CodeLang, Color, Ctx, Document, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, drop_shadow,
-    first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, paints_a_box, pattern_notes, radius,
-    stroke_color, visible_fills,
+    CodeLang, Color, Ctx, Document, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, crop_frame,
+    drop_shadow, first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, num6, paints_a_box,
+    pattern_notes, radius, stroke_color, text_paints, tile_scale, visible_fills,
 };
 
 // ------------------------------------------------------------------ SwiftUI
@@ -42,10 +42,22 @@ fn swift_paint(doc: &Document, n: &Node, i: usize, p: &Paint) -> Option<(String,
         }
         PaintKind::Gradient(g) => Some((swift_gradient(g, n.width, n.height, p.opacity), false)),
         PaintKind::Image(img) => {
-            let scale = match img.scale_mode {
-                ImageScaleMode::Fit => ".resizable().scaledToFit()",
-                ImageScaleMode::Tile => ".resizable(resizingMode: .tile)",
-                ImageScaleMode::Fill | ImageScaleMode::Crop => ".resizable().scaledToFill()",
+            // A scaled tiling or a crop is laid out at its own size from the layer's top-left corner.
+            let at_corner = format!(".frame(width: {}, height: {}, alignment: .topLeading)", num(n.width), num(n.height));
+            let scale = match (img.scale_mode, tile_scale(img), crop_frame(img, n.width, n.height)) {
+                // Tiles the box grown by 1 / scale, then shrinks it back with its tiles.
+                (ImageScaleMode::Tile, Some(s), _) => format!(
+                    ".resizable(resizingMode: .tile).frame(width: {}, height: {}).scaleEffect({}, anchor: .topLeading){at_corner}",
+                    num(n.width / s),
+                    num(n.height / s),
+                    num6(s)
+                ),
+                (ImageScaleMode::Crop, _, Some([x, y, w, h])) => {
+                    format!(".resizable().frame(width: {}, height: {}).offset(x: {}, y: {}){at_corner}", num(w), num(h), num(x), num(y))
+                }
+                (ImageScaleMode::Fit, ..) => ".resizable().scaledToFit()".into(),
+                (ImageScaleMode::Tile, ..) => ".resizable(resizingMode: .tile)".into(),
+                (ImageScaleMode::Fill | ImageScaleMode::Crop, ..) => ".resizable().scaledToFill()".into(),
             };
             let opacity = if p.opacity < 1.0 { format!(".opacity({})", num(f64::from(p.opacity))) } else { String::new() };
             Some((format!("Image({}){scale}{opacity}", literal(&image_asset(doc, img).0, false)), true))
@@ -75,6 +87,22 @@ fn swift_shape_fills(doc: &Document, n: &Node, shape: &str) -> Vec<String> {
         mods.push(format!(".clipShape({shape})"));
     }
     mods
+}
+
+/// The modifiers colouring a text layer's glyphs: the bottom fill as its foreground style, and each
+/// fill above it laid over the text as that paint masked by `same` (the same text and font). One
+/// colour stays the `foregroundColor` it always was: `fill`, the bottom one under its variable's name.
+fn swift_text_fills(doc: &Document, n: &Node, fill: Option<&str>, same: &str) -> Vec<String> {
+    let paints = text_paints(n);
+    match paints.as_slice() {
+        [] => Vec::new(),
+        [(_, p)] if matches!(p.kind, PaintKind::Solid { .. }) => fill.map(|c| format!(".foregroundColor({c})")).into_iter().collect(),
+        [(i, bottom), above @ ..] => {
+            let bottom = swift_paint(doc, n, *i, bottom).map(|(c, _)| format!(".foregroundStyle({c})"));
+            let above = above.iter().filter_map(|(i, p)| swift_paint(doc, n, *i, p)).map(|(c, _)| format!(".overlay({c}.mask({same}))"));
+            bottom.into_iter().chain(above).collect()
+        }
+    }
 }
 
 fn swift_weight(w: u16) -> &'static str {
@@ -144,15 +172,14 @@ fn swift_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, extra: &[Str
         NodeKind::Text(t) => {
             let text = ctx.param(n, "characters").map_or_else(|| bound(&["characters"], literal(&t.characters, false)), |p| p.ident.clone());
             out.push_str(&format!("{pad}Text({text})\n"));
-            mods.push(format!(
+            let font = format!(
                 ".font(.custom({}, size: {}).weight({}))",
                 bound(&["fontFamily"], literal(&t.style.font_family, false)),
                 bound(&["fontSize"], num(t.style.font_size)),
                 swift_weight(t.style.weight())
-            ));
-            if let Some(c) = &fill {
-                mods.push(format!(".foregroundColor({c})"));
-            }
+            );
+            mods.push(font.clone());
+            mods.extend(swift_text_fills(doc, n, fill.as_deref(), &format!("Text({text}){font}")));
         }
         NodeKind::Ellipse { .. } => {
             out.push_str(&format!("{pad}Ellipse()\n"));

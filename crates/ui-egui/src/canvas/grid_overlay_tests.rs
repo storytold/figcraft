@@ -291,6 +291,35 @@ fn rows_cut_by_a_circle_split_into_parts_that_each_fill_and_together_cover_it() 
 }
 
 #[test]
+fn opaque_columns_cut_by_rounded_corners_stay_outlines_inside_the_outline() {
+    let mut s = Session::new();
+    let outer = frame_at(&mut s, None, 0, 0);
+    s.execute("node.set", &json!({"id": outer, "props": {"cornerRadius": 50}})).unwrap();
+    let inner = frame_at(&mut s, Some(outer), 0, 0);
+    let (mut app, ctx) = app(s);
+    let shapes = |app: &FigApp| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            overlays(app, &ui.ctx().layer_painter(LayerId::background()), &Tokens::light());
+        });
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>()
+    };
+    let before = shapes(&app);
+    let opaque = json!({"kind": "columns", "count": 2, "gutter": 20, "color": {"r": 0.0, "g": 1.0, "b": 0.0, "a": 1.0}});
+    app.session.execute("grid.add", &json!({"ids": [inner], "grid": opaque})).unwrap();
+    let new: Vec<Shape> = shapes(&app).into_iter().filter(|s| !before.contains(s)).collect();
+    assert!(!new.is_empty(), "the columns show");
+    assert!(new.iter().all(|s| matches!(s, Shape::LineSegment { .. })), "edges only, no fill: {new:?}");
+    let (centre, edge) = (app.to_screen(50.0, 50.0), app.to_screen(100.0, 50.0));
+    let radius = (edge - centre).length();
+    for s in &new {
+        if let Shape::LineSegment { points, .. } = s {
+            assert!(points.iter().all(|p| (*p - centre).length() <= radius + 0.5), "{points:?} is outside the rounded corner");
+        }
+    }
+}
+
+#[test]
 fn a_line_along_a_strip_boundary_comes_back_once() {
     use figcraft_geom::Point;
     // A circle's outline has a vertex at its middle height, where two strips meet.

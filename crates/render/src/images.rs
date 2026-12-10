@@ -151,6 +151,7 @@ pub(crate) fn cached_sides(hash: &str) -> Vec<u32> {
 pub(crate) fn clear_caches() {
     *cache().lock().unwrap() = PixmapCache::default();
     *padded_cache().lock().unwrap() = PixmapCache::default();
+    *unadjusted_cache().lock().unwrap() = Unadjusted::default();
     opaque_cache().lock().unwrap().clear();
 }
 
@@ -466,6 +467,19 @@ pub fn is_video(hash: &str, data: Option<&ImageData>) -> bool {
     v
 }
 
+/// Whether image `hash` can show other pixels than its first frame: a video, or a GIF (which can
+/// animate). `true` while its first bytes can't be read. Only those bytes are read.
+pub(crate) fn may_move(hash: &str, data: Option<&ImageData>) -> bool {
+    let Some(d) = data else { return true };
+    if is_video(hash, data) {
+        return true;
+    }
+    let mut head = Head(Vec::with_capacity(HEAD_BYTES));
+    let read = d.stream_to(&mut head);
+    let whole = head.0.len() == HEAD_BYTES || matches!(read, Ok(true));
+    !whole || head.0.starts_with(b"GIF8")
+}
+
 fn profile_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     static C: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
@@ -591,6 +605,22 @@ fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profil
         cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, p.clone(), from);
         return Some(p);
     }
+    // Each step of an adjustment being dragged is a new set of filters, and decoding the image
+    // again at every step lagged (#3330): the image is decoded once and kept unadjusted, and each
+    // step adjusts a copy of it, then averages it down, exactly as decoding it would.
+    if !filters.is_identity()
+        && let Some((base, srgb)) = unadjusted(hash, data, profile)
+    {
+        let _adjusting = OneAtATime::begin(adjusting(), &key);
+        if let Some(p) = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_for(&key, from) {
+            return Some(p);
+        }
+        let mut p = Pixmap::clone(&base);
+        image_stats::time(Step::Finish, || finish(&mut p, filters, if srgb { profile } else { ColorProfile::Srgb }));
+        let p = Arc::new(image_stats::time(Step::Shrink, || shrink(p, max_side))?);
+        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, p.clone(), MAX_CACHED_BYTES);
+        return Some(p);
+    }
     let bytes = data?.bytes()?;
     let (mut p, srgb) = image_stats::time(Step::Decode, || decode_within(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES))?;
     image_stats::decoded(hash);
@@ -601,6 +631,117 @@ fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profil
     let p = Arc::new(image_stats::time(Step::Shrink, || shrink(p, max_side))?);
     cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, p.clone(), MAX_CACHED_BYTES);
     Some(p)
+}
+
+/// The most bytes of pixels the unadjusted decodes ([`unadjusted`]) take together: an image whose
+/// decode takes more is decoded again for each set of filters instead.
+const MAX_UNADJUSTED_BYTES: u64 = 256 << 20;
+
+/// Images decoded in full before their adjustments and colour conversion, and whether each one's
+/// sRGB → profile conversion is still to do (see [`decode_in`]), kept for the same entries.
+#[derive(Default)]
+struct Unadjusted {
+    pixmaps: PixmapCache,
+    srgb: HashMap<Key, bool>,
+}
+
+fn unadjusted_cache() -> &'static Mutex<Unadjusted> {
+    static C: OnceLock<Mutex<Unadjusted>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(Unadjusted::default()))
+}
+
+/// Image `hash` decoded in full in `profile` but not adjusted yet, and whether its sRGB →
+/// `profile` conversion is still to do: decoded once, by one thread while others wait for it, then
+/// cached. `None` when its decode would take more than [`MAX_UNADJUSTED_BYTES`].
+fn unadjusted(hash: &str, data: Option<&ImageData>, profile: ColorProfile) -> Option<(Arc<Pixmap>, bool)> {
+    let d = data?;
+    let (w, h) = thumbnail_size(d.width, d.height, MAX_SIDE)?;
+    if u64::from(w) * u64::from(h) * 4 > MAX_UNADJUSTED_BYTES {
+        return None;
+    }
+    let key = (hash.to_string(), fkey(&ImageFilters::default()), profile, MAX_SIDE);
+    let cached = || {
+        let mut c = unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let srgb = c.srgb.get(&key).copied()?;
+        c.pixmaps.get(&key).map(|p| (p, srgb))
+    };
+    if let Some(found) = cached() {
+        return Some(found);
+    }
+    let _decoding = OneAtATime::begin(decoding(), &key);
+    if let Some(found) = cached() {
+        return Some(found);
+    }
+    let bytes = d.bytes()?;
+    let (p, srgb) = image_stats::time(Step::Decode, || apart(|| decode_within(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES)))??;
+    image_stats::decoded(hash);
+    let p = Arc::new(p);
+    let mut c = unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Unadjusted { pixmaps, srgb: conversions } = &mut *c;
+    pixmaps.insert(key.clone(), p.clone(), MAX_UNADJUSTED_BYTES);
+    conversions.insert(key, srgb);
+    conversions.retain(|k, _| pixmaps.map.contains_key(k));
+    Some((p, srgb))
+}
+
+/// `f` on a thread of its own (`None` when it can't start or `f` panics). A decode may run rayon
+/// jobs, and a band of a render waiting on rayon jobs runs other bands' work meanwhile, which
+/// could wait for this very decode ([`OneAtATime`]). Rayon's own pool, which the thread started
+/// here waits on, never asks for an image.
+fn apart<T: Send>(f: impl FnOnce() -> T + Send) -> Option<T> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::scope(|s| match std::thread::Builder::new().name("figcraft-decode".into()).spawn_scoped(s, f) {
+            Ok(t) => t.join().ok(),
+            Err(e) => {
+                log::warn!("image decode: a thread didn't start: {e}");
+                None
+            }
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Some(f())
+    }
+}
+
+/// The unadjusted decodes being made ([`unadjusted`]).
+fn decoding() -> &'static Mutex<HashSet<Key>> {
+    static D: OnceLock<Mutex<HashSet<Key>>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// The adjusted copies being made from an unadjusted decode ([`get_from`]).
+fn adjusting() -> &'static Mutex<HashSet<Key>> {
+    static A: OnceLock<Mutex<HashSet<Key>>> = OnceLock::new();
+    A.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Work on a key that one thread does at a time, while this lives: the bands of a render that
+/// draw the same image ask for it at once, and the others wait for this one's result instead of
+/// each doing it too. Whoever holds a key waits for no other and runs no rayon jobs on its own
+/// thread (adjusting uses threads of its own, decoding goes [`apart`]), so waiting can't close a
+/// circle.
+struct OneAtATime(&'static Mutex<HashSet<Key>>, Key);
+
+impl OneAtATime {
+    /// Wait while another thread works on `key` in `busy`, then mark it as this one's.
+    fn begin(busy: &'static Mutex<HashSet<Key>>, key: &Key) -> Self {
+        loop {
+            if busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone()) {
+                return Self(busy, key.clone());
+            }
+            // The browser draws on one thread: nothing else holds a key there.
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for OneAtATime {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.1);
+    }
 }
 
 /// The size to place `pm`, image `data` or a copy of it, as: the size `data` records when `pm` is
@@ -848,12 +989,48 @@ fn exposure_curve(x: f64, gain: f64) -> f64 {
     u / (1.0 + u.powf(k)).powf(1.0 / k)
 }
 
+/// Exposure `e` (-1–1)'s gain: 2^(2e).
+fn exposure_gain(e: f32) -> f64 {
+    2f64.powf(f64::from(e.clamp(-1.0, 1.0)) * 2.0)
+}
+
 /// Exposure `e` (-1–1) on an sRGB colour (0–1 channels), as the reference tool's renders measure
 /// it: each cube-rooted OKLab cone response (equal for grey, so grey stays grey) through
-/// [`exposure_curve`] at a gain of 2^(2e); brightened colours fade towards white.
-fn exposed(rgb: [f32; 3], e: f32) -> [f32; 3] {
-    let gain = 2f64.powf(f64::from(e.clamp(-1.0, 1.0)) * 2.0);
+/// [`exposure_curve`] at a gain of 2^(2e); brightened colours fade towards white. Computed in
+/// full: [`apply_filters`] reads the curve from samples of it ([`ExposureCurve`]).
+#[cfg(test)]
+pub(crate) fn exposed(rgb: [f32; 3], e: f32) -> [f32; 3] {
+    let gain = exposure_gain(e);
     figcraft_color::srgb_from_oklab_cones(figcraft_color::oklab_cones(rgb).map(|c| exposure_curve(c, gain)))
+}
+
+/// The steps [`ExposureCurve`] samples exposure's curve in, from 0 to 1.
+const EXPOSURE_STEPS: usize = 4096;
+
+/// Exposure's curve at one gain ([`exposure_curve`]), sampled in [`EXPOSURE_STEPS`] steps and read
+/// between them in a straight line: the curve costs four powers a channel, and a slider being
+/// dragged adjusts a copy of a megapixel or more at each step. The curve is smooth and ends in a
+/// straight line at white, so the samples stay far within one level of 8-bit colour of it.
+struct ExposureCurve(Vec<f64>);
+
+impl ExposureCurve {
+    fn new(e: f32) -> Self {
+        let gain = exposure_gain(e);
+        Self((0..=EXPOSURE_STEPS).map(|i| exposure_curve(i as f64 / EXPOSURE_STEPS as f64, gain)).collect())
+    }
+
+    /// The curve at `x` (clamped to 0–1, as the curve clamps it).
+    fn at(&self, x: f64) -> f64 {
+        let t = x.clamp(0.0, 1.0) * EXPOSURE_STEPS as f64;
+        let i = (t as usize).min(EXPOSURE_STEPS - 1);
+        let (a, b) = (self.0.get(i).copied().unwrap_or(0.0), self.0.get(i + 1).copied().unwrap_or(1.0));
+        a + (b - a) * (t - i as f64)
+    }
+
+    /// Exposure on an sRGB colour (0–1 channels), as [`exposed`] computes it.
+    fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
+        figcraft_color::srgb_from_oklab_cones(figcraft_color::oklab_cones(rgb).map(|c| self.at(c)))
+    }
 }
 
 /// Image adjustments (exposure, and approximations of contrast, saturation, temperature, tint,
@@ -862,35 +1039,41 @@ fn exposed(rgb: [f32; 3], e: f32) -> [f32; 3] {
 /// Each pixel's result depends on its own value alone, and an image repeats its colours (flat
 /// areas, UI art, screenshots), while exposure costs a few dozen powers per pixel: so a larger
 /// image looks each pixel up in a table of the colours it has met first ([`MEMO_SLOTS`] of
-/// them, by a hash of the premultiplied pixel), and computes only the ones it hasn't. The
-/// results are the same either way.
+/// them, by a hash of the premultiplied pixel), and computes only the ones it hasn't. A photo
+/// meets few colours twice: on desktop a large image is adjusted in parallel runs of
+/// [`PIXELS_PER_JOB`] pixels or more, each with its own table. The results are the same either way.
+/// The runs are threads of their own, not rayon jobs: a band of a canvas render adjusts them while
+/// other bands wait for its copy ([`OneAtATime`]), and waiting on rayon jobs runs other bands' work
+/// meanwhile, which could wait for this copy in turn.
 pub fn apply_filters(p: &mut Pixmap, f: &ImageFilters) {
     let adjust = Adjust::new(f);
     let pixels = p.data_mut().as_chunks_mut::<4>().0;
-    if pixels.len() < MEMO_MIN_PIXELS {
-        for px in pixels {
-            if let Some(rgb) = adjust.pixel(*px) {
-                px[..3].copy_from_slice(&rgb);
-            }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let jobs = std::thread::available_parallelism().map_or(1, usize::from).min(pixels.len() / PIXELS_PER_JOB);
+        if jobs > 1 {
+            // The runs left: each thread, this one too, takes the next until none is left, so
+            // threads that can't start leave theirs to the others.
+            let parts = Mutex::new(pixels.chunks_mut(PIXELS_PER_JOB).collect::<Vec<_>>());
+            let next = || parts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
+            let work = || {
+                while let Some(part) = next() {
+                    adjust.run(part);
+                }
+            };
+            std::thread::scope(|s| {
+                for _ in 1..jobs {
+                    if let Err(e) = std::thread::Builder::new().name("figcraft-adjust".into()).spawn_scoped(s, work) {
+                        log::warn!("image adjustments: a thread didn't start: {e}");
+                        break;
+                    }
+                }
+                work();
+            });
+            return;
         }
-        return;
     }
-    // Each slot holds a pixel (32 bits) and its result (24 bits); `EMPTY` can't be one.
-    const EMPTY: u64 = u64::MAX;
-    let mut memo = vec![EMPTY; MEMO_SLOTS];
-    for px in pixels {
-        let key = u32::from_le_bytes(*px);
-        let slot = (key.wrapping_mul(0x9E37_79B1) >> (32 - MEMO_BITS)) as usize;
-        let Some(entry) = memo.get_mut(slot) else { continue };
-        if *entry != EMPTY && (*entry >> 24) as u32 == key {
-            px[..3].copy_from_slice(&entry.to_le_bytes()[..3]);
-            continue;
-        }
-        if let Some(rgb) = adjust.pixel(*px) {
-            *entry = u64::from(key) << 24 | u64::from(rgb[0]) | u64::from(rgb[1]) << 8 | u64::from(rgb[2]) << 16;
-            px[..3].copy_from_slice(&rgb);
-        }
-    }
+    adjust.run(pixels);
 }
 
 /// `p` adjusted pixel by pixel, without [`apply_filters`]'s table.
@@ -911,10 +1094,15 @@ const MEMO_BITS: u32 = 16;
 const MEMO_SLOTS: usize = 1 << MEMO_BITS;
 /// Images with fewer pixels than this are adjusted without the table (setting it up costs more).
 const MEMO_MIN_PIXELS: usize = 1 << 16;
+/// The pixels each parallel job of [`apply_filters`] adjusts: as few as still fill a table, so
+/// the copy the canvas shows (a megapixel or two) keeps every core busy.
+#[cfg(not(target_arch = "wasm32"))]
+const PIXELS_PER_JOB: usize = MEMO_MIN_PIXELS;
 
 /// [`apply_filters`]'s adjustments, worked out for one set of filters.
 struct Adjust {
-    exposure: f32,
+    /// `None` without exposure.
+    exposure: Option<ExposureCurve>,
     contrast: f32,
     sat: f32,
     temp: f32,
@@ -926,13 +1114,41 @@ struct Adjust {
 impl Adjust {
     fn new(f: &ImageFilters) -> Self {
         Self {
-            exposure: f.exposure,
+            exposure: (f.exposure != 0.0).then(|| ExposureCurve::new(f.exposure)),
             contrast: 1.0 + f.contrast.clamp(-1.0, 1.0),
             sat: 1.0 + f.saturation.clamp(-1.0, 1.0),
             temp: f.temperature.clamp(-1.0, 1.0) * 0.15,
             tint: f.tint.clamp(-1.0, 1.0) * 0.15,
             hi: f.highlights.clamp(-1.0, 1.0) * 0.3,
             sh: f.shadows.clamp(-1.0, 1.0) * 0.3,
+        }
+    }
+
+    /// Adjust `pixels` in place, through the table of colours met when there are enough of them.
+    fn run(&self, pixels: &mut [[u8; 4]]) {
+        if pixels.len() < MEMO_MIN_PIXELS {
+            for px in pixels {
+                if let Some(rgb) = self.pixel(*px) {
+                    px[..3].copy_from_slice(&rgb);
+                }
+            }
+            return;
+        }
+        // Each slot holds a pixel (32 bits) and its result (24 bits); `EMPTY` can't be one.
+        const EMPTY: u64 = u64::MAX;
+        let mut memo = vec![EMPTY; MEMO_SLOTS];
+        for px in pixels {
+            let key = u32::from_le_bytes(*px);
+            let slot = (key.wrapping_mul(0x9E37_79B1) >> (32 - MEMO_BITS)) as usize;
+            let Some(entry) = memo.get_mut(slot) else { continue };
+            if *entry != EMPTY && (*entry >> 24) as u32 == key {
+                px[..3].copy_from_slice(&entry.to_le_bytes()[..3]);
+                continue;
+            }
+            if let Some(rgb) = self.pixel(*px) {
+                *entry = u64::from(key) << 24 | u64::from(rgb[0]) | u64::from(rgb[1]) << 8 | u64::from(rgb[2]) << 16;
+                px[..3].copy_from_slice(&rgb);
+            }
         }
     }
 
@@ -945,8 +1161,8 @@ impl Adjust {
         }
         let un = |i: usize| f32::from(px[i]) / 255.0 / a;
         let (mut r, mut g, mut b) = (un(0), un(1), un(2));
-        if self.exposure != 0.0 {
-            [r, g, b] = exposed([r, g, b], self.exposure);
+        if let Some(curve) = &self.exposure {
+            [r, g, b] = curve.apply([r, g, b]);
         }
         r = (r - 0.5) * self.contrast + 0.5;
         g = (g - 0.5) * self.contrast + 0.5;

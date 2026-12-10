@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.interaction.add",
             "Add interaction",
-            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}|afterVideoEnds|videoTime {secs} (both on a layer with a video fill; each time round when it loops)}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}|video {dest (a layer with a video fill), op playPause|play|pause|muteUnmute|mute|unmute|skipForward|skipBackward|skipTo, secs? (how far a skip goes, or where skipTo goes; 0–86400)} (mute is state only: FigCraft plays videos without sound), dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run, up to 600000)} — or {id, dest} for a click-navigate. Returns {index}",
+            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}|keyRelease {key (as keyPress; fires as it comes back up)}|afterVideoEnds|videoTime {secs} (both on a layer with a video fill; each time round when it loops)}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}|video {dest (a layer with a video fill), op playPause|play|pause|muteUnmute|mute|unmute|skipForward|skipBackward|skipTo, secs? (how far a skip goes, or where skipTo goes; 0–86400)} (mute is state only: FigCraft plays videos without sound), dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run; keyPress: how long the key must be held before it fires, a release sooner cancels it; keyRelease: fires only when the key was held at least this long; up to 600000)} — or {id, dest} for a click-navigate. Returns {index}",
             true,
             add
         ),
@@ -421,7 +421,8 @@ fn duration(p: &Value) -> Option<u32> {
     num(p, "durationMs").or_else(|| num(p, "duration_ms")).map(|d| d.clamp(0.0, 60_000.0) as u32)
 }
 
-/// The delay of a mouse enter, leave, down or up trigger (`delayMs`), capped.
+/// The delay of a mouse enter, leave, down or up trigger, or the hold time of a key/gamepad press
+/// or release (`delayMs`), capped.
 fn delay(cmd: &str, p: &Value) -> Result<Option<u32>> {
     match get(p, "delayMs").or_else(|| get(p, "delay_ms")) {
         None | Some(Value::Null) => Ok(None),
@@ -432,10 +433,10 @@ fn delay(cmd: &str, p: &Value) -> Result<Option<u32>> {
     }
 }
 
-/// A delay only where it applies (mouse enter, leave, down and up), and a manual offset only on a
-/// manual overlay, within what the player places.
+/// A delay only where it applies (mouse enter, leave, down and up; a hold on key/gamepad press and
+/// release), and a manual offset only on a manual overlay, within what the player places.
 fn settle(it: &mut Interaction) {
-    if it.delay_secs() == 0.0 {
+    if it.delay_secs() == 0.0 && it.hold_secs() == 0.0 {
         it.delay_ms = 0;
     }
     it.delay_ms = it.delay_ms.min(MAX_DELAY_MS);
@@ -618,6 +619,31 @@ mod tests {
         assert_eq!(s.doc().unwrap().node(a).unwrap().interactions.len(), 1);
         assert!(s.undo().unwrap());
         assert_eq!(s.doc().unwrap().node(a).unwrap().interactions.len(), 2);
+    }
+
+    #[test]
+    fn key_triggers_keep_a_hold_time_and_reject_a_bad_one() {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0);
+        let b = frame(&mut s, 200.0);
+        let release = json!({"type": "keyRelease", "key": "Gamepad A"});
+        s.execute("proto.interaction.add", &json!({"id": a, "trigger": release, "dest": b, "delayMs": 500})).unwrap();
+        let it = s.doc().unwrap().node(a).unwrap().interactions[0].clone();
+        assert_eq!(it.trigger, Trigger::KeyRelease { key: "Gamepad A".into() });
+        assert!(it.hold_secs() > 0.0, "a release keeps its hold time: {it:?}");
+        assert!(figcraft_doc::proto::uses_gamepad(s.doc().unwrap()), "a controller button's release polls controllers too");
+        // Turned into a press, it keeps it; past the cap it is capped.
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "trigger": {"type": "keyPress", "key": "A"}, "delayMs": 1e12})).unwrap();
+        let it = s.doc().unwrap().node(a).unwrap().interactions[0].clone();
+        assert_eq!(it.delay_ms, MAX_DELAY_MS);
+        // Negative, not a number or not finite: refused, and the interaction stays as it was.
+        for bad in [json!(-1), json!("soon"), json!(-0.5)] {
+            assert!(s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "delayMs": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0], it);
+        // A click has no hold: the time goes with the key trigger.
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "trigger": {"type": "onClick"}})).unwrap();
+        assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0].delay_ms, 0);
     }
 
     #[test]

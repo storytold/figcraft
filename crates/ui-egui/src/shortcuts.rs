@@ -400,6 +400,12 @@ pub(crate) fn take_field_save_cancellation(ctx: &Context, editor: egui::Id) -> b
     })
 }
 
+/// Whether a rejected field save waits for `editor` to drop its draft, left for it to take.
+pub(crate) fn field_save_cancelled(ctx: &Context, editor: egui::Id) -> bool {
+    let cancelled = field_save_cancellation(ctx, editor);
+    ctx.data(|d| d.get_temp::<bool>(cancelled).unwrap_or(false))
+}
+
 /// A shared custom field calls this after its TextEdit has consumed the current events, before
 /// its existing lost-focus commit branch. Only the original editor can consume the request.
 pub(crate) fn release_field_for_save(response: &egui::Response) {
@@ -532,6 +538,12 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     }
     // Enter or Escape finishes crop mode (the crop is already applied).
     if matches!(key, Key::Enter | Key::Escape) && m.is_none() && app.ui.crop.take().is_some() {
+        return true;
+    }
+    // So does Enter for the crop handles of a Crop image open in the colour picker (Escape closed
+    // the picker above), unless one of its dropdowns takes this Enter (#3347).
+    if key == Key::Enter && m.is_none() && !egui::Popup::is_any_open(ctx) && crate::handles::picker_cropping(app) {
+        crate::colorpicker::close(app);
         return true;
     }
     // A gradient open in the colour picker: Delete removes its selected stop.

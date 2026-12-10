@@ -7,12 +7,19 @@
 //! overflow scrolls, scrolls inside a box the size of what the player shows of it.
 //! Mouse enter and mouse leave follow their link when the pointer enters or leaves the hotspot;
 //! while hovering shows its screen over the current one until the pointer leaves the hotspot's
-//! place, without a history entry.
+//! place, without a history entry. On drag follows its link once a press on its layer moves past a
+//! few pixels (the way its transition goes, if it has one); while pressing shows its screen until
+//! the press ends, as while hovering does, mouse, touch or pen alike. A trigger whose actions set
+//! variables, set a variable mode or branch on a condition runs them in the page's script, its
+//! links included.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use figcraft_doc::proto::{Action, Device, Direction, Easing, Interaction, Overflow, ScrollPosition, Transition, Trigger};
+use figcraft_doc::proto::{
+    Action, Device, Direction, Easing, Expr, Interaction, MAX_ACTION_DEPTH, MAX_EXPR_DEPTH, Overflow, ScrollPosition, Transition, Trigger,
+};
+use figcraft_doc::{VariableType, VariableValue};
 use figcraft_geom::Rect;
 
 use super::export::export_bytes_with;
@@ -69,52 +76,169 @@ const MAX_SIDE: f64 = 8192.0;
 /// the section's first (the link's own screen). A hover screen counts as shown, as in the player.
 const NAV_SCRIPT: &str = concat!(
     "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body;",
-    "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h?h.s:under();",
+    "const under=()=>document.querySelector('.s:target')||document.querySelector('.start'),shown=()=>h&&h.s||under();",
     "const last={},seen=t=>{const s=t?.dataset?.g;if(s)for(const d of s.split(' '))last[d]=t.id};",
     "let h=null,inside=[],st=history.state||{i:0},cur=shown(),end,tm=[],g=0,on,q=0;seen(cur);",
     "const stop=()=>{tm.forEach(clearTimeout);tm=[];g++;on=null};",
-    "const fire=a=>{if(h)unhover();if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}",
+    "const fire=a=>{if(h&&h.s)unhover();if(a.dataset.run){q=1;if(!run(+a.dataset.run))q=0;return}if(!a.target){q=a.href.startsWith('javascript:')&&!!history.state;return a.click()}",
     "const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};",
     "const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});on=location.hash;const s=under(),k=g;",
     "s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;",
     "const w=()=>{if(k!==g||under()!==s)return;const r=at-performance.now();if(r>0)tm.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};",
     "tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};",
-    "const go=(t,nt,m)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else{stop();history.back()}}",
-    "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&t==='#'+under().id)unhover();",
+    "const go=(t,nt,m)=>{if(t==='back'){if(h&&h.s)unhover();else if(!history.state)return;else{stop();history.back()}}",
+    "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&h.s&&t==='#'+under().id)unhover();",
     "else if(t!==location.hash){inside=[];location.hash=t;history.replaceState({i:st.i+1,t:m.t,r:m.r},'');arm()}else return}",
     // Without a click a browser may block the new tab as a pop-up: then the link opens here.
     "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else location.href=t}return 1};",
-    "const act=(a,k)=>{const d=a.dataset;return d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']})};",
+    "const act=(a,k)=>{const d=a.dataset;return d[k+'Run']?run(+d[k+'Run']):d[k]&&go(d[k],k+'Blank'in d,{t:d[k+'T'],r:d[k+'R'],g:d[k+'G']})};",
     // Back is the only `javascript:` link.
-    "document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;",
+    // A press that moved, or that showed a screen while it lasted, is no click (`nc`): only the
+    // viewer's own click is dropped, never one the script makes (a delay's link).
+    "document.addEventListener('click',e=>{if(nc&&e.isTrusted){nc=0;e.preventDefault();return}const a=e.target.closest('a');if(!a||a.target)return;const d=a.dataset;if(d.run||d.downRun||d.upRun){e.preventDefault();press(d,e);return}",
     "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();go(back?'back':a.hash,0,a.dataset)}});",
-    "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
+    // Only the pointer leaving puts a hover's variables back: a screen change ends the hover and
+    // keeps them, as the player does.
+    "const unhover=left=>{if(h){const a=h.a;if(h.v&&left)rs(h.v);if(h.s){h.s.classList.remove('hov');b.classList.remove('h')}h=null;inside=[];",
     "return left&&act(a,'leave')}};",
     // A hotspot counts only where it shows: inside the box its screen scrolls in, if it has one.
     "const clip=(r,v)=>({left:Math.max(r.left,v.left),top:Math.max(r.top,v.top),right:Math.min(r.right,v.right),bottom:Math.min(r.bottom,v.bottom)});",
-    "let px,py;const track=(x,y)=>{if(end)return;px=x;py=y;if(h&&!(x>=h.r.left&&x<h.r.right&&y>=h.r.top&&y<h.r.bottom)&&unhover(1))return;",
-    "const sh=shown(),v=(sh.querySelector('.v')||sh).getBoundingClientRect();",
-    "const hits=x==null?[]:[...sh.querySelectorAll('a:not([data-after])')].filter(a=>{const r=clip(a.getBoundingClientRect(),v);",
-    "return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom}).reverse();",
+    // The hotspots of screen `sh` (scrolling in box `v`) under a point, top-most first.
+    "const at=(x,y,sh=shown(),v=(sh.querySelector('.v')||sh).getBoundingClientRect())=>x==null?[]:[...sh.querySelectorAll('a:not([data-after])')]",
+    ".filter(a=>{const r=clip(a.getBoundingClientRect(),v);return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom}).reverse();",
+    // While pressing holds its screen wherever the pointer goes.
+    "let px,py;const track=(x,y)=>{if(end)return;px=x;py=y;if(h&&h.p)return;if(h&&!(x>=h.r.left&&x<h.r.right&&y>=h.r.top&&y<h.r.bottom)&&unhover(1))return;",
+    "const sh=shown(),v=(sh.querySelector('.v')||sh).getBoundingClientRect(),hits=at(x,y,sh,v);",
     "const left=inside.filter(a=>!hits.includes(a)),entered=hits.filter(a=>!inside.includes(a));inside=hits;",
     "for(const a of left)if(act(a,'leave'))return;for(const a of entered)if(act(a,'enter'))return;",
     // A hover to a section shows the screen shown last in it; the screen it shows counts as shown.
-    "const top=hits.find(a=>a.dataset.hover),d=top&&top.dataset,to=d&&(d.hoverG&&last[d.hoverG]?'#'+last[d.hoverG]:d.hover);",
-    "const s=to&&!h&&entered.includes(top)&&to!=='#'+under().id&&document.querySelector(to);",
-    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}};",
+    // A hover that runs actions (`data-hover-run`) shows the screen of the first screen link it
+    // takes, and its variables go back when it ends. One that changes variables without showing
+    // a screen is a hover too (no `s`): they stay changed until the pointer leaves its place.
+    "const top=hits.find(a=>a.dataset.hover||a.dataset.hoverRun);let d=top&&!h&&entered.includes(top)&&top.dataset,sv=null;",
+    "if(d&&d.hoverRun){sv=snap();const o=run(+d.hoverRun,1);d=o?{hover:o.go,hoverG:o.g}:{}}",
+    "const to=d&&d.hover&&(d.hoverG&&last[d.hoverG]?'#'+last[d.hoverG]:d.hover);",
+    "const s=to&&to!=='#'+under().id&&document.querySelector(to);",
+    "if(s){h={a:top,r:clip(top.getBoundingClientRect(),v),s,v:sv};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}",
+    "else if(sv&&rd)h={a:top,r:clip(top.getBoundingClientRect(),v),s:null,v:sv};else if(sv)rs(sv)};",
     "document.addEventListener('pointermove',e=>{if(e.pointerType!=='touch')track(e.clientX,e.clientY)});",
     // Scrolling moves hotspots under a pointer that stays still.
     "document.addEventListener('scroll',()=>{if(px!=null)track(px,py)},true);",
     "document.documentElement.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')track()});",
-    "addEventListener('hashchange',()=>{const f=h?h.s:cur;unhover();inside=[];",
+    // A press under way drags none of the hotspots of the screen it began on once that is gone.
+    "addEventListener('hashchange',()=>{if(pt)pt.d=[];const f=h&&h.s||cur;unhover();inside=[];",
     "const n=history.state||{i:0},t=shown(),k=q?null:n.i>st.i?n.t:n.i<st.i?st.r:null;q=0;st=n;cur=t;seen(t);if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k);",
     "if(location.hash!==on)arm()});",
+    // A press with the mouse's main button, a finger or a pen (`pt`: its pointer, where it went
+    // down, the on drag hotspots under it). Once it moves more than 6 px it is a drag: the first
+    // of those whose transition goes the drag's way (`data-drag-d`: mostly left, right, up or
+    // down; none: any way) follows its `data-drag` link, as the player's on drag does. The
+    // top-most while pressing hotspot under it shows its `data-press` screen as a hover screen
+    // (`p`), whatever the pointer does, until the press ends; then the screen it came from shows
+    // again with the variables as they were. While it shows, the page holds the pointer
+    // (`setPointerCapture`), so its release reaches the page even outside the window, and losing
+    // the pointer ends the press; only such a press is held, as the click after it is dropped
+    // anyway and other presses keep their click's target. A press also ends when the window loses
+    // the focus, or when the mouse comes back with its button already up.
+    // A finger on an on drag hotspot doesn't scroll the page the way a drag there goes (another
+    // way it still scrolls, and the press ends with it), and a link or image under the press
+    // isn't dragged out of it.
+    "let pt=null,nc=0;const way=(w,x,y)=>!w||(w==='l'?x<0&&-x>=Math.abs(y):w==='r'?x>0&&x>=Math.abs(y):w==='t'?y<0&&-y>=Math.abs(x):y>0&&y>=Math.abs(x));",
+    "document.addEventListener('pointerdown',e=>{if(e.button)return;if(pt){if(pt.id!==e.pointerId)return;lift(pt)}nc=0;const hs=end?[]:at(e.clientX,e.clientY);",
+    "pt={id:e.pointerId,x:e.clientX,y:e.clientY,d:hs.filter(a=>a.dataset.drag||a.dataset.dragRun)};const a=!h&&hs.find(a=>a.dataset.press||a.dataset.pressRun);if(!a)return;",
+    "let d=a.dataset,sv=null;if(d.pressRun){sv=snap();const o=run(+d.pressRun,1);d=o?{press:o.go,pressG:o.g}:{}}",
+    "const to=d.press&&(d.pressG&&last[d.pressG]?'#'+last[d.pressG]:d.press),s=to&&to!=='#'+under().id&&document.querySelector(to);",
+    "if(s){h={a,p:1,s,v:sv};seen(s);s.classList.add('hov');b.classList.add('h');inside=[]}else if(sv&&rd)h={a,p:1,s:null,v:sv};else if(sv)rs(sv);",
+    "if(h&&h.p)try{document.documentElement.setPointerCapture(e.pointerId)}catch(x){}});",
+    "document.addEventListener('pointermove',e=>{if(!pt||e.pointerId!==pt.id)return;if(e.pointerType==='mouse'&&!(e.buttons&1))return lift(e);if(pt.m)return;",
+    "const x=e.clientX-pt.x,y=e.clientY-pt.y;if(Math.hypot(x,y)<=6)return;pt.m=nc=1;const a=!end&&pt.d.find(a=>way(a.dataset.dragD,x,y));if(a)act(a,'drag')});",
+    "const lift=e=>{if(!pt||e.id!==pt.id&&e.pointerId!==pt.id)return;pt=null;if(h&&h.p){const v=h.v;unhover();if(v)rs(v);nc=1}if(nc)setTimeout(()=>nc=0,0)};",
+    "document.addEventListener('pointerup',lift);document.addEventListener('pointercancel',lift);addEventListener('blur',()=>{if(pt)lift(pt)});",
+    "document.documentElement.addEventListener('lostpointercapture',lift);",
+    "document.addEventListener('touchmove',e=>{const t=e.touches[0];if(!pt||!t)return;const x=t.clientX-pt.x,y=t.clientY-pt.y;",
+    "if(h&&h.p||pt.d.some(a=>way(a.dataset.dragD,x,y)))e.preventDefault()},{passive:false});",
+    "document.addEventListener('dragstart',e=>{if(pt)e.preventDefault()});document.addEventListener('contextmenu',e=>{if(h&&h.p)e.preventDefault()});",
     "addEventListener('pagehide',stop);addEventListener('pageshow',e=>{if(e.persisted){q=0;arm()}});arm();",
     "function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');",
     "const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);",
     "b.offsetWidth;b.classList.remove('from');",
     "const s=parseFloat(getComputedStyle(t.querySelector('.m')).transitionDuration)||0,w=setTimeout(end=()=>{clearTimeout(w);end=null;f.style.removeProperty('--clip');f.classList.remove('out');t.classList.remove('in');b.classList.remove(c)},s*1000+50)}"
 );
+
+/// Variables and conditionals (`run`), as the player runs them: a hotspot's `data-run` (a click),
+/// `data-down-run` and `data-up-run` (its mouse down and mouse up), `data-enter-run`,
+/// `data-leave-run` and `data-hover-run`, and a delay's `data-run`, name a program of `P`, whose
+/// `a` lists its actions in order: `set` a variable to a value `v` or expression `e`, `mode` (a
+/// collection and the mode it switches to), `if` (blocks of a condition, or null for else, and their
+/// actions) and `go` (a link as `go` takes it, with its `t`, `r`, `g` and `nt`). Of its links, the
+/// first that does something acts. `V` holds the variables the programs read and set: collection
+/// `c`, type `k` and the value per mode `v` (`{a}` an alias, null a colour); setting one sets it in
+/// every mode. `C` holds collections: default mode `d` and modes `n` (id, name). `M` holds the modes
+/// set variable mode chose; a program's layer reads a collection in the mode chosen inside its
+/// top-level frame (`f`), else in `M`, else in the mode its frame or page chose (`b`). Expressions
+/// (`v` a literal, `r` a variable, `mo` a collection's mode name, `im` a variable in a mode, `o` and
+/// `a` an operator and its arguments) evaluate as `proto.evaluate` does: undefined is no value.
+const VAR_SCRIPT: &str = concat!(
+    "const M={},md=(p,c)=>p.f[c]??M[c]??p.b[c];",
+    "const rv=(id,mo,n)=>{const v=V[id],c=v&&C[v.c];if(!c||c.d==null||n>32)return;const m=mo(v.c);",
+    "const e=v.v.find(x=>x[0]===m)||v.v.find(x=>x[0]===c.d)||v.v[0];if(!e||e[1]===null)return;",
+    "return typeof e[1]==='object'?rv(e[1].a,mo,n+1):e[1]};",
+    // Numbers as text as the presenter writes them: big ones in full, never with an exponent.
+    "const big=x=>{const[m,e]=String(Math.abs(x)).split('e+');if(!e)return''+x;const[i,f='']=m.split('.');return(x<0?'-':'')+i+f+'0'.repeat(e-f.length)};",
+    "const tx=x=>typeof x==='string'?x:typeof x==='boolean'?''+x:typeof x!=='number'?undefined:",
+    "Math.abs(x)>=9e18?big(x):''+Math.sign(x)*Math.round(Math.abs(x)*100)/100;",
+    // Text compares by code points, as `proto.evaluate` does (not by UTF-16 units).
+    "const cp=(x,y)=>{const a=[...x],b=[...y],n=Math.min(a.length,b.length);for(let i=0;i<n;i++){const d=a[i].codePointAt(0)-b[i].codePointAt(0);if(d)return d}return a.length-b.length};",
+    "const sm=(x,y)=>typeof x==='number'&&typeof y==='number'?Math.abs(x-y)<=1e-9*Math.max(Math.abs(x),Math.abs(y),1):x===y;",
+    "const ap=(o,a)=>{const N=a.every(x=>typeof x==='number'),B=a.every(x=>typeof x==='boolean');",
+    "const fold=f=>{if(!N||!a.length)return;let r=a[0];for(let i=1;i<a.length;i++){r=f(r,a[i]);if(r===undefined)return}return isFinite(r)?r:undefined};",
+    "switch(o){case'add':if(a.some(x=>typeof x==='string')){let s='',n=0;for(const x of a){const t=tx(x);if(t===undefined)return;",
+    "if(n<1e4){const c=Array.from(t).slice(0,1e4-n);s+=c.join('');n+=c.length}}return s}return fold((x,y)=>x+y);",
+    "case'subtract':return fold((x,y)=>x-y);case'multiply':return fold((x,y)=>x*y);case'divide':return fold((x,y)=>y!==0?x/y:undefined);",
+    "case'equals':case'notEqual':{if(a.length<2)return;const q=a.slice(1).every(x=>sm(a[0],x));return o==='equals'?q:!q}",
+    "case'less':case'lessOrEqual':case'greater':case'greaterOrEqual':{if(a.length!==2)return;const[x,y]=a;",
+    "if(!(typeof x==='number'&&typeof y==='number'||typeof x==='string'&&typeof y==='string'))return;const c=typeof x==='number'?(x<y?-1:x>y?1:0):cp(x,y);",
+    "return o==='less'?c<0:o==='lessOrEqual'?c<=0:o==='greater'?c>0:c>=0}",
+    "case'and':return B&&a.length?a.every(x=>x):undefined;case'or':return B&&a.length?a.some(x=>x):undefined;",
+    "case'not':return a.length===1&&typeof a[0]==='boolean'?!a[0]:undefined;",
+    "case'negate':return a.length!==1?undefined:typeof a[0]==='number'?-a[0]:typeof a[0]==='boolean'?!a[0]:undefined}};",
+    "const ev=(e,p,d)=>{if(!e||d>32)return;const mo=c=>md(p,c);if('v'in e)return e.v??undefined;if('r'in e)return rv(e.r,mo,0);",
+    "if('mo'in e){const c=C[e.mo];return c&&c.n.length?(c.n.find(x=>x[0]===mo(e.mo))||c.n[0])[1]:undefined}",
+    "if('im'in e){const v=V[e.im[0]],c=v&&C[v.c];if(!c||!c.n.some(x=>x[0]===e.im[1]))return;return rv(e.im[0],k=>k===v.c?e.im[1]:mo(k),0)}",
+    // As in `proto.evaluate`, one operation's text operands hold at most 1 MiB of UTF-8 together.
+    "const a=[];let n=0;for(const x of e.a||[]){const y=ev(x,p,d+1);if(y===undefined)return;",
+    "if(typeof y==='string'){for(const c of y){const u=c.codePointAt(0);n+=u<128?1:u<2048?2:u<65536?3:4}if(n>1048576)return}a.push(y)}return ap(e.o,a)};",
+    // A set variable's value fits its type: numbers and booleans become text for a string variable.
+    "const setv=(o,p)=>{const v=V[o.set];if(!v)return;let x='e'in o?ev(o.e,p,0):o.v;if(x==null)return;",
+    "if(v.k==='string')x=tx(x);if(typeof x!==v.k)return;for(const e of v.v)e[1]=x;return 1};",
+    // While hovering puts the variables back as they were when the pointer leaves (`snap`, `rs`).
+    "const snap=()=>JSON.stringify([V,M]),rs=s=>{const[a,m]=JSON.parse(s);Object.assign(V,a);for(const k in M)delete M[k];Object.assign(M,m)};",
+    // `run` returns the link that acted and leaves in `rd` whether the steps did anything, as the
+    // player's actions say. While hovering (`hv`), the first screen link is the screen to show.
+    "let rd=0;const run=(k,hv)=>{const p=P[k];let done=0;rd=0;if(!p)return 0;const x=ops=>{let did=0;for(const o of ops)",
+    "if('go'in o){if(!done&&(hv?o.go[0]==='#'&&(done=o):go(o.go,o.nt,o)&&(done=1)))did=1}",
+    "else if('set'in o){if(setv(o,p))did=1}else if(o.mode){M[o.mode[0]]=o.mode[1];did=1}",
+    "else if(o.if){const b=o.if.find(b=>b[0]===null||ev(b[0],p,0)===true);if(b&&x(b[1]))did=1}return did};rd=x(p.a);return done};",
+    // A press (`data-down-run`) runs on the pointer going down, a release (`data-up-run`) where
+    // the pointer comes up after a press in the page; a release that did something, or a press
+    // that left the screen, keeps the click that follows from running (`sk`). A click from the
+    // keyboard runs the press and the release first.
+    "let pd=0,sk=0;const pa=e=>{const a=e.target&&e.target.closest&&e.target.closest('a');return a&&a.dataset};",
+    "document.addEventListener('pointerdown',e=>{if(e.button)return;pd=1;sk=0;const d=pa(e);if(d&&d.downRun&&run(+d.downRun))sk=1});",
+    "document.addEventListener('pointerup',e=>{if(e.button||!pd)return;pd=0;const d=pa(e);if(d&&d.upRun){run(+d.upRun);if(rd)sk=1}});",
+    "const press=(d,e)=>{if(!e.detail){sk=0;if(d.downRun&&run(+d.downRun))sk=1;else if(d.upRun){run(+d.upRun);if(rd)sk=1}}",
+    "if(sk){sk=0;return}if(d.run)run(+d.run)};"
+);
+
+/// What set variable and set variable mode can't change in the page.
+const BOUND: &str = "text, fills and other properties bound to variables (screens show their exported values)";
+const COLOURS: &str = "colour variables and colours in expressions (they give no value in the page)";
+const HOVER_LINKS: &str = "back and open link while hovering (it shows a frame)";
+const HOVER_MOTION: &str = "transitions while hovering (its frame shows at once)";
+const POINTER_TABS: &str = "new tabs from mouse enter or leave (where browsers block them as pop-ups, the link opens in the prototype's tab)";
+const PRESS_LINKS: &str = "back and open link while pressing (it shows a frame)";
+const PRESS_MOTION: &str = "transitions while pressing (its frame shows at once)";
+const DRAG_TABS: &str = "new tabs from a drag (where browsers block them as pop-ups, the link opens in the prototype's tab)";
 
 /// The trigger a hotspot's link answers to in the exported page.
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +247,8 @@ enum On {
     Enter,
     Leave,
     Hover,
+    Drag,
+    Press,
 }
 
 impl On {
@@ -132,6 +258,8 @@ impl On {
             Trigger::MouseEnter => Some(On::Enter),
             Trigger::MouseLeave => Some(On::Leave),
             Trigger::OnHover => Some(On::Hover),
+            Trigger::OnDrag => Some(On::Drag),
+            Trigger::OnPress => Some(On::Press),
             _ => None,
         }
     }
@@ -143,6 +271,8 @@ impl On {
             On::Enter => "enter",
             On::Leave => "leave",
             On::Hover => "hover",
+            On::Drag => "drag",
+            On::Press => "press",
         }
     }
 
@@ -152,7 +282,21 @@ impl On {
             On::Enter => "a mouse enter",
             On::Leave => "a mouse leave",
             On::Hover => "a while hovering",
+            On::Drag => "an on drag",
+            On::Press => "a while pressing",
         }
+    }
+
+    /// While hovering and while pressing show a screen over the current one for as long as they
+    /// last: navigate only, at once.
+    fn shows(self) -> bool {
+        matches!(self, On::Hover | On::Press)
+    }
+
+    /// What the page leaves out of a trigger that shows a screen: back and open link, and
+    /// transitions.
+    fn shown_left_out(self) -> (&'static str, &'static str) {
+        if self == On::Press { (PRESS_LINKS, PRESS_MOTION) } else { (HOVER_LINKS, HOVER_MOTION) }
     }
 }
 
@@ -164,7 +308,303 @@ type Motion = (Transition, u32, Easing);
 enum Link {
     Screen(usize, Motion, Option<NodeId>),
     Back,
-    Url { url: String, new_tab: bool },
+    Url {
+        url: String,
+        new_tab: bool,
+    },
+    /// Program `P[k]` of the page's script: actions that set variables or branch (see `VAR_SCRIPT`).
+    Run(usize),
+    /// A click whose mouse down, mouse up or click sets variables or branches: the programs each
+    /// runs, on the press, the release and the click.
+    Press {
+        down: Option<usize>,
+        up: Option<usize>,
+        click: Option<usize>,
+    },
+}
+
+/// What the page leaves out of a new tab trigger `on` opens: the script opens it without a click,
+/// which browsers may block as a pop-up. None for a click (and the triggers that open no links).
+fn pointer_tabs(on: On) -> Option<&'static str> {
+    match on {
+        On::Enter | On::Leave => Some(POINTER_TABS),
+        On::Drag => Some(DRAG_TABS),
+        On::Click | On::Hover | On::Press => None,
+    }
+}
+
+/// The programs of the page's script, and the variables and collections they read and set.
+struct Programs<'a> {
+    groups: &'a HashMap<NodeId, usize>,
+    list: Vec<Value>,
+    vars: BTreeSet<String>,
+    colls: BTreeSet<String>,
+}
+
+/// Whether actions set variables or branch (only the page's script can run them).
+fn has_vars(actions: &[Action]) -> bool {
+    actions.iter().any(|a| matches!(a, Action::SetVariable { .. } | Action::SetVariableMode { .. } | Action::Conditional { .. }))
+}
+
+impl Programs<'_> {
+    /// Add the program running the actions of interaction `it` on layer `node`, for trigger `on`
+    /// (None: after a delay), and return its number and the most links one run of it meets.
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        it: &Interaction,
+        on: Option<On>,
+        index: &HashMap<NodeId, usize>,
+        motions: &mut Vec<(String, String)>,
+        left_out: &mut BTreeSet<String>,
+    ) -> (usize, usize) {
+        let ops = self.ops(doc, it, &it.actions, on, index, motions, left_out, 0);
+        let links = links_in(&ops);
+        let (fixed, base) = mode_sources(doc, node);
+        self.list.push(json!({"a": ops, "f": fixed, "b": base}));
+        (self.list.len() - 1, links)
+    }
+
+    /// The program steps of `actions` (of interaction `it`), `depth` conditionals deep.
+    #[allow(clippy::too_many_arguments)]
+    fn ops(
+        &mut self,
+        doc: &Document,
+        it: &Interaction,
+        actions: &[Action],
+        on: Option<On>,
+        index: &HashMap<NodeId, usize>,
+        motions: &mut Vec<(String, String)>,
+        left_out: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Vec<Value> {
+        let mut out = Vec::new();
+        for a in actions {
+            match a {
+                Action::SetVariable { variable, value, expr } => {
+                    let Some(v) = doc.variables.get_by_id(variable) else { continue };
+                    if v.kind == VariableType::Color {
+                        left_out.insert(COLOURS.into());
+                        continue;
+                    }
+                    let (id, kind) = (v.id.clone(), v.kind);
+                    let step = match expr {
+                        Some(e) => json!({"set": id, "e": self.expr(doc, e, left_out, 0)}),
+                        None => match crate::proto_run::literal(kind, value) {
+                            Some(l) => json!({"set": id, "v": plain(&l)}),
+                            None => continue,
+                        },
+                    };
+                    self.vars.insert(id);
+                    left_out.insert(BOUND.into());
+                    out.push(step);
+                }
+                Action::SetVariableMode { collection, mode } => {
+                    let Some(c) = doc.variables.collection_by_id(collection).filter(|c| c.mode_by_id(mode).is_some()) else { continue };
+                    self.colls.insert(c.id.clone());
+                    left_out.insert(BOUND.into());
+                    out.push(json!({"mode": [c.id, mode]}));
+                }
+                Action::Conditional { blocks } => {
+                    if depth >= MAX_ACTION_DEPTH {
+                        continue;
+                    }
+                    let mut list = Vec::new();
+                    for b in blocks {
+                        let cond = b.condition.as_ref().map(|c| self.expr(doc, c, left_out, 0));
+                        list.push(json!([cond, self.ops(doc, it, &b.actions, on, index, motions, left_out, depth + 1)]));
+                    }
+                    out.push(json!({"if": list}));
+                }
+                Action::Back | Action::OpenUrl { .. } if on.is_some_and(On::shows) => {
+                    left_out.insert(on.map_or(HOVER_LINKS, |o| o.shown_left_out().0).into());
+                }
+                // While hovering and while pressing show their frame at once.
+                Action::Navigate { .. } if on.is_some_and(On::shows) => {
+                    if it.transition != Transition::Instant {
+                        left_out.insert(on.map_or(HOVER_MOTION, |o| o.shown_left_out().1).into());
+                    }
+                    if let Some(link) = action_link(doc, &Interaction { transition: Transition::Instant, ..it.clone() }, a, index, left_out) {
+                        out.push(self.link_op(&link, motions));
+                    }
+                }
+                _ => {
+                    if let Some(tabs) = on.and_then(pointer_tabs)
+                        && matches!(a, Action::OpenUrl { url, new_tab: true } if is_web_link(url))
+                    {
+                        left_out.insert(tabs.into());
+                    }
+                    if let Some(link) = action_link(doc, it, a, index, left_out) {
+                        out.push(self.link_op(&link, motions));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A link as a `go` step, with what the script's `go` takes besides it.
+    fn link_op(&self, link: &Link, motions: &mut Vec<(String, String)>) -> Value {
+        match link {
+            Link::Screen(j, (tr, ms, easing), section) => {
+                let mut op = json!({"go": format!("#s{j}")});
+                for (attr, tr) in [("t", *tr), ("r", tr.reversed())] {
+                    if tr != Transition::Instant {
+                        op[attr] = json!(motion_class(motions, tr, *ms, *easing).to_string());
+                    }
+                }
+                if let Some(g) = section.and_then(|g| self.groups.get(&g)) {
+                    op["g"] = json!(g.to_string());
+                }
+                op
+            }
+            Link::Back => json!({"go": "back"}),
+            Link::Url { url, new_tab } => {
+                let mut op = json!({"go": url});
+                if *new_tab {
+                    op["nt"] = json!(1);
+                }
+                op
+            }
+            Link::Run(_) | Link::Press { .. } => Value::Null,
+        }
+    }
+
+    /// An expression as the script evaluates it, noting the variables and collections it reads.
+    fn expr(&mut self, doc: &Document, e: &Expr, left_out: &mut BTreeSet<String>, depth: usize) -> Value {
+        if depth > MAX_EXPR_DEPTH {
+            return json!({"v": null});
+        }
+        match e {
+            Expr::Value(VariableValue::Alias(id)) => {
+                self.read(doc, id, left_out);
+                json!({"r": id})
+            }
+            Expr::Value(v @ (VariableValue::Number(_) | VariableValue::String(_) | VariableValue::Boolean(_))) => json!({"v": plain(v)}),
+            Expr::Value(_) => {
+                left_out.insert(COLOURS.into());
+                json!({"v": null})
+            }
+            Expr::Mode { collection } => {
+                self.colls.insert(collection.clone());
+                json!({"mo": collection})
+            }
+            Expr::InMode { variable, mode } => {
+                self.read(doc, variable, left_out);
+                json!({"im": [variable, mode]})
+            }
+            Expr::Op { op, args } => {
+                let args: Vec<Value> = args.iter().map(|a| self.expr(doc, a, left_out, depth + 1)).collect();
+                json!({"o": op, "a": args})
+            }
+        }
+    }
+
+    /// Note that an expression reads variable `id`.
+    fn read(&mut self, doc: &Document, id: &str, left_out: &mut BTreeSet<String>) {
+        if doc.variables.get_by_id(id).is_some_and(|v| v.kind == VariableType::Color) {
+            left_out.insert(COLOURS.into());
+        }
+        self.vars.insert(id.to_string());
+    }
+
+    /// The script's data and what runs it: `P`, and `V` and `C` with every variable the programs
+    /// reach through aliases. Empty without programs.
+    fn script(&self, doc: &Document) -> String {
+        if self.list.is_empty() {
+            return String::new();
+        }
+        let vars = &doc.variables;
+        let (mut todo, mut colls) = (self.vars.iter().cloned().collect::<Vec<_>>(), self.colls.clone());
+        let mut out = serde_json::Map::new();
+        while let Some(id) = todo.pop() {
+            let Some(v) = vars.get_by_id(&id).filter(|_| !out.contains_key(&id)) else { continue };
+            colls.insert(v.collection.clone());
+            let values: Vec<Value> = v
+                .values
+                .iter()
+                .map(|(m, x)| {
+                    if let VariableValue::Alias(a) = x {
+                        todo.push(a.clone());
+                    }
+                    json!([m, plain(x)])
+                })
+                .collect();
+            let kind = match v.kind {
+                VariableType::Number => "number",
+                VariableType::String => "string",
+                VariableType::Boolean => "boolean",
+                VariableType::Color => "color",
+            };
+            out.insert(id, json!({"c": v.collection, "k": kind, "v": values}));
+        }
+        let collections: serde_json::Map<String, Value> = colls
+            .iter()
+            .filter_map(|c| vars.collection_by_id(c))
+            .map(|c| (c.id.clone(), json!({"d": c.default_mode(), "n": c.modes.iter().map(|m| json!([m.id, m.name])).collect::<Vec<_>>()})))
+            .collect();
+        format!(
+            "const P={},V={},C={};{VAR_SCRIPT}",
+            script_json(&Value::Array(self.list.clone())),
+            script_json(&Value::Object(out)),
+            script_json(&Value::Object(collections))
+        )
+    }
+}
+
+/// A value the script holds: numbers, text and booleans as they are, an alias as `{a}`, a colour
+/// as null.
+fn plain(v: &VariableValue) -> Value {
+    match v {
+        VariableValue::Number(n) if n.is_finite() => json!(n),
+        VariableValue::String(s) => json!(s),
+        VariableValue::Boolean(b) => json!(b),
+        VariableValue::Alias(a) => json!({"a": a}),
+        _ => Value::Null,
+    }
+}
+
+/// JSON that is safe inside a `<script>`: no `</script>` or `<!--` in its text.
+fn script_json(v: &Value) -> String {
+    v.to_string().replace('<', "\\u003c").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
+}
+
+/// The most links one run of program steps `ops` meets: each link, and the most of any block of a
+/// conditional.
+fn links_in(ops: &[Value]) -> usize {
+    ops.iter()
+        .map(|o| match (o.get("go"), o.get("if").and_then(Value::as_array)) {
+            (Some(_), _) => 1,
+            (_, Some(blocks)) => blocks.iter().map(|b| b.get(1).and_then(Value::as_array).map_or(0, |a| links_in(a))).max().unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The modes `node` reads variables in, as the player has them, `(fixed, base)`: those chosen
+/// inside its top-level frame or by an instance's main component, which set variable mode doesn't
+/// change, and those its top-level frame or its page chose, which it does.
+fn mode_sources(doc: &Document, node: NodeId) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let page = doc.page_of(node);
+    let mut chain = doc.ancestors(node);
+    chain.reverse();
+    chain.push(node);
+    let mut out: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for a in chain {
+        let Some(n) = doc.node(a) else { continue };
+        if let NodeKind::Instance { component, .. } = &n.kind
+            && let Some(main) = doc.node(*component)
+        {
+            out.extend(main.var_modes.iter().map(|(k, v)| (k.clone(), (v.clone(), false))));
+        }
+        let base = page.is_some() && (Some(a) == page || n.parent == page);
+        out.extend(n.var_modes.iter().map(|(k, v)| (k.clone(), (v.clone(), base))));
+    }
+    let (base, fixed): (BTreeMap<_, _>, BTreeMap<_, _>) = out.into_iter().partition(|(_, (_, b))| *b);
+    let strip = |m: BTreeMap<String, (String, bool)>| m.into_iter().map(|(k, (v, _))| (k, v)).collect();
+    (strip(fixed), strip(base))
 }
 
 /// The HTML for every visible top-level frame of `page`, starting at its first flow (else its first
@@ -210,6 +650,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     let mut screens = Vec::with_capacity(frames.len());
     // Each transition the links play: the key that tells it apart, and its CSS rules.
     let mut motions: Vec<(String, String)> = Vec::new();
+    let mut programs = Programs { groups: &groups, list: Vec::new(), vars: BTreeSet::new(), colls: BTreeSet::new() };
     for (i, &(frame, mut area)) in frames.iter().enumerate() {
         if doc.subtree(frame).iter().any(|n| *n != frame && doc.node(*n).is_some_and(|n| n.overflow != Overflow::None)) {
             left_out.insert("scrolling inside screens (those frames show as they are)".into());
@@ -265,11 +706,11 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             if !(r.width() > 0.0 && r.height() > 0.0) {
                 continue;
             }
-            let links = links_of(&doc, node, &index, &mut left_out);
+            let (links, drag_way) = links_of(&doc, node, &index, &mut programs, &mut motions, &mut left_out);
             if links.is_empty() {
                 continue;
             }
-            let mut attrs = String::new();
+            let mut attrs = drag_way_attr(drag_way);
             for (on, link) in &links {
                 let name = on.attr();
                 let _ = match (on, link) {
@@ -277,16 +718,19 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                     (On::Click, link) => write!(attrs, " {}", link_attrs(link, &groups, &mut motions)),
                     (_, Link::Screen(j, ..)) => write!(attrs, " data-{name}=\"#s{j}\""),
                     (_, Link::Back) => write!(attrs, " data-{name}=\"back\""),
+                    (_, Link::Run(k)) => write!(attrs, " data-{name}-run=\"{k}\""),
+                    // Only a click has a press.
+                    (_, Link::Press { .. }) => Ok(()),
                     (_, Link::Url { url, new_tab }) => {
                         write!(attrs, " data-{name}=\"{}\"{}", attr_escape(url), if *new_tab { format!(" data-{name}-blank") } else { String::new() })
                     }
                 };
                 // A pointer link's transition and its reverse: `data-enter-t` and so on. While
-                // hovering shows at once.
+                // hovering and while pressing show at once.
                 if let Link::Screen(_, (tr, ms, easing), section) = *link
                     && *on != On::Click
                 {
-                    if matches!(on, On::Enter | On::Leave) {
+                    if matches!(on, On::Enter | On::Leave | On::Drag) {
                         for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
                             if tr != Transition::Instant {
                                 let _ = write!(attrs, " data-{name}-{attr}=\"{}\"", motion_class(&mut motions, tr, ms, easing));
@@ -316,7 +760,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
         // After delay: a hidden link the script follows once the screen has shown for its delay. A
         // web link carries its address, shown when the browser blocks the tab the delay opens (on
         // the screen, outside what scrolls).
-        for (ms, link) in delayed_links(&doc, frame, &index, &mut left_out) {
+        for (ms, link) in delayed_links(&doc, frame, &index, &mut programs, &mut motions, &mut left_out) {
             let text = match &link {
                 Link::Url { url, .. } => attr_escape(url),
                 _ => String::new(),
@@ -330,21 +774,35 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     screens.sort_by_key(|(i, _)| *i == start);
     let body: String = screens.into_iter().map(|(_, s)| s).collect();
     let motion_css: String = motions.into_iter().map(|(_, css)| css).collect();
+    let var_script = programs.script(&doc);
     let html = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>\
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
-         .s img{{display:block;width:100%;height:100%}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
+         .s img{{display:block;width:100%;height:100%;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}}body.h .s{{display:none!important}}body.h .s.hov{{display:block!important}}.s a{{position:absolute}}.s a:not([href]){{pointer-events:none}}\
          .v{{width:100%;height:100%}}.c{{position:relative}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}.v:focus-visible{{outline:2px solid #0d99ff;outline-offset:-2px}}\
          .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
          padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
          .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
          .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
-         </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
+         </style></head><body>{body}<script>{var_script}{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
     );
     Ok((html, frames.len(), left_out.into_iter().collect()))
+}
+
+/// The way an on drag must go to start its directional transition, `data-drag-d` (mostly left,
+/// right, up or down; see the script), or nothing when any way does.
+fn drag_way_attr(way: Option<Direction>) -> String {
+    let Some(d) = way else { return String::new() };
+    let way = match d {
+        Direction::Left => "l",
+        Direction::Right => "r",
+        Direction::Top => "t",
+        Direction::Bottom => "b",
+    };
+    format!(" data-drag-d=\"{way}\"")
 }
 
 /// The `href` (and `target`) attributes of a link, and a screen link's transition classes forward
@@ -357,6 +815,17 @@ fn link_attrs(link: &Link, groups: &HashMap<NodeId, usize>, motions: &mut Vec<(S
         Link::Back => "href=\"javascript:if(history.state)history.back()\"".into(),
         Link::Url { url, new_tab: true } => format!("href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\"", attr_escape(url)),
         Link::Url { url, new_tab: false } => format!("href=\"{}\"", attr_escape(url)),
+        // A button the script runs; the link only makes it take clicks and focus.
+        Link::Run(k) => format!("href=\"#\" role=\"button\" data-run=\"{k}\""),
+        Link::Press { down, up, click } => {
+            let mut a = String::from("href=\"#\" role=\"button\"");
+            for (name, k) in [("down-run", down), ("up-run", up), ("run", click)] {
+                if let Some(k) = k {
+                    let _ = write!(a, " data-{name}=\"{k}\"");
+                }
+            }
+            a
+        }
     };
     if let Link::Screen(_, (tr, ms, easing), section) = *link {
         for (attr, tr) in [("t", tr), ("r", tr.reversed())] {
@@ -400,12 +869,36 @@ fn scroll_area(doc: &Document, frame: NodeId, device: Option<&Device>) -> Option
 }
 
 /// The links a hotspot makes, at most one per trigger: for each of click (or mouse down / up),
-/// mouse enter, mouse leave and while hovering, its first interaction's first navigate, back or
-/// open link action (while hovering: navigate only). What the page can't play goes into
-/// `left_out`; After delay is `delayed_links`'.
-fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(On, Link)> {
+/// mouse enter, mouse leave, while hovering, on drag and while pressing, its first interaction's
+/// first navigate, back or open link action (while hovering and while pressing: navigate only). A
+/// trigger whose actions set variables or branch runs its interactions' actions as a program
+/// instead. With an on drag link comes the direction its interaction's transition moves, if it
+/// has one: only a drag that way starts it, as in the player.
+/// What the page can't play goes into `left_out`; After delay is `delayed_links`'.
+fn links_of(
+    doc: &Document,
+    node: NodeId,
+    index: &HashMap<NodeId, usize>,
+    programs: &mut Programs,
+    motions: &mut Vec<(String, String)>,
+    left_out: &mut BTreeSet<String>,
+) -> (Vec<(On, Link)>, Option<Direction>) {
     let mut links: Vec<(On, Link)> = Vec::new();
-    let Some(n) = doc.node(node) else { return links };
+    let mut drag_way = None;
+    let Some(n) = doc.node(node) else { return (links, drag_way) };
+    // The interactions the player runs for each trigger: the first of its kind (a click's mouse
+    // down, mouse up and click each), when any of them sets variables or branches.
+    let firsts = |on: On| -> Vec<&Interaction> {
+        let kinds: &[fn(&Trigger) -> bool] = match on {
+            On::Click => &[|t| *t == Trigger::MouseDown, |t| *t == Trigger::MouseUp, |t| *t == Trigger::OnClick],
+            _ => &[|_| true],
+        };
+        kinds.iter().filter_map(|k| n.interactions.iter().find(|it| On::of(&it.trigger) == Some(on) && k(&it.trigger))).collect()
+    };
+    let run: Vec<On> = [On::Click, On::Enter, On::Leave, On::Hover, On::Drag, On::Press]
+        .into_iter()
+        .filter(|on| firsts(*on).iter().any(|it| has_vars(&it.actions)))
+        .collect();
     for it in &n.interactions {
         if matches!(it.trigger, Trigger::AfterDelay { .. }) {
             continue;
@@ -417,23 +910,50 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
         if it.delay_secs() > 0.0 {
             left_out.insert("delays (links act at once)".into());
         }
+        if run.contains(&on) {
+            if !links.iter().any(|(o, _)| *o == on) {
+                // A click's mouse down runs on the press, its mouse up on the release, and the
+                // click (only when mouse up did nothing) on the click, as in the player.
+                let (mut ks, mut count) = ([None; 3], 0);
+                for it in firsts(on) {
+                    let (k, n) = programs.add(doc, node, it, Some(on), index, motions, left_out);
+                    count += n;
+                    let slot = match it.trigger {
+                        Trigger::MouseDown => 0,
+                        Trigger::MouseUp => 1,
+                        _ => 2,
+                    };
+                    ks[slot] = Some(k);
+                }
+                if count > 1 {
+                    left_out.insert(format!("{}'s links after its first", on.name()));
+                }
+                let link = match ks {
+                    [None, None, Some(k)] => Link::Run(k),
+                    [down, up, click] => Link::Press { down, up, click },
+                };
+                if on == On::Drag {
+                    drag_way = firsts(on).first().and_then(|it| it.transition.direction());
+                }
+                links.push((on, link));
+            }
+            continue;
+        }
         for a in &it.actions {
             let found = match a {
-                Action::Back | Action::OpenUrl { .. } if on == On::Hover => {
-                    left_out.insert("back and open link while hovering (it shows a frame)".into());
+                Action::Back | Action::OpenUrl { .. } if on.shows() => {
+                    left_out.insert(on.shown_left_out().0.into());
                     None
                 }
-                // While hovering shows its frame at once.
-                Action::Navigate { .. } if on == On::Hover => {
+                // While hovering and while pressing show their frame at once.
+                Action::Navigate { .. } if on.shows() => {
                     if it.transition != Transition::Instant {
-                        left_out.insert("transitions while hovering (its frame shows at once)".into());
+                        left_out.insert(on.shown_left_out().1.into());
                     }
                     action_link(doc, &Interaction { transition: Transition::Instant, ..it.clone() }, a, index, left_out)
                 }
-                Action::OpenUrl { url, new_tab: true } if is_web_link(url) && on != On::Click => {
-                    left_out.insert(
-                        "new tabs from mouse enter or leave (where browsers block them as pop-ups, the link opens in the prototype's tab)".into(),
-                    );
+                Action::OpenUrl { url, new_tab: true } if is_web_link(url) && pointer_tabs(on).is_some() => {
+                    left_out.extend(pointer_tabs(on).map(String::from));
                     action_link(doc, it, a, index, left_out)
                 }
                 _ => action_link(doc, it, a, index, left_out),
@@ -442,17 +962,27 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
             if links.iter().any(|(o, _)| *o == on) {
                 left_out.insert(format!("{}'s links after its first", on.name()));
             } else {
+                if on == On::Drag {
+                    drag_way = it.transition.direction();
+                }
                 links.push((on, found));
             }
         }
     }
-    links
+    (links, drag_way)
 }
 
 /// The After delay interactions in `frame`, on it or any layer in it (the player times them all
 /// from when the screen shows): each one's delay in milliseconds and its first navigate, back or
-/// open link action.
-fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, left_out: &mut BTreeSet<String>) -> Vec<(u32, Link)> {
+/// open link action, or the program of its actions when they set variables or branch.
+fn delayed_links(
+    doc: &Document,
+    frame: NodeId,
+    index: &HashMap<NodeId, usize>,
+    programs: &mut Programs,
+    motions: &mut Vec<(String, String)>,
+    left_out: &mut BTreeSet<String>,
+) -> Vec<(u32, Link)> {
     let mut out = Vec::new();
     for node in doc.subtree(frame) {
         let Some(n) = doc.node(node) else { continue };
@@ -463,6 +993,14 @@ fn delayed_links(doc: &Document, frame: NodeId, index: &HashMap<NodeId, usize>, 
                 left_out.insert("transitions after a delay (screens change instantly)".into());
             }
             let it = &Interaction { transition: Transition::Instant, ..it.clone() };
+            if has_vars(&it.actions) {
+                let (k, links) = programs.add(doc, node, it, None, index, motions, left_out);
+                if links > 1 {
+                    left_out.insert("a delay's links after its first".into());
+                }
+                out.push((ms, Link::Run(k)));
+                continue;
+            }
             let mut link = None;
             for a in &it.actions {
                 match (&link, action_link(doc, it, a, index, left_out)) {
@@ -623,6 +1161,7 @@ fn trigger_kind(t: &Trigger) -> &'static str {
         Trigger::MouseLeave => "Mouse leave",
         Trigger::AfterDelay { .. } => "After delay",
         Trigger::KeyPress { .. } => "Key/Gamepad",
+        Trigger::KeyRelease { .. } => "Key/Gamepad release",
         Trigger::AfterVideoEnds | Trigger::VideoTime { .. } => "Video",
         Trigger::OnClick | Trigger::MouseDown | Trigger::MouseUp => "On click",
     }

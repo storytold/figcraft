@@ -293,6 +293,9 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     let foreign = clip.source.as_ref().filter(|_| s.ds().is_ok_and(|d| d.uid != clip.source_doc));
     let copy_local = s.ds()?.uid == clip.source_doc;
     let doc = s.doc_mut()?;
+    if crate::markdown_doc::document_of(doc, parent).is_some() {
+        return Err(bad("edit.paste", crate::markdown_doc::NO_LAYERS_IN));
+    }
     for (k, v) in &clip.images {
         doc.images.entry(k.clone()).or_insert_with(|| v.clone());
     }
@@ -366,10 +369,19 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
 /// binding that names no variable here would dangle (#2524).
 fn drop_dangling_bindings(doc: &mut Document, pasted: impl Iterator<Item = NodeId>) {
     for id in pasted {
-        let Some(n) = doc.node(id).filter(|n| n.bound.values().any(|v| doc.variables.get_by_id(v).is_none())) else { continue };
+        let Some(n) = doc.node(id).filter(|n| n.bound_variables().any(|v| doc.variables.get_by_id(v).is_none())) else { continue };
         let kept = n.bound.iter().filter(|(_, v)| doc.variables.get_by_id(v).is_some()).map(|(f, v)| (f.clone(), v.clone())).collect();
+        let known: std::collections::BTreeSet<String> = doc.variables.variables.iter().map(|v| v.id.clone()).collect();
         if let Ok(n) = doc.get_mut(id) {
             n.bound = kept;
+            // A vector region's paints, as the layer's.
+            if let figcraft_doc::NodeKind::Vector { network } = &mut n.kind
+                && network.regions.iter().any(|r| r.bound.values().any(|v| !known.contains(v)))
+            {
+                for region in network.regions.iter_mut() {
+                    crate::cmd::styles::unbind_region(region, |v| !known.contains(v));
+                }
+            }
         }
     }
 }

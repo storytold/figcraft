@@ -51,6 +51,7 @@ struct Frame {
     background: Option<figcraft_color::Color>,
     dots: Option<crate::Dots>,
     dark_sections: bool,
+    live: crate::Live,
     scale: u64,
     /// The view's top-left in device pixels (page origin × scale).
     px: (i64, i64),
@@ -405,6 +406,8 @@ impl Retained {
             && last.background == opts.background
             && last.dots == opts.dots
             && last.dark_sections == opts.dark_sections
+            // shortcut: a moving shader redraws the whole view; patch only its layers' areas if playback profiles slow.
+            && last.live == opts.live
             && last.scale == snapped.scale.to_bits()
             && last.pix.width() == snapped.width
             && last.pix.height() == snapped.height
@@ -446,6 +449,7 @@ impl Retained {
             background: opts.background,
             dots: opts.dots,
             dark_sections: opts.dark_sections,
+            live: opts.live,
             scale: view.scale.to_bits(),
             px,
             fonts,

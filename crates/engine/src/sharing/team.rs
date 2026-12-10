@@ -54,14 +54,17 @@ pub fn team_link(server: &str, file: &str) -> String {
 /// The same file in the server's browser build at `web`: the link rides in the address's fragment,
 /// which the browser never sends to the web server.
 pub fn web_link(web: &str, server: &str, file: &str) -> String {
-    let escaped: String = team_link(server, file)
-        .bytes()
+    format!("{web}#join={}", escaped(&team_link(server, file)))
+}
+
+/// `s` with every byte but the unreserved ones percent-escaped (a link put in an address).
+pub(crate) fn escaped(s: &str) -> String {
+    s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
             _ => format!("%{b:02X}"),
         })
-        .collect();
-    format!("{web}#join={escaped}")
+        .collect()
 }
 
 /// A file id as servers make them (and nothing a link could be bent with).
@@ -70,7 +73,7 @@ fn valid_id(s: &str) -> bool {
 }
 
 /// A browser build's address as the server gave it, when it is one.
-fn valid_web(s: &str) -> bool {
+pub(crate) fn valid_web(s: &str) -> bool {
     (s.starts_with("https://") || s.starts_with("http://"))
         && s.len() <= 500
         && !s.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#')

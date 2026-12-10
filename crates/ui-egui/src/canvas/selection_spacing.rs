@@ -194,14 +194,20 @@ struct Handle {
     value: f64,
     center: Pos2,
     hit: Rect,
+    /// The handle's size (1 = full), from how far the layers beside it reach along it on screen.
+    scale: f32,
 }
 
 fn bounds(doc: &Document, ids: &[NodeId]) -> Option<figcraft_geom::Rect> {
     ids.iter().filter_map(|id| doc.world_bounds(*id)).reduce(|a, b| a.union(b))
 }
 
+/// The spacing handles of one axis, in screen space. A handle shrinks with the stretch the layers
+/// on both sides of its gap share across it on screen, and is left out where that stretch is too
+/// short (zoomed out, or small layers): it would cover them and take presses meant for them.
 fn handles(app: &FigApp, axis: &Axis) -> Vec<Handle> {
     let Ok(doc) = app.session.doc() else { return vec![] };
+    let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom);
     let cross = |b: figcraft_geom::Rect| if axis.vertical { (b.x0, b.x1) } else { (b.y0, b.y1) };
     let mut out = Vec::new();
     for pair in axis.tracks.windows(2) {
@@ -218,11 +224,13 @@ fn handles(app: &FigApp, axis: &Axis) -> Vec<Handle> {
         let (mut i, mut j) = (0, 0);
         while let (Some(a), Some(b)) = (aa.get(i), bs.get(j)) {
             let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
-            if hi > lo {
+            if hi > lo
+                && let Some(scale) = crate::handles::grip_scale(((hi - lo) * zoom) as f32)
+            {
                 let c = (lo + hi) * 0.5;
                 let center = if axis.vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
                 let size = if axis.vertical { vec2(24.0, 10.0) } else { vec2(10.0, 24.0) };
-                out.push(Handle { value: gap, center, hit: Rect::from_center_size(center, size) });
+                out.push(Handle { value: gap, center, hit: Rect::from_center_size(center, size * scale), scale });
             }
             if a.1 <= b.1 {
                 i += 1;
@@ -455,7 +463,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     for axis in axes {
         for h in handles(app, &axis) {
             let hot = hover.is_some_and(|p| h.hit.contains(p)) || drag.is_some();
-            let by = if axis.vertical { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) };
+            let by = (if axis.vertical { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) }) * h.scale;
             painter.line_segment([h.center - by, h.center + by], Stroke::new(if hot { 3.0 } else { 2.0 }, PINK));
             if hot {
                 let at = h.center + if axis.vertical { vec2(18.0, 0.0) } else { vec2(0.0, -22.0) };

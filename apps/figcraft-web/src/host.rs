@@ -125,7 +125,7 @@ impl Bridge {
         let (inbox, repaint) = (self.inbox.clone(), ctx.clone());
         self.host.listen(move |message| {
             let heard = match message {
-                Message::Open { name, data } => open_bytes(&name, &data),
+                Message::Open { name, data } => open_bytes(name.as_deref().unwrap_or(crate::hostmode::NAMELESS), &data),
                 Message::Saved { id } => Some(FromHost::Saved(id)),
                 _ => None,
             };
@@ -202,7 +202,7 @@ impl Bridge {
         if let Some(save) = expired {
             let secs = self.saves.borrow().timeout_ms() / 1000;
             let _ = self.host.post_failed(&format!("save {} was not confirmed within {secs} seconds", save.id), Some(&save.id));
-            fig.document_not_stored(&save.name, &figcraft_ui_egui::save_unconfirmed(usize::try_from(secs).unwrap_or(usize::MAX)));
+            fig.document_not_stored(&save.name, &figcraft_ui_egui::save_unconfirmed(self.saves.borrow().timeout_ms()));
         }
         let wait = self.saves.borrow().wait_ms(now_ms);
         if let Some(wait) = wait {
