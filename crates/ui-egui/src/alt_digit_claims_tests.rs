@@ -73,7 +73,11 @@ fn the_canvas_claims_the_alt_digit_keys_of_the_keymap_in_force() {
     assert!(primary(ID, crate::shortcuts::platform()).is_none());
     assert!(!claimed("Alt+3"));
     close_panel(&mut u);
-    assert_eq!(alt_code_63(&mut u), "?", "Alt+6, Alt+3 types character 63");
+    let typed = alt_code_63(&mut u);
+    // macOS has no Alt+numpad entry: the runtime types nothing there.
+    if cfg!(not(target_os = "macos")) {
+        assert_eq!(typed, "?", "Alt+6, Alt+3 types character 63");
+    }
     assert!(!u.app.ui.libraries, "Alt+3 runs nothing");
 
     // Reset all claims the defaults again, so Alt+3 opens Libraries instead of typing.
