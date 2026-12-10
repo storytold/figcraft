@@ -434,7 +434,7 @@ open the layers search with that filter; `null` closes it), `collapseLayers` (tr
 layers tree), `exportPreview` (bool: the Design panel Export section's preview), `preview` (true or a
 frame id: open the prototype preview pane like `proto.preview`; false or `null` closes it),
 `previewWindow` (bool: show the open preview pane in an OS window of its own, or back over the
-canvas; a one-window build and a running screen reader keep it over the canvas; `ui.inspect`
+canvas; a one-window build keeps it over the canvas; `ui.inspect`
 reports it as `previewWindow`), `presentWindow` (false or `null`: close the presentation in an OS
 window of its own, which `proto.present {window: true}` opens, ending it; `ui.inspect` reports its
 player as `presentWindow`, `null` without one), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
@@ -491,9 +491,9 @@ selection, else the page's top-level layers. Returns the export result: written 
 ### `window.new {path?, index?}`
 
 Open a window: with open file `index` moved into it (from whichever window has it), the file at
-`path`, or a new file. Returns `{window}` (its id); it comes to the front. The browser build and a
-running screen reader keep one window (only the main window has an accessibility tree): the file
-opens as a tab there and the reply is an error saying so. The `window.new` command does the same
+`path`, or a new file. Returns `{window}` (its id); it comes to the front. The browser build keeps
+one window: the file opens as a tab there and the reply is an error saying so. Every window has
+its own accessibility tree, so a running screen reader changes nothing. The `window.new` command does the same
 for menus, the Actions palette and `engine.execute`.
 
 ### `window.list {}`

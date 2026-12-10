@@ -35,15 +35,17 @@ struct Pending {
     /// Another window has the focus (the system's controllers go to the focused one).
     unfocused: bool,
     shapes: Vec<ClippedShape>,
+    /// The screen-reader tree it published last, while one runs.
+    tree: Option<egui::accesskit::TreeUpdate>,
 }
 
 #[derive(Clone, Default)]
-struct Second(Arc<Mutex<Pending>>);
+pub(crate) struct Second(Arc<Mutex<Pending>>);
 
 impl Second {
     /// Draws other windows the way the desktop app does: each immediate viewport runs a pass of
     /// its own with its own input.
-    fn install(u: &Ui) -> Self {
+    pub(crate) fn install(u: &Ui) -> Self {
         u.ctx.set_embed_viewports(false);
         let second = Second::default();
         let state = second.clone();
@@ -59,15 +61,22 @@ impl Second {
             let mut draw = viewport.viewport_ui_cb;
             let mut out = ctx.run_ui(input, |ui| draw(ui));
             out.textures_delta.clear();
-            state.0.lock().unwrap().shapes = out.shapes;
+            let mut s = state.0.lock().unwrap();
+            s.shapes = out.shapes;
+            s.tree = out.platform_output.accesskit_update;
         });
         second
     }
 
     /// Runs a frame of the app (and so of the second window) with `events` in the second window.
-    fn frame(&self, u: &mut Ui, events: Vec<Event>) {
+    pub(crate) fn frame(&self, u: &mut Ui, events: Vec<Event>) {
         self.0.lock().unwrap().events = events;
         u.frame(vec![]);
+    }
+
+    /// The screen-reader tree the second window published in its last frame, while one runs.
+    pub(crate) fn tree(&self) -> egui::accesskit::TreeUpdate {
+        self.0.lock().unwrap().tree.take().expect("the window's own AccessKit update")
     }
 
     fn key(&self, u: &mut Ui, key: Key) {
@@ -122,8 +131,7 @@ fn find_painted(shapes: &[ClippedShape], label: &str) -> Option<Pos2> {
     shapes.iter().rev().find_map(|c| find(&c.shape, label))
 }
 
-/// The middle of the text `label` painted on screen (found without the AccessKit tree, which
-/// counts as a screen reader running and keeps the presentation in the main window).
+/// The middle of the text `label` painted on screen.
 fn painted(u: &mut Ui, label: &str) -> Pos2 {
     painted_maybe(u, label).unwrap_or_else(|| panic!("no {label:?} painted"))
 }
@@ -175,6 +183,23 @@ fn the_prototype_plays_in_its_own_window_while_the_editor_stays_usable() {
     second.click_label(&mut u, "Close");
     assert!(window(&u).is_null());
     assert!(!presenting(&u));
+}
+
+/// With a screen reader running the presentation still opens in a window of its own, which
+/// publishes its own screen-reader tree: its frame buttons are named there.
+#[test]
+fn with_a_screen_reader_running_the_window_publishes_its_own_tree() {
+    let (mut u, a, ..) = setup();
+    let second = Second::install(&u);
+    u.ctx.enable_accesskit();
+    u.run("proto.present", json!({"window": true}));
+    second.frame(&mut u, vec![]);
+    assert_eq!(window(&u)["current"], json!(a), "the presentation is in its window");
+    assert!(!presenting(&u), "not in a tab");
+    let tree = second.tree();
+    for name in ["Previous frame", "Next frame"] {
+        assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(name)), "{name} is named");
+    }
 }
 
 #[test]
