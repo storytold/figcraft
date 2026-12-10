@@ -5,10 +5,10 @@
 //! once the document is saved or closed. The app holds a lock on its folder. At startup, the folders
 //! whose lock is free belong to runs that ended without closing: their copies open again as
 //! unsaved documents (`file.recover`), each of the file it was a copy of: a note beside the copy
-//! (`<uid>.file`) holds the file's path, so saving writes back there and the restored tab of
-//! that file is the recovered document, not a second tab beside it (#3470). A file written after
-//! its copy was (saved by another run) isn't given to the copy, which then opens with no path, so
-//! saving can't replace that. Each such copy **stays until this run has its own copy of
+//! (`<uid>.file`, written whole before the copy) holds the file's path, so saving writes back
+//! there and the restored tab of that file is the recovered document, not a second tab beside it
+//! (#3470), and the file as the document last read or wrote it, so a save refuses to replace what
+//! another app wrote to the file since, as it would have in that run. Each such copy **stays until this run has its own copy of
 //! the document** (or it is saved or closed): until then it is the only copy on disk, and a run
 //! that can't keep copies of its own leaves it for the next start. Then it goes, and its folder
 //! with its last copy. Closing the app normally removes its own.
@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use figcraft_engine::branches::{needs_copy, recovery_copy, stamp};
+use figcraft_engine::branches::{needs_copy, recovery_copy, recovery_file, stamp};
 use figcraft_engine::{DocState, Session};
 use figcraft_format::{Branch, Version};
 use serde_json::json;
@@ -397,7 +397,7 @@ impl Recovery {
             let online =
                 s.online_of(d.uid).map(|(server, file, at)| format!("{server}\n{file}\n{} {} {} {}", at.session, at.client_id, at.seq, at.secret));
             // The file it is of, so the next start saves it back there (#3470).
-            let file = d.path.clone();
+            let file = recovery_file(d);
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_bg = Arc::clone(&cancel);
             let (images, uid) = (Arc::clone(&self.images), d.uid);
@@ -406,22 +406,29 @@ impl Recovery {
                     remove_copy(&path);
                     return false;
                 }
+                // The file's note before the copy, whole or not at all: a copy never sits beside
+                // a note of another file, and one whose note can't be written isn't counted.
+                if let Err(error) = write_file_note(&path.with_extension(FILE), file.as_deref()) {
+                    log::warn!("recovery: can't write the file note of {}: {error}", path.display());
+                    return false;
+                }
                 if !write_atomic(&path, uid, &doc, &versions, &branches, &images) {
+                    // The copy before it may be of the file as it was before a save: without a
+                    // note it comes back with no path rather than with this one's.
+                    let note = path.with_extension(FILE);
+                    settle(std::fs::remove_file(&note), &note);
                     return false;
                 }
                 if cancel_bg.load(Ordering::Acquire) {
                     remove_copy(&path);
                     return false;
                 }
-                // The notes hold the secret the client resumes with and the file's place:
-                // owner-only, as the copy.
-                for (ext, text) in [(FILE, file.as_deref()), (ONLINE, online.as_deref())] {
-                    let note = path.with_extension(ext);
-                    let _ = match text {
-                        Some(text) => write_private(&note, text.as_bytes()),
-                        None => std::fs::remove_file(&note),
-                    };
-                }
+                let note = path.with_extension(ONLINE);
+                let _ = match online {
+                    // The note holds the secret the client resumes with: owner-only, as the copy.
+                    Some(text) => write_private(&note, text.as_bytes()),
+                    None => std::fs::remove_file(&note),
+                };
                 if cancel_bg.load(Ordering::Acquire) {
                     remove_copy(&path);
                     return false;
@@ -607,15 +614,36 @@ fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
     s.execute("collab.recoverFile", &params).ok()?.get("session")?.as_u64()
 }
 
-/// The file the copy at `copy` is of, from its note: `None` without one, or when the file was
-/// written after the copy (saved by another run, say), so saving the copy can't replace that.
-fn file_of(copy: &Path) -> Option<String> {
-    let note = copy.with_extension(FILE);
-    let file = std::fs::read_to_string(&note).ok()?;
-    // The note's time, not the copy's: putting the images back rewrites the copy.
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let newer = modified(Path::new(&file)).zip(modified(&note)).is_some_and(|(file, note)| file > note);
-    (!file.is_empty() && !newer).then_some(file)
+/// Write the note of the file a copy is of (`text`, from [`recovery_file`]) at `note` through a
+/// temporary file and a rename, so it is whole or the one before it; without one, remove it.
+fn write_file_note(note: &Path, text: Option<&str>) -> std::io::Result<()> {
+    let Some(text) = text else {
+        return match std::fs::remove_file(note) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    };
+    let tmp = note.with_extension(format!("{FILE}.tmp"));
+    let written = write_private(&tmp, text.as_bytes()).and_then(|()| std::fs::rename(&tmp, note));
+    if written.is_err() {
+        settle(std::fs::remove_file(&tmp), &tmp);
+    }
+    written
+}
+
+/// `file.recover`'s `file` and `stamp` for the copy at `copy`, from its note (none without one):
+/// the file it is of, and that file as the copy's document last read or wrote it, so a save
+/// refuses to replace what was written to it since (another app's save, say).
+fn file_of(copy: &Path) -> (Option<String>, Option<String>) {
+    let Ok(note) = std::fs::read_to_string(copy.with_extension(FILE)) else { return (None, None) };
+    let mut lines = note.lines();
+    let file = lines.next().filter(|f| !f.is_empty()).map(str::to_string);
+    match lines.next() {
+        // A stamp that can't be read: which file the changes were made on is unknown, so the copy
+        // comes back with no path, as one without a note.
+        Some(stamp) if figcraft_engine::file_access::Stamp::parse(stamp).is_none() => (None, None),
+        stamp => (file, stamp.map(str::to_string)),
+    }
 }
 
 /// Write document `uid`'s `doc` with its version history and branches to `path` through a
@@ -785,7 +813,8 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
             out.waiting.push(Waiting { until: Until::Session(session), copy: file.to_path_buf(), _lock: Some(lock.clone()) });
             return;
         }
-        let params = json!({"path": file.to_string_lossy(), "file": file_of(file)});
+        let (of, stamp) = file_of(file);
+        let params = json!({"path": file.to_string_lossy(), "file": of, "stamp": stamp});
         if let Ok(r) = s.execute("file.recover", &params) {
             out.copies += 1;
             // Its tab: a new one, or the file's own when it was open already.

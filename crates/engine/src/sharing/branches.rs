@@ -200,6 +200,17 @@ pub fn recovery_copy(s: &Session, d: &DocState) -> (Arc<Document>, Vec<figcraft_
     (d.document_itself().clone(), d.versions.clone(), current(s, d.uid))
 }
 
+/// The file a recovery copy of `d` is of, as the note kept beside the copy: its path, then (when
+/// known) the file as `d` last read or wrote it, which `file.recover` takes back as `file` and
+/// `stamp`, so a save refuses to replace what was written to the file since (#3470).
+pub fn recovery_file(d: &DocState) -> Option<String> {
+    let path = d.path.as_ref()?;
+    Some(match &d.on_disk {
+        Some(stamp) => format!("{path}\n{}", stamp.to_text()),
+        None => path.clone(),
+    })
+}
+
 /// The revisions a recovery copy of `d` is of: its own and its branch tabs' (a branch tab's edits
 /// change only its own revision). A new copy is due when they change.
 pub fn stamp(s: &Session, d: &DocState) -> Vec<u64> {

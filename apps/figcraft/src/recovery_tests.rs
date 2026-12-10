@@ -74,11 +74,35 @@ fn crashed(s: &Session, root: &std::path::Path) -> std::path::PathBuf {
     left
 }
 
-/// A copy of a saved file comes back as that file (#3470): a tab already showing it as saved takes
-/// the copy in its place, so the file is one tab that saves to it; once another run wrote the file
-/// after the copy, the copy opens beside it with no path, so saving can't replace that.
+/// A copy whose file note can't be written isn't counted as kept (a quit then asks), and the copy
+/// on disk never sits beside a note of another file: it comes back with no path.
 #[test]
-fn a_copy_comes_back_as_its_file_unless_the_file_was_written_after_it() {
+fn a_copy_whose_file_note_cant_be_written_isnt_kept() {
+    let root = root("file-note");
+    let files = self::root("file-note-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut r = Recovery::start(&root).unwrap();
+    // A folder stands where the note goes (a full disk or a lost permission alike).
+    let note = root.join(std::process::id().to_string()).join(format!("{}.file", s.docs[0].uid));
+    std::fs::create_dir_all(&note).unwrap();
+    std::fs::write(note.join("in the way"), b"x").unwrap();
+    assert!(!r.keep_all(&s), "the note wasn't written: not kept");
+    std::fs::remove_dir_all(&note).unwrap();
+    assert!(r.keep_all(&s), "once it can be, it is");
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
+/// A copy of a saved file comes back as that file (#3470): a tab already showing it as saved takes
+/// the copy in its place, so the file is one tab that saves to it; when another app saved the file
+/// before the copy was written, a save still refuses to replace that until asked.
+#[test]
+fn a_copy_comes_back_as_its_file_and_keeps_what_another_app_saved() {
     let root = root("file");
     let files = self::root("file-saved");
     std::fs::create_dir_all(&files).unwrap();
@@ -95,15 +119,19 @@ fn a_copy_comes_back_as_its_file_unless_the_file_was_written_after_it() {
     assert_eq!(next.docs.len(), 1, "one tab of A");
     let ds = &next.docs[0];
     assert!(ds.uid == uid && ds.is_dirty() && ds.path.as_deref() == Some(path.as_str()));
-    // Saved by that run, then written by another after its copy.
+    // Another app saves the file while this run has unsaved changes, and the copy is written after.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&path, std::fs::read(&path).unwrap()).unwrap();
     next.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
     let _ = std::fs::remove_dir_all(root.join("crashed"));
     crashed(&next, &root);
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    std::fs::write(&path, std::fs::read(&path).unwrap()).unwrap();
     let mut later = Session::empty();
     assert_eq!(recover(&root, &mut later), 1);
-    assert!(later.docs[0].is_dirty() && later.docs[0].path.is_none());
+    assert_eq!(later.docs[0].path.as_deref(), Some(path.as_str()));
+    // The save refuses to replace the other app's, as it would have in the run that made the copy.
+    assert!(later.execute("file.save", &json!({})).is_err(), "the other app's save is kept");
+    assert!(later.ds().unwrap().is_dirty());
+    later.execute("file.save", &json!({"overwrite": true})).expect("replacing it when asked");
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&files);
 }

@@ -218,7 +218,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.recover",
             "Recover file",
-            "{path | data (base64: the copy's bytes, as the browser keeps them), file? (the file the copy is of: saving writes there; a tab that shows it with nothing unsaved takes the copy in its place)}  open a recovery copy (written while the app runs, read back after a crash) as a document with unsaved changes; without `file`, no path: saving asks where → {index}",
+            "{path | data (base64: the copy's bytes, as the browser keeps them), file? (the file the copy is of: saving writes there; a tab that shows it with nothing unsaved takes the copy in its place), stamp? (with `file`: the file as the copy's document last read or wrote it, as kept beside the copy; a save refuses to replace what was written to the file since. Default: the file as it is now)}  open a recovery copy (written while the app runs, read back after a crash) as a document with unsaved changes; without `file`, no path: saving asks where → {index}",
             false,
             recover
         ),
@@ -504,11 +504,20 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
         None => recovered(&req_string("file.recover", p, "path")?)?,
     };
     if let Some(file) = string(p, "file") {
+        let stamp = match string(p, "stamp") {
+            Some(t) => Some(crate::file_access::Stamp::parse(&t).ok_or_else(|| bad("file.recover", "`stamp` isn't a file stamp kept with a copy"))?),
+            None => None,
+        };
         let open = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &file)));
         // Two tabs never write one file: a tab with unsaved changes of its own keeps it.
         if open.is_none_or(|i| !s.docs[i].is_dirty()) {
             ds.path = Some(file);
             ds.note_on_disk();
+            // The file the copy's changes were made on: a save then refuses to replace what
+            // another app wrote to it since, as it would have in the run that made the copy.
+            if stamp.is_some() {
+                ds.on_disk = stamp;
+            }
         }
         // A tab showing the file as saved (opened from the command line, say) takes the copy.
         if let Some(i) = open.filter(|_| ds.path.is_some()) {
