@@ -426,6 +426,9 @@ pub struct Store {
     /// Up to when the team list was last looked at for files whose sharing expired (seconds
     /// since 1970): the ones that left it later end their members' connections.
     listing_checked: u64,
+    /// When the next link that keeps a file on the team list expires after `listing_checked`
+    /// (seconds since 1970), with members; see [`find_listing_expiry`](Self::find_listing_expiry).
+    listing_next: Option<u64>,
     /// Compactions so far (tests count them).
     compactions: u64,
     /// Open files closed by a compaction cut short (their snapshot replaced, their log not):
@@ -595,6 +598,7 @@ impl Store {
             codes: HashMap::new(),
             next_sweep: 0,
             listing_checked: now(),
+            listing_next: None,
             compactions: 0,
             cut_short: Vec::new(),
             free: None,
@@ -619,6 +623,7 @@ impl Store {
             store.note(why);
         }
         store.scan(&dir);
+        store.find_listing_expiry();
         store.blocked = store.read_list::<String>(BLOCKED).iter().filter_map(|s| s.parse().ok()).map(ip_key).collect();
         store.reports = store.read_list(REPORTS);
         Ok(Some(store))

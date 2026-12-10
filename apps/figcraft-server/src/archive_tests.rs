@@ -163,6 +163,28 @@ fn archived_files_survive_a_restart_and_a_removed_file_drops_out() {
     assert!(!kept(dir.path()).contains(old.as_str()));
 }
 
+/// An archived file whose folder can't be looked at (here a link to itself) is skipped at startup
+/// but stays archived when another file is archived: only a folder surely gone drops its mark.
+#[test]
+fn a_file_whose_folder_cant_be_looked_at_stays_archived() {
+    let dir = TempDir::new("archive-unlooked");
+    let at = ip("127.0.0.1");
+    let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+    let publish = |store: &mut Store, name: &str| store.publish(name, &snapshot(name)).unwrap().0.id;
+    let (old, new) = (publish(&mut store, "Old"), publish(&mut store, "New"));
+    let archive = |store: &mut Store, file: &str| {
+        store.team_request(at, None, Admin::SetArchived { file: file.into(), archived: true }, &|_| None, &|_| false).reply
+    };
+    assert_eq!(archive(&mut store, &old), AdminReply::Done);
+    drop(store);
+    let folder = dir.path().join("files").join(&old);
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &folder).unwrap();
+    let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+    assert_eq!(archive(&mut store, &new), AdminReply::Done);
+    assert!(kept(dir.path()).contains(old.as_str()), "{}", kept(dir.path()));
+}
+
 /// A `team-files.json` that isn't JSON, or whose records are incomplete or hold no one: each
 /// counts as damaged. Members still open the team's files; archiving waits until it is restored.
 #[test]

@@ -292,10 +292,11 @@ refuses the connection ("that message couldn't be read"): the app then shows the
 recorded as they are, without their state on the server. An older app never sends it.
 
 **Team members** came later within version 2 the same way. On a server whose operator turned on
-`members`, a connection that opens with `Redeem {code, name}` joins the team with an invitation's
-code: it is answered `Joined {key, team}` (the member's key, shown once; the server keeps its
-SHA-256) and closed, or `Refused`. One that opens with `OpenTeam {key}` is a member's connection,
-answered `TeamReady {name, web, me}` or `Refused`; its `Admin` requests are answered as on a
+`members`, a connection that opens with `Redeem {protocol, client_version, code, name}` joins the
+team with an invitation's code: it is answered `Joined {key, team}` (the member's key, shown once;
+the server keeps its SHA-256) and closed, or `Refused`. One that opens with
+`OpenTeam {protocol, client_version, key}` is a member's connection, answered
+`TeamReady {name, web, me}` or `Refused`; its `Admin` requests are answered as on a
 managing connection, by what the member may do: `team` (each file with the member's own access),
 `members`, `renameMember` and `removeMember` about themself; with edit access `publish` (the file
 goes on the list without share links, answered `files [file]`) and `rename` of a team file; for
@@ -346,7 +347,9 @@ connections and files alike; removing or changing the member ends the connection
 and removing them takes the links to more devices of theirs out of `invites`. `linkDevice` is a new
 variant at the end of `Admin`, so everything an older peer reads is unchanged; a server from
 before it can't read the request and refuses the connection ("that message couldn't be read"), and
-an older app never sends it but joins with such a link as with any invitation.
+an older app never sends it. The app redeems such a link with `Redeem`, as any invitation
+(`team.join`, which then takes the place of the membership this device had on that server); an app
+from before team members joins with neither.
 
 **Archived team files** came later within version 2 the same way. On a member connection,
 `setArchived {file, archived}` archives a file of the team list or brings it back, answered
