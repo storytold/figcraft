@@ -319,6 +319,49 @@ fn text_on_a_path_partly_over_another_layer_judges_the_whole_path() {
 }
 
 #[test]
+fn text_on_a_scaled_shape_judges_where_its_scaled_glyphs_go() {
+    // The grey shape at half size: the text, scaled with it, has its first glyphs (6 on the page)
+    // over the black, which ends 15 past the click; twice that size would reach the page.
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 400, "y": 380, "width": 390, "height": 140, "props": {"fill": "#000000"}})).unwrap();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 600, "height": 200})).unwrap());
+    s.doc_mut().unwrap().get_mut(r).unwrap().transform = figcraft_geom::Affine::new([0.5, 0.0, 0.0, 0.5, 550.0, 400.0]);
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 775.0, 400.0);
+    let t = editing(&s).expect("typing starts on the scaled shape's path");
+    assert!(!fill_color(&s, t).unwrap().is_dark(), "the first glyphs go over the black: light text");
+}
+
+#[test]
+fn centred_and_right_aligned_text_on_a_path_judges_where_its_glyphs_go() {
+    // A black line ending past a black rectangle; the text starts at its end. Left-aligned it runs
+    // off the end over the page; centred or right-aligned it reaches back over the rectangle.
+    let on_path = |align: &str| {
+        let mut s = Session::new();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 550, "width": 120, "height": 100, "props": {"fill": "#000000"}})).unwrap();
+        let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 600, "props": {"fill": "#000000"}})).unwrap());
+        let t = id(s.execute("text.create", &json!({"text": "Along the line here", "x": 0, "y": 0, "props": {"fill": "#0000FF"}})).unwrap());
+        s.execute(align, &json!({"ids": [t]})).unwrap();
+        let mut on = s.doc().unwrap().node(t).unwrap().clone();
+        if let NodeKind::Text(td) = &mut on.kind {
+            td.path = Some(Box::new(figcraft_doc::TextPath::new(&figcraft_geom::BezPath::new())));
+        }
+        let width = figcraft_text::layout_node(&on).map_or(0.0, |(l, _)| l.width);
+        s.execute("text.onPath", &json!({"text": t, "path": v, "start": 1.0})).unwrap();
+        (fill_color(&s, t).unwrap(), width)
+    };
+    let blue = figcraft_color::Color::from_rgba8(0, 0, 255, 255);
+    assert_eq!(on_path("text.alignLeft").0, figcraft_color::Color::BLACK, "off the end, over the page, the line's black goes to the text");
+    // Without a font nothing lays out and the text has no width to reach back with (CI has no fonts).
+    for align in ["text.alignCenter", "text.alignRight"] {
+        let (ink, width) = on_path(align);
+        if width > 60.0 {
+            assert_eq!(ink, blue, "{align}: its glyphs reach over the black, so the line's black stays behind");
+        }
+    }
+}
+
+#[test]
 fn text_on_a_flipped_path_judges_the_part_it_runs_along() {
     // A black line whose last stretch lies over a black rectangle. From 0.9 the text runs over that
     // stretch; flipped, it runs from the other end, over the page.

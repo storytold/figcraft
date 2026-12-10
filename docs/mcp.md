@@ -1809,7 +1809,8 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   The text also takes the path layer's effects when it has any, and its fills when text in them
   shows where it goes: the fills it draws (a fill at no opacity, or a gradient whose stops are all
   clear, draws nothing), laid bottom to top over what the canvas draws behind the path layer at 32
-  points along the way the text runs from `start` (the other way with `flip`), come out at least
+  points along the way the text runs from `start` (the other way with `flip`; centred or
+  right-aligned text from half or all of its width before it), come out at least
   0.15 away from it in OKLab at each of four points within the first two font sizes and at nine in
   ten of them all. A
   gradient or image counts as showing unless an opaque solid fill above it covers it; a fill in a

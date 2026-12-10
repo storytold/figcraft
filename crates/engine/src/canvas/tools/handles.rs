@@ -93,25 +93,27 @@ const NEAR_SAMPLES: usize = 4;
 /// text runs: the page drawn without `path`, sampled first at [`NEAR_SAMPLES`] points where the
 /// first glyphs of text `size` go, then at [`ALONG_SAMPLES`] points along the rest of the way the
 /// text runs from `start` (0..1 by length; a closed path goes round, an open one ends; `flip` runs
-/// it the other way, as `figcraft_text::onpath` lays it out). What is behind is what the canvas
-/// draws there, whatever its shape (an ellipse, a turned layer, one that covers part of the path).
-/// Empty when it can't be drawn. Sample once and pass the colours to [`fills_show_on`] and
+/// it the other way, as `figcraft_text::onpath` lays it out). `size` and `shift` (how far before
+/// `start` centred or right-aligned text begins) are in the layer's own units, as the text, which
+/// takes the layer's transform, lays out in them. What is behind is what the canvas draws there,
+/// whatever its shape (an ellipse, a turned layer, one that covers part of the path). Empty when it
+/// can't be drawn. Sample once and pass the colours to [`fills_show_on`] and
 /// [`readable_text_fills_over`].
-pub(crate) fn colours_along(doc: &Document, path: &figcraft_doc::Node, start: f64, flip: bool, size: f64) -> Vec<figcraft_color::Color> {
+pub(crate) fn colours_along(doc: &Document, path: &figcraft_doc::Node, start: f64, flip: bool, size: f64, shift: f64) -> Vec<figcraft_color::Color> {
     let (Some(page), Some(geom)) = (doc.page_of(path.id), figcraft_doc::geometry::stroke_geometry(path)) else { return Vec::new() };
     let Some(line) = figcraft_geom::measure::polylines(&geom).and_then(|l| l.into_iter().next()) else { return Vec::new() };
+    let len = line.length().max(1e-9);
     let start = if start.is_finite() { start.clamp(0.0, 1.0) } else { 0.0 };
+    let origin = start - if shift.is_finite() { shift.max(0.0) } else { 0.0 } / len;
     // As the text lays out: a subpath ending where it starts goes round.
     let closed = line.closed || matches!((line.points.first(), line.points.last()), (Some(a), Some(b)) if (*a - *b).hypot() < 1e-6);
-    let span = if closed { 1.0 } else { 1.0 - start };
+    let span = if closed { 1.0 } else { (1.0 - origin).clamp(0.0, 1.0) };
     let world = doc.world_transform(path.id);
-    // Page units to the layer's own length (a layer shown scaled runs its glyphs over less of it).
-    let page_per_layer = world.determinant().abs().sqrt().max(1e-9);
-    let em = if size.is_finite() && size > 0.0 { size } else { 12.0 } / page_per_layer / line.length().max(1e-9);
+    let em = if size.is_finite() && size > 0.0 { size } else { 12.0 } / len;
     let near = (1..=NEAR_SAMPLES).map(|k| em * k as f64 / 2.0);
     let rest = (0..ALONG_SAMPLES).map(|i| span * (i as f64 + 0.5) / ALONG_SAMPLES as f64);
-    // Past an open path's end glyphs are hidden: its end stands in for them.
-    let at = |d: f64| if closed { (start + d).rem_euclid(1.0) } else { (start + d).min(1.0) };
+    // Past an open path's ends glyphs are hidden: its ends stand in for them.
+    let at = |d: f64| if closed { (origin + d).rem_euclid(1.0) } else { (origin + d).clamp(0.0, 1.0) };
     let points: Option<Vec<Point>> = near.chain(rest).map(|d| line.at(if flip { 1.0 - at(d) } else { at(d) }).map(|(p, _)| world * p)).collect();
     let Some(points) = points.filter(|p| p.iter().all(|p| p.x.is_finite() && p.y.is_finite())) else { return Vec::new() };
     let (x0, y0) = points.iter().fold((f64::MAX, f64::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)));

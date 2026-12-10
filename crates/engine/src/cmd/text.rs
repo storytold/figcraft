@@ -339,11 +339,25 @@ fn on_path(s: &mut Session, p: &Value) -> Result<Value> {
     // As the Text on a path tool: a fill the text could not be seen in where it goes stays behind.
     let start = num(p, "start").filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
     let flip = boolean(p, "flip").unwrap_or(false);
-    let size = match doc.node(text).map(|n| &n.kind) {
-        Some(NodeKind::Text(t)) => t.style.font_size,
-        _ => 0.0,
+    // Where its glyphs go: laid out as on the path, centred or right-aligned text starts half or all
+    // of its width before `start` (`figcraft_text::onpath`).
+    let mut on = doc.get(text)?.clone();
+    if let NodeKind::Text(t) = &mut on.kind {
+        t.path = Some(Box::new(TextPath::new(&geom)));
+    }
+    let width = figcraft_text::layout_node(&on).map_or(0.0, |(l, _)| l.width);
+    let (size, shift) = match &on.kind {
+        NodeKind::Text(t) => (
+            t.style.font_size,
+            match t.align_h {
+                TextAlignH::Center => width / 2.0,
+                TextAlignH::Right => width,
+                TextAlignH::Left | TextAlignH::Justified => 0.0,
+            },
+        ),
+        _ => (0.0, 0.0),
     };
-    let behind = crate::tools::colours_along(doc, pn, start, flip, size);
+    let behind = crate::tools::colours_along(doc, pn, start, flip, size, shift);
     let fills = crate::tools::fills_show_on(pn, &behind).then(|| (pn.fills.clone(), pn.styles.fill.clone()));
     let effects = (!pn.effects.is_empty()).then(|| (pn.effects.clone(), pn.styles.effect.clone()));
     let moved = |k: &str| match super::lists::list_binding(k) {
