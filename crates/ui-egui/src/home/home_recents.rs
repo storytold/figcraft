@@ -802,6 +802,9 @@ fn interact(ui: &Ui, resp: &Response, recents: &mut Recents, file: &Shown, menu:
         recents.selected = Some(file.path.clone());
         resp.request_focus();
     }
+    if resp.secondary_clicked() {
+        crate::menus::forget_tree(&resp.ctx, crate::home_projects::file_menu_root());
+    }
     crate::right::context_popup(resp).show(|ui| {
         if crate::right::menu_item(ui, tr("Open"), "") {
             action = Some(Action::Open(file.path.clone()));
