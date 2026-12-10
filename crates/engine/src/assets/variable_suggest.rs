@@ -203,12 +203,10 @@ fn hardcoded(n: &Node) -> Vec<Hardcoded> {
     let lists = [(BoundList::Fills, &n.fills, n.styles.fill.is_some()), (BoundList::Strokes, &n.strokes, n.styles.stroke.is_some())];
     for (list, paints, styled) in lists {
         for (i, p) in paints.iter().enumerate().filter(|_| !styled) {
-            if let PaintKind::Solid { color } = &p.kind
+            if let Some(value) = typed_color(p)
                 && p.visible
                 && paint_binding_key(n, list == BoundList::Fills, i).is_none()
             {
-                // The paint's typed alpha is the colour's; an opacity set on its own is not.
-                let value = Val::Color(color.with_alpha(color.a * p.color_alpha));
                 out.push(Hardcoded { field: list.key(i, "color"), value, paint: (paints.len() == 1).then(|| p.clone()) });
             }
         }
@@ -216,13 +214,32 @@ fn hardcoded(n: &Node) -> Vec<Hardcoded> {
     out
 }
 
-/// The colour of a paint style holding one solid paint that would paint like `p` but for that
-/// colour: visible as `p` is, in the same blend mode. The colours carry each paint's opacity, so
-/// an opacity of its own on `p` is kept in the comparison (applying the style replaces it).
+/// A solid paint's colour with its typed alpha: what a colour variable or the colour of a style
+/// stands for. An opacity set on its own is not part of it (see [`own_opacity`]).
+fn typed_color(p: &Paint) -> Option<Val> {
+    match &p.kind {
+        PaintKind::Solid { color } => Some(Val::Color(color.with_alpha(color.a * p.color_alpha))),
+        _ => None,
+    }
+}
+
+/// The opacity a paint sets on its own, apart from its colour's typed alpha.
+fn own_opacity(p: &Paint) -> f32 {
+    if p.color_alpha > 0.0 { p.opacity / p.color_alpha } else { p.opacity }
+}
+
+/// The colours of `p` and of a paint style holding one solid paint that would paint like `p` but
+/// for the colour: visible as `p` is, in the same blend mode, with the same opacity of its own
+/// (applying the style replaces the paint, so only its colour may differ, within the tolerance).
 fn style_color(kind: &StyleKind, p: &Paint) -> Option<(Val, Val)> {
     match kind {
-        StyleKind::Paint { paints } if paints.len() == 1 && paints[0].visible == p.visible && paints[0].blend == p.blend => {
-            Some((Val::Color(p.solid_color()?), Val::Color(paints[0].solid_color()?)))
+        StyleKind::Paint { paints }
+            if paints.len() == 1
+                && paints[0].visible == p.visible
+                && paints[0].blend == p.blend
+                && (own_opacity(&paints[0]) - own_opacity(p)).abs() < 1e-4 =>
+        {
+            Some((typed_color(p)?, typed_color(&paints[0])?))
         }
         _ => None,
     }

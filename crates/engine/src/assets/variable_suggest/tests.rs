@@ -231,11 +231,20 @@ fn paint_styles_must_paint_like_the_layer_but_for_the_colour() {
         .collect();
     assert!(!paints[1].visible && paints[2].blend != paints[0].blend);
     let plain = rect(&mut s, json!({"fill": "#FF0000"}));
+    // A fill with an opacity of its own, slightly or clearly below the opaque style's.
+    let nearly = rect(&mut s, json!({"fill": "#FF0000"}));
+    ex(&mut s, "fill.set", json!({"ids": [nearly], "index": 0, "opacity": 0.98}));
     let faded = rect(&mut s, json!({"fill": "#FF0000"}));
     ex(&mut s, "fill.set", json!({"ids": [faded], "index": 0, "opacity": 0.5}));
     let rows = suggest(&mut s);
     assert_eq!(names(&rows, plain, "fills/0/color"), ["Opaque"], "hidden and multiplied paints paint otherwise");
+    assert!(!listed(&rows, nearly), "applying the opaque style would drop even a 98% opacity: {rows:?}");
     assert!(!listed(&rows, faded), "applying the opaque style would drop the fill's own opacity: {rows:?}");
+    // A style with the same opacity of its own matches, its colour within the tolerance.
+    ex(&mut s, "style.create", json!({"type": "paint", "name": "Half", "value": [{"type": "solid", "color": "#FD0000", "opacity": 0.5}]}));
+    let rows = suggest(&mut s);
+    assert_eq!(names(&rows, faded, "fills/0/color"), ["Half"]);
+    assert!(!listed(&rows, nearly), "{rows:?}");
 }
 
 #[test]
