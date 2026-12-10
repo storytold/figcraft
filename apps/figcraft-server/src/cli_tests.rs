@@ -226,7 +226,7 @@ fn parsing_the_members_commands() {
     }
     let c = parse_env(&args(&["--members", "--team-name", "Studio"]), team).unwrap().config;
     assert!(c.members && c.team_name == "Studio");
-    assert!(parse(&args(&["--members"])).unwrap_err().contains("team_files"), "members need a team list");
+    assert!(parse_env(&args(&["--members"]), |_| None).unwrap_err().contains("team_files"), "members need a team list");
 }
 
 #[test]
