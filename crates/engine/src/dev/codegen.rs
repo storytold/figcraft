@@ -1527,11 +1527,15 @@ mod tests {
         set_crop(&mut s, Some(ImagePaint::crop_from_rect(0.0, 0.0, 1.0, 1.0)));
         let dart = code_for(s.doc().unwrap(), id, CodeLang::Flutter);
         assert!(dart.contains("// image crop left out") && dart.contains("fit: BoxFit.cover)"), "{dart}");
-        // A smaller picture moved partly out of the box, leaving the rest of the box empty: 100 x 75
-        // at (150, 0), the alignment past 1 putting it beyond the far edge.
+        // A smaller picture inside the box, the rest of the box left empty: 100 x 75 at (50, 0).
+        set_crop(&mut s, Some(ImagePaint::crop_from_rect(0.25, 0.0, 0.75, 0.625)));
+        let dart = code_for(s.doc().unwrap(), id, CodeLang::Flutter);
+        assert!(dart.contains("fit: BoxFit.none, alignment: Alignment(0, -1), scale: 0.04)") && !dart.contains("crop left out"), "{dart}");
+        // Moved half out of the box, 100 x 75 at (150, 0): an alignment past 1 would paint it past
+        // the layer's edge, unclipped, so Flutter says it covers instead.
         set_crop(&mut s, Some(ImagePaint::crop_from_rect(0.75, 0.0, 1.25, 0.625)));
         let dart = code_for(s.doc().unwrap(), id, CodeLang::Flutter);
-        assert!(dart.contains("fit: BoxFit.none, alignment: Alignment(2, -1), scale: 0.04)") && !dart.contains("crop left out"), "{dart}");
+        assert!(dart.contains("// image crop left out") && dart.contains("fit: BoxFit.cover)") && !dart.contains("Alignment(2"), "{dart}");
         // As wide as the box but moved 50 right: every alignment puts it at the left edge, so Flutter
         // says it covers instead.
         set_crop(&mut s, Some(ImagePaint::crop_from_rect(0.25, 0.0, 1.25, 1.25)));
