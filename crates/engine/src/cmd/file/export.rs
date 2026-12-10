@@ -501,6 +501,29 @@ pub(super) fn export_frames_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+/// `file.exportMarkdown`: a document's source as written, as a `.md` file.
+pub(super) fn export_markdown(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.exportMarkdown";
+    let doc = s.doc()?;
+    let from = match crate::params::opt_id(cmd, p, "id")? {
+        Some(i) => i,
+        None => match s.selection()[..] {
+            [i] => i,
+            _ => return Err(EngineError::Disabled(cmd.into(), "select a document".into())),
+        },
+    };
+    doc.get(from)?;
+    let d = crate::markdown_doc::document_of(doc, from).ok_or_else(|| bad(cmd, format!("{from} is not a document or in one")))?;
+    let source = doc.get(d)?.markdown.clone().unwrap_or_default();
+    match string(p, "path") {
+        Some(path) => {
+            write(&path, source.as_bytes())?;
+            Ok(json!({"id": d, "path": path, "bytes": source.len()}))
+        }
+        None => Ok(json!({"id": d, "format": "md", "data": base64::engine::general_purpose::STANDARD.encode(source.as_bytes())})),
+    }
+}
+
 #[cfg(test)]
 mod filename_tests {
     use super::*;

@@ -74,10 +74,12 @@ pub enum ToolId {
     CodeBlock,
     InkLasso,
     Tape,
+    /// Places a Markdown document (a design file's tool).
+    Document,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 31] = [
+    pub const ALL: [ToolId; 32] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -109,6 +111,7 @@ impl ToolId {
         ToolId::CodeBlock,
         ToolId::InkLasso,
         ToolId::Tape,
+        ToolId::Document,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -143,6 +146,7 @@ impl ToolId {
             ToolId::CodeBlock => "codeBlock",
             ToolId::InkLasso => "inkLasso",
             ToolId::Tape => "tape",
+            ToolId::Document => "document",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -186,6 +190,7 @@ impl ToolId {
             ToolId::CodeBlock => "Code block",
             ToolId::InkLasso => "Lasso select",
             ToolId::Tape => "Washi tape",
+            ToolId::Document => "Document",
         }
     }
 

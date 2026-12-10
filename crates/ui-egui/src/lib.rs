@@ -282,6 +282,8 @@ mod local_fonts_tests;
 #[cfg(test)]
 mod make_slot_naming_tests;
 #[cfg(test)]
+mod markdown_panel_tests;
+#[cfg(test)]
 mod measure_nudge_tests;
 #[cfg(test)]
 mod menu_aim_tests;
@@ -551,6 +553,7 @@ pub use panels::icons_panel;
 pub use panels::layers;
 pub use panels::layout_panel;
 pub use panels::list_drag;
+pub use panels::markdown_panel;
 pub use panels::mind_outline;
 pub use panels::proto_editor;
 pub use panels::proto_media;
@@ -781,6 +784,9 @@ pub struct UiState {
     pub tool_flyout: Option<&'static str>,
     /// On a board: the Design panel is shown (boards hide it until asked for).
     pub board_panel: bool,
+    /// The selected document's Markdown field takes the keyboard when it next shows (a document
+    /// just placed or double-clicked).
+    pub focus_markdown: bool,
     /// The toolbar's Draw mode (the mode switcher's first): the drawing tools each get a button.
     pub draw_mode: bool,
     pub last_error: Option<String>,
@@ -1007,6 +1013,7 @@ impl Default for UiState {
             follow_system: false,
             tool_flyout: None,
             board_panel: false,
+            focus_markdown: false,
             draw_mode: false,
             last_error: None,
             pending_opens: Vec::new(),

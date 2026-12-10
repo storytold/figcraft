@@ -989,8 +989,15 @@ pub fn multiline_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize
     let t = Tokens::get(ui.ctx());
     let te = id.with("te");
     let focused = ui.memory(|m| m.has_focus(te));
-    let mut text: String = if focused { ui.data(|d| d.get_temp(id)).unwrap_or_else(|| value.to_string()) } else { value.to_string() };
-    let mut done = false;
+    let draft: Option<String> = ui.data(|d| d.get_temp(id));
+    // A draft is kept only while the field has focus. One the field held last frame lost the focus
+    // before the field was drawn (a click on the canvas), and still commits; one from a field that
+    // was hidden meanwhile was never seen leaving, and is dropped.
+    let frame = ui.ctx().cumulative_frame_nr();
+    let held = ui.data(|d| d.get_temp::<u64>(id.with("held"))).is_some_and(|f| f + 1 == frame);
+    let left = !focused && held && draft.is_some();
+    let mut text: String = if focused || left { draft.unwrap_or_else(|| value.to_string()) } else { value.to_string() };
+    let mut done = left;
     ui.horizontal(|ui| {
         ui.add_space(PAD);
         let w = ui.available_width() - PAD;
@@ -1006,14 +1013,17 @@ pub fn multiline_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize
             )
         });
         crate::shortcuts::release_field_for_save(&r.inner);
-        done = r.inner.lost_focus();
+        done |= r.inner.lost_focus();
     });
     if done {
         ui.data_mut(|d| d.remove::<String>(id));
         return (text != value).then_some(text);
     }
     if ui.memory(|m| m.has_focus(te)) {
-        ui.data_mut(|d| d.insert_temp(id, text));
+        ui.data_mut(|d| {
+            d.insert_temp(id, text);
+            d.insert_temp(id.with("held"), frame);
+        });
     }
     None
 }
