@@ -291,6 +291,10 @@ impl FigApp {
         // Control/window work and this pass's physical tab click may have replaced the owner.
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
+        // First, on every screen the Local variables window shows over (the editor, Home, the
+        // presenter), before the panels, the canvas (an open comment thread closes on Escape) and the
+        // dialogs: Escape during a drag in that window ends the drag, and nothing else.
+        crate::variables_panel::keys(self, &ctx);
         if self.ui.present.is_some() || (view_only && !embed_canvas) {
             // Leaving the editor ends the way back from a main component to its instance.
             self.leave_return_to_instance();
@@ -330,9 +334,6 @@ impl FigApp {
             self.observe_ime(&ctx, false);
             return;
         }
-        // First, before the panels and the canvas (an open comment thread closes on Escape): Escape
-        // during a drag in the Local variables window ends the drag, and nothing else.
-        crate::variables_panel::keys(self, &ctx);
         let hidden = self.session.ds().map(|d| d.view.ui_hidden).unwrap_or(false);
         // Minimized (Shift+Cmd/Ctrl+\, the Minimize button by the file name): "collapses the
         // navigation bar, left sidebar, and right sidebar"; "If you select an object while the
