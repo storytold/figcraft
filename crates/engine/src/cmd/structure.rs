@@ -617,6 +617,8 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
             let hid = doc.alloc_id();
             let mut h = Node::new(hid, if fills { NodeKind::Frame } else { NodeKind::Group }, n.name.clone(), n.width, n.height);
             (h.transform, h.child_layout, h.clip) = (n.transform, n.child_layout.clone(), false);
+            // Hidden layers and locked proportions change how the flow sizes and places the slot.
+            (h.visible, h.constrain_proportions) = (n.visible, n.constrain_proportions);
             h.fills.clear();
             doc.insert(h, parent, index)?;
             (hid, None)

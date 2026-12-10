@@ -118,11 +118,15 @@ fn pieces_in_an_auto_layout_frame_keep_their_places() {
         ("rotated", SIDE_BY_SIDE, "horizontal", json!({"rotation": 20})),
         ("rotated diagonal", DIAGONAL, "horizontal", json!({"rotation": 45})),
         ("fill", SIDE_BY_SIDE, "horizontal", json!({"layoutSizingHorizontal": "FILL"})),
+        // Locked proportions make a filling layer's height follow its width.
+        ("locked fill", SIDE_BY_SIDE, "horizontal", json!({"layoutSizingHorizontal": "FILL", "constrainProportions": true})),
+        // A hidden layer takes no room, so its neighbours sit where it would be.
+        ("hidden", SIDE_BY_SIDE, "horizontal", json!({"visible": false})),
         ("grid cell", SIDE_BY_SIDE, "grid", json!({"gridColumn": 2, "gridRow": 1, "gridAlignH": "max"})),
     ];
     let mut failures = Vec::new();
     for (case, path, direction, props) in cases {
-        let fill = case == "fill";
+        let fill = case.ends_with("fill");
         let mut s = Session::new();
         let v = id(&run(&mut s, "vector.create", json!({"path": path, "x": 20, "y": 20, "props": {"fill": "#FF0000"}}))["id"]);
         let (a, b) = (rectangle(&mut s, 150.0), rectangle(&mut s, 200.0));
