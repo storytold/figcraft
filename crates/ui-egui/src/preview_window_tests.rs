@@ -23,6 +23,18 @@ fn click_second_button(u: &mut Ui) {
     click(u, at);
 }
 
+/// The preview's window publishes its own screen-reader tree, as every window does, so the pane
+/// pops out with a screen reader running too.
+#[test]
+fn the_pane_pops_out_with_a_screen_reader_running() {
+    let (mut u, ..) = setup();
+    u.ctx.set_embed_viewports(false);
+    u.ctx.enable_accesskit();
+    u.run("proto.preview", json!({}));
+    click_second_button(&mut u);
+    assert!(windowed(&u), "the pop-out button sits next to Close");
+}
+
 #[test]
 fn the_pane_pops_out_and_back_where_the_app_has_windows() {
     let (mut u, a, _, _) = setup();
