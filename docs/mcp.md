@@ -2529,8 +2529,9 @@ reached, or that no longer knows the key (the member was taken out), says so in 
   `team.removeProject {team, id}` → `{removed, files}` (its files stay in the team, in no
   project). A server older than projects answers them with an error that says so.
 - `team.setPrivate {team, file, private, member?}` → `{team, file, private, privateTo,
-  privateToName, mine, listed}`: `private: true` makes the file private to you (edit access; a
-  team admin may name another `member`): only that member sees and opens it (not even an admin is
+  privateToName, mine, listed}`: `private: true` makes a file you put in the team private to you
+  (edit access; the server refuses a file someone else put there; a team admin may make any file
+  private, and name another `member`): only that member sees and opens it (not even an admin is
   shown someone else's), and the server disconnects the others in it (an open copy closes with
   the server's reason, for good). `private: false` shares it with the whole team again: your own
   private file at any access, or any file for an admin. `listed` is false once the file is

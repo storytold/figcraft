@@ -124,8 +124,9 @@ impl Script {
                 AdminReply::Failed { reason: "this server keeps no private or archived files".into() }
             }
             // The server's rules and words: another's private file isn't one of yours to see; you
-            // make a file private to yourself with edit access and give your own back at any
-            // access; an admin does anything.
+            // make a file private to yourself with edit access (the server also checks you put it
+            // in the team, which this script doesn't keep) and give your own back at any access;
+            // an admin does anything.
             Admin::SetPrivate { file, .. } | Admin::SetArchived { file, .. }
                 if !me.admin && self.private.get(file.as_str()).is_some_and(|m| *m != me.id) =>
             {

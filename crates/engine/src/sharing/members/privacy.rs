@@ -112,7 +112,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.setPrivate",
             "Make team file private",
-            "{team, file (its id, from `team.files`), private (true: only one member sees and opens it; false: the whole team's again), member? (with private: true, the member it is private to, from `team.members`; team admins only; omitted: yourself)} → {team, file, private, privateTo, privateToName, mine, listed (it is still on the team's list for you: false once it is private to someone else)}: the others in the file are disconnected when it becomes private (for good: their copies stay open). You make a file private to yourself with edit access and share your own private file again at any access; a team admin may do either for any file, and is never shown someone else's private files. A server older than private files says so",
+            "{team, file (its id, from `team.files`), private (true: only one member sees and opens it; false: the whole team's again), member? (with private: true, the member it is private to, from `team.members`; team admins only; omitted: yourself)} → {team, file, private, privateTo, privateToName, mine, listed (it is still on the team's list for you: false once it is private to someone else)}: the others in the file are disconnected when it becomes private (for good: their copies stay open). You make a file you put in the team private to yourself, with edit access (the server refuses a file someone else put there), and share your own private file again at any access; a team admin may do either for any file, and is never shown someone else's private files. A server older than private files says so",
             false,
             set_private
         ),
