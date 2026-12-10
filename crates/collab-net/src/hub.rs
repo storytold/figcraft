@@ -119,6 +119,7 @@ pub fn about_members(req: &Admin) -> bool {
             | Admin::SetMember { .. }
             | Admin::RemoveMember { .. }
             | Admin::RenameMember { .. }
+            | Admin::LinkDevice { .. }
     )
 }
 
