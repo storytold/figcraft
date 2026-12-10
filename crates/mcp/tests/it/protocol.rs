@@ -245,6 +245,21 @@ fn design_language_documents_are_listed_and_read_whole() {
 }
 
 #[test]
+fn a_document_nested_deeper_than_an_inspection_goes_is_still_listed() {
+    let mut c = Client::new();
+    let mut parent = c.create(json!({"type": "frame", "name": "Level 0", "width": 600, "height": 400}));
+    for i in 1..70 {
+        parent = c.create(json!({"type": "frame", "name": format!("Level {i}"), "width": 600, "height": 400, "parent": parent}));
+    }
+    let deep = c.run("node.create", json!({"type": "document", "name": "Deep", "markdown": "Deep rules", "parent": parent}))["id"].clone();
+    let all = c.ok("design_documents", json!({}));
+    assert_eq!(all["documents"][0]["id"], deep, "{all}");
+    assert_eq!(all["documents"][0]["markdown"], "Deep rules");
+    let list = c.rpc("resources/list", json!({}));
+    assert!(list["result"]["resources"].as_array().unwrap().iter().any(|r| r["uri"] == format!("figcraft://markdown/{deep}")));
+}
+
+#[test]
 fn prompts_list_and_get() {
     let mut c = Client::new();
     let r = c.rpc("prompts/list", json!({}));

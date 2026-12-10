@@ -3072,13 +3072,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         image_names: image_names.clone(),
         images: images.clone(),
     });
-    let mut context = selection_context(app, &layers);
-    for extra in [pages_context(app), design_system(app), skills_catalog(&mut app.chat)].into_iter().flatten() {
-        context = Some(match context {
-            Some(c) => format!("{extra}\n\n{c}"),
-            None => extra,
-        });
-    }
+    let context = request_context(app, &layers);
     app.chat.draft.clear();
     app.chat.error = None;
     if !layers.is_empty() || !image_names.is_empty() || !skill_names.is_empty() {
@@ -3104,6 +3098,19 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         app.chat.running = false;
         app.chat.turn_failed = true;
     }
+}
+
+/// Everything a request carries besides the person's words: the skills, the design system and
+/// documents, the pages and the layers' design context.
+pub(crate) fn request_context(app: &mut FigApp, layers: &[LayerRef]) -> Option<String> {
+    let mut context = selection_context(app, layers);
+    for extra in [pages_context(app), design_system(app), skills_catalog(&mut app.chat)].into_iter().flatten() {
+        context = Some(match context {
+            Some(c) => format!("{extra}\n\n{c}"),
+            None => extra,
+        });
+    }
+    context
 }
 
 /// What the agent is told about the open document: the design context of the layers attached to
@@ -3369,6 +3376,10 @@ shadows with effectStyle, existing components with instance.create. Add a raw va
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
+    // The text holds long documents shortened: an edit in what was left out is a change too.
+    if let Ok(doc) = app.session.doc() {
+        figcraft_agent::documents::list(doc).iter().for_each(|(_, md)| md.hash(&mut h));
+    }
     let hash = h.finish();
     if app.chat.design_sent == Some(hash) {
         return None;

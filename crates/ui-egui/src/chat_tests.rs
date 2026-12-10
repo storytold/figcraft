@@ -292,6 +292,64 @@ fn a_request_carries_the_design_language_documents_and_again_once_one_changed() 
     assert!(crate::chat::design_system(&mut app).is_none(), "not again while it is the same");
     app.session.execute("node.set", &json!({"id": d, "props": {"markdown": "# Voice\n\nWarm and plain."}})).expect("edited");
     assert!(crate::chat::design_system(&mut app).is_some_and(|t| t.contains("Warm and plain.")), "again once it changed");
+
+    // An edit of the same length in the middle a long document is shortened by is a change too.
+    let long = |word: &str| format!("# Rules\n\n{0}{word}{0}", "Keep it plain. ".repeat(2_000));
+    app.session.execute("node.set", &json!({"id": d, "props": {"markdown": long("alpha")}})).expect("edited");
+    assert!(crate::chat::design_system(&mut app).is_some_and(|t| !t.contains("alpha")), "the middle is left out of the request");
+    app.session.execute("node.set", &json!({"id": d, "props": {"markdown": long("omega")}})).expect("edited");
+    assert!(crate::chat::design_system(&mut app).is_some(), "again after an edit in the part left out");
+}
+
+#[test]
+fn an_agent_tab_request_carries_the_documents_in_its_provider_payload() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nNo exclamation marks, ever."})).expect("created");
+    let context = crate::chat::request_context(&mut app, &[]);
+
+    // A stand-in OpenAI-compatible endpoint that hands over each request body and answers "Done."
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (bodies, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
+            let sse = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &format!("http://{addr}/v1"));
+    p.model = "m".into();
+    p.api_key = "k".into();
+    let (bridge, remote) = figcraft_agent::bridge::pair("Test", Arc::new(|| {}));
+    drop(bridge);
+    let mut agent = figcraft_agent::Agent::new(p, remote);
+    let _ = agent.run_turn("Make a sign-up screen", context, &|_| {}, &Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("a request reached the endpoint");
+    assert!(body.contains("No exclamation marks, ever.") && body.contains("Make a sign-up screen"), "{body}");
 }
 
 #[test]

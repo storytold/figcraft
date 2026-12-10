@@ -33,18 +33,19 @@ impl DesignDocument {
     }
 }
 
-/// Every Markdown document layer on every page, in page and layer order.
-// shortcut: reads the tree as deep as an inspection goes (64 levels); a document nested deeper is
-// left out, which only a generated file reaches.
+/// The fields a walk for documents reads.
+pub(crate) const DOCUMENT_FIELDS: [&str; 2] = ["name", "markdown"];
+
+/// Every Markdown document layer on every page, in page and layer order, however deep.
 pub fn design_documents(b: &mut dyn Backend) -> Result<Vec<DesignDocument>, String> {
-    let tree = b.call("document.inspect", json!({"allPages": true, "depth": 64, "fields": ["name", "markdown"]}))?;
-    fn children(n: &Value) -> std::slice::Iter<'_, Value> {
-        n.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter()
+    let tree = b.call("document.inspect", json!({"allPages": true, "depth": 64, "fields": DOCUMENT_FIELDS}))?;
+    fn children(n: &Value) -> impl Iterator<Item = Value> + '_ {
+        n.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().rev().cloned()
     }
     let mut out = Vec::new();
     for page in tree.get("pages").and_then(Value::as_array).into_iter().flatten() {
         let page_name = page.get("name").and_then(Value::as_str).unwrap_or_default();
-        let mut stack: Vec<&Value> = children(page).rev().collect();
+        let mut stack: Vec<Value> = children(page).collect();
         while let Some(n) = stack.pop() {
             let id = n.get("id").and_then(figcraft_engine::params::id_of);
             match (id, n.get("markdown").and_then(Value::as_str)) {
@@ -55,7 +56,12 @@ pub fn design_documents(b: &mut dyn Backend) -> Result<Vec<DesignDocument>, Stri
                     page: page_name.to_string(),
                     markdown: md.to_string(),
                 }),
-                _ => stack.extend(children(n).rev()),
+                // An inspection stops at 64 levels and only counts the children there: go on below.
+                (Some(id), None) if n.get("childCount").is_some() => {
+                    let deeper = b.call("node.get", json!({"id": id.0, "depth": 64, "fields": DOCUMENT_FIELDS}))?;
+                    stack.extend(children(&deeper));
+                }
+                _ => stack.extend(children(&n)),
             }
         }
     }

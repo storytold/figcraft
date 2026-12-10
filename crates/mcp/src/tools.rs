@@ -551,14 +551,12 @@ fn design_context(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolRes
 
 /// The file's Markdown document layers with their sources whole, or the one `id` names.
 fn design_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
-    let id = a.get("id").filter(|v| !v.is_null()).map(id_arg).transpose()?;
-    let docs = crate::resources::design_documents(b)?;
-    let docs: Vec<Value> = docs.iter().filter(|d| id.is_none_or(|id| d.id == id)).map(|d| d.to_json()).collect();
-    if let Some(id) = id
-        && docs.is_empty()
-    {
-        return Err(format!("layer {id} is not a document on a page of this file"));
+    if let Some(id) = a.get("id").filter(|v| !v.is_null()).map(id_arg).transpose()? {
+        let n = b.call("node.get", json!({"id": id, "depth": 0, "fields": crate::resources::DOCUMENT_FIELDS}))?;
+        let Some(md) = n.get("markdown").and_then(Value::as_str) else { return Err(format!("layer {id} is not a document")) };
+        return Ok(ToolResult::json(&json!({"documents": [{"id": id, "name": n.get("name"), "markdown": md}]})));
     }
+    let docs: Vec<Value> = crate::resources::design_documents(b)?.iter().map(|d| d.to_json()).collect();
     Ok(ToolResult::json(&json!({"documents": docs})))
 }
 
