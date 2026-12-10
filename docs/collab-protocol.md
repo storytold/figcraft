@@ -291,6 +291,26 @@ so everything an older peer reads is unchanged. A server from before it can't re
 refuses the connection ("that message couldn't be read"): the app then shows the files it has
 recorded as they are, without their state on the server. An older app never sends it.
 
+**Team members** came later within version 2 the same way. On a server whose operator turned on
+`members`, a connection that opens with `Redeem {code, name}` joins the team with an invitation's
+code: it is answered `Joined {key, team}` (the member's key, shown once; the server keeps its
+SHA-256) and closed, or `Refused`. One that opens with `OpenTeam {key}` is a member's connection,
+answered `TeamReady {name, web, me}` or `Refused`; its `Admin` requests are answered as on a
+managing connection, by what the member may do: `team` (each file with the member's own access),
+`members`, `renameMember` and `removeMember` about themself; with edit access `publish` (the file
+goes on the list without share links, answered `files [file]`) and `rename` of a team file; for
+admins `invite` (`invited`, with the code shown once), `invites`, `revokeInvite`, `setMember`, the
+member requests about anyone and `remove` of a team file; anything else `Failed`. A managing
+connection (the server key) may make every member request. A `Hello` whose token is a member's key
+joins any file on the team list with the member's access, under the member's name (a `name` signal
+from them is dropped). `setMember` and `removeMember` end that member's connections with `Refused`
+and the reason. With members on, `ResolveTeam` and `Admin team` on an `OpenHosting` connection are
+refused, and publishing without the key goes through a member connection. All are new variants at
+the end of their enums (`MemberInfo`, `TeamInfo`, `InviteInfo` and `Membership` are new types), so
+everything an older peer reads is unchanged; a server from before them can't read `OpenTeam` or
+`Redeem` and refuses the connection ("that message couldn't be read"), and an older app never sends
+them.
+
 **Encoding (decided):** a binary message is a 1-byte wire version followed by **postcard** (serde),
 which is compact and needs no schema files. Property values inside are compact JSON text: the
 document types use tagged and flattened serde forms that only self-describing formats can read
