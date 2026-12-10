@@ -632,6 +632,18 @@ fn take_step(ui: &Ui) -> Option<bool> {
     if pressed(egui::Key::ArrowDown) { Some(true) } else { pressed(egui::Key::ArrowUp).then_some(false) }
 }
 
+/// Move up and Move down menu items running `cmd`, each where `step` (down?) has params for it.
+fn move_items(app: &mut FigApp, ui: &mut Ui, cmd: &str, step: impl Fn(bool) -> Option<Value>) {
+    for (label, key, down) in [(tr_noop("Move up"), "Alt+ArrowUp", false), (tr_noop("Move down"), "Alt+ArrowDown", true)] {
+        if let Some(p) = step(down)
+            && menu_item(ui, tr(label), &crate::toolbar::pretty_shortcut(key))
+        {
+            app.run(cmd, p);
+            ui.close();
+        }
+    }
+}
+
 /// The first of `base`, `base 2`, `base 3`… that `taken` doesn't hold.
 pub(crate) fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
     (1..10_000).map(|k| if k == 1 { base.to_string() } else { format!("{base} {k}") }).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
@@ -741,6 +753,19 @@ fn library_title(ui: &mut Ui, name: &str) {
     resp.on_hover_text(tr("Library: its variables are read-only here; edit them in the library file and publish it"));
 }
 
+/// The `variable.moveCollection` params that move collection `c` one place up (or `down`) in the
+/// list; None at its end.
+fn step_collection(view: &View, c: &Collection, down: bool) -> Option<Value> {
+    let i = view.collections.iter().position(|x| x.id == c.id)?;
+    let before = if down {
+        view.collections.get(i + 1)?;
+        view.collections.get(i + 2)
+    } else {
+        Some(view.collections.get(i.checked_sub(1)?)?)
+    };
+    Some(json!({"collection": c.id, "before": before.map(|x| &x.id)}))
+}
+
 /// One collection in the sidebar (with its groups while selected).
 fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st: &mut Editor) {
     let t = Tokens::get(ui.ctx());
@@ -786,7 +811,16 @@ fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st
         start_rename(st, target.clone());
     }
     focus_row(ui, &resp, r, (&c.name, &c.name), selected, st);
-    // A library's collections only extend; this file's also rename and delete.
+    // Alt+Up / Alt+Down move the focused collection one place, as they move a variable.
+    if view.editable()
+        && resp.has_focus()
+        && let Some(down) = take_step(ui)
+        && let Some(p) = step_collection(view, c, down)
+    {
+        app.run("variable.moveCollection", p);
+        st.focus = Some(resp.id);
+    }
+    // A library's collections only extend; this file's also rename, move and delete.
     let closed = crate::right::row_menu(&resp, r, |ui| {
         if view.editable() && menu_item(ui, tr("Rename"), "") {
             start_rename(st, target.clone());
@@ -797,6 +831,7 @@ fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st
             ui.close();
         }
         if view.editable() {
+            move_items(app, ui, "variable.moveCollection", |down| step_collection(view, c, down));
             sort_items(app, ui, "variable.sortCollections", json!({}));
         }
         if view.editable() && menu_item(ui, tr("Delete collection"), "") {
@@ -1661,14 +1696,7 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
                 app.run("variable.duplicate", json!({"variable": v.id}));
                 ui.close();
             }
-            for (label, key, down) in [(tr_noop("Move up"), "Alt+ArrowUp", false), (tr_noop("Move down"), "Alt+ArrowDown", true)] {
-                if let Some(p) = step_move(view, coll, st, v, down)
-                    && menu_item(ui, tr(label), &crate::toolbar::pretty_shortcut(key))
-                {
-                    app.run("variable.move", p);
-                    ui.close();
-                }
-            }
+            move_items(app, ui, "variable.move", |down| step_move(view, coll, st, v, down));
             if !inherited && menu_item(ui, tr("Delete variable"), "") {
                 app.run("variable.delete", json!({"variable": v.id}));
                 ui.close();

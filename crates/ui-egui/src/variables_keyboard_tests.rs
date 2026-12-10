@@ -1,6 +1,6 @@
 //! The Local variables window from the keyboard alone: Shift+F10 opens the focused row's menu,
 //! Escape or a pick gives the keyboard back to the row, and Alt+Up and Alt+Down move the variable
-//! whose row has it.
+//! or the collection whose row has it.
 
 use egui::{Event, Key, Modifiers};
 use figcraft_engine::Session;
@@ -79,6 +79,10 @@ fn variables(u: &Ui) -> Vec<String> {
     u.app.session.doc().unwrap().variables.variables.iter().map(|v| v.name.clone()).collect()
 }
 
+fn collections(u: &Ui) -> Vec<String> {
+    u.app.session.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect()
+}
+
 #[test]
 fn a_rows_menu_opens_from_the_keyboard_and_gives_it_back() {
     for (row, first) in [("Second", "Rename"), ("brand", "Rename group"), ("green", "Edit variable")] {
@@ -94,6 +98,27 @@ fn a_rows_menu_opens_from_the_keyboard_and_gives_it_back() {
         assert_eq!(focused(&u), row, "the row has the keyboard again");
         assert_eq!(u.app.ui.variables.as_ref().unwrap().selected.len(), 1, "{row}: that Escape leaves the selection alone");
     }
+}
+
+#[test]
+fn a_collection_moves_one_place_and_keeps_the_keyboard() {
+    let mut u = window();
+    tab_to(&mut u, "Second");
+    press(&mut u, Key::ArrowDown, Modifiers::ALT);
+    assert_eq!(collections(&u), ["Theme", "Third", "Second"]);
+    assert_eq!(focused(&u), "Second");
+    press(&mut u, Key::ArrowDown, Modifiers::ALT);
+    assert_eq!(collections(&u), ["Theme", "Third", "Second"], "it is last");
+    // From the menu, which has no Move down for the last one.
+    menu(&mut u);
+    down_to(&mut u, "Move up");
+    keys(&mut u, &[Key::ArrowDown]);
+    assert_ne!(focused(&u), "Move down");
+    keys(&mut u, &[Key::ArrowUp, Key::Enter]);
+    assert_eq!(collections(&u), ["Theme", "Second", "Third"]);
+    assert_eq!(focused(&u), "Second");
+    press(&mut u, Key::ArrowUp, Modifiers::ALT);
+    assert_eq!(collections(&u), ["Second", "Theme", "Third"]);
 }
 
 #[test]
