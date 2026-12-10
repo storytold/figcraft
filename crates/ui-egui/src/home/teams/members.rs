@@ -94,6 +94,8 @@ impl Default for InviteForm {
 #[derive(Clone, Debug)]
 struct Made {
     team: String,
+    /// The invitation's id (revoking it takes the link away).
+    id: String,
     app: String,
     web: Option<String>,
     app_shown: bool,
@@ -384,12 +386,20 @@ fn make_invite(app: &mut FigApp, ctx: &egui::Context, team: &JoinedTeam, form: &
         "days": DAYS.get(form.days).map_or(7, |d| d.0),
     });
     let server = team.server.clone();
+    let asked = (form.role, form.uses, form.days);
     let done: crate::Done = Box::new(move |app, ctx, v| {
         let Some(link) = v["link"].as_str().filter(|l| !l.is_empty()) else { return };
-        let made = Made { team: server.clone(), app: link.to_string(), web: v["web"].as_str().map(str::to_string), app_shown: false };
-        app.clipboard_set_text(made.shown());
-        app.ui.teams.members.made = Some(made);
-        app.toast(tr("Invitation link copied: send it to the people you invite"));
+        let now = &app.ui.teams.members.invite;
+        if (now.role, now.uses, now.days) == asked {
+            let id = v["id"].as_str().unwrap_or_default().to_string();
+            let made = Made { team: server.clone(), id, app: link.to_string(), web: v["web"].as_str().map(str::to_string), app_shown: false };
+            app.clipboard_set_text(made.shown());
+            app.ui.teams.members.made = Some(made);
+            app.toast(tr("Invitation link copied: send it to the people you invite"));
+        } else {
+            // The form changed while it was made: the link isn't what the form says now.
+            app.toast(tr("The invitation was made with the settings from before your change: it is under Open invitations"));
+        }
         app.run_background(ctx, INVITES, json!({"team": server}), Box::new(|_, ctx, _| ctx.request_repaint()));
     });
     app.run_background(ctx, INVITE, params, done);
@@ -440,7 +450,12 @@ fn invite_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, i: &
     let mut child = ui.new_child(UiBuilder::new().max_rect(button).layout(layout).id_salt(("team_invite_revoke", &i.id)));
     let busy = app.session.waiting_for("team.revokeInvite");
     if widgets::button(&mut child, tr("Revoke"), false, !busy).on_hover_text(trf("Revoke {name}", &[("name", &title)])).clicked() {
-        let done: crate::Done = Box::new(|app, ctx, _| {
+        let id = i.id.clone();
+        let done: crate::Done = Box::new(move |app, ctx, _| {
+            // The link shown above was this invitation's: it no longer works.
+            if app.ui.teams.members.made.as_ref().is_some_and(|m| m.id == id) {
+                app.ui.teams.members.made = None;
+            }
             app.toast(tr("Invitation revoked: nobody joins with it any more"));
             ctx.request_repaint();
         });
@@ -651,7 +666,8 @@ fn link_device(app: &mut FigApp, ctx: &egui::Context, server: &str) {
     let done: crate::Done = Box::new(move |app, _, v| {
         let Some(d) = app.ui.teams.members.device.as_mut().filter(|d| same_server(&d.team, &server)) else { return };
         let Some(link) = v["link"].as_str().filter(|l| !l.is_empty()) else { return };
-        let made = Made { team: server.clone(), app: link.to_string(), web: v["web"].as_str().map(str::to_string), app_shown: false };
+        let id = v["id"].as_str().unwrap_or_default().to_string();
+        let made = Made { team: server.clone(), id, app: link.to_string(), web: v["web"].as_str().map(str::to_string), app_shown: false };
         (d.made, d.asked) = (Some((made, v["expires"].as_u64())), false);
     });
     app.run_background(ctx, LINK_DEVICE, params, done);

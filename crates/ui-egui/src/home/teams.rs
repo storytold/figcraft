@@ -300,7 +300,8 @@ fn mine(team: &JoinedTeam, now: &TeamNow, file: &str) -> bool {
 // ---- the sidebar ------------------------------------------------------------------------------
 
 /// The teams in the home sidebar, from `y` down (not past `bottom`): each team and its projects,
-/// then Join a team…. Returns the next free `y`.
+/// then Join a team…, in a list that scrolls when they don't all fit, so every team, project and
+/// Archive stays reachable (Preferences stays below it). Returns the next free `y`.
 pub fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32, bottom: f32) -> f32 {
     let rtl = crate::i18n::right_to_left();
     ui.painter().line_segment([pos2(left.min.x + 12.0, y + 4.0), pos2(left.max.x - 12.0, y + 4.0)], Stroke::new(1.0, t.border));
@@ -308,6 +309,26 @@ pub fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32
     let (x, align) = if rtl { (left.max.x - 18.0, Align2::RIGHT_CENTER) } else { (left.min.x + 18.0, Align2::LEFT_CENTER) };
     ui.painter().text(pos2(x, y + 6.0), align, tr("Teams"), semibold(11.0), t.text_secondary);
     y += 18.0;
+    // Room above the line before Preferences.
+    let area = Rect::from_min_max(pos2(left.min.x, y), pos2(left.max.x, (bottom - 12.0).max(y)));
+    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    let height = egui::ScrollArea::vertical()
+        .id_salt("home_teams")
+        .max_height(area.height())
+        .auto_shrink([false, true])
+        .show(&mut list, |ui| {
+            let top = ui.max_rect().min.y;
+            let end = team_rows(app, ui, t, left, top);
+            ui.expand_to_include_rect(Rect::from_min_max(pos2(left.min.x, top), pos2(left.max.x, end)));
+            end - top
+        })
+        .inner;
+    y + height.min(area.height())
+}
+
+/// The teams' rows from `y` down, as the sidebar lists them: the end of the last.
+fn team_rows(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32) -> f32 {
+    let rtl = crate::i18n::right_to_left();
     let here = app.ui.home_view.file_query.trim().is_empty() && app.ui.home_view.section == Section::Team;
     let width = left.width() - 16.0;
     let row = |y: f32, h: f32, indent: f32| {
@@ -316,9 +337,6 @@ pub fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32
     };
     let teams: Vec<JoinedTeam> = app.session.teams().to_vec();
     for team in &teams {
-        if y + 32.0 > bottom - 34.0 {
-            break;
-        }
         let shown = here && app.ui.teams.team.as_deref().is_some_and(|s| same_server(s, &team.server));
         let current = shown && app.ui.teams.view == Narrow::All && app.ui.teams.page == Page::Files;
         let id = Id::unique(("home_team", &team.server));
@@ -328,9 +346,6 @@ pub fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32
         y += 34.0;
         let now = app.session.team_now(&team.server).cloned().unwrap_or_default();
         for g in groups(&now) {
-            if y + 28.0 > bottom - 34.0 {
-                break;
-            }
             let current = shown && app.ui.teams.page == Page::Files && app.ui.teams.view == g.view;
             let id = Id::unique(("home_team_project", &team.server, &g.view));
             if side_row(ui, t, row(y, 28.0, 26.0), id, None, &g.name, &g.files.len().to_string(), current, false) {
@@ -341,14 +356,14 @@ pub fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32
         // Its archived files, after the projects (while it has some, or its page shows).
         let archived = now.archive().count();
         let current = shown && app.ui.teams.page == Page::Files && app.ui.teams.view == Narrow::Archive;
-        if (archived > 0 || current) && y + 28.0 <= bottom - 34.0 {
+        if archived > 0 || current {
             let id = Id::unique(("home_team_archive", &team.server));
             if side_row(ui, t, row(y, 28.0, 26.0), id, Some(Icon::Archive), tr("Archive"), &archived.to_string(), current, false) {
                 go(app, &team.server, Narrow::Archive, Page::Files);
             }
             y += 28.0;
         }
-        if kept(&now) && may_edit(team) && y + 28.0 <= bottom - 34.0 {
+        if kept(&now) && may_edit(team) {
             let id = Id::unique(("home_team_new_project", &team.server));
             if side_row(ui, t, row(y, 28.0, 26.0), id, Some(Icon::Plus), tr("New project…"), "", false, false) {
                 open_new_project(app, &team.server);
@@ -356,13 +371,10 @@ pub fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32
             y += 28.0;
         }
     }
-    if y + 32.0 <= bottom {
-        if side_row(ui, t, row(y, 32.0, 0.0), Id::unique("home_team_join"), Some(Icon::Plus), tr("Join a team…"), "", false, false) {
-            open_join(app, "");
-        }
-        y += 34.0;
+    if side_row(ui, t, row(y, 32.0, 0.0), Id::unique("home_team_join"), Some(Icon::Plus), tr("Join a team…"), "", false, false) {
+        open_join(app, "");
     }
-    y
+    y + 34.0
 }
 
 /// A sidebar row: its icon (or none, indented), label and count; true when chosen.
@@ -370,6 +382,10 @@ pub fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32
 fn side_row(ui: &mut Ui, t: &Tokens, r: Rect, id: Id, icon: Option<Icon>, label: &str, trail: &str, current: bool, strong: bool) -> bool {
     let resp = ui.interact(r, id, Sense::click());
     a11y::tab(&resp, label, current);
+    // Reached by the keyboard in the scrolling list: in view.
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     if current || resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), if current { t.selected_row } else { t.hover });
     }
@@ -978,11 +994,15 @@ pub(crate) fn share_rows(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
     let Some(m) = app.session.live().member.clone().filter(|m| !m.file.is_empty()) else { return false };
     let web = app.session.teams().iter().find(|t| same_server(&t.server, &m.server)).map(|t| t.web.clone()).unwrap_or_default();
     let me = app.session.teams().iter().find(|t| same_server(&t.server, &m.server)).map(|t| t.member.clone());
-    let private = app.session.team_now(&m.server).and_then(|n| n.private_to(&m.file)).is_some_and(|p| Some(p) == me.as_deref());
-    let about = if private {
-        tr("A private file of your team: only you open the link until you share the file with the team.")
-    } else {
-        tr("A file of your team: everyone in it opens the link with their own access.")
+    // Whom it is private to, as the team's list said last (`None`: the list doesn't have it, so
+    // it can't say).
+    let now = app.session.team_now(&m.server).filter(|n| n.files.iter().flatten().any(|f| f.file == m.file));
+    let about = match now.map(|n| n.private_to(&m.file)) {
+        Some(Some(p)) if Some(p) == me.as_deref() => {
+            tr("A private file of your team: only you open the link until you share the file with the team.")
+        }
+        Some(None) => tr("A file of your team: everyone in it opens the link with their own access."),
+        _ => tr("A file of your team: whoever may open it opens the link with their own access."),
     };
     widgets::label(ui, about, t.text_secondary);
     if widgets::button(ui, tr("Copy link"), true, true).clicked() {
@@ -1023,7 +1043,8 @@ fn dialog_keys(app: &mut FigApp, ctx: &egui::Context) {
     let s = &mut app.ui.teams;
     let open = s.join.is_some() || s.new_project.is_some() || s.renaming.is_some() || s.remove_project.is_some() || s.members.dialog_open();
     if open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        for cmd in ["team.join", "team.createProject", "team.linkDevice"] {
+        join_closed(app);
+        for cmd in ["team.createProject", "team.linkDevice"] {
             app.cancel_background(cmd);
         }
         let s = &mut app.ui.teams;
@@ -1119,12 +1140,7 @@ fn join_dialog(app: &mut FigApp, ctx: &egui::Context) {
     if go {
         let done: crate::Done = Box::new(|app, _, v| {
             app.ui.teams.join = None;
-            let team = v["name"].as_str().unwrap_or_default();
-            app.toast(if v["device"] == true {
-                trf("This device is in {team} now, as {name}", &[("team", &team), ("name", &v["me"].as_str().unwrap_or_default())])
-            } else {
-                trf("You joined {team}", &[("team", &team)])
-            });
+            joined(app, &v);
             if let Some(server) = v["team"].as_str() {
                 go_to(app, server);
             }
@@ -1137,10 +1153,27 @@ fn join_dialog(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     if cancel || !open {
-        app.cancel_background("team.join");
+        join_closed(app);
     } else {
         app.ui.teams.join = Some(form);
     }
+}
+
+/// Say that `v` (`team.join`'s result) joined its team.
+fn joined(app: &mut FigApp, v: &serde_json::Value) {
+    let team = v["name"].as_str().unwrap_or_default();
+    app.toast(if v["device"] == true {
+        trf("This device is in {team} now, as {name}", &[("team", &team), ("name", &v["me"].as_str().unwrap_or_default())])
+    } else {
+        trf("You joined {team}", &[("team", &team)])
+    });
+}
+
+/// The Join a team dialog closed while its join is on its way: the join goes on, since the server
+/// may have taken the invitation already (often good for one person only), and the team is kept
+/// when it answers; only the team's page doesn't open.
+fn join_closed(app: &mut FigApp) {
+    app.rewait_background("team.join", Box::new(|app, _, v| joined(app, &v)));
 }
 
 /// Show the files of the team on `server`.

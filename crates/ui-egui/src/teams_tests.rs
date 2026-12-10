@@ -1,20 +1,24 @@
 //! Home ▸ Teams in the window, against scripted team servers (Studio keeps projects, Lab is older
 //! than them): the sidebar lists each team with its projects (each team asked once, in the
-//! background), No project only while some files are in none, New project… and Join a team…; a
-//! team's page narrows to a project, searches, and opens a card's file with the member's key; New
-//! design file and New board open a new file at once, in the project whose page shows; New project…
-//! asks only a name and shows the new, empty project; a card's menu moves its file to another
-//! project and renames it; a project is renamed and, asked first, removed; renaming an open team
-//! file renames it on the server; a server older than projects groups by name and offers no project
-//! actions; the Members page says who is in the team and what each may do: one click makes and
-//! copies an invitation link (the browser's) with the default role, Change… sets its limits, open
-//! invitations are revoked, a role dropdown changes a member (the last admin's is locked; lowering
-//! your own asks first; removing someone asks first), a search shows for many people, and Use on
-//! another device… shows a link to copy; anyone leaves; the Join a team dialog, opened from a
-//! browser invitation, joins and shows the team, and asks no name for a device link; and the Share
-//! popover of a team file copies its link, never the key. A private file's card has a lock and its
-//! menu shares it again (another's makes it private); Archive takes a file out of the rows into the
-//! team's Archive, whose Restore brings it back.
+//! background), No project only while some files are in none, New project… and Join a team…, in a
+//! list that scrolls when they don't fit; a team's page narrows to a project, searches, and opens a
+//! card's file with the member's key; New design file and New board open a new file at once, in the
+//! project whose page shows; New project… asks only a name and shows the new, empty project; a
+//! card's menu moves its file to another project and renames it; a project is renamed and, asked
+//! first, removed; renaming an open team file renames it on the server; a server older than
+//! projects groups by name and offers no project actions; the Members page says who is in the team
+//! and what each may do: one click makes and copies an invitation link (the browser's) with the
+//! default role, Change… sets its limits, a link made while the form changed isn't shown as the
+//! form's, open invitations are revoked (a link shown goes with its invitation), a role dropdown
+//! changes a member (the last admin's is locked; lowering your own asks first; removing someone
+//! asks first), a search shows for many people, and Use on another device… shows a link to copy;
+//! anyone but the last admin leaves; the Join a team dialog, opened from a browser invitation,
+//! joins and shows the team, asks no name for a device link, and closed while it joins still keeps
+//! the team; renaming an open team file names it as the server does; and the Share popover of a
+//! team file copies its link, never the key, and says whom it is for only when the team's list
+//! does. A private file's card has a lock and its menu shares it again (another's makes it
+//! private); Archive takes a file out of the rows into the team's Archive, whose Restore brings it
+//! back.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -62,6 +66,9 @@ struct Script {
     joined: Vec<String>,
     copied: Vec<String>,
     answers: Vec<LiveEvent>,
+    /// Hold background answers here until the test lets them go.
+    hold: bool,
+    held: Vec<LiveEvent>,
     events: Vec<LiveEvent>,
     session: u64,
 }
@@ -178,6 +185,12 @@ impl Script {
                 self.members.iter_mut().filter(|m| m.id == id).for_each(|m| (m.access, m.admin) = (access, admin));
                 AdminReply::Done
             }
+            // The last admin stays, as the server keeps it (its words).
+            Admin::RemoveMember { id }
+                if self.members.iter().all(|m| !m.admin || m.id == id) && self.members.iter().any(|m| m.admin && m.id == id) =>
+            {
+                AdminReply::Failed { reason: "the team's last admin can't leave or stop being an admin: make someone else an admin first".into() }
+            }
             Admin::RemoveMember { id } => {
                 self.members.retain(|m| m.id != id);
                 AdminReply::Done
@@ -261,7 +274,13 @@ impl LiveLink for Link {
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
         // Answered at the next poll, as the network would.
         let reply: NetReply = self.request(req);
-        self.0.lock().unwrap().answers.push(LiveEvent::Net { job, reply: Box::new(reply) });
+        let mut s = self.0.lock().unwrap();
+        let answer = LiveEvent::Net { job, reply: Box::new(reply) };
+        if s.hold {
+            s.held.push(answer)
+        } else {
+            s.answers.push(answer)
+        }
         true
     }
     fn leave(&mut self, _: u64) {}
@@ -381,6 +400,30 @@ fn the_sidebar_lists_each_team_with_its_projects_and_a_teams_page_narrows_and_se
     no_key(&h);
 }
 
+/// More projects than the sidebar has room for: its list scrolls, and the next team and Join a
+/// team… are reached.
+#[test]
+fn the_teams_list_scrolls_when_it_doesnt_fit() {
+    let (mut h, script) = harness(&[(STUDIO, KEY), (LAB, LAB_KEY)]);
+    script.lock().unwrap().projects.extend((0..30).map(|i| ProjectInfo { id: format!("q{i}"), name: format!("Trip {i:02}"), created: 1 }));
+    h.app.session.execute("team.files", &json!({"team": STUDIO})).unwrap();
+    let shapes = h.frames(2);
+    assert!(has_text(&shapes, "Trip 00"));
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(0.0, -3000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Default::default(),
+    };
+    let over = text_center(&shapes, "Trip 00");
+    h.frame(vec![Event::PointerMoved(over), wheel]);
+    let shapes = h.frames(30);
+    assert!(has_text(&shapes, "Join a team…"), "{:?}", names(&shapes));
+    click(&mut h, &shapes, "Lab");
+    assert_eq!(h.app.ui.teams.team.as_deref(), Some(LAB), "the next team's page");
+}
+
 #[test]
 fn a_card_opens_its_file_with_the_members_key() {
     let (mut h, script) = harness(&[(STUDIO, KEY)]);
@@ -484,6 +527,33 @@ fn one_click_copies_an_invite_link_with_the_default_role_and_change_sets_its_lim
     click(&mut h, &shapes, "Revoke");
     assert_eq!(script.lock().unwrap().invites.len(), before - 1);
     no_key(&h);
+}
+
+/// A link made while the form changed (another role chosen meanwhile) isn't shown or copied as the
+/// form's: the toast says so and it is among the open invitations. A link shown goes once its
+/// invitation is revoked.
+#[test]
+fn an_invitation_made_with_other_settings_or_revoked_isnt_shown_as_the_forms() {
+    let (mut h, script) = members_page(true, vec![me(true), person("m2", "Grace", Access::View, false)]);
+    let shapes = h.frames(1);
+    script.lock().unwrap().hold = true;
+    let shapes = click(&mut h, &shapes, "Copy invite link");
+    let shapes = click(&mut h, &shapes, "Can edit");
+    click(&mut h, &shapes, "    Can comment");
+    release(&script);
+    let shapes = h.frames(4);
+    assert!(script.lock().unwrap().copied.is_empty(), "nothing copied");
+    assert!(!has_text(&shapes, "✓ Copied") && has_text(&shapes, "Copy invite link"), "{:?}", names(&shapes));
+    assert!(toast(&h).contains("settings from before"), "{}", toast(&h));
+    assert!(has_text(&shapes, "Can edit · One person"), "among the open invitations: {:?}", names(&shapes));
+    // Made and shown, then revoked: the link goes.
+    let shapes = click(&mut h, &shapes, "Copy invite link");
+    assert!(has_text(&shapes, "✓ Copied") && has_text(&shapes, "Can comment · One person"), "{:?}", names(&shapes));
+    let (_, at, size) = texts(&shapes).into_iter().rfind(|(t, _, _)| t == "Revoke").unwrap();
+    h.click(at + size / 2.0);
+    let shapes = h.frames(4);
+    assert!(!has_text(&shapes, "Can comment · One person"), "revoked: {:?}", names(&shapes));
+    assert!(!has_text(&shapes, "✓ Copied") && !has_text(&shapes, "Copy again"), "{:?}", names(&shapes));
 }
 
 #[test]
@@ -621,14 +691,60 @@ fn an_admin_makes_no_device_link_for_someone_else_and_anyone_leaves() {
     let shapes = h.frames(2);
     assert!(script.lock().unwrap().asked.iter().all(|(_, r)| !matches!(r, Some(Admin::LinkDevice { .. }))));
 
-    // Leaving asks first, then takes the team out of the sidebar.
+    // The team's last admin can't leave: the server says so, and the team stays.
+    let shapes = click(&mut h, &shapes, "Leave team…");
+    assert!(has_text(&shapes, "Leave Studio?"));
+    click(&mut h, &shapes, "Leave");
+    assert!(asked(&script, |r| matches!(r, Admin::RemoveMember { id } if id == "m1")).contains(&STUDIO.to_string()));
+    assert_eq!(h.app.session.teams().len(), 1, "still in the team");
+    assert!(toast(&h).contains("last admin"), "{}", toast(&h));
+    key(&mut h, Key::Escape, 1);
+    // With Grace an admin too, leaving asks first, then takes the team out of the sidebar.
+    script.lock().unwrap().members[1].admin = true;
+    let shapes = h.frames(2);
     let shapes = click(&mut h, &shapes, "Leave team…");
     assert!(has_text(&shapes, "Leave Studio?"));
     let shapes = click(&mut h, &shapes, "Leave");
-    assert!(asked(&script, |r| matches!(r, Admin::RemoveMember { id } if id == "m1")).contains(&STUDIO.to_string()));
     assert!(h.app.session.teams().is_empty());
     assert!(!has_text(&shapes, "Studio"));
     assert_eq!(toast(&h), "You left Studio");
+}
+
+/// The Join a team dialog closed (Cancel, or Escape) while its join is on its way: the join goes
+/// on and the team is kept when the server answers (it took the invitation), without opening its
+/// page.
+#[test]
+fn closing_the_join_dialog_while_it_joins_keeps_the_team() {
+    let (mut h, script) = harness(&[]);
+    for (server, close) in [(STUDIO, "Cancel"), (LAB, "Escape")] {
+        crate::live::open_invite(&mut h.app, &invite_web_link(WEB, server, CODE));
+        let shapes = h.frames(2);
+        script.lock().unwrap().hold = true;
+        join(&mut h, &shapes);
+        let shapes = h.frames(1);
+        assert!(h.app.session.waiting_for("team.join"), "on its way");
+        if close == "Cancel" {
+            click(&mut h, &shapes, "Cancel");
+        } else {
+            for pressed in [true, false] {
+                h.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() }]);
+            }
+        }
+        assert!(h.app.inspect()["teams"]["joinDialog"] == false, "{close} closed it");
+        release(&script);
+        h.frames(4);
+        assert!(h.app.session.teams().iter().any(|t| t.server == server), "{close}: the team is kept");
+        assert!(toast(&h).starts_with("You joined"), "{close}: {}", toast(&h));
+        assert_ne!(h.app.inspect()["teams"]["open"], true, "{close}: its page doesn't open");
+    }
+}
+
+/// The background answers held back go out.
+fn release(script: &Shared) {
+    let mut sc = script.lock().unwrap();
+    sc.hold = false;
+    let held = std::mem::take(&mut sc.held);
+    sc.answers.extend(held);
 }
 
 /// Press the Join a team dialog's Join (the home screen has a Join of its own, for codes, beneath it).
@@ -676,19 +792,18 @@ fn a_browser_invitation_opens_the_join_dialog_which_joins_and_shows_the_team() {
     assert!(h.app.inspect()["teams"]["joinDialog"] == false);
 }
 
-#[test]
-fn the_share_popover_of_a_team_file_copies_its_link_never_the_key() {
-    let (mut h, script) = harness(&[(STUDIO, KEY)]);
+/// The Share popover of team file `file`, opened as Ada: what it painted.
+fn share_popover(h: &mut Harness, script: &Shared, file: &str) -> Vec<Shape> {
     h.app.ui.home = false;
-    h.app.session.execute("team.open", &json!({"team": STUDIO, "file": "f1"})).unwrap();
+    h.app.session.execute("team.open", &json!({"team": STUDIO, "file": file})).unwrap();
     let info = SessionInfo {
         role: Role::Guest,
         me: 2,
         name: "Ada".into(),
         color: "#14AE5C".into(),
-        file_name: "Hike · Trail map".into(),
+        file_name: "Plans".into(),
         pages: vec![],
-        link: member_link(STUDIO, "f1", KEY),
+        link: member_link(STUDIO, file, KEY),
         url: String::new(),
         address: "studio.example".into(),
         network: true,
@@ -698,7 +813,23 @@ fn the_share_popover_of_a_team_file_copies_its_link_never_the_key() {
     };
     script.lock().unwrap().events.push(LiveEvent::Welcome { info, peers: vec![] });
     let shapes = h.frames(3);
-    let shapes = click(&mut h, &shapes, "Share");
+    click(h, &shapes, "Share")
+}
+
+/// A team file the team's list doesn't have (not listed yet in this run): the Share popover can't
+/// say whom it is for, and says nothing of the whole team.
+#[test]
+fn the_share_popover_of_a_team_file_not_listed_says_nothing_of_whom_it_is_for() {
+    let (mut h, script) = harness(&[(STUDIO, KEY)]);
+    let shapes = share_popover(&mut h, &script, "f9");
+    assert!(has_text(&shapes, "A file of your team: whoever may open it opens the link with their own access."), "{:?}", names(&shapes));
+    assert!(!has_text(&shapes, "A file of your team: everyone in it opens the link with their own access."));
+}
+
+#[test]
+fn the_share_popover_of_a_team_file_copies_its_link_never_the_key() {
+    let (mut h, script) = harness(&[(STUDIO, KEY)]);
+    let shapes = share_popover(&mut h, &script, "f1");
     assert!(has_text(&shapes, "A file of your team: everyone in it opens the link with their own access."));
     click(&mut h, &shapes, "Copy link");
     let copied = script.lock().unwrap().copied.last().cloned().unwrap();
@@ -919,6 +1050,11 @@ fn renaming_an_open_team_file_renames_it_on_the_server() {
     assert_eq!(h.app.session.doc().unwrap().name, "Logo");
     let renamed = asked(&script, |r| matches!(r, Admin::Rename { file, name } if file == "n1" && name == "Logo"));
     assert_eq!(renamed, [STUDIO.to_string()], "the team's page shows the new name");
+    // Named as the server keeps names, here as on the team's page.
+    crate::menus::invoke(&mut h.app, "file.rename");
+    type_enter(&mut h, " Map\u{202E} ");
+    assert_eq!(h.app.session.doc().unwrap().name, "Map");
+    assert_eq!(asked(&script, |r| matches!(r, Admin::Rename { name, .. } if name == "Map")).len(), 1);
     no_key(&h);
 }
 

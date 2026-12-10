@@ -218,11 +218,14 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             }
         } else {
             let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
-            if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start)
-                && app.run("file.rename", json!({"name": new})).is_some()
-            {
-                // A file of a team: its name on the team's page follows.
-                crate::home::teams::renamed(app, ui.ctx(), &new);
+            if let (Some(typed), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
+                // A file of a team is named as its server keeps names, here as on the team's page.
+                let team = app.session.live().member.is_some();
+                let new = if team { figcraft_engine::members::team_file_name(&typed) } else { typed };
+                if !new.is_empty() && app.run("file.rename", json!({"name": new})).is_some() && team {
+                    // Its name on the team's page follows.
+                    crate::home::teams::renamed(app, ui.ctx(), &new);
+                }
             }
         }
         branch_header(app, ui, head, rtl);
