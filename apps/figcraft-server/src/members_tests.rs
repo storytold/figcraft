@@ -300,15 +300,17 @@ fn changing_or_removing_a_member_ends_their_connections() {
     // Bob is in the file and on his member connection; Cy joined too.
     let (mut in_file, ..) = hello(addr, &file, &bob_key, "Bob").unwrap();
     let (mut team, _) = open_team(addr, &bob_key).unwrap();
-    let cy_code = invitation(dir.path(), addr, Access::View, false, 1, None);
-    let cy = redeem(addr, &cy_code, "Cy").unwrap();
+    let AdminReply::Invited(cy_invite) =
+        operator(dir.path(), addr, Admin::Invite { access: Access::View, admin: false, label: "Cy".into(), max_uses: 2, expires: None })
+    else {
+        panic!("not invited")
+    };
+    let cy = redeem(addr, &cy_invite.code, "Cy").unwrap();
     let (mut cy_team, _) = open_team(addr, &cy.key).unwrap();
-    // Revoking the invitation Cy came with ends nothing.
-    let AdminReply::Invites(open) = request(&mut ada, Admin::Invites) else { panic!("no invites") };
-    for i in open {
-        assert_eq!(request(&mut ada, Admin::RevokeInvite { id: i.id }), AdminReply::Done);
-    }
+    // Revoking the invitation Cy came with (it still works) ends nothing: nobody else joins with it.
+    assert_eq!(request(&mut ada, Admin::RevokeInvite { id: cy_invite.id.clone() }), AdminReply::Done);
     assert!(matches!(request(&mut cy_team, Admin::Members), AdminReply::Members(_)), "still connected");
+    assert!(redeem(addr, &cy_invite.code, "Dee").is_err(), "revoked");
     // Ada changes Bob to view: both his connections end, and he joins again as a viewer.
     assert_eq!(request(&mut ada, Admin::SetMember { id: bob.id.clone(), access: Access::View, admin: false }), AdminReply::Done);
     assert_eq!(refusal(&mut in_file), CHANGED);
