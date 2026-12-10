@@ -14,6 +14,9 @@ const NAME_KEY: &str = "figcraft.userName";
 /// The local storage key your own keyboard shortcuts are kept under ([`crate::kept`]): a shortcuts
 /// file, as Save… in the Keyboard shortcuts panel writes it.
 const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
+/// The local storage key the teams this browser is a member of are kept under, with their keys
+/// ([`crate::kept`]).
+const TEAMS_KEY: &str = "figcraft.teams";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
 /// base64 `.figcraft` files.
 const RECOVERY_KEY: &str = "figcraft.recovery";
@@ -106,9 +109,14 @@ pub fn start() {
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
+                    // Not a host's page: the host keeps who its user is.
+                    if app_bridge.is_none() {
+                        crate::kept::restore_teams(&mut session, local_storage().and_then(|s| s.get_item(TEAMS_KEY).ok().flatten()));
+                    }
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
-                    let mut fig =
-                        FigApp::new(session, Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone(), shortcuts }));
+                    let teams = crate::kept::KeptTeams::new(&session.prefs);
+                    let services = WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone(), shortcuts, teams };
+                    let mut fig = FigApp::new(session, Box::new(services));
                     fig.note_recovered(recovered);
                     fig.note_shortcuts_left_out(&shortcuts_left_out);
                     // A workspace opens on its files: Home ▸ Online lists the team's.
@@ -135,6 +143,11 @@ pub fn start() {
                         figcraft_ui_egui::view_only::open(&mut fig, &name, read, start);
                     } else if let Some(link) = crate::query::join_link(&hash) {
                         figcraft_ui_egui::live::open_invite(&mut fig, &decoded(link));
+                    } else if let Some(link) = crate::query::team_link(&hash) {
+                        // `#team=<invitation>`: the Join a team dialog, filled in. The invitation's
+                        // code leaves the address bar (and so the next reload and the history entry).
+                        figcraft_ui_egui::home::teams::open_join(&mut fig, &decoded(link));
+                        forget_fragment();
                     }
                     // `?control` (or `data-control` on the canvas): `window.figcraft`, the page's control channel
                     // (crate::api), opt-in.
@@ -203,6 +216,16 @@ fn show_stopped(text: &str) {
     el.set_id(STOPPED_ID);
     el.set_text_content(Some(text));
     let _ = body.append_child(&el);
+}
+
+/// Take the fragment out of the page's address without reloading it.
+fn forget_fragment() {
+    let Some(window) = web_sys::window() else { return };
+    let location = window.location();
+    let clean = format!("{}{}", location.pathname().unwrap_or_default(), location.search().unwrap_or_default());
+    if let Ok(history) = window.history() {
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&clean));
+    }
 }
 
 /// `escaped`, unescaped (as it is when it can't be).
@@ -354,6 +377,8 @@ struct WebServices {
     host: Option<crate::host::Bridge>,
     /// The shortcuts the storage holds as far as this page knows: only a change here is written.
     shortcuts: crate::kept::KeptShortcuts,
+    /// The teams the storage holds as far as this page knows, likewise.
+    teams: crate::kept::KeptTeams,
 }
 
 impl Services for WebServices {
@@ -436,12 +461,24 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name and your own shortcuts are kept ([`crate::kept`]): the rest starts afresh
-    /// with each page.
+    /// Only your name, your own shortcuts and your teams are kept ([`crate::kept`]): the rest
+    /// starts afresh with each page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
         let Some(storage) = local_storage() else { return };
         if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
+        }
+        // A host's page keeps no teams (the host knows its user).
+        if let Some(now) = self.teams.changed(prefs).filter(|_| self.host.is_none()) {
+            let kept = match &now {
+                Some(list) => storage.set_item(TEAMS_KEY, list),
+                None => storage.remove_item(TEAMS_KEY),
+            };
+            match kept {
+                Ok(()) => self.teams.written(now),
+                // Never the list itself: it holds the keys.
+                Err(_) => log::warn!("couldn't keep your teams in this browser's storage"),
+            }
         }
         // Only when they changed in this page: another tab may have kept newer ones.
         let Some(now) = self.shortcuts.changed(prefs) else { return };

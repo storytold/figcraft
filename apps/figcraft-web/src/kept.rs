@@ -1,6 +1,7 @@
 //! What the page keeps across reloads, in the browser's local storage: your name (Preferences ▸
-//! Your name), so a reload or a later visit joins live sessions and comments as you, and the keys
-//! you chose in the Keyboard shortcuts panel.
+//! Your name), so a reload or a later visit joins live sessions and comments as you, the keys you
+//! chose in the Keyboard shortcuts panel, and the teams this browser is a member of, with their
+//! keys (Home ▸ Teams), so it stays a member after a reload.
 
 use figcraft_engine::{Prefs, Session};
 use serde_json::json;
@@ -41,6 +42,45 @@ pub fn restore_shortcuts(session: &mut Session, kept: Option<String>) -> Vec<Str
     }
 }
 
+/// The teams this browser is a member of, as the page keeps them (JSON, as the preferences keep
+/// them, keys included). `None`: no team, so nothing is kept (the stored copy goes).
+pub fn teams(prefs: &Prefs) -> Option<String> {
+    (!prefs.teams.is_empty()).then(|| serde_json::to_string(&prefs.teams).unwrap_or_default())
+}
+
+/// Put back the teams the page kept, checked as the preferences are read (the page's storage is
+/// anyone's to change): whatever isn't a usable record is left out.
+pub fn restore_teams(session: &mut Session, kept: Option<String>) {
+    let Some(v) = kept.and_then(|k| serde_json::from_str::<serde_json::Value>(&k).ok()) else { return };
+    session.prefs.teams = figcraft_engine::members::read_value(&v);
+}
+
+/// The teams this page last read from the storage or wrote to it: a save writes them only when
+/// they changed here, so a page left open since before another tab joined or left a team doesn't
+/// put its own list back when it keeps some other preference.
+pub struct KeptTeams {
+    last: Option<String>,
+}
+
+impl KeptTeams {
+    /// What the page has once it put back the kept teams.
+    pub fn new(prefs: &Prefs) -> Self {
+        Self { last: teams(prefs) }
+    }
+
+    /// What the storage entry should become now: `None`, nothing to write (no change here);
+    /// `Some(None)`, remove it; `Some(Some(list))`, write the list.
+    pub fn changed(&self, prefs: &Prefs) -> Option<Option<String>> {
+        let now = teams(prefs);
+        (now != self.last).then_some(now)
+    }
+
+    /// The storage holds `kept` now.
+    pub fn written(&mut self, kept: Option<String>) {
+        self.last = kept;
+    }
+}
+
 /// The shortcuts this page last read from the storage or wrote to it. A save writes them only
 /// when they changed here, so a page left open since before another tab changed the keys doesn't
 /// put its own back when it keeps some other preference.
@@ -72,7 +112,7 @@ mod tests {
     use figcraft_engine::{Session, keymap};
     use serde_json::json;
 
-    use super::{KeptShortcuts, restore_name, restore_shortcuts, shortcuts};
+    use super::{KeptShortcuts, KeptTeams, restore_name, restore_shortcuts, restore_teams, shortcuts, teams};
 
     /// The keymap's own keys are one table for the whole process here: tests that change them take
     /// turns.
@@ -201,5 +241,30 @@ mod tests {
 
         stale.execute("pref.shortcutsReset", &json!({})).unwrap();
         assert_eq!(kept.changed(&stale.prefs), Some(None), "Reset all removes the entry");
+    }
+
+    /// The teams a page joined (with their keys) are what the next page has, junk in the storage
+    /// left out; a page writes them only when they changed there, and removes the entry when it
+    /// left the last one.
+    #[test]
+    fn the_teams_survive_a_reload() {
+        let record = json!({"server": "wss://team.example/", "key": "MemberKeyMemberKey0001", "team": "Studio", "member": "m1", "name": "Ada"});
+        let mut before = Session::new();
+        before.prefs.teams = figcraft_engine::members::read_value(&json!([record]));
+        let mut kept = KeptTeams::new(&Session::new().prefs);
+        let list = kept.changed(&before.prefs).expect("joined here").expect("a team to keep");
+        kept.written(Some(list.clone()));
+        assert_eq!(kept.changed(&before.prefs), None, "written once");
+        let mut after = Session::new();
+        restore_teams(&mut after, Some(list));
+        assert_eq!(after.prefs.teams, before.prefs.teams);
+        assert_eq!(after.prefs.teams[0].key, "MemberKeyMemberKey0001", "the key stays with the page");
+        let mut junk = Session::new();
+        restore_teams(&mut junk, Some(r#"[{"server": "http://x/", "key": "k"}, 7]"#.into()));
+        restore_teams(&mut junk, Some("not json".into()));
+        assert!(junk.prefs.teams.is_empty());
+        before.prefs.teams.clear();
+        assert_eq!(teams(&before.prefs), None);
+        assert_eq!(kept.changed(&before.prefs), Some(None), "leaving the last team removes the entry");
     }
 }

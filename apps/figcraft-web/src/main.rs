@@ -43,6 +43,9 @@
 //! `#join=<link>&node=<layer id>` opens the file on that layer (its page, selected and zoomed to).
 //! The link carries the session's secret; a fragment is never sent to the web host, but the address
 //! bar and the browser history keep it, so the URL is as private as the link itself.
+//! `#team=<invitation link, escaped>` opens the Join a team dialog with it filled in (a team's
+//! browser invitation link, `figcraft_engine::team::invite_web_link`), then takes it out of the
+//! address. The teams the browser joins are kept in the page's storage with their keys.
 //! `#present=<file>&start=<frame>` (`file` a path or URL on the page's own site, escaped) only
 //! presents that file: it is fetched, opened and played full-window from that frame, with no editor
 //! (`figcraft_ui_egui::view_only`); a static folder of the web build and `.figcraft` files shares
