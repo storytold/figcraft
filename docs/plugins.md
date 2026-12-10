@@ -178,8 +178,17 @@ alone, which lets it enable any library on that server:
   `check: true` reported (`{teamLibraries, network?}`), so importing an update that names other
   libraries asks again. Manage plugins lists them under the plugin. A
   [plugin directory](#plugin-directories) lists them too, and installing from it asks the same way.
-- It needs `write` access, since enabling a library changes the file; the names allow
-  `library.add` even when `permissions.commands` leaves it out. Up to 16 entries.
+- Enabling one needs `write` access, since it changes the file; the names allow `library.add`
+  even when `permissions.commands` leaves it out. Up to 16 entries.
+- The plugin can also have them checked for updates with `library.check {library?}`, as Assets ▸
+  Libraries does, and gets the same `{checking}` back; `library.updates` then lists what changed.
+  It checks only enabled team libraries its manifest names, by the same rule as `library.add`: with
+  `library` (an enabled library's id, name or link) one that the manifest doesn't name is refused
+  with the reason, and without it the others are left out (`checking` counts the ones asked). Like
+  a user's check, it asks their servers from then on by themselves. A read-only plugin (one Dev
+  Mode runs) may name team libraries too, to check them; enabling them or accepting their updates
+  (`library.acceptUpdates`) edits the file and is refused. The names allow `library.check` even
+  when `permissions.commands` leaves it out.
 - A session that reaches no server refuses with the reason: one confined to automation roots
   (`figcraft-cli mcp`) says commands don't reach the network, and one without a network link
   (`figcraft-cli run`, the browser build without a server) says team libraries need the desktop app
@@ -411,7 +420,7 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `permissions.commands` | Optional allowlist: exact command ids or prefixes ending in `*` (`node.*`). Empty: any command the access allows. |
 | `permissions.libraries` | API 8, with `write` access: up to 32 `.figcraft` file names in the plugin's `assets` folder (plain names, no folders) that it may enable with `library.add` (see [Libraries a plugin ships](#using-plugins)). |
 | `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Reading the web](#using-plugins)). |
-| `permissions.teamLibraries` | API 11, with `write` access: up to 16 team libraries the plugin may enable with `library.add`, each a share link of the library's file on a `figcraft-server` or the server's address alone (`host:port`, `ws://…`, `wss://…`: any library there). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Team libraries](#using-plugins)). |
+| `permissions.teamLibraries` | API 11: up to 16 team libraries the plugin may enable with `library.add` (with `write` access) and check for updates with `library.check`, each a share link of the library's file on a `figcraft-server` or the server's address alone (`host:port`, `ws://…`, `wss://…`: any library there). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Team libraries](#using-plugins)). |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
@@ -434,7 +443,8 @@ it can handle):
   through FigCraft's own dialog; the user can cancel it;
 - files and the app: `file.*`, `app.*`, `pref.*`, `help.*`, `library.add` (except the libraries its
   `permissions.libraries` names, from its own folder, and the team libraries its
-  `permissions.teamLibraries` names), `libraries.*`,
+  `permissions.teamLibraries` names), `library.check` (except for those team libraries),
+  `library.publishToServer` (it uploads the document), `libraries.*`,
   `image.place` with a `path` (pass the image as base64 `data` instead), `variable.export`,
   `codeConnect.export` and `component.playground` with a `path` (leave it out to get the result
   back), `codeConnect.import` with a `path` and `variable.import` with a file path instead of JSON,
@@ -731,7 +741,8 @@ and `"permissions": {"libraries": [...]}`, `call("library.add", &json!({"path": 
 enables a library from its `assets` folder. With `"api": 9` and `"permissions": {"network": {...}}`,
 `http_request("GET", "https://catalogue.example.org/icons.json")` reads it. With `"api": 11` and
 `"permissions": {"teamLibraries": [...]}`, `call("library.add", &json!({"path": link}))` enables a
-team library by a share link the manifest names. Outside
+team library by a share link the manifest names, and `call("library.check", &json!({}))` has those
+checked for updates. Outside
 WebAssembly every host call fails, so the plugin's own logic can be unit-tested with `cargo test`.
 
 Any language that compiles to WebAssembly works the same way: export `memory` and `figcraft_run`,
@@ -748,9 +759,9 @@ import what you need from `figcraft`.
   is plain text (no placeholder, length or single-line setting), and their layers are frames, text, rectangles, ellipses and images only (no
   vectors, components or variables).
 - Panels: no free layout inside a panel.
-- Libraries: a plugin enables library files it ships and the team libraries its manifest names; it
-  can't publish a library or have team libraries checked for updates (`library.publishToServer`
-  and `library.check` stay closed).
+- Libraries: a plugin enables library files it ships and the team libraries its manifest names, and
+  has those team libraries checked for updates; it can't publish a library
+  (`library.publishToServer` stays closed) or check team libraries its manifest doesn't name.
 - The web: only `GET` and `HEAD` without a body or headers of the plugin's own, one request at a
   time while the app waits.
 - Data in the document: plugins keep data on layers (pages included) with `node.set {props:
