@@ -415,7 +415,8 @@ and a team file can be **archived**.
 - **What the server keeps.** `team-files.json` in the data directory, written atomically: the
   member each private file is private to, and when and by whom (a member's id, or `operator`) each
   archived file was archived, by file id. A removed file drops out of it. A `team-files.json` that
-  can't be read is reported at startup and left alone: as nobody can tell which files are private,
+  can't be read, or whose records are incomplete (a list missing, an entry that names no file or
+  member), is reported at startup and left alone: as nobody can tell which files are private,
   members get no team list and their keys open no team file until it is restored (the server key
   still does, and share links still open their files). Should giving a removed member's files
   back to the team fail (`team-files.json` can't be read or written then, or the server stops

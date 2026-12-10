@@ -476,29 +476,42 @@ fn a_private_file_whose_folder_couldnt_be_deleted_stays_private() {
     assert_eq!(marks(&mut ada_team).get(&sketches), Some(&(Some(ada), false)));
 }
 
+/// A `team-files.json` that isn't JSON, or whose records are incomplete or hold no one: each
+/// counts as damaged.
 #[test]
 fn a_damaged_list_of_private_files_opens_nothing_to_members_and_is_never_written_over() {
-    let dir = TempDir::new("privacy-damaged");
-    std::fs::write(dir.path().join(TEAM_FILES), b"{ not json").unwrap();
-    let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
-    assert!(store.problems().iter().any(|p| p.contains(TEAM_FILES)));
-    let at = ip("127.0.0.1");
-    let invite = Admin::Invite { access: Access::Edit, admin: true, label: String::new(), max_uses: 1, expires: None };
-    let AdminReply::Invited(i) = store.team_request(at, None, invite, &|_| None, &|_| false).reply else { panic!("not invited") };
-    let joined = store.redeem(at, &i.code, "Ada").unwrap();
-    let ada = joined.team.me.id;
-    let file = store.publish_member(&ada, "Homepage", &snapshot("Homepage")).unwrap().id;
-    // Nobody can tell which files are private: members get no list and their keys open nothing.
-    let mut ask = |by: Option<&str>, req: Admin| store.team_request(at, by, req, &|_| None, &|_| false).reply;
-    assert!(failed(&ask(Some(&ada), Admin::Team), "can't be read"));
-    assert!(failed(&ask(Some(&ada), Admin::TeamProjects), "can't be read"));
-    assert!(failed(&ask(Some(&ada), Admin::SetArchived { file: file.clone(), archived: true }), "can't be read"));
-    assert!(failed(&ask(None, Admin::SetPrivate { file: file.clone(), member: None }), "can't be read"));
-    assert!(store.admit(&file, &joined.key).is_err_and(|e| e.contains("can't be read")));
-    // The server key still gets the list.
-    assert!(matches!(store.admin(at, Admin::Team, &|_| None).reply, AdminReply::Team { files, .. } if files.len() == 1));
-    store.remove(&file).unwrap();
-    assert_eq!(std::fs::read(dir.path().join(TEAM_FILES)).unwrap(), b"{ not json");
+    let damaged: [&[u8]; 6] = [
+        b"{ not json",
+        b"{}",
+        br#"{"archived": {}}"#,
+        br#"{"private": {"f": "m"}}"#,
+        br#"{"private": {}, "archived": {"f": {"at": 1}}}"#,
+        br#"{"private": {"f": ""}, "archived": {"g": {"at": 1, "by": ""}}}"#,
+    ];
+    for kept in damaged {
+        let what = String::from_utf8_lossy(kept);
+        let dir = TempDir::new("privacy-damaged");
+        std::fs::write(dir.path().join(TEAM_FILES), kept).unwrap();
+        let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+        assert!(store.problems().iter().any(|p| p.contains(TEAM_FILES)), "{what}");
+        let at = ip("127.0.0.1");
+        let invite = Admin::Invite { access: Access::Edit, admin: true, label: String::new(), max_uses: 1, expires: None };
+        let AdminReply::Invited(i) = store.team_request(at, None, invite, &|_| None, &|_| false).reply else { panic!("not invited") };
+        let joined = store.redeem(at, &i.code, "Ada").unwrap();
+        let ada = joined.team.me.id;
+        let file = store.publish_member(&ada, "Homepage", &snapshot("Homepage")).unwrap().id;
+        // Nobody can tell which files are private: members get no list and their keys open nothing.
+        let mut ask = |by: Option<&str>, req: Admin| store.team_request(at, by, req, &|_| None, &|_| false).reply;
+        assert!(failed(&ask(Some(&ada), Admin::Team), "can't be read"), "{what}");
+        assert!(failed(&ask(Some(&ada), Admin::TeamProjects), "can't be read"), "{what}");
+        assert!(failed(&ask(Some(&ada), Admin::SetArchived { file: file.clone(), archived: true }), "can't be read"), "{what}");
+        assert!(failed(&ask(None, Admin::SetPrivate { file: file.clone(), member: None }), "can't be read"), "{what}");
+        assert!(store.admit(&file, &joined.key).is_err_and(|e| e.contains("can't be read")), "{what}");
+        // The server key still gets the list.
+        assert!(matches!(store.admin(at, Admin::Team, &|_| None).reply, AdminReply::Team { files, .. } if files.len() == 1));
+        store.remove(&file).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(TEAM_FILES)).unwrap(), kept, "{what}");
+    }
 }
 
 #[test]
@@ -521,7 +534,7 @@ fn without_members_private_files_are_refused_and_kept_off_the_open_team_list() {
         (file.clone(), team_link(addr, &file).unwrap())
     };
     // A file made private while members were on stays off the list everyone sees once they are off.
-    std::fs::write(dir.path().join(TEAM_FILES), json!({"private": {&file: "0a1b2c3d4e5f"}}).to_string()).unwrap();
+    std::fs::write(dir.path().join(TEAM_FILES), json!({"private": {&file: "0a1b2c3d4e5f"}, "archived": {}}).to_string()).unwrap();
     let server = crate::start(&cfg).unwrap();
     let addr = server.addr();
     assert!(listed(addr).1.is_empty());
