@@ -312,7 +312,8 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     r
 }
 
-/// UI fonts: Inter and the Archivo wordmark (from the craft-fonts build input) when present;
+/// UI fonts: Figtree (Inter for the letters it lacks, or in its place) and the Archivo wordmark
+/// (from the craft-fonts build input) when present;
 /// otherwise egui's defaults. With
 /// `system`, also system faces for scripts those lack (Hebrew, joined Arabic, Ethiopic, the Indic
 /// scripts and the others [`crate::bidi::script_fallbacks`] names) so names in them show,
@@ -324,23 +325,25 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
 pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
     let mut fonts = FontDefinitions::default();
     let find = |family: &str, style: &str| figcraft_text::CRAFT_FONTS.iter().find(|f| f.family == family && f.style == style).map(|f| f.bytes);
-    let regular = find("Inter", "Regular");
-    let semibold = find("Inter", "SemiBold").or_else(|| find("Inter", "Bold"));
-    if let Some(r) = regular {
-        fonts.font_data.insert("inter".into(), Arc::new(FontData::from_static(r)));
-        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-            list.insert(0, "inter".into());
-        }
+    // Figtree first; Inter after it draws the letters Figtree lacks (Cyrillic, Greek, Vietnamese)
+    // and the whole UI with a craft-fonts checkout that has no Figtree.
+    let (mut regular, mut semi) = (Vec::new(), Vec::new());
+    for family in ["Figtree", "Inter"] {
+        let Some(r) = find(family, "Regular") else { continue };
+        let key = family.to_lowercase();
+        fonts.font_data.insert(key.clone(), Arc::new(FontData::from_static(r)));
+        semi.push(match find(family, "SemiBold").or_else(|| find(family, "Bold")) {
+            Some(sb) => {
+                let sb_key = format!("{key}-semibold");
+                fonts.font_data.insert(sb_key.clone(), Arc::new(FontData::from_static(sb)));
+                sb_key
+            }
+            None => key.clone(),
+        });
+        regular.push(key);
     }
-    let sb_name = if let Some(sb) = semibold {
-        fonts.font_data.insert("inter-semibold".into(), Arc::new(FontData::from_static(sb)));
-        "inter-semibold"
-    } else {
-        "inter"
-    };
-    let mut semi: Vec<String> = Vec::new();
-    if fonts.font_data.contains_key(sb_name) {
-        semi.push(sb_name.into());
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+        list.splice(0..0, regular);
     }
     semi.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("semibold".into()), semi);
