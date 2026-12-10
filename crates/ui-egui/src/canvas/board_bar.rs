@@ -676,20 +676,24 @@ const WEIGHTS: [f64; 4] = [1.0, 2.0, 4.0, 6.0];
 /// A dashed connector's dashes and gaps.
 const DASHES: [f64; 2] = [8.0, 6.0];
 
+/// The connector types, as the bar and the "+" picker offer them: icon, translated name, routing.
+pub(crate) fn routings() -> [(Icon, &'static str, Routing); 3] {
+    [
+        (Icon::Line, tr("Straight"), Routing::Straight),
+        (Icon::Connector, tr("Elbow"), Routing::Elbow),
+        (Icon::CurvedConnector, tr("Curved"), Routing::Curved),
+    ]
+}
+
 /// A connector's routing (straight, elbow, curved), its start and end points and its line style at
 /// `at`, as they are now (`line`): `board.setStyle`, and the stroke's dashes and weight.
 fn line_part(app: &mut FigApp, ui: &mut Ui, line: &Line, at: Pos2, t: &Tokens) {
-    let cells = [
-        (Icon::Line, tr("Straight"), Routing::Straight, "straight"),
-        (Icon::Connector, tr("Elbow"), Routing::Elbow, "elbow"),
-        (Icon::CurvedConnector, tr("Curved"), Routing::Curved, "curved"),
-    ];
     let mut x = at.x;
     if !line.branch {
-        for (i, (icon, tip, routing, id)) in cells.into_iter().enumerate() {
+        for (i, (icon, tip, routing)) in routings().into_iter().enumerate() {
             let r = Rect::from_center_size(pos2(x + CELL / 2.0, at.y), vec2(CELL, CELL));
             if crate::toolbar::tool_cell(ui, t, r, ("bb_line", i), icon, line.routing == routing, tip).clicked() {
-                app.run("board.setStyle", json!({"style": id}));
+                app.run("board.setStyle", json!({"style": routing.id()}));
             }
             x += CELL + 2.0;
         }
