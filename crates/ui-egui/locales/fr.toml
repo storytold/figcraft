@@ -1273,6 +1273,7 @@ status = "draft — needs native review"
 "Section color" = "Couleur de la section"
 "Sections" = "Sections"
 "See all templates" = "Voir tous les modèles"
+"See all {n} colors" = { one = "Voir {n} couleur", many = "Voir les {n} de couleurs", other = "Voir les {n} couleurs" }
 "Select a frame and add a starting point to present it as a flow." = "Sélectionnez un cadre et ajoutez un point de départ pour le présenter comme un flux."
 "Select a frame to preview it" = "Sélectionnez un cadre pour le prévisualiser"
 "Select a layer to see its properties and code" = "Sélectionnez un calque pour voir ses propriétés et son code"

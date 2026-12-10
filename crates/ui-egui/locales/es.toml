@@ -1278,6 +1278,7 @@ status = "draft — needs native review"
 "Save files automatically" = "Guardar archivos automáticamente"
 "Search templates" = "Buscar plantillas"
 "See all templates" = "Ver todas las plantillas"
+"See all {n} colors" = { one = "Ver {n} color", many = "Ver los {n} de colores", other = "Ver los {n} colores" }
 "Select layers and they space themselves as their content changes" = "Selecciona capas y se espaciarán solas cuando cambie su contenido"
 "SHA-256: {sha}…" = "SHA-256: {sha}…"
 "Same as layer" = "Igual que la capa"
