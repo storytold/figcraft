@@ -31,7 +31,7 @@ fn fixture() -> (String, Value, ImageFilters) {
     let (hash, _, _) = figcraft_format::add_image(&mut source, bytes).unwrap();
     let id = source.create(source.first_page().unwrap(), NodeKind::Rectangle, "Swatch", 0., 0., 8., 8.).unwrap();
     let mut paint = Paint::image(hash, ImageScaleMode::Fill);
-    let PaintKind::Image(img) = &mut paint.kind else { unreachable!() };
+    let PaintKind::Image(img) = &mut paint.kind else { panic!("expected an image paint on the test swatch") };
     img.filters = filters;
     source.get_mut(id).unwrap().fills = vec![paint];
     (STANDARD.encode(figcraft_format::fig::export(&source, None).unwrap().0), row, filters)
@@ -42,12 +42,12 @@ fn swatch(doc: &Document) -> NodeId {
 }
 
 fn image(doc: &Document) -> &ImagePaint {
-    let PaintKind::Image(img) = &doc.get(swatch(doc)).unwrap().fills[0].kind else { unreachable!() };
+    let PaintKind::Image(img) = &doc.get(swatch(doc)).unwrap().fills[0].kind else { panic!("expected an image paint on the test swatch") };
     img
 }
 
 fn set_filters(doc: &mut Document, filters: ImageFilters) {
-    let PaintKind::Image(img) = &mut doc.get_mut(swatch(doc)).unwrap().fills[0].kind else { unreachable!() };
+    let PaintKind::Image(img) = &mut doc.get_mut(swatch(doc)).unwrap().fills[0].kind else { panic!("expected an image paint on the test swatch") };
     img.filters = filters;
 }
 

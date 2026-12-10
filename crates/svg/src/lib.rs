@@ -695,6 +695,13 @@ impl W<'_> {
             self.defs.close();
             kid_clip = Some(cid);
         }
+        // A path-sized mask around every child becomes a frame-sized selectable object
+        // in SVG editors. Keep one clip around the siblings that share it on the clipboard.
+        let group_clip = self.opts.clipboard_name.is_some() && kid_clip.is_some();
+        if group_clip {
+            self.open_clip(kid_clip.as_deref());
+            kid_clip = None;
+        }
         self.clip = kid_clip;
         let kids = n.children.clone();
         for run in self.doc.paint_runs(n) {
@@ -715,6 +722,9 @@ impl W<'_> {
             } else {
                 self.node(c, xf, depth + 1);
             }
+        }
+        if group_clip {
+            self.body.close();
         }
         self.clip = inherited;
     }
@@ -1046,7 +1056,11 @@ impl W<'_> {
     /// can't be rendered): it is written as vectors.
     fn raster_whole(&mut self, id: NodeId, n: &Node, id_val: Option<&str>) -> bool {
         let has = |f: &dyn Fn(&EffectKind) -> bool| n.effects.iter().any(|e| e.shows() && f(&e.kind));
-        let whole = has(&|k| matches!(k, EffectKind::Texture(_) | EffectKind::Shader(_)))
+        // The receiving editor may interpret SVG pattern transforms differently. Bake the
+        // sampled pixels of an individual image layer, keeping its siblings and parent editable.
+        let image_leaf =
+            self.opts.clipboard_name.is_some() && n.children.is_empty() && n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_)));
+        let whole = image_leaf || has(&|k| matches!(k, EffectKind::Texture(_) | EffectKind::Shader(_)))
             || has(&|k| matches!(k, EffectKind::LayerBlur(b) if b.is_progressive()))
             || (has(&|k| matches!(k, EffectKind::Noise(_))) && has(&|k| matches!(k, EffectKind::LayerBlur(_))))
             // A group's inner shadows are cast by its layers' pixels, over them; an image fill's by

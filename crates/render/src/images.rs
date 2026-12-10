@@ -29,7 +29,6 @@ use crate::image_stats::{self, Step};
 mod design_adjustments;
 
 /// Image, filters, colour profile and the largest side it was decoded at.
-
 pub(crate) type Key = (String, [u32; 8], ColorProfile, u32);
 
 /// The largest side of a decoded image: larger images are scaled down to fit.

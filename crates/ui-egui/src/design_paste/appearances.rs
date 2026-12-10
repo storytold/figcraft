@@ -119,11 +119,17 @@ pub(super) fn save(dir: &Path, rows: &[Value]) -> usize {
     saved
 }
 
+struct MatchedAppearances {
+    rows: Vec<Value>,
+    saved: usize,
+    skipped: usize,
+}
+
 pub(super) struct Pending {
     window: u64,
     uid: u64,
     revision: u64,
-    result: Receiver<std::result::Result<(Vec<Value>, usize, usize), String>>,
+    result: Receiver<Result<MatchedAppearances, String>>,
 }
 
 fn start(app: &mut FigApp, file: Value) {
@@ -154,7 +160,7 @@ fn start(app: &mut FigApp, file: Value) {
             };
             let (rows, skipped) = source_renditions::match_rows(&doc, &bytes)?;
             let saved = dir.as_deref().map_or(0, |dir| save(dir, &rows));
-            Ok((rows, saved, skipped))
+            Ok(MatchedAppearances { rows, saved, skipped })
         })();
         let _ = tx.send(task);
         if let Some(ctx) = ctx {
@@ -189,7 +195,7 @@ pub(super) fn poll(app: &mut FigApp) {
         return;
     };
     match result {
-        Ok((rows, saved, skipped)) => {
+        Ok(MatchedAppearances { rows, saved, skipped }) => {
             if rows.is_empty() {
                 app.toast(tr("No matching adjusted image fills were found. Paste the original design layers first, then choose their source SVG."));
                 return;
@@ -216,7 +222,7 @@ pub(super) fn controls(app: &mut FigApp, ui: &mut egui::Ui) {
         .add_enabled(!app.control_synthetic && app.design_paste.appearances.is_none(), egui::Button::new(tr("Import source SVG appearances…")))
         .clicked()
     {
-        app.pick_file(tr("Choose source SVG appearances"), &["svg"], true, |app, file| start(app, file));
+        app.pick_file(tr("Choose source SVG appearances"), &["svg"], true, start);
     }
     ui.label(tr(
         "After pasting design layers, choose their exported SVG to match adjusted image pixels. Matching appearances are also used on future pastes.",

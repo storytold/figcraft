@@ -207,3 +207,40 @@ fn hostile_raster_effects_still_export() {
         assert!(export_svg(&d, &[n], &SvgOptions::default()).is_some());
     }
 }
+
+#[test]
+fn clipboard_crops_each_image_into_its_own_named_layer_under_one_frame_clip() {
+    use figcraft_color::{ImageScaleMode, PaintKind};
+    use figcraft_doc::ImageData;
+
+    let mut doc = Document::new("Cropped artwork");
+    let page = doc.first_page().unwrap();
+    let frame = doc.create(page, NodeKind::Frame, "Panel", 0., 0., 48., 16.).unwrap();
+    doc.get_mut(frame).unwrap().clip = true;
+    let mut strip = Pixmap::new(32, 8).unwrap();
+    for (i, pixel) in strip.data_mut().chunks_exact_mut(4).enumerate() {
+        pixel.copy_from_slice(if i % 32 < 16 { &[255, 0, 0, 255] } else { &[0, 190, 0, 255] });
+    }
+    let key = "clipboard-two-colour-strip";
+    doc.images.insert(key.into(), ImageData::new(figcraft_render::encode_png(&strip).unwrap().into(), 32, 8));
+    for (i, name) in ["Left sample", "Right sample"].iter().enumerate() {
+        let id = doc.create(frame, NodeKind::Rectangle, name, i as f64 * 24., 0., 24., 16.).unwrap();
+        let mut paint = Paint::image(key, ImageScaleMode::Crop);
+        if let PaintKind::Image(img) = &mut paint.kind {
+            img.crop = Some([0.5, 0., 0., 1., i as f64 * 0.5, 0.]);
+        }
+        doc.get_mut(id).unwrap().fills = vec![paint];
+    }
+    let opts = SvgOptions { clipboard_name: Some("Panel".into()), ..Default::default() };
+    let svg = export_svg(&doc, &[frame], &opts).unwrap();
+    assert_eq!(svg.matches("clip-path=\"").count(), 1);
+    assert!(!svg.contains("<pattern"));
+    let centre = |name: &str| {
+        let group = svg.split_once(&format!("data-name=\"{name}\"")).unwrap().1.split("</g>").next().unwrap();
+        let encoded = group.split_once("data:image/png;base64,").unwrap().1.split('"').next().unwrap();
+        let image = Pixmap::decode_png(&base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
+        image.pixel(image.width() / 2, image.height() / 2).unwrap()
+    };
+    assert_eq!(centre("Left sample").red(), 255);
+    assert_eq!(centre("Right sample").green(), 190);
+}

@@ -206,11 +206,10 @@ fn transform_list(value: &str) -> Option<Affine> {
                 Affine::scale_non_uniform(v, 1.0)
             } else if let Some(v) = paint::function(op, "scaleY").and_then(number) {
                 Affine::scale_non_uniform(1.0, v)
-            } else if let Some(v) = paint::function(op, "matrix") {
+            } else {
+                let v = paint::function(op, "matrix")?;
                 let coeffs = parts(v, b',').map(number).collect::<Option<Vec<_>>>()?;
                 Affine::new(coeffs.try_into().ok()?)
-            } else {
-                return None;
             };
             xf *= t;
         }
@@ -248,8 +247,7 @@ struct Placed {
     bounds: Rect,
 }
 
-fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64, groups: &mut BTreeMap<String, WarningGroup>) -> Result<Placed> {
-    let mut notes = Vec::new();
+fn resolve_variables(block: &mut Block<'_>, notes: &mut Vec<String>) {
     // A copied custom-property reference often carries an actual colour or pixel value as its
     // fallback. Keep it usable, and report that no live token binding travels with the CSS.
     for (key, value) in &mut block.props {
@@ -261,16 +259,9 @@ fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64,
             notes.push(format!("{key} uses a CSS variable fallback"));
         }
     }
-    let props = block.values();
-    let get = |k: &str| props.get(k).copied();
-    let name = if block.name.is_empty() { "CSS layer" } else { block.name };
-    let has_text =
-        props.keys().any(|k| typography::is_typography(k)) || (get("color").is_some() && !props.keys().any(|k| k.starts_with("background")));
-    let has_flex = matches!(get("display"), Some("flex" | "inline-flex"));
-    let has_box = has_flex || props.keys().any(|k| k.starts_with("background") || k.starts_with("border") || k.starts_with("padding"));
-    let wrapped = has_text && has_box;
+}
 
-    let current_color = get("color").and_then(css_color).unwrap_or(Color::BLACK);
+fn make_text(block: &Block<'_>, name: &str, has_text: bool, notes: &mut Vec<String>) -> TextData {
     let mut text = TextData { characters: name.to_owned(), ..TextData::default() };
     let mut has_content = false;
     for (key, value) in &block.props {
@@ -282,17 +273,16 @@ fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64,
             }
         }
     }
-    if has_text && get("font-family").is_some() && !figcraft_text::has_family(&text.style.font_family) {
+    if has_text && block.props.iter().any(|(k, _)| k == "font-family") && !figcraft_text::has_family(&text.style.font_family) {
         notes.push(format!("font family {} is unavailable locally", text.style.font_family.chars().take(100).collect::<String>()));
     }
     if has_text && !has_content {
         notes.push("CSS contains no text characters; the layer name supplies the editable text".into());
     }
-    // Some design property panels copy dimensions as unitless canvas coordinates.
-    let length = |v: &str| px(v).or_else(|| number(v));
-    let dimension = |key: &str| get(key).and_then(length).filter(|n| *n >= 0.0);
-    let width = dimension("width");
-    let height = dimension("height");
+    text
+}
+
+fn box_padding(block: &Block<'_>, notes: &mut Vec<String>) -> [f64; 4] {
     let mut padding = [0.0; 4];
     for (k, v) in &block.props {
         let side = ["padding-top", "padding-right", "padding-bottom", "padding-left"].iter().position(|s| s == k);
@@ -310,6 +300,183 @@ fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64,
             }
         }
     }
+    padding
+}
+
+struct Appearance {
+    transform: Affine,
+    text_shadows: Vec<Effect>,
+    background_color: Option<Paint>,
+    images: Vec<Paint>,
+}
+
+fn apply_shadows(effects: &mut Vec<Effect>, notes: &mut Vec<String>, key: &str, value: &str, color: Color) {
+    if value != "none" {
+        for item in parts(value, b',') {
+            if let Some(effect) = paint::shadow(item, color) {
+                effects.push(effect);
+            } else {
+                notes.push(format!("unsupported {key}"));
+            }
+        }
+    }
+}
+
+fn apply_compositing(node: &mut Node, key: &str, value: &str, properties: &BTreeMap<&str, &str>) -> bool {
+    if key == "isolation" {
+        if properties.get("mix-blend-mode").is_none_or(|mode| *mode == "normal") {
+            node.blend = if value == "isolate" { BlendMode::Normal } else { BlendMode::PassThrough };
+        }
+        return matches!(value, "isolate" | "auto");
+    }
+    let Some(mode) = BlendMode::from_name(value).filter(|m| m.css().eq_ignore_ascii_case(value)) else { return false };
+    if mode != BlendMode::Normal || !properties.contains_key("isolation") {
+        node.blend = mode;
+    }
+    true
+}
+
+fn apply_declarations(
+    doc: &mut Document,
+    block: &Block<'_>,
+    node: &mut Node,
+    wrapped: bool,
+    current_color: Color,
+    notes: &mut Vec<String>,
+) -> Appearance {
+    let props = block.values();
+    let get = |k: &str| props.get(k).copied();
+    let size = (node.width, node.height);
+    let length = |v: &str| px(v).or_else(|| number(v));
+    let mut transform = Affine::IDENTITY;
+    let mut text_shadows = Vec::new();
+    let mut background_color = None;
+    let mut images = Vec::new();
+    for (key, v) in &block.props {
+        let k = key.as_str();
+        let v = *v;
+        if (typography::is_typography(k) && k != "text-shadow")
+            || matches!(k, "border" | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left")
+        {
+            continue;
+        }
+        let handled = match k {
+            "width" | "height" => get(k).and_then(length).is_some_and(|value| value >= 0.0) || v == "auto",
+            // These flat layer blocks have no DOM ancestry or viewport size. In particular,
+            // a larger preceding rectangle is not necessarily this layer's containing block.
+            "left" | "top" if v.contains('%') => {
+                notes.push("CSS omits the containing box needed to resolve percentage-based positions".into());
+                true
+            }
+            "left" | "top" => length(v).is_some() || v == "auto",
+            "box-sizing" => matches!(v, "border-box" | "content-box"),
+            "position" => {
+                node.child_layout.absolute = v == "absolute";
+                matches!(v, "relative" | "absolute" | "static")
+            }
+            "color" => css_color(v).is_some(),
+            "display" => {
+                node.visible = v != "none";
+                matches!(v, "none" | "block" | "inline" | "inline-block" | "flex" | "inline-flex")
+            }
+            "overflow" => {
+                node.clip = matches!(v, "hidden" | "clip");
+                node.clip || v == "visible"
+            }
+            "visibility" => {
+                if v == "hidden" {
+                    node.visible = false;
+                }
+                matches!(v, "visible" | "hidden")
+            }
+            "isolation" | "mix-blend-mode" => apply_compositing(node, k, v, &props),
+            "flex" => v == "none",
+            "order" | "z-index" | "flex-grow" => number(v) == Some(0.0),
+            "angle" | "transform" => {
+                let t = if k == "angle" { degrees(v).map(|a| Affine::rotate(a.to_radians())) } else { transform_list(v) };
+                if let Some(t) = t {
+                    transform = t;
+                }
+                t.is_some()
+            }
+            "opacity" => {
+                let n = v.strip_suffix('%').and_then(number).map(|n| n / 100.0).or_else(|| number(v));
+                if let Some(n) = n {
+                    node.opacity = n.clamp(0.0, 1.0) as f32;
+                }
+                n.is_some()
+            }
+            "border-radius" => {
+                if let Some(r) = sides(v) {
+                    node.corners.radii = r;
+                    true
+                } else if v == "50%" && !wrapped && node.layout.is_none() {
+                    node.kind = NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 };
+                    true
+                } else {
+                    false
+                }
+            }
+            "background-color" => {
+                background_color = css_color(v).map(Paint::solid);
+                background_color.is_some()
+            }
+            "background" | "background-image" => {
+                images = paint::fills(v, doc, size, notes);
+                if k == "background" {
+                    background_color =
+                        if images.first().is_some_and(|p| matches!(p.kind, PaintKind::Solid { .. })) { Some(images.remove(0)) } else { None };
+                }
+                true
+            }
+            "box-shadow" | "text-shadow" => {
+                let effects = if k == "text-shadow" && wrapped { &mut text_shadows } else { &mut node.effects };
+                apply_shadows(effects, notes, k, v, current_color);
+                true
+            }
+            "filter" | "backdrop-filter" => {
+                if v == "none" {
+                    true
+                } else if let Some(radius) = paint::function(v, "blur").and_then(px).filter(|n| *n >= 0.0) {
+                    let blur = Blur::uniform(radius * 2.0);
+                    node.effects.push(Effect {
+                        kind: if k == "filter" { EffectKind::LayerBlur(blur) } else { EffectKind::BackgroundBlur(blur) },
+                        visible: true,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => node.layout.as_mut().is_some_and(|l| flex(l, k, v).is_some()),
+        };
+        if !handled {
+            notes.push(format!("unsupported {k}"));
+        }
+    }
+    Appearance { transform, text_shadows, background_color, images }
+}
+
+fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64, groups: &mut BTreeMap<String, WarningGroup>) -> Result<Placed> {
+    let mut notes = Vec::new();
+    resolve_variables(&mut block, &mut notes);
+    let props = block.values();
+    let get = |k: &str| props.get(k).copied();
+    let name = if block.name.is_empty() { "CSS layer" } else { block.name };
+    let has_text =
+        props.keys().any(|k| typography::is_typography(k)) || (get("color").is_some() && !props.keys().any(|k| k.starts_with("background")));
+    let has_flex = matches!(get("display"), Some("flex" | "inline-flex"));
+    let has_box = has_flex || props.keys().any(|k| k.starts_with("background") || k.starts_with("border") || k.starts_with("padding"));
+    let wrapped = has_text && has_box;
+
+    let current_color = get("color").and_then(css_color).unwrap_or(Color::BLACK);
+    let mut text = make_text(&block, name, has_text, &mut notes);
+    // Some design property panels copy dimensions as unitless canvas coordinates.
+    let length = |v: &str| px(v).or_else(|| number(v));
+    let dimension = |key: &str| get(key).and_then(length).filter(|n| *n >= 0.0);
+    let width = dimension("width");
+    let height = dimension("height");
+    let padding = box_padding(&block, &mut notes);
     text.auto_resize = match (width, height) {
         (_, Some(_)) => TextAutoResize::None,
         (Some(_), None) => TextAutoResize::Height,
@@ -356,138 +523,8 @@ fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64,
             ..Default::default()
         });
     }
-    let mut transform = Affine::IDENTITY;
-    let mut text_shadows = Vec::new();
-    let mut background_color = None;
-    let mut images = Vec::new();
-    for (key, v) in &block.props {
-        let k = key.as_str();
-        let v = *v;
-        if (typography::is_typography(k) && k != "text-shadow")
-            || matches!(k, "border" | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left")
-        {
-            continue;
-        }
-        let handled = match k {
-            "width" | "height" => dimension(k).is_some() || v == "auto",
-            // These flat layer blocks have no DOM ancestry or viewport size. In particular,
-            // a larger preceding rectangle is not necessarily this layer's containing block.
-            "left" | "top" if v.contains('%') => {
-                notes.push("CSS omits the containing box needed to resolve percentage-based positions".into());
-                true
-            }
-            "left" | "top" => length(v).is_some() || v == "auto",
-            "box-sizing" => matches!(v, "border-box" | "content-box"),
-            "position" => {
-                node.child_layout.absolute = v == "absolute";
-                matches!(v, "relative" | "absolute" | "static")
-            }
-            "color" => css_color(v).is_some(),
-            "display" => {
-                node.visible = v != "none";
-                matches!(v, "none" | "block" | "inline" | "inline-block" | "flex" | "inline-flex")
-            }
-            "overflow" => {
-                node.clip = matches!(v, "hidden" | "clip");
-                node.clip || v == "visible"
-            }
-            "visibility" => {
-                if v == "hidden" {
-                    node.visible = false;
-                }
-                matches!(v, "visible" | "hidden")
-            }
-            "isolation" => {
-                if get("mix-blend-mode").is_none_or(|mode| mode == "normal") {
-                    node.blend = if v == "isolate" { BlendMode::Normal } else { BlendMode::PassThrough };
-                }
-                matches!(v, "isolate" | "auto")
-            }
-            "mix-blend-mode" => {
-                if let Some(mode) = BlendMode::from_name(v).filter(|mode| mode.css().eq_ignore_ascii_case(v)) {
-                    if mode != BlendMode::Normal || get("isolation").is_none() {
-                        node.blend = mode;
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            "flex" => v == "none",
-            "order" | "z-index" | "flex-grow" => number(v) == Some(0.0),
-            "angle" | "transform" => {
-                let t = if k == "angle" { degrees(v).map(|a| Affine::rotate(a.to_radians())) } else { transform_list(v) };
-                if let Some(t) = t {
-                    transform = t;
-                }
-                t.is_some()
-            }
-            "opacity" => {
-                let n = v.strip_suffix('%').and_then(number).map(|n| n / 100.0).or_else(|| number(v));
-                if let Some(n) = n {
-                    node.opacity = n.clamp(0.0, 1.0) as f32;
-                }
-                n.is_some()
-            }
-            "border-radius" => {
-                if let Some(r) = sides(v) {
-                    node.corners.radii = r;
-                    true
-                } else if v == "50%" && !wrapped && !has_flex {
-                    node.kind = NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 };
-                    true
-                } else {
-                    false
-                }
-            }
-            "background-color" => {
-                background_color = css_color(v).map(Paint::solid);
-                background_color.is_some()
-            }
-            "background" | "background-image" => {
-                images = paint::fills(v, doc, size, &mut notes);
-                if k == "background" {
-                    background_color =
-                        if images.first().is_some_and(|p| matches!(p.kind, PaintKind::Solid { .. })) { Some(images.remove(0)) } else { None };
-                }
-                true
-            }
-            "box-shadow" | "text-shadow" => {
-                if v != "none" {
-                    for item in parts(v, b',') {
-                        if let Some(effect) = paint::shadow(item, current_color) {
-                            if k == "text-shadow" && wrapped {
-                                text_shadows.push(effect);
-                            } else {
-                                node.effects.push(effect);
-                            }
-                        } else {
-                            notes.push(format!("unsupported {k}"));
-                        }
-                    }
-                }
-                true
-            }
-            "filter" | "backdrop-filter" => {
-                if v == "none" {
-                    true
-                } else if let Some(radius) = paint::function(v, "blur").and_then(px).filter(|n| *n >= 0.0) {
-                    let blur = Blur::uniform(radius * 2.0);
-                    node.effects.push(Effect {
-                        kind: if k == "filter" { EffectKind::LayerBlur(blur) } else { EffectKind::BackgroundBlur(blur) },
-                        visible: true,
-                    });
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => node.layout.as_mut().is_some_and(|l| flex(l, k, v).is_some()),
-        };
-        if !handled {
-            notes.push(format!("unsupported {k}"));
-        }
-    }
+    let Appearance { transform, text_shadows, background_color, images } =
+        apply_declarations(doc, &block, &mut node, wrapped, current_color, &mut notes);
     if let Some(color) = background_color {
         node.fills.push(color);
     }
