@@ -265,11 +265,11 @@ fn follow_geometry_overrides(
     for s in src {
         let Some(nid) = map.get(s).copied() else { continue };
         let Some(o) = old.get(&nid) else { continue };
-        // A frame that kept the size its own resizing gave it: its layers (copied at their main
-        // layers' places) follow their constraints from its main layer's size.
-        if o.overrides.contains("resizing")
-            && !o.overrides.contains("size")
-            && doc.node(nid).is_some_and(|n| n.kind.is_frame_like() && n.layout.is_none())
+        // A frame that kept the size its own resizing or its auto layout parent gave it: its layers
+        // (copied at their main layers' places) follow their constraints from its main layer's size.
+        let flows = |n: &Node| !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some());
+        if !o.overrides.contains("size")
+            && doc.node(nid).is_some_and(|n| n.kind.is_frame_like() && n.layout.is_none() && (o.overrides.contains("resizing") || flows(n)))
             && let Some((mw, mh)) = doc.node(*s).map(|m| (m.width, m.height))
         {
             figcraft_layout::apply_constraints(doc, nid, mw, mh);
