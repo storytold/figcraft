@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.split",
             "Split vector",
-            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
+            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. In an auto layout frame the pieces are grouped in the vector's place, so the frame doesn't move them apart. Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
             true,
             split_vector
         ),
@@ -591,6 +591,7 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("vector.split", s, p)?;
     let doc = s.doc_mut()?;
     let mut out = Vec::new();
+    let mut in_flow = Vec::new();
     let mut split_any = false;
     for id in ids {
         let n = doc.get(id)?.clone();
@@ -605,6 +606,7 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         };
         let index = doc.index_in_parent(id).map(|i| i + 1);
+        let first = out.len();
         for (k, piece) in pieces.into_iter().enumerate() {
             let pid = doc.alloc_id();
             let mut v = n.clone();
@@ -616,10 +618,19 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
             out.push(pid);
         }
         doc.remove(id)?;
+        // In an auto layout flow each piece would take a slot of its own and move: grouped, they
+        // keep the one slot the vector had and their places in it.
+        if doc.node(parent).is_some_and(|p| p.layout.is_some()) && !n.child_layout.absolute {
+            in_flow.push((out.split_off(first), n.name.clone()));
+        }
         split_any = true;
     }
     if !split_any {
         return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces".into()));
+    }
+    for (pieces, name) in in_flow {
+        group(s, &pieces, &name)?;
+        out.extend(pieces);
     }
     s.set_selection(out.clone());
     Ok(json!({"ids": out}))

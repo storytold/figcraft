@@ -179,26 +179,24 @@ impl VectorNetwork {
             l.piece = sets.find(l.point);
         }
         let mut reps: Vec<(usize, Point)> = Vec::new();
+        let mut seen = vec![false; nv];
         for l in &loops {
-            if !reps.iter().any(|(p, _)| *p == l.piece) {
+            if let Some(s) = seen.get_mut(l.piece).filter(|s| !**s) {
+                *s = true;
                 reps.push((l.piece, self.vertices.get(l.point).map_or(Point::ZERO, |v| v.point())));
             }
         }
-        reps.sort_unstable_by_key(|(p, _)| *p);
-        let pieces: Vec<usize> = reps.iter().map(|(p, _)| *p).collect();
-        let at = |piece: usize| reps.iter().find(|(p, _)| *p == piece).map_or(Point::ZERO, |(_, q)| *q);
-        let around = |piece: usize, l: &FillLoop| l.piece != piece && l.bbox.contains(at(piece)) && l.path.winding(at(piece)) != 0;
         // Outermost first: a piece is inside more loops of other pieces than any piece around it.
-        let mut order: Vec<(usize, usize)> = pieces.iter().map(|p| (loops.iter().filter(|l| around(*p, l)).count(), *p)).collect();
-        order.sort_unstable();
-        let mut placed: Vec<usize> = Vec::new();
-        for (_, piece) in order {
-            let q = at(piece);
+        let around = |piece: usize, q: Point, l: &FillLoop| l.piece != piece && l.bbox.contains(q) && l.path.winding(q) != 0;
+        let mut order: Vec<(usize, usize, Point)> = reps.into_iter().map(|(p, q)| (loops.iter().filter(|l| around(p, q, l)).count(), p, q)).collect();
+        order.sort_unstable_by_key(|(depth, p, _)| (*depth, *p));
+        let mut placed = vec![false; nv];
+        for (_, piece, q) in order {
             // The groups placed so far that fill the spot where this piece lies, in any region.
             let mut filling: Vec<usize> = Vec::new();
             for (region, r) in self.regions.iter().enumerate() {
                 let mut by_group: Vec<(usize, i32)> = Vec::new();
-                for l in loops.iter().filter(|l| l.region == region && placed.contains(&l.piece) && l.bbox.contains(q)) {
+                for l in loops.iter().filter(|l| l.region == region && placed.get(l.piece).copied().unwrap_or(false) && l.bbox.contains(q)) {
                     let w = l.path.winding(q);
                     if w == 0 {
                         continue;
@@ -216,7 +214,9 @@ impl VectorNetwork {
             // group's fill or lies on it, and only together do they draw the same. (Placed groups
             // never fill a spot twice, so there is no more than one.)
             join_all(sets, std::iter::once(piece).chain(filling));
-            placed.push(piece);
+            if let Some(p) = placed.get_mut(piece) {
+                *p = true;
+            }
         }
     }
 }

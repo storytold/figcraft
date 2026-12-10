@@ -108,6 +108,20 @@ fn gradient_and_image_fills_stay_where_they_were() {
 }
 
 #[test]
+fn pieces_in_an_auto_layout_frame_keep_their_places() {
+    let mut s = Session::new();
+    let v = id(&run(&mut s, "vector.create", json!({"path": "M0 0H30V40H0Z M60 0H90V40H60Z", "x": 20, "y": 20, "props": {"fill": "#FF0000"}}))["id"]);
+    let after_it = rectangle(&mut s, 150.0);
+    run(&mut s, "layout.add", json!({"ids": [v, after_it], "direction": "horizontal"}));
+    let expected = pixels(s.doc().unwrap());
+    let out = run(&mut s, "vector.split", json!({"ids": [v]}));
+    assert_eq!(out["ids"].as_array().unwrap().len(), 2);
+    let after = pixels(s.doc().unwrap());
+    let changed = after.iter().zip(&expected).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+    assert!(changed * 1000 < expected.len(), "the frame reflowed the pieces ({changed} channels changed)");
+}
+
+#[test]
 fn nothing_to_split_is_refused_and_changes_nothing() {
     let mut s = Session::new();
     let rect = rectangle(&mut s, 30.0);
