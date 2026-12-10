@@ -472,22 +472,37 @@ impl Mp4Encoder {
         Ok(())
     }
 
-    /// The MP4 file of the frames pushed, each lasting one frame of the rate.
-    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+    /// The size of the pictures the video holds (the coded size: even sides).
+    pub fn size(&self) -> (u32, u32) {
+        (self.coded.0 as u32, self.coded.1 as u32)
+    }
+
+    /// The MP4 file of the frames pushed, playing for `millis`: each frame lasts one frame of the
+    /// rate and the last one ends there (kept within its own frame: cut short, never lengthened
+    /// past it nor shortened to nothing).
+    pub fn finish(mut self, millis: u64) -> Result<Vec<u8>, String> {
         use craft_media::isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+        // Ticks of a frame: the track counts `fps × 1000` a second, so a millisecond is `fps` ticks.
+        const FRAME: u64 = 1000;
         if self.frames == 0 {
             return Err("a video needs at least one frame".into());
         }
         self.packets.extend(self.enc.flush());
         let err = |e: &dyn std::fmt::Display| e.to_string();
+        let full = self.frames as u64 * FRAME;
+        let total = millis.saturating_mul(u64::from(self.fps)).clamp(full - FRAME + 1, full);
+        let last = u32::try_from(total - (full - FRAME)).map_err(|e| err(&e))?;
         let avcc = AvcConfig::parse(&self.enc.avcc()).map_err(|e| err(&e))?;
         let side = |s: usize| u16::try_from(s).map_err(|e| err(&e));
         let entry = SampleEntry::avc(avcc, side(self.coded.0)?, side(self.coded.1)?);
         let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).map_err(|e| err(&e))?;
-        let track = mux.add_track(TrackConfig::new(entry, self.fps)).map_err(|e| err(&e))?;
-        for p in &self.packets {
-            let composition_offset = i32::try_from(p.pts - p.dts).map_err(|e| err(&e))?;
-            mux.write_sample(track, WriteSample { data: &p.data, duration: 1, composition_offset, is_sync: p.keyframe }).map_err(|e| err(&e))?;
+        let timescale = self.fps.checked_mul(FRAME as u32).ok_or("the frame rate is too high")?;
+        let track = mux.add_track(TrackConfig::new(entry, timescale)).map_err(|e| err(&e))?;
+        let count = self.packets.len();
+        for (i, p) in self.packets.iter().enumerate() {
+            let composition_offset = i32::try_from((p.pts - p.dts) * FRAME as i64).map_err(|e| err(&e))?;
+            let duration = if i + 1 == count { last } else { FRAME as u32 };
+            mux.write_sample(track, WriteSample { data: &p.data, duration, composition_offset, is_sync: p.keyframe }).map_err(|e| err(&e))?;
         }
         Ok(mux.finish().map_err(|e| err(&e))?.into_inner())
     }

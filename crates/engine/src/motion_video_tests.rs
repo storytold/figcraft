@@ -20,13 +20,26 @@ fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
     }
 }
 
-/// A page with an odd-sized rectangle (the video pads it to even sides) and a 500 ms timeline at
-/// 10 fps.
+/// A page with an odd-sized rectangle (the video pads it to even sides) and a 450 ms timeline at
+/// 10 fps: five frames, the last one cut to 50 ms.
 fn page_with_rect() -> (Session, NodeId) {
     let mut s = Session::new();
     let r = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 41, "height": 21}))["id"]).expect("id");
-    ex(&mut s, "motion.timeline", json!({"duration": 500, "fps": 10}));
+    ex(&mut s, "motion.timeline", json!({"duration": 450, "fps": 10}));
     (s, r)
+}
+
+fn decode(out: &Value) -> Clip {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+    Clip::open(Arc::new(bytes)).expect("an MP4 the reader plays")
+}
+
+/// The first and last frames of `clip`.
+fn ends(clip: Clip) -> (Picture, Picture) {
+    let (secs, _) = clip.timing();
+    let mut player = Player::new(clip).expect("player");
+    let first = player.frame_at(0.0).expect("first frame");
+    (first, player.frame_at(secs - 0.01).expect("last frame"))
 }
 
 fn slide(s: &mut Session, r: NodeId) {
@@ -48,16 +61,29 @@ fn a_sliding_rectangle_plays_across_the_video_for_the_timelines_length() {
     slide(&mut s, r);
     let out = ex(&mut s, "motion.export", json!({"format": "mp4"}));
     assert_eq!(out["frames"], 5);
-    let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
-    let clip = Clip::open(Arc::new(bytes)).expect("an MP4 the reader plays");
+    let clip = decode(&out);
     let (secs, per_frame) = clip.timing();
-    assert!((secs - 0.5).abs() < 1e-6, "lasts the timeline's 500 ms: {secs}");
+    assert!((secs - 0.45).abs() < 1e-6, "lasts the timeline's 450 ms, not five whole frames: {secs}");
     assert_eq!((secs / per_frame).round(), 5.0, "one frame per timeline frame");
-    let mut player = Player::new(clip).expect("player");
-    let first = player.frame_at(0.0).expect("first frame");
-    let last = player.frame_at(secs - per_frame / 2.0).expect("last frame");
+    let (first, last) = ends(clip);
+    assert_eq!(
+        (out["width"].as_u64(), out["height"].as_u64()),
+        (Some(u64::from(first.width)), Some(u64::from(first.height))),
+        "the size it says is the video's"
+    );
     assert!(first.width > 200, "the area holds the whole slide: {}", first.width);
     assert!(drawn_x(&last) > drawn_x(&first) + 100.0, "the rectangle has moved right");
+}
+
+#[test]
+fn a_layer_in_a_moving_frame_moves_with_it() {
+    let mut s = Session::new();
+    let f = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 60, "height": 40}))["id"]).expect("frame");
+    let r = id_of(&ex(&mut s, "shape.rectangle", json!({"parent": f.0, "x": 10, "y": 10, "width": 20, "height": 20}))["id"]).expect("rect");
+    ex(&mut s, "motion.timeline", json!({"duration": 500, "fps": 10}));
+    slide(&mut s, f);
+    let (first, last) = ends(decode(&ex(&mut s, "motion.export", json!({"format": "mp4", "node": r.0}))));
+    assert!(drawn_x(&last) > drawn_x(&first) + 100.0, "the rectangle has moved right with its frame");
 }
 
 #[test]

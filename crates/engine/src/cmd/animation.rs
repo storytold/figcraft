@@ -80,7 +80,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
 
 mod smil;
 #[cfg(not(target_arch = "wasm32"))]
-mod video;
+pub mod video;
 
 /// The property a name picks (`Opacity`, `Position`, `Stop 2 color`…), case-insensitively.
 fn prop_param(cmd: &str, p: &Value) -> Result<AnimProperty> {

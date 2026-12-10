@@ -370,7 +370,7 @@ enum ValueError {
     Bleed,
     #[error("expected bestEffort, exact or ignore")]
     VdCompat,
-    #[error("expected png, jpg, svg, webp, pdf, xml, fig, jam or penpot")]
+    #[error("expected png, jpg, svg, webp, pdf, xml, fig, jam, penpot or mp4")]
     Format,
     #[error("expected flat, flutter, ios or android")]
     Layout,

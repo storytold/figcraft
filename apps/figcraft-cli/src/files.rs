@@ -352,11 +352,12 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     let page = page_named(&doc, t.page.as_deref())?;
     // `.mp4`: the page's Motion timeline (or the layer's part of it) as a video.
     if t.format.as_deref().map_or(ext(out) == "mp4", |f| f.eq_ignore_ascii_case("mp4")) {
-        let mut p = json!({"format": "mp4", "page": page.0, "path": out, "scale": t.scale});
-        if let Some(q) = t.node.as_deref() {
-            p["node"] = json!(find_node(&doc, page, q)?.0);
-        }
-        Session::with_document(doc).execute("motion.export", &p).map_err(|e| CliError::Failed(e.to_string()))?;
+        let ids = match t.node.as_deref() {
+            Some(q) => vec![find_node(&doc, page, q)?],
+            None => children(&doc, page),
+        };
+        let video = figcraft_engine::cmd::animation::video::mp4(&doc, page, &ids, t.scale).map_err(|e| CliError::Failed(e.to_string()))?;
+        write(out, &video.bytes)?;
         outln!(io, "{out}");
         return Ok(0);
     }
@@ -774,6 +775,35 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("figcraft-cli-{tag}-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    /// `export -o new/folder/clip.mp4` makes the folder, as the other single-file exports do.
+    #[test]
+    fn an_mp4_export_makes_its_folder() {
+        let dir = temp_dir("mp4");
+        let (script, file) = (dir.join("s.jsonl"), dir.join("a.figcraft"));
+        let key = |t: u32, x: u32| {
+            format!(
+                r#"{{"command":"motion.keyframe","params":{{"ids":[{{"$ref":"r"}}],"property":"Position","time":{t},"value":{{"Vec2":{{"x":{x},"y":0}}}}}}}}"#
+            )
+        };
+        let steps = [r#"{"command":"shape.rectangle","params":{"x":0,"y":0,"width":20,"height":20},"as":"r"}"#.to_string(), key(0, 0), key(1000, 80)];
+        std::fs::write(&script, steps.join("\n")).unwrap();
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, io!()).unwrap(), 0);
+        let out = dir.join("new").join("folder").join("clip.mp4");
+        let t = Target {
+            format: None,
+            scale: 1.0,
+            page: None,
+            node: None,
+            print: PrintSettings::default(),
+            vd_compat: VdCompat::default(),
+            strict: false,
+            layout: None,
+        };
+        assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &t, io!()).unwrap(), 0);
+        assert!(figcraft_format::video::size(&std::fs::read(&out).unwrap()).is_some(), "a video the reader plays");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A script path that is a folder or a device is refused before anything is read (#1114).
