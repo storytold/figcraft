@@ -300,6 +300,50 @@ else
 }
 
 #[test]
+fn content_alone_in_a_wrapping_slot_keeps_to_its_constraints() {
+    let mut s = Session::new();
+    let chip_frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 400, "width": 40, "height": 20, "name": "Chip"})));
+    let chip = idv(&ex(&mut s, "component.create", json!({"ids": [chip_frame]})));
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Panel"})));
+    let content = idv(&ex(&mut s, "frame.create", json!({"x": 10, "y": 10, "width": 280, "height": 180, "parent": f, "name": "Content"})));
+    ex(&mut s, "node.set", json!({"id": content, "props": {"layout": "horizontal", "wrap": true, "padding": 0}}));
+    let pin = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 8, "height": 8, "parent": content, "props": {"name": "Pin"}})));
+    ex(
+        &mut s,
+        "node.set",
+        json!({"id": pin, "props": {"absolute": true, "x": 5, "y": 6, "constraints": {"horizontal": "right", "vertical": "bottom"}}}),
+    );
+    let panel = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    ex(&mut s, "component.makeSlot", json!({"id": content}));
+    // The default content goes in the slot's canvas, and follows the slot's right and bottom edges.
+    let cs = code(&mut s, panel, "uno");
+    for want in [
+        "contentOverlay.Children.Add(pin);",
+        "if (pin.Parent is FrameworkElement pinCanvas)",
+        "Canvas.SetLeft(pin, 5 + (pinCanvas.ActualWidth - 280));",
+        "Canvas.SetTop(pin, 6 + (pinCanvas.ActualHeight - 180));",
+    ] {
+        assert!(cs.contains(want), "{want}: {cs}");
+    }
+    assert!(!cs.contains("not mapped"), "{cs}");
+    // Content passed in alone, pinned to the right and bottom, too.
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": panel, "x": 400, "y": 0})));
+    let inserted = idv(&ex(&mut s, "instance.slotInsert", json!({"id": i, "slot": "Content", "component": chip, "replace": true})));
+    ex(
+        &mut s,
+        "node.set",
+        json!({"id": inserted, "props": {"absolute": true, "x": 3, "y": 4, "constraints": {"horizontal": "right", "vertical": "bottom"}}}),
+    );
+    let call = usage(&mut s, i);
+    for want in
+        ["Canvas.SetLeft(chip, 3 + (chipCanvas.ActualWidth - 280));", "Canvas.SetTop(chip, 4 + (chipCanvas.ActualHeight - 180));", "return [chip];"]
+    {
+        assert!(call.contains(want), "{want}: {call}");
+    }
+    assert!(!call.contains("not mapped"), "{call}");
+}
+
+#[test]
 fn code_connect_accepts_uno_with_a_using_line() {
     let mut s = Session::new();
     let c = card(&mut s);

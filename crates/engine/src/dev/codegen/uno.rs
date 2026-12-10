@@ -507,11 +507,6 @@ pub(crate) fn uno_slot(doc: &Document, slot: NodeId, depth: usize) -> String {
     // puts in the canvas over its `FlexPanel`.
     if let Some(l) = n.layout.as_ref().filter(|l| l.wrap && l.mode != LayoutMode::Grid) {
         let (items, loose) = g.flex_items(l, &kids, (n.width, n.height), 0);
-        // The slot's canvas takes content passed in with no handler of its own.
-        let loose = loose.into_iter().map(|(mut e, c)| {
-            unpinned_note(&mut e, c);
-            e
-        });
         for e in items.into_iter().chain(loose) {
             e.write(depth + 1, &mut body);
             vars.push(e.var);
@@ -631,9 +626,11 @@ impl<'a> Gen<'a> {
         };
         let weights = if l.strokes_included { [0.0; 4] } else { weights };
         let pad = [pt - weights[0], pr - weights[1], pb - weights[2], pl - weights[3]];
-        let behind = pad.iter().any(|p| *p < 0.0);
         let grid = l.mode == LayoutMode::Grid;
         let flex = l.wrap && !grid;
+        // A `FlexPanel` has no border or corner radius: a `Border` behind it draws the box.
+        let boxed = flex && (stroke_color(n).is_some() || n.corners.radii.iter().any(|r| *r > 0.0));
+        let behind = boxed || pad.iter().any(|p| *p < 0.0);
         let mut line = Element::new(if grid {
             "new Grid()"
         } else if flex {
@@ -754,6 +751,28 @@ impl<'a> Gen<'a> {
         outer
     }
 
+    /// `e`, written for layer `c` at its offset on a canvas as large as its frame (`frame` long in
+    /// the design): unless it is pinned to the top left, it keeps to its constraints whenever
+    /// layout runs, against the canvas it is in. Read from its parent, that works for slot content
+    /// too, which is put in the slot's canvas.
+    fn pinned(&mut self, mut e: Element, c: &Node, frame: (f64, f64)) -> Element {
+        if c.constraints.horizontal == HConstraint::Left && c.constraints.vertical == VConstraint::Top {
+            return e;
+        }
+        let Some(follow) = following(&e, c, (0.0, 0.0)) else { return e };
+        let canvas = self.fresh(&format!("{} canvas", e.var), "canvas");
+        let (var, i1) = (e.var.clone(), uno_indent(1));
+        e.post.push(format!("{var}.LayoutUpdated += (_, _) =>"));
+        e.post.push("{".into());
+        e.post.push(format!("{i1}if ({var}.Parent is FrameworkElement {canvas})"));
+        e.post.push(format!("{i1}{{"));
+        let lines = follow_lines(&[follow], frame, &canvas, None);
+        e.post.extend(lines.into_iter().map(|l| format!("{}{l}", uno_indent(2))));
+        e.post.push(format!("{i1}}}"));
+        e.post.push("};".into());
+        e
+    }
+
     /// The children of wrapping frame `n` in its `FlexPanel` `line`, and the `Canvas` over the
     /// panel for those that ignore the layout with no child in the lines to go with (see
     /// [`Gen::flex_items`]). A slot's panel always has that canvas: its default content is added to
@@ -768,15 +787,11 @@ impl<'a> Gen<'a> {
         }
         let (items, loose) = self.flex_items(l, kids, (n.width, n.height), depth);
         line.kids.extend(items);
-        let mut follow = Vec::new();
-        for (mut e, c) in loose {
+        for mut e in loose {
             if routed {
-                // Declared ahead of the panel, the slot's canvas can't refer to its default content.
-                unpinned_note(&mut e, c);
                 e.into = Some(overlay.var.clone());
                 line.kids.push(e);
             } else {
-                follow.extend(following(&e, c, (0.0, 0.0)));
                 overlay.kids.push(e);
             }
         }
@@ -785,14 +800,6 @@ impl<'a> Gen<'a> {
         }
         if overlay.var.is_empty() {
             overlay.var = self.fresh(&format!("{} overlay", n.name), "canvas");
-        }
-        // The canvas covers the frame: its children keep to their constraints as it resizes.
-        let lines = follow_lines(&follow, (n.width, n.height), &overlay.var, None);
-        if !lines.is_empty() {
-            overlay.post.push(format!("{}.LayoutUpdated += (_, _) =>", overlay.var));
-            overlay.post.push("{".into());
-            overlay.post.extend(lines.into_iter().map(|l| format!("{}{l}", uno_indent(1))));
-            overlay.post.push("};".into());
         }
         Some(overlay)
     }
@@ -805,8 +812,8 @@ impl<'a> Gen<'a> {
     /// no place in the lines and paints over and under the same children as in the design (below
     /// them all, it goes on a canvas under the lowest).
     /// `frame` is the frame's size in the design, against which their constraints apply.
-    /// The loose ones come with their layers (their constraints are the caller's to apply).
-    fn flex_items(&mut self, l: &AutoLayout, kids: &[NodeId], frame: (f64, f64), depth: usize) -> (Vec<Element>, Vec<(Element, &'a Node)>) {
+    /// The loose ones keep to their constraints on the canvas they go in (see [`Gen::pinned`]).
+    fn flex_items(&mut self, l: &AutoLayout, kids: &[NodeId], frame: (f64, f64), depth: usize) -> (Vec<Element>, Vec<Element>) {
         let doc = self.ctx.doc;
         let nodes: Vec<Option<&Node>> = kids.iter().map(|k| doc.node(*k)).collect();
         let anchors = flex_anchors(&nodes, l.reverse_z);
@@ -826,7 +833,7 @@ impl<'a> Gen<'a> {
                 }
                 (Some(c), None) => {
                     let [_, _, _, _, x, y] = c.transform.as_coeffs();
-                    loose.extend(self.layer(c, depth + 1, Place::At(x, y)).map(|e| (with_z(e, z), *c)));
+                    loose.extend(self.layer(c, depth + 1, Place::At(x, y)).map(|e| self.pinned(with_z(e, z), c, frame)));
                     None
                 }
             };
@@ -1155,7 +1162,7 @@ fn place(e: &mut Element, n: &Node, at: Place) {
                 args.push(if flex { "grow: 1" } else { "primaryAlignment: AutoLayoutPrimaryAlignment.Stretch" });
             }
             if counter == Sizing::Fill {
-                args.push(if flex { "alignSelf: FlexAlignItems.Stretch" } else { "counterAlignment: AutoLayoutAlignment.Stretch" });
+                args.push(if flex { "alignSelf: FlexAlign.Stretch" } else { "counterAlignment: AutoLayoutAlignment.Stretch" });
             }
             if !args.is_empty() {
                 lead.push(format!(".{}({})", if flex { "FlexPanel" } else { "AutoLayout" }, args.join(", ")));
@@ -1506,13 +1513,6 @@ fn following<'a>(e: &Element, c: &'a Node, origin: (f64, f64)) -> Option<Follow<
     Some((e.var.clone(), c, x + origin.0 - cx, y + origin.1 - cy))
 }
 
-/// The note on a child placed at its offset whose constraints aren't applied.
-fn unpinned_note(e: &mut Element, c: &Node) {
-    if c.constraints.horizontal != HConstraint::Left || c.constraints.vertical != VConstraint::Top {
-        e.note("constraints (the child stays at its top-left offset)");
-    }
-}
-
 /// The statements that place each of `follow` where its constraints put it in a frame `frame`
 /// long in the design and as long as `now` (a local) is: its offset, less `origin` (the point of
 /// `now` its canvas starts at) when it doesn't start at `now`'s corner, and its size when that
@@ -1623,8 +1623,8 @@ fn with_z(mut e: Element, z: Option<usize>) -> Element {
 /// (`gap` along a line, `cross_gap` between lines: column and row gaps in a row, the other way
 /// round in a column), padding, and the alignment of the children in a line and of the lines in
 /// the frame. FigCraft packs the lines at the cross alignment (`Auto`) or spreads them
-/// (`SpaceBetween`), so the lines' alignment is always written: a flex container stretches them
-/// (and the children of a line) by default.
+/// (`SpaceBetween`). The panel has no border or corner radius: [`Gen::auto_layout`] puts a
+/// `Border` behind it for those.
 fn flex_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
     let vertical = l.mode == LayoutMode::Vertical;
     e.call(format!(".Direction(FlexDirection.{})", if vertical { "Column" } else { "Row" }));
@@ -1641,22 +1641,25 @@ fn flex_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
     padding_call(e, pad);
     match l.main_align {
         MainAlign::Min => {}
-        MainAlign::Center => e.call(".JustifyContent(FlexJustifyContent.Center)"),
-        MainAlign::Max => e.call(".JustifyContent(FlexJustifyContent.End)"),
-        MainAlign::SpaceBetween => e.call(".JustifyContent(FlexJustifyContent.SpaceBetween)"),
-        MainAlign::SpaceAround => e.call(".JustifyContent(FlexJustifyContent.SpaceAround)"),
-        MainAlign::SpaceEvenly => e.call(".JustifyContent(FlexJustifyContent.SpaceEvenly)"),
+        MainAlign::Center => e.call(".JustifyContent(FlexJustify.Center)"),
+        MainAlign::Max => e.call(".JustifyContent(FlexJustify.FlexEnd)"),
+        MainAlign::SpaceBetween => e.call(".JustifyContent(FlexJustify.SpaceBetween)"),
+        MainAlign::SpaceAround => e.call(".JustifyContent(FlexJustify.SpaceAround)"),
+        MainAlign::SpaceEvenly => e.call(".JustifyContent(FlexJustify.SpaceEvenly)"),
     }
-    // Like the lines, the children of a line are stretched by default: their alignment is always written.
+    // The children of a line are stretched by default: their alignment is always written.
     let (items, packed) = match l.cross_align {
-        CrossAlign::Min => ("Start", "Start"),
+        CrossAlign::Min => ("FlexStart", "FlexStart"),
         CrossAlign::Center => ("Center", "Center"),
-        CrossAlign::Max => ("End", "End"),
-        CrossAlign::Baseline => ("Baseline", "Start"),
+        CrossAlign::Max => ("FlexEnd", "FlexEnd"),
+        CrossAlign::Baseline => ("Baseline", "FlexStart"),
     };
-    e.call(format!(".AlignItems(FlexAlignItems.{items})"));
+    e.call(format!(".AlignItems(FlexAlign.{items})"));
+    // The lines are packed at the start by default.
     let lines = if l.content_align == ContentAlign::SpaceBetween { "SpaceBetween" } else { packed };
-    e.call(format!(".AlignContent(FlexAlignContent.{lines})"));
+    if lines != "FlexStart" {
+        e.call(format!(".AlignContent(FlexAlign.{lines})"));
+    }
 }
 
 /// The layer's width and height on the axes where it is fixed (a hugging axis takes its size

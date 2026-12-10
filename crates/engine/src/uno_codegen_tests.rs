@@ -787,19 +787,42 @@ fn a_horizontal_wrap_is_a_flex_panel_with_row_and_column_gaps() {
             .ColumnGap(8)
             .RowGap(12)
             .Padding(4, 1, 2, 3)
-            .JustifyContent(FlexJustifyContent.Center)
-            .AlignItems(FlexAlignItems.End)
-            .AlignContent(FlexAlignContent.End)"
+            .JustifyContent(FlexJustify.Center)
+            .AlignItems(FlexAlign.FlexEnd)
+            .AlignContent(FlexAlign.FlexEnd)"
         ),
         "{code}"
     );
     // A filling child grows along its line and stretches across it.
-    assert_eq!(chain(&code, "b")[0], ".FlexPanel(grow: 1, alignSelf: FlexAlignItems.Stretch)", "{code}");
+    assert_eq!(chain(&code, "b")[0], ".FlexPanel(grow: 1, alignSelf: FlexAlign.Stretch)", "{code}");
     assert!(!chain(&code, "a").iter().any(|c| c.starts_with(".FlexPanel(") || c.starts_with(".AutoLayout(")), "{code}");
     // Without wrap it is an AutoLayout again.
     set(&mut s, f, json!({"wrap": false}));
     let code = uno(&mut s, f);
     assert!(code.contains("new AutoLayout()") && !code.contains("FlexPanel"), "{code}");
+}
+
+#[test]
+fn a_wrapping_frame_with_a_stroke_or_corners_draws_them_on_a_border_behind_its_panel() {
+    let mut s = Session::new();
+    for (name, props) in [
+        ("stroke", json!({"wrap": true, "padding": 6, "fills": ["#FFFFFF"], "stroke": "#000000", "strokeWeight": 2})),
+        ("corners", json!({"wrap": true, "padding": 6, "fills": ["#FFFFFF"], "cornerRadius": 8})),
+    ] {
+        let f = row(&mut s, props);
+        let code = uno(&mut s, f);
+        // The panel takes neither (it has no such properties) and keeps the padding and layout.
+        let panel = chain(&code, "rowLayout");
+        assert!(code.contains("var rowLayout = new FlexPanel()") && panel.contains(&".Padding(6)".to_string()), "{name}: {code}");
+        assert!(!panel.iter().any(|c| c.starts_with(".Border") || c.starts_with(".CornerRadius") || c.starts_with(".Background")), "{name}: {code}");
+        // A border behind it in a grid of the frame's size draws the box.
+        let border = chain(&code, "rowBorder");
+        assert!(border.contains(&".Background(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF))".to_string()), "{name}: {code}");
+        let want = if name == "stroke" { ".BorderThickness(2)" } else { ".CornerRadius(8)" };
+        assert!(border.contains(&want.to_string()), "{name}: {code}");
+        assert!(chain(&code, "row").contains(&".Width(200)".to_string()) && code.contains("var row = new Grid()"), "{name}: {code}");
+        assert_eq!(adds(&code), ["row.Children.Add(rowBorder);", "rowLayout.Children.Add(a);", "row.Children.Add(rowLayout);"], "{name}: {code}");
+    }
 }
 
 #[test]
@@ -814,10 +837,10 @@ fn a_vertical_wrap_swaps_the_gaps_and_spreads_its_lines() {
     assert!(c.contains(&".Direction(FlexDirection.Column)".to_string()), "{code}");
     // Space between makes the gaps along a line itself, and spread lines the gaps between them.
     assert!(!c.iter().any(|l| l.starts_with(".RowGap(") || l.starts_with(".ColumnGap(")), "{code}");
-    assert!(c.contains(&".JustifyContent(FlexJustifyContent.SpaceBetween)".to_string()), "{code}");
-    assert!(c.contains(&".AlignContent(FlexAlignContent.SpaceBetween)".to_string()), "{code}");
-    // The children of a line are not stretched by default either.
-    assert!(c.contains(&".AlignItems(FlexAlignItems.Start)".to_string()), "{code}");
+    assert!(c.contains(&".JustifyContent(FlexJustify.SpaceBetween)".to_string()), "{code}");
+    assert!(c.contains(&".AlignContent(FlexAlign.SpaceBetween)".to_string()), "{code}");
+    // The children of a line are stretched by default, so their start alignment is written.
+    assert!(c.contains(&".AlignItems(FlexAlign.FlexStart)".to_string()), "{code}");
     // Packed lines keep their gap: in a column it is the gap between columns.
     set(&mut s, f, json!({"contentAlign": "auto"}));
     let code = uno(&mut s, f);
@@ -977,21 +1000,25 @@ fn a_wrapping_frame_with_only_children_that_ignore_it_has_a_canvas_over_its_pane
     // Pinned to the top left, nothing moves them as the frame resizes.
     assert!(!code.contains("LayoutUpdated") && !code.contains("not mapped"), "{code}");
 
-    // Pinned to the right and bottom, the canvas (as large as the frame) keeps them there.
+    // Pinned to the right and bottom, it keeps there against the canvas it is in (as large as the frame).
     set(&mut s, ids[1], json!({"constraints": {"horizontal": "right", "vertical": "bottom"}}));
     let code = uno(&mut s, f);
     assert!(
         has_block(
             &code,
-            "rowOverlay.LayoutUpdated += (_, _) =>
+            "two.LayoutUpdated += (_, _) =>
             {
-                Canvas.SetLeft(two, 50 + (rowOverlay.ActualWidth - 200));
-                Canvas.SetTop(two, 40 + (rowOverlay.ActualHeight - 100));
-            };"
+                if (two.Parent is FrameworkElement twoCanvas)
+                {
+                    Canvas.SetLeft(two, 50 + (twoCanvas.ActualWidth - 200));
+                    Canvas.SetTop(two, 40 + (twoCanvas.ActualHeight - 100));
+                }
+            };
+            rowOverlay.Children.Add(two);"
         ),
         "{code}"
     );
-    assert!(!code.contains("SetLeft(one,") && !code.contains("not mapped"), "only the pinned one has a handler line: {code}");
+    assert!(!code.contains("SetLeft(one,") && !code.contains("not mapped"), "only the pinned one has a handler: {code}");
 }
 
 /// The lines of `code` that add a child, in order.

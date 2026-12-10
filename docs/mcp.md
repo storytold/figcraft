@@ -2363,14 +2363,16 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   `PrimaryAxisAlignment`, `CounterAxisAlignment` and `Justify`; space around and evenly are written as space between, baseline alignment
   is a `// not mapped: …` note. A wrapping layout is a Toolkit `FlexPanel` (Uno Toolkit 10 or later; `using Uno.Toolkit.UI;`) with
   `Direction`, `Wrap(FlexWrap.Wrap)`, the gap as `ColumnGap` in a row (`RowGap` in a column) and the cross gap between lines as the other
-  one (left out where space between makes the gaps), `Padding`, `JustifyContent`, `AlignItems` and `AlignContent` (the cross alignment, or
-  space between when the lines are spread); a filling child is `.FlexPanel(grow: 1, alignSelf: FlexAlignItems.Stretch)`. The children
+  one (left out where space between makes the gaps), `Padding`, `JustifyContent` (`FlexJustify`), `AlignItems` and `AlignContent`
+  (`FlexAlign`: the cross alignment, or space between when the lines are spread; left out at the default `FlexStart`); the panel has only a
+  `Background`, so a frame with a stroke or rounded corners puts a `Border` with its box behind the panel in a `Grid`. A filling child is
+  `.FlexPanel(grow: 1, alignSelf: FlexAlign.Stretch)`. The children
   that ignore the layout take no place in its lines and keep their paint order: each goes with the child in the lines that paints just
   under it (below them all, the lowest), which becomes a `Grid` in its place in the line (taking its attached calls) holding that child
   and a `Canvas` over it (under it for the lowest) with the other at `.Canvas(left:, top:)`, its offset from that child; a `LayoutUpdated` handler on the `Grid` keeps it where its
   constraints put it in the frame as sized now (right, bottom and centre move it, left-and-right, top-and-bottom and scale also size it;
   a text keeps its half-leading), less where the `Grid` sits in the panel, when the lines reflow. With no child in
-  the lines they go in a `Canvas` over the panel, both in a `Grid`, whose own handler keeps them to their constraints. Slot content passed in is placed the same way; a wrapping slot always
+  the lines they go in a `Canvas` over the panel, both in a `Grid`, each with a handler of its own that keeps it to its constraints against that canvas (in slot content too). Slot content passed in is placed the same way; a wrapping slot always
   has the `Canvas` over its panel, and content placed on a canvas (`Canvas.Left` set) goes there instead of in the lines. Children are sized per axis: fixed writes `Width` /
   `Height`, hug writes none, fill stretches with `.AutoLayout(primaryAlignment:, counterAlignment:)`, `MinWidth` / `MaxWidth` / `MinHeight`
   / `MaxHeight` go on the child; a child that ignores the layout is `.AutoLayout(isIndependentLayout: true)` at its offset as a `Margin`
