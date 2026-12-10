@@ -634,7 +634,8 @@ pub enum Admin {
     /// ([`AdminReply::Invited`]): joining with its code gives that member one more key of their
     /// own, keeps their name and access, and works once. `member`: whose (`None`: yourself; someone
     /// else's: team admins only). `expires`: when it stops working (seconds since 1970, UTC;
-    /// `None`: in 7 days). Removing the member ends every device's key.
+    /// `None`: in 7 days). A member has at most [`MAX_DEVICES`] keys. Removing the member ends every
+    /// device's key.
     LinkDevice { member: Option<String>, expires: Option<u64> },
 }
 
@@ -950,6 +951,9 @@ pub struct ReportInfo {
 pub const MAX_MEMBERS: usize = 1_000;
 pub const MAX_INVITES: usize = 200;
 
+/// The most devices one member uses the team on: keys of their own ([`Admin::LinkDevice`]).
+pub const MAX_DEVICES: usize = 10;
+
 /// Opens a team member's connection (instead of [`Hello`]) with the member's key, on a server whose
 /// operator turned on members (a team of people, each with a key of their own). Answered with
 /// [`ServerMsg::TeamReady`] or `Refused` (a key that isn't a member's, or a server without
@@ -959,9 +963,10 @@ pub const MAX_INVITES: usize = 200;
 /// [`Admin::Members`], [`Admin::RenameMember`] and [`Admin::RemoveMember`] about themself, and for
 /// the team's admins [`Admin::Invite`], [`Admin::Invites`], [`Admin::RevokeInvite`],
 /// [`Admin::SetMember`], those about anyone and [`Admin::Remove`] of a team file; anything else is
-/// `Failed`. Changing or removing a member ends their connections with `Refused` and the reason. A
-/// member joins a file of the team with a [`Hello`] whose token is their key. Servers older than
-/// this message can't read it and refuse the connection.
+/// `Failed`. Any member may ask for [`Admin::LinkDevice`] about themself, admins about anyone.
+/// Changing or removing a member ends their connections with `Refused` and the reason. A member
+/// joins a file of the team with a [`Hello`] whose token is their key. Servers older than this
+/// message can't read it and refuse the connection.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenTeam {
     pub protocol: u32,
@@ -982,14 +987,17 @@ impl std::fmt::Debug for OpenTeam {
 
 /// Joins a server's team with an invitation's code (the first message on a connection, instead of
 /// [`Hello`]). Answered with [`ServerMsg::Joined`], then the connection closes; a wrong, used-up or
-/// expired code, too many wrong ones from an address, or a server without members is `Refused`.
+/// expired code, too many wrong ones from an address, or a server without members is `Refused`. A
+/// code from [`Admin::LinkDevice`] gives its member one more key instead of making a member: the
+/// `name` is ignored (it may be empty), and `Joined` names that member; it is `Refused` when they
+/// left the team or have [`MAX_DEVICES`] keys already.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Redeem {
     pub protocol: u32,
     pub client_version: String,
     /// The invitation's code (from its link).
     pub code: String,
-    /// The name the new member goes by in the team.
+    /// The name the new member goes by in the team (ignored for a link to one more device).
     pub name: String,
 }
 
