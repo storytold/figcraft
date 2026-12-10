@@ -1,14 +1,16 @@
 //! Team projects (`projects`) against a real server: members who may edit make, rename and fill
 //! projects (moving the team's files, publishing straight into one), admins remove them and their
 //! files stay on the list in no project; names are unique, case aside, and a team has at most
-//! [`MAX_PROJECTS`]; a removed file drops out of its project; projects survive a restart; a server
-//! without members keeps none; a damaged `projects.json` is reported and never written over.
+//! [`MAX_PROJECTS`]; a removed file drops out of its project; projects survive a restart;
+//! `projects from-names` moves the files named "PROJECT · NAME" (its dry run changes nothing); a
+//! server without members keeps none; a damaged `projects.json` is reported and never written over.
 
 use std::collections::BTreeMap;
 
 use figcraft_collab::message::{Access, Admin, AdminReply, MAX_PROJECTS, ProjectFile, ProjectInfo};
 use serde_json::json;
 
+use crate::cli::{self, Cli, Command};
 use crate::config::Config;
 use crate::members_tests::{crew, failed, member, open_team, operator, publish, request};
 use crate::store::Store;
@@ -250,6 +252,80 @@ fn projects_survive_a_restart() {
     let (_, projects) = listing(&mut ada);
     assert_eq!(projects, std::slice::from_ref(&site));
     assert_eq!(project_of(&mut ada, &file), Some(site.id));
+}
+
+#[test]
+fn from_names_moves_named_files_into_projects_and_its_dry_run_changes_nothing() {
+    let dir = TempDir::new("projects-from-names");
+    let cfg = crew(dir.path());
+    let run = |command: Command| cli::run(&Cli { config: cfg.clone(), command });
+    let server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let (ada_key, _) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (mut ada, _) = open_team(addr, &ada_key).unwrap();
+    // Through the running server: "App" is there already; one file is in it.
+    assert!(run(Command::CreateProject { name: "App".into() }).unwrap().contains("App"));
+    let app = listing(&mut ada).1.remove(0).id;
+    let old = publish(&mut ada, "Old · Thing");
+    assert_eq!(request(&mut ada, Admin::MoveFile { file: old.clone(), project: Some(app.clone()) }), AdminReply::Done);
+    let home = publish(&mut ada, "Website · Home");
+    let pricing = publish(&mut ada, "website · Pricing");
+    let login = publish(&mut ada, "app · Login");
+    let loose = publish(&mut ada, "Loose");
+    let before = (files(&mut ada), names(&mut ada));
+    let dry = run(Command::ProjectsFromNames { dry_run: true }).unwrap();
+    assert!(dry.contains("Would move 3 files") && dry.contains("Would make project Website."), "{dry}");
+    assert_eq!((files(&mut ada), names(&mut ada)), before, "a dry run changes nothing");
+    let done = run(Command::ProjectsFromNames { dry_run: false }).unwrap();
+    assert!(done.contains("Moved 3 files"), "{done}");
+    // One new project for both spellings; the one there is kept for its own.
+    let (_, projects) = listing(&mut ada);
+    assert_eq!(projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["App", "Website"]);
+    let site = projects.iter().find(|p| p.name == "Website").map(|p| p.id.clone());
+    let after = files(&mut ada);
+    assert_eq!(after[&home], ("Home".to_string(), site.clone()));
+    assert_eq!(after[&pricing], ("Pricing".to_string(), site));
+    assert_eq!(after[&login], ("Login".to_string(), Some(app.clone())));
+    assert_eq!(after[&loose], ("Loose".to_string(), None), "no project in its name");
+    assert_eq!(after[&old], ("Old · Thing".to_string(), Some(app)), "already in a project");
+    assert!(run(Command::Projects).unwrap().contains("Website"));
+    assert!(run(Command::ProjectsFromNames { dry_run: false }).unwrap().contains("nothing to do"));
+}
+
+#[test]
+fn from_names_on_the_data_directory_makes_more_changes_than_an_address_may_at_once() {
+    let dir = TempDir::new("projects-from-names-many");
+    let cfg = crew(dir.path());
+    let run = |command: Command| cli::run(&Cli { config: cfg.clone(), command });
+    // More moves (and renames) than the address may make at once.
+    let n = 70;
+    {
+        let mut store = Store::open(dir.path(), cfg.store()).unwrap();
+        for i in 0..n {
+            let name = format!("Big · Part {i}");
+            store.publish_member("operator", &name, &snapshot(&name)).unwrap();
+        }
+    }
+    assert!(n > crate::abuse::ADMIN_PER_MINUTE as usize);
+    let done = run(Command::ProjectsFromNames { dry_run: false }).unwrap();
+    assert!(done.contains(&format!("Moved {n} files")), "{done}");
+    let mut store = Store::open(dir.path(), cfg.store()).unwrap();
+    let AdminReply::TeamProjects { files, projects, .. } =
+        store.team_request(ip("127.0.0.1"), None, Admin::TeamProjects, &|_| None, &|_| false).reply
+    else {
+        panic!("no projects")
+    };
+    assert_eq!(projects.len(), 1);
+    assert!(files.iter().all(|f| f.project.as_ref() == Some(&projects[0].id) && f.team.file.name.starts_with("Part ")), "{files:?}");
+    drop(store);
+    // The other commands, on the directory.
+    let id = projects[0].id.clone();
+    assert!(run(Command::Projects).unwrap().contains(&format!("{id}  Big")));
+    assert!(run(Command::RenameProject { id: id.clone(), name: "Huge".into() }).is_ok());
+    let file = files[0].team.file.id.clone();
+    assert!(run(Command::MoveFile { file, project: None }).unwrap().contains("no project"));
+    assert!(run(Command::RemoveProject { id }).is_ok());
+    assert!(run(Command::Projects).unwrap().contains(&format!("{n} files of the team list in no project")));
 }
 
 #[test]

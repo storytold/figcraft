@@ -229,6 +229,22 @@ fn parsing_the_members_commands() {
 }
 
 #[test]
+fn parsing_the_projects_commands() {
+    let team = |name: &str| (name == "FIGCRAFT_SERVER_TEAM_FILES").then(|| "edit".to_string());
+    let parsed = |a: &[&str]| parse_env(&args(a), team).map(|c| c.command);
+    assert_eq!(parsed(&["projects", "move", "f1", "none", "--members"]), Ok(Command::MoveFile { file: "f1".into(), project: None }));
+    assert_eq!(
+        parsed(&["projects", "move", "f1", "0a1b2c3d4e5f", "--members"]),
+        Ok(Command::MoveFile { file: "f1".into(), project: Some("0a1b2c3d4e5f".into()) })
+    );
+    assert_eq!(parsed(&["projects", "from-names", "--members"]), Ok(Command::ProjectsFromNames { dry_run: false }));
+    assert_eq!(parsed(&["projects", "from-names", "--dry-run", "--members"]), Ok(Command::ProjectsFromNames { dry_run: true }));
+    for bad in [&["projects", "create", "--members"][..], &["projects", "move", "f1", "--members"], &["projects", "rename", "p1", "--members"]] {
+        assert!(parsed(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn managing_the_team_from_the_command_line() {
     let dir = TempDir::new("cli-members");
     let cfg = crate::members_tests::crew(dir.path());
