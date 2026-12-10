@@ -291,6 +291,26 @@ fn rows_cut_by_a_circle_split_into_parts_that_each_fill_and_together_cover_it() 
 }
 
 #[test]
+fn a_line_along_a_strip_boundary_comes_back_once() {
+    use figcraft_geom::Point;
+    // A circle's outline has a vertex at its middle height, where two strips meet.
+    let circle = figcraft_geom::rounded_rect(100.0, 100.0, [50.0; 4], 0.0);
+    let clip = super::grid_clip::ClipArea::of(&circle, 0.25);
+    let parts = clip.segment(Point::new(-10.0, 50.0), Point::new(110.0, 50.0));
+    assert_eq!(parts.len(), 1, "one line, not one per strip: {parts:?}");
+    let length = (parts[0].1 - parts[0].0).hypot();
+    assert!((length - 100.0).abs() < 0.5, "across the circle: {length}");
+}
+
+#[test]
+fn a_small_piece_far_from_the_origin_keeps_its_area() {
+    let at = |x: f32, y: f32| pos2(10_000.0 + x, 10_000.0 + y);
+    let square = [at(0.0, 0.0), at(0.1, 0.0), at(0.1, 0.1), at(0.0, 0.1)];
+    let a = super::grid_clip::screen_area(&square);
+    assert!((a - 0.01).abs() < 0.001, "a tenth of a point square: {a}");
+}
+
+#[test]
 fn a_concave_outline_cuts_a_line_into_the_parts_inside_it() {
     use figcraft_geom::{BezPath, Point};
     // A U: a 30 × 30 square with a 10 × 20 notch cut from the middle of its top.

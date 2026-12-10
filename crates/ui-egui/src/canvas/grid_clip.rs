@@ -46,10 +46,12 @@ impl ClipArea {
         Self(pieces)
     }
 
-    /// The parts of segment `a`–`b` inside the area.
+    /// The parts of segment `a`–`b` inside the area, each drawn once: a line along the side two
+    /// pieces share lies in both, and drawn from each it would show darker.
     pub(super) fn segment(&self, a: Point, b: Point) -> Vec<(Point, Point)> {
         let sb = figcraft_geom::Rect::from_points(a, b);
-        self.0
+        let mut spans: Vec<(f64, f64)> = self
+            .0
             .iter()
             .filter(|(_, pb)| overlaps(*pb, sb))
             .filter_map(|(piece, _)| {
@@ -68,9 +70,18 @@ impl ClipArea {
                         t1 = t1.min(f0 / (f0 - f1));
                     }
                 }
-                (t1 > t0).then(|| (a.lerp(b, t0), a.lerp(b, t1)))
+                (t1 > t0).then_some((t0, t1))
             })
-            .collect()
+            .collect();
+        spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+        for (t0, t1) in spans {
+            match merged.last_mut() {
+                Some(last) if t0 <= last.1 + 1e-9 => last.1 = last.1.max(t1),
+                _ => merged.push((t0, t1)),
+            }
+        }
+        merged.into_iter().map(|(t0, t1)| (a.lerp(b, t0), a.lerp(b, t1))).collect()
     }
 
     /// The parts of convex polygon `poly` inside the area, each convex.
@@ -166,8 +177,7 @@ const SAME: f32 = 1e-3;
 /// shape of its own would fade there too and show a seam across the band.
 pub(super) fn band_mesh(pieces: &[Vec<Pos2>], col: Color32, feather: f32) -> Mesh {
     // Pieces with no area fill nothing and would only add smoothing across their neighbours.
-    let screen_area = |p: &[Pos2]| (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).map(|(a, b)| a.x * b.y - a.y * b.x).sum::<f32>().abs() / 2.0;
-    let pieces: Vec<&Vec<Pos2>> = pieces.iter().filter(|p| p.len() >= 3 && screen_area(p) > SAME * SAME).collect();
+    let pieces: Vec<&Vec<Pos2>> = pieces.iter().filter(|p| p.len() >= 3 && screen_area(p) > f64::from(SAME * SAME)).collect();
     let centre = |p: &[Pos2]| p.iter().fold(Vec2::ZERO, |s, q| s + q.to_vec2()) / p.len() as f32;
     let centres: Vec<Vec2> = pieces.iter().map(|p| centre(p)).collect();
     let mut mesh = Mesh::default();
@@ -211,6 +221,14 @@ pub(super) fn band_mesh(pieces: &[Vec<Pos2>], col: Color32, feather: f32) -> Mes
         }
     }
     mesh
+}
+
+/// A screen polygon's area, measured from its first point in f64 so a small piece far from the
+/// origin keeps its area.
+pub(super) fn screen_area(p: &[Pos2]) -> f64 {
+    let Some(o) = p.first() else { return 0.0 };
+    let rel = |q: &Pos2| (f64::from(q.x - o.x), f64::from(q.y - o.y));
+    (0..p.len()).map(|i| (rel(&p[i]), rel(&p[(i + 1) % p.len()]))).map(|(a, b)| a.0 * b.1 - a.1 * b.0).sum::<f64>().abs() / 2.0
 }
 
 /// A strip from side `a`–`b` (colour `col`) out by `out`, fading to clear.
