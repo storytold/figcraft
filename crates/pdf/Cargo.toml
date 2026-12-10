@@ -22,5 +22,7 @@ thiserror = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
+# Tests render exported PDFs back to pixels.
+craft-pdf = { workspace = true, features = ["raster"] }
 flate2 = "1"
 figcraft-doc = { workspace = true, features = ["test-support"] }

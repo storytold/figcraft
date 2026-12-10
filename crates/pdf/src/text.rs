@@ -112,6 +112,16 @@ pub(crate) fn draw_text(ex: &mut Exporter, s: &mut Surface, n: &Node, xf: Affine
     }
 }
 
+/// Note the hyperlinked text of text node `n` (`xf`: its local space → PDF page) without drawing
+/// it: text drawn as an image keeps its links.
+pub(crate) fn record_text_links(ex: &mut Exporter, n: &Node, xf: Affine) {
+    let Some((layout, dy)) = figcraft_text::layout_node(n) else { return };
+    let gxf = xf * Affine::translate((0.0, dy));
+    if affine_ok(gxf) {
+        record_links(ex, &layout, gxf);
+    }
+}
+
 /// Most hyperlink areas on one page.
 const MAX_LINKS: usize = 10_000;
 

@@ -1,0 +1,214 @@
+//! Islands (`vector_islands.rs`): connected networks stay whole, disconnected pieces split with
+//! their regions, holes stay with the shape around them, and empty or damaged networks don't crash.
+
+use figcraft_color::Paint;
+use figcraft_geom::Point;
+
+use crate::vector::{Region, Segment, VectorNetwork, Vertex, WindingRule};
+
+/// A closed square at (`x0`, `y0`) appended to `n`; its segment indexes in ring order.
+fn square(n: &mut VectorNetwork, x0: f64, y0: f64, size: f64) -> Vec<usize> {
+    let v0 = n.vertices.len();
+    for (x, y) in [(x0, y0), (x0 + size, y0), (x0 + size, y0 + size), (x0, y0 + size)] {
+        n.vertices.push(Vertex::new(x, y));
+    }
+    let s0 = n.segments.len();
+    for k in 0..4 {
+        n.segments.push(Segment::line(v0 + k, v0 + (k + 1) % 4));
+    }
+    (s0..s0 + 4).collect()
+}
+
+#[test]
+fn a_connected_network_is_one_piece_and_an_empty_one_none() {
+    let mut n = VectorNetwork::default();
+    let lp = square(&mut n, 0.0, 0.0, 100.0);
+    n.regions.push(Region { loops: vec![lp], ..Default::default() });
+    let pieces = n.islands();
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces.first(), Some(&n));
+    assert!(VectorNetwork::default().islands().is_empty());
+}
+
+#[test]
+fn disconnected_squares_split_with_their_own_loops_and_fills() {
+    let mut n = VectorNetwork::default();
+    let a = square(&mut n, 0.0, 0.0, 50.0);
+    let b = square(&mut n, 200.0, 0.0, 50.0);
+    // An open stroke of its own, apart from both.
+    n.vertices.push(Vertex::new(0.0, 300.0));
+    n.vertices.push(Vertex::new(80.0, 300.0));
+    n.segments.push(Segment::line(8, 9));
+    let fills = Some(vec![Paint::solid(figcraft_color::Color::DEFAULT_SHAPE)]);
+    n.regions.push(Region { loops: vec![a, b], winding: WindingRule::EvenOdd, fills: fills.clone(), ..Default::default() });
+
+    let pieces = n.islands();
+    assert_eq!(pieces.len(), 3);
+    let (vertices, segments): (usize, usize) = pieces.iter().fold((0, 0), |(v, s), p| (v + p.vertices.len(), s + p.segments.len()));
+    assert_eq!((vertices, segments), (n.vertices.len(), n.segments.len()), "nothing lost or doubled");
+    for (piece, x) in pieces.iter().take(2).zip([25.0, 225.0]) {
+        let [region] = piece.regions.as_slice() else { panic!("one region per filled piece: {piece:?}") };
+        assert_eq!(region.loops.len(), 1);
+        assert_eq!((region.winding, &region.fills), (WindingRule::EvenOdd, &fills), "the region keeps how it fills");
+        assert!(piece.fill_contains(Point::new(x, 25.0)), "the piece still fills its own square");
+        assert!(piece.segments.iter().all(|s| s.a < piece.vertices.len() && s.b < piece.vertices.len()));
+    }
+    let line = pieces.get(2).expect("the open stroke");
+    assert!(line.regions.is_empty());
+    assert_eq!(line.segments.len(), 1);
+}
+
+#[test]
+fn a_hole_stays_with_the_shape_around_it() {
+    let mut n = VectorNetwork::default();
+    let outer = square(&mut n, 0.0, 0.0, 200.0);
+    let hole = square(&mut n, 60.0, 60.0, 80.0);
+    let apart = square(&mut n, 400.0, 0.0, 50.0);
+    n.regions.push(Region { loops: vec![outer, hole, apart], winding: WindingRule::EvenOdd, ..Default::default() });
+
+    let pieces = n.islands();
+    assert_eq!(pieces.len(), 2);
+    let ring = pieces.first().expect("the ring");
+    assert_eq!(ring.regions.first().map(|r| r.loops.len()), Some(2));
+    assert!(ring.fill_contains(Point::new(20.0, 20.0)));
+    assert!(!ring.fill_contains(Point::new(100.0, 100.0)), "the hole is still a hole");
+}
+
+/// `square` wound the other way round.
+fn square_reversed(n: &mut VectorNetwork, x0: f64, y0: f64, size: f64) -> Vec<usize> {
+    let v0 = n.vertices.len();
+    for (x, y) in [(x0, y0), (x0, y0 + size), (x0 + size, y0 + size), (x0 + size, y0)] {
+        n.vertices.push(Vertex::new(x, y));
+    }
+    let s0 = n.segments.len();
+    for k in 0..4 {
+        n.segments.push(Segment::line(v0 + k, v0 + (k + 1) % 4));
+    }
+    (s0..s0 + 4).collect()
+}
+
+#[test]
+fn a_shape_inside_a_hole_is_a_piece_of_its_own() {
+    // Either rule, and the dot drawn first or last: the order of the loops changes nothing.
+    for (winding, dot_first) in
+        [(WindingRule::EvenOdd, false), (WindingRule::NonZero, false), (WindingRule::EvenOdd, true), (WindingRule::NonZero, true)]
+    {
+        let mut n = VectorNetwork::default();
+        let early_dot = dot_first.then(|| square(&mut n, 120.0, 120.0, 60.0));
+        let outer = square(&mut n, 0.0, 0.0, 300.0);
+        // A non-zero hole runs the other way round.
+        let hole = if winding == WindingRule::EvenOdd { square(&mut n, 50.0, 50.0, 200.0) } else { square_reversed(&mut n, 50.0, 50.0, 200.0) };
+        let dot = early_dot.unwrap_or_else(|| square(&mut n, 120.0, 120.0, 60.0));
+        let loops = if dot_first { vec![dot, outer, hole] } else { vec![outer, hole, dot] };
+        n.regions.push(Region { loops, winding, ..Default::default() });
+        assert!(n.fill_contains(Point::new(150.0, 150.0)) && !n.fill_contains(Point::new(80.0, 80.0)), "{winding:?}: a dot in a ring");
+
+        let mut pieces = n.islands();
+        assert_eq!(pieces.len(), 2, "{winding:?}, dot first {dot_first}: the ring and the dot: {pieces:?}");
+        // Pieces come in the order of their first point.
+        if dot_first {
+            pieces.reverse();
+        }
+        let [ring, dot] = pieces.as_slice() else { panic!("{winding:?}: the ring and the dot: {pieces:?}") };
+        assert!(ring.fill_contains(Point::new(20.0, 20.0)), "{winding:?}");
+        assert!(!ring.fill_contains(Point::new(80.0, 80.0)) && !ring.fill_contains(Point::new(150.0, 150.0)), "{winding:?}: the ring keeps its hole");
+        assert!(dot.fill_contains(Point::new(150.0, 150.0)) && !dot.fill_contains(Point::new(80.0, 80.0)), "{winding:?}");
+    }
+}
+
+#[test]
+fn a_tiny_hole_in_a_huge_shape_stays_a_hole() {
+    for winding in [WindingRule::EvenOdd, WindingRule::NonZero] {
+        let mut n = VectorNetwork::default();
+        let outer = square(&mut n, 0.0, 0.0, 10_000.0);
+        let hole = if winding == WindingRule::EvenOdd { square(&mut n, 5000.0, 5000.0, 0.5) } else { square_reversed(&mut n, 5000.0, 5000.0, 0.5) };
+        n.regions.push(Region { loops: vec![hole, outer], winding, ..Default::default() });
+        let pieces = n.islands();
+        let [piece] = pieces.as_slice() else { panic!("{winding:?}: the hole stays with its shape: {pieces:?}") };
+        assert!(!piece.fill_contains(Point::new(5000.25, 5000.25)) && piece.fill_contains(Point::new(4999.0, 4999.0)), "{winding:?}");
+    }
+}
+
+#[test]
+fn a_hole_with_a_tail_out_across_its_shape_stays_a_hole() {
+    for winding in [WindingRule::EvenOdd, WindingRule::NonZero] {
+        let mut n = VectorNetwork::default();
+        // The tail's far end comes first, so it is the first point of the hole's piece, and it lies
+        // outside the shape around the hole.
+        n.vertices.push(Vertex::new(300.0, 100.0));
+        let hole = if winding == WindingRule::EvenOdd { square(&mut n, 50.0, 50.0, 100.0) } else { square_reversed(&mut n, 50.0, 50.0, 100.0) };
+        n.segments.push(Segment::line(0, 1));
+        let outer = square(&mut n, 0.0, 0.0, 200.0);
+        n.regions.push(Region { loops: vec![hole, outer], winding, ..Default::default() });
+        assert!(!n.fill_contains(Point::new(100.0, 100.0)) && n.fill_contains(Point::new(20.0, 20.0)), "{winding:?}");
+
+        let pieces = n.islands();
+        let [piece] = pieces.as_slice() else { panic!("{winding:?}: the hole stays with its shape: {pieces:?}") };
+        assert!(!piece.fill_contains(Point::new(100.0, 100.0)) && piece.fill_contains(Point::new(20.0, 20.0)), "{winding:?}");
+    }
+}
+
+#[test]
+fn open_paths_crossing_each_other_split() {
+    let mut n = VectorNetwork::default();
+    n.vertices.extend([Vertex::new(0.0, 0.0), Vertex::new(100.0, 100.0), Vertex::new(0.0, 100.0), Vertex::new(100.0, 0.0)]);
+    n.segments.extend([Segment::line(0, 1), Segment::line(2, 3)]);
+    let filled = square(&mut n, 300.0, 0.0, 50.0);
+    n.regions.push(Region { loops: vec![filled], ..Default::default() });
+    assert_eq!(n.islands().len(), 3, "open paths fill nothing, so their crossing keeps nothing together");
+}
+
+#[test]
+fn an_open_path_across_a_filled_shape_splits_from_it() {
+    // With a second square or without, the line crossing the first one is a piece of its own.
+    for squares in [1, 2] {
+        let mut n = VectorNetwork::default();
+        n.vertices.extend([Vertex::new(-20.0, 25.0), Vertex::new(70.0, 25.0)]);
+        n.segments.push(Segment::line(0, 1));
+        let mut loops = vec![square(&mut n, 0.0, 0.0, 50.0)];
+        if squares == 2 {
+            loops.push(square(&mut n, 200.0, 0.0, 50.0));
+        }
+        n.regions.push(Region { loops, ..Default::default() });
+        assert_eq!(n.islands().len(), squares + 1, "{squares} square(s) and a line");
+    }
+}
+
+#[test]
+fn shapes_whose_fills_interact_stay_together() {
+    // Overlapping even-odd squares leave their overlap empty; apart, each would fill it.
+    let mut n = VectorNetwork::default();
+    let a = square(&mut n, 0.0, 0.0, 100.0);
+    let b = square(&mut n, 50.0, 50.0, 100.0);
+    n.regions.push(Region { loops: vec![a, b], winding: WindingRule::EvenOdd, ..Default::default() });
+    assert_eq!(n.islands().len(), 1, "crossing outlines");
+
+    // A non-zero square inside another wound the same way: apart, the inner one would fill its
+    // spot a second time.
+    let mut n = VectorNetwork::default();
+    let a = square(&mut n, 0.0, 0.0, 100.0);
+    let b = square(&mut n, 30.0, 30.0, 40.0);
+    n.regions.push(Region { loops: vec![a, b], ..Default::default() });
+    assert_eq!(n.islands().len(), 1, "nested, same direction");
+
+    // The same squares in two regions of their own still overlap.
+    let mut n = VectorNetwork::default();
+    let a = square(&mut n, 0.0, 0.0, 100.0);
+    let b = square(&mut n, 30.0, 30.0, 40.0);
+    n.regions.push(Region { loops: vec![a], ..Default::default() });
+    n.regions.push(Region { loops: vec![b], ..Default::default() });
+    assert_eq!(n.islands().len(), 1, "overlapping regions");
+}
+
+#[test]
+fn damaged_networks_split_without_crashing() {
+    let mut n = VectorNetwork::default();
+    let a = square(&mut n, 0.0, 0.0, 50.0);
+    square(&mut n, 100.0, 0.0, 50.0);
+    n.segments.push(Segment::line(3, 99));
+    n.regions.push(Region { loops: vec![a, vec![42], vec![]], ..Default::default() });
+    let pieces = n.islands();
+    assert_eq!(pieces.len(), 2);
+    assert_eq!(pieces.iter().map(|p| p.segments.len()).sum::<usize>(), 8, "the broken segment is dropped");
+    assert_eq!(pieces.iter().flat_map(|p| &p.regions).map(|r| r.loops.len()).sum::<usize>(), 1, "broken loops are dropped");
+}

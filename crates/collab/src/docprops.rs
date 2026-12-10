@@ -444,6 +444,13 @@ fn diff_map<K: Ord + Clone, V>(
 /// The document-level changes that turn `a` into `b`.
 pub(crate) fn diff(a: &Document, b: &Document, out: &mut Vec<Change>) -> Result<(), Error> {
     diff_scalars(a, b, out)?;
+    // A page newly chosen to open the file on (`opening`) that already is the current page still
+    // writes it, in the same batch: otherwise a different choice made at once would stay on the
+    // server even when this one arrives last.
+    let opening = |d: &Document, p| matches!(d.node(p).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Page { opening: true, .. }));
+    if let Some(p) = b.current_page.filter(|p| a.current_page == Some(*p) && opening(b, *p) && !opening(a, *p)) {
+        out.push(Change::SetDoc { prop: DocProp::CurrentPage, value: Json::of(&Some(p))? });
+    }
     STYLES.diff(a, b, out)?;
     COMMENTS.diff(a, b, out)?;
     COLLECTIONS.diff(a, b, out)?;

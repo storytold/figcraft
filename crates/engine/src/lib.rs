@@ -163,6 +163,11 @@ pub struct Session {
     /// Nesting depth of [`Session::grouped`]; tabs closed while it is above zero are kept in
     /// `closed_in_group` so a failed group can bring them back.
     group_depth: usize,
+    /// Nesting depth of [`Session::execute`] (a batch runs its steps inside it).
+    exec_depth: usize,
+    /// A change of the font stand-ins made by the commands running now: settled when the outermost
+    /// command or group ends ([`fonts::settle_stand_ins`]).
+    pub(crate) stand_in_change: Option<fonts::StandInChange>,
     closed_in_group: Vec<DocState>,
     /// The files of the tabs closed in this session, the last closed last, for
     /// `file.reopenClosed` (at most `MAX_CLOSED_TABS`).
@@ -582,6 +587,8 @@ mod live_layer_link_tests;
 #[cfg(test)]
 mod live_library_tests;
 #[cfg(test)]
+mod live_opening_page_tests;
+#[cfg(test)]
 mod live_peer_cap_tests;
 #[cfg(test)]
 mod live_share_tests;
@@ -917,6 +924,8 @@ mod vote_history_tests;
 mod vue_codegen_tests;
 #[cfg(test)]
 mod webm_import_tests;
+#[cfg(test)]
+mod widget_field_settings_tests;
 #[cfg(test)]
 mod widget_hover_tests;
 #[cfg(test)]
