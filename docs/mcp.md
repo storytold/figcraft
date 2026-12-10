@@ -659,6 +659,13 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?}` writes
+  a page's Motion timeline as an animated GIF (`format` is `gif`, the default): the page's first
+  visible top-level frame, or `node`, rendered like a PNG export at every 1/fps up to the duration,
+  looping forever when the timeline loops and playing once otherwise. It returns `path` and
+  `bytes` (or base64 `data` without `path`), `frames`, `width` and `height`, and a `note` when the
+  timeline is faster than 50 fps, which GIF frames can't keep up with. A page without animation,
+  more than 1000 frames, or more than 256 megapixels over all frames is refused with the reason.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

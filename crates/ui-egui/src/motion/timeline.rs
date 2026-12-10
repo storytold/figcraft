@@ -74,6 +74,7 @@ enum Act {
     AddKey(NodeId, AnimProperty, u32),
     MoveKey(SelectedKey, u32),
     SetLoop(bool),
+    Export,
     Play,
     AddKeyAtPlayhead,
     Seek(u32),
@@ -295,6 +296,10 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     // Collapse / expand every layer.
     if icon_button(ui, at(163.0, 22.0, 24.0), Icon::ChevronUp, "fold", tr("Collapse layers"), false, t).clicked() {
         acts.push(Act::FoldAll);
+    }
+    // Export the page's animation (`motion.export`).
+    if icon_button(ui, at(186.0, 22.0, 24.0), Icon::Export, "export", tr("Export as GIF"), false, t).clicked() {
+        acts.push(Act::Export);
     }
     // While it plays: the frames per second actually drawn, next to the page's target.
     if playing {
@@ -1089,6 +1094,7 @@ fn apply_one(app: &mut FigApp, page: NodeId, act: Act) {
             app.ui.motion.selected = Some(SelectedKey { node: k.node, property: k.property, time_ms: time });
         }
         Act::SetLoop(on) => edit(app, "Loop animation", |a| set_loop(a, page, on)),
+        Act::Export => crate::menus::export_page_file(app, "motion.export", "gif"),
         Act::Play => {
             if app.ui.motion.playing {
                 app.ui.motion.playing = false;

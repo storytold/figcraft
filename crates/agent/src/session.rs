@@ -738,6 +738,7 @@ fn command_reason(cmd: &str) -> Option<String> {
         "file.exportSvg",
         "file.exportLayers",
         "file.exportFramesPdf",
+        "motion.export",
         "file.openRecent",
         "file.reopenClosed",
     ];

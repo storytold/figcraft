@@ -28,11 +28,15 @@ fn result_file_name(result: &Value) -> String {
 }
 
 /// The `.fig` result stays an export: native save state is unchanged, and omissions are reported
-/// (also for the page exports: frames to PDF, prototype as HTML).
+/// (also for the page exports: frames to PDF, prototype as HTML, the animation as GIF).
 pub(crate) fn fig_exported(app: &mut FigApp, result: &Value) {
     let file = result_file_name(result);
     let left_out = result["warnings"].as_array().map_or(0, Vec::len);
     app.toast(match left_out {
+        // An animation GIF past 50 fps (`motion.export`'s note).
+        0 if result["note"].is_string() => {
+            trf("Exported {name}. GIF frames last at least 1/50 s, so it plays slower than the timeline", &[("name", &file)])
+        }
         0 => trf("Exported {name}", &[("name", &file)]),
         n => trn("Exported {name}; {n} kinds of content were left out", n, &[("name", &file)]),
     });

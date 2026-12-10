@@ -585,8 +585,9 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
     resize, in and out) with delay, duration, repeat and yoyo; bezier and spring easing per
     segment; playback over the canvas preview; and every edit as one engine command (`motion.*`),
     so a drag is one undo step and a read-only document refuses it. Animation sits beside Prototype
-    in the mode switcher and opens the Motion timeline. *Left:* exporting the animation (the
-    Export button is left out until it works), animation in the prototype player and on
+    in the mode switcher and opens the Motion timeline; the timeline's Export button (and
+    `motion.export`) writes the animation as a GIF. *Left:* exporting the animation as video,
+    animated SVG, CSS or Lottie, animation in the prototype player and on
     interactions, animating text by character, word or line, audio, saved animation styles, Smart Animate produced from two
     states, and a frame-rate readout. Editing a layer's base values while the canvas shows the
     animated pose edits the base: where a keyframe sits at the playhead, that keyframe still wins on
