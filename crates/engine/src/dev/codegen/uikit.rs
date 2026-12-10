@@ -633,8 +633,13 @@ mod tests {
         assert_eq!(out["language"], "uikit");
         let code = out["code"].as_str().unwrap().to_string();
         assert!(code.contains(".paragraphStyle: titleParagraph") && code.contains("CAShapeLayer()"), "{code}");
-        // Spacers, end views and filling children too, as more functions in the file.
-        let code = format!("{code}\n{}\n{}\n{}", row(&mut s, "center"), row(&mut s, "spaceEvenly"), mixed_row(&mut s));
+        // Spacers, end views and filling children too, as more functions in the file; the second
+        // row is renamed, since one file can't declare `makeRow` twice.
+        let evenly = row(&mut s, "spaceEvenly").replacen("func makeRow()", "func makeEvenRow()", 1);
+        let code = format!("{code}\n{}\n{evenly}\n{}", row(&mut s, "center"), mixed_row(&mut s));
+        let factories: Vec<&str> = code.lines().filter(|l| l.starts_with("func make")).collect();
+        let unique: std::collections::HashSet<&&str> = factories.iter().collect();
+        assert_eq!((factories.len(), unique.len()), (4, 4), "one declaration per factory: {code}");
         let path = std::env::temp_dir().join(format!("figcraft-uikit-{}.swift", std::process::id()));
         std::fs::write(&path, &code).unwrap();
         let parse = std::process::Command::new("swiftc").arg("-parse").arg(&path).output();
