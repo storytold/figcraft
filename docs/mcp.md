@@ -2232,11 +2232,17 @@ don't see them). A branch made in the session makes its ids in your own client s
 the ids the main file makes, so the session server takes them. Everyone's edits on main while the
 branch is open are main's changes in the review (against the branch's own base), and conflicts
 with them are resolved as offline. `branch.merge` is one edit of the session document: everyone
-gets it, and it is one step of your own undo history. It is refused on a view link, and for a
-branch made outside the session (or in an earlier one) whose new layers, styles, variables or
-comments lie in another id space, which the server would refuse; merge those once the file has
-left the session. While a session is still starting, branch commands that need your client id
-wait for it.
+gets it, and it is one step of your own undo history. It is refused on a view or comment link. A
+branch made outside the session (or in an earlier one) merges too: the layers, styles, variables,
+collections and comments it adds lie in another id space, so they take new ids in your own client
+space as they merge (where a branch made in the session would make them), and everything that
+names them follows: parents, instances' mains, variable bindings, style links, prototype
+destinations and comment pins. A layer the main file deleted after such a branch was made, which
+the merge brings back (a conflict resolved for the branch), comes back under a new id in your space
+too. `branch.review` shows such a branch with those new ids, and `branch.updateFromMain` in the
+session gives them to it for good: from then on the branch makes its ids in your space like one
+made in the session. While a session is still starting, branch commands that need your
+client id wait for it.
 
 ### Collaboration changes
 
