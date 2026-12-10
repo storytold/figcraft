@@ -409,8 +409,11 @@ and a team file can be **archived**.
   can't be read is reported at startup and left alone: as nobody can tell which files are private,
   members get no team list and their keys open no team file until it is restored (the server key
   still does, and share links still open their files). Should giving a removed member's files
-  back to the team fail to be written, they stay hidden from the members and the server reports
-  it; `figcraft-server files private FILE off` gives one back.
+  back to the team fail (`team-files.json` can't be read or written then, or the server stops
+  between writing `members.json` and `team-files.json`), they stay hidden from the members and
+  the server logs a warning; the next time it starts, it gives the files private to anyone no
+  longer in the team back to the team, archived, and logs that (`figcraft-server files private
+  FILE off` gives one back at once).
 - **Without members** the server keeps no private or archived files: the requests are answered
   "private and archived files need team members (members = true)". Turning members off keeps
   `team-files.json`, and its private files stay off the team list everyone then sees (their team

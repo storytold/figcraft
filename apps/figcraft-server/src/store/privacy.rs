@@ -18,7 +18,9 @@
 //! Kept in `<data>/team-files.json`, written atomically: the member each private file is private
 //! to, and when and by whom each archived file was archived, by file id. A removed file drops out
 //! of it. When a member leaves the team, the files private to them become the team's again,
-//! archived (by them), so nothing is lost and nobody's list fills up with them. A
+//! archived (by them), so nothing is lost and nobody's list fills up with them; when that couldn't
+//! be done then (the server stopped between writing `members.json` and `team-files.json`, or
+//! `team-files.json` couldn't be read or written), it is done when the store next opens. A
 //! `team-files.json` that can't be read is reported and left alone: as nobody can tell which files
 //! are private, members get no team list and open no team file with their keys until it is
 //! restored (the server key still does, and share links still open their files), and nothing is
@@ -26,8 +28,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::members::{ADMINS_ONLY, EDITORS_ONLY, NEEDS_KEY, NOT_TEAM_FILE, OPERATOR};
-use super::{Access, Admin, AdminReply, BTreeMap, Handled, Path, Store, disk, now, write_json};
+use super::members::{ADMINS_ONLY, EDITORS_ONLY, MEMBERS, NEEDS_KEY, NOT_TEAM_FILE, OPERATOR};
+use super::{Access, Admin, AdminReply, BTreeMap, BTreeSet, Handled, Path, Store, disk, now, write_json};
 
 /// The team's private and archived files.
 pub const TEAM_FILES: &str = "team-files.json";
@@ -169,10 +171,19 @@ impl Store {
     }
 
     /// Member `id` left the team: the files private to them are the team's again, archived (by
-    /// them) unless they were already. When that can't be written they stay hidden from everyone
-    /// but the server key, which can give them back to the team (`files private FILE off`).
+    /// them) unless they were already. When that can't be done (`team-files.json` can't be read,
+    /// or written) they stay hidden from everyone but the server key, which can give them back to
+    /// the team (`files private FILE off`), until the store next opens
+    /// ([`release_departed`](Self::release_departed)).
     pub(super) fn release_private(&mut self, id: &str) {
-        let Ok(marks) = &self.team_files else { return };
+        let Ok(marks) = &self.team_files else {
+            let why = format!(
+                "member {id} left the team, but {TEAM_FILES} can't be read: the files private to them stay hidden until it is restored and the server starts again"
+            );
+            log::warn!("{why}");
+            self.note(why);
+            return;
+        };
         let theirs: Vec<String> = marks.private.iter().filter(|(_, to)| *to == id).map(|(file, _)| file.clone()).collect();
         if theirs.is_empty() {
             return;
@@ -191,6 +202,28 @@ impl Store {
                 log::warn!("{why}");
                 self.note(why);
             }
+        }
+    }
+
+    /// As the store opens, with members on: the files private to someone who is no longer in the
+    /// team are the team's again, archived, as when they left. That is left to do when the server
+    /// stopped between writing `members.json` and `team-files.json` as a member left, or when
+    /// `team-files.json` couldn't be read or written then. While either can't be read, nothing is
+    /// given back, and that is said.
+    pub(super) fn release_departed(&mut self) {
+        if !self.cfg.hosting.members {
+            return;
+        }
+        let (Ok(marks), Ok(_)) = (&self.team_files, &self.roster) else {
+            log::warn!(
+                "files private to members who left the team aren't given back to it now: {TEAM_FILES} or {MEMBERS} can't be read (it is, once both are restored and the server starts again)"
+            );
+            return;
+        };
+        let gone: BTreeSet<String> = marks.private.values().filter(|id| self.has_member(id).is_err()).cloned().collect();
+        for id in gone {
+            log::warn!("member {id} is no longer in the team, but files are still private to them: they are the team's again, archived");
+            self.release_private(&id);
         }
     }
 

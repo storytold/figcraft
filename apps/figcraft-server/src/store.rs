@@ -616,6 +616,7 @@ impl Store {
             store.note(why);
         }
         store.scan(&dir);
+        store.release_departed();
         store.blocked = store.read_list::<String>(BLOCKED).iter().filter_map(|s| s.parse().ok()).map(ip_key).collect();
         store.reports = store.read_list(REPORTS);
         Ok(Some(store))

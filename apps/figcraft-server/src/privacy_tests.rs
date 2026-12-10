@@ -2,10 +2,10 @@
 //! opened only by its member (and the server key), and to everyone else answered as a file that
 //! isn't the team's; making a file private ends the other members' connections into it, not its
 //! member's or a share link holder's; who may make a file private, give it back and archive it;
-//! archiving ends nothing; a removed member's private files become the team's, archived; it all
-//! survives a restart, a removed file drops out, a damaged `team-files.json` opens nothing to
-//! members and is never written over; without members, private files are refused and kept off the
-//! open team list; the command line.
+//! archiving ends nothing; a removed member's private files become the team's, archived (at the
+//! next start when the removal couldn't give them back); it all survives a restart, a removed file
+//! drops out, a damaged `team-files.json` opens nothing to members and is never written over;
+//! without members, private files are refused and kept off the open team list; the command line.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -18,7 +18,7 @@ use crate::cli::{self, Cli, Command};
 use crate::config::Config;
 use crate::members_tests::{crew, failed, hello, member, open_team, operator, publish, refusal, request};
 use crate::store::Store;
-use crate::store::members::{ADMINS_ONLY, EDITORS_ONLY, MEMBERS_ONLY, NOT_TEAM_FILE};
+use crate::store::members::{ADMINS_ONLY, EDITORS_ONLY, MEMBERS, MEMBERS_ONLY, NOT_TEAM_FILE};
 use crate::store::privacy::{NO_PRIVACY, NOT_PUBLISHER, TEAM_FILES};
 use crate::store::team::{NOT_LISTED, NOT_SHARED};
 use crate::team_tests::{ask, listed, team_link};
@@ -300,6 +300,50 @@ fn a_removed_members_private_files_become_the_teams_again_archived() {
     assert_eq!((after.get(&sketches), after.get(&shared)), (Some(&(None, true)), Some(&(None, false))));
     let on_disk: serde_json::Value = serde_json::from_str(&kept(dir.path())).unwrap();
     assert_eq!(on_disk["archived"][&sketches]["by"], json!(bob.id));
+    assert!(on_disk["private"].as_object().is_none_or(serde_json::Map::is_empty), "{on_disk}");
+}
+
+/// A member's removal that couldn't give their private files back to the team (the server stopped
+/// between writing the members and the private files, or the private files couldn't be read then)
+/// leaves them hidden only until the server starts again: then they are the team's, archived.
+#[test]
+fn private_files_of_someone_no_longer_in_the_team_are_given_back_at_startup() {
+    let dir = TempDir::new("privacy-departed");
+    let (ada_key, bob, cy, sketches, plans, shared) = {
+        let server = crate::start(&crew(dir.path())).unwrap();
+        let addr = server.addr();
+        let (ada_key, _) = member(dir.path(), addr, "Ada", Access::Edit, true);
+        let (bob_key, bob) = member(dir.path(), addr, "Bob", Access::Edit, false);
+        let (cy_key, cy) = member(dir.path(), addr, "Cy", Access::Edit, false);
+        let (mut bob_team, _) = open_team(addr, &bob_key).unwrap();
+        let (mut cy_team, _) = open_team(addr, &cy_key).unwrap();
+        let (sketches, shared, plans) = (publish(&mut bob_team, "Sketches"), publish(&mut bob_team, "Shared"), publish(&mut cy_team, "Plans"));
+        assert_eq!(private(&mut bob_team, &sketches, Some(&bob.id)), AdminReply::Done);
+        assert_eq!(private(&mut cy_team, &plans, Some(&cy.id)), AdminReply::Done);
+        (ada_key, bob.id, cy.id, sketches, plans, shared)
+    };
+    // Bob's removal stopped after `members.json`: he is gone from it, his file is still his.
+    let path = dir.path().join(MEMBERS);
+    let mut roster: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    roster["members"].as_array_mut().unwrap().retain(|m| m["id"] != json!(bob));
+    std::fs::write(&path, roster.to_string()).unwrap();
+    // Cy is removed while the private files can't be read: they can't be given back then.
+    let readable = kept(dir.path());
+    std::fs::write(dir.path().join(TEAM_FILES), b"{ not json").unwrap();
+    {
+        let server = crate::start(&crew(dir.path())).unwrap();
+        assert_eq!(operator(dir.path(), server.addr(), Admin::RemoveMember { id: cy.clone() }), AdminReply::Done);
+    }
+    assert_eq!(std::fs::read(dir.path().join(TEAM_FILES)).unwrap(), b"{ not json", "never written over");
+    std::fs::write(dir.path().join(TEAM_FILES), readable).unwrap();
+    // Started again, both files are the team's, archived (by whom they were private to), as on a
+    // removal; the others are as they were.
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let (mut ada, _) = open_team(server.addr(), &ada_key).unwrap();
+    let after = marks(&mut ada);
+    assert_eq!([after.get(&sketches), after.get(&plans), after.get(&shared)], [Some(&(None, true)), Some(&(None, true)), Some(&(None, false))]);
+    let on_disk: serde_json::Value = serde_json::from_str(&kept(dir.path())).unwrap();
+    assert_eq!((&on_disk["archived"][&sketches]["by"], &on_disk["archived"][&plans]["by"]), (&json!(bob), &json!(cy)));
     assert!(on_disk["private"].as_object().is_none_or(serde_json::Map::is_empty), "{on_disk}");
 }
 
