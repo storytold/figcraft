@@ -270,6 +270,14 @@ impl Backend for Store {
             },
             Admin::Unblock { ip } => self.block(&ip, false).map_or_else(failed, |_| AdminReply::Done.into()),
             Admin::Blocked => AdminReply::Blocked(self.blocked()).into(),
+            // Team members: not kept by this server yet.
+            Admin::Members
+            | Admin::Invite { .. }
+            | Admin::Invites
+            | Admin::RevokeInvite { .. }
+            | Admin::SetMember { .. }
+            | Admin::RemoveMember { .. }
+            | Admin::RenameMember { .. } => failed("this server has no team members".into()),
             Admin::Code { file, token } => self.set_code(&file, &token).map_or_else(failed, |code| AdminReply::Code { code }.into()),
             Admin::Owned { files } => self.owned(&files).into(),
             Admin::Team => self.team(open).into(),

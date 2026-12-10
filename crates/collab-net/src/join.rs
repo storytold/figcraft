@@ -341,7 +341,13 @@ pub(crate) fn take(mut m: ServerMsg, cfg: &GuestConfig, inbox: &Inbox, seen: &mu
         ServerMsg::Reported { error } => inbox.push(Event::Reported(error)),
         ServerMsg::LibraryPublished { library, version } => inbox.push(Event::LibraryPublished { library, version }),
         // Answers for managing and library connections, and to a join code: not this one's.
-        ServerMsg::Pong | ServerMsg::Admin(_) | ServerMsg::Library(_) | ServerMsg::Plugins(_) | ServerMsg::Resolved { .. } => {}
+        ServerMsg::Pong
+        | ServerMsg::Admin(_)
+        | ServerMsg::Library(_)
+        | ServerMsg::Plugins(_)
+        | ServerMsg::Resolved { .. }
+        | ServerMsg::TeamReady(_)
+        | ServerMsg::Joined(_) => {}
     }
     Taken::Continue
 }
