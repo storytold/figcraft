@@ -213,9 +213,7 @@ fn runs(doc: &Document, base: &TextStyle, inline: &MdInline) -> Vec<StyleRun> {
         }
         if let Some((_, _, MdStyle::Link(url))) = m.3.and_then(|k| inline.spans.get(k)) {
             s.link = Some(url.clone());
-            let broken = md_target(url).is_some_and(|t| resolve(doc, &t).is_none());
-            s.decoration = if broken { TextDecoration::Strikethrough } else { TextDecoration::Underline };
-            s.fills = Some(vec![Paint::solid(if broken { MD_BROKEN } else { MD_LINK })]);
+            link_look(doc, url, &mut s);
         }
         if s != *base {
             out.push(StyleRun { start: i, end: j, style: s });
@@ -223,6 +221,14 @@ fn runs(doc: &Document, base: &TextStyle, inline: &MdInline) -> Vec<StyleRun> {
         i = j;
     }
     out
+}
+
+/// Link `url`'s look on `s`: underlined in the link colour, or struck through in the broken colour
+/// when the layer or variable it names isn't in `doc`.
+fn link_look(doc: &Document, url: &str, s: &mut TextStyle) {
+    let broken = md_target(url).is_some_and(|t| resolve(doc, &t).is_none());
+    s.decoration = if broken { TextDecoration::Strikethrough } else { TextDecoration::Underline };
+    s.fills = Some(vec![Paint::solid(if broken { MD_BROKEN } else { MD_LINK })]);
 }
 
 /// One text for a list: an item a paragraph, bulleted or numbered at its level; a numbered item
@@ -275,25 +281,44 @@ fn wants(doc: &Document, source: &str) -> Vec<Want> {
 }
 
 /// In the normalize pass, before text is measured: every document an edit touched, or whose
-/// layers it touched or removed, has the layers its source asks for again. When a layer came or
-/// went, or the variables changed (`revalued`), so do the documents linking into the file: their
-/// links show broken, or whole again.
-pub(crate) fn settle(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>, revalued: bool) {
-    let mut docs: BTreeSet<NodeId> = touched
+/// layers it touched or removed, has the layers its source asks for again.
+pub(crate) fn settle(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) {
+    let docs: BTreeSet<NodeId> = touched
         .iter()
         .filter_map(|&id| if doc.contains(id) { Some(id) } else { before.node(id).and_then(|n| n.parent).filter(|p| doc.contains(*p)) })
         .filter_map(|id| document_of(doc, id))
         .collect();
-    if revalued || touched.iter().any(|&id| doc.contains(id) != before.contains(id)) {
-        let links = |n: &Node| n.markdown.as_ref().is_some_and(|m| m.contains(NodeId::LINK_PREFIX) || m.contains(MD_VARIABLE_LINK));
-        docs.extend(doc.nodes().filter(|n| links(n)).map(|n| n.id));
-    }
     let mut blocks = BTreeSet::new();
     for d in docs {
         build(doc, d, &mut blocks);
     }
     if !blocks.is_empty() {
         crate::board::settle_code(doc, &blocks);
+    }
+}
+
+/// In the normalize pass, once layers stopped coming and going (instances synced, empty groups
+/// gone): when a layer came or went, or the variables changed (`revalued`), the links of documents
+/// into the file show broken, or whole again. Only their look changes, never their size.
+pub(crate) fn refresh_links(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>, revalued: bool) {
+    if !revalued && touched.iter().all(|&id| doc.contains(id) == before.contains(id)) {
+        return;
+    }
+    let links = |n: &Node| n.markdown.as_ref().is_some_and(|m| m.contains(NodeId::LINK_PREFIX) || m.contains(MD_VARIABLE_LINK));
+    let texts: Vec<NodeId> = doc.nodes().filter(|n| links(n)).flat_map(|n| n.children.clone()).collect();
+    for c in texts {
+        let Some(td) = doc.node(c).and_then(|n| n.kind.text()) else { continue };
+        let mut runs = td.runs.clone();
+        for r in &mut runs {
+            if let Some(url) = r.style.link.clone().filter(|u| md_target(u).is_some()) {
+                link_look(doc, &url, &mut r.style);
+            }
+        }
+        if runs != td.runs
+            && let Some(td) = doc.node_mut(c).and_then(|n| n.kind.text_mut())
+        {
+            td.runs = runs;
+        }
     }
 }
 
