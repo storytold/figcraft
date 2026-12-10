@@ -16,6 +16,7 @@ use icu_segmenter::WordSegmenter;
 use icu_segmenter::options::WordBreakInvariantOptions;
 use std::collections::HashMap;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// ICU4X's word segmenter with its dictionaries: Chinese and Japanese words as well as Thai, Lao,
 /// Khmer and Burmese ones.
@@ -70,7 +71,9 @@ pub(crate) fn word_numbers_by(segmenter: icu_segmenter::WordSegmenterBorrowed<'s
         }
         let word_like = it.is_word_like();
         if han_by_character && word_like {
-            segments.extend((from + 1..to).filter(|&i| han(i) || han(i - 1)).map(|i| (i, true)));
+            // A character is its whole grapheme cluster: a voicing mark stays on its kana.
+            let joined = |i: usize| chars.get(i - 1..=i).is_some_and(|p| p.iter().collect::<String>().graphemes(true).count() == 1);
+            segments.extend((from + 1..to).filter(|&i| (han(i) || han(i - 1)) && !joined(i)).map(|i| (i, true)));
         }
         segments.push((to, word_like));
         from = to;

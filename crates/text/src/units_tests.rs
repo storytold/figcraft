@@ -171,6 +171,14 @@ fn the_browser_build_finds_thai_words_and_chinese_characters() {
 }
 
 #[test]
+fn the_browser_build_keeps_full_width_words_and_numbers_whole() {
+    assert_eq!(browser_words("ＡＢＣ １２３４ 東京ｶﾞ"), ["ＡＢＣ", "１２３４", "東", "京", "ｶﾞ"]);
+    // Only Chinese and Japanese text takes the browser's by-character note.
+    assert!("ＡＢＣ１２３４".chars().all(|c| !crate::breaks::han_or_kana(c)));
+    assert!("東京かなカナｶ".chars().all(crate::breaks::han_or_kana));
+}
+
+#[test]
 fn punctuation_between_words_without_spaces_keeps_them_apart() {
     assert_eq!(words("你好，世界。"), ["你好，", "世界。"]);
     // Each word follows a punctuation mark or a bracket: none takes in the word before it.

@@ -327,7 +327,7 @@ fn clip_update(s: &mut Session, p: &Value) -> Result<Value> {
     *c = clip;
     m.normalize();
     doc.mark_dirty([node]);
-    Ok(json!({"ok": true}))
+    Ok(note_words_by_character(json!({"ok": true}), doc, node, id))
 }
 
 fn clip_delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -355,7 +355,6 @@ fn clip_text(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc_mut()?;
     let n = doc.node_mut(node).ok_or(EngineError::NoNode(node))?;
     let text = n.kind.text().is_some();
-    let words_by_character = n.kind.text().is_some_and(|t| figcraft_text::words_by_character(&t.characters));
     let Some(c) = n.motion.clips.iter_mut().find(|c| c.id == id) else {
         return Err(bad(CMD, format!("layer {} has no clip {id}", node.0)));
     };
@@ -374,18 +373,25 @@ fn clip_text(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = stagger {
         c.stagger_ms = v;
     }
-    let mut out = json!({"by": c.split.name(), "stagger": c.stagger_ms});
-    if c.split == TextSplit::Word && words_by_character {
-        out["warnings"] = json!([WORDS_BY_CHARACTER]);
-    }
+    let out = json!({"by": c.split.name(), "stagger": c.stagger_ms});
     n.motion.normalize();
     doc.mark_dirty([node]);
-    Ok(out)
+    Ok(note_words_by_character(out, doc, node, id))
 }
 
 /// What a by-word clip on Chinese or Japanese text tells the user in the browser build, which has
 /// no dictionary for their words ([`figcraft_text::words_by_character`]).
 const WORDS_BY_CHARACTER: &str = "In the browser, Chinese and Japanese text animates by character instead of by word";
+
+/// `out` with [`WORDS_BY_CHARACTER`] under `warnings` when the layer's clip `id` animates by word a
+/// text this build cuts by character.
+fn note_words_by_character(mut out: Value, doc: &figcraft_doc::Document, node: figcraft_doc::NodeId, id: u32) -> Value {
+    let by_word = |n: &figcraft_doc::Node| n.motion.clips.iter().any(|c| c.id == id && c.split == TextSplit::Word);
+    if doc.node(node).is_some_and(|n| by_word(n) && n.kind.text().is_some_and(|t| figcraft_text::words_by_character(&t.characters))) {
+        out["warnings"] = json!([WORDS_BY_CHARACTER]);
+    }
+    out
+}
 
 fn track_visible(s: &mut Session, p: &Value) -> Result<Value> {
     let node = req_id("motion.track", p, "node")?;
@@ -537,6 +543,26 @@ mod tests {
         let on_rect = clip(&mut s, &rect, "Opacity");
         assert!(s.execute("motion.clipText", &json!({"node": rect, "id": on_rect, "by": "Character"})).is_err(), "a rectangle has no characters");
         assert!(s.execute("motion.clipText", &json!({"node": rect, "id": on_rect, "by": "Layer"})).is_ok());
+    }
+
+    #[test]
+    fn both_clip_commands_say_when_words_animate_by_character() {
+        let mut s = Session::new();
+        let chinese = "我喜欢吃苹果";
+        let text = s.execute("text.create", &json!({"text": chinese, "x": 0, "y": 0})).expect("text")["id"].clone();
+        let id = s.execute("motion.clip", &json!({"ids": [text], "kind": "Opacity"})).expect("clip")["clips"][0]["id"].clone();
+        let warned = |out: &serde_json::Value| out["warnings"].as_array().is_some_and(|w| !w.is_empty());
+        // Warned exactly where this build has no dictionary for the text's words (the browser).
+        let expected = figcraft_text::words_by_character(chinese);
+        let by_text = s.execute("motion.clipText", &json!({"node": text, "id": id, "by": "Word"})).expect("by word");
+        assert_eq!(warned(&by_text), expected);
+        let node = figcraft_doc::NodeId(text.as_u64().expect("id"));
+        let mut clip = s.doc().expect("doc").node(node).expect("text").motion.clips[0].clone();
+        let update = s.execute("motion.clipUpdate", &json!({"node": text, "id": id, "clip": clip})).expect("update");
+        assert_eq!(warned(&update), expected);
+        clip.split = figcraft_doc::anim::motion::TextSplit::Character;
+        let by_char = s.execute("motion.clipUpdate", &json!({"node": text, "id": id, "clip": clip})).expect("by character");
+        assert!(!warned(&by_char), "a clip by character animates as asked");
     }
 
     #[test]

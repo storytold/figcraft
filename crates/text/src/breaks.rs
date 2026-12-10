@@ -142,10 +142,24 @@ fn writes_no_spaces(c: char) -> bool {
     matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}' | '\u{19E0}'..='\u{19FF}' | '\u{A9E0}'..='\u{A9FF}' | '\u{AA60}'..='\u{AA7F}')
 }
 
-/// Whether `c` is Chinese or Japanese: an ideograph or kana (Hangul, though in the same break
-/// class, is written with spaces between words).
+/// Whether `c` is Chinese or Japanese: a Han ideograph (with the radicals and the ideographic
+/// iteration and number marks) or kana. Full-width Latin letters and digits are neither.
 pub(crate) fn han_or_kana(c: char) -> bool {
-    (class(c) == Class::Ideo && !hangul(c)) || matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}')
+    matches!(
+        c,
+        '\u{2E80}'..='\u{2FDF}'
+            | '\u{3005}'..='\u{3007}'
+            | '\u{3021}'..='\u{3029}'
+            | '\u{3038}'..='\u{303B}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF66}'..='\u{FF9F}'
+            | '\u{1B000}'..='\u{1B16F}'
+            | '\u{20000}'..='\u{3FFFF}'
+    )
 }
 
 /// Whether `c` is in a script written without spaces between words: Chinese, Japanese, Thai, Lao,
