@@ -538,7 +538,9 @@ pub struct Manage {
 pub enum Admin {
     /// Keep a document as a new file: its name and its snapshot
     /// ([`Replica::snapshot`](crate::Replica::snapshot)). The reply has a new edit link and a new
-    /// view link for it.
+    /// view link for it. On a team member's connection ([`OpenTeam`], a member who may edit) the
+    /// file goes on the team list with no share links (members join it with their keys) and is
+    /// answered with [`AdminReply::Files`] holding it alone.
     Publish { name: String, snapshot: Vec<Change> },
     /// The files kept.
     Files,
@@ -802,6 +804,8 @@ pub enum AdminReply {
         #[serde(with = "plain_link::new")]
         view: NewLink,
     },
+    /// The files kept ([`Admin::Files`]), or the one a team member just published
+    /// ([`Admin::Publish`] on a member connection).
     Files(Vec<FileInfo>),
     Links(#[serde(with = "plain_link::list")] Vec<LinkInfo>),
     Link(#[serde(with = "plain_link::new")] NewLink),
@@ -891,11 +895,13 @@ pub const MAX_INVITES: usize = 200;
 /// [`ServerMsg::TeamReady`] or `Refused` (a key that isn't a member's, or a server without
 /// members). Requests are [`Admin`] messages, each answered with one [`AdminReply`]:
 /// [`Admin::Team`] (the team's files, with this member's access), [`Admin::Publish`] (a new team
-/// file, for a member who may edit), [`Admin::Members`], [`Admin::RenameMember`] and
-/// [`Admin::RemoveMember`] about themself, and for the team's admins [`Admin::Invite`],
-/// [`Admin::Invites`], [`Admin::RevokeInvite`], [`Admin::SetMember`] and the rest. A member joins a
-/// file of the team with a [`Hello`] whose token is their key. Servers older than this message
-/// can't read it and refuse the connection.
+/// file, for a member who may edit: [`AdminReply::Files`]) and [`Admin::Rename`] of a team file,
+/// [`Admin::Members`], [`Admin::RenameMember`] and [`Admin::RemoveMember`] about themself, and for
+/// the team's admins [`Admin::Invite`], [`Admin::Invites`], [`Admin::RevokeInvite`],
+/// [`Admin::SetMember`], those about anyone and [`Admin::Remove`] of a team file; anything else is
+/// `Failed`. Changing or removing a member ends their connections with `Refused` and the reason. A
+/// member joins a file of the team with a [`Hello`] whose token is their key. Servers older than
+/// this message can't read it and refuse the connection.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenTeam {
     pub protocol: u32,
