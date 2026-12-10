@@ -30,6 +30,10 @@ mod output {
         pub fn open(_mix: std::sync::Arc<std::sync::Mutex<super::Mix>>) -> Result<Output, String> {
             Err("this build plays no sound".into())
         }
+        #[cfg(test)]
+        pub fn detached() -> Output {
+            Output
+        }
     }
 }
 
@@ -81,6 +85,8 @@ pub struct Mix {
     playing: bool,
     looping: bool,
     duration_ms: f64,
+    /// Set by the output when its stream fails while playing.
+    pub failed: bool,
 }
 
 impl Mix {
@@ -121,7 +127,12 @@ pub struct Sound {
     out: Option<Result<output::Output, String>>,
     /// The playhead as the clock last set it: any other value is a seek.
     synced: Option<u64>,
+    /// Frames in a row the clock has stood still while playing.
+    stalled: u32,
 }
+
+/// Frames the preview plays on a clock that stands still before the output counts as stopped.
+const STALL_FRAMES: u32 = 60;
 
 fn locked(mix: &Mutex<Mix>) -> std::sync::MutexGuard<'_, Mix> {
     mix.lock().unwrap_or_else(PoisonError::into_inner)
@@ -158,21 +169,44 @@ impl Sound {
 
     /// The playhead the sound's clock has reached, while it plays the preview: the timeline takes
     /// it instead of its own frame clock.
+    /// An output that failed or stopped moving the clock is dropped and labelled silent, and the
+    /// timeline goes back to its own clock.
     pub fn clock_ms(&mut self) -> Option<f64> {
         if !matches!(self.out, Some(Ok(_))) {
             return None;
         }
         let m = locked(&self.mix);
-        let t = (m.playing && !m.voices.is_empty()).then_some(m.clock_ms)?;
+        let (failed, t) = (m.failed, (m.playing && !m.voices.is_empty()).then_some(m.clock_ms));
         drop(m);
+        let Some(t) = t.filter(|_| !failed) else {
+            self.stalled = 0;
+            if failed {
+                self.lost();
+            }
+            return None;
+        };
+        self.stalled = if self.synced == Some(t.to_bits()) { self.stalled + 1 } else { 0 };
+        if self.stalled > STALL_FRAMES {
+            self.lost();
+            return None;
+        }
         self.synced = Some(t.to_bits());
         Some(t)
+    }
+
+    /// The output stopped playing: close it and say the tracks are silent.
+    fn lost(&mut self) {
+        self.out = Some(Err("the sound output stopped".into()));
+        self.stop();
     }
 
     /// Hands the output what to play this frame: the page's tracks while the preview plays from
     /// `playhead`, nothing once it stops.
     pub fn sync(&mut self, doc: &Document, page: NodeId, settings: &TimelineSettings, playing: bool, playhead: f64) {
         let tracks = doc.node(page).map(motion::audio_of).unwrap_or_default();
+        // Only the shown page's files stay decoded: a deleted track, another page or a closed
+        // file gives its samples back.
+        self.decoded.retain(|source, _| tracks.iter().any(|t| t.source == *source));
         if !playing || tracks.is_empty() {
             self.stop();
             return;
@@ -197,8 +231,24 @@ impl Sound {
 
     /// Stops the sound (the preview stopped, or the timeline closed).
     pub fn stop(&mut self) {
-        locked(&self.mix).playing = false;
+        let mut m = locked(&self.mix);
+        m.playing = false;
+        m.voices.clear();
+        drop(m);
         self.synced = None;
+        self.stalled = 0;
+    }
+
+    /// Stops the sound and lets go of every decoded file (the timeline closed, or no file is open).
+    pub fn release(&mut self) {
+        self.stop();
+        self.decoded.clear();
+    }
+
+    /// Whether the output is asked to play.
+    #[cfg(test)]
+    pub fn playing(&self) -> bool {
+        locked(&self.mix).playing
     }
 }
 
@@ -224,8 +274,8 @@ fn decode(doc: &Document, source: &str) -> Decoded {
 
 #[cfg(test)]
 mod tests {
-    use super::{Clip, Mix, Voice};
-    use figcraft_doc::anim::motion::AudioTrack;
+    use super::{Clip, Mix, STALL_FRAMES, Sound, Voice, locked};
+    use figcraft_doc::anim::motion::{AudioTrack, TimelineSettings};
     use std::sync::Arc;
 
     /// A clip of `ms` of a constant level at 1 kHz.
@@ -234,7 +284,7 @@ mod tests {
     }
 
     fn mix(voices: Vec<Voice>, looping: bool) -> Mix {
-        Mix { voices, clock_ms: 0.0, playing: true, looping, duration_ms: 100.0 }
+        Mix { voices, clock_ms: 0.0, playing: true, looping, duration_ms: 100.0, failed: false }
     }
 
     #[test]
@@ -265,6 +315,48 @@ mod tests {
         assert!(looping.playing && (looping.clock_ms - 50.0).abs() < 1e-6, "{}", looping.clock_ms);
         assert!(!once.playing && once.clock_ms == 100.0);
         assert_eq!(once.next_frame(1000), [0.0; 2], "silent once stopped");
+    }
+
+    /// An output whose stream fails, or whose clock stops moving, no longer drives the playhead,
+    /// and the tracks say they are silent.
+    #[test]
+    fn an_output_that_fails_or_stalls_hands_the_clock_back_and_says_it_is_silent() {
+        for fails in [true, false] {
+            let mut s = Sound { out: Some(Ok(super::output::Output::detached())), ..Sound::default() };
+            *locked(&s.mix) = mix(vec![Voice { track: AudioTrack::new(0, "a", "s", 100), clip: clip(100, 0.5) }], true);
+            for t in [10.0, 20.0] {
+                locked(&s.mix).clock_ms = t;
+                assert_eq!(s.clock_ms(), Some(t), "a working output keeps the time");
+            }
+            if fails {
+                locked(&s.mix).failed = true;
+            } else {
+                for _ in 0..=STALL_FRAMES {
+                    s.clock_ms();
+                }
+            }
+            assert_eq!(s.clock_ms(), None, "the timeline's own clock again (fails: {fails})");
+            assert!(s.silent_reason().is_some() && !s.playing(), "fails: {fails}");
+        }
+    }
+
+    /// Only the shown page's files stay decoded, and nothing once the timeline lets go.
+    #[test]
+    fn files_no_track_plays_are_not_kept_decoded() {
+        use base64::Engine as _;
+        let mut session = figcraft_engine::Session::new();
+        let page = session.page().unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(100, 8000));
+        session.execute("motion.audio", &serde_json::json!({"data": data})).unwrap();
+        let doc = session.doc().unwrap();
+        let source = figcraft_doc::anim::motion::audio_of(doc.node(page).unwrap())[0].source.clone();
+        let mut s = Sound::default();
+        let _ = s.clip(doc, &source);
+        let _ = s.clip(doc, "a deleted track's file");
+        s.sync(doc, page, &TimelineSettings::default(), false, 0.0);
+        assert_eq!(s.decoded.keys().collect::<Vec<_>>(), [&source]);
+        s.release();
+        assert!(s.decoded.is_empty());
     }
 
     #[test]

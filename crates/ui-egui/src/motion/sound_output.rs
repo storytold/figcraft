@@ -38,6 +38,12 @@ impl Output {
         ready_rx.recv().map_err(|e| e.to_string())??;
         Ok(Output { _stop: stop_tx })
     }
+
+    /// An output with no stream behind it, for tests of what the timeline does with one.
+    #[cfg(test)]
+    pub fn detached() -> Output {
+        Output { _stop: mpsc::channel().0 }
+    }
 }
 
 fn start(mix: Arc<Mutex<Mix>>) -> Result<cpal::Stream, String> {
@@ -63,6 +69,7 @@ fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
 ) -> Result<cpal::Stream, String> {
     let channels = usize::from(config.channels.max(1));
     let rate = config.sample_rate;
+    let on_error = mix.clone();
     device
         .build_output_stream(
             config,
@@ -83,7 +90,13 @@ fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
                     }
                 }
             },
-            |e| log::warn!("sound output: {e}"),
+            move |e: cpal::Error| {
+                log::warn!("sound output: {e}");
+                // A glitch, a reroute or a refused priority leaves the stream playing; the rest end it.
+                if !matches!(e.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied) {
+                    on_error.lock().unwrap_or_else(PoisonError::into_inner).failed = true;
+                }
+            },
             None,
         )
         .map_err(|e| e.to_string())

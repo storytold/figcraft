@@ -112,6 +112,31 @@ fn delete_removes_the_picked_track() {
     assert!(tracks(&u).is_empty());
 }
 
+/// The sound stops when the timeline stops drawing: the interface hidden, or back home.
+#[test]
+fn the_sound_stops_when_the_timeline_goes_away() {
+    let mut u = with_track();
+    // Quiet, for a test machine with speakers.
+    u.app.session.execute("motion.audioUpdate", &serde_json::json!({"id": tracks(&u)[0].id, "volume": 0})).unwrap();
+    let play = |u: &mut Ui| {
+        u.app.ui.motion.playing = true;
+        u.frame(vec![]);
+        assert!(u.app.ui.motion.sound.playing(), "plays with the preview");
+    };
+    play(&mut u);
+    u.app.session.ds_mut().unwrap().view.ui_hidden = true;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(!u.app.ui.motion.sound.playing(), "stopped with the interface hidden");
+
+    u.app.session.ds_mut().unwrap().view.ui_hidden = false;
+    play(&mut u);
+    u.app.ui.home = true;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(!u.app.ui.motion.sound.playing(), "stopped on the home screen");
+}
+
 #[test]
 fn a_track_says_when_it_is_silent_here() {
     let u = with_track();

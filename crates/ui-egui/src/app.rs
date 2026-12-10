@@ -284,6 +284,8 @@ impl FigApp {
         // Control/window work and this pass's physical tab click may have replaced the owner.
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
+        // Before the editor's early returns: a timeline that stopped drawing stops its sound.
+        motion::begin_frame(self);
         if self.ui.present.is_some() || view_only {
             // Leaving the editor ends the way back from a main component to its instance.
             self.leave_return_to_instance();
@@ -350,8 +352,6 @@ impl FigApp {
         let mirrored = self.ui.mirrored;
         let side = |start: bool, id: &'static str| if start != mirrored { egui::Panel::left(id) } else { egui::Panel::right(id) };
         // The Motion timeline docks at the bottom of the window, full width, above both side panels.
-        // It says where it is each frame it draws (for sound files dropped on it).
-        self.ui.motion.area = None;
         if !hidden && !narrow && self.ui.motion_open {
             // The panel takes an exact size and its own top edge drags it. A shrunken window keeps
             // a strip of canvas rather than eating it whole.

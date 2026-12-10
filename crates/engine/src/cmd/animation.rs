@@ -785,6 +785,28 @@ mod tests {
         assert!(s.doc().expect("doc").images.contains_key(&source), "and comes back with it");
     }
 
+    /// A duplicated page plays the same sound, from the same file, which stays while either page
+    /// still has a track on it.
+    #[test]
+    fn a_duplicated_page_keeps_its_audio_on_the_same_file() {
+        use base64::Engine as _;
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(500, 8000));
+        let added = s.execute("motion.audio", &json!({"data": data, "start": 100})).expect("add");
+        let source = added["source"].as_str().expect("source").to_string();
+        let copy = s.execute("page.duplicate", &json!({"id": page.0})).expect("duplicate")["id"].clone();
+        let copy = figcraft_doc::NodeId(copy.as_u64().expect("id"));
+        let doc = s.doc().expect("doc");
+        let audio = |p| figcraft_doc::anim::motion::audio_of(doc.node(p).expect("page")).to_vec();
+        assert_eq!(audio(copy), audio(page), "the copy has the same tracks");
+
+        s.execute("motion.audioDelete", &json!({"id": added["id"], "page": page.0})).expect("delete");
+        assert!(s.doc().expect("doc").images.contains_key(&source), "the copy still plays the file");
+        s.execute("motion.audioDelete", &json!({"id": added["id"], "page": copy.0})).expect("delete");
+        assert!(!s.doc().expect("doc").images.contains_key(&source), "gone with the last track on it");
+    }
+
     #[test]
     fn what_is_not_a_sound_file_is_refused_and_nothing_is_kept() {
         let mut s = Session::new();

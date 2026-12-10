@@ -31,11 +31,12 @@ pub fn audio_of_mut(node: &mut Node) -> Option<&mut Vec<AudioTrack>> {
 
 /// An id no track of `tracks` has.
 pub fn next_audio_id(tracks: &[AudioTrack]) -> u32 {
-    let mut id = tracks.iter().map(|a| a.id).max().map_or(0, |m| m.saturating_add(1));
-    while id != u32::MAX && tracks.iter().any(|a| a.id == id) {
-        id += 1;
+    match tracks.iter().map(|a| a.id).max() {
+        None => 0,
+        Some(top) if top < u32::MAX => top + 1,
+        // The highest id is taken: the lowest free one (at most one past the number of tracks).
+        Some(_) => (0..=u32::MAX).find(|id| tracks.iter().all(|a| a.id != *id)).unwrap_or(u32::MAX),
     }
-    id
 }
 
 /// Reads a page's tracks as a file or a collaborator stored them, each kept inside its file and
@@ -199,5 +200,15 @@ mod tests {
         let tracks = super::read_audio(&mut serde_json::Deserializer::from_str(json)).unwrap();
         assert!(tracks.iter().all(|t| t.trim_out_ms <= t.length_ms && t.trim_in_ms < t.trim_out_ms && t.volume <= 1.0), "{tracks:?}");
         assert_ne!(tracks[0].id, tracks[1].id);
+    }
+
+    #[test]
+    fn tracks_sharing_the_highest_id_still_get_ids_of_their_own() {
+        let json = r#"[{"id":4294967295,"name":"a","source":"s","length_ms":10,"trim_out_ms":10},
+            {"id":4294967295,"name":"b","source":"s","length_ms":10,"trim_out_ms":10},
+            {"id":0,"name":"c","source":"s","length_ms":10,"trim_out_ms":10}]"#;
+        let tracks = super::read_audio(&mut serde_json::Deserializer::from_str(json)).unwrap();
+        let ids: std::collections::HashSet<u32> = tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), tracks.len(), "{tracks:?}");
     }
 }
