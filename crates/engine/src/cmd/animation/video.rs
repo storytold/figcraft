@@ -105,7 +105,9 @@ fn fits(area: Rect, scale: f64, frames: u32) -> Result<(u32, u32)> {
         return Err(bad(CMD, format!("the video would be {w} × {h} pixels; it can be up to {MAX_SIDE} a side: use a smaller scale")));
     }
     let (w, h) = (w as u32, h as u32);
-    if u64::from(frames) * u64::from(w) * u64::from(h) > MAX_PIXELS {
+    // Counted as encoded: an odd side is coded one pixel larger.
+    let coded = |side: u32| u64::from(side.next_multiple_of(2));
+    if u64::from(frames) * coded(w) * coded(h) > MAX_PIXELS {
         return Err(bad(
             CMD,
             format!(

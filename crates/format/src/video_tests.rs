@@ -196,3 +196,24 @@ fn gray_and_rgb_frames_show_as_well_as_ycbcr_ones() {
     let ycbcr = rgba(&frame(ColorFamily::YCbCr, &[40, 128, 128], 8, false)).unwrap();
     assert!(ycbcr[0].abs_diff(dark) <= 1);
 }
+
+/// An export whose length isn't a whole number of frames: the frames sit one frame apart in the
+/// order they were pushed, and only the last one shown is cut, so the video ends at its length.
+#[test]
+fn an_encoded_video_shows_its_frames_in_order_and_ends_at_its_length() {
+    let mut enc = crate::video::Mp4Encoder::new(4, 4, 10).unwrap();
+    for l in [0u8, 60, 120, 180, 240] {
+        enc.push(&[l, l, l, 255].repeat(16)).unwrap();
+    }
+    let bytes = enc.finish(450).unwrap();
+    let file = craft_media::isobmff::open(&bytes).unwrap();
+    let track = &file.tracks[file.track_of_kind(craft_media::isobmff::TrackKind::Video).unwrap()];
+    assert_eq!(track.timescale, 10_000, "a millisecond is a whole number of ticks");
+    let mut shown: Vec<(i64, u32)> = track.samples.iter().map(|s| (s.pts, s.duration)).collect();
+    shown.sort_unstable();
+    assert_eq!(shown, vec![(0, 1000), (1000, 1000), (2000, 1000), (3000, 1000), (4000, 500)]);
+    // Played back, the frames come in the order they were pushed.
+    let mut player = Player::new(Clip::open(Arc::new(bytes)).unwrap()).unwrap();
+    let greys: Vec<u8> = [0.0, 0.1, 0.2, 0.3, 0.42].iter().map(|t| grey(&player.frame_at(*t).unwrap())).collect();
+    assert!(greys.windows(2).all(|w| w[0] < w[1]), "{greys:?}");
+}

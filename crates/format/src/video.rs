@@ -408,7 +408,7 @@ pub fn poster(bytes: &[u8]) -> Option<Picture> {
 /// Writes straight RGBA pictures, one per frame at a fixed rate, as an H.264 MP4. The stream is
 /// 4:2:0 BT.709 limited range, tagged so; an MP4 has no alpha, so pictures are shown over white.
 /// An odd side is coded one pixel larger, its last row or column repeated.
-#[cfg(feature = "mp4-encode")]
+#[cfg(any(test, feature = "mp4-encode"))]
 pub struct Mp4Encoder {
     enc: craft_video::h264::Encoder,
     packets: Vec<craft_video::h264::Packet>,
@@ -420,7 +420,7 @@ pub struct Mp4Encoder {
     conv: Ycbcr8,
 }
 
-#[cfg(feature = "mp4-encode")]
+#[cfg(any(test, feature = "mp4-encode"))]
 impl Mp4Encoder {
     /// An encoder of `width × height` pictures (each side 1 ..= [`MAX_SIDE`]) at `fps` frames a second.
     pub fn new(width: u32, height: u32, fps: u32) -> Result<Mp4Encoder, String> {
@@ -435,6 +435,9 @@ impl Mp4Encoder {
         let coded = (even(width), even(height));
         let mut cfg = EncoderConfig::new(coded.0 as u32, coded.1 as u32, fps, 1);
         cfg.format = PacketFormat::LengthPrefixed;
+        // No reordering: samples are written in presentation order, so the last one written is the
+        // last shown, the one `finish` cuts to the video's length.
+        cfg.bframes = 0;
         let enc = Encoder::new(cfg).map_err(|e| e.to_string())?;
         let conv = Ycbcr8::new(Matrix::Bt709, Range::Limited);
         Ok(Mp4Encoder { enc, packets: Vec::new(), size: (width as usize, height as usize), coded, fps, frames: 0, conv })
@@ -499,10 +502,10 @@ impl Mp4Encoder {
         let timescale = self.fps.checked_mul(FRAME as u32).ok_or("the frame rate is too high")?;
         let track = mux.add_track(TrackConfig::new(entry, timescale)).map_err(|e| err(&e))?;
         let count = self.packets.len();
+        // Without reordering, frame n is the n-th packet: shown when it is decoded, at n frames.
         for (i, p) in self.packets.iter().enumerate() {
-            let composition_offset = i32::try_from((p.pts - p.dts) * FRAME as i64).map_err(|e| err(&e))?;
             let duration = if i + 1 == count { last } else { FRAME as u32 };
-            mux.write_sample(track, WriteSample { data: &p.data, duration, composition_offset, is_sync: p.keyframe }).map_err(|e| err(&e))?;
+            mux.write_sample(track, WriteSample { data: &p.data, duration, composition_offset: 0, is_sync: p.keyframe }).map_err(|e| err(&e))?;
         }
         Ok(mux.finish().map_err(|e| err(&e))?.into_inner())
     }
