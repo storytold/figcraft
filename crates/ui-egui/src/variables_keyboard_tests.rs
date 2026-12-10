@@ -1,6 +1,6 @@
 //! The Local variables window from the keyboard alone: Shift+F10 opens the focused row's menu,
-//! Escape or a pick gives the keyboard back to the row, and Alt+Up and Alt+Down move the variable
-//! or the collection whose row has it.
+//! Escape or a pick gives the keyboard back to the row, Move to moves a group, and Alt+Up and
+//! Alt+Down move the variable or the collection whose row has it.
 
 use egui::{Event, Key, Modifiers};
 use figcraft_engine::Session;
@@ -119,6 +119,35 @@ fn a_collection_moves_one_place_and_keeps_the_keyboard() {
     assert_eq!(focused(&u), "Second");
     press(&mut u, Key::ArrowUp, Modifiers::ALT);
     assert_eq!(collections(&u), ["Second", "Theme", "Third"]);
+}
+
+#[test]
+fn move_to_takes_a_group_where_a_drop_would_in_one_undo_step() {
+    let mut u = window();
+    let before = variables(&u);
+    tab_to(&mut u, "brand");
+    menu(&mut u);
+    down_to(&mut u, "Move to");
+    keys(&mut u, &[Key::ArrowRight]);
+    // Every group it can go to, by its full path: not its own place in `color`.
+    assert_eq!(focused(&u), "All variables");
+    let item = u.ctx.memory(|m| m.focused()).and_then(|id| u.ctx.read_response(id)).unwrap();
+    assert!(item.rect.width() < 200.0, "the submenu fits its items: {:?}", item.rect);
+    keys(&mut u, &[Key::ArrowDown]);
+    assert_eq!(focused(&u), "space");
+    keys(&mut u, &[Key::Enter]);
+    assert!(!menu_open(&u));
+    assert!(variables(&u).contains(&"space/brand/red".to_string()), "{:?}", variables(&u));
+    assert_eq!(focused(&u), "brand", "the keyboard goes along with the group");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(variables(&u), before, "one undo step");
+
+    tab_to(&mut u, "brand");
+    menu(&mut u);
+    down_to(&mut u, "Move to");
+    keys(&mut u, &[Key::ArrowRight, Key::Enter]);
+    assert!(variables(&u).contains(&"brand/red".to_string()), "out of its parent, to the top level: {:?}", variables(&u));
+    assert_eq!(focused(&u), "brand");
 }
 
 #[test]
