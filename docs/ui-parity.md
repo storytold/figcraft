@@ -174,6 +174,10 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
   image copied in another app (#663). Counts above unchanged (the suite checks bindings).
 - **Fixed (2026-11-13):** with one layer inside a frame selected, Cmd/Ctrl+V pastes into its parent
   just above it (in an auto layout frame, the item after it), #2355.
+- **Added (2026-12-11):** with several frames selected, Cmd/Ctrl+V puts a copy in each, where a
+  paste into that one frame puts it, as one undo step; several copied layers are spread over the
+  frames in the copied order (repeating over extra frames, the rest in the last frame when there
+  are fewer frames). Headless: `edit.paste {targets}` (gap 35).
 - **Where the documentation disagrees with itself** (noted per row): pixel grid (Shift+' or
   Cmd+'), letter spacing (Alt or Cmd with < >; Cmd would be the font size keys, Alt bound),
   Windows remove fill (Alt+/ or Alt+,; Alt+, is letter spacing), the Layers panel on Windows (Alt+1
