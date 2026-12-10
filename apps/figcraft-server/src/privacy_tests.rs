@@ -372,6 +372,41 @@ fn private_and_archived_files_survive_a_restart_and_a_removed_file_drops_out() {
     }
 }
 
+/// A removed file whose folder couldn't be deleted is back after a restart, and still private: its
+/// mark goes with its folder, not before.
+#[cfg(unix)]
+#[test]
+fn a_private_file_whose_folder_couldnt_be_deleted_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("privacy-undeleted");
+    let folder = |file: &str| dir.path().join("files").join(file);
+    let mode = |file: &str, mode: u32| std::fs::set_permissions(folder(file), std::fs::Permissions::from_mode(mode)).unwrap();
+    let (ada_key, ada, bob_key, sketches) = {
+        let server = crate::start(&crew(dir.path())).unwrap();
+        let addr = server.addr();
+        let (ada_key, ada) = member(dir.path(), addr, "Ada", Access::Edit, true);
+        let (bob_key, _) = member(dir.path(), addr, "Bob", Access::Edit, false);
+        let (mut team, _) = open_team(addr, &ada_key).unwrap();
+        let sketches = publish(&mut team, "Sketches");
+        assert_eq!(private(&mut team, &sketches, Some(&ada.id)), AdminReply::Done);
+        // Its folder can't be emptied (as root it can: nothing to see then).
+        mode(&sketches, 0o500);
+        if std::fs::write(folder(&sketches).join("probe"), b"").is_ok() {
+            mode(&sketches, 0o700);
+            return;
+        }
+        let removed = request(&mut team, Admin::Remove { file: sketches.clone() });
+        mode(&sketches, 0o700);
+        assert!(failed(&removed, "couldn't be deleted"), "{removed:?}");
+        (ada_key, ada.id, bob_key, sketches)
+    };
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let (mut bob, _) = open_team(server.addr(), &bob_key).unwrap();
+    assert!(!marks(&mut bob).contains_key(&sketches), "hidden from Bob");
+    let (mut ada_team, _) = open_team(server.addr(), &ada_key).unwrap();
+    assert_eq!(marks(&mut ada_team).get(&sketches), Some(&(Some(ada), false)));
+}
+
 #[test]
 fn a_damaged_list_of_private_files_opens_nothing_to_members_and_is_never_written_over() {
     let dir = TempDir::new("privacy-damaged");
