@@ -885,39 +885,60 @@ mod tests {
         for field in ["gap", "padding"] {
             s.execute("variable.bind", &json!({"ids": [row], "field": field, "variable": "space"})).unwrap();
         }
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": row})).unwrap();
         let kids = s.doc().unwrap().node(row).unwrap().children.clone();
-        // The margins that put a child where the auto layout did, inside the 8 padding.
-        let placed = |s: &Session, kid: NodeId| {
-            let [_, _, _, _, x, y] = s.doc().unwrap().node(kid).unwrap().transform.as_coeffs();
-            (format!("{}dp", num(x - 8.0)), format!("{}dp", num(y - 8.0)))
-        };
-        let check = |s: &Session, chained: &[usize]| {
+        // Where each view lands, worked out from its XML as Android does (`@dimen/space_md` is 8):
+        // chained views after the view they follow, the others at their margins inside the padding.
+        // Each must be where the auto layout put its layer; returns how many views are chained.
+        let check = |s: &Session| {
             let xml = code_for(s.doc().unwrap(), row, CodeLang::AndroidXml);
             let parsed = roxmltree::Document::parse(&xml).unwrap_or_else(|e| panic!("{e}: {xml}"));
             let root = parsed.root_element();
             assert_ne!(root.tag_name().name(), "LinearLayout", "{xml}");
+            let len = |v: Option<&str>| match v {
+                None => 0.0,
+                Some("@dimen/space_md") => 8.0,
+                Some(dp) => dp.strip_suffix("dp").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{dp}: {xml}")),
+            };
             assert_eq!(android_attr(root, "paddingStart"), Some("@dimen/space_md"), "padding keeps its name: {xml}");
+            let mut placed: std::collections::HashMap<String, [f64; 4]> = Default::default();
+            let mut chained = 0;
             let views: Vec<_> = root.children().filter(|c| c.is_element()).collect();
             assert_eq!(views.len(), kids.len(), "{xml}");
-            for (i, (v, kid)) in views.iter().zip(&kids).enumerate() {
-                let (x, y) = placed(s, *kid);
-                assert_eq!(android_attr(*v, "layout_marginTop"), Some(y.as_str()), "child {i}: {xml}");
-                if chained.contains(&i) {
-                    let prev = format!("@id/layer_{}", kids[i - 1].0);
-                    assert_eq!(v.attribute((APP, "layout_constraintStart_toEndOf")), Some(prev.as_str()), "child {i}: {xml}");
-                    assert_eq!(android_attr(*v, "layout_marginStart"), Some("@dimen/space_md"), "the gap keeps its name: {xml}");
-                } else {
-                    assert_eq!(v.attribute((APP, "layout_constraintStart_toStartOf")), Some("parent"), "child {i}: {xml}");
-                    assert_eq!(android_attr(*v, "layout_marginStart"), Some(x.as_str()), "child {i}: {xml}");
+            for (v, kid) in views.iter().zip(&kids) {
+                let (w, h) = (len(android_attr(*v, "layout_width")), len(android_attr(*v, "layout_height")));
+                let after = |attr: &str| v.attribute((APP, attr)).and_then(|p| p.strip_prefix("@id/")).map(|p| placed[p]);
+                let x = len(android_attr(*v, "layout_marginStart")) + after("layout_constraintStart_toEndOf").map_or(8.0, |[px, _, pw, _]| px + pw);
+                let y = len(android_attr(*v, "layout_marginTop")) + after("layout_constraintTop_toBottomOf").map_or(8.0, |[_, py, _, ph]| py + ph);
+                let gap = match (after("layout_constraintStart_toEndOf"), after("layout_constraintTop_toBottomOf")) {
+                    (Some(_), _) => Some("layout_marginStart"),
+                    (_, Some(_)) => Some("layout_marginTop"),
+                    _ => None,
+                };
+                if let Some(gap) = gap {
+                    assert_eq!(android_attr(*v, gap), Some("@dimen/space_md"), "the gap keeps its name: {xml}");
+                    chained += 1;
                 }
+                let [_, _, _, _, kx, ky] = s.doc().unwrap().node(*kid).unwrap().transform.as_coeffs();
+                assert!((x - kx).abs() < 0.01 && (y - ky).abs() < 0.01, "({x}, {y}) is not ({kx}, {ky}): {xml}");
+                let id = android_attr(*v, "id").and_then(|i| i.strip_prefix("@+id/")).expect("an id");
+                placed.insert(id.to_string(), [x, y, w, h]);
             }
+            chained
         };
         s.execute("node.set", &json!({"id": row, "props": {"mainAlign": "spaceBetween"}})).unwrap();
-        check(&s, &[]);
+        check(&s);
         s.execute("node.set", &json!({"id": row, "props": {"mainAlign": "min"}})).unwrap();
+        // The text ignores the auto layout: the ellipse starts the row, the rectangles follow it by the gap.
         s.execute("node.set", &json!({"id": kids[0], "props": {"absolute": true}})).unwrap();
-        // The text ignores the auto layout: the ellipse starts the row, the rectangle follows it by the gap.
-        check(&s, &[2]);
+        assert_eq!(check(&s), 2, "a row");
+        s.execute("node.set", &json!({"id": row, "props": {"layout": "vertical"}})).unwrap();
+        assert_eq!(check(&s), 2, "a column");
+        // 42 inside the padding holds the ellipse (24) and a rectangle (10) 8 apart; the other wraps.
+        s.execute("node.set", &json!({"id": row, "props": {"layout": "horizontal", "wrap": true, "sizingH": "fixed", "width": 58}})).unwrap();
+        let [_, _, _, _, _, second_line] = s.doc().unwrap().node(kids[3]).unwrap().transform.as_coeffs();
+        assert!(second_line > 8.0, "the last rectangle wraps");
+        assert_eq!(check(&s), 1, "a wrapping row chains the neighbours on one line");
     }
 
     #[test]

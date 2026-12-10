@@ -267,16 +267,15 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, out: &mut String) {
             a.extend(fill.map(|c| ("android:background", c)));
             let children = ctx.kids(n);
             let is_absolute = |c: &NodeId| doc.node(*c).is_some_and(|cn| cn.child_layout.absolute);
-            // One row or column whose gap is its own (not space between, around or evenly).
-            let flow = n
-                .layout
-                .as_ref()
-                .filter(|l| l.mode != LayoutMode::Grid && !l.wrap && matches!(l.main_align, MainAlign::Min | MainAlign::Center | MainAlign::Max));
-            // Other layouts, and a flow with children that ignore it, are a `ConstraintLayout` with
-            // the children at the offsets the layout gave them: a flow's children chained one after
-            // another by its gap, the others pinned.
-            let linear = flow.filter(|_| !children.iter().any(is_absolute));
-            let gap = flow.and_then(|l| bound_len(doc, n, &["gap"], l.gap));
+            // Rows or columns, wrapping or not: the gap is between neighbours on one line.
+            let rows = n.layout.as_ref().filter(|l| l.mode != LayoutMode::Grid);
+            // A single line whose gap is its own (not space between, around or evenly) with no
+            // child ignoring it is a `LinearLayout`. Other layouts are a `ConstraintLayout` with the
+            // children where the layout put them (see the loop below).
+            let linear = rows.filter(|l| {
+                !l.wrap && matches!(l.main_align, MainAlign::Min | MainAlign::Center | MainAlign::Max) && !children.iter().any(is_absolute)
+            });
+            let gap = rows.and_then(|l| bound_len(doc, n, &["gap"], l.gap));
             // Any auto layout keeps its padding (and the names bound to it); pinned offsets are
             // measured inside it.
             let [pt, _, _, pl] = n.layout.as_ref().map_or([0.0; 4], |l| l.padding);
@@ -308,9 +307,16 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, out: &mut String) {
                     Some(l) => Place::Linear { vertical: l.mode == LayoutMode::Vertical, gap: gap.as_deref().filter(|_| i > 0) },
                     None => {
                         let [_, _, _, _, x, y] = doc.node(*c).map_or([0.0; 6], |cn| cn.transform.as_coeffs());
-                        let after = match flow.filter(|_| !is_absolute(c)) {
-                            Some(l) => prev.replace(*c).map(|p| (p, l.mode == LayoutMode::Vertical, gap.as_deref())),
-                            None => None,
+                        // A child the layout put the gap after the one before it (on the same line)
+                        // is chained to that one, which keeps the gap's name; the others are pinned.
+                        let after = match (rows.filter(|_| !is_absolute(c)), doc.node(*c)) {
+                            (Some(l), Some(cn)) => {
+                                let vertical = l.mode == LayoutMode::Vertical;
+                                let (at, size) = if vertical { (y, cn.height) } else { (x, cn.width) };
+                                let after: Option<(NodeId, f64)> = prev.replace((*c, at + size));
+                                after.filter(|(_, end)| (at - (end + l.gap)).abs() < 1e-3).map(|(p, _)| (p, vertical, gap.as_deref()))
+                            }
+                            _ => None,
                         };
                         Place::Free { x: x - pl, y: y - pt, after }
                     }
