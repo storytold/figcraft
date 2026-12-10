@@ -1,6 +1,7 @@
-//! The command line: `figcraft-server` serves; `key`, `files`, `links` and `plugins` manage the
-//! data directory. When a server is running on the directory they ask it (so revoking a link
-//! disconnects whoever joined with it at once); otherwise they change the directory themselves.
+//! The command line: `figcraft-server` serves; `key`, `files`, `links`, `members`, `projects` and
+//! `plugins` manage the data directory. When a server is running on the directory they ask it (so
+//! revoking a link or removing a member disconnects them at once); otherwise they change the
+//! directory themselves.
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
@@ -9,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use figcraft_collab::Replica;
-use figcraft_collab::message::{Access, Admin, AdminReply, FileRow, LinkInfo, NewLink, PluginEntry, PluginReply, PluginReq, ReportInfo};
+use figcraft_collab::message::{
+    Access, Admin, AdminReply, FileRow, InviteInfo, LinkInfo, MAX_PROJECTS, MemberInfo, NewLink, PluginEntry, PluginReply, PluginReq, ProjectFile,
+    ProjectInfo, ReportInfo,
+};
 use figcraft_collab_net::hub::Backend;
 use figcraft_collab_net::{Endpoint, Invite, manage};
 use serde::{Deserialize, Serialize};
@@ -32,12 +36,36 @@ Usage:
   figcraft-server files [list] [--sort size|age|idle]  the files kept (biggest, oldest or longest unopened first)
   figcraft-server files add PATH [--name TEXT]   publish a .figcraft file (prints its id and an edit and a view link)
   figcraft-server files remove FILE              remove a file and its links for good
+  figcraft-server files archive FILE on|off      archive a team file (kept and still opened, but
+                                                 listed apart) or bring it back
   figcraft-server links list FILE                a file's share links
   figcraft-server links create FILE --access edit|comment|view [--label TEXT] [--expires DAY|TIME]
                                                  a new link; with --expires it stops opening after
                                                  that day (2027-01-31, UTC) or at that time
                                                  (2027-01-31T18:00:00Z)
   figcraft-server links revoke FILE LINK         revoke a link (whoever joined with it is disconnected)
+  figcraft-server members [list]                 the team's members (with members = true)
+  figcraft-server members invite [--access edit|comment|view] [--admin] [--uses N] [--days N] [--label TEXT]
+                                                 an invitation to the team (edit, one person, no
+                                                 expiry unless told): prints its code and links
+  figcraft-server members invites                the invitations that still work
+  figcraft-server members revoke-invite ID       stop an invitation working
+  figcraft-server members set ID [--access edit|comment|view] [--admin|--no-admin]
+                                                 change a member (their open connections end)
+  figcraft-server members rename ID NAME         rename a member
+  figcraft-server members remove ID              take a member out of the team (their keys stop working)
+  figcraft-server members device-link ID [--days N]
+                                                 a link that adds one more device to a member (for
+                                                 one who lost theirs; works once, for 7 days unless
+                                                 told): prints its code and links
+  figcraft-server projects [list]                the team's projects (with members = true)
+  figcraft-server projects create NAME           a new project
+  figcraft-server projects rename ID NAME        rename a project
+  figcraft-server projects remove ID             remove a project (its files stay, in no project)
+  figcraft-server projects move FILE ID|none     put a team file in a project, or in none
+  figcraft-server projects from-names [--dry-run]
+                                                 put each team file named \"PROJECT · NAME\" in
+                                                 project PROJECT (made when missing), renamed NAME
   figcraft-server plugins [list]                 the plugin directory: every plugin and its versions
   figcraft-server plugins remove ID [--version V]  unpublish a plugin (every version, or one)
   figcraft-server plugins clear-ratings ID       forget every rating of a plugin
@@ -53,7 +81,7 @@ Options (also keys of the --config TOML file):
   --config FILE       settings: listen, data, public_url, max_files, max_file_mb, max_links,
                       max_connections, max_people, compact_after, compact_mb, max_log_mb,
                       max_plugins, max_plugin_mb, max_plugins_mb, team_files, team_publish,
-                      web_url;
+                      web_url, members (--members), team_name (--team-name);
                       for a public server: open_publish,
                       operator_contact, terms_url, trusted_proxy, idle_days, max_total_mb,
                       max_files_per_ip, max_mb_per_ip, max_connections_per_ip,
@@ -87,9 +115,24 @@ pub enum Command {
     Files { sort: Sort },
     AddFile { path: PathBuf, name: Option<String> },
     RemoveFile { file: String },
+    SetArchived { file: String, archived: bool },
     Links { file: String },
     CreateLink { file: String, access: Access, label: String, expires: Option<u64> },
     Revoke { file: String, link: String },
+    Members,
+    Invite { access: Access, admin: bool, uses: u32, days: Option<u64>, label: String },
+    Invites,
+    RevokeInvite { id: String },
+    SetMember { id: String, access: Option<Access>, admin: Option<bool> },
+    RenameMember { id: String, name: String },
+    RemoveMember { id: String },
+    DeviceLink { id: String, days: Option<u64> },
+    Projects,
+    CreateProject { name: String },
+    RenameProject { id: String, name: String },
+    RemoveProject { id: String },
+    MoveFile { file: String, project: Option<String> },
+    ProjectsFromNames { dry_run: bool },
     Plugins,
     RemovePlugin { id: String, version: Option<String> },
     ClearRatings { id: String },
@@ -132,6 +175,10 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
     let mut rotate = false;
     let mut version = None;
     let mut sort = Sort::Id;
+    let mut admin = None;
+    let mut uses = 1;
+    let mut days = None;
+    let mut dry_run = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -151,6 +198,13 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
             "--expires" => expires = Some(expiry(&value("--expires")?)?),
             "--name" => name = Some(value("--name")?),
             "--rotate" => rotate = true,
+            "--dry-run" => dry_run = true,
+            "--members" => config.members = true,
+            "--team-name" => config.team_name = value("--team-name")?,
+            "--admin" => admin = Some(true),
+            "--no-admin" => admin = Some(false),
+            "--uses" => uses = value("--uses")?.parse().map_err(|_| "--uses must be a whole number (0: any number of people)")?,
+            "--days" => days = Some(value("--days")?.parse().ok().filter(|d| (1..=3650).contains(d)).ok_or("--days must be from 1 to 3650")?),
             "--sort" => {
                 sort = match value("--sort")?.as_str() {
                     "size" => Sort::Size,
@@ -171,11 +225,32 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
         ["files"] | ["files", "list"] => Command::Files { sort },
         ["files", "add", path] => Command::AddFile { path: PathBuf::from(path), name },
         ["files", "remove", file] => Command::RemoveFile { file: file.to_string() },
+        ["files", "archive", file, "on"] => Command::SetArchived { file: file.to_string(), archived: true },
+        ["files", "archive", file, "off"] => Command::SetArchived { file: file.to_string(), archived: false },
+        ["files", "archive", ..] => return Err("files archive needs a file and on or off".into()),
         ["links", "list", file] => Command::Links { file: file.to_string() },
         ["links", "create", file] => {
             Command::CreateLink { file: file.to_string(), access: access.ok_or("links create needs --access edit, comment or view")?, label, expires }
         }
         ["links", "revoke", file, link] => Command::Revoke { file: file.to_string(), link: link.to_string() },
+        ["members"] | ["members", "list"] => Command::Members,
+        ["members", "invite"] => {
+            Command::Invite { access: access.unwrap_or(Access::Edit), admin: admin.unwrap_or(false), uses, days, label: label.clone() }
+        }
+        ["members", "invites"] => Command::Invites,
+        ["members", "revoke-invite", id] => Command::RevokeInvite { id: id.to_string() },
+        ["members", "set", id] if access.is_some() || admin.is_some() => Command::SetMember { id: id.to_string(), access, admin },
+        ["members", "set", _] => return Err("members set needs --access edit, comment or view, or --admin or --no-admin".into()),
+        ["members", "rename", id, name] => Command::RenameMember { id: id.to_string(), name: name.to_string() },
+        ["members", "remove", id] => Command::RemoveMember { id: id.to_string() },
+        ["members", "device-link", id] => Command::DeviceLink { id: id.to_string(), days },
+        ["projects"] | ["projects", "list"] => Command::Projects,
+        ["projects", "create", name] => Command::CreateProject { name: name.to_string() },
+        ["projects", "rename", id, name] => Command::RenameProject { id: id.to_string(), name: name.to_string() },
+        ["projects", "remove", id] => Command::RemoveProject { id: id.to_string() },
+        ["projects", "move", file, "none"] => Command::MoveFile { file: file.to_string(), project: None },
+        ["projects", "move", file, id] => Command::MoveFile { file: file.to_string(), project: Some(id.to_string()) },
+        ["projects", "from-names"] => Command::ProjectsFromNames { dry_run },
         ["plugins"] | ["plugins", "list"] => Command::Plugins,
         ["plugins", "remove", id] => Command::RemovePlugin { id: id.to_string(), version },
         ["plugins", "clear-ratings", id] => Command::ClearRatings { id: id.to_string() },
@@ -274,6 +349,7 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Done => Ok(format!("Removed file {file} and its links.\n")),
             other => unexpected(other),
         },
+        Command::SetArchived { file, archived } => set_archived(cfg, file, *archived),
         Command::Links { file } => match admin(cfg, Admin::Links { file: file.clone() })? {
             AdminReply::Links(links) => Ok(links_table(&links)),
             other => unexpected(other),
@@ -286,6 +362,74 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Done => Ok(format!("Revoked link {link}: it no longer joins, and whoever was in the file with it was disconnected.\n")),
             other => unexpected(other),
         },
+        Command::Members => Ok(members_table(&members(cfg)?)),
+        Command::Invite { access, admin, uses, days, label } => {
+            let expires = days.map(|d| store::now().saturating_add(d.saturating_mul(86_400)));
+            let req = Admin::Invite { access: *access, admin: *admin, label: label.clone(), max_uses: *uses, expires };
+            match self::admin(cfg, req)? {
+                AdminReply::Invited(i) => invited(cfg, &i),
+                other => unexpected(other),
+            }
+        }
+        Command::Invites => match admin(cfg, Admin::Invites)? {
+            AdminReply::Invites(list) => Ok(invites_table(&list)),
+            other => unexpected(other),
+        },
+        Command::RevokeInvite { id } => match admin(cfg, Admin::RevokeInvite { id: id.clone() })? {
+            AdminReply::Done => Ok(format!("Revoked invitation {id}: nobody joins with it any more (whoever did stays a member).\n")),
+            other => unexpected(other),
+        },
+        Command::SetMember { id, access, admin: is_admin } => {
+            let m = members(cfg)?.into_iter().find(|m| m.id == *id).ok_or_else(|| format!("the team has no member {id}"))?;
+            let (access, is_admin) = (access.unwrap_or(m.access), is_admin.unwrap_or(m.admin));
+            match admin(cfg, Admin::SetMember { id: id.clone(), access, admin: is_admin })? {
+                AdminReply::Done => Ok(format!(
+                    "Member {id} now has {} access{}; if they were connected, they join again with it.\n",
+                    access.id(),
+                    if is_admin { " and is an admin" } else { "" }
+                )),
+                other => unexpected(other),
+            }
+        }
+        Command::RenameMember { id, name } => match admin(cfg, Admin::RenameMember { id: id.clone(), name: name.clone() })? {
+            AdminReply::Done => Ok(format!("Renamed member {id} (the new name shows from their next join).\n")),
+            other => unexpected(other),
+        },
+        Command::RemoveMember { id } => match admin(cfg, Admin::RemoveMember { id: id.clone() })? {
+            AdminReply::Done => Ok(format!("Removed member {id} from the team: their keys no longer work, and they were disconnected.\n")),
+            other => unexpected(other),
+        },
+        Command::DeviceLink { id, days } => {
+            let expires = days.map(|d| store::now().saturating_add(d.saturating_mul(86_400)));
+            match admin(cfg, Admin::LinkDevice { member: Some(id.clone()), expires })? {
+                AdminReply::Invited(i) => device_linked(cfg, &i),
+                other => unexpected(other),
+            }
+        }
+        Command::Projects => {
+            let (files, projects) = team_projects(cfg)?;
+            Ok(projects_table(&files, &projects))
+        }
+        Command::CreateProject { name } => match admin(cfg, Admin::CreateProject { name: name.clone() })? {
+            AdminReply::Project(p) => Ok(format!("New project {} ({}).\n", p.id, p.name)),
+            other => unexpected(other),
+        },
+        Command::RenameProject { id, name } => match admin(cfg, Admin::RenameProject { id: id.clone(), name: name.clone() })? {
+            AdminReply::Done => Ok(format!("Renamed project {id}.\n")),
+            other => unexpected(other),
+        },
+        Command::RemoveProject { id } => match admin(cfg, Admin::RemoveProject { id: id.clone() })? {
+            AdminReply::Done => Ok(format!("Removed project {id}: its files stay on the team list, in no project.\n")),
+            other => unexpected(other),
+        },
+        Command::MoveFile { file, project } => match admin(cfg, Admin::MoveFile { file: file.clone(), project: project.clone() })? {
+            AdminReply::Done => Ok(match project {
+                Some(id) => format!("File {file} is in project {id} now.\n"),
+                None => format!("File {file} is in no project now.\n"),
+            }),
+            other => unexpected(other),
+        },
+        Command::ProjectsFromNames { dry_run } => from_names(cfg, *dry_run),
         Command::Plugins => {
             let reply = directory(cfg, PluginReq::List { query: String::new() })?;
             match reply.clone().listing() {
@@ -301,6 +445,15 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             PluginReply::RatingsCleared(n) => Ok(format!("Cleared {n} rating{} of {id}.\n", if n == 1 { "" } else { "s" })),
             other => unexpected_plugins(other),
         },
+    }
+}
+
+/// `files archive FILE on|off`.
+fn set_archived(cfg: &Config, file: &str, archived: bool) -> Result<String, String> {
+    match admin(cfg, Admin::SetArchived { file: file.to_string(), archived })? {
+        AdminReply::Done if archived => Ok(format!("Archived file {file}: it is kept and still opens, but the apps list it apart.\n")),
+        AdminReply::Done => Ok(format!("Brought file {file} back from the archive.\n")),
+        other => unexpected(other),
     }
 }
 
@@ -368,16 +521,71 @@ fn running(data: &Path) -> Result<SocketAddr, String> {
 
 /// Do one request: through the running server, or on the data directory.
 fn admin(cfg: &Config, req: Admin) -> Result<AdminReply, String> {
+    // On this machine, one request per command: never over the address's budget.
+    batch(cfg, vec![req])?.0.into_iter().next().ok_or_else(|| "the server didn't answer".to_string())
+}
+
+/// Do `requests` in order, through the running server or on the data directory: their replies,
+/// and whether a server answered them.
+fn batch(cfg: &Config, requests: Vec<Admin>) -> Result<(Vec<AdminReply>, bool), String> {
     match Store::try_open(&cfg.data, cfg.store())? {
-        // On this machine, one request per command: never over the address's budget.
-        Some(mut store) => Ok(store.admin(std::net::Ipv4Addr::LOCALHOST.into(), req, &|_| None).reply),
+        Some(mut store) => {
+            Ok((requests.into_iter().map(|req| store.admin(std::net::Ipv4Addr::LOCALHOST.into(), req, &|_| None).reply).collect(), false))
+        }
         None => {
             let addr = running(&cfg.data)?;
             let key = std::fs::read_to_string(cfg.data.join(KEY)).map_err(|e| format!("can't read the server key: {e}"))?;
-            let replies = manage::request(&Endpoint::plain(addr.to_string()), key.trim(), vec![req], &cfg.net(), Duration::from_secs(5))?;
-            replies.into_iter().next().ok_or_else(|| "the server didn't answer".to_string())
+            let n = requests.len();
+            let replies = manage::request(&Endpoint::plain(addr.to_string()), key.trim(), requests, &cfg.net(), Duration::from_secs(5))?;
+            if replies.len() != n {
+                return Err("the server didn't answer every request".into());
+            }
+            Ok((replies, true))
         }
     }
+}
+
+/// [`batch`] for many changes: those turned away because they came faster than an address may
+/// make them ([`store::BUSY_ADMIN`]) are made again once there is room (a server gives an address
+/// one a second; the data directory, opened anew, a fresh budget). Those still turned away after
+/// three rounds in a row that made none of them fail with it, and those made keep their replies.
+fn changes(cfg: &Config, requests: Vec<Admin>) -> Result<Vec<AdminReply>, String> {
+    retried(requests, |left| batch(cfg, left))
+}
+
+/// [`changes`] with `batch` doing each round of requests.
+pub(crate) fn retried(
+    requests: Vec<Admin>,
+    mut batch: impl FnMut(Vec<Admin>) -> Result<(Vec<AdminReply>, bool), String>,
+) -> Result<Vec<AdminReply>, String> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut replies: Vec<Option<AdminReply>> = vec![None; requests.len()];
+    let mut left: Vec<usize> = (0..requests.len()).collect();
+    let mut stuck = 0;
+    while !left.is_empty() {
+        let (answers, remote) = batch(left.iter().filter_map(|&i| requests.get(i).cloned()).collect())?;
+        let mut busy = Vec::new();
+        for (i, answer) in left.iter().zip(answers) {
+            match answer {
+                AdminReply::Failed { reason } if reason == store::BUSY_ADMIN => busy.push(*i),
+                answer => replies[*i] = Some(answer),
+            }
+        }
+        stuck = if busy.len() == left.len() { stuck + 1 } else { 0 };
+        if stuck > 2 {
+            for i in busy {
+                replies[i] = Some(AdminReply::Failed { reason: store::BUSY_ADMIN.into() });
+            }
+            break;
+        }
+        if remote && !busy.is_empty() {
+            std::thread::sleep(Duration::from_secs(busy.len().clamp(1, 60) as u64));
+        }
+        left = busy;
+    }
+    Ok(replies.into_iter().map(|r| r.unwrap_or(AdminReply::Failed { reason: "not made".into() })).collect())
 }
 
 /// Ask the server on `listen` for `/healthz`: a container's health check, as the image has no curl.
@@ -439,12 +647,17 @@ fn add_file(cfg: &Config, path: &Path, name: Option<&str>) -> Result<String, Str
     }
 }
 
-fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {
+/// How links name the server: the running server's address, else the configured one.
+fn link_endpoint(cfg: &Config) -> Result<Endpoint, String> {
     let listen = match running(&cfg.data) {
         Ok(a) if store::lock(&cfg.data)?.is_none() => a,
         _ => cfg.addr()?,
     };
-    let invite = Invite { server: public_endpoint(cfg, listen)?, file: l.link.file.clone(), token: l.token.clone() };
+    public_endpoint(cfg, listen)
+}
+
+fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {
+    let invite = Invite { server: link_endpoint(cfg)?, file: l.link.file.clone(), token: l.token.clone() };
     let mut out = String::new();
     let _ = writeln!(out, "New {} link {} for file {}:", l.link.access.id(), l.link.id, l.link.file);
     let _ = writeln!(out, "  {}", invite.link());
@@ -454,6 +667,279 @@ fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {
     }
     let _ = writeln!(out, "This is the only time the link is shown (the server keeps only a hash of its token).");
     Ok(out)
+}
+
+/// The team's members, through the running server or on the data directory.
+fn members(cfg: &Config) -> Result<Vec<MemberInfo>, String> {
+    match admin(cfg, Admin::Members)? {
+        AdminReply::Members(list) => Ok(list),
+        other => Err(unexpected(other).err().unwrap_or_default()),
+    }
+}
+
+/// The team list with each file's project, and the projects.
+fn team_projects(cfg: &Config) -> Result<(Vec<ProjectFile>, Vec<ProjectInfo>), String> {
+    match admin(cfg, Admin::TeamProjects)? {
+        AdminReply::TeamProjects { files, projects, .. } => Ok((files, projects)),
+        other => Err(unexpected(other).err().unwrap_or_default()),
+    }
+}
+
+/// The projects (how many files are in each, and how many of those are archived), and the files
+/// in none.
+fn projects_table(files: &[ProjectFile], projects: &[ProjectInfo]) -> String {
+    // How many files are in a project (or in none), and how many of those are archived.
+    let count = |project: Option<&str>| {
+        files.iter().filter(|f| f.project.as_deref() == project).fold((0, 0), |(n, archived), f| (n + 1, archived + usize::from(f.archived)))
+    };
+    let mut out = String::new();
+    if projects.is_empty() {
+        out.push_str("No projects yet (make one with `figcraft-server projects create NAME`).\n");
+    } else {
+        out.push_str("ID            NAME                            FILES  ARCHIVED  CREATED\n");
+        for p in projects {
+            let (n, archived) = count(Some(&p.id));
+            let _ = writeln!(out, "{:<12}  {:<30}  {n:>5}  {archived:>8}  {}", p.id, elide(&p.name, 30), day(p.created));
+        }
+    }
+    let (loose, archived) = count(None);
+    let _ = write!(out, "{} of the team list in no project", files_count(loose));
+    match archived {
+        0 => out.push_str(".\n"),
+        n => {
+            let _ = writeln!(out, " ({n} of them archived).");
+        }
+    }
+    out
+}
+
+/// A file's project and name by the naming convention teams used before projects: the part of its
+/// name before ` · `, and the rest (both trimmed, neither empty).
+fn project_of(name: &str) -> Option<(&str, &str)> {
+    let (project, title) = name.split_once(" · ")?;
+    let (project, title) = (project.trim(), title.trim());
+    (!project.is_empty() && !title.is_empty()).then_some((project, title))
+}
+
+/// `projects from-names`: each team file in no project whose name is `PROJECT · NAME` goes into
+/// project PROJECT (an existing one by that name, case aside, or a new one) and is renamed NAME.
+/// What it did (or, with `dry_run`, would do); `Err` with the same report when something failed.
+fn from_names(cfg: &Config, dry_run: bool) -> Result<String, String> {
+    let (mut files, projects) = team_projects(cfg)?;
+    // By name: the same list makes the same projects, spelled the same, whatever changed last.
+    files.sort_by(|a, b| a.team.file.name.cmp(&b.team.file.name).then_with(|| a.team.file.id.cmp(&b.team.file.id)));
+    let key = |name: &str| name.to_lowercase();
+    // The projects by name: those there are (their ids), then those to make, as first spelled.
+    let mut known: std::collections::BTreeMap<String, (String, Option<String>)> =
+        projects.iter().map(|p| (key(&p.name), (p.name.clone(), Some(p.id.clone())))).collect();
+    let mut moves = Vec::new();
+    let mut out = String::new();
+    let mut failed = false;
+    for f in files.iter().filter(|f| f.project.is_none()) {
+        let Some((project, title)) = project_of(&f.team.file.name) else { continue };
+        let project = match store::projects::project_name(project) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = writeln!(out, "Skipped file {} ({}): {e}.", f.team.file.id, f.team.file.name);
+                continue;
+            }
+        };
+        let name = known.entry(key(&project)).or_insert_with(|| (project.clone(), None)).0.clone();
+        moves.push((f.team.file.id.clone(), f.team.file.name.clone(), name, title.to_string()));
+    }
+    let new: Vec<String> = known.values().filter(|(_, id)| id.is_none()).map(|(name, _)| name.clone()).collect();
+    if moves.is_empty() {
+        out.push_str("No team file in no project is named \"PROJECT · NAME\": nothing to do.\n");
+        return Ok(out);
+    }
+    if projects.len() + new.len() > MAX_PROJECTS {
+        return Err(format!("that would make {} projects, and a team has at most {MAX_PROJECTS}: remove some first", projects.len() + new.len()));
+    }
+    let would = if dry_run { "Would make" } else { "Made" };
+    if !dry_run {
+        let made = changes(cfg, new.iter().map(|name| Admin::CreateProject { name: name.clone() }).collect())?;
+        for (name, reply) in new.iter().zip(made) {
+            match reply {
+                AdminReply::Project(p) => {
+                    if let Some(entry) = known.get_mut(&key(name)) {
+                        entry.1 = Some(p.id);
+                    }
+                }
+                AdminReply::Failed { reason } => {
+                    failed = true;
+                    let _ = writeln!(out, "Couldn't make project {name}: {reason}.");
+                }
+                other => return unexpected(other),
+            }
+        }
+    }
+    for name in &new {
+        if let Some((_, Some(id))) = known.get(&key(name)) {
+            let _ = writeln!(out, "{would} project {id} ({name}).");
+        } else if dry_run {
+            let _ = writeln!(out, "{would} project {name}.");
+        }
+    }
+    let id_of = |name: &str| known.get(&key(name)).and_then(|(_, id)| id.clone());
+    let (todo, without): (Vec<_>, Vec<_>) = moves.iter().partition(|m| dry_run || id_of(&m.2).is_some());
+    for (file, before, project, _) in without {
+        let _ = writeln!(out, "Left file {file} ({before}) as it is: its project {project} couldn't be made.");
+    }
+    if dry_run {
+        for (file, before, project, title) in &todo {
+            let _ = writeln!(out, "Would move file {file} ({before}) into {project} as {title}.");
+        }
+        let _ = writeln!(out, "Would move {} (a dry run: nothing changed).", files_count(todo.len()));
+        return Ok(out);
+    }
+    // Into its project first, then renamed: a file that couldn't be moved keeps its name (and with
+    // it the project it names).
+    let moved = changes(cfg, todo.iter().map(|(file, _, project, _)| Admin::MoveFile { file: file.clone(), project: id_of(project) }).collect())?;
+    let mut renames = Vec::new();
+    for (m, reply) in todo.into_iter().zip(moved) {
+        match reply {
+            AdminReply::Done => renames.push(m),
+            other => {
+                failed = true;
+                let _ = writeln!(out, "Couldn't move file {} ({}) into {}: {}.", m.0, m.1, m.2, why(other));
+            }
+        }
+    }
+    let renamed = changes(cfg, renames.iter().map(|(file, _, _, title)| Admin::Rename { file: file.clone(), name: title.clone() }).collect())?;
+    let mut done = 0;
+    for ((file, before, project, title), reply) in renames.into_iter().zip(renamed) {
+        match reply {
+            AdminReply::Done => {
+                done += 1;
+                let _ = writeln!(out, "Moved file {file} ({before}) into {project} as {title}.");
+            }
+            other => {
+                failed = true;
+                let _ = writeln!(out, "Moved file {file} ({before}) into {project}, but couldn't rename it to {title}: {}.", why(other));
+            }
+        }
+    }
+    let _ = writeln!(out, "Moved {} into projects.", files_count(done));
+    if failed { Err(out) } else { Ok(out) }
+}
+
+/// "1 file", "2 files".
+fn files_count(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
+}
+
+/// Why a request wasn't done.
+fn why(reply: AdminReply) -> String {
+    match reply {
+        AdminReply::Failed { reason } => reason,
+        other => format!("the server answered {other:?}"),
+    }
+}
+
+/// The app link of an invitation to the team on `server`, `figcraft://team?server=…&invite=<code>`
+/// (with the server's certificate pin, `cert=`, as its other links have it; with `&device=1` for a
+/// link to one more device of a member), and the browser link to it in the browser build at `web`
+/// (`<web>#team=<the app link, escaped>`; none without one). The browser never sends an address's
+/// fragment to the web server.
+pub fn invitation_links(server: &Endpoint, web: &str, code: &str, device: bool) -> (String, Option<String>) {
+    let device = if device { "&device=1" } else { "" };
+    let link = format!("figcraft://team?server={}&{}invite={code}{device}", server.url(), server.cert_pair());
+    let escaped: String = link
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let browser = (!web.is_empty()).then(|| format!("{web}#team={escaped}"));
+    (link, browser)
+}
+
+/// A new invitation, with its code and links: shown this once.
+fn invited(cfg: &Config, i: &InviteInfo) -> Result<String, String> {
+    let (link, browser) = invitation_links(&link_endpoint(cfg)?, &cfg.web()?, &i.code, false);
+    let uses = match i.max_uses {
+        0 => "any number of people".to_string(),
+        1 => "one person".to_string(),
+        n => format!("{n} people"),
+    };
+    let until = i.expires.map_or_else(|| "it doesn't expire".to_string(), |at| format!("it works until {}", date(at)));
+    let mut out = String::new();
+    let _ = writeln!(out, "New invitation {} for {uses} ({} access{}); {until}.", i.id, i.access.id(), if i.admin { ", admin" } else { "" });
+    let _ = writeln!(out, "  Code:    {}", i.code);
+    let _ = writeln!(out, "  App:     {link}");
+    match browser {
+        Some(b) => {
+            let _ = writeln!(out, "  Browser: {b}");
+        }
+        None => out.push_str("  (set web_url for a link that opens in the browser)\n"),
+    }
+    let _ = writeln!(out, "Send the link to whoever you invite: this is the only time the code is shown (the server keeps only a hash).");
+    Ok(out)
+}
+
+/// A new link to one more device of a member, with its code and links: shown this once.
+fn device_linked(cfg: &Config, i: &InviteInfo) -> Result<String, String> {
+    let (link, browser) = invitation_links(&link_endpoint(cfg)?, &cfg.web()?, &i.code, true);
+    let until = i.expires.map_or_else(String::new, |at| format!(", until {}", date(at)));
+    let mut out = String::new();
+    let _ = writeln!(out, "New link {}: {} ({} access{}); it works once{until}.", i.id, i.label, i.access.id(), if i.admin { ", admin" } else { "" });
+    let _ = writeln!(out, "  Code:    {}", i.code);
+    let _ = writeln!(out, "  App:     {link}");
+    match browser {
+        Some(b) => {
+            let _ = writeln!(out, "  Browser: {b}");
+        }
+        None => out.push_str("  (set web_url for a link that opens in the browser)\n"),
+    }
+    let _ = writeln!(out, "Send it to the member only: opened on their new device, it signs that device in as them, with their name and access.");
+    let _ = writeln!(out, "It takes the place of the link to another device made for them before, which no longer works.");
+    let _ = writeln!(out, "Their other devices keep working: to end those, remove the member and invite them again.");
+    let _ = writeln!(out, "This is the only time the code is shown (the server keeps only a hash).");
+    Ok(out)
+}
+
+fn members_table(members: &[MemberInfo]) -> String {
+    if members.is_empty() {
+        return "No members yet (invite someone with `figcraft-server members invite --admin`).\n".into();
+    }
+    let mut out = String::from("ID            NAME                            ACCESS   ADMIN  JOINED      ONLINE\n");
+    for m in members {
+        let _ = writeln!(
+            out,
+            "{:<12}  {:<30}  {:<7}  {:<5}  {:<10}  {}",
+            m.id,
+            elide(&m.name, 30),
+            m.access.id(),
+            if m.admin { "yes" } else { "" },
+            day(m.joined),
+            if m.online { "yes" } else { "" }
+        );
+    }
+    out
+}
+
+fn invites_table(invites: &[InviteInfo]) -> String {
+    if invites.is_empty() {
+        return "No invitations work now (make one with `figcraft-server members invite`).\n".into();
+    }
+    let mut out = String::from("ID            ACCESS   ADMIN  USES     EXPIRES               CREATED     LABEL\n");
+    for i in invites {
+        let uses = if i.max_uses == 0 { format!("{}/any", i.uses) } else { format!("{}/{}", i.uses, i.max_uses) };
+        let expires = i.expires.map_or_else(|| "never".to_string(), date);
+        let _ = writeln!(
+            out,
+            "{:<12}  {:<7}  {:<5}  {:<7}  {:<20}  {:<10}  {}",
+            i.id,
+            i.access.id(),
+            if i.admin { "yes" } else { "" },
+            uses,
+            expires,
+            day(i.created),
+            i.label
+        );
+    }
+    out
 }
 
 /// When a listed file was last used (made, changed or opened).

@@ -1,6 +1,6 @@
 use super::{
-    Access, Admin, AdminReply, Arc, ClientMsg, Code, Document, HostInfo, IpAddr, LibraryReply, LibraryReq, NO_TEAM_LIBRARIES, Peer, PluginReply,
-    PluginReq, Presence, Resume, Serialize, ServerMsg, Signal, code,
+    Access, Admin, AdminReply, Arc, ClientMsg, Code, Document, HostInfo, IpAddr, LibraryReply, LibraryReq, Membership, NO_TEAM_LIBRARIES, Peer,
+    PluginReply, PluginReq, Presence, Resume, Serialize, ServerMsg, Signal, TeamInfo, code,
 };
 
 /// The server files are shared through online unless Preferences name another: the only place
@@ -359,6 +359,17 @@ pub enum Event {
     },
 }
 
+/// A secret a request carries (a team member's key, an invitation's code): `Debug` leaves it out,
+/// so a request can be logged.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() { "\"\"" } else { "<redacted>" })
+    }
+}
+
 /// A request to a server outside a live session: its plugin directory, a team library, or keeping
 /// a file there.
 #[derive(Clone, Debug)]
@@ -384,6 +395,12 @@ pub enum NetRequest {
     /// A plugin's request to an address its manifest allows (`https`, one of its methods), with
     /// the headers and body it checked, and no redirects followed ([`LiveLink::http`]).
     Http { url: String, method: String, headers: Vec<(String, String)>, body: Vec<u8> },
+    /// As a member of the team on the server at `server`, with the member's `key`: open a member
+    /// connection and send `req`, if any ([`LiveLink::team`]).
+    Team { server: String, key: Secret, req: Option<Admin> },
+    /// Join the team on the server at `server` with an invitation's `code`, going by `name` there
+    /// ([`LiveLink::redeem`]).
+    Redeem { server: String, code: Secret, name: String },
 }
 
 impl NetRequest {
@@ -395,6 +412,7 @@ impl NetRequest {
             NetRequest::Hosting { .. } | NetRequest::Share { .. } => NO_HOSTING,
             NetRequest::Web { .. } => NO_WEB,
             NetRequest::Http { .. } => NO_HTTP,
+            NetRequest::Team { .. } | NetRequest::Redeem { .. } => NO_TEAMS,
         }
     }
 
@@ -408,6 +426,8 @@ impl NetRequest {
             NetRequest::Share { .. } => |why| NetReply::Share(Err(why)),
             NetRequest::Web { .. } => |why| NetReply::Web(Err(why)),
             NetRequest::Http { .. } => |why| NetReply::Http(Err(why)),
+            NetRequest::Team { .. } => |why| NetReply::Team(Err(why)),
+            NetRequest::Redeem { .. } => |why| NetReply::Redeem(Err(why)),
         }
     }
 
@@ -430,6 +450,11 @@ impl NetRequest {
             (NetRequest::Http { url: a, method: x, headers: h, body: d }, NetRequest::Http { url: b, method: y, headers: i, body: e }) => {
                 a == b && x == y && h == i && d == e
             }
+            // As the same member: an answer to a key a device link replaced since is that key's.
+            (NetRequest::Team { server: a, key: k, req: x }, NetRequest::Team { server: b, key: l, req: y }) => {
+                a == b && k == l && x.as_ref().map(discriminant) == y.as_ref().map(discriminant)
+            }
+            (NetRequest::Redeem { server: a, .. }, NetRequest::Redeem { server: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -447,10 +472,16 @@ pub enum NetReply {
     Hosting(std::result::Result<(HostInfo, Option<AdminReply>), String>),
     Web(std::result::Result<WebPage, String>),
     Http(std::result::Result<HttpResponse, String>),
+    /// Who you are in the team, and its answer to the request, if one was sent.
+    Team(std::result::Result<(TeamInfo, Option<AdminReply>), String>),
+    /// You are a member now: your key (the app keeps it) and the team.
+    Redeem(std::result::Result<Membership, String>),
 }
 
 /// What a session without the network says about servers' hosting.
 pub const NO_HOSTING: &str = "publishing to a server needs the desktop app or the MCP server";
+/// What a session without the network says about teams on a server.
+pub const NO_TEAMS: &str = "teams on a server need the desktop app, the browser's window or the MCP server";
 /// What a session that doesn't fetch web pages says (the browser build, scripts without the network).
 pub const NO_WEB: &str = "link previews need the desktop app";
 /// The most of a web page or picture [`LiveLink::web`] reads.
@@ -530,6 +561,12 @@ pub struct PublishOptions {
     pub share: bool,
     /// When the links for others stop opening (seconds since 1970, UTC; `None`: never).
     pub expires: Option<u64>,
+    /// As a member of the team on the server, with this key (`key` is then `None`): the file goes
+    /// on the team's list, and this app joins it with the key, as it joins any file of the team.
+    pub member: Option<Secret>,
+    /// As a member, the id of the team's project the file goes in (`None`: in none). Only a server
+    /// that keeps projects reads it.
+    pub project: Option<String>,
 }
 
 /// The networking behind live sessions, installed by the app ([`Lives::install`]). It carries
@@ -614,6 +651,17 @@ pub trait LiveLink: Send {
     ) -> std::result::Result<(HostInfo, Option<AdminReply>), String> {
         Err(NO_HOSTING.into())
     }
+    /// As a member of the team on the server at `server`, with the member's `key`: who the member
+    /// is there, and the team's answer to `req` ([`NetRequest::Team`]); waits for the server.
+    /// Errors never echo the key.
+    fn team(&mut self, _server: &str, _key: &str, _req: Option<Admin>) -> std::result::Result<(TeamInfo, Option<AdminReply>), String> {
+        Err(NO_TEAMS.into())
+    }
+    /// Join the team on the server at `server` with an invitation's `code`, going by `name`
+    /// ([`NetRequest::Redeem`]); waits for the server. Errors never echo the code.
+    fn redeem(&mut self, _server: &str, _code: &str, _name: &str) -> std::result::Result<Membership, String> {
+        Err(NO_TEAMS.into())
+    }
     /// See [`NetRequest::Share`]; waits for the server. Errors never echo the key or the token.
     fn share(
         &mut self,
@@ -638,6 +686,8 @@ pub trait LiveLink: Send {
             NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(self.hosting(&server, &file, &owner, req)),
             NetRequest::Web { url } => NetReply::Web(self.web(&url)),
             NetRequest::Http { url, method, headers, body } => NetReply::Http(self.http(&url, &method, &headers, &body)),
+            NetRequest::Team { server, key, req } => NetReply::Team(self.team(&server, &key.0, req)),
+            NetRequest::Redeem { server, code, name } => NetReply::Redeem(self.redeem(&server, &code.0, &name)),
         }
     }
     /// Send `req` on a thread of its own and return at once: the answer arrives as [`Event::Net`]

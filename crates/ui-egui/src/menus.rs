@@ -225,6 +225,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         // From a menu the link is pasted into the Join dialog (`collab.join {link}` joins directly).
         "collab.join" => crate::live::open_join(app, ""),
+        // So is an invitation to a team (`team.join {link, name}` joins directly).
+        "team.join" => crate::home::teams::open_join(app, ""),
         // So is the server address for publishing (it carries the server key).
         "collab.publish" => crate::live::open_publish(app),
         "edit.copyProperties" => {

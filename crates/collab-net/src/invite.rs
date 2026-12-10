@@ -24,6 +24,12 @@
 //! `figcraft://join?server=<ws(s)://…>&file=<id>&team=1` ([`Invite::team_link`]); the server hands
 //! out the file's team link to whoever asks, while the file is shared. Such a link carries no
 //! secret: whoever can reach the server may join with it.
+//!
+//! On a server with team members, a member joins a file of the team with an invite whose token
+//! is their key (the engine makes it from the team link: `figcraft_engine::team::member_link`),
+//! so the join is any join. An invitation to such a team, `figcraft://team?server=…&invite=<code>`,
+//! names no file: [`Invite::parse_join`] says what it is instead (the engine reads it:
+//! `figcraft_engine::team::parse_invite`).
 
 use base64::Engine as _;
 use figcraft_collab::address::{Address, MAX_LINK, clean, safe_path, valid_host};
@@ -72,6 +78,9 @@ const CERT: &str = "cert";
 
 const NOT: &str = "that's not a live session invite: expected figcraft://join?host=…&file=…&token=… or ws://host:port/?file=…&token=…";
 
+/// Why an invitation to a team isn't a way into a file.
+const TEAM_INVITATION: &str = "that is an invitation to a team, not a link to a file: join the team with it (Home ▸ Join a team)";
+
 impl Endpoint {
     /// A plain `ws://host/` endpoint.
     pub fn plain(host: impl Into<String>) -> Self {
@@ -84,7 +93,7 @@ impl Endpoint {
     }
 
     /// `cert=…&` for a pinned endpoint (empty otherwise): a link's query starts with it.
-    fn cert_pair(&self) -> String {
+    pub fn cert_pair(&self) -> String {
         self.cert.map(|c| format!("{CERT}={}&", B64.encode(c))).unwrap_or_default()
     }
 
@@ -254,6 +263,9 @@ impl Invite {
         let (scheme, rest) = link.split_once("://").ok_or(NOT)?;
         let (server, query) = if scheme.eq_ignore_ascii_case("figcraft") {
             let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+            if path.trim_end_matches('/').eq_ignore_ascii_case("team") {
+                return Err(TEAM_INVITATION.into());
+            }
             if !path.trim_end_matches('/').eq_ignore_ascii_case("join") {
                 return Err(NOT.into());
             }

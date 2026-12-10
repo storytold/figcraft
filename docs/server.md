@@ -6,10 +6,12 @@ to it stays there when everyone has left; people open it with a **share link** t
 restart (or a crash) loses nothing that was confirmed, and apps reconnect where they were. It is
 headless, native only (no web build), and runs on the same platforms as the desktop app.
 
-There are no user accounts yet: a share link is the access to one file, and the **server key**
-manages files (publishing, links, removal). Accounts and per-person permissions come later. A file
-can also hold a **team library** that other files use through one of its links (see
-[Team libraries](#team-libraries)), and the server can keep a **plugin directory** for the team (see
+There are no user accounts: a share link is the access to one file, and the **server key**
+manages files (publishing, links, removal). A server can keep a **team** of people instead, each
+with a key of their own and their own access to the team's files (see [Team members](#team-members)), which
+it groups in projects (see [Team projects](#team-projects)); a team file can be archived (see
+[Archived team files](#archived-team-files)). A file can also hold a **team library** that other
+files use through one of its links (see [Team libraries](#team-libraries)), and the server can keep a **plugin directory** for the team (see
 [Plugin directory](#plugin-directory)). A server can also be **open to the public**: anyone
 publishes without the key and manages their file with its **owner token**, within limits per
 address (see [Running a public server](#running-a-public-server)).
@@ -247,6 +249,156 @@ page opens on **Home ▸ Online**, and every file made or opened there goes to t
 - **Turning it off** stops publishing without the key at once; files already published that way
   stay on the list while `team_files` is on.
 
+## Team members
+
+With `members = true` beside `team_files` (any access), the team list is for the team's members
+only. Each person joins once with an **invitation** and gets a **key of their own**, which their
+app keeps (the desktop app in the system's keychain, the browser with the page:
+[`mcp.md`](mcp.md#teams-on-a-server)): a credential per person, separate from the server key, with
+no passwords and no accounts anywhere else. Each member has an access to the team's files
+(`edit`, `comment` or `view`), and **admins** also invite people and change or remove members. It
+is refused with `open_publish`.
+
+- **Inviting.** The operator makes the first invitation, `figcraft-server members invite --admin`,
+  which prints its code, its app link
+  `figcraft://team?server=wss://figcraft.example.com/&invite=<code>` and, with `web_url` set, its
+  browser link `<web_url>#team=<the app link, escaped>`. An invitation is for one person, to edit,
+  and works until it is used unless told otherwise: `--access edit|comment|view`, `--admin`,
+  `--uses N` (0: any number of people), `--days N`, `--label TEXT`. Admins invite from their apps
+  too. Joining asks for a name (1 to 64 characters, not one another member goes by, case aside);
+  the server answers with the new member's key, shown once. A wrong, used-up, expired or revoked
+  code is refused, and wrong codes count against the address and everyone as wrong
+  [join codes](#sharing-with-a-join-code) do (too many from everyone pause invitations for a
+  while). An invitation for several people keeps working until it is used up, expires or is
+  revoked, even for someone who joined with it and was removed since: revoke it when that matters.
+  The invitations an admin made for others stop working when they are removed or stop being an
+  admin.
+- **More devices.** One person uses the team on several devices (their computers, a browser) as
+  one member, under one name and with one access. A **link to one more device** is an invitation
+  for that member which works once, for 7 days unless told (a member's own for at most 30 days;
+  an expiry later than that, or in the past, is refused):
+  `figcraft://team?server=wss://figcraft.example.com/&invite=<code>&device=1`, which the browser
+  link wraps as for any invitation. Joining with it asks no name: the server gives the member one
+  more key, of that device's own, and the app there is that member. Any member makes one for
+  themself from their app, and only for themself: whoever opens a link is signed in as its member,
+  so a link for someone else would let its maker act as them. Only the server key makes one for
+  any member, as for someone who lost their device: `figcraft-server members device-link ID
+  [--days N]`; a member, an admin too, who asks for someone else's is refused ("only the server's
+  operator may make a device link for someone else"), and a link an admin made for someone else
+  on an earlier server no longer works. A member has at most 10 keys. There is no list of a
+  member's devices yet: to end a lost device's key, remove the member and invite them again.
+  A member has one link to one more device at most: a new one, theirs or the server key's, takes
+  the place of the one made for them before, which stops working. Admins see the links among the
+  invitations, labelled "Another device for <name>" with the member's access, and may revoke them.
+- **What a key opens.** A member's app opens a member connection with it: the team list, each file
+  with the member's own access, and the members, with who is connected now. Members who may edit
+  put new files in the team (on the list at once, never expiring, with no share links; `meta.json`
+  keeps the member as the file's owner) and rename the team's files. Admins also make, list and
+  revoke invitations, change a member's access or admin, remove members and remove the team's
+  files. Any member may rename themself or leave. The key also joins any file on the team list,
+  and uses its team library, with the member's access and under the member's name in the team,
+  whatever name the app sends (a rename from inside the file is ignored). When a file leaves the
+  list (its last link with a code is revoked: Stop sharing, or expires), the members in it by their
+  keys are disconnected; people who joined with one of its links stay while the link does. A team list link
+  (`figcraft://join?server=…&file=<id>&team=1`) carries no key: a member's app joins it with its own.
+- **Closed to everyone else.** Without a member's key, the team list, its team links and
+  publishing without the key are refused ("this team's files are for its members: join with an
+  invitation"), and `team_publish` has no effect (the server warns at startup). Share links the
+  operator makes with the server key still open their files as before.
+- **Changing and removing.** Changing a member's access or admin, or removing them, ends their open
+  connections at once (in files, on team libraries and on member connections, on every device)
+  with the reason ("your access changed: join again", "you were removed from the team"); a removed
+  member's keys open nothing, and the links to more devices of theirs no longer work ("that link was
+  for someone who is no longer in the team"). Revoking an invitation ends nothing: whoever joined
+  with it stays a member. The team's last admin can't leave or stop being an admin: make another one
+  first (the server key may still demote or remove them). A new name shows from the member's next
+  join.
+- **The server key** may do everything an admin may, and demote or remove the last admin too:
+  `figcraft-server members` lists the members,
+  and `members invites`, `members revoke-invite`, `members set`, `members rename`,
+  `members remove` and `members device-link` do the rest (see
+  [Managing files and links](#managing-files-and-links)).
+- **The team's name**, as the apps show it, is `team_name`, or the server's address when unset.
+- **What the server keeps.** `members.json` in the data directory: each member's id, name, access,
+  admin, when they joined, the SHA-256 of each of their keys (one per device) and the invitation
+  they came with, and each invitation's id, the SHA-256 of its code, what it gives, its label,
+  uses, expiry, when and by whom it was made, and for a link to one more device the member it is
+  for. Keys and codes are 128 random bits and never kept; a presented one is hashed and compared
+  with every key's or invitation's hash in constant time. Invitations that no longer work are
+  forgotten when the next one is made (at most 200 work at once, links to more devices apart; a
+  team has at most 1,000 members). A `members.json` that can't be read, or whose records are
+  incomplete (a list missing), is reported at startup and left alone: nobody joins or changes the
+  team until it is restored.
+- **Turning it off** stops the keys at once (the team is kept for when it is turned on again), and
+  the team list is then open to everyone who reaches the server, as `team_files` alone is.
+- **Upgrade note.** An app older than team members can't join with an invitation; a server older
+  than them can't read the requests and refuses the connection. A `members.json` from before more
+  devices (one `key_sha256` per member) is read as it is and written in the new form (`keys`)
+  with the next change, after which a server from before more devices can't read it (it reports
+  it and leaves it alone): keep a copy if you might go back. An app from before more devices
+  joins with a link to one more device as with an invitation; the name it asks for is ignored.
+
+## Team projects
+
+With [team members](#team-members) on, the team's files can be grouped in **projects**: named
+groups of the team's own, which its members' apps show. A file of the team list is in one project
+or in none.
+
+- **Who does what.** Every member sees the projects and the project each file of the team list is
+  in. Members who may edit make projects, rename them, move the team's files from one to another
+  (or out of any) and put a new file straight into one; admins also remove a project, and its
+  files stay on the team list, in no project. The server key may do all of it (see
+  [Managing files and links](#managing-files-and-links)).
+- **Names.** A project's name is trimmed, without control characters, 1 to 64 characters, and
+  unique in the team, case aside. Renaming a project keeps its id. A team has at most 500
+  projects.
+- **From names.** Teams that named their files `PROJECT · NAME` (the part before ` · ` is the
+  project apps from before projects group them under) move them into real projects with
+  `figcraft-server projects from-names`: each team file in no project named that way goes into
+  project PROJECT (the one by that name, case aside, or a new one, spelled as the first such file
+  in name order spells it) and is renamed NAME. It prints each file it moved and each project it
+  made; `--dry-run` prints what it would do and changes nothing. A
+  file is moved first and renamed after, so one that couldn't be moved keeps its name; files
+  already in a project are left alone, so running it again changes nothing. Through a running
+  server it makes at most 60 changes a minute (the address's budget, see
+  [Resource limits](#resource-limits)), waiting when it needs more.
+- **What the server keeps.** `projects.json` in the data directory, written atomically: each
+  project's id (12 hex digits), name, when it was made and by whom (a member's id, or `operator`),
+  and the project of each file in one. A removed file drops out of it, and a removed project takes
+  its files' entries with it. A file the server key publishes into a project is a team file kept
+  as the `operator`'s. A `projects.json` that can't be read is reported at startup and left alone:
+  the projects can't be listed or changed until it is restored.
+- **Without members** the server keeps no projects: their requests are answered "projects need
+  team members (members = true)". Turning members off keeps `projects.json` for when they are
+  turned on again.
+- **Upgrade note.** An app older than projects groups the team's files by the part of their names
+  before ` · `, as before. A server older than projects can't read their requests and refuses the
+  connection ("that message couldn't be read").
+
+## Archived team files
+
+With [team members](#team-members) on, a file of the team list can be **archived**.
+
+- **Archived.** An archived file is kept and still opens with every key and link that opened it,
+  but the apps list it apart from the team's other files. Members who may edit archive a file of
+  the team list and bring it back. The server key: `figcraft-server files archive FILE on|off`.
+  Archiving ends nothing.
+- **What the server keeps.** `team-files.json` in the data directory, written atomically: when and
+  by whom (a member's id, or `operator`) each archived file was archived, by file id. A removed
+  file drops out of it. A `team-files.json` that can't be read, or whose records are incomplete (the
+  list missing, an entry that names no file or member), is reported at startup and left alone:
+  archived files can't be listed (members get no team list with its projects) or changed until it
+  is restored. Members' keys still open the team's files.
+- **Without members** the server keeps no archived files: the requests are answered "archived
+  files need team members (members = true)". Turning members off keeps `team-files.json` for when
+  they are turned on again.
+- **Upgrade note.** A server older than archived files can't read the requests and refuses the
+  connection ("that message couldn't be read"). A `team-files.json` written by an unreleased build
+  that also kept files private to one member opens as before when none is private any more; while
+  it still names a private file, the server doesn't start and says which, because this version
+  would open such a file to the whole team: take them out of `private` in it (first delete the
+  folders under `files/` of those that mustn't be the team's), then start it again.
+
 ## Embedding a file in another page
 
 A file shared online can be shown inside another site (a documentation tool, a wiki, a blog
@@ -426,9 +578,21 @@ port as everything else; no other service is involved.
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
 | `figcraft-server files add PATH [--name TEXT]` | Publish a `.figcraft` file as the operator (named after the file unless `--name` is given) and print its id with a new edit and view link: no key travels and no app is needed, so a script on the server's machine can put designs into its own server |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
+| `figcraft-server files archive FILE on\|off` | Archive a team file (it is kept and still opens, but the apps list it apart) or bring it back |
 | `figcraft-server links list FILE` | A file's links: id, access, created, expiry (`never` when it has none), label |
 | `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT] [--expires DAY\|TIME]` | A new link, printed once; with `--expires` it stops opening after that day (`2027-01-31`, UTC) or at that time (`2027-01-31T18:00:00Z`), and joining with it then says it expired |
 | `figcraft-server links revoke FILE LINK` | Revoke a link: it no longer joins, and whoever joined with it is disconnected |
+| `figcraft-server members [list]` | The [team's members](#team-members): id, name, access, admin, when they joined, whether they are connected now |
+| `figcraft-server members invite [--access edit\|comment\|view] [--admin] [--uses N] [--days N] [--label TEXT]` | An invitation (one person, to edit, no expiry, unless told otherwise), printed once: its code, its app link and, with `web_url`, its browser link |
+| `figcraft-server members invites` / `members revoke-invite ID` | The invitations that still work / stop one working (whoever joined with it stays a member) |
+| `figcraft-server members set ID [--access edit\|comment\|view] [--admin\|--no-admin]` | Change a member: their open connections end, and they join again with the new access |
+| `figcraft-server members rename ID NAME` / `members remove ID` | Rename a member / take them out of the team: their keys stop working and they are disconnected on every device |
+| `figcraft-server members device-link ID [--days N]` | A [link to one more device](#team-members) of a member (for one who lost theirs; it works once, for 7 days unless told, and takes the place of the link made for them before), printed once: its code, its app link (`…&device=1`) and, with `web_url`, its browser link |
+| `figcraft-server projects [list]` | The [team's projects](#team-projects): id, name, how many files are in each (and how many of those are archived) and when it was made; then how many files are in none |
+| `figcraft-server projects create NAME` / `projects rename ID NAME` | A new project (its id is printed) / a project's new name |
+| `figcraft-server projects remove ID` | Remove a project: its files stay on the team list, in no project |
+| `figcraft-server projects move FILE ID\|none` | Put a file of the team list in a project, or in none |
+| `figcraft-server projects from-names [--dry-run]` | Put each team file in no project named `PROJECT · NAME` into project PROJECT (made when missing), renamed NAME; prints what it did and skipped, or with `--dry-run` what it would do |
 | `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size, rating (average and count) and SHA-256 |
 | `figcraft-server plugins remove ID [--version V]` | Unpublish a version of a plugin, or every version |
 | `figcraft-server plugins clear-ratings ID` | Forget every rating of a plugin |
@@ -478,6 +642,8 @@ are errors):
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
 | `team_publish` | false | Everyone who reaches the server publishes without the key, straight to the team list, and those files never expire ([a workspace for the team](#a-workspace-for-the-team)); needs `team_files = "edit"`, refused with `open_publish` |
 | `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links and [embed codes](#embedding-a-file-in-another-page) point there |
+| `members` | false | The team list is for the [team's members](#team-members): each joins with an invitation and gets a key of their own; needs `team_files`, refused with `open_publish` (flag `--members`) |
+| `team_name` | (the server's address) | The team's name, as the members' apps show it; at most 64 characters (flag `--team-name`) |
 
 Each key can also come from the environment, as `FIGCRAFT_SERVER_` and the key in capitals
 (`public_url` is `FIGCRAFT_SERVER_PUBLIC_URL`, `max_file_mb` is `FIGCRAFT_SERVER_MAX_FILE_MB`):
@@ -512,6 +678,10 @@ behaves as before (blocked addresses, report rates and the limits on
 <data>/plugins/ratings.json    plugin ratings: by plugin, the stars of each rater (by its id's SHA-256)
 <data>/blocked.json            the addresses the operator blocked
 <data>/reports.json            the last 1,000 reports people sent about files
+<data>/members.json            the team's members and invitations (SHA-256 of their keys and
+                               codes, never the keys or codes)
+<data>/projects.json           the team's projects and the project each file is in
+<data>/team-files.json         the team's archived files: when and by whom each was archived
 ```
 
 A file published without the key also has, in its `meta.json`, the SHA-256 of its owner token,
@@ -653,13 +823,14 @@ What someone can do, by what they hold (the server is reached through TLS at the
 
 | Who | Can | Cannot |
 |---|---|---|
-| Anyone who reaches the server, with nothing | Ask about its hosting (open, operator, terms, limits); on an open server publish files within the limits per address and for everyone; list and download the plugin directory and rate its plugins (within the budget of changes per address); ask `/healthz`; try join codes, within the limits on wrong ones | Join, read or list any file; see links, reports or blocked addresses; use or learn the server key or anyone's token (none are ever sent back; a presented secret is hashed with SHA-256 and the two digests, always the same length, are compared without stopping at the first difference; hashing and the rest of the request still take time that depends on what was sent); publish plugins; spoof their address through `X-Forwarded-For` (believed only from `trusted_proxy`); get past a block |
+| Anyone who reaches the server, with nothing | Ask about its hosting (open, operator, terms, limits); on an open server publish files within the limits per address and for everyone; list and download the plugin directory and rate its plugins (within the budget of changes per address); ask `/healthz`; try join codes and invitation codes, within the limits on wrong ones | Join, read or list any file; see links, reports or blocked addresses; use or learn the server key or anyone's token (none are ever sent back; a presented secret is hashed with SHA-256 and the two digests, always the same length, are compared without stopping at the first difference; hashing and the rest of the request still take time that depends on what was sent); publish plugins; spoof their address through `X-Forwarded-For` (believed only from `trusted_proxy`); get past a block |
 | Someone with a **join code** | Exactly what its link gives (a view code: the view link's row; a comment code: the comment link's; an edit code: the edit link's), until the code or its link is gone | Get a code for any other link; learn anything from a wrong code but that it is wrong |
 | Someone with a file's **view link** | See that file and everyone's changes and presence in it; read its team library and usage; report it | Change it (the server refuses a viewer's edits); reach any other file; manage links |
 | Someone with a file's **comment link** | What a view link gives, and add, reply to, react to, resolve, move and remove that file's comment threads (anyone's: comments are signed with the name in Preferences, there are no accounts) | Change anything else in it (the server refuses a batch that touches more than comment threads); reach any other file; manage links |
 | Someone with a file's **edit link** | Change that file, within its size cap; publish its team library (on a public server only for files published with the key); report it | Reach any other file; grow it past `max_file_mb` or its publisher's share; list, make or revoke links; rename or remove it |
 | Whoever holds a file's **owner token** (published without the key) | List, make and revoke that file's links (disconnecting whoever joined with a revoked one, which is how the app stops sharing), ask for join codes for links whose token they hold, rename it on the server, remove it; ask whether it is still there, its name, link ids and expiry (asking doesn't count as opening it) | Touch any other file, even with its id; tell a file that doesn't exist from one they don't own; list files; read reports; block; anything of the plugin directory |
-| The **operator** (server key, or the machine) | Everything above for every file, reports, blocks, the plugin directory; read every file on disk | Recover a lost link or owner token (only hashes are kept) |
+| A **team member** (their key, with `members`) | Open the team list and join its files and use their team libraries with their own access, under their name in the team; see the members and who is connected; with edit access, put new files in the team and rename its files; as an admin, invite people (as admins too), change and remove members and remove the team's files; rename themself, use the team on more devices (a link to one more device, for themself) or leave | Reach a file that isn't on the list, or stay in one that leaves it (without one of its links); keep a connection open after they are changed or removed, or keep their invitations working after they stop being an admin; link a device to someone else, admins included; use the team on more than 10 devices; list, make or revoke links; read reports; block; change their own access unless they are an admin; remove or demote the last admin; take another member's name; learn anyone's key or an invitation's code (only hashes are kept) |
+| The **operator** (server key, or the machine) | Everything above for every file, reports, blocks, the plugin directory, the team's members and invitations; read every file on disk | Recover a lost link, owner token or member's key (only hashes are kept) |
 
 Limits that hold against everyone: message sizes by what a connection is for, file sizes as they
 grow, connections in all and per address and block, connection, message, publish and download rates
@@ -672,7 +843,9 @@ a link or removing a file cuts every connection that used it, library connection
 defended against: someone with many unrelated addresses (each gets its own limits; the global caps
 still hold, so they can fill the server up to them until you block them or the files expire), a
 link or owner token that leaks (revoke links with the owner token or `figcraft-server links
-revoke`; remove the file), and the operator reading files (no end-to-end encryption).
+revoke`; remove the file), a member's key or an invitation that leaks (remove the member or revoke
+the invitation: it stops working at once), and the operator reading files (no end-to-end
+encryption).
 
 ### Resource limits
 

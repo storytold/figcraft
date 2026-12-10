@@ -48,6 +48,7 @@ mod services;
 mod sound;
 mod start_shift;
 mod startup;
+mod team_keys;
 mod user_name;
 mod window_frame;
 #[cfg(target_os = "linux")]
@@ -75,6 +76,8 @@ mod settings_dir_tests;
 mod sound_tests;
 #[cfg(test)]
 mod startup_tests;
+#[cfg(test)]
+mod team_keys_tests;
 
 use std::sync::{Arc, Mutex};
 
@@ -478,6 +481,10 @@ fn main() -> eframe::Result {
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
     }
+    // The teams' keys are kept in the system's keychain (team_keys.rs): joining, leaving and a
+    // server refusing a key keep or forget them there.
+    session.live.keys = svc.take_team_keys();
+    let team_notice = svc.take_team_notice();
     // The project library, or on a first run with it the recent design files to start from. It is
     // in place before the files named on the command line open, so they join it.
     session.projects = svc.projects.take().unwrap_or_else(|| projects_store::seeded(&session.prefs.recent_files));
@@ -500,6 +507,9 @@ fn main() -> eframe::Result {
     // report or retry prompt just like File > Open.
     figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
     let mut fig = FigApp::new(session, Box::new(svc));
+    if let Some(notice) = team_notice {
+        fig.toast(notice);
+    }
     open_startup_files(&mut fig, &args.files);
     let session = &mut fig.session;
     let mut opened: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();

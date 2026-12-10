@@ -151,6 +151,14 @@ impl FigApp {
         }
     }
 
+    /// What waits for command `id` closed, but the command goes on (what it does on the server
+    /// can't be taken back): `then` gets its result instead.
+    pub fn rewait_background(&mut self, id: &str, then: Done) {
+        if let Some(w) = self.waiting.iter_mut().find(|(c, _)| c == id) {
+            w.1 = then;
+        }
+    }
+
     /// Stop waiting for command `id` (Cancel, or its window closed): its answer is dropped.
     pub fn cancel_background(&mut self, id: &str) {
         self.session.cancel_background(id);

@@ -29,9 +29,10 @@ impl Backend for Timed {
         self.at
     }
 
-    fn wake(&mut self) {
+    fn wake(&mut self) -> Vec<String> {
         self.at = None;
         let _ = self.woken.send(Instant::now());
+        Vec::new()
     }
 
     fn closing(&self) -> Closing {

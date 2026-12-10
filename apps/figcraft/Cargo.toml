@@ -25,6 +25,8 @@ craft-settings = { workspace = true }
 craft-atomic = { workspace = true }
 # Shared nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { workspace = true }
+# Team members' keys in the system's keychain, as suite accounts (RFC-0025; src/team_keys.rs).
+craft-suite-account = { workspace = true }
 # The control channel's token and the ArtCraft Launcher's agents switch (src/agents.rs).
 craft-control = { workspace = true }
 # The agents channel's requests (`AgentLink`), forwarded to FigCraft's control methods.

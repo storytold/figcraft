@@ -14,7 +14,10 @@ pub const FORBIDDEN_ENV_VARS: &[&str] = &["FIGCRAFT_CONFIG_DIR"];
 /// The portable marker FigCraft already uses (`craft_settings::Portable::DEFAULT`): a `portable`
 /// file beside the executable keeps settings in `config/` beside it.
 pub const PORTABLE_MARKERS: &[&str] = &["portable"];
-pub const FOLDER_ONLY_ENTRIES: &[&str] = &["Recovery", "Plugins", "Fonts", "logs"];
+pub const FOLDER_ONLY_ENTRIES: &[&str] = &["Recovery", "Plugins", "Fonts", "logs", ACCOUNTS];
+/// The folder in a Nightly's profile that keeps its list of suite accounts (its teams' accounts,
+/// `team_keys.rs`), where the stable app uses the suite's own folder.
+pub const ACCOUNTS: &str = "Accounts";
 /// The FigCraft executables a portable copy holds beside its marker.
 const PORTABLE_EXES: &[&str] = &["figcraft.exe", "figcraft", "FigCraft.app"];
 

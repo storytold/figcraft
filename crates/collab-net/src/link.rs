@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use figcraft_collab::code;
-use figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, LibraryReply, LibraryReq, PluginReply, PluginReq};
+use figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, LibraryReply, LibraryReq, Membership, PluginReply, PluginReq, TeamInfo};
 use figcraft_engine::live::{
     Bind, Event, HostInfo, HostOptions, HttpResponse, LiveLink, NO_SESSION, NetReply, NetRequest, PageInfo, Presence, PublishOptions, Published,
     Resume, Role, SessionId, SessionInfo, Shared, WayIn, WebPage,
@@ -257,7 +257,8 @@ impl LiveLink for NetLink {
         // Until the upload is done the invite names only the server.
         let cfg = self.guest_config(Invite { server: server.clone(), file: String::new(), token: String::new() }, None, &o.me);
         let inbox = self.sessions.inbox();
-        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share, expires: o.expires };
+        let member = o.member.map(|k| k.0);
+        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share, expires: o.expires, member, project: o.project };
         let guest = Guest::publish(job, cfg, inbox.clone()).map_err(|e| format!("can't start the connection: {e}"))?;
         self.started(session, Active::Guest(guest), inbox);
         Ok(())
@@ -291,6 +292,14 @@ impl LiveLink for NetLink {
         share(server, file, owner, revoke, create, expires, &self.limits)
     }
 
+    fn team(&mut self, server: &str, key: &str, req: Option<Admin>) -> Result<(TeamInfo, Option<AdminReply>), String> {
+        team(server, key, req, &self.limits)
+    }
+
+    fn redeem(&mut self, server: &str, code: &str, name: &str) -> Result<Membership, String> {
+        redeem(server, code, name, &self.limits)
+    }
+
     fn web(&mut self, url: &str) -> Result<WebPage, String> {
         crate::fetch::web(url)
     }
@@ -313,6 +322,8 @@ impl LiveLink for NetLink {
                 }
                 NetRequest::Web { url } => NetReply::Web(crate::fetch::web(&url)),
                 NetRequest::Http { url, method, headers, body } => NetReply::Http(crate::fetch::http(&url, &method, &headers, &body)),
+                NetRequest::Team { server, key, req } => NetReply::Team(team(&server, &key.0, req, &limits)),
+                NetRequest::Redeem { server, code, name } => NetReply::Redeem(redeem(&server, &code.0, &name, &limits)),
             };
             inbox.push(Event::Net { job, reply: Box::new(reply) });
         });
@@ -441,6 +452,20 @@ fn share(
     let key = requests::server_key(None, query);
     requests::key_over_tls(&endpoint, key.as_deref())?;
     manage::share(&endpoint, key.as_deref(), file, owner, revoke, create, expires, limits, CONNECT)
+}
+
+/// See [`LiveLink::team`]: one member connection to the team on `server` (an address without a
+/// query: a key in it is not the member's).
+fn team(server: &str, key: &str, req: Option<Admin>, limits: &NetLimits) -> Result<(TeamInfo, Option<AdminReply>), String> {
+    let (endpoint, _) = Endpoint::parse(server)?;
+    let (info, replies) = manage::team(&endpoint, key.trim(), req.into_iter().collect(), limits, CONNECT)?;
+    Ok((info, replies.into_iter().next()))
+}
+
+/// See [`LiveLink::redeem`].
+fn redeem(server: &str, code: &str, name: &str, limits: &NetLimits) -> Result<Membership, String> {
+    let (endpoint, _) = Endpoint::parse(server)?;
+    manage::redeem(&endpoint, code.trim(), name, limits, CONNECT)
 }
 
 /// One request to the plugin directory at `server` (its key in the address's query, if any).

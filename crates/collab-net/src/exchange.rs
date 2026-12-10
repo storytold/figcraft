@@ -7,16 +7,17 @@
 //! Publishing ([`publish`]) uploads the document, makes the links and codes others join with when
 //! it shares, then joins the new file with its edit link; [`background`] sends the hosting and
 //! sharing requests the engine sends in the background (asking a server about its hosting,
-//! starting and stopping a share) and those about team libraries and plugin directories;
-//! [`libraries`] the checks of a file's team libraries.
+//! starting and stopping a share), those about team libraries and plugin directories, and a team
+//! member's requests (and joining a team with an invitation); [`libraries`] the checks of a file's
+//! team libraries.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use figcraft_collab::message::{
-    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReads,
-    PluginReply, PluginReq, ServerMsg,
+    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, Membership, OpenHosting, OpenLibrary, OpenPlugins, OpenTeam,
+    PROTOCOL, PluginReads, PluginReply, PluginReq, Redeem, ServerMsg, TeamInfo,
 };
 use figcraft_engine::live::{Event, NetReply, NetRequest, Shared, Status};
 
@@ -49,6 +50,10 @@ pub(crate) struct Answers {
     pub(crate) plugins: Option<PluginReply>,
     /// The server's answer about a file of its team list: the file and its link's token.
     pub(crate) team: Option<(String, String)>,
+    /// Who the member is in the team (a member connection's first answer).
+    pub(crate) member: Option<TeamInfo>,
+    /// The new membership an invitation's code gave.
+    pub(crate) joined: Option<Membership>,
 }
 
 /// What follows an exchange's answers (or why it failed).
@@ -91,6 +96,18 @@ impl Exchange {
         Self::opened(invite.server.clone(), crate::join::ask(invite, &Lookup::Team), VecDeque::new())
     }
 
+    /// Ask the team on `server` `requests` as the member with `key`.
+    pub(crate) fn member(server: Endpoint, key: &str, requests: Vec<Admin>) -> Self {
+        let open = OpenTeam { protocol: PROTOCOL, client_version: message::client_version(), key: key.to_string() };
+        Self::opened(server, ClientMsg::OpenTeam(open), requests.into_iter().map(ClientMsg::Admin).collect())
+    }
+
+    /// Join the team on `server` with an invitation's `code`, going by `name`.
+    pub(crate) fn redeem(server: Endpoint, code: &str, name: &str) -> Self {
+        let ask = Redeem { protocol: PROTOCOL, client_version: message::client_version(), code: code.to_string(), name: name.to_string() };
+        Self::opened(server, ClientMsg::Redeem(ask), VecDeque::new())
+    }
+
     /// Ask the plugin directory of `server` one thing, with its `key` (empty: only browsing).
     pub(crate) fn plugins(server: Endpoint, key: String, req: PluginReq) -> Self {
         let open = OpenPlugins { protocol: PROTOCOL, key, client_version: message::client_version() };
@@ -121,6 +138,7 @@ impl Exchange {
         match self.open {
             ClientMsg::OpenHosting(_) if !self.ready => requests::hosting_error(&self.server, e),
             ClientMsg::OpenPlugins(_) if !self.ready => requests::directory_error(&self.server, e),
+            ClientMsg::OpenTeam(_) | ClientMsg::Redeem(_) if !self.ready => requests::team_error(&self.server, e),
             _ => e,
         }
     }
@@ -148,6 +166,14 @@ impl Exchange {
             ServerMsg::Resolved { file, token } if !self.ready && matches!(self.open, ClientMsg::ResolveTeam(_)) => {
                 self.ready = true;
                 self.answers.team = Some((file, token));
+            }
+            ServerMsg::TeamReady(info) if !self.ready && matches!(self.open, ClientMsg::OpenTeam(_)) => {
+                self.ready = true;
+                self.answers.member = Some(*info);
+            }
+            ServerMsg::Joined(m) if !self.ready && matches!(self.open, ClientMsg::Redeem(_)) => {
+                self.ready = true;
+                self.answers.joined = Some(*m);
             }
             ServerMsg::Plugins(r) if self.asked => self.answers.plugins = Some(r.plain()),
             ServerMsg::Plugins(r) if !self.ready => match r.lists() {
@@ -179,7 +205,22 @@ fn not_published(e: &str) -> Next {
 /// Publish `job` (see the module docs): [`Event::Hosting`] (published without the key),
 /// [`Event::Published`] and, to share, [`Event::Shared`], then the join.
 pub(crate) fn publish(job: Publish) -> Next {
-    let Publish { server, key, name, doc, share, expires } = job;
+    let Publish { server, key, name, doc, share, expires, member, project } = job;
+    // A team member's: on a member connection (into the project, if any), then joined with the key.
+    if let Some(key) = member {
+        let upload = match requests::member_upload(&name, &doc, project.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return not_published(&e),
+        };
+        let ex = Exchange::member(server.clone(), &key, vec![upload]);
+        return Next::Ask(
+            Box::new(ex),
+            Box::new(move |answers| match answers.and_then(|a| requests::member_uploaded(&server, a.replies.into_iter().next(), &key)) {
+                Ok((invite, published)) => Next::Done(vec![Event::Published(published)], Some(invite)),
+                Err(e) => not_published(&e),
+            }),
+        );
+    }
     let upload = match requests::upload(&name, &doc) {
         Ok(r) => r,
         Err(e) => return not_published(&e),
@@ -369,6 +410,26 @@ pub(crate) fn background(job: u64, req: NetRequest) -> Option<Next> {
                     Box::new(move |a| answer(NetReply::Plugins(a.and_then(|a| a.plugins.ok_or_else(|| "the server didn't answer".to_string()))))),
                 )
             }
+        },
+        NetRequest::Team { server, key, req } => match Endpoint::parse(&server) {
+            Err(e) => answer(NetReply::Team(Err(e))),
+            Ok((server, _)) => Next::Ask(
+                Box::new(Exchange::member(server, key.0.trim(), req.into_iter().collect())),
+                Box::new(move |a| {
+                    let r = a.and_then(|a| {
+                        let info = a.member.ok_or_else(|| "the server didn't say who you are in the team".to_string())?;
+                        Ok((info, a.replies.into_iter().next()))
+                    });
+                    answer(NetReply::Team(r))
+                }),
+            ),
+        },
+        NetRequest::Redeem { server, code, name } => match Endpoint::parse(&server) {
+            Err(e) => answer(NetReply::Redeem(Err(e))),
+            Ok((server, _)) => Next::Ask(
+                Box::new(Exchange::redeem(server, code.0.trim(), &name)),
+                Box::new(move |a| answer(NetReply::Redeem(a.and_then(|a| a.joined.ok_or_else(|| "the server didn't answer".to_string()))))),
+            ),
         },
         NetRequest::Upload(_) | NetRequest::Web { .. } | NetRequest::Http { .. } => return None,
     })

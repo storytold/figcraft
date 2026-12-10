@@ -79,6 +79,8 @@ mod links_tests;
 #[cfg(test)]
 mod loopback_tests;
 #[cfg(test)]
+mod members_tests;
+#[cfg(test)]
 mod rename_tests;
 #[cfg(test)]
 mod session_tests;

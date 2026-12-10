@@ -7,6 +7,18 @@ pub struct Admission {
     /// The link's id, when the backend has several per file (revoking it disconnects whoever
     /// joined with it).
     pub link: Option<String>,
+    /// The team member whose key the hello gave instead of a link's token: they are shown by their
+    /// name in the team, whatever the hello says, and changing or removing them ends the session.
+    pub member: Option<Member>,
+}
+
+/// A member of a server's team, as a connection of theirs is known by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// Their id in the team (never their key).
+    pub id: String,
+    /// The name everyone sees.
+    pub name: String,
 }
 
 /// The address limits and blocks count a client by: its IPv4 address (an IPv4-mapped IPv6 address

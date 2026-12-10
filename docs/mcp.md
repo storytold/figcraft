@@ -2524,6 +2524,131 @@ only: a host stops hosting it, a guest leaves it.
   Preferences checkbox. Starting the app with an invite link (`figcraft "figcraft://join?…"`)
   joins that session.
 
+### Teams on a server
+
+A `figcraft-server` whose operator keeps team members ([`server.md`](server.md)) gives each person
+a key of their own. The session joins with an invitation and keeps the key (`kept` in `team.list`
+and `team.join` says where):
+
+- The desktop app (and an agent attached to it) keeps it in the system's keychain (`keychain`):
+  each team is one Craft suite account ([RFC-0025](https://github.com/storytold/craft-contrib/blob/main/rfcs/0025-suite-accounts-and-tokens.md),
+  `craft-suite-account`), shown as "<your name> in <team>" under the server's web address
+  (`wss://host/` as `https://host`, `ws://127.0.0.1:47900/` as `http://127.0.0.1:47900`), with
+  your member id as its user. The preferences file keeps the team (its server, the team's name,
+  your member id, name and access) and the account's handle (`account`), never the key. Joining
+  doesn't take the place of the account the suite has signed in, when it has one. Leaving, a device
+  link's membership taking the place of this computer's, and the server saying the key isn't a
+  member's take the key out of the keychain. Keys an older version kept in the preferences move
+  into the keychain at the first start that can write it, and leave the file at once; until then
+  (no keychain, a locked one) they stay where they were, working, and the log says so. A team whose
+  key can't be read at start (a locked keychain) isn't opened that run and comes back at a later
+  one; one whose key is gone from the keychain is dropped, and the window says to join again. Going
+  back to a version from before the keychain drops the teams (it finds no keys): join them again
+  there.
+- Where the keychain can't keep a key (no Secret Service on a Linux computer, a locked keychain, a
+  plain `ws://` server other than this computer, which the suite keeps no keys for), the team works
+  for this run only (`thisRun`; `team.join`'s `notKept` says why, and the window says so once): it
+  isn't written anywhere, so join again after a restart.
+- The browser keeps its teams with the page's storage, keys included (`preferences`): a browser has
+  no keychain, and RFC-0025 §6 leaves web builds out.
+- A headless session keeps them while it runs.
+
+**No result carries the key**: the commands name a team by its server address (`team`, as
+`team.list` gives it), and the files of a team open with the key without it ever being shown.
+Every command that asks the server opens a member connection of its own; a server that can't be
+reached, or that no longer knows the key (the member was taken out), says so in the error or in
+`team.files`' `state` and `reason`. Over plain `ws://` the desktop app opens a member connection
+(and redeems an invitation, whose answer is a key) only to a server on this computer or the local
+network, by the address it connected to: a server on the internet needs `wss://`. This covers the
+member connections of the `team.*` commands and invitations only: opening a team file joins its
+live session the way `collab.join` does, at the team's address, without that check.
+
+- `team.join {link, name?}` joins the team an invitation link names
+  (`figcraft://team?server=…&invite=<code>`, with `&cert=…` for a server with a certificate of its
+  own, or the browser's `<web>#team=<link>`) as `name` (1 to 64 characters; default: your name in
+  Preferences) → the team as `team.list` gives it, with `device` and `notKept` (why the key is
+  kept for this run only, or null). One membership per server; a wrong,
+  used-up or expired invitation, or a name someone in the team goes by, is the server's refusal. A
+  device link (the same link ending in `&device=1`, from `team.linkDevice`) adds this session to
+  the member it was made for: no `name` is asked or sent, they keep their name and access
+  (`device: true`), and it takes the place of a membership this session had on that server.
+- `team.list {}` → `{teams: [{team, host, name, member, me, access, admin, web, joined, files,
+  problem, removed, kept: keychain | preferences | thisRun}], max}`: the teams this session is a
+  member of, as last heard (no network). `removed`: the server said your key isn't a member's (and
+  the keychain no longer holds it).
+- `team.files {team}` → `{team, name, access, admin, web, state: listed | offline, reason, removed,
+  files: [{file, name, project, projectName, title, updated, people, access, archived, link,
+  webLink}], projects: [{id, name, created, files, archived}]}`: the team's files, most recently
+  changed first, each with the id and name of the project it is in (null: in no project), and the
+  team's projects by name (`files` counts those in its row, `archived` its archived ones).
+  `archived` files are listed too: they are
+  kept and still open, but the window keeps them out of the project rows, under the team's
+  Archive. `link` is the file's team link (`figcraft://join?…&team=1`, no secret: every member
+  opens it with their own key) and `webLink` the same in the server's browser build. A server
+  older than projects can't read the request: the session then lists the team as before (once a
+  run, it remembers), with `projects: null`, `project` null and `projectName` the part of the
+  file's name before " · " (`title` the rest); it keeps no archived files.
+- `team.open {team, file}` → `{session, status: "connecting", document, alreadyOpen, file, team}`:
+  joins the file with the member's key (poll `collab.peers` until `"live"`; its `link` is the team
+  link). `collab.join {link}` with a team link of a server this session is a member of does the
+  same.
+- `team.new {team, board?, project?}` → `{session, status: "connecting", document,
+  alreadyOpen: false, file, team, name, board, project, projectName}`: a new empty design
+  file (`board: true`: a board) named "Untitled" ("Untitled board"), opened in front at once and
+  put in the team, in the project `project` (an id from `team.projects`; omitted or null: in no
+  project). Nothing to fill in first; `file` is null until the file is on the server (then
+  `collab.peers` gives its link). Needs edit access.
+- `team.publish {team, name?, board?, project?}` puts the open file in the team (`board: true` /
+  `false`: a new empty board / design file first, named `name`), in `project` (or in none):
+  uploaded on a member connection, on the team list for every member at once, and this tab syncs
+  through the server as the team's file. Needs edit access. Returns the session as `collab.peers`
+  does.
+- `team.renameFile {team, file, name}` renames a file of the team on its server (its name on the
+  team's page; edit access). The window sends it when you rename a team file you have open (the
+  name in the left panel's header); without the window, `file.rename` renames the document only.
+- Projects, on a server that keeps them: `team.projects {team}` → `{team, projects: [{id, name,
+  created, files, archived}], noProject, max}` (asked anew; `files` and `noProject` count the files
+  in a project's row and in none, `archived` a project's archived files),
+  `team.createProject {team, name}` (1 to 64 characters, unique in the team ignoring case) →
+  `{team, id, name, created, files}`, `team.renameProject {team, id, name}`, `team.moveFile {team,
+  file, project}` (`project` an id, or null for none; it must be given) and, for the team's admins,
+  `team.removeProject {team, id}` → `{removed, files}` (its files stay in the team, in no
+  project; `files` counts those the last listing here had in it). A project the last listing
+  doesn't have is asked for before it is refused. A server older than projects answers them with
+  an error that says so.
+- `team.setArchived {team, file, archived}` → `{team, file, archived}` archives a file (it leaves
+  the project rows but is kept and still opens) or restores it; edit access. A server older than
+  archived files answers with an error that says so.
+- `team.members {team}` → `{team, me, admin, members: [{id, name, role, access, admin, joined,
+  online, me}], max}`. `role` is `admin` (edits too, invites people and changes members), `edit`,
+  `comment` or `view`; one member on several devices is listed once.
+- `team.invite {team, access, admin?, label?, maxUses?, days?}` → `{id, link, web, access, admin,
+  label, uses, maxUses, expires, created}`: a new invitation (by default for one person,
+  `maxUses` 1, 0 being any number; `days` 0, the default: it never stops). `link` carries the invitation's code, shown this
+  once: hand it only to the people invited; `web` is the same for the browser, when the team has a
+  browser build. Team admins only, like `team.invites {team}` (the invitations that still work,
+  without codes), `team.revokeInvite {team, id}`, `team.setMember {team, id, access, admin?}`
+  (their open files close and they join again with the new access) and `team.removeMember {team,
+  id}` (their key stops working).
+- `team.setRole {team, id, role}` (`admin`, `edit`, `comment` or `view`) → `{id, role, access,
+  admin}` is `team.setMember` by one choice, for the team's admins; its server keeps at least one
+  admin.
+- `team.linkDevice {team, days?}` → `{id, link, web, member, name, you, expires}`: a link that
+  signs one more computer or browser in as yourself, with your name and access (`member`, `name`
+  and `you` say so). It works once, for `days` (1 to 30; default 7, as the server decides), and
+  takes the place of the device link made for you before; `link` ends in `&device=1` and carries a
+  code shown this once, `web` is the same for the browser. Until it is used it shows among the
+  team's invitations (as "Another device for <name>"); removing you from the team ends every
+  device's key. It is only ever for yourself, admins included: whoever opens a device link is
+  signed in as its member, so a link for someone who lost their device is made by the server's
+  operator (`figcraft-server members device-link`).
+- `team.rename {team, id?, name}` renames yourself (no `id`), or anyone for a team admin.
+- `team.leave {team, forget?}` → `{left, team, onServer, keyRemains}` takes you out of the team on
+  its server, then forgets the team and its key here (out of the keychain too; `keyRemains` says why
+  it couldn't be, or is null); a key the server no longer knows is forgotten as well, and
+  `forget: true` drops a team whose server can't be reached (`onServer: true`: it couldn't be
+  told). The team's files open here stop syncing with its key; their copies stay open.
+
 ### Plugins
 
 Sandboxed WebAssembly plugins act through the same commands (see [`plugins.md`](plugins.md) for the

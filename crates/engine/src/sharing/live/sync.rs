@@ -419,7 +419,7 @@ impl Session {
         l.doc_uid.and_then(|u| self.docs.iter().position(|d| d.uid == u))
     }
 
-    pub(super) fn summary(&self, l: &Live) -> Value {
+    pub(crate) fn summary(&self, l: &Live) -> Value {
         let info = l.info.as_ref();
         let reason = |l: &Live| match &l.status {
             Status::Failed { reason } => Some(reason.clone()),

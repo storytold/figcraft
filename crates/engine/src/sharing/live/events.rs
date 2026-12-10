@@ -203,7 +203,15 @@ impl Session {
         let open = self.docs.iter().find(|d| Some(d.uid) == live.doc_uid).map(|d| d.doc.name.as_str());
         let behind = open.or(live.file_name()).filter(|_| live.tab != front).map(|n| format!(" {n}")).unwrap_or_default();
         match e {
-            Event::Status(Status::Failed { reason }) => self.live_fail(id, reason),
+            Event::Status(Status::Failed { reason }) => {
+                // A team's file closed on a member taken out of the team: the team says so too.
+                if let Some(m) = live.member.clone()
+                    && crate::members::removed_by(&reason)
+                {
+                    self.team_removed(&m.server, &m.member);
+                }
+                self.live_fail(id, reason);
+            }
             Event::Status(Status::Off) => {
                 self.live.end(id);
             }
@@ -260,10 +268,16 @@ impl Session {
                 }
                 self.message = Some(text);
             }
-            Event::Published(p) => {
+            Event::Published(mut p) => {
                 // Shared with a code: the popover shows it, nothing more to say.
                 if live.share.is_none() {
                     self.message = Some(format!("Published {} to the server", p.name));
+                }
+                // A file put in a team is the team's: no owner token of yours, and its team link.
+                if let Some(m) = live.member.as_mut() {
+                    p.owner = None;
+                    m.set_file(&p.file);
+                    self.message = Some(format!("Put {} in the team", p.name));
                 }
                 let server = live.server.clone();
                 live.published = Some(p.clone());

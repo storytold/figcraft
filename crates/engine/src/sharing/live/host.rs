@@ -98,10 +98,53 @@ fn start_publish(s: &mut Session, cmd: &str, server: &str, p: &Value, share: boo
     check_sharable(cmd, &doc)?;
     let name = string(p, "name").map(|n| n.trim().chars().filter(|c| !c.is_control()).take(256).collect::<String>()).filter(|n| !n.is_empty());
     let me = display_name(&s.prefs);
-    let opts = PublishOptions { server: server.trim().to_string(), key, name: name.unwrap_or_else(|| doc.name.clone()), me, doc, share, expires };
+    let opts = PublishOptions {
+        server: server.trim().to_string(),
+        key,
+        name: name.unwrap_or_else(|| doc.name.clone()),
+        me,
+        doc,
+        share,
+        expires,
+        member: None,
+        project: None,
+    };
     let (id, ()) = s.live.start(cmd, Some(server), |l, id| l.publish(id, opts).map_err(|e| bad(cmd, e)))?;
     // This tab becomes the server file's synced document once it is there.
     s.live.open(Live { id, status: Status::Connecting, doc_uid: Some(uid), tab: Some(uid), server: server.trim().to_string(), ..Live::default() });
+    Ok(id)
+}
+
+/// Start putting the open file in the team on `server` for command `cmd`, as the member with
+/// `key`, named `name`, in the team's project `project` (`None`: in none): it is uploaded on a
+/// member connection, then this tab syncs through the server as a file of the team
+/// ([`Live::member`]). The new session.
+pub(crate) fn start_member_publish(
+    s: &mut Session,
+    cmd: &str,
+    server: &str,
+    key: &str,
+    name: Option<String>,
+    project: Option<String>,
+) -> Result<SessionId> {
+    let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
+    check_sharable(cmd, &doc)?;
+    let me = display_name(&s.prefs);
+    let member = Some(super::Secret(key.to_string()));
+    let opts = PublishOptions {
+        server: server.to_string(),
+        key: None,
+        name: name.unwrap_or_else(|| doc.name.clone()),
+        me,
+        doc,
+        share: false,
+        expires: None,
+        member,
+        project,
+    };
+    let (id, ()) = s.live.start(cmd, Some(server), |l, id| l.publish(id, opts).map_err(|e| bad(cmd, e)))?;
+    let member = Some(super::MemberFile::new(server, "", &s.member_with(key)));
+    s.live.open(Live { id, status: Status::Connecting, doc_uid: Some(uid), tab: Some(uid), server: server.to_string(), member, ..Live::default() });
     Ok(id)
 }
 

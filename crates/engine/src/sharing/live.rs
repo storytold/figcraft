@@ -46,7 +46,9 @@ use std::sync::Arc;
 use figcraft_collab::Client;
 use figcraft_collab::code::{self, Code};
 pub use figcraft_collab::message::Signal;
-use figcraft_collab::message::{Admin, AdminReply, ClientMsg, EditingText, LibraryReply, LibraryReq, PluginReply, PluginReq, ServerMsg};
+use figcraft_collab::message::{
+    Admin, AdminReply, ClientMsg, EditingText, LibraryReply, LibraryReq, Membership, PluginReply, PluginReq, ServerMsg, TeamInfo,
+};
 
 pub use figcraft_collab::message::{Access, HostInfo, Resume, utc_date};
 use figcraft_doc::{Document, NodeId};
@@ -72,15 +74,17 @@ mod sync;
 mod types;
 
 pub use high_five::{HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hand, Hands, WAVE_NEAR, Wave};
+pub(crate) use host::start_member_publish;
 use host::unavailable;
 pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
 pub(crate) use join::start_join;
+pub(crate) use join::start_member_join;
 pub use join::{can_remove_people, specs};
 pub use types::{
     Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
-    NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
-    SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
+    NO_SESSION, NO_TEAMS, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, Secret, SessionId,
+    SessionInfo, Share, Shared, SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
 /// The view a follow last applied, and the canvas size it was fitted to: any other view means the
@@ -93,6 +97,46 @@ struct FollowedView {
     zoom: f64,
     vw: f64,
     vh: f64,
+}
+
+/// A file of a team you are a member of, joined (or published there) with your key
+/// ([`crate::members`]): the team's server and the file (empty until a file being published is
+/// there). What the session shows and hands out is the file's team link, never the link it joined
+/// with, which carries the key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberFile {
+    pub server: String,
+    pub file: String,
+    /// The file's team link (`figcraft://join?…&team=1`; empty without a file).
+    link: String,
+    /// The member it was opened as (their id in the team): what the server says about this
+    /// session is about that membership, not one a device link put in its place since.
+    pub(crate) member: String,
+}
+
+impl MemberFile {
+    /// `file` on `server`, opened as `member`.
+    pub(crate) fn new(server: &str, file: &str, member: &str) -> Self {
+        let mut m = MemberFile { server: crate::team::kept_server(server), member: member.to_string(), ..MemberFile::default() };
+        m.set_file(file);
+        m
+    }
+
+    /// The file is `file` (a publish's file, once it is there).
+    pub(crate) fn set_file(&mut self, file: &str) {
+        self.file = file.to_string();
+        self.link = if file.is_empty() { String::new() } else { crate::team::team_link(&self.server, file) };
+    }
+
+    /// The file's team link: no secret in it (empty until there is a file).
+    pub fn link(&self) -> &str {
+        &self.link
+    }
+
+    /// This is `file` on `server`.
+    pub fn is(&self, server: &str, file: &str) -> bool {
+        self.file == file && crate::online::same_server(&self.server, server)
+    }
 }
 
 /// One live session (see the module docs): a document's, or a join on its way to its own tab.
@@ -180,6 +224,8 @@ pub struct Live {
     publish_failed: bool,
     /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
     open_on: Option<NodeId>,
+    /// A file of a team you are a member of, joined or published with your key.
+    pub member: Option<MemberFile>,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -204,6 +250,10 @@ impl Live {
     /// and URL are the edit way in, and a view-only share must not hand them out. Otherwise the
     /// session's own (online, the owner's: `share` has the links for others).
     pub fn invite(&self) -> (Option<&str>, Option<&str>) {
+        // A team member's file: its team link, never the link joined with (it carries the key).
+        if let Some(m) = &self.member {
+            return (Some(m.link()).filter(|l| !l.is_empty()), None);
+        }
         let info = self.info.as_ref();
         match &self.share {
             Some(sh) if sh.via == Via::Local => info.and_then(|i| i.way_in(sh.access)).unzip(),
@@ -250,6 +300,7 @@ impl Live {
             share: self.share.take(),
             stranded: Some(held),
             confirmed_at: self.confirmed_at,
+            member: self.member.take(),
             ..Live::default()
         };
     }
@@ -354,6 +405,10 @@ pub struct Lives {
     /// Registers the app as the opener of `figcraft://` invite links (the desktop app on Windows
     /// installs one; see [`crate::invite_links`]).
     pub links: Option<Box<dyn crate::invite_links::LinkRegistrar>>,
+    /// Keeps the keys of the teams you are a member of apart from the preferences: the desktop app
+    /// installs the system's keychain ([`crate::members::KeyStore`]). None (the browser, a session
+    /// without a window): they are kept with the preferences.
+    pub keys: Option<Box<dyn crate::members::KeyStore>>,
     /// The recorded online files or your team libraries changed since the app last saved the
     /// preferences (it saves them at once: a crash must not lose an owner token).
     pub unsaved: bool,
@@ -362,6 +417,9 @@ pub struct Lives {
     /// The team list of the server in Preferences, as it answered at the last `collab.files
     /// {refresh}` ([`crate::team`]).
     pub team: Option<crate::team::Team>,
+    /// What the teams you are a member of said at their last requests, by server
+    /// ([`crate::members`]; this run only).
+    pub teams: BTreeMap<String, crate::members::TeamNow>,
     /// Recovery copies of your online files waiting for their file to arrive from its server
     /// (`collab.recoverFile`).
     pub(crate) recovering: Vec<crate::online::Recovering>,
@@ -450,8 +508,8 @@ impl Lives {
         let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
         if let Some(roots) = crate::file_access::current() {
             let allowed = target.is_some_and(|t| match cmd {
-                "collab.join" | "collab.reconnect" => link.automation_join_allowed(t, roots.allowed_servers()),
-                "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
+                "collab.join" | "collab.reconnect" | "team.open" => link.automation_join_allowed(t, roots.allowed_servers()),
+                "collab.publish" | "collab.share" | "team.publish" | "team.new" => link.automation_server_allowed(t, roots.allowed_servers()),
                 _ => false,
             });
             if !allowed {

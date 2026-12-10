@@ -236,7 +236,19 @@ fn utc_parts(days: i64, sod: u32, nanos: u32) -> (i64, chrono::NaiveDateTime) {
 /// `secs` since 1970 as a date in UTC: "Mar 4, 2026". Years past chrono's own range (262143) keep
 /// converting: the instant is moved into range by whole 400-year cycles and the real year restored,
 /// so every `u64` reads as the date the old hand-rolled conversion produced.
-fn date(secs: u64) -> String {
+pub(crate) fn date(secs: u64) -> String {
+    let (month, day, year) = month_day_year(secs);
+    trf("{month} {day}, {year}", &[("month", &month), ("day", &day), ("year", &year)])
+}
+
+/// `secs` since 1970 as a day of the year in UTC, without the year: "Dec 17".
+pub(crate) fn short_date(secs: u64) -> String {
+    let (month, day, _) = month_day_year(secs);
+    trf("{month} {day}", &[("month", &month), ("day", &day)])
+}
+
+/// The month's short name, the day and the year of `secs` since 1970, in UTC.
+fn month_day_year(secs: u64) -> (&'static str, i64, i64) {
     // The day count of any `u64` seconds fits in `i64` (`u64::MAX / 86_400` ≈ 2.1e14), so the
     // conversion is always exact (no epoch fallback). Splitting with `u64` arithmetic (as the old
     // code did) avoids the `i64` seconds overflow near `u64::MAX`.
@@ -244,7 +256,7 @@ fn date(secs: u64) -> String {
     let (year, dt) = utc_parts(days, sod, 0);
     let (month, day) = (i64::from(dt.month()), i64::from(dt.day()));
     let name = usize::try_from(month - 1).ok().and_then(|m| MONTHS.get(m)).map_or("", |m| tr(m));
-    trf("{month} {day}, {year}", &[("month", &name), ("day", &day), ("year", &year)])
+    (name, day, year)
 }
 
 /// What a file on disk says about itself.

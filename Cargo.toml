@@ -80,6 +80,9 @@ craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "31eba
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
 # Nightly profile isolation, launch protocol, and security fence (craft-libs).
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
+# The suite's accounts (RFC-0025, craft-libs): team members' keys in the system's keychain, the
+# account list in the suite folder. Desktop only: a browser has no keychain.
+craft-suite-account = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
 
 # Penpot export container only; JSON values cross this boundary, not shared model types.
 craft-penpot = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }

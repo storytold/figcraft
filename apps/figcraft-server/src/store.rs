@@ -18,6 +18,10 @@
 //! <data>/plugins/                the plugin directory (see `directory`)
 //! <data>/blocked.json            addresses the operator blocked
 //! <data>/reports.json            reports people sent about files
+//! <data>/members.json            the team's members and invitations (see `members`)
+//! <data>/projects.json           the team's projects and the project each file is in (see
+//!                                `projects`)
+//! <data>/team-files.json         the team's archived files (see `archive`)
 //! ```
 //!
 //! A server open to the public ([`HostingConfig::open`]) also keeps files anyone published
@@ -54,11 +58,14 @@ use crate::codes::{self, Sealed};
 use crate::directory::{Directory, DirectoryConfig};
 use crate::disk::{self, ACTIONS, ASSET_ACTIONS, LIBRARY, LINKS, LOG, LOG_HEADER, META, SNAPSHOT, USAGE};
 
+pub(crate) mod archive;
 mod backend;
 mod files;
 mod journal;
 mod library;
 mod links;
+pub(crate) mod members;
+pub(crate) mod projects;
 pub(crate) mod team;
 
 pub use library::library_name;
@@ -159,6 +166,11 @@ pub struct HostingConfig {
     pub team_publish: bool,
     /// Where the browser build is served (`web_url`; empty: not said).
     pub web: String,
+    /// The team list is for the team's members (`members`): each joins with an invitation and a
+    /// key of their own (see `members`).
+    pub members: bool,
+    /// The team's name, as its members are told (`team_name`; the server's address when unset).
+    pub team_name: String,
 }
 
 impl Default for HostingConfig {
@@ -176,6 +188,8 @@ impl Default for HostingConfig {
             team: None,
             team_publish: false,
             web: String::new(),
+            members: false,
+            team_name: String::new(),
         }
     }
 }
@@ -199,9 +213,14 @@ struct Meta {
     /// When someone last opened it (seconds since 1970).
     #[serde(default)]
     opened: u64,
-    /// Published without the key for the team list (`team_publish`): on the list while it is kept.
+    /// Published without the key for the team list (`team_publish`), or by a team member: on the
+    /// list while it is kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     team: bool,
+    /// Published by this team member (an id, or `operator`: the server key put it in the team):
+    /// its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member: Option<String>,
 }
 
 impl Meta {
@@ -404,6 +423,12 @@ pub struct Store {
     codes: HashMap<String, BTreeSet<String>>,
     /// When idle files are looked for next (seconds since 1970).
     next_sweep: u64,
+    /// Up to when the team list was last looked at for files whose sharing expired (seconds
+    /// since 1970): the ones that left it later end their members' connections.
+    listing_checked: u64,
+    /// When the next link that keeps a file on the team list expires after `listing_checked`
+    /// (seconds since 1970), with members; see [`find_listing_expiry`](Self::find_listing_expiry).
+    listing_next: Option<u64>,
     /// Compactions so far (tests count them).
     compactions: u64,
     /// Open files closed by a compaction cut short (their snapshot replaced, their log not):
@@ -411,6 +436,15 @@ pub struct Store {
     cut_short: Vec<String>,
     /// The free space last seen on the data directory's disk, and when.
     free: Option<(Instant, Option<u64>)>,
+    /// The team's members and invitations, or why `members.json` couldn't be read (then nobody
+    /// joins or changes the team, and nothing is written over it).
+    roster: Result<members::Roster, String>,
+    /// The team's projects, or why `projects.json` couldn't be read (then nobody changes them,
+    /// and nothing is written over it).
+    projects: Result<projects::Projects, String>,
+    /// The team's archived files, or why `team-files.json` couldn't be read (then nobody archives
+    /// files or brings them back, and nothing is written over it).
+    team_files: Result<archive::TeamFiles, String>,
     _lock: File,
 }
 
@@ -537,9 +571,10 @@ impl Store {
     /// `None` when someone else holds the directory.
     pub fn try_open(root: &Path, cfg: StoreConfig) -> Result<Option<Store>, String> {
         let Some(lock) = lock(root)? else { return Ok(None) };
-        for name in [KEY, BLOCKED, REPORTS] {
+        for name in [KEY, BLOCKED, REPORTS, members::MEMBERS, projects::PROJECTS, archive::TEAM_FILES] {
             let _ = fs::remove_file(disk::temp_of(&root.join(name)));
         }
+        archive::no_private_files(root)?;
         let key = load_key(root)?;
         let dir = root.join(FILES);
         fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
@@ -562,15 +597,33 @@ impl Store {
             gone_codes: VecDeque::new(),
             codes: HashMap::new(),
             next_sweep: 0,
+            listing_checked: now(),
+            listing_next: None,
             compactions: 0,
             cut_short: Vec::new(),
             free: None,
+            roster: members::load(root),
+            projects: projects::load(root),
+            team_files: archive::load(root),
             _lock: lock,
         };
         for problem in startup_problems {
             store.note(problem);
         }
+        if let Err(e) = &store.roster {
+            let why = format!("{e}: team members can't join or be changed until it is restored (nothing is written over it)");
+            store.note(why);
+        }
+        if let Err(e) = &store.projects {
+            let why = format!("{e}: the team's projects can't be changed until it is restored (nothing is written over it)");
+            store.note(why);
+        }
+        if let Err(e) = &store.team_files {
+            let why = format!("{e}: the team's archived files can't be listed or changed until it is restored (nothing is written over it)");
+            store.note(why);
+        }
         store.scan(&dir);
+        store.find_listing_expiry();
         store.blocked = store.read_list::<String>(BLOCKED).iter().filter_map(|s| s.parse().ok()).map(ip_key).collect();
         store.reports = store.read_list(REPORTS);
         Ok(Some(store))

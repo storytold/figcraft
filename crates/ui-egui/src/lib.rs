@@ -440,6 +440,8 @@ mod tab_copy_id_tests;
 #[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
+mod teams_tests;
+#[cfg(test)]
 mod text_enter_tests;
 #[cfg(test)]
 mod text_link_tests;
@@ -928,6 +930,8 @@ pub struct UiState {
     pub live: live::LiveUi,
     /// Home ▸ Online.
     pub online: online::OnlineUi,
+    /// Home ▸ the teams this computer is a member of ([`home::teams`]).
+    pub teams: home::teams::TeamsUi,
     /// The window was asked to close with unsaved changes: the question shows.
     pub confirm_close: bool,
     /// A tab was asked to close with unsaved changes: the question for it, then its save.
@@ -1092,6 +1096,7 @@ impl Default for UiState {
             docked_plugins: Vec::new(),
             live: live::LiveUi::default(),
             online: online::OnlineUi::default(),
+            teams: home::teams::TeamsUi::default(),
             confirm_close: false,
             close_tab: None,
             close_after_save_as: None,

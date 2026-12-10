@@ -102,7 +102,7 @@ impl ureq::unversioned::resolver::Resolver for PublicOnly {
 
 /// Whether `ip` is on the internet: not this computer, the local network, a link-local, shared,
 /// documentation or unspecified address.
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();

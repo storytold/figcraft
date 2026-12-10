@@ -1459,7 +1459,11 @@ fn guest_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         }
     }
     let hosting = live.hosting.clone();
-    if let Some(p) = live.published.clone() {
+    let member = live.member.is_some();
+    // A file of your team: its team link (a member's file has no links of its own).
+    if member {
+        crate::home::teams::share_rows(app, ui, t);
+    } else if let Some(p) = app.session.live().published.clone() {
         link_rows(app, ui, &[(tr("Edit link"), &p.edit, tr("Edit link copied")), (tr("View link"), &p.view, tr("View link copied"))]);
         widgets::label(ui, tr(PUBLISHED_NOTE), t.text_secondary);
     }
@@ -1575,6 +1579,10 @@ pub fn open_join(app: &mut FigApp, link: &str) {
 /// message or a document rather than something the person meant to act on, so the link is shown
 /// and confirmed rather than acted on.
 pub fn open_invite(app: &mut FigApp, link: &str) {
+    // An invitation to a team opens the Join a team dialog instead, as confirmable.
+    if figcraft_engine::team::parse_invite(link).is_ok() {
+        return crate::home::teams::open_join(app, link);
+    }
     open_join(app, link.trim());
 }
 

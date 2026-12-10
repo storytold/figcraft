@@ -215,6 +215,8 @@ icons! {
     LiveDisconnected,
     /// A file of yours on a server that only you get into: a point inside a closed ring.
     LivePrivate,
+    /// Archived files: a storage box, its lid on top and a handle slot in its front.
+    Archive,
     /// A design file: a pen nib leaning to the left, its grip filled.
     PenNib,
     /// A board file (and the sticky note tool): a note with its bottom corner folded up.

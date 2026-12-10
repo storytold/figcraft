@@ -1,4 +1,4 @@
-use super::{Arc, BTreeMap, Deserialize, Document, NodeId, Serialize, Value, cmd, live, online, plugins};
+use super::{Arc, BTreeMap, Deserialize, Document, NodeId, Serialize, Value, cmd, live, members, online, plugins};
 
 /// The smallest and largest interface size, relative to the system's display scale (1.0 is the
 /// system's own size).
@@ -136,6 +136,12 @@ pub struct Prefs {
     /// [`online`]), most recently opened first, at most [`online::MAX_ONLINE_FILES`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "online::read")]
     pub online_files: Vec<online::OnlineFile>,
+    /// The teams on servers this computer is a member of, in the order they were joined, at most
+    /// [`members::MAX_TEAMS`]. Each holds the member's key (a password: see [`members`]), written
+    /// with them only where it is kept with them ([`members::KeyKept`]: the browser; the desktop
+    /// app keeps it in the keychain), and a team whose key is kept for this run only isn't written.
+    #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "members::write", deserialize_with = "members::read")]
+    pub teams: Vec<members::JoinedTeam>,
     /// The Getting started tips on the home screen were closed (Help ▸ Getting started shows them
     /// again).
     pub getting_started_dismissed: bool,
@@ -290,6 +296,7 @@ impl Default for Prefs {
             session: Default::default(),
             file_views: Vec::new(),
             online_files: Vec::new(),
+            teams: Vec::new(),
             getting_started_dismissed: false,
             link_notice_skipped: false,
             home_views: BTreeMap::new(),

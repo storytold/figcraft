@@ -15,6 +15,17 @@ pub fn join_link(fragment: &str) -> Option<&str> {
     fragment.get(start + "join=".len()..).filter(|link| !link.is_empty() && link.len() <= MAX)
 }
 
+/// The invitation to a team in `#team=<the app's invitation link, escaped>` (`fragment` is
+/// `location.hash`, with or without its `#`), still escaped: the Join a team dialog opens with it
+/// filled in, so joining stays the person's choice. Like a join link, it never leaves the browser.
+/// Anything longer than an escaped invitation can be is ignored.
+pub fn team_link(fragment: &str) -> Option<&str> {
+    const MAX: usize = 3 * 2048;
+    let fragment = fragment.strip_prefix('#').unwrap_or(fragment);
+    let value = fragment.split('&').find_map(|entry| entry.strip_prefix("team="))?;
+    Some(value).filter(|link| !link.is_empty() && link.len() <= MAX)
+}
+
 /// The prototype file `#present=<file>&start=<frame>` names (`fragment` is `location.hash`, with or
 /// without its `#`): the file's address, still escaped (escape a `&` in it as `%26`), and the frame
 /// to start at, if given. The page then only presents that file ([`same_site`] says which files it

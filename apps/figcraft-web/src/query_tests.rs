@@ -1,7 +1,7 @@
-//! `#join=`, `?control` and `?save=managed` in the page's URL, and the server the page names for
-//! itself.
+//! `#join=`, `#team=`, `?control` and `?save=managed` in the page's URL, and the server the page
+//! names for itself.
 
-use crate::query::{confirms_saves, control, join_link, page_server};
+use crate::query::{confirms_saves, control, join_link, page_server, team_link};
 
 #[test]
 fn join_takes_the_rest_of_the_fragment() {
@@ -95,4 +95,37 @@ fn confirmed_saves_are_opt_in() {
         assert!(!confirms_saves(search, None), "{search:?}");
     }
     assert!(!confirms_saves("?host=parent", Some("auto")));
+}
+
+/// A browser invitation (`<web>#team=<the app link, escaped>`) gives the escaped app link, which the
+/// Join a team dialog reads; nothing else does.
+#[test]
+fn a_team_invitation_is_taken_from_the_fragment() {
+    let link = figcraft_engine::team::invite_web_link("https://team.example/app/", "wss://team.example/", "InviteCodeInviteCode01");
+    let (_, fragment) = link.split_once('#').unwrap();
+    let hash = format!("#{fragment}");
+    let escaped = team_link(&hash).unwrap();
+    let app = js_unescape(escaped);
+    assert_eq!(figcraft_engine::team::parse_invite(&app), Ok(("wss://team.example/".into(), "InviteCodeInviteCode01".into())));
+    assert_eq!(team_link("#join=x"), None);
+    assert_eq!(team_link("#team="), None);
+    assert_eq!(team_link("#steam=x"), None, "only the whole entry name");
+    assert_eq!(team_link(&format!("#team={}", "a".repeat(7000))), None);
+}
+
+/// `%XX` escapes undone, as the page's `decodeURIComponent` does.
+fn js_unescape(s: &str) -> String {
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
 }
