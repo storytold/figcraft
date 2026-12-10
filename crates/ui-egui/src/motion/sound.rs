@@ -162,8 +162,9 @@ pub struct Sound {
     synced: Option<u64>,
     /// Frames in a row the clock has stood still while playing.
     stalled: u32,
-    /// A file waited for a decoding to end before starting its own.
-    deferred: bool,
+    /// The timeline should draw once more: a file waited for a decoding to end, a decoding ended
+    /// (after its row may have drawn), or a file let go of freed memory a refused one may fit in.
+    again: bool,
 }
 
 /// Stops its decodings: a closed window's timeline leaves none running on.
@@ -214,7 +215,7 @@ impl Default for Sound {
             out: None,
             synced: None,
             stalled: 0,
-            deferred: false,
+            again: false,
         }
     }
 }
@@ -247,7 +248,7 @@ impl Sound {
         };
         if retry {
             if self.busy() || DECODING.load(Ordering::SeqCst) > 0 {
-                self.deferred = true;
+                self.again = true;
                 return Ok(None);
             }
             self.decoded.insert(source.to_string(), decode(doc, source, room));
@@ -262,7 +263,8 @@ impl Sound {
     }
 
     /// Takes in every decoding that has ended, shown or not, and drops the stopped ones that have:
-    /// what is still running is then all that [`Self::busy`] sees.
+    /// what is still running is then all that [`Self::busy`] sees. A file taken in asks for one
+    /// more frame to draw it.
     fn collect(&mut self) {
         self.orphans.retain(Job::running);
         for entry in self.decoded.values_mut() {
@@ -272,6 +274,7 @@ impl Sound {
                     Err(TryRecvError::Empty) => continue,
                     Err(TryRecvError::Disconnected) => Decoded::Failed("the file stopped decoding".into()),
                 };
+                self.again = true;
             }
         }
     }
@@ -287,23 +290,25 @@ impl Sound {
         !self.orphans.is_empty() || self.decoded.values().any(|d| matches!(d, Decoded::Loading(_)))
     }
 
-    /// Something is on its way: a decoding, a file that waited for another's to end, or one
-    /// refused for want of memory that now fits better. The timeline looks again soon while it
-    /// is; each call answers for the frames since the last.
+    /// The timeline should look again soon: a decoding is running, or since the last call one
+    /// ended, a file waited for another's to end, or memory was freed (a refused file in view
+    /// then tries again as its row draws; one out of view asks for nothing more).
     pub fn waiting(&mut self) -> bool {
         self.collect();
-        let room = self.room();
-        let deferred = std::mem::take(&mut self.deferred);
-        deferred || self.busy() || self.decoded.values().any(|d| matches!(d, Decoded::NoRoom(had) if room > *had))
+        std::mem::take(&mut self.again) || self.busy()
     }
 
     /// Keeps the decoded files `keep` says to; a running decoding let go of is stopped.
     fn keep_only(&mut self, keep: impl Fn(&str) -> bool) {
         let gone: Vec<String> = self.decoded.keys().filter(|s| !keep(s.as_str())).cloned().collect();
         for source in gone {
-            if let Some(Decoded::Loading(job)) = self.decoded.remove(&source) {
-                job.cancel.store(true, Ordering::Relaxed);
-                self.orphans.push(job);
+            match self.decoded.remove(&source) {
+                Some(Decoded::Loading(job)) => {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    self.orphans.push(job);
+                }
+                Some(Decoded::Ready(_)) => self.again = true,
+                _ => {}
             }
         }
     }
@@ -647,6 +652,32 @@ mod tests {
         tx.send(Err(figcraft_format::audio::DecodeError::Unreadable("ended".into()))).unwrap();
         assert!(decoded(&mut s, doc, &sources[0]).is_ok());
         assert!(matches!(s.decoded.get("scrolled away"), Some(super::Decoded::Failed(_))));
+    }
+
+    /// A decoding that ends after its row drew this frame asks for one more frame, to draw its
+    /// waveform, and then for none.
+    #[test]
+    fn a_decoding_that_ends_after_its_row_drew_asks_for_one_more_frame() {
+        let mut s = Sound::default();
+        let (loading, tx, _) = job(s.budget);
+        s.decoded.insert("a".into(), super::Decoded::Loading(loading));
+        assert!(s.waiting(), "still running");
+        tx.send(Ok(Clip::new(figcraft_format::audio::Sound { rate: 1000, frames: vec![[0.5; 2]; 10] }))).unwrap();
+        assert!(s.waiting(), "ended: one more frame to draw it");
+        assert!(!s.waiting(), "then none");
+    }
+
+    /// Freed memory asks for one frame, in which a refused file in view tries again; one out of
+    /// view, which no row asks for, keeps nothing redrawing.
+    #[test]
+    fn freed_memory_asks_for_one_frame_only() {
+        let mut s = Sound::default();
+        s.budget = 10;
+        s.decoded.insert("deleted".into(), super::Decoded::Ready(clip(10, 0.5)));
+        s.decoded.insert("out of view".into(), super::Decoded::NoRoom(0));
+        s.keep_only(|source| source == "out of view");
+        assert!(s.waiting(), "a frame to try again in");
+        assert!(!s.waiting(), "no row asked: nothing more");
     }
 
     #[test]
