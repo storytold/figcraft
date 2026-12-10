@@ -190,10 +190,7 @@ impl FigApp {
         let (files, prefs) = (self.session.docs.len(), self.session.prefs.clone());
         // The Comments panel says again which row the pointer is over, if it shows at all.
         self.ui.comments.panel_hover = None;
-        // Around the frame and its early returns: a timeline that didn't draw stops its sound.
-        motion::begin_frame(self);
         self.frame(ui);
-        motion::end_frame(self);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
         if self.session.prefs != prefs {
@@ -223,8 +220,15 @@ impl FigApp {
         }
     }
 
-    /// One frame of the window drawing now.
+    /// One frame of the window drawing now (the main window and every other window). Around it
+    /// and its early returns: a Motion timeline that didn't draw stops its sound in this frame.
     pub(crate) fn frame(&mut self, ui: &mut egui::Ui) {
+        motion::begin_frame(self);
+        self.frame_body(ui);
+        motion::end_frame(self);
+    }
+
+    fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Before anything reads the keys: the window's Escape, which the runtime routes to no
         // component while nothing has the keyboard, reaches FigCraft's handlers through egui.

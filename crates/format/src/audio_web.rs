@@ -31,6 +31,24 @@ pub fn length_ms(_bytes: &[u8]) -> Result<u32, String> {
 }
 
 /// No sound file is decoded in the browser.
-pub fn decode(_bytes: &[u8], _budget: usize) -> Result<Sound, String> {
-    Err(UNAVAILABLE.into())
+pub fn decode(_bytes: &[u8], _budget: usize, _cancel: &std::sync::atomic::AtomicBool) -> Result<Sound, DecodeError> {
+    Err(DecodeError::Unreadable(UNAVAILABLE.into()))
+}
+
+/// Why [`decode`] gave no sound (in the browser: always unreadable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    Unreadable(String),
+    TooBig,
+    Cancelled,
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(why) => f.write_str(why),
+            Self::TooBig => f.write_str("there isn't enough memory left for this sound beside the page's other tracks"),
+            Self::Cancelled => f.write_str("decoding was stopped"),
+        }
+    }
 }

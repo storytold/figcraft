@@ -263,6 +263,11 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     if let Ok(doc) = app.session.doc() {
         app.ui.motion.sound.sync(doc, page, &settings, app.ui.motion.playing, app.ui.motion.playhead_ms);
     }
+    if app.ui.motion.sound.waiting() {
+        // Decoding finishes on its own thread, and a file refused for want of memory may fit now
+        // that tracks went: look again soon to draw the waveform.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
     // Border on the top edge, like the other panels.
     ui.painter().line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, t.border));
 }
@@ -1008,10 +1013,6 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
         Ok(doc) => app.ui.motion.sound.clip(doc, &track.source),
         Err(_) => Ok(None),
     };
-    if matches!(clip, Ok(None)) {
-        // Decoding finishes on its own thread: look again soon to draw the waveform.
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-    }
     let silent = app.ui.motion.sound.silent_reason().map(|why| {
         (
             why.to_string(),

@@ -1565,7 +1565,8 @@ playhead with it. Elsewhere they keep their place and timing but are silent, and
 "Silent in this build" (Linux and FreeBSD), "Silent in the browser" (the web build, which can't
 add sound files either) or "Silent: no sound output" (no output device, or it stopped). A file
 that can't be decoded says "Can't be played", as does one that doesn't fit in the memory the preview
-keeps for decoded sound (256 MiB, about 11 minutes of 48 kHz sound across a page's tracks). Sound isn't part of any export yet.
+keeps for decoded sound (256 MiB, about 11 minutes of 48 kHz sound across a page's tracks); it
+plays once deleting other tracks makes room. Sound isn't part of any export yet.
 
 `motion.audio {path | data, name?, page?, start?}` adds a track (`data` is base64; `page` is the
 current page when left out; `start` in ms), `motion.audioUpdate {id, page?, start?, trimIn?,

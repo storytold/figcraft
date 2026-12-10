@@ -135,6 +135,26 @@ fn the_sound_stops_when_the_timeline_goes_away() {
     assert!(!u.app.ui.motion.sound.playing(), "stopped on the home screen");
 }
 
+/// Another window draws through `FigApp::frame` alone, its own state swapped in (the main window
+/// wraps it in `FigApp::ui`): that frame too stops a timeline hidden there, at once.
+#[test]
+fn the_frame_another_window_draws_with_stops_the_sound() {
+    let mut u = with_track();
+    u.app.session.execute("motion.audioUpdate", &serde_json::json!({"id": tracks(&u)[0].id, "volume": 0})).unwrap();
+    let window_frame = |u: &mut Ui| {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))), ..Default::default() };
+        let app = &mut u.app;
+        let mut out = u.ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+    };
+    u.app.ui.motion.playing = true;
+    window_frame(&mut u);
+    assert!(u.app.ui.motion.sound.playing(), "plays with the preview");
+    u.app.session.ds_mut().unwrap().view.ui_hidden = true;
+    window_frame(&mut u);
+    assert!(!u.app.ui.motion.sound.playing(), "stopped with the interface hidden");
+}
+
 #[test]
 fn a_track_says_when_it_is_silent_here() {
     let u = with_track();
