@@ -2493,7 +2493,8 @@ key (the member was taken out), says so in the error or in `team.files`' `state`
   team's page; edit access). The window sends it when you rename a team file you have open (the
   name in the left panel's header); without the window, `file.rename` renames the document only.
 - Projects, on a server that keeps them: `team.projects {team}` → `{team, projects: [{id, name,
-  created, files}], noProject, max}` (asked anew; `noProject` counts the files in none),
+  created, files, archived}], noProject, max}` (asked anew; `files` and `noProject` count the files
+  in a project's row and in none, `archived` a project's archived files),
   `team.createProject {team, name}` (1 to 64 characters, unique in the team ignoring case) →
   `{team, id, name, created, files}`, `team.renameProject {team, id, name}`, `team.moveFile {team,
   file, project}` (`project` an id, or null for none; it must be given) and, for the team's admins,

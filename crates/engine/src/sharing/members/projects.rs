@@ -217,7 +217,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.projects",
             "Team projects",
-            "{team} → {team, projects: [{id, name, created (seconds since 1970), files (how many)}] by name, noProject (how many files are in no project), max}: the team's projects, asked anew. A server older than projects says so (its files are grouped by name in `team.files`)",
+            "{team} → {team, projects: [{id, name, created (seconds since 1970), files (how many in its row), archived (how many of its files are archived)}] by name, noProject (how many files are in no project, archived ones apart), max}: the team's projects, asked anew. A server older than projects says so (its files are grouped by name in `team.files`)",
             false,
             list
         ),
