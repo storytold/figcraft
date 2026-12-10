@@ -325,13 +325,18 @@ impl Session {
             self.restore_group_checkpoint(before, label.is_none());
         } else {
             let mut changed = Vec::new();
+            let stand_ins = crate::fonts::changed_stand_ins(self);
             for saved in &before.docs {
                 let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) else { continue };
                 ds.history.limit = saved.limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
                     if !Arc::ptr_eq(&saved.doc, &ds.doc) && ds.interaction.is_none() {
-                        changed.push((saved.uid, saved.doc.clone(), saved.selection.clone(), saved.page));
+                        let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
+                        // Text refit to a changed stand-in alone is no edit: no step of its own.
+                        if stand_ins.is_empty() || *doc != *ds.doc {
+                            changed.push((saved.uid, doc, saved.selection.clone(), saved.page));
+                        }
                     }
                     ds.history.undo.truncate(saved.undo_len);
                 }

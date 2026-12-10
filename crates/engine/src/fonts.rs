@@ -361,10 +361,17 @@ pub(crate) fn settle_stand_ins(s: &mut Session, mark: Option<StandInMark>, ok: b
             (None, Some(_)) => s.stand_in_change.take().map(|c| c.before.into_values().collect()).unwrap_or_default(),
             _ => Vec::new(),
         };
+        let mut restored = Vec::new();
         for (family, was) in back {
             if figcraft_text::user_stand_in(&family) != was {
                 figcraft_text::restore_stand_in(&family, was);
+                restored.push(family);
             }
+        }
+        // The documents rolled back already fit; what the rollback doesn't keep (a gesture's
+        // starting state, other tabs) was fitted to the stand-in put back, so fits again.
+        if !restored.is_empty() {
+            refit_session(s, &restored);
         }
     }
     if ok
@@ -380,6 +387,21 @@ pub(crate) fn settle_stand_ins(s: &mut Session, mark: Option<StandInMark>, ok: b
         // A family a failed inner step put back has nothing stale to fit.
         refit_session(s, &change.families);
     }
+}
+
+/// The families whose stand-ins the commands running now changed.
+pub(crate) fn changed_stand_ins(s: &Session) -> Vec<String> {
+    s.stand_in_change.as_ref().map(|c| c.families.clone()).unwrap_or_default()
+}
+
+/// `doc` with its text in `families` fitted to what now draws: a group's state before it, so a
+/// stand-in's refit alone is no edit of the group's, and its step goes back to text as it draws.
+pub(crate) fn fitted(doc: &std::sync::Arc<Document>, families: &[String]) -> std::sync::Arc<Document> {
+    let mut doc = doc.clone();
+    if !families.is_empty() && !stale(&doc, None, Some(families)).is_empty() {
+        refit(std::sync::Arc::make_mut(&mut doc), None, Some(families));
+    }
+    doc
 }
 
 /// After a stand-in for `families` changed: auto-sizing text in them fits what now draws in every

@@ -643,6 +643,15 @@ fn a_gesture_under_way_keeps_text_fitted_to_a_changed_stand_in() {
         .unwrap();
     };
 
+    // A batch that sets it, then fails: cancelling goes back to text fitted to the default again.
+    nudge(&mut s);
+    let set = json!({"command": "text.standIn", "params": {"family": missing_family, "use": [target]}});
+    let fail = json!({"command": "node.set", "params": {"ids": [999_999], "props": {"name": "x"}}});
+    assert!(s.execute("command.batch", &json!({"commands": [set, fail]})).is_err());
+    s.cancel_interaction().unwrap();
+    assert!(fits(&s, id));
+    assert_eq!(width(&s, id), before);
+
     // Cancelled: back to the state it began in, fitted to the stand-in.
     nudge(&mut s);
     s.execute("text.standIn", &json!({"family": missing_family, "use": [target]})).unwrap();
@@ -704,4 +713,26 @@ fn a_stand_in_leaves_a_live_document_only_viewed_here_as_its_session_has_it() {
     s.live_sync();
     let sent = std::mem::take(&mut script.lock().unwrap().msgs);
     assert!(!sent.iter().any(|m| matches!(m, figcraft_collab::ClientMsg::Changes { .. })), "nothing sent: {sent:?}");
+}
+
+/// A batch that only sets and clears stand-ins is no undo step: undo and redo stay as they were.
+#[test]
+fn a_batch_of_stand_ins_only_keeps_undo_and_redo() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Batch Only");
+    let missing_family = "FigCraft Missing Batch Only";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    s.execute("text.create", &json!({"text": "undone", "x": 0, "y": 300})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let depth = s.undo_depth();
+    assert!(depth.1 > 0, "something to redo");
+    let set = json!({"command": "text.standIn", "params": {"family": missing_family, "use": [target]}});
+    s.execute("command.batch", &json!({"commands": [set]})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert!(fits(&s, id));
+    let clear = json!({"command": "text.clearStandIn", "params": {"family": missing_family}});
+    s.execute("command.batch", &json!({"commands": [set, clear]})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert!(fits(&s, id));
 }
