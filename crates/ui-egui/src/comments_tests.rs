@@ -406,6 +406,44 @@ fn a_thread_on_a_frame_inside_a_section_is_listed_and_picked_in_the_presenter() 
 }
 
 #[test]
+fn an_unanchored_thread_on_overlapping_frames_in_a_section_is_on_the_top_one() {
+    let mut s = Session::new();
+    let ex = |s: &mut Session, c: &str, p: Value| id(&s.execute(c, &p).unwrap());
+    let sec = ex(&mut s, "node.create", json!({"type": "section", "x": 0, "y": 0, "width": 1000, "height": 600}));
+    // Below, though later in reading order; the frame above starts higher up.
+    let below = ex(&mut s, "frame.create", json!({"x": 20, "y": 80, "width": 400, "height": 300, "parent": sec}));
+    let above = ex(&mut s, "frame.create", json!({"x": 20, "y": 60, "width": 400, "height": 300, "parent": sec}));
+    let at = s.doc().unwrap().world_bounds(below).unwrap();
+    let c =
+        s.execute("comment.add", &json!({"x": at.x0 + 50.0, "y": at.y0 + 50.0, "text": "Overlap", "anchor": false})).unwrap()["id"].as_u64().unwrap();
+    let doc = s.doc().unwrap();
+    let thread = doc.comment(c).unwrap();
+    assert!(thread.anchor.is_none());
+    assert_eq!(crate::comments::screen_of(doc, thread), Some(above));
+}
+
+#[test]
+fn a_narrow_presentation_window_keeps_the_prototype_and_comment_popovers_usable() {
+    use crate::present::{COMMENTS_W, side_widths};
+    // Room to spare: the panels keep their widths.
+    assert_eq!(side_widths(1440.0, true, true).0, COMMENTS_W);
+    for total in [360.0, 600.0, 800.0] {
+        let (c, i) = side_widths(total, true, true);
+        assert!(c > 0.0 && i > 0.0 && c + i < total, "{total}: both panels fit beside some prototype ({c}, {i})");
+        assert!(c <= COMMENTS_W && i <= COMMENTS_W);
+        let (alone, _) = side_widths(total, true, false);
+        assert!(alone >= c, "{total}: one panel alone takes no less room");
+    }
+    // A player narrower than a popover lets the reply and draft popovers use the whole window.
+    let window = egui::Rect::from_min_size(Pos2::ZERO, vec2(360.0, 360.0));
+    let (c, i) = side_widths(360.0, true, true);
+    let player = egui::Rect::from_min_max(Pos2::ZERO, pos2(360.0 - c - i, 360.0));
+    assert_eq!(crate::comments::popover_bounds(player, window), window);
+    let wide = egui::Rect::from_min_max(Pos2::ZERO, pos2(800.0, 600.0));
+    assert_eq!(crate::comments::popover_bounds(wide, window), wide, "a roomy player keeps them beside the panels");
+}
+
+#[test]
 fn the_presenters_search_finds_a_thread_by_the_name_of_its_frame_inside_a_section() {
     let (mut s, [start, s1, ..]) = flow_with_section();
     s.execute("node.set", &json!({"id": s1, "props": {"name": "Checkout"}})).unwrap();

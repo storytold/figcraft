@@ -251,12 +251,14 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     // The comment mode shows the comments sidebar: the threads on the flow's screens. Picking one
     // on another screen goes there first. The prototype keeps out of its room. A tab lists the
     // comments of the file in front; a window those of its own file.
-    if (live || owner.is_some()) && pres.view.comments {
+    let commenting = live || owner.is_some();
+    let (comments_w, inspect_w) = side_widths(ctx.content_rect().width(), commenting && pres.view.comments, pres.view.inspect);
+    if commenting && pres.view.comments {
         let t = Tokens::get(&ctx);
         let frames = pres.flow_frames();
         let picked = egui::Panel::right("present_comments")
             .resizable(false)
-            .exact_size(COMMENTS_W)
+            .exact_size(comments_w)
             .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -279,7 +281,7 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
         let t = Tokens::get(&ctx);
         egui::Panel::right("present_inspect")
             .resizable(false)
-            .exact_size(INSPECT_W)
+            .exact_size(inspect_w)
             .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)))
             .show(ui, |ui| inspect_panel(app, ui, pres));
     }
@@ -319,8 +321,6 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
         _ => {}
     }
     // Escape with no draft or thread open turns the comment mode off and keeps the presentation.
-    // A tab shows the comments of the file in front; a window those of its own file.
-    let commenting = live || owner.is_some();
     let cu = &app.ui.comments;
     if commenting
         && pres.view.comments
@@ -613,6 +613,21 @@ fn link_notice(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context, id: Id)
 const INSPECT_W: f32 = 280.0;
 /// The width of the presenter's comments sidebar.
 pub(crate) const COMMENTS_W: f32 = 280.0;
+/// The room the side panels leave the prototype when the window allows it.
+const MIN_PLAYER_W: f32 = 320.0;
+/// The narrowest a side panel gets in a small window.
+const MIN_SIDE_W: f32 = 160.0;
+
+/// The widths of the comments sidebar and the Inspect panel (0 when off) in a window `total` wide:
+/// their own widths when the prototype keeps [`MIN_PLAYER_W`], else shrunk alike, down to
+/// [`MIN_SIDE_W`] each.
+pub(crate) fn side_widths(total: f32, comments: bool, inspect: bool) -> (f32, f32) {
+    let wanted = [(comments, COMMENTS_W), (inspect, INSPECT_W)].map(|(on, w)| if on { w } else { 0.0 });
+    let sum = wanted[0] + wanted[1];
+    let k = if sum > 0.0 { ((total - MIN_PLAYER_W) / sum).min(1.0) } else { 1.0 };
+    let fit = |w: f32| if w > 0.0 { (w * k).max(MIN_SIDE_W) } else { 0.0 };
+    (fit(wanted[0]), fit(wanted[1]))
+}
 
 /// The presenter's Inspect panel: the inspected layer's properties, as in the Inspect tab.
 fn inspect_panel(app: &mut FigApp, ui: &mut Ui, pres: &Presenter) {

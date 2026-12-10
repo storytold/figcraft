@@ -819,10 +819,16 @@ fn message(
 fn popover_pos(anchor: Pos2, bounds: Rect) -> Pos2 {
     let mut p = anchor + vec2(PIN + 8.0, -PIN);
     if p.x + POPOVER_W > bounds.max.x - 8.0 {
-        p.x = anchor.x - POPOVER_W - 8.0;
+        p.x = (anchor.x - POPOVER_W - 8.0).max(bounds.min.x + 8.0);
     }
     p.y = p.y.clamp(bounds.min.y + 8.0, (bounds.max.y - 200.0).max(bounds.min.y + 8.0));
     p
+}
+
+/// Where the presenter's popovers go: beside the side panels in the player's room, or over the
+/// whole `window` when that room is narrower than a popover (a small window).
+pub(crate) fn popover_bounds(player: Rect, window: Rect) -> Rect {
+    if player.width() >= POPOVER_W + 16.0 { player } else { window }
 }
 
 fn popover_frame(t: &Tokens) -> egui::Frame {
@@ -1107,9 +1113,12 @@ pub(crate) fn screen_of(doc: &figcraft_doc::Document, c: &Comment) -> Option<Nod
         return Some(top);
     }
     let (x, y) = c.position(doc);
-    doc.frames_in(top)
+    // The top-most frame under the pin: last in layer order wins.
+    let frames = doc.frames_in(top);
+    doc.subtree(top)
         .into_iter()
         .rev()
+        .filter(|f| frames.contains(f))
         .find(|f| doc.node(*f).is_some_and(|n| n.visible) && doc.world_bounds(*f).is_some_and(|b| b.contains(figcraft_geom::Point::new(x, y))))
 }
 
@@ -1301,6 +1310,7 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
     if escape(app, ctx) {
         return;
     }
+    let bounds = popover_bounds(bounds, ctx.content_rect());
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
     let Some(fb) = doc.world_bounds(frame) else { return };
