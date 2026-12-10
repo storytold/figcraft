@@ -562,12 +562,18 @@ fn text_meta(def: &TextStyle) -> String {
     format!("{}/{}", trim_num(def.font_size), def.line_height.label())
 }
 
+/// How a text style's sample is drawn: its own font at most `max` big, on the font's natural line
+/// height, since the style's own (e.g. 100 px for a 120 px title) would push the glyphs out of the row.
+fn sample_style(def: &TextStyle, max: f64) -> TextStyle {
+    TextStyle { font_size: def.font_size.clamp(6.0, max), line_height: figcraft_doc::LineHeight::Auto, ..def.clone() }
+}
+
 /// A text style's sample (`text` in its own font at most `max` big), painted from `start` (its
 /// left, or its right end when `rtl`); falls back to plain UI text until the preview renders (or
 /// when the font is missing).
 fn text_sample(ui: &Ui, def: &TextStyle, text: &str, max: f64, start: egui::Pos2, rtl: bool, max_w: f32, max_h: f32, budget: &mut usize) {
     let t = Tokens::get(ui.ctx());
-    let shown = TextStyle { font_size: def.font_size.clamp(6.0, max), ..def.clone() };
+    let shown = sample_style(def, max);
     match crate::font_preview::texture(ui.ctx(), &shown, text, budget) {
         Some(tex) => {
             let left = if rtl {

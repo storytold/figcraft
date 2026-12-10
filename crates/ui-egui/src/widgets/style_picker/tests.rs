@@ -366,6 +366,18 @@ fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextSt
 }
 
 #[test]
+fn a_text_styles_list_sample_fits_its_row_whatever_the_styles_line_height() {
+    use figcraft_doc::LineHeight;
+    for line_height in [LineHeight::Pixels(100.0), LineHeight::Pixels(0.0), LineHeight::Percent(1000.0)] {
+        let def = TextStyle { font_family: "Playfair Display".into(), font_size: 120.0, line_height, ..Default::default() };
+        let shown = sample_style(&def, LIST_PREVIEW_MAX);
+        // A generous natural ratio: the drawn line still fits inside the row.
+        assert!(shown.line_height.resolve(shown.font_size, 1.5) < f64::from(TEXT_ROW_H), "{line_height:?}");
+        assert_eq!(shown.font_family, def.font_family, "still drawn in its own font");
+    }
+}
+
+#[test]
 fn text_style_editor_commits_line_height_and_letter_spacing() {
     use figcraft_doc::{LetterSpacing, LineHeight};
     let def = TextStyle { line_height: LineHeight::Auto, letter_spacing: LetterSpacing::Percent(0.0), ..Default::default() };
