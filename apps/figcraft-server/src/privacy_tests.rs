@@ -5,7 +5,7 @@
 //! archiving ends nothing; a removed member's private files become the team's, archived; it all
 //! survives a restart, a removed file drops out, a damaged `team-files.json` opens nothing to
 //! members and is never written over; without members, private files are refused and kept off the
-//! open team list.
+//! open team list; the command line.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -14,6 +14,7 @@ use figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, LibraryRepl
 use figcraft_collab_net::hub::{Backend, MADE_PRIVATE};
 use serde_json::json;
 
+use crate::cli::{self, Cli, Command};
 use crate::config::Config;
 use crate::members_tests::{crew, failed, hello, member, open_team, operator, publish, refusal, request};
 use crate::store::Store;
@@ -347,4 +348,36 @@ fn without_members_private_files_are_refused_and_kept_off_the_open_team_list() {
     let crew_dir = TempDir::new("privacy-no-key");
     let server = crate::start(&crew(crew_dir.path())).unwrap();
     assert!(failed(&ask(server.addr(), Admin::SetArchived { file, archived: true }), MEMBERS_ONLY));
+}
+
+#[test]
+fn the_command_line_makes_files_private_and_archives_them_and_lists_them_so() {
+    let dir = TempDir::new("privacy-cli");
+    let cfg = crew(dir.path());
+    let run = |command: Command| cli::run(&Cli { config: cfg.clone(), command });
+    let mut server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let (ada_key, ada) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (mut team, _) = open_team(addr, &ada_key).unwrap();
+    let file = publish(&mut team, "Game Exploration");
+    // Through the running server.
+    let made = run(Command::SetPrivate { file: file.clone(), member: Some(ada.id.clone()) }).unwrap();
+    assert!(made.contains("private to member"), "{made}");
+    assert_eq!(marks(&mut team).get(&file), Some(&(Some(ada.id.clone()), false)));
+    let members = run(Command::Members).unwrap();
+    let row = members.lines().find(|l| l.starts_with(&ada.id)).unwrap_or_default();
+    assert!(members.contains("PRIVATE") && row.trim_end().ends_with('1'), "{members}");
+    assert!(run(Command::SetArchived { file: file.clone(), archived: true }).unwrap().contains("Archived"));
+    let projects = run(Command::Projects).unwrap();
+    assert!(
+        projects.contains("1 of them archived") && projects.contains(&format!("{file}  Game Exploration")) && projects.contains("Ada"),
+        "{projects}"
+    );
+    assert!(run(Command::SetPrivate { file: "0000000000000000".into(), member: None }).is_err());
+    server.stop();
+    // On the data directory.
+    assert!(run(Command::SetPrivate { file: file.clone(), member: None }).unwrap().contains("the team's again"));
+    assert!(run(Command::SetArchived { file: file.clone(), archived: false }).unwrap().contains("back"));
+    let projects = run(Command::Projects).unwrap();
+    assert!(!projects.contains("archived") && !projects.contains("Private files"), "{projects}");
 }

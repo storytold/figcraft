@@ -36,6 +36,11 @@ Usage:
   figcraft-server files [list] [--sort size|age|idle]  the files kept (biggest, oldest or longest unopened first)
   figcraft-server files add PATH [--name TEXT]   publish a .figcraft file (prints its id and an edit and a view link)
   figcraft-server files remove FILE              remove a file and its links for good
+  figcraft-server files private FILE MEMBER|off  make a team file private to a member (only they see
+                                                 and open it; the others in it are disconnected),
+                                                 or the team's again
+  figcraft-server files archive FILE on|off      archive a team file (kept and still opened, but
+                                                 listed apart) or bring it back
   figcraft-server links list FILE                a file's share links
   figcraft-server links create FILE --access edit|comment|view [--label TEXT] [--expires DAY|TIME]
                                                  a new link; with --expires it stops opening after
@@ -113,6 +118,8 @@ pub enum Command {
     Files { sort: Sort },
     AddFile { path: PathBuf, name: Option<String> },
     RemoveFile { file: String },
+    SetPrivate { file: String, member: Option<String> },
+    SetArchived { file: String, archived: bool },
     Links { file: String },
     CreateLink { file: String, access: Access, label: String, expires: Option<u64> },
     Revoke { file: String, link: String },
@@ -222,6 +229,12 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
         ["files"] | ["files", "list"] => Command::Files { sort },
         ["files", "add", path] => Command::AddFile { path: PathBuf::from(path), name },
         ["files", "remove", file] => Command::RemoveFile { file: file.to_string() },
+        ["files", "private", file, "off"] => Command::SetPrivate { file: file.to_string(), member: None },
+        ["files", "private", file, member] => Command::SetPrivate { file: file.to_string(), member: Some(member.to_string()) },
+        ["files", "archive", file, "on"] => Command::SetArchived { file: file.to_string(), archived: true },
+        ["files", "archive", file, "off"] => Command::SetArchived { file: file.to_string(), archived: false },
+        ["files", "private", ..] => return Err("files private needs a file and a member's id, or off".into()),
+        ["files", "archive", ..] => return Err("files archive needs a file and on or off".into()),
         ["links", "list", file] => Command::Links { file: file.to_string() },
         ["links", "create", file] => {
             Command::CreateLink { file: file.to_string(), access: access.ok_or("links create needs --access edit, comment or view")?, label, expires }
@@ -343,6 +356,8 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Done => Ok(format!("Removed file {file} and its links.\n")),
             other => unexpected(other),
         },
+        Command::SetPrivate { file, member } => set_private(cfg, file, member.as_deref()),
+        Command::SetArchived { file, archived } => set_archived(cfg, file, *archived),
         Command::Links { file } => match admin(cfg, Admin::Links { file: file.clone() })? {
             AdminReply::Links(links) => Ok(links_table(&links)),
             other => unexpected(other),
@@ -355,7 +370,7 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Done => Ok(format!("Revoked link {link}: it no longer joins, and whoever was in the file with it was disconnected.\n")),
             other => unexpected(other),
         },
-        Command::Members => Ok(members_table(&members(cfg)?)),
+        Command::Members => members_list(cfg),
         Command::Invite { access, admin, uses, days, label } => {
             let expires = days.map(|d| store::now().saturating_add(d.saturating_mul(86_400)));
             let req = Admin::Invite { access: *access, admin: *admin, label: label.clone(), max_uses: *uses, expires };
@@ -399,10 +414,7 @@ pub fn run(cli: &Cli) -> Result<String, String> {
                 other => unexpected(other),
             }
         }
-        Command::Projects => {
-            let (files, projects) = team_projects(cfg)?;
-            Ok(projects_table(&files, &projects))
-        }
+        Command::Projects => projects_list(cfg),
         Command::CreateProject { name } => match admin(cfg, Admin::CreateProject { name: name.clone() })? {
             AdminReply::Project(p) => Ok(format!("New project {} ({}).\n", p.id, p.name)),
             other => unexpected(other),
@@ -439,6 +451,57 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             other => unexpected_plugins(other),
         },
     }
+}
+
+/// `files private FILE MEMBER|off`.
+fn set_private(cfg: &Config, file: &str, member: Option<&str>) -> Result<String, String> {
+    match admin(cfg, Admin::SetPrivate { file: file.to_string(), member: member.map(str::to_string) })? {
+        AdminReply::Done => Ok(match member {
+            Some(id) => format!(
+                "File {file} is private to member {id} now: only they see it on the team list and open it with their key (the other members in it were disconnected; share links still open it).\n"
+            ),
+            None => format!("File {file} is the team's again: every member sees it on the team list.\n"),
+        }),
+        other => unexpected(other),
+    }
+}
+
+/// `files archive FILE on|off`.
+fn set_archived(cfg: &Config, file: &str, archived: bool) -> Result<String, String> {
+    match admin(cfg, Admin::SetArchived { file: file.to_string(), archived })? {
+        AdminReply::Done if archived => Ok(format!("Archived file {file}: it is kept and still opens, but the apps list it apart.\n")),
+        AdminReply::Done => Ok(format!("Brought file {file} back from the archive.\n")),
+        other => unexpected(other),
+    }
+}
+
+/// `members [list]`: with how many files are private to each, when the team list can be read
+/// (not when `projects.json` is damaged, say).
+fn members_list(cfg: &Config) -> Result<String, String> {
+    let mut replies = batch(cfg, vec![Admin::Members, Admin::TeamProjects])?.0.into_iter();
+    let members = match replies.next() {
+        Some(AdminReply::Members(list)) => list,
+        other => return unexpected(other.unwrap_or(AdminReply::Failed { reason: "the server didn't answer".into() })),
+    };
+    let files = match replies.next() {
+        Some(AdminReply::TeamProjects { files, .. }) => Some(files),
+        _ => None,
+    };
+    Ok(members_table(&members, files.as_deref()))
+}
+
+/// `projects [list]`: with the private files' members by name, when the members can be read.
+fn projects_list(cfg: &Config) -> Result<String, String> {
+    let mut replies = batch(cfg, vec![Admin::TeamProjects, Admin::Members])?.0.into_iter();
+    let (files, projects) = match replies.next() {
+        Some(AdminReply::TeamProjects { files, projects, .. }) => (files, projects),
+        other => return unexpected(other.unwrap_or(AdminReply::Failed { reason: "the server didn't answer".into() })),
+    };
+    let members = match replies.next() {
+        Some(AdminReply::Members(list)) => list,
+        _ => Vec::new(),
+    };
+    Ok(projects_table(&files, &projects, &members))
 }
 
 fn unexpected_plugins(reply: PluginReply) -> Result<String, String> {
@@ -657,19 +720,43 @@ fn team_projects(cfg: &Config) -> Result<(Vec<ProjectFile>, Vec<ProjectInfo>), S
     }
 }
 
-fn projects_table(files: &[ProjectFile], projects: &[ProjectInfo]) -> String {
-    let count = |project: Option<&str>| files.iter().filter(|f| f.project.as_deref() == project).count();
+/// The projects (how many files are in each, and how many of those are archived), the files in
+/// none, and the private files with the member each is private to (named from `members`).
+fn projects_table(files: &[ProjectFile], projects: &[ProjectInfo], members: &[MemberInfo]) -> String {
+    // How many files are in a project (or in none), and how many of those are archived.
+    let count = |project: Option<&str>| {
+        files.iter().filter(|f| f.project.as_deref() == project).fold((0, 0), |(n, archived), f| (n + 1, archived + usize::from(f.archived)))
+    };
     let mut out = String::new();
     if projects.is_empty() {
         out.push_str("No projects yet (make one with `figcraft-server projects create NAME`).\n");
     } else {
-        out.push_str("ID            NAME                            FILES  CREATED\n");
+        out.push_str("ID            NAME                            FILES  ARCHIVED  CREATED\n");
         for p in projects {
-            let _ = writeln!(out, "{:<12}  {:<30}  {:>5}  {}", p.id, elide(&p.name, 30), count(Some(&p.id)), day(p.created));
+            let (n, archived) = count(Some(&p.id));
+            let _ = writeln!(out, "{:<12}  {:<30}  {n:>5}  {archived:>8}  {}", p.id, elide(&p.name, 30), day(p.created));
         }
     }
-    let loose = count(None);
-    let _ = writeln!(out, "{loose} file{} of the team list in no project.", if loose == 1 { "" } else { "s" });
+    let (loose, archived) = count(None);
+    let _ = write!(out, "{} of the team list in no project", files_count(loose));
+    match archived {
+        0 => out.push_str(".\n"),
+        n => {
+            let _ = writeln!(out, " ({n} of them archived).");
+        }
+    }
+    let private: Vec<&ProjectFile> = files.iter().filter(|f| f.private_to.is_some()).collect();
+    if !private.is_empty() {
+        out.push_str("Private files (only their member sees them on the team list and opens them with a key):\n");
+        for f in private {
+            let to = f.private_to.as_deref().unwrap_or_default();
+            let whom = match members.iter().find(|m| m.id == to) {
+                Some(m) => format!("{} ({to})", m.name),
+                None => format!("{to} (no longer in the team)"),
+            };
+            let _ = writeln!(out, "  {:<16}  {:<30}  private to {whom}", f.team.file.id, elide(&f.team.file.name, 30));
+        }
+    }
     out
 }
 
@@ -858,22 +945,27 @@ fn device_linked(cfg: &Config, i: &InviteInfo) -> Result<String, String> {
     Ok(out)
 }
 
-fn members_table(members: &[MemberInfo]) -> String {
+/// The members, with how many files are private to each when the team list could be read
+/// (`files`).
+fn members_table(members: &[MemberInfo], files: Option<&[ProjectFile]>) -> String {
     if members.is_empty() {
         return "No members yet (invite someone with `figcraft-server members invite --admin`).\n".into();
     }
-    let mut out = String::from("ID            NAME                            ACCESS   ADMIN  JOINED      ONLINE\n");
+    let private = |id: &str| files.map(|f| f.iter().filter(|f| f.private_to.as_deref() == Some(id)).count());
+    let mut out = String::from("ID            NAME                            ACCESS   ADMIN  JOINED      ONLINE");
+    out.push_str(if files.is_some() { "  PRIVATE FILES\n" } else { "\n" });
     for m in members {
-        let _ = writeln!(
-            out,
-            "{:<12}  {:<30}  {:<7}  {:<5}  {:<10}  {}",
+        let line = format!(
+            "{:<12}  {:<30}  {:<7}  {:<5}  {:<10}  {:<6}  {}",
             m.id,
             elide(&m.name, 30),
             m.access.id(),
             if m.admin { "yes" } else { "" },
             day(m.joined),
-            if m.online { "yes" } else { "" }
+            if m.online { "yes" } else { "" },
+            private(&m.id).filter(|n| *n > 0).map_or_else(String::new, |n| n.to_string())
         );
+        let _ = writeln!(out, "{}", line.trim_end());
     }
     out
 }

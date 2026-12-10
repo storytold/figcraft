@@ -246,6 +246,24 @@ fn parsing_the_projects_commands() {
 }
 
 #[test]
+fn parsing_the_private_and_archive_commands() {
+    let team = |name: &str| (name == "FIGCRAFT_SERVER_TEAM_FILES").then(|| "edit".to_string());
+    let parsed = |a: &[&str]| parse_env(&args(a), team).map(|c| c.command);
+    assert_eq!(
+        parsed(&["files", "private", "f1", "0a1b2c3d4e5f", "--members"]),
+        Ok(Command::SetPrivate { file: "f1".into(), member: Some("0a1b2c3d4e5f".into()) })
+    );
+    assert_eq!(parsed(&["files", "private", "f1", "off", "--members"]), Ok(Command::SetPrivate { file: "f1".into(), member: None }));
+    assert_eq!(parsed(&["files", "archive", "f1", "on", "--members"]), Ok(Command::SetArchived { file: "f1".into(), archived: true }));
+    assert_eq!(parsed(&["files", "archive", "f1", "off", "--members"]), Ok(Command::SetArchived { file: "f1".into(), archived: false }));
+    for bad in
+        [&["files", "private", "f1", "--members"][..], &["files", "archive", "f1", "--members"], &["files", "archive", "f1", "yes", "--members"]]
+    {
+        assert!(parsed(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn managing_the_team_from_the_command_line() {
     let dir = TempDir::new("cli-members");
     let cfg = crate::members_tests::crew(dir.path());
