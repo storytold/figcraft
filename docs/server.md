@@ -190,7 +190,8 @@ shared from it now for everyone who reaches it: set `team_files = "edit"` (or `"
 someone in, so keep it off on a server open to anyone.
 
 - **What is listed.** A file is on the list while a link of its own has a join code: **Share ▸
-  Start sharing** puts it there (the app makes such links), **Stop sharing** takes it off. Files
+  Start sharing** puts it there (the app makes such links), **Stop sharing** takes it off, and so
+  does the time those links expire (its team link stops opening then too). Files
   only published, or shared with links that have no code, aren't listed. The list names each file,
   when it last changed and how many people are in it, most recently changed first (at most 500).
 - **In the app.** Home ▸ Online asks the server in **Preferences ▸ Server for online sharing** for

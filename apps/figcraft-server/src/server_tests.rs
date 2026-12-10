@@ -181,8 +181,7 @@ fn revoked_links_stop_working_at_once() {
 #[test]
 fn expired_links_stop_opening_and_say_why() {
     let dir = TempDir::new("expire");
-    let mut cfg = config(dir.path());
-    let mut server = crate::start(&cfg).unwrap();
+    let mut server = crate::start(&config(dir.path())).unwrap();
     let addr = server.addr();
     let mut a = session("Ada");
     let p = publish(&mut a, dir.path(), addr);
@@ -203,16 +202,13 @@ fn expired_links_stop_opening_and_say_why() {
     let link = Invite { server: endpoint.clone(), file: file.clone(), token: client.token.clone() }.link();
     let mut c = join(&link, "Cy");
     pump(&mut [&mut a, &mut c], "Cy in", |s| s.iter().all(|x| live(x)));
-    // Its time comes: the server starts again with its clock past it (the expiry kept moved back).
-    server.stop();
-    let kept = dir.path().join(crate::store::FILES).join(&file).join(crate::disk::LINKS);
-    std::fs::write(&kept, std::fs::read_to_string(&kept).unwrap().replace(&soon.to_string(), "1000000")).unwrap();
-    cfg.listen = addr.to_string();
-    let mut server = start_again(&cfg);
-    // The link no longer opens, and whoever tries is told why; a link without an expiry opens.
+    // Its time comes while the server runs: the link no longer opens, and whoever tries is told
+    // why; a link without an expiry opens.
+    crate::store::set_date(dir.path(), soon);
     let mut d = session("Di");
     d.execute("collab.join", &json!({"link": link})).unwrap();
-    pump(&mut [&mut d], "the refusal", |s| matches!(&s[0].live().status, Status::Failed { reason } if reason.contains("expired on 1970-01-12")));
+    let when = format!("expired on {}", message::utc_date(soon));
+    pump(&mut [&mut d], "the refusal", |s| matches!(&s[0].live().status, Status::Failed { reason } if reason.contains(&when)));
     let mut e = join(&p.view, "Eve");
     pump(&mut [&mut a, &mut e], "Eve in", |s| live(s[1]));
     server.stop();

@@ -419,6 +419,16 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Tests: the time links expire against, by data directory (a server keeps running with it).
+#[cfg(test)]
+static DATES: std::sync::Mutex<BTreeMap<PathBuf, u64>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Tests: links in the data directory `root` expire against `secs` (since 1970) from now on.
+#[cfg(test)]
+pub(crate) fn set_date(root: &Path, secs: u64) {
+    DATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.to_path_buf(), secs);
+}
+
 /// SHA-256 of a token, hex.
 pub fn hash(token: &str) -> String {
     Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
@@ -502,6 +512,16 @@ impl Store {
             return t;
         }
         Instant::now()
+    }
+
+    /// The time links expire against: [`now`], or in tests the time [`set_date`] gave this data
+    /// directory.
+    fn today(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(&t) = DATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&self.root) {
+            return t;
+        }
+        now()
     }
 
     /// Use the data directory `root` (made if missing). Fails when another server or command holds

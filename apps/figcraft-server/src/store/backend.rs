@@ -38,11 +38,11 @@ impl Store {
 
 impl Backend for Store {
     fn admit(&mut self, file: &str, token: &str) -> Result<Admission, String> {
-        let team = self.cfg.hosting.team;
+        let (team, today) = (self.cfg.hosting.team, self.today());
         let entry = self.entry(file)?;
-        let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i)).and_then(|i| entry.links.get(i));
+        let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i, today)).and_then(|i| entry.links.get(i));
         let l = link.ok_or("this link isn't valid (it may have been revoked)")?;
-        match l.expired(now()) {
+        match l.expired(today) {
             Some(why) => Err(why),
             None => Ok(Admission { access: l.access, link: Some(l.id.clone()) }),
         }
