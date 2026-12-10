@@ -395,6 +395,40 @@ fn a_prototype_playing_in_another_window_holds_only_its_files_timers() {
 }
 
 #[test]
+fn a_timer_asked_for_in_another_window_wakes_the_main_window() {
+    let mut s = Session::new();
+    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 10, "widget": true, "permissions": {"access": "read"}});
+    ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(timer_module())}));
+    ex(&mut s, "file.new", json!({}));
+    let other_file = s.ds().unwrap().uid;
+    let mut u = Harness::new(s);
+    u.ctx.set_embed_viewports(false);
+    let geo = crate::restore::Geometry { pos: None, size: egui::vec2(1000.0, 700.0), maximized: false, fullscreen: false };
+    let win = crate::windows::push(&mut u.app, crate::UiState::default(), geo);
+    crate::windows::take_tabs(&mut u.app, win, &[other_file], Some(other_file));
+    // The main window settles until it asks for no frame soon.
+    let idle = |out: &egui::FullOutput| repaint_delay(out, egui::ViewportId::ROOT).is_some_and(|d| d > std::time::Duration::from_secs(1));
+    let mut settled = false;
+    for _ in 0..60 {
+        if idle(&u.frame_output(Vec::new())) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the main window goes idle");
+    // The other window's file gets the ticker; then only that window draws, the main one idle.
+    crate::windows::as_window(&mut u.app, win, |app| ex(&mut app.session, "widget.insert", json!({"plugin": "org.test.ticker", "x": 40, "y": 40})));
+    let vp = crate::windows::viewport(win);
+    let mut input = egui::RawInput { viewport_id: vp, time: Some(u.time + 1.0 / 60.0), ..Default::default() };
+    input.viewports.insert(vp, egui::ViewportInfo::default());
+    let app = &mut u.app;
+    let mut out = u.ctx.run_ui(input, |ui| crate::windows::draw(app, win, ui));
+    out.textures_delta.clear();
+    let wake = repaint_delay(&out, egui::ViewportId::ROOT);
+    assert!(wake.is_some_and(|d| d <= std::time::Duration::from_millis(TIMER_MS)), "the main window wakes for the timer: {wake:?}");
+}
+
+#[test]
 fn the_last_timer_of_a_prototype_redraws_it_at_once() {
     let (mut u, a) = timer_setup();
     let w = insert_ticker(&mut u, a);

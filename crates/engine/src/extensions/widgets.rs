@@ -664,9 +664,15 @@ impl Session {
                 self.message = Some(e.to_string());
             }
         }
+        (fired, self.widget_timers_wait(presented))
+    }
+
+    /// How long until the next widget timer that may fire is due (zero: one is due now; none:
+    /// none is waiting), `presented` as for [`Self::widget_timers_tick`].
+    pub fn widget_timers_wait(&self, presented: &[u64]) -> Option<Duration> {
         let now = Instant::now();
         let waiting = self.plugins.timers.iter().filter(|t| (t.while_presenting || !presented.contains(&t.doc)) && held(self, t.doc).is_none());
-        (fired, waiting.map(|t| t.due.saturating_duration_since(now)).min())
+        waiting.map(|t| t.due.saturating_duration_since(now)).min()
     }
 }
 

@@ -207,6 +207,15 @@ impl FigApp {
         }
     }
 
+    /// After another window's frame, which runs none of the main window's background work: wake
+    /// the main window for the next widget timer that frame asked for or let fire (a presentation
+    /// it ended), so the timer tick finds it.
+    pub(crate) fn wake_for_widget_timers(&self, ctx: &egui::Context) {
+        if let Some(wait) = self.session.widget_timers_wait(&self.presented_files()) {
+            ctx.request_repaint_after_for(wait, egui::ViewportId::ROOT);
+        }
+    }
+
     /// Draw the whole UI: the main window (the other windows draw themselves).
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
