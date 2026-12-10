@@ -304,6 +304,13 @@ impl Backend for Store {
             | Admin::SetMember { .. }
             | Admin::RemoveMember { .. }
             | Admin::RenameMember { .. } => self.team_request(ip, None, req, open, &|_| false),
+            // A team's projects: not kept by this server yet.
+            Admin::TeamProjects
+            | Admin::CreateProject { .. }
+            | Admin::RenameProject { .. }
+            | Admin::RemoveProject { .. }
+            | Admin::MoveFile { .. }
+            | Admin::PublishInto { .. } => failed("this server keeps no projects".into()),
             Admin::Code { file, token } => self.set_code(&file, &token).map_or_else(failed, |code| AdminReply::Code { code }.into()),
             Admin::Owned { files } => self.owned(&files).into(),
             Admin::Team => self.team(open).into(),

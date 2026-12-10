@@ -610,6 +610,25 @@ pub enum Admin {
     /// A member's name, as everyone sees it ([`AdminReply::Done`]). Team admins, or a member about
     /// themself.
     RenameMember { id: String, name: String },
+    // A team's projects, appended likewise. Answered on a member connection ([`OpenTeam`]) or a
+    // managing one; servers older than them can't read them.
+    /// The team list with its projects: [`AdminReply::TeamProjects`]. Any member may ask.
+    TeamProjects,
+    /// A new project ([`AdminReply::Project`]). Members who may edit. Names are unique in the team,
+    /// ignoring case.
+    CreateProject { name: String },
+    /// A project's new name ([`AdminReply::Done`]). Members who may edit.
+    RenameProject { id: String, name: String },
+    /// Remove a project ([`AdminReply::Done`]); its files stay on the team list, in no project.
+    /// Team admins only.
+    RemoveProject { id: String },
+    /// Put a team file in a project, or in none (`None`) ([`AdminReply::Done`]). Members who may
+    /// edit.
+    MoveFile { file: String, project: Option<String> },
+    /// [`Publish`](Self::Publish) a new team file straight into a project (`None`: in none),
+    /// answered like a member's publish: [`AdminReply::Files`] with the new file. Members who may
+    /// edit.
+    PublishInto { name: String, snapshot: Vec<Change>, project: Option<String> },
 }
 
 impl Admin {
@@ -633,6 +652,27 @@ pub struct TeamFile {
     pub file: FileInfo,
     /// What its team link lets people do.
     pub access: Access,
+}
+
+/// The most projects a team has.
+pub const MAX_PROJECTS: usize = 500;
+
+/// A project of a team: files grouped under a name ([`AdminReply::TeamProjects`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    /// Its id (stable when it is renamed).
+    pub id: String,
+    pub name: String,
+    /// When it was made (seconds since 1970, UTC).
+    pub created: u64,
+}
+
+/// A file of the team list and the project it is in ([`AdminReply::TeamProjects`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub team: TeamFile,
+    /// The id of its project (`None`: in no project).
+    pub project: Option<String>,
 }
 
 /// The most files one [`Admin::Owned`] asks about.
@@ -857,6 +897,16 @@ pub enum AdminReply {
     Invited(InviteInfo),
     /// The answer to [`Admin::Invites`]: the invitations that still work, without their codes.
     Invites(Vec<InviteInfo>),
+    // A team's projects, appended likewise.
+    /// The answer to [`Admin::TeamProjects`]: [`Team`](Self::Team)'s browser address and files,
+    /// each with its project, and the projects (by name).
+    TeamProjects {
+        web: String,
+        files: Vec<ProjectFile>,
+        projects: Vec<ProjectInfo>,
+    },
+    /// The answer to [`Admin::CreateProject`]: the new project.
+    Project(ProjectInfo),
 }
 
 /// A file with what its operator moderates by.
