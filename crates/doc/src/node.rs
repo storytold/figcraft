@@ -883,7 +883,7 @@ impl Node {
             && !self.fills.iter().any(|f| f.visible)
             && !region_fill
             && !self.has_visible_stroke()
-            && !self.effects.iter().any(|e| e.visible)
+            && !self.effects.iter().any(crate::Effect::shows)
     }
 
     /// A section whose contents are hidden: only its name and outline show; its children are

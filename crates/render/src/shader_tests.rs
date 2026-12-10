@@ -298,6 +298,18 @@ fn code_that_cant_be_drawn_leaves_a_pass_through_frame_blending_with_its_backdro
 }
 
 #[test]
+fn code_that_cant_be_drawn_leaves_a_drop_shadow_cast_from_the_outline() {
+    let (mut d, r) = square(Shader::default());
+    let shadow = Effect::of_type("dropShadow").unwrap();
+    d.get_mut(r).unwrap().effects = vec![shadow.clone()];
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_some());
+    let before = render_at(&d, r, (0.0, 0.0));
+    d.get_mut(r).unwrap().effects = vec![shadow, Effect { kind: EffectKind::Shader(code("0.5 + ")), visible: true }];
+    assert!(crate::shadow::outline_caster(&d, d.node(r).unwrap()).is_some(), "still cast from the outline");
+    assert!(render_at(&d, r, (0.0, 0.0)).data() == before.data());
+}
+
+#[test]
 fn parameters_time_and_pointer_change_the_value() {
     let s = Shader { params: vec![figcraft_doc::ShaderParam { name: "k".into(), value: 0.25 }], ..code("fract(k * x + time)") };
     let Some(Ok(p)) = s.code() else { panic!("{:?}", s.code()) };

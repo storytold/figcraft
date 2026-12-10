@@ -102,6 +102,23 @@ fn a_shader_embeds_the_layer_whole_as_the_renderer_draws_it() {
 }
 
 #[test]
+fn a_pattern_source_with_code_that_cant_be_drawn_stays_vector() {
+    use figcraft_color::{PaintKind, PatternPaint};
+    let mut d = Document::new("svg pattern");
+    let page = d.first_page().unwrap();
+    let sources = d.add_page("Sources");
+    let src = d.create(sources, NodeKind::Rectangle, "Cell", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(src).unwrap().fills = vec![Paint::solid(Color::from_hex(FILL).unwrap())];
+    let r = d.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint { kind: PaintKind::Pattern(PatternPaint::new(src.0)), ..Paint::solid(Color::WHITE) }];
+    let plain = export(&d, &[r]);
+    assert!(plain.contains(FILL) && !plain.contains("<image"), "{plain}");
+    let broken = Shader { pattern: figcraft_doc::ShaderPattern::Code, source: "0.5 + ".into(), ..Shader::default() };
+    d.get_mut(src).unwrap().effects = vec![Effect { kind: EffectKind::Shader(broken), visible: true }];
+    assert_eq!(export(&d, &[r]), plain);
+}
+
+#[test]
 fn a_shader_over_a_backdrop_effect_is_one_image_with_the_backdrop_in_it() {
     // On the canvas the shader recolours the blur or glass in its layer: the export draws them
     // together, not the backdrop apart under a shaded layer.
