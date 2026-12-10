@@ -445,15 +445,11 @@ mod tests {
         s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).expect("timeline");
         let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 200, "name": "Stage"})).expect("frame")["id"].clone();
         let names = ["A", "B", "C", "D"];
-        let rects: Vec<_> =
-            names
-                .iter()
-                .map(|name| {
-                    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20, "parent": frame, "name": name})).expect("rect")
-                        ["id"]
-                        .clone()
-                })
-                .collect();
+        let mut rects = Vec::new();
+        for name in names {
+            let rect = json!({"x": 10, "y": 10, "width": 40, "height": 20, "parent": frame, "name": name});
+            rects.push(s.execute("shape.rectangle", &rect).expect("rect")["id"].clone());
+        }
         let group = s.execute("object.group", &json!({"ids": rects, "name": "Fade"})).expect("group")["id"].clone();
         // Half visible at the start, gone at the end: every layer inside is sampled.
         for (time, v) in [(0, 0.5), (1000, 0.0)] {
