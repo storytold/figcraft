@@ -275,6 +275,7 @@ impl<'a> Exporter<'a> {
         // Plus darker: an image of what the layer does to what lies under it (a pattern whose
         // source has plus darker is drawn by the renderer, see `pattern_fill`).
         if self.tiling == 0 && uses_plus_darker(n) && self.place_plus_darker(s, id) {
+            self.plus_darker_links(id, xf, depth);
             return;
         }
         let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.shows()).map(|e| &e.kind).collect();

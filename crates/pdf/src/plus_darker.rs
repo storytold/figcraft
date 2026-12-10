@@ -111,6 +111,28 @@ impl Exporter<'_> {
         true
     }
 
+    /// The hyperlinks of the text in layer `id` (at `xf`, `depth` deep), drawn as an image: noted
+    /// as its vectors would note them (not inside a soft mask, where nothing is clickable).
+    pub(crate) fn plus_darker_links(&mut self, id: NodeId, xf: figcraft_geom::Affine, depth: usize) {
+        let doc = self.doc;
+        let Some(n) = doc.node(id) else { return };
+        if self.masking > 0 || depth > MAX_DEPTH {
+            return;
+        }
+        if matches!(n.kind, NodeKind::Text(_)) {
+            crate::text::record_text_links(self, n, xf);
+        }
+        for c in &n.children {
+            if let Some(cn) = doc.node(*c)
+                && cn.visible
+                && cn.opacity > 0.0
+                && !cn.is_mask
+            {
+                self.plus_darker_links(*c, xf * cn.transform, depth + 1);
+            }
+        }
+    }
+
     /// What node `id` adds to what lies under it in its [`Scope`] (the innermost one being drawn,
     /// else the page), over the area it paints into with its effects: the image that, drawn
     /// normally over what lies under it, gives that drawn with the layer (see [`unblend`]). That
@@ -124,7 +146,8 @@ impl Exporter<'_> {
     /// What lies under node `id` in its scope, and that with the layer drawn, over the area it
     /// paints into with its effects, and that area.
     pub(crate) fn plus_darker_renders(&self, id: NodeId) -> Option<(Pixmap, Pixmap, View)> {
-        let doc = self.doc;
+        let bled = self.bleed_root.and_then(|(r, b)| with_bleed(self.doc, r, b));
+        let doc = bled.as_ref().unwrap_or(self.doc);
         let view = self.raster_view(figcraft_render::raster_bounds(doc, id)?)?;
         let roots = self.scopes.last().map_or_else(|| self.page_ids.clone(), Scope::layers);
         // In a scope, a background blur or glass reads what lies under the scope through every
@@ -134,7 +157,8 @@ impl Exporter<'_> {
             && self.masking == 0
             && self.tiling == 0
             && roots.iter().any(|r| doc.subtree(*r).iter().filter_map(|i| doc.node(*i)).any(|n| n.visible && backdrop::has_effects(n)));
-        // Blurs and glass near the area's edges read beyond it: drawn over a larger one, cut back.
+        // Blurs and glass near the area's edges read beyond it: drawn over a larger one (within
+        // the page, where the export ends), cut back.
         let pad = roots
             .iter()
             .flat_map(|r| doc.subtree(*r))
@@ -144,13 +168,17 @@ impl Exporter<'_> {
             .max()
             .unwrap_or(0)
             .min(4096);
-        let p = f64::from(pad) / view.scale.max(1e-9);
+        let k = view.scale.max(1e-9);
+        let (vr, pr) = (Self::view_rect(&view), self.page_rect);
+        let room = |space: f64| if (space * k).is_finite() { ((space * k).floor().max(0.0) as u32).min(pad) } else { 0 };
+        let (left, top) = (room(vr.x0 - pr.x0), room(vr.y0 - pr.y0));
         let around = View {
-            origin: (view.origin.0 - p, view.origin.1 - p),
+            origin: (view.origin.0 - f64::from(left) / k, view.origin.1 - f64::from(top) / k),
             scale: view.scale,
-            width: view.width.saturating_add(pad * 2),
-            height: view.height.saturating_add(pad * 2),
+            width: view.width.saturating_add(left + room(pr.x1 - vr.x1)),
+            height: view.height.saturating_add(top + room(pr.y1 - vr.y1)),
         };
+        let area = tiny_skia::IntRect::from_xywh(i32::try_from(left).ok()?, i32::try_from(top).ok()?, view.width, view.height)?;
         reads_outside = reads_outside && chain_fits(&self.scopes, &around);
         let mut scene = doc.clone();
         if let Some(scope) = self.scopes.last() {
@@ -165,18 +193,17 @@ impl Exporter<'_> {
         (n.visible, n.opacity) = (true, 0.0);
         if !reads_outside {
             let render = |scene: &Document| {
-                let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
+                let mut pix = Pixmap::new(around.width.clamp(1, 16_384), around.height.clamp(1, 16_384))?;
                 // The scope's layers count their depth from the page, as the export's own walk does.
-                figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(scene, &roots, &view, &mut pix));
-                Some(pix)
+                figcraft_render::at_layer_depth(0, || figcraft_render::render_nodes_into(scene, &roots, &around, &mut pix));
+                pix.clone_rect(area)
             };
             let under = render(&scene)?;
             scene.node_mut(id)?.opacity = opacity;
             let with = render(&scene)?;
             return Some((under, with, view));
         }
-        let levels = self.levels_under(&around)?;
-        let area = tiny_skia::IntRect::from_xywh(i32::try_from(pad).ok()?, i32::try_from(pad).ok()?, view.width, view.height)?;
+        let levels = self.levels_under(doc, &around)?;
         let render = |scene: &Document| within(&levels, None, &|u| draw_roots(scene, &roots, &around, u))?.clone_rect(area);
         let under = render(&scene)?;
         scene.node_mut(id)?.opacity = opacity;
@@ -187,8 +214,7 @@ impl Exporter<'_> {
     /// The surfaces the scopes being drawn lie on, over `around`, outermost first: what lies under
     /// the outermost on the page, then each scope's content up to the next scope, each with how
     /// the scope drawn over it goes onto it (as the renderer's layers read their backdrops).
-    fn levels_under(&self, around: &View) -> Option<Vec<Level>> {
-        let doc = self.doc;
+    fn levels_under(&self, doc: &Document, around: &View) -> Option<Vec<Level>> {
         let first = self.scopes.first()?.start()?;
         let mut page = doc.clone();
         backdrop::hide_above(&mut page, first, &self.page_ids);
@@ -383,6 +409,58 @@ fn keep_under(doc: &Document, scene: &mut Document, id: NodeId, roots: &[NodeId]
         }
         cur = parent;
     }
+}
+
+/// `doc` with frame `root` drawn as the PDF draws a page's frame into a bleed `b` points wide: its
+/// fills reach out to the bleed (their paints keep the frame's box) and it clips to the bleed,
+/// not its box (`Exporter::raster_view` ends at the bleed). `None` when `root` isn't a frame.
+fn with_bleed(doc: &Document, root: NodeId, b: f64) -> Option<Document> {
+    use figcraft_geom::kurbo::Shape;
+    let n = doc.node(root).filter(|n| n.kind.is_frame_like())?;
+    let mut d = doc.clone();
+    // The frame's fills and strokes become layers of their own in it, as plain layers at its box:
+    // the fills first, the strokes over its children when it clips, else under them.
+    let mut part = |at: Option<usize>, kind: NodeKind, fills: bool, grow: f64| -> Option<()> {
+        let id = d.create(root, NodeKind::Rectangle, "", 0.0, 0.0, n.width, n.height).ok()?;
+        d.reparent(id, root, at).ok()?;
+        let parent = d.node(id)?.parent;
+        *d.node_mut(id)? = figcraft_doc::Node {
+            id,
+            parent,
+            children: Vec::new(),
+            kind,
+            transform: figcraft_geom::Affine::translate((-grow, -grow)),
+            width: n.width + 2.0 * grow,
+            height: n.height + 2.0 * grow,
+            fills: if fills { n.fills.clone() } else { Vec::new() },
+            strokes: if fills { Vec::new() } else { n.strokes.clone() },
+            // The bleed is square-cornered, as the PDF draws it.
+            corners: if fills { figcraft_doc::Corners::default() } else { n.corners },
+            effects: Vec::new(),
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            is_mask: false,
+            clip: false,
+            ..n.clone()
+        };
+        Some(())
+    };
+    // A vector network over the bleed, its paints over the frame's box (`width` × `height`).
+    let (w, h) = (n.width + 2.0 * b, n.height + 2.0 * b);
+    let mut network = figcraft_doc::VectorNetwork::from_path(&figcraft_geom::Rect::new(0.0, 0.0, w, h).to_path(0.1));
+    for r in &mut network.regions {
+        r.paint_space =
+            Some(figcraft_doc::RegionPaintSpace { width: n.width, height: n.height, transform: figcraft_geom::Affine::translate((b, b)) });
+    }
+    part(Some(0), NodeKind::Vector { network: network.into() }, true, b)?;
+    if n.has_visible_stroke() {
+        part(if n.clip { None } else { Some(1) }, NodeKind::Rectangle, false, 0.0)?;
+    }
+    let r = d.node_mut(root)?;
+    r.fills.clear();
+    r.strokes.clear();
+    r.clip = false;
+    Some(d)
 }
 
 /// `run` (siblings, in z-order) moved into a new pass-through group in their place, which draws

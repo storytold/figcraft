@@ -412,6 +412,53 @@ fn a_pattern_with_plus_darker_in_its_source_matches_the_png() {
 }
 
 #[test]
+fn plus_darker_over_a_blurring_layer_on_the_page_matches_the_png() {
+    // A frosted pane under the grey one: near the grey pane's top its blur reads the band just
+    // above it.
+    let (mut d, f, _, pane) = scene(false);
+    let band = d.create(f, NodeKind::Rectangle, "Band", 0.0, 30.0, 240.0, 10.0).unwrap();
+    solid(&mut d, band, "F0F0F0");
+    let glass = d.create(f, NodeKind::Rectangle, "Glass", 80.0, 34.0, 120.0, 86.0).unwrap();
+    solid(&mut d, glass, "FFFFFF");
+    let n = d.get_mut(glass).unwrap();
+    n.fills[0].opacity = 0.3;
+    n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(8.0)), visible: true }];
+    d.reparent(pane, f, None).unwrap();
+    d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+}
+
+#[test]
+fn plus_darker_reaches_into_the_print_bleed() {
+    let bleed = |d: &Document, f: NodeId| {
+        let opts = PdfOptions { print: figcraft_doc::PrintSettings { bleed: 10.0, ..Default::default() }, ..Default::default() };
+        rendered_back(&export_pdf(d, &[f], &opts).unwrap(), 2.0)
+    };
+    // The sheet's pixel at frame point (x, y).
+    let at = |p: &Pixels, x: f64, y: f64| p.at(((x + 10.0) * 2.0) as u32, ((y + 10.0) * 2.0) as u32);
+    let close = |a: [u8; 4], b: [u8; 4]| (0..4).all(|c| a[c].abs_diff(b[c]) <= 3);
+    // The pane runs past the frame's right edge: in the bleed it darkens the frame's fill as
+    // inside the trim (both over red).
+    let (mut d, f, _, pane) = scene(false);
+    let n = d.get_mut(pane).unwrap();
+    n.transform = figcraft_geom::Affine::translate((170.0, 40.0));
+    n.blend = BlendMode::PlusDarker;
+    let back = bleed(&d, f);
+    let (inside, past) = (at(&back, 200.0, 80.0), at(&back, 245.0, 80.0));
+    assert!(close(inside, past) && inside[3] == 255 && inside[1] <= 2, "{inside:?} {past:?}");
+    // Wholly in the bleed, the same.
+    d.get_mut(pane).unwrap().transform = figcraft_geom::Affine::translate((242.0, 40.0));
+    let only = at(&bleed(&d, f), 245.0, 80.0);
+    assert!(close(only, past), "{only:?} {past:?}");
+    // A plus-darker frame fills its bleed too.
+    let (mut d, f, ..) = scene(false);
+    d.get_mut(f).unwrap().blend = BlendMode::PlusDarker;
+    let back = bleed(&d, f);
+    assert!(close(at(&back, -5.0, 80.0), at(&back, 5.0, 80.0)) && at(&back, -5.0, 80.0)[3] == 255, "{:?}", at(&back, -5.0, 80.0));
+}
+
+#[test]
 fn the_image_is_what_the_layer_changes() {
     let px = |c: [u8; 4]| {
         let mut p = figcraft_render::Pixmap::new(1, 1).unwrap();
