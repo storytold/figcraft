@@ -766,8 +766,9 @@ fn without_images(messages: &[Message]) -> Vec<Message> {
 }
 
 /// Shorten the oldest messages until the conversation fits `budget`, keeping the last eight
-/// messages whole: the recent steps are what the model is working from. First old tool output and
-/// images go, then long old text; messages stay, so every tool call keeps its result.
+/// messages whole where it can: the recent steps are what the model is working from. First old
+/// tool output and images go, then long old text, then the end of recent tool output; messages
+/// stay, so every tool call keeps its result.
 fn trim_messages(messages: &mut [Message], budget: usize) {
     let keep = messages.len().saturating_sub(8);
     let mut total: usize = messages.iter().map(message_chars).sum();
@@ -791,6 +792,26 @@ fn trim_messages(messages: &mut [Message], budget: usize) {
             let after = message_chars(&messages[i]);
             total = total.saturating_sub(before.saturating_sub(after));
             i += 1;
+        }
+    }
+    // Still too long: recent tool output (several large results in one step) is clipped, oldest
+    // first, by what does not fit; each result stays, with its start.
+    const NOTE: &str = "\n[clipped to fit the model's context window]";
+    for block in messages[keep..].iter_mut().flat_map(|m| m.blocks.iter_mut()) {
+        if total <= budget {
+            break;
+        }
+        if let Block::ToolResult { text, .. } = block
+            && text.len() > 200 + NOTE.len()
+        {
+            let mut end = text.len().saturating_sub(total - budget + NOTE.len()).max(200);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let before = text.len();
+            text.truncate(end);
+            text.push_str(NOTE);
+            total = total.saturating_sub(before.saturating_sub(text.len()));
         }
     }
 }
@@ -1280,18 +1301,10 @@ mod tests {
         let mut agent = agent_for("https://example.test/v1", "m");
         report(&mut agent, ModelLimits::default());
         let budget = agent.budget();
-        // The last steps are kept whole by trimming; each fits alone, together they do not.
-        let step = |_| Message {
-            role: Role::User,
-            blocks: vec![Block::ToolResult {
-                id: "t".into(),
-                name: "inspect_document".into(),
-                ok: true,
-                text: "x".repeat(budget / 4),
-                images: vec![],
-            }],
-        };
-        // Older steps trimming would shorten, then six recent ones that never fit together.
+        // Long messages among the last steps are kept whole by trimming (only tool output there is
+        // clipped); each fits alone, together they do not.
+        let step = |_| Message::user_text("x".repeat(budget / 4));
+        // Older steps trimming would shorten, then recent ones that never fit together.
         agent.messages = (0..10).map(step).collect();
         let before = agent.messages.clone();
         let err = agent.sendable().err().unwrap_or_default();
@@ -1497,6 +1510,43 @@ mod tests {
         let body: Value = serde_json::from_str(&bodies.try_recv().expect("the request reached the model")).expect("json");
         assert!(body.to_string().contains(&context), "sent whole");
         assert_eq!(body["max_tokens"], OUTPUT_CAP, "a long answer is asked for");
+    }
+
+    #[test]
+    fn a_step_of_several_large_tool_results_on_a_small_window_leaves_the_conversation_usable() {
+        // A model with a small window, and a step that inspected the document three times.
+        let models = json!({"data": [{"id": "m", "context_window": 64_000, "max_output_tokens": 4_096}]});
+        let (base, bodies) = stand_in(models, |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "m");
+        let ids = ["c1", "c2", "c3"];
+        agent.messages.push(Message::user_text("look at the whole file"));
+        agent.messages.push(Message {
+            role: Role::Assistant,
+            blocks: ids.iter().map(|id| Block::ToolCall { id: (*id).into(), name: "inspect_document".into(), args: json!({}) }).collect(),
+        });
+        agent.messages.push(Message {
+            role: Role::User,
+            blocks: ids
+                .iter()
+                .map(|id| Block::ToolResult {
+                    id: (*id).into(),
+                    name: "inspect_document".into(),
+                    ok: true,
+                    text: "x".repeat(TOOL_TEXT_MAX),
+                    images: vec![],
+                })
+                .collect(),
+        });
+        agent.messages.push(Message { role: Role::Assistant, blocks: vec![Block::Text("Here is the file.".into())] });
+        let cancel = Arc::new(AtomicBool::new(false));
+        agent.run_turn("now make the header darker", None, &|_| {}, &cancel).expect("the follow-up goes out");
+        let body: Value = serde_json::from_str(&bodies.try_recv().expect("the request reached the model")).expect("json");
+        let answered: Vec<&str> = body["messages"].as_array().into_iter().flatten().filter_map(|m| m["tool_call_id"].as_str()).collect();
+        assert_eq!(answered, ids, "every call keeps its result: {body}");
+        assert!(body.to_string().contains("now make the header darker"));
+        assert!(agent.messages.iter().map(message_chars).sum::<usize>() < 3 * TOOL_TEXT_MAX, "the saved tool output was clipped");
+        // And the request after that.
+        agent.run_turn("and the footer", None, &|_| {}, &cancel).expect("still usable");
     }
 
     #[test]
