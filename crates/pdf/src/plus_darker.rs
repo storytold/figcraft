@@ -8,6 +8,9 @@
 //! a group with opacity), a mask's layers or a mask's own drawing, what lies under it is that
 //! content, and the image goes inside the PDF's group for it, which then goes on as before.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use figcraft_color::{BlendMode, Paint};
 use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind};
 use figcraft_render::{Pixmap, View, backdrop};
@@ -127,10 +130,28 @@ impl Exporter<'_> {
         // In a scope, a background blur or glass reads what lies under the scope through every
         // scope it is in, as on the canvas (not in soft masks or pattern tiles, which the PDF draws
         // without them).
-        let reads_outside = !self.scopes.is_empty()
+        let mut reads_outside = !self.scopes.is_empty()
             && self.masking == 0
             && self.tiling == 0
             && roots.iter().any(|r| doc.subtree(*r).iter().filter_map(|i| doc.node(*i)).any(|n| n.visible && backdrop::has_effects(n)));
+        // Blurs and glass near the area's edges read beyond it: drawn over a larger one, cut back.
+        let pad = roots
+            .iter()
+            .flat_map(|r| doc.subtree(*r))
+            .filter_map(|i| doc.node(i))
+            .filter(|n| backdrop::has_effects(n))
+            .map(|n| backdrop::pad(n, view.scale))
+            .max()
+            .unwrap_or(0)
+            .min(4096);
+        let p = f64::from(pad) / view.scale.max(1e-9);
+        let around = View {
+            origin: (view.origin.0 - p, view.origin.1 - p),
+            scale: view.scale,
+            width: view.width.saturating_add(pad * 2),
+            height: view.height.saturating_add(pad * 2),
+        };
+        reads_outside = reads_outside && chain_fits(&self.scopes, &around);
         let mut scene = doc.clone();
         if let Some(scope) = self.scopes.last() {
             scope.as_content(&mut scene, reads_outside);
@@ -154,23 +175,6 @@ impl Exporter<'_> {
             let with = render(&scene)?;
             return Some((under, with, view));
         }
-        // Blurs and glass near the area's edges read beyond it: drawn over a larger one, cut back.
-        let pad = roots
-            .iter()
-            .flat_map(|r| scene.subtree(*r))
-            .filter_map(|i| scene.node(i))
-            .filter(|n| backdrop::has_effects(n))
-            .map(|n| backdrop::pad(n, view.scale))
-            .max()
-            .unwrap_or(0)
-            .min(4096);
-        let p = f64::from(pad) / view.scale.max(1e-9);
-        let around = View {
-            origin: (view.origin.0 - p, view.origin.1 - p),
-            scale: view.scale,
-            width: view.width.saturating_add(pad * 2),
-            height: view.height.saturating_add(pad * 2),
-        };
         let levels = self.levels_under(&around)?;
         let area = tiny_skia::IntRect::from_xywh(i32::try_from(pad).ok()?, i32::try_from(pad).ok()?, view.width, view.height)?;
         let render = |scene: &Document| within(&levels, None, &|u| draw_roots(scene, &roots, &around, u))?.clone_rect(area);
@@ -259,6 +263,52 @@ impl Scope {
             Scope::Run { mask: None, .. } => Some((1.0, BlendMode::Normal, None)),
         }
     }
+}
+
+/// Bytes the surfaces a plus-darker layer's backdrop is rebuilt on may hold at once, as the
+/// renderer's own budget for nested layers: two of its largest layer.
+const BUDGET: u64 = 2 << 30;
+
+thread_local! {
+    /// The budget (tests lower it), and the most a rebuilt backdrop has held in this thread's life.
+    static LIMIT: Cell<u64> = const { Cell::new(BUDGET) };
+    static PEAK: Cell<u64> = const { Cell::new(0) };
+}
+
+static WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the surfaces [`Exporter::levels_under`] and the two renders over it hold for `scopes`
+/// over `around` are within the budget: one RGBA surface per scope, one it is drawing, the two
+/// renders, and a coverage mask (and the surface it is measured on) per mask. Past it, the
+/// scope's blurs and glass read the scope alone, as in soft masks, and a warning says so (once).
+fn chain_fits(scopes: &[Scope], around: &View) -> bool {
+    let px = u64::from(around.width.clamp(1, 16_384)) * u64::from(around.height.clamp(1, 16_384));
+    let masks = scopes.iter().filter(|s| matches!(s, Scope::Run { mask: Some(_), .. })).count() as u64;
+    let surfaces = scopes.len() as u64 + 3 + u64::from(masks > 0);
+    let bytes = px.saturating_mul(surfaces * 4 + masks);
+    if bytes > LIMIT.with(Cell::get) {
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            log::warn!(
+                "PDF export: plus darker under {} nested layers needs more than {} MB; blurs inside them read those layers alone",
+                scopes.len(),
+                LIMIT.with(Cell::get) >> 20
+            );
+        }
+        return false;
+    }
+    PEAK.with(|c| c.set(c.get().max(bytes)));
+    true
+}
+
+/// Tests: run `f` with a budget of `limit` bytes on this thread; returns what it gave and the most
+/// a rebuilt backdrop held in it.
+#[cfg(test)]
+pub(crate) fn within_budget<T>(limit: u64, f: impl FnOnce() -> T) -> (T, u64) {
+    let was = LIMIT.with(|c| c.replace(limit));
+    PEAK.with(|c| c.set(0));
+    let out = f();
+    LIMIT.with(|c| c.set(was));
+    (out, PEAK.with(Cell::get))
 }
 
 /// A surface that a scope is drawn onto, and how the scope goes onto it.

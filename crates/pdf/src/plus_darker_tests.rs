@@ -4,7 +4,7 @@
 use figcraft_color::{BlendMode, Color, Paint};
 use figcraft_doc::{Blur, Document, Effect, EffectKind, MaskType, NodeId, NodeKind};
 
-use crate::plus_darker::{own_layer, unblend};
+use crate::plus_darker::{own_layer, unblend, within_budget};
 use crate::{PdfOptions, export_pdf};
 
 fn solid(d: &mut Document, id: NodeId, hex: &str) {
@@ -320,6 +320,29 @@ fn a_blurring_plus_darker_layer_in_nested_translucent_groups_matches_the_png() {
     d.get_mut(pane).unwrap().blend = BlendMode::PlusDarker;
     let (diff, _) = pdf_vs_png(&d, f);
     assert!(diff <= 3, "{diff} (normal: {normal})");
+}
+
+#[test]
+fn a_deep_nest_of_translucent_groups_stays_within_the_budget() {
+    // The blurring pane ten translucent groups deep: its backdrop holds a surface per group.
+    let (mut d, f, g, pane) = scene(true);
+    let mut outer = g.unwrap();
+    for _ in 0..10 {
+        let inner = d.create(outer, NodeKind::Group, "Inner", 0.0, 0.0, 160.0, 100.0).unwrap();
+        d.get_mut(inner).unwrap().opacity = 0.9;
+        outer = inner;
+    }
+    d.reparent(pane, outer, None).unwrap();
+    let n = d.get_mut(pane).unwrap();
+    n.blend = BlendMode::PlusDarker;
+    n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(8.0)), visible: true }];
+    let export = || export_pdf(&d, &[f], &PdfOptions::default()).unwrap();
+    let (_, whole) = within_budget(u64::MAX, export);
+    assert!(whole > 0);
+    // With room for less than that, the pane is still an image, drawn within the budget.
+    let (pdf, held) = within_budget(whole / 2, export);
+    assert!(held <= whole / 2, "{held} of {whole}");
+    assert!(images(&pdf) > 0);
 }
 
 #[test]
