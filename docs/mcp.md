@@ -2438,6 +2438,52 @@ only: a host stops hosting it, a guest leaves it.
   Preferences checkbox. Starting the app with an invite link (`figcraft "figcraft://join?…"`)
   joins that session.
 
+### Teams on a server
+
+A `figcraft-server` whose operator keeps team members ([`server.md`](server.md)) gives each person
+a key of their own. The session joins with an invitation and keeps the key with the preferences
+(the attached app saves it; a headless session keeps it while it runs). **No result carries the
+key**: the commands name a team by its server address (`team`, as `team.list` gives it), and the
+files of a team open with the key without it ever being shown. Every command that asks the server
+opens a member connection of its own; a server that can't be reached, or that no longer knows the
+key (the member was taken out), says so in the error or in `team.files`' `state` and `reason`.
+
+- `team.join {link, name?}` joins the team an invitation link names
+  (`figcraft://team?server=…&invite=<code>`, with `&cert=…` for a server with a certificate of its
+  own, or the browser's `<web>#team=<link>`) as `name` (1 to 64 characters; default: your name in
+  Preferences) → the team as `team.list` gives it. One membership per server; a wrong, used-up or
+  expired invitation, or a name someone in the team goes by, is the server's refusal.
+- `team.list {}` → `{teams: [{team, host, name, member, me, access, admin, web, joined, files,
+  problem, removed}], max}`: the teams this session is a member of, as last heard (no network).
+- `team.files {team}` → `{team, name, access, admin, web, state: listed | offline, reason, removed,
+  files: [{file, name, project, title, updated, people, access, link, webLink}]}`: the team's files,
+  most recently changed first. `project` is the part of the name before " · " (null without one);
+  `link` is the file's team link (`figcraft://join?…&team=1`, no secret: every member opens it with
+  their own key) and `webLink` the same in the server's browser build.
+- `team.open {team, file}` → `{session, status: "connecting", document, alreadyOpen, file, team}`:
+  joins the file with the member's key (poll `collab.peers` until `"live"`; its `link` is the team
+  link). `collab.join {link}` with a team link of a server this session is a member of does the
+  same.
+- `team.publish {team, name?, board?}` puts the open file in the team (`board: true` / `false`: a
+  new empty board / design file first, named `name`): uploaded on a member connection, on the team
+  list for every member at once, and this tab syncs through the server as the team's file. Needs
+  edit access. Returns the session as `collab.peers` does.
+- `team.members {team}` → `{team, me, admin, members: [{id, name, access, admin, joined, online,
+  me}], max}`.
+- `team.invite {team, access, admin?, label?, maxUses?, days?}` → `{id, link, web, access, admin,
+  label, uses, maxUses, expires, created}`: a new invitation (`maxUses` 0 and `days` 0, the
+  defaults: any number of people, never stops). `link` carries the invitation's code, shown this
+  once: hand it only to the people invited; `web` is the same for the browser, when the team has a
+  browser build. Team admins only, like `team.invites {team}` (the invitations that still work,
+  without codes), `team.revokeInvite {team, id}`, `team.setMember {team, id, access, admin?}`
+  (their open files close and they join again with the new access) and `team.removeMember {team,
+  id}` (their key stops working).
+- `team.rename {team, id?, name}` renames yourself (no `id`), or anyone for a team admin.
+- `team.leave {team, forget?}` → `{left, team, onServer}` takes you out of the team on its server,
+  then forgets the team and its key here; a key the server no longer knows is forgotten as well,
+  and `forget: true` drops a team whose server can't be reached (`onServer: true`: it couldn't be
+  told).
+
 ### Plugins
 
 Sandboxed WebAssembly plugins act through the same commands (see [`plugins.md`](plugins.md) for the
