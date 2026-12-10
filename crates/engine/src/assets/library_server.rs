@@ -279,7 +279,8 @@ impl Session {
         if let Some(why) = crate::file_access::network_refused() {
             return Err(EngineError::Other(why));
         }
-        let usage = self.doc().ok().map(|d| {
+        let usage = self.ds().ok().filter(|ds| self.reports_usage(ds.uid)).map(|ds| {
+            let d = ds.doc.as_ref();
             let id = d.libraries.enabled.iter().find(|l| l.path == path).map(|l| l.id.clone()).unwrap_or_default();
             usage(d, &id)
         });
@@ -290,6 +291,20 @@ impl Session {
             Err(e) => Err(e.to_string()),
         };
         self.take_library(path, reply).map_err(EngineError::Other)
+    }
+
+    /// Whether open document `uid` may tell its team libraries' servers how it uses them: their
+    /// usage, insertions and detachments, which go with the document's name, and everyone who
+    /// opens a library's usage sees them. A file of a team you are a member of tells them only
+    /// while the team's list, as last heard ([`TeamNow`](crate::members::TeamNow)), has it as the
+    /// whole team's: not one private to someone, or about to be made private, and not one the list
+    /// doesn't have (not heard yet, or no longer listed), as it can't tell. Any other document
+    /// tells them.
+    pub(crate) fn reports_usage(&self, uid: u64) -> bool {
+        self.live.iter().filter(|l| l.doc_uid == Some(uid)).filter_map(|l| l.member.as_ref()).all(|m| {
+            let listed = self.team_now(&m.server).filter(|n| n.files.iter().flatten().any(|f| f.file == m.file));
+            !m.private && listed.is_some_and(|n| n.private_to(&m.file).is_none())
+        })
     }
 
     /// Whether team library `link` is one you added or checked here ([`Prefs::team_libraries`](crate::Prefs)):
@@ -321,7 +336,8 @@ impl Session {
     /// [`Self::refresh_server_libraries`], asking only the libraries behind links `only` when given
     /// (a plugin's check asks no other library).
     pub(crate) fn refresh_libraries(&mut self, only: Option<&[String]>) {
-        let Ok(doc) = self.doc() else { return };
+        let Ok(ds) = self.ds() else { return };
+        let (doc, reports) = (ds.doc.as_ref(), self.reports_usage(ds.uid));
         let jobs: Vec<(String, LibraryReq)> = doc
             .libraries
             .enabled
@@ -332,16 +348,19 @@ impl Session {
                     Some(Ok(lib)) => Some(lib.manifest.version),
                     _ => None,
                 };
-                // Then the detaches and insertions, when there are any (a server from before them
-                // refuses the request, and nothing comes of it).
-                let reports = [
-                    detached(doc, &l.id).map(LibraryReq::ReportDetached),
-                    inserted(doc, &l.id).map(LibraryReq::ReportInserted),
-                    asset_usage(doc, &l.id).map(LibraryReq::ReportAssets),
-                ];
-                let asset_reports = asset_action_reports(doc, &l.id).into_iter().map(LibraryReq::ReportAssetActions);
-                let fetch = LibraryReq::Fetch { have, usage: Some(usage(doc, &l.id)) };
-                std::iter::once(fetch).chain(reports.into_iter().flatten()).chain(asset_reports).map(|req| (l.path.clone(), req))
+                let fetch = LibraryReq::Fetch { have, usage: reports.then(|| usage(doc, &l.id)) };
+                // Then the detaches and insertions, when there are any and the document tells them
+                // (a server from before them refuses the request, and nothing comes of it).
+                let told = reports.then(|| {
+                    let counts = [
+                        detached(doc, &l.id).map(LibraryReq::ReportDetached),
+                        inserted(doc, &l.id).map(LibraryReq::ReportInserted),
+                        asset_usage(doc, &l.id).map(LibraryReq::ReportAssets),
+                    ];
+                    let assets = asset_action_reports(doc, &l.id).into_iter().map(LibraryReq::ReportAssetActions);
+                    counts.into_iter().flatten().chain(assets).collect::<Vec<_>>()
+                });
+                std::iter::once(fetch).chain(told.unwrap_or_default()).map(|req| (l.path.clone(), req))
             })
             .collect();
         // Confined to automation roots, nothing reaches a server (#1095).
@@ -362,6 +381,7 @@ impl Session {
     pub(crate) fn library_published(&mut self, session: crate::live::SessionId, library: &str, version: u64) {
         let Some(uid) = self.live.get(session).and_then(|l| l.doc_uid) else { return };
         let Some(doc) = self.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.clone()) else { return };
+        let reports = self.reports_usage(uid);
         let newer = |path: &str| match self.libraries.cached(path) {
             Some(Ok(lib)) => lib.manifest.version < version,
             _ => true,
@@ -376,7 +396,7 @@ impl Session {
                     Some(Ok(lib)) => Some(lib.manifest.version),
                     _ => None,
                 };
-                (l.path.clone(), LibraryReq::Fetch { have, usage: Some(usage(&doc, &l.id)) })
+                (l.path.clone(), LibraryReq::Fetch { have, usage: reports.then(|| usage(&doc, &l.id)) })
             })
             .collect();
         // Confined to automation roots, nothing reaches a server (#1095).

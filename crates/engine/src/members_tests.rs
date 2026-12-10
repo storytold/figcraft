@@ -11,15 +11,17 @@
 //! projects is listed as before, by name. A file private to you is listed as yours (another
 //! member's never is); making a file private, sharing it again, archiving and restoring it go to the
 //! server and show in the list at once; a new file made private is made so once it is on the
-//! server; an open file made private to someone else closes with the server's reason; and a server
-//! older than private files says so.
+//! server; an open file made private to someone else closes with the server's reason; a file
+//! private to someone tells its team libraries nothing about how it uses them; and a server older
+//! than private files says so.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use figcraft_collab::message::{
-    Access, Admin, AdminReply, ClientMsg, FileInfo, InviteInfo, MemberInfo, Membership, ProjectFile, ProjectInfo, TeamFile, TeamInfo,
+    Access, Admin, AdminReply, ClientMsg, FileInfo, InviteInfo, LibraryReq, MemberInfo, Membership, ProjectFile, ProjectInfo, TeamFile, TeamInfo,
 };
+use figcraft_doc::{DetachCount, LibraryLink, NodeId};
 use serde_json::{Value, json};
 
 use crate::live::{Event, HostOptions, LiveLink, NetRequest, Presence, PublishOptions, Published, Role, Secret, SessionInfo};
@@ -71,6 +73,8 @@ struct Script {
     background: bool,
     out: Vec<(u64, NetRequest)>,
     answers: Vec<Event>,
+    /// Requests about team libraries sent in the background (the library's link and the request).
+    libraries: Vec<(String, LibraryReq)>,
 }
 
 struct Link(Arc<Mutex<Script>>);
@@ -345,6 +349,10 @@ impl LiveLink for Link {
         let key = format!("{KEY}{}", s.members.len());
         s.members.push((me.clone(), key.clone()));
         Ok(Membership { key, team: info(&me) })
+    }
+    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) -> bool {
+        self.0.lock().unwrap().libraries.extend(jobs);
+        true
     }
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
         let mut s = self.0.lock().unwrap();
@@ -1201,6 +1209,58 @@ fn a_new_private_file_is_made_private_to_you_once_it_is_on_the_server() {
     s.live_poll();
     assert_eq!(asked_private(&script).len(), 1);
     assert!(err(&mut s, "team.new", json!({"team": SERVER, "private": "yes"})).contains("`private`"));
+}
+
+/// A team file private to someone tells its team libraries nothing: the usage report and the
+/// insertion and detach counts go with the file's name, which everyone who opens the library's
+/// usage sees. Shared with the whole team, it tells them as any file does.
+#[test]
+fn a_private_team_file_tells_its_team_libraries_nothing() {
+    const KIT: &str = "figcraft://join?host=team.example:443&file=kit&token=KitViewTokenKitView01";
+    let (mut s, script) = with_projects(false);
+    ex(&mut s, "team.new", json!({"team": SERVER, "private": true}));
+    // The new file uses a team library checked here, and placed and detached its components.
+    let libraries = s.doc_mut().unwrap().libraries_mut();
+    libraries.enabled.push(LibraryLink { id: "kit".into(), name: "Kit".into(), path: KIT.into(), version: 1, ..Default::default() });
+    libraries.inserted.push(DetachCount { library: "kit".into(), key: NodeId(7), count: 3 });
+    libraries.detached.push(DetachCount { library: "kit".into(), key: NodeId(7), count: 1 });
+    s.allow_library(KIT);
+    let name = s.doc().unwrap().name.clone();
+    // What the Assets panel's checks and a library's notice of a new version send now.
+    let sent = |s: &mut Session| {
+        script.lock().unwrap().libraries.clear();
+        s.refresh_server_libraries();
+        let session = s.live().id;
+        s.library_published(session, "kit", 9);
+        let sent: Vec<LibraryReq> = script.lock().unwrap().libraries.drain(..).map(|(_, r)| r).collect();
+        assert!(sent.iter().filter(|r| matches!(r, LibraryReq::Fetch { .. })).count() == 2, "{sent:?}");
+        sent
+    };
+    let tells_nothing = |sent: &[LibraryReq]| sent.iter().all(|r| matches!(r, LibraryReq::Fetch { usage: None, .. }));
+    // On its way to the server, to be private: nothing.
+    assert!(tells_nothing(&sent(&mut s)));
+    // On the server and private to you (as the team's list says): nothing.
+    let published = Published {
+        server: SERVER.into(),
+        file: "n1".into(),
+        name: name.clone(),
+        edit: team_link(SERVER, "n1"),
+        view: String::new(),
+        owner: None,
+        expires: None,
+    };
+    script.lock().unwrap().events.push(Event::Published(published));
+    s.live_poll();
+    script.lock().unwrap().files.push(file("n1", &name, 30, 1));
+    assert_eq!(listed(&mut s, "n1").map(|f| f["mine"].clone()), Some(json!(true)));
+    assert!(tells_nothing(&sent(&mut s)));
+    // The whole team's again: its usage, insertions and detachments, under its name.
+    ex(&mut s, "team.setPrivate", json!({"team": SERVER, "file": "n1", "private": false}));
+    let told = sent(&mut s);
+    let usage = told.iter().filter_map(|r| if let LibraryReq::Fetch { usage: Some(u), .. } = r { Some(u.file.as_str()) } else { None });
+    assert_eq!(usage.collect::<Vec<_>>(), [name.as_str(), name.as_str()]);
+    assert!(told.iter().any(|r| matches!(r, LibraryReq::ReportInserted(d) if d.file == name)), "{told:?}");
+    assert!(told.iter().any(|r| matches!(r, LibraryReq::ReportDetached(d) if d.file == name)), "{told:?}");
 }
 
 #[test]

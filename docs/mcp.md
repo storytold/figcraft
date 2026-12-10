@@ -2535,10 +2535,14 @@ reached, or that no longer knows the key (the member was taken out), says so in 
   shown someone else's), and the server disconnects the others in it (an open copy closes with
   the server's reason, for good). `private: false` shares it with the whole team again: your own
   private file at any access, or any file for an admin. `listed` is false once the file is
-  private to someone else: it leaves your list. `team.setArchived {team, file, archived}` →
-  `{team, file, archived}` archives a file (it leaves the project rows but is kept and still
-  opens) or restores it; edit access, and a private file's member alone. A server older than
-  private and archived files answers both with an error that says so.
+  private to someone else: it leaves your list. An open file private to someone tells its team
+  libraries nothing about how it uses them (usage, insertions and detachments go with the file's
+  name, which everyone who reads a library's usage sees); a team file tells them only once the
+  team's list (`team.files`) has shown it as the whole team's in this run.
+  `team.setArchived {team, file, archived}` → `{team, file, archived}` archives a file (it leaves
+  the project rows but is kept and still opens) or restores it; edit access, and a private file's
+  member alone. A server older than private and archived files answers both with an error that
+  says so.
 - `team.members {team}` → `{team, me, admin, members: [{id, name, role, access, admin, joined,
   online, me}], max}`. `role` is `admin` (edits too, invites people and changes members), `edit`,
   `comment` or `view`; one member on several devices is listed once.
