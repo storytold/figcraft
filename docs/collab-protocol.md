@@ -309,7 +309,8 @@ images left out of it share the limits a whole welcome has: the client refuses a
 `base` and listed images together exceed its message size limit, and one whose delta snapshot and
 listed images (keys and bytes) together exceed the 512 MiB a delta snapshot's reader may build; the
 server sends `base` as a delta snapshot only within that ceiling and as a snapshot otherwise. The
-client holds at most 65,536 messages (and that many bytes) behind a lean welcome. The
+client holds at most 65,536 messages behind a lean welcome, and no more bytes of them in all than
+its size limit for one message from the server (1 GiB by default). The
 connection holds the welcome and everything after it until every image is there, checks that each
 image is as long as the welcome said and that its bytes hash to its key before keeping or showing
 it (a server that sends anything else ends the join; bytes from the cache that fail the check are
