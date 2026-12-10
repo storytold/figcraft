@@ -156,6 +156,20 @@ fn a_boards_design_panel_opens_when_asked_for_and_prototyping_is_not_offered() {
     assert!(u.app.ui.board_panel, "view.design on a design file doesn't toggle the board's panel");
 }
 
+/// In a narrow window the top-right pill's Design panel button opens the panel the way a narrow
+/// window shows it, in place of the canvas.
+#[test]
+fn a_narrow_windows_board_opens_its_panel_from_the_top_right_pill() {
+    let mut u = board();
+    u.screen = egui::vec2(600.0, 900.0);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    assert!(u.app.ui.narrow && u.app.ui.right_panel_rect.is_none(), "a narrow window, no panel");
+    let design = top_pill_control(&mut u, "Design panel").center();
+    click(&mut u, design);
+    assert!(u.app.ui.right_panel_rect.is_some(), "the Design panel opens");
+}
+
 #[test]
 fn a_board_offers_share_in_its_top_right_pill_while_its_panel_is_hidden() {
     let mut u = board();

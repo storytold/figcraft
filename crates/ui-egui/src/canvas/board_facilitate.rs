@@ -99,7 +99,12 @@ fn people_and_share(app: &mut FigApp, ui: &mut Ui) {
     crate::live::people_bar(app, ui, people);
     let tip = crate::shortcuts::tip(tr("Design panel"), "view.design");
     if icons::button(ui, Icon::Panels, CELL, false, tip).clicked() {
-        app.run("view.design", json!({}));
+        // A narrow window shows one side panel at a time, opened as its own Design button does.
+        if app.ui.narrow {
+            app.ui.mobile_panel = Some(crate::MobilePanel::Right);
+        } else {
+            app.run("view.design", json!({}));
+        }
     }
     ui.add_space(4.0);
     let (share, _) = ui.allocate_exact_size(vec2(crate::right::share_width(ui), CELL), egui::Sense::hover());
