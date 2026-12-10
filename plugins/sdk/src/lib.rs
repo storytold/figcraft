@@ -35,7 +35,8 @@
 //! widget's callback can [`show_ui`]: the panel's callbacks then come with both [`Input::event`] and
 //! [`Input::widget`] (its state; no target, field or menu), and [`render_widget`] redraws it.
 //! With API 13 a widget's callback can ask to be called back once more after a delay
-//! ([`widget_timer`]); that call back comes with [`Widget::timer`] set.
+//! ([`widget_timer`]); that call back comes with [`Widget::timer`] set. With API 14 a field can
+//! have a placeholder, a length limit and a single line ([`TextField`]).
 //!
 //! The SDK is `no_std` (it needs `alloc`); outside WebAssembly every host call fails, so a plugin's
 //! own logic can still be unit-tested on the host. See `docs/plugins.md` for the ABI underneath.
@@ -199,6 +200,75 @@ pub fn close_ui() {
 pub fn render_widget(widget: &Value) -> Result<()> {
     let spec = serde_json::to_string(widget).map_err(|e| e.to_string())?;
     if host::widget_render(spec.as_bytes()) == 0 { Ok(()) } else { Err(String::from_utf8_lossy(&host::reply()).into_owned()) }
+}
+
+/// An editable text field for a widget description (API 4; its settings, API 14): a text layer
+/// whose `field` names it, showing `value`. Add the look you want (`size`, `color`, `width`…) to
+/// the JSON [`TextField::to_value`] gives.
+///
+/// ```ignore
+/// let mut label = TextField::new("label", &value).placeholder("Add a label").max_length(40).single_line().to_value();
+/// label["size"] = json!(12);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextField {
+    /// The field's name: an edit calls back with it, and its value is kept in the state under it.
+    pub field: String,
+    /// What the field shows.
+    pub value: String,
+    /// Shown, dimmer, while the field is empty; never its value (empty: none).
+    pub placeholder: String,
+    /// Typing and pasting stop at this many characters (1–1,000), and a longer value is refused.
+    pub max_length: Option<u32>,
+    /// Enter ends the edit instead of starting a line, and pasted line breaks become spaces.
+    pub single_line: bool,
+}
+
+impl TextField {
+    /// Field `field` showing `value`, with no settings (an API 4 field).
+    pub fn new(field: &str, value: &str) -> TextField {
+        TextField { field: field.into(), value: value.into(), ..TextField::default() }
+    }
+
+    /// API 14: show `text` while the field is empty.
+    pub fn placeholder(mut self, text: &str) -> TextField {
+        self.placeholder = text.into();
+        self
+    }
+
+    /// API 14: take at most `chars` characters.
+    pub fn max_length(mut self, chars: u32) -> TextField {
+        self.max_length = Some(chars);
+        self
+    }
+
+    /// API 14: one line: Enter ends the edit.
+    pub fn single_line(mut self) -> TextField {
+        self.single_line = true;
+        self
+    }
+
+    /// The text layer, as JSON for [`render_widget`]. A value longer than `max_length` is cut
+    /// short, and a single line's line breaks become spaces, so the description fits the field.
+    pub fn to_value(&self) -> Value {
+        let mut text = if self.single_line { self.value.replace("\r\n", " ").replace(['\r', '\n'], " ") } else { self.value.clone() };
+        if let Some(n) = self.max_length {
+            text = text.chars().take(n as usize).collect();
+        }
+        let mut v = json!({"type": "text", "field": self.field, "text": text});
+        if let Some(o) = v.as_object_mut() {
+            if !self.placeholder.is_empty() {
+                o.insert("placeholder".into(), json!(self.placeholder));
+            }
+            if let Some(n) = self.max_length {
+                o.insert("maxLength".into(), json!(n));
+            }
+            if self.single_line {
+                o.insert("singleLine".into(), json!(true));
+            }
+        }
+        v
+    }
 }
 
 /// Ask for the widget being called back to be called back once more, `after_ms` milliseconds from
@@ -448,5 +518,12 @@ mod tests {
         let t = Input::parse(r#"{"widget":{"id":9,"state":{},"event":{"timer":"tick"}}}"#).unwrap_or_default().widget.unwrap_or_default();
         assert_eq!((t.timer.as_deref(), t.target.is_none()), (Some("tick"), true));
         assert!(widget_timer("tick", 1000.0, false).is_err());
+    }
+
+    #[test]
+    fn text_fields_describe_their_settings_and_fit_their_value() {
+        assert_eq!(TextField::new("label", "Hi").to_value(), json!({"type": "text", "field": "label", "text": "Hi"}), "an API 4 field");
+        let v = TextField::new("label", "one\ntwo three").placeholder("Name").max_length(7).single_line().to_value();
+        assert_eq!(v, json!({"type": "text", "field": "label", "text": "one two", "placeholder": "Name", "maxLength": 7, "singleLine": true}));
     }
 }
