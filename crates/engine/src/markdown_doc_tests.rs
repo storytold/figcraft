@@ -139,7 +139,18 @@ fn layers_go_in_a_document_only_through_its_source() {
     assert!(s.execute("node.set", &json!({"id": r, "props": {"markdown": "# No"}})).is_err(), "a rectangle is no document");
     assert!(s.execute("node.create", &json!({"type": "frame", "markdown": "# No"})).is_err());
     assert!(s.execute("file.exportMarkdown", &json!({"id": r})).is_err());
-    assert_eq!(node(&s, d).children.len(), 1);
+    // Nor through the clipboard: paste into it, over a layer of it, or in place of one.
+    s.execute("edit.copy", &json!({"ids": [r]})).unwrap();
+    let inner = node(&s, d).children[0];
+    assert!(s.execute("edit.paste", &json!({"parent": d})).is_err());
+    s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+    // A plain paste with a layer of it selected goes on the page, beside it.
+    let pasted = NodeId(s.execute("edit.paste", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().node(pasted).unwrap().parent, Some(s.page().unwrap()));
+    s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+    assert!(s.execute("edit.pasteOver", &json!({})).is_err());
+    assert!(s.execute("edit.pasteReplace", &json!({"ids": [inner]})).is_err());
+    assert_eq!(node(&s, d).children, vec![inner]);
     assert_eq!(s.doc().unwrap().node(r).unwrap().parent, Some(s.page().unwrap()));
 }
 
@@ -171,4 +182,21 @@ fn a_fence_language_picks_the_code_highlighting() {
     assert_eq!(node(&s, b).board, Some(BoardItem::CodeBlock { language: CodeLanguage::Python }));
     let code = text(&s, text_of(s.doc().unwrap(), b).unwrap());
     assert!(!code.runs.is_empty(), "the code is coloured");
+}
+
+#[test]
+fn a_code_block_that_lost_its_code_is_made_again() {
+    let mut s = Session::new();
+    let d = document(&mut s, "Intro\n\n```py\nx = 1\ny = 2\n```");
+    let drawn: Vec<Value> = layers(&s, d).into_iter().map(|(_, v)| v).collect();
+    let b = node(&s, d).children[1];
+    let code = text_of(s.doc().unwrap(), b).unwrap();
+    s.execute("edit.delete", &json!({"ids": [code]})).unwrap();
+    let again: Vec<Value> = layers(&s, d).into_iter().map(|(_, v)| v).collect();
+    assert_eq!(again, drawn, "the source is drawn as before");
+    let b = node(&s, d).children[1];
+    // Its code flows in the block; only its line numbers sit apart, in the padding.
+    let texts: Vec<bool> =
+        node(&s, b).children.iter().map(|c| node(&s, *c)).filter(|n| n.kind.text().is_some()).map(|n| n.child_layout.absolute).collect();
+    assert_eq!(texts, vec![false, true], "its code, then its line numbers");
 }

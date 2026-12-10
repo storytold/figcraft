@@ -32,3 +32,24 @@ fn a_placed_document_takes_its_source_from_the_field() {
     assert_eq!(n.markdown.as_deref().map(String::as_str), Some("# Rules\n\n- Short\n- Clear"));
     assert_eq!(n.children.len(), 2, "a heading and a list");
 }
+
+#[test]
+fn asking_for_the_source_opens_a_hidden_or_narrow_windows_panel() {
+    for narrow in [false, true] {
+        let mut u = Ui::new(Session::new());
+        if narrow {
+            u.screen = egui::vec2(600.0, 900.0);
+        } else {
+            u.app.run("view.toggleUi", json!({"on": true}));
+        }
+        u.frame(vec![]);
+        let made = u.app.run("node.create", json!({"type": "document", "markdown": "# Notes"})).unwrap();
+        let d = figcraft_engine::params::id_of(&made["id"]).unwrap();
+        u.app.run("select.set", json!({"ids": [d]}));
+        u.app.session.request_ui("document.editSource", json!({"id": d}));
+        u.app.handle_ui_requests();
+        u.frame(vec![]);
+        u.frame(vec![]);
+        assert!(u.ctx.memory(|m| m.has_focus(field_id(d).with("te"))), "narrow {narrow}: the source field is shown and takes the keyboard");
+    }
+}

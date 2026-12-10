@@ -1163,8 +1163,10 @@ as its content. Its layers are built from the source and follow every change to 
   ```` ``` ```` and `~~~` fences are code blocks highlighted by their language (`js`, `py`, `rust`…).
 - In a line, `**strong**`, `*emphasis*`, `` `code` `` and `[links](https://…)` are styled.
   Quotes, tables and rules are shown as written.
-- Its layers are rebuilt from the source, so they are changed only through it: a layer moved or
-  created into a document is refused. The document is picked and moved whole.
+- Its layers are rebuilt from the source, so they are changed only through it: a layer moved,
+  created or pasted into a document is refused (a plain paste with a layer of it selected goes on the
+  page instead). A generated layer that is deleted comes back. The document is picked and moved whole.
+  Asking for its source shows the Design panel, a hidden interface and a narrow window's included.
 
 Commands:
 

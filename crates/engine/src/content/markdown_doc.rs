@@ -232,9 +232,18 @@ fn build(doc: &mut Document, d: NodeId, blocks: &mut BTreeSet<NodeId>) {
                 None => add_text(doc, d, k, inner, *td),
             },
             Want::Code(language, code) => {
-                let block = match have.filter(|c| doc.node(*c).is_some_and(|n| matches!(n.board, Some(BoardItem::CodeBlock { .. })))) {
-                    Some(c) => Some(c),
-                    None => add_code(doc, d, k, inner, language),
+                // A block is kept only with its code text in it (the gutter is the absolute one).
+                let whole = |c: NodeId| {
+                    doc.node(c).is_some_and(|n| matches!(n.board, Some(BoardItem::CodeBlock { .. })))
+                        && crate::board::text_of(doc, c).and_then(|t| doc.node(t)).is_some_and(|t| !t.child_layout.absolute)
+                };
+                let block = match have {
+                    Some(c) if whole(c) => Some(c),
+                    Some(c) if doc.node(c).is_some_and(|n| n.board.is_some()) => {
+                        let _ = doc.remove(c);
+                        add_code(doc, d, k, inner, language)
+                    }
+                    _ => add_code(doc, d, k, inner, language),
                 };
                 if let Some(b) = block {
                     set_code(doc, b, language, &code);

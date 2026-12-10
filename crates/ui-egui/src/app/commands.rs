@@ -170,6 +170,21 @@ impl FigApp {
         self.session.tool.dev_mode = dev;
     }
 
+    /// The Design panel's Markdown field shown, with the keyboard in it.
+    fn edit_document_source(&mut self) {
+        self.ui.right_tab = RightTab::Design;
+        // Boards hide the Design panel until asked for: the field is in it.
+        self.ui.board_panel |= self.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        // So does a hidden interface, and a narrow window until its button opens the panel.
+        if self.session.ds().is_ok_and(|d| d.view.ui_hidden) {
+            self.run("view.toggleUi", json!({"on": false}));
+        }
+        if self.ui.narrow {
+            self.ui.mobile_panel = Some(MobilePanel::Right);
+        }
+        self.ui.focus_markdown = true;
+    }
+
     /// Act on UI requests queued by commands (dialogs, panels).
     pub fn handle_ui_requests(&mut self) {
         let reqs = std::mem::take(&mut self.session.ui_requests);
@@ -193,12 +208,7 @@ impl FigApp {
                         self.toast(e.to_string());
                     }
                 }
-                "document.editSource" => {
-                    self.ui.right_tab = RightTab::Design;
-                    // Boards hide the Design panel until asked for: the field is in it.
-                    self.ui.board_panel |= self.session.doc().is_ok_and(figcraft_engine::board::is_board);
-                    self.ui.focus_markdown = true;
-                }
+                "document.editSource" => self.edit_document_source(),
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
                 "panel.designPrototype" => {
                     self.ui.right_tab = if self.ui.right_tab == RightTab::Prototype { RightTab::Design } else { RightTab::Prototype };
