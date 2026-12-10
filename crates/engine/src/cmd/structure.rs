@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "vector.split",
             "Split vector",
-            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. In an auto layout frame the pieces are grouped in the vector's place, so the frame doesn't move them apart. Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
+            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. In an auto layout frame the pieces are grouped in the vector's place, keeping its sizing, limits and grid cell, so the frame doesn't move them apart (a vector that fills gets a frame without fill or clipping, its pieces scaling with it). Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
             true,
             split_vector
         ),
@@ -621,15 +621,38 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
         // In an auto layout flow each piece would take a slot of its own and move: grouped, they
         // keep the one slot the vector had and their places in it.
         if doc.node(parent).is_some_and(|p| p.layout.is_some()) && !n.child_layout.absolute {
-            in_flow.push((out.split_off(first), n.name.clone()));
+            in_flow.push((out.split_off(first), n.name.clone(), n.child_layout.clone()));
         }
         split_any = true;
     }
     if !split_any {
         return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces".into()));
     }
-    for (pieces, name) in in_flow {
-        group(s, &pieces, &name)?;
+    for (pieces, name, child_layout) in in_flow {
+        // The container stands in for the vector in the flow: its sizing, limits and grid cell.
+        // A vector that fills is rescaled by the layout; a group's bounds follow its pieces and
+        // can't be, so a frame without fill or clipping holds them, the pieces scaling with it.
+        let fills = child_layout.sizing_h == Sizing::Fill || child_layout.sizing_v == Sizing::Fill;
+        let holder = if fills {
+            let made = wrap(s, &json!({"ids": pieces, "name": name}), "vector.split", Wrap::Frame)?;
+            id_of(&made["id"]).ok_or_else(|| bad("vector.split", "no frame made"))?
+        } else {
+            group(s, &pieces, &name)?
+        };
+        let doc = s.doc_mut()?;
+        let h = doc.get_mut(holder)?;
+        h.child_layout = child_layout;
+        if fills {
+            (h.fills, h.clip) = (Vec::new(), false);
+        }
+        for p in &pieces {
+            let piece = doc.get_mut(*p)?;
+            piece.child_layout = Default::default();
+            if fills {
+                piece.constraints =
+                    figcraft_doc::Constraints { horizontal: figcraft_doc::HConstraint::Scale, vertical: figcraft_doc::VConstraint::Scale };
+            }
+        }
         out.extend(pieces);
     }
     s.set_selection(out.clone());

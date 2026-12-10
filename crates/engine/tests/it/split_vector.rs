@@ -109,16 +109,53 @@ fn gradient_and_image_fills_stay_where_they_were() {
 
 #[test]
 fn pieces_in_an_auto_layout_frame_keep_their_places() {
-    let mut s = Session::new();
-    let v = id(&run(&mut s, "vector.create", json!({"path": "M0 0H30V40H0Z M60 0H90V40H60Z", "x": 20, "y": 20, "props": {"fill": "#FF0000"}}))["id"]);
-    let after_it = rectangle(&mut s, 150.0);
-    run(&mut s, "layout.add", json!({"ids": [v, after_it], "direction": "horizontal"}));
-    let expected = pixels(s.doc().unwrap());
-    let out = run(&mut s, "vector.split", json!({"ids": [v]}));
-    assert_eq!(out["ids"].as_array().unwrap().len(), 2);
-    let after = pixels(s.doc().unwrap());
-    let changed = after.iter().zip(&expected).filter(|(a, b)| a.abs_diff(**b) > 8).count();
-    assert!(changed * 1000 < expected.len(), "the frame reflowed the pieces ({changed} channels changed)");
+    // (case, layout direction, the vector's props once in the frame)
+    let cases = [
+        ("fixed", "horizontal", json!({})),
+        ("rotated", "horizontal", json!({"rotation": 20})),
+        ("fill", "horizontal", json!({"layoutSizingHorizontal": "FILL"})),
+        ("grid cell", "grid", json!({"gridColumn": 2, "gridRow": 1, "gridAlignH": "max"})),
+    ];
+    let mut failures = Vec::new();
+    for (case, direction, props) in cases {
+        let mut s = Session::new();
+        let v =
+            id(&run(&mut s, "vector.create", json!({"path": "M0 0H30V40H0Z M60 0H90V40H60Z", "x": 20, "y": 20, "props": {"fill": "#FF0000"}}))["id"]);
+        let (a, b) = (rectangle(&mut s, 150.0), rectangle(&mut s, 200.0));
+        run(&mut s, "layout.add", json!({"ids": [v, a, b], "direction": direction}));
+        let frame = s.doc().unwrap().node(v).unwrap().parent.unwrap();
+        if case == "fill" {
+            // Room to fill: the frame wider than its layers.
+            run(&mut s, "node.set", json!({"ids": [frame], "props": {"layoutSizingHorizontal": "FIXED", "width": 360}}));
+        }
+        if props.as_object().is_some_and(|p| !p.is_empty()) {
+            run(&mut s, "node.set", json!({"ids": [v], "props": props}));
+        }
+        if case == "fill" {
+            assert!(s.doc().unwrap().node(v).unwrap().width > 100.0, "the vector fills the frame's spare room");
+        }
+        // A filling layer shows its sizing when the frame changes size: the frame is narrowed both
+        // before the split (then undone) and after it.
+        let narrow = |s: &mut Session| {
+            if case == "fill" {
+                run(s, "node.set", json!({"ids": [frame], "props": {"width": 300}}));
+            }
+        };
+        narrow(&mut s);
+        let expected = pixels(s.doc().unwrap());
+        if case == "fill" {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let out = run(&mut s, "vector.split", json!({"ids": [v]}));
+        assert_eq!(out["ids"].as_array().unwrap().len(), 2, "{case}");
+        narrow(&mut s);
+        let after = pixels(s.doc().unwrap());
+        let changed = after.iter().zip(&expected).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+        if changed * 1000 >= expected.len() {
+            failures.push(format!("{case}: {changed} channels changed"));
+        }
+    }
+    assert!(failures.is_empty(), "the frame moved the pieces or its other layers: {failures:?}");
 }
 
 #[test]

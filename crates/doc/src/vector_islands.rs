@@ -192,24 +192,28 @@ impl VectorNetwork {
         order.sort_unstable_by_key(|(depth, p, _)| (*depth, *p));
         let mut placed = vec![false; nv];
         for (_, piece, q) in order {
-            // The groups placed so far that fill the spot where this piece lies, in any region.
-            let mut filling: Vec<usize> = Vec::new();
-            for (region, r) in self.regions.iter().enumerate() {
-                let mut by_group: Vec<(usize, i32)> = Vec::new();
-                for l in loops.iter().filter(|l| l.region == region && placed.get(l.piece).copied().unwrap_or(false) && l.bbox.contains(q)) {
-                    let w = l.path.winding(q);
-                    if w == 0 {
-                        continue;
-                    }
-                    let group = sets.find(l.piece);
-                    match by_group.iter_mut().find(|(g, _)| *g == group) {
-                        Some(entry) => entry.1 += w,
-                        None => by_group.push((group, w)),
-                    }
+            // The groups placed so far that fill the spot where this piece lies, in any region: one
+            // pass over the loops, adding up the winding of each region's groups around the spot.
+            let mut windings: Vec<(usize, usize, i32)> = Vec::new();
+            for l in loops.iter().filter(|l| placed.get(l.piece).copied().unwrap_or(false) && l.bbox.contains(q)) {
+                let w = l.path.winding(q);
+                if w == 0 {
+                    continue;
                 }
-                let even_odd = r.winding == WindingRule::EvenOdd;
-                filling.extend(by_group.into_iter().filter(|(_, w)| if even_odd { w % 2 != 0 } else { *w != 0 }).map(|(g, _)| g));
+                let group = sets.find(l.piece);
+                match windings.iter_mut().find(|(r, g, _)| *r == l.region && *g == group) {
+                    Some(entry) => entry.2 += w,
+                    None => windings.push((l.region, group, w)),
+                }
             }
+            let filling: Vec<usize> = windings
+                .into_iter()
+                .filter(|(r, _, w)| {
+                    let even_odd = self.regions.get(*r).is_some_and(|r| r.winding == WindingRule::EvenOdd);
+                    if even_odd { w % 2 != 0 } else { *w != 0 }
+                })
+                .map(|(_, g, _)| g)
+                .collect();
             // None: the piece is drawn in an empty spot and stands alone. One: it is a hole in that
             // group's fill or lies on it, and only together do they draw the same. (Placed groups
             // never fill a spot twice, so there is no more than one.)
