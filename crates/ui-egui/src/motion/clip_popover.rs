@@ -90,8 +90,11 @@ fn kind_row(ui: &mut Ui, t: &Tokens, r: &mut Row) -> bool {
                         c.repeat = orig.repeat;
                         c.yoyo = orig.yoyo;
                         c.visible = orig.visible;
+                        // Its split and stagger as they were (zero included); a Size clip
+                        // goes back to the whole layer when the edit is sanitized.
+                        c.split = orig.split;
                         c.stagger_ms = orig.stagger_ms;
-                        *r.new = c.split_by(orig.split);
+                        *r.new = c;
                         changed = true;
                     }
                     ui.close();

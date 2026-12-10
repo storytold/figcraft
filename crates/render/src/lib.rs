@@ -849,6 +849,8 @@ mod stroke_reach_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod text_units_tests;
+#[cfg(test)]
 mod unclipped_spread_tests;
 #[cfg(test)]
 mod video_fill_tests;

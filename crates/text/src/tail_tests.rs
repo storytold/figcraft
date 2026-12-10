@@ -415,7 +415,7 @@ fn skip_ink_breaks_under_descenders() {
 #[test]
 fn decoration_shapes() {
     // Font-free: the path of each style for a 100 px line, 2 px thick.
-    let d = |kind| Decoration { rect: Rect::new(0.0, 10.0, 100.0, 12.0), style: 0, kind, thickness: 2.0 };
+    let d = |kind| Decoration { rect: Rect::new(0.0, 10.0, 100.0, 12.0), style: 0, kind, thickness: 2.0, warp: figcraft_geom::Affine::IDENTITY };
     assert_eq!(d(DecorationStyle::Solid).path().bounding_box(), Rect::new(0.0, 10.0, 100.0, 12.0), "solid: the bar");
     let dots = d(DecorationStyle::Dotted).path();
     let count = dots.elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count();

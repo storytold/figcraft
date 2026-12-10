@@ -34,6 +34,9 @@ pub struct Glyph {
     pub rtl: bool,
     /// Moves the placed glyph onto the text's path (identity without one).
     pub warp: Affine,
+    /// How opaque the glyph's colour ink draws (1 but in a text animated unit by unit, whose
+    /// fading glyphs also take a fading style).
+    pub alpha: f32,
 }
 
 impl Glyph {
@@ -58,14 +61,37 @@ impl Glyph {
             return None;
         }
         if let Some(layers) = self.face.color_layers(self.gid) {
-            return Some(ColorInk::Layers(layers));
+            return Some(ColorInk::Layers(self.faded_layers(layers)));
         }
         // Whole device pixels per em: rasters stay on the pixel grid and the cache stays small.
         let px = (self.size * scale).round().clamp(1.0, MAX_PX_PER_EM);
         let bitmap = self.face.color_bitmap(self.gid, &self.coords, px)?;
         let s = px / self.size;
         let place = self.warp * Affine::translate((self.x + bitmap.left / s, self.y + bitmap.top / s)) * Affine::scale(1.0 / s);
-        Some(ColorInk::Bitmap(bitmap, place))
+        Some(ColorInk::Bitmap(self.faded_bitmap(bitmap), place))
+    }
+
+    /// `layers` with their colours as opaque as the glyph.
+    fn faded_layers(&self, layers: Arc<Vec<crate::ColorLayer>>) -> Arc<Vec<crate::ColorLayer>> {
+        if self.alpha >= 1.0 {
+            return layers;
+        }
+        let k = self.alpha.clamp(0.0, 1.0);
+        let faded = layers.iter().map(|l| {
+            let [r, g, b, a] = l.rgba;
+            crate::ColorLayer { gid: l.gid, rgba: [r, g, b, (f32::from(a) * k).round() as u8] }
+        });
+        Arc::new(faded.collect())
+    }
+
+    /// `bitmap` as opaque as the glyph (its pixels are premultiplied: every channel scales).
+    fn faded_bitmap(&self, bitmap: Arc<crate::ColorBitmap>) -> Arc<crate::ColorBitmap> {
+        if self.alpha >= 1.0 {
+            return bitmap;
+        }
+        let k = self.alpha.clamp(0.0, 1.0);
+        let rgba: Arc<[u8]> = bitmap.rgba.iter().map(|v| (f32::from(*v) * k).round() as u8).collect();
+        Arc::new(crate::ColorBitmap { rgba, width: bitmap.width, height: bitmap.height, left: bitmap.left, top: bitmap.top })
     }
 }
 
@@ -98,14 +124,25 @@ pub struct Decoration {
     pub style: usize,
     pub kind: DecorationStyle,
     pub thickness: f64,
+    /// Moves the line with the unit of an animated text above it (identity otherwise).
+    pub warp: Affine,
 }
 
 /// Most dots or wave samples drawn for one decoration.
 const MAX_DECO_STEPS: usize = 2_500;
 
 impl Decoration {
-    /// The line's outline: a bar, a row of dots or a wave, `thickness` thick.
+    /// The line's outline: a bar, a row of dots or a wave, `thickness` thick, moved by its warp.
     pub fn path(&self) -> BezPath {
+        let mut p = self.line_path();
+        if self.warp != Affine::IDENTITY {
+            p.apply_affine(self.warp);
+        }
+        p
+    }
+
+    /// The line's outline where the layout put it.
+    fn line_path(&self) -> BezPath {
         use figcraft_geom::kurbo::Shape;
         let (r, th) = (self.rect, self.thickness.max(0.01));
         let cy = r.center().y;
@@ -214,6 +251,9 @@ pub struct TextLayout {
     pub truncated: bool,
     /// Where the text sits on its path (text on a path).
     pub on_path: Option<crate::onpath::OnPath>,
+    /// The opacity of each style in a text animated unit by unit, whose fading glyphs take
+    /// copies of their styles (empty: every style is opaque). See [`TextLayout::style_alpha`].
+    pub style_alpha: Vec<f32>,
 }
 
 /// Ratio of the "Auto" line height to the font size (font ascent+descent+gap, per face).
@@ -1176,6 +1216,7 @@ fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64) -> Optio
         style: item.style,
         rtl: item.level % 2 == 1,
         warp: Affine::IDENTITY,
+        alpha: 1.0,
     })
 }
 
@@ -1433,7 +1474,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
                 for (c0, c1) in cuts.into_iter().chain([(x1, x1)]) {
                     if c0.min(x1) > from + 0.5 {
                         let rect = Rect::new(from, top - swing, c0.min(x1), top + th + swing);
-                        decos.push(Decoration { rect, style, kind: look.style, thickness: th });
+                        decos.push(Decoration { rect, style, kind: look.style, thickness: th, warp: Affine::IDENTITY });
                     }
                     from = from.max(c1);
                 }
@@ -1698,6 +1739,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
                         style: st_idx,
                         rtl: false,
                         warp: Affine::IDENTITY,
+                        alpha: 1.0,
                     });
                     mx += adv;
                 }
@@ -1933,6 +1975,7 @@ fn add_ellipsis(out: &mut TextLayout, wrap: Option<f64>) {
         style: last.style,
         rtl: false,
         warp: Affine::IDENTITY,
+        alpha: 1.0,
     });
     if let Some(l) = out.lines.last_mut() {
         l.glyph_end = out.glyphs.len();
@@ -2134,6 +2177,12 @@ impl TextLayout {
     /// A box (layout coordinates) holding everything the text paints: each glyph's advance box,
     /// grown by half its size for ascenders, descenders and overhangs, plus decorations. None when
     /// nothing is laid out.
+    /// How opaque `style`'s ink draws: below 1 for the copy a fading unit of an animated text
+    /// takes, whose strokes fade with it.
+    pub fn style_alpha(&self, style: usize) -> f32 {
+        self.style_alpha.get(style).copied().unwrap_or(1.0)
+    }
+
     pub fn ink_bounds(&self) -> Option<Rect> {
         let lines = self.lines.iter().map(|l| (l, self.glyphs.get(l.glyph_start..l.glyph_end).unwrap_or(&[])));
         let glyphs = lines.flat_map(|(l, gs)| {
@@ -2151,7 +2200,10 @@ impl TextLayout {
                 }
             })
         });
-        glyphs.chain(self.decorations.iter().map(|d| d.rect)).filter(|r| r.x0.is_finite() && r.y1.is_finite()).reduce(|a, b| a.union(b))
+        glyphs
+            .chain(self.decorations.iter().map(|d| figcraft_geom::transform_rect_bbox(d.warp, d.rect)))
+            .filter(|r| r.x0.is_finite() && r.y1.is_finite())
+            .reduce(|a, b| a.union(b))
     }
 
     /// The caret position (x, line index) before char `index`.

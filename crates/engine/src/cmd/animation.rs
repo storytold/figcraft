@@ -366,11 +366,12 @@ fn clip_text(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, format!("a {} clip animates the whole layer only", c.kind.name())));
         }
     }
-    if let Some(v) = stagger {
-        c.stagger_ms = v;
-    }
+    // The split first: a stagger asked for, zero included, wins over the one a first split takes.
     if let Some(by) = by {
         *c = c.clone().split_by(by);
+    }
+    if let Some(v) = stagger {
+        c.stagger_ms = v;
     }
     let out = json!({"by": c.split.name(), "stagger": c.stagger_ms});
     n.motion.normalize();
@@ -506,6 +507,15 @@ mod tests {
         assert!(by["stagger"].as_u64().expect("stagger") > 0, "a first split takes a stagger");
         let set = s.execute("motion.clipText", &json!({"node": text, "id": slide, "stagger": 120})).expect("stagger");
         assert_eq!((set["by"].clone(), set["stagger"].clone()), (json!("Word"), json!(120)));
+        // A stagger asked for with a split is kept, zero too, and a later split keeps it.
+        let fade = clip(&mut s, &text, "Opacity");
+        let zero = s.execute("motion.clipText", &json!({"node": text, "id": fade, "by": "Word", "stagger": 0})).expect("zero");
+        assert_eq!(zero["stagger"], 0);
+        let again = s.execute("motion.clipText", &json!({"node": text, "id": fade, "by": "Character"})).expect("by character");
+        assert_eq!((again["by"].clone(), again["stagger"].clone()), (json!("Character"), json!(0)));
+        s.undo().expect("undo");
+        s.undo().expect("undo");
+        s.undo().expect("undo");
         // An undo puts the clip back on the whole layer.
         s.undo().expect("undo");
         s.undo().expect("undo");

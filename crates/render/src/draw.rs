@@ -1530,10 +1530,19 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             }
             if n.has_visible_stroke() {
                 // Glyph outlines are closed: inside and outside strokes clip to them (#615).
-                for path in keys.iter().filter_map(|k| by_style.get(k)) {
+                for (k, path) in keys.iter().filter_map(|k| by_style.get(k).map(|p| (*k, p))) {
                     let s = stroke_area(n, path, true);
+                    // A fading unit of animated text fades its outline with its fill.
+                    let alpha = layout.style_alpha(k);
+                    let faded: Vec<Paint>;
+                    let strokes = if alpha < 1.0 {
+                        faded = n.strokes.iter().map(|p| Paint { opacity: p.opacity * alpha, ..p.clone() }).collect();
+                        &faded
+                    } else {
+                        &n.strokes
+                    };
                     if let Some(ts) = ts_path(&s) {
-                        fill_with(pix, &ts, &n.strokes, w, h, gxf, stroke_rule(n, true), ctx, isolates_paints(n));
+                        fill_with(pix, &ts, strokes, w, h, gxf, stroke_rule(n, true), ctx, isolates_paints(n));
                     }
                 }
             }

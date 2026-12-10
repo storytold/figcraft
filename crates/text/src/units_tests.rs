@@ -117,3 +117,105 @@ fn characters_fade_in_one_after_another() {
     };
     assert!(opacity(0) > opacity(1) && opacity(1) > opacity(2), "{} {} {}", opacity(0), opacity(1), opacity(2));
 }
+
+/// The distinct words of `text`, as the word animation cuts it.
+fn words(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let numbers = crate::units::word_numbers(&chars);
+    let mut out: Vec<String> = Vec::new();
+    let mut last = 0;
+    for (c, n) in chars.iter().zip(numbers) {
+        if c.is_whitespace() {
+            continue;
+        }
+        if n != last {
+            out.push(String::new());
+            last = n;
+        }
+        if let Some(w) = out.last_mut() {
+            w.push(*c);
+        }
+    }
+    out
+}
+
+#[test]
+fn words_keep_their_punctuation_and_split_scripts_without_spaces() {
+    assert_eq!(words("Hello, world (see) foo-bar."), ["Hello,", "world", "(see)", "foo-bar."]);
+    // Chinese, Japanese and Thai write no spaces between words: the segmenter's dictionaries find them.
+    for text in ["我喜欢吃苹果", "私は学生です", "สวัสดีครับ"] {
+        let n = words(text).len();
+        assert!(n > 1 && n < text.chars().count(), "{text}: {:?}", words(text));
+    }
+    assert!(words("").is_empty() && words("   ").is_empty());
+}
+
+/// Each glyph's warp at `t_ms`, by the char it starts at.
+fn warps(d: &Document, page: NodeId, id: NodeId, t_ms: f64) -> Vec<(usize, figcraft_geom::Affine)> {
+    let out = evaluate(d, page, t_ms);
+    let (l, _) = crate::layout_node(out.node(id).unwrap()).unwrap();
+    l.glyphs.iter().map(|g| (g.char_start, g.warp)).collect()
+}
+
+/// The box of the word whose chars are `range`, at rest.
+fn word_box(d: &Document, id: NodeId, range: std::ops::Range<usize>) -> figcraft_geom::Rect {
+    let (l, _) = crate::layout_node(d.node(id).unwrap()).unwrap();
+    let line = &l.lines[0];
+    l.glyphs
+        .iter()
+        .filter(|g| range.contains(&g.char_start))
+        .map(|g| figcraft_geom::Rect::new(g.x, line.top, g.x + g.advance, line.top + line.height))
+        .reduce(|a, b| a.union(b))
+        .unwrap()
+}
+
+#[test]
+fn words_turn_and_scale_about_their_own_centres_in_turn() {
+    if !fonts() {
+        return;
+    }
+    for kind in [ClipKind::Rotation, ClipKind::Scale] {
+        let (d, page, id) = doc("one two", kind, TextSplit::Word);
+        let mid = warps(&d, page, id, 150.0);
+        let of = |range: std::ops::Range<usize>| mid.iter().filter(|(c, _)| range.contains(c)).map(|(_, w)| *w).collect::<Vec<_>>();
+        let (one, two) = (of(0..3), of(4..7));
+        // A word's letters move as one, about the word's centre, which stays where it is.
+        assert!(one.windows(2).all(|w| w[0] == w[1]) && two.windows(2).all(|w| w[0] == w[1]), "{kind:?}");
+        for (w, range) in [(one[0], 0..3), (two[0], 4..7)] {
+            let c = word_box(&d, id, range).center();
+            assert!((w * c - c).hypot() < 1e-6, "{kind:?}: the centre is fixed");
+            assert_ne!(w, figcraft_geom::Affine::IDENTITY, "{kind:?}: both words are still on their way");
+        }
+        // The second word, a stagger behind, is further from rest than the first.
+        let off_rest = |w: figcraft_geom::Affine| {
+            let [a, b, c, d, _, _] = w.as_coeffs();
+            (a - 1.0).abs() + b.abs() + c.abs() + (d - 1.0).abs()
+        };
+        assert!(off_rest(two[0]) > off_rest(one[0]), "{kind:?}");
+        // At the end every glyph rests as laid out.
+        assert!(warps(&d, page, id, 1000.0).iter().all(|(_, w)| *w == figcraft_geom::Affine::IDENTITY), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_fading_colour_glyph_fades_its_ink() {
+    if !fonts() {
+        return;
+    }
+    let (d, page, id) = doc("😀 a", ClipKind::Opacity, TextSplit::Word);
+    let out = evaluate(&d, page, 100.0);
+    let (l, _) = crate::layout_node(out.node(id).unwrap()).unwrap();
+    let Some(g) = l.glyphs.iter().find(|g| g.char_start == 0) else { return };
+    assert!(g.alpha > 0.0 && g.alpha < 1.0, "half way in: {}", g.alpha);
+    let opaque = crate::Glyph { alpha: 1.0, ..g.clone() };
+    match (g.color(1.0), opaque.color(1.0)) {
+        (Some(crate::ColorInk::Layers(faded)), Some(crate::ColorInk::Layers(full))) => {
+            assert!(faded.iter().zip(full.iter()).all(|(f, o)| f.rgba[3] < o.rgba[3] || o.rgba[3] == 0));
+        }
+        (Some(crate::ColorInk::Bitmap(faded, _)), Some(crate::ColorInk::Bitmap(full, _))) => {
+            let sum = |b: &crate::ColorBitmap| b.rgba.iter().map(|v| u64::from(*v)).sum::<u64>();
+            assert!(sum(&faded) < sum(&full) || sum(&full) == 0);
+        }
+        _ => eprintln!("no colour emoji font; only the glyph's opacity is checked"),
+    }
+}

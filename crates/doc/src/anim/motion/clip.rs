@@ -334,11 +334,13 @@ impl Clip {
         kind != ClipKind::Size
     }
 
-    /// Animates `split`'s units one after another; a clip split for the first time takes the
-    /// default stagger. A kind that cannot split stays on the whole layer.
+    /// Animates `split`'s units one after another. A clip on the whole layer that splits takes the
+    /// default stagger when it has none; one already split keeps its stagger, zero included. A kind
+    /// that cannot split stays on the whole layer.
     pub fn split_by(mut self, split: TextSplit) -> Self {
+        let first = !self.is_split();
         self.split = if Self::splits(self.kind) { split } else { TextSplit::Layer };
-        if self.split != TextSplit::Layer && self.stagger_ms == 0 {
+        if first && self.is_split() && self.stagger_ms == 0 {
             self.stagger_ms = TextSplit::DEFAULT_STAGGER_MS;
         }
         self
@@ -585,6 +587,10 @@ mod tests {
         use super::TextSplit;
         let c = Clip::new(ClipKind::Position, ClipMode::In).dur(300).split_by(TextSplit::Word);
         assert!(c.stagger_ms > 0, "a first split takes a stagger");
+        // A split clip keeps its stagger, zero included, when its unit changes.
+        let mut none = c.clone();
+        none.stagger_ms = 0;
+        assert_eq!(none.split_by(TextSplit::Character).stagger_ms, 0);
         let json = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<Clip>(&json).unwrap(), c);
         // A file from before splits reads as a clip on the whole layer.
