@@ -207,6 +207,28 @@ fn borders_of_different_widths_become_stroked_copies() {
     assert!(warnings.iter().any(|w| w.contains("borders") && w.contains("copies")), "{warnings:?}");
 }
 
+/// A shape group of one path draws in the group's borders, not its path's: the copies of the
+/// group's borders of other widths follow the path, and the path's own borders leave no copies.
+#[test]
+fn single_path_shape_groups_copy_the_groups_borders() {
+    let border = |pos: i64, t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
+    let tri = styled(
+        shape_path("Path", 0.0, 0.0, 60.0, 60.0, &[(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)], true),
+        "borders",
+        json!([border(1, 1.0), border(2, 4.0)]),
+    );
+    let g = styled(shape_group("Tri", 0.0, 0.0, 60.0, 60.0, vec![tri]), "borders", json!([border(1, 2.0), border(2, 6.0)]));
+    let (doc, _) = open(vec![g]);
+    let wrap = doc.node(node(&doc, "Board").children[0]).unwrap();
+    assert_eq!(wrap.kind, NodeKind::Frame, "{wrap:?}");
+    let kids: Vec<&figcraft_doc::Node> = wrap.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+    assert_eq!(kids.len(), 2, "the path and one copy");
+    for (k, (align, weight)) in kids.iter().zip([(StrokeAlign::Inside, 2.0), (StrokeAlign::Outside, 6.0)]) {
+        assert!(matches!(k.kind, NodeKind::Vector { .. }), "{}: drawn along the path, {:?}", k.name, k.kind);
+        assert_eq!((k.stroke.align, k.stroke.weight), (align, weight), "{}", k.name);
+    }
+}
+
 #[test]
 fn shadows_and_blurs() {
     let shadow = json!({"_class": "shadow", "isEnabled": true, "blurRadius": 8, "offsetX": 2, "offsetY": 4, "spread": 1, "color": color(0.0, 0.0, 0.0, 0.5),

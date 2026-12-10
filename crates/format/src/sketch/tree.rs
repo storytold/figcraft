@@ -291,7 +291,9 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         node.insert("children".into(), Value::Array(kids));
         super::stack::apply(l, &mut node);
     }
-    Some(fade(cx, l, bordered(node), world, w, h))
+    // A shape group's operand is wrapped (if at all) once the group's own style replaced its own.
+    let node = if cx.operand_fill.is_some() { node } else { bordered(node) };
+    Some(fade(cx, l, node, world, w, h))
 }
 
 /// Layer `node` with a progressive opacity (Fade: the style's `contextSettings` with
@@ -447,7 +449,8 @@ const NOT_COPIED: [&str; 35] = [
 /// place (no fill, no clipping) holding the layer and the stroked copies above it, stretched to
 /// it, so they move, resize and fade as one: an auto layout lays the frame out as the item and
 /// its constraints resize the layer and copies together. The frame takes the layer's id (stacks,
-/// links and overrides find it), place, visibility, opacity and blend mode, the layer a new id.
+/// links and overrides find it), place, visibility, opacity, blend mode and export settings (an
+/// export draws the borders too), the layer a new id.
 /// Its layer blurs go on the frame too, blurring the layer and its borders as one.
 /// A component or instance keeps its place and identity (instances link to their component by
 /// it): all its borders, its own strokes the bottom run, become copies over its layers, outside
@@ -491,7 +494,7 @@ fn bordered(mut node: JsonMap<String, Value>) -> JsonMap<String, Value> {
         group.insert("effects".into(), Value::Array(blurs));
     }
     group.insert("type".into(), json!("FRAME"));
-    for k in ["id", "name", "relativeTransform", "constraints", "visible", "locked", "opacity", "blendMode"] {
+    for k in ["id", "name", "relativeTransform", "constraints", "visible", "locked", "opacity", "blendMode", "exportSettings"] {
         if let Some(v) = node.remove(k) {
             group.insert(k.into(), v);
         }

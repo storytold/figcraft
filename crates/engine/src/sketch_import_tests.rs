@@ -182,6 +182,34 @@ fn sketch_borders_of_different_widths_all_draw() {
     }
 }
 
+/// A layer's imported export setting exports what it draws: all its borders.
+#[test]
+fn sketch_bordered_layers_export_all_their_borders() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let card = shape(
+        "rectangle",
+        "Card",
+        [20.0, 20.0, 40.0, 40.0],
+        json!({"style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(2, 8.0, [0.0, 0.0, 1.0])]},
+            "exportOptions": {"exportFormats": [{"fileFormat": "png", "scale": 1, "name": "", "namingScheme": 0, "absoluteSize": 0, "visibleScaleType": 0}]}}),
+    );
+    let board = shape("artboard", "Board", [0.0, 0.0, 80.0, 80.0], json!({"layers": [card]}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("50.2", &[("A", "Page")], &[board]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let r = s.execute("file.exportLayers", &json!({})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{r}");
+    let png = base64::engine::general_purpose::STANDARD.decode(files[0]["data"].as_str().unwrap()).unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let has = |f: &dyn Fn(&image::Rgba<u8>) -> bool| img.pixels().any(f);
+    assert!(has(&|p| p[3] > 200 && p[0] > 200 && p[2] < 60), "the inside border");
+    assert!(has(&|p| p[3] > 200 && p[2] > 200 && p[0] < 60), "the outside border");
+}
+
 /// A translucent layer's borders of different widths are faded together, as one layer: where they
 /// overlap the top one shows at the layer's opacity, not mixed with the one under it.
 #[test]
