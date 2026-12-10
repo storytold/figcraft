@@ -3,6 +3,22 @@ use super::{
     live, menus, missing_fonts, plugins_ui, present, tabs, updates_ui, versions,
 };
 
+use crate::i18n::tr_noop;
+
+/// The toggles [`FigApp::note_toggle`] announces: command, then what it says turned on and off.
+pub(crate) const TOGGLE_NOTES: &[(&str, &str, &str)] = &[
+    ("view.pixelGrid", tr_noop("Pixel grid on"), tr_noop("Pixel grid off")),
+    ("view.layoutGrids", tr_noop("Layout grids on"), tr_noop("Layout grids off")),
+    ("view.maskOutlines", tr_noop("Mask outlines on"), tr_noop("Mask outlines off")),
+    ("view.frameOutlines", tr_noop("Frame outlines on"), tr_noop("Frame outlines off")),
+    ("view.outlinesHiddenLayers", tr_noop("Hidden layers shown in outline mode"), tr_noop("Hidden layers left out of outline mode")),
+    ("view.outlinesObjectBounds", tr_noop("Object bounds shown in outline mode"), tr_noop("Object bounds left out of outline mode")),
+    ("view.snapGeometry", tr_noop("Snap to geometry on"), tr_noop("Snap to geometry off")),
+    ("view.snapObjects", tr_noop("Snap to objects on"), tr_noop("Snap to objects off")),
+    ("view.snapPixel", tr_noop("Snap to pixel grid on"), tr_noop("Snap to pixel grid off")),
+    ("pref.liveDrag", tr_noop("Redraw layers while dragging on"), tr_noop("Redraw layers while dragging off: only the outline moves")),
+];
+
 impl FigApp {
     /// Dismiss the composer after a successful switch away from the Comment tool.
     pub(crate) fn clear_comment_draft_after_tool_set(&mut self, id: &str, succeeded: bool) {
@@ -37,31 +53,10 @@ impl FigApp {
     /// bottom: snapping and Redraw layers while dragging act on the next drag, the pixel grid shows
     /// only zoomed in, and the outline settings only where there is something for them to outline.
     fn note_toggle(&mut self, id: &str, result: &Value) {
-        use crate::i18n::tr;
-        let msg = match (id, result.get("on").and_then(Value::as_bool)) {
-            ("view.pixelGrid", Some(true)) => tr("Pixel grid on"),
-            ("view.pixelGrid", Some(false)) => tr("Pixel grid off"),
-            ("view.layoutGrids", Some(true)) => tr("Layout grids on"),
-            ("view.layoutGrids", Some(false)) => tr("Layout grids off"),
-            ("view.maskOutlines", Some(true)) => tr("Mask outlines on"),
-            ("view.maskOutlines", Some(false)) => tr("Mask outlines off"),
-            ("view.frameOutlines", Some(true)) => tr("Frame outlines on"),
-            ("view.frameOutlines", Some(false)) => tr("Frame outlines off"),
-            ("view.outlinesHiddenLayers", Some(true)) => tr("Hidden layers shown in outline mode"),
-            ("view.outlinesHiddenLayers", Some(false)) => tr("Hidden layers left out of outline mode"),
-            ("view.outlinesObjectBounds", Some(true)) => tr("Object bounds shown in outline mode"),
-            ("view.outlinesObjectBounds", Some(false)) => tr("Object bounds left out of outline mode"),
-            ("view.snapGeometry", Some(true)) => tr("Snap to geometry on"),
-            ("view.snapGeometry", Some(false)) => tr("Snap to geometry off"),
-            ("view.snapObjects", Some(true)) => tr("Snap to objects on"),
-            ("view.snapObjects", Some(false)) => tr("Snap to objects off"),
-            ("view.snapPixel", Some(true)) => tr("Snap to pixel grid on"),
-            ("view.snapPixel", Some(false)) => tr("Snap to pixel grid off"),
-            ("pref.liveDrag", Some(true)) => tr("Redraw layers while dragging on"),
-            ("pref.liveDrag", Some(false)) => tr("Redraw layers while dragging off: only the outline moves"),
-            _ => return,
-        };
-        self.toast(msg);
+        let Some(on) = result.get("on").and_then(Value::as_bool) else { return };
+        if let Some((_, on_msg, off_msg)) = TOGGLE_NOTES.iter().find(|(k, ..)| *k == id) {
+            self.toast(crate::i18n::tr(if on { on_msg } else { off_msg }));
+        }
     }
 
     /// Replace math with result says how many of the selected text layers weren't math and stayed

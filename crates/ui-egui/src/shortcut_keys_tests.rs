@@ -336,20 +336,12 @@ fn shift_cmd_quote_says_whether_snapping_to_the_pixel_grid_is_on() {
 fn view_toggles_say_their_state_and_nothing_selected_stays_quiet() {
     let mut u = Ui::new(Session::new());
     let toast = |u: &Ui| u.app.ui.toast.as_ref().map(|t| t.0.clone());
-    for (cmd, on, off) in [
-        ("view.pixelGrid", "Pixel grid on", "Pixel grid off"),
-        ("view.maskOutlines", "Mask outlines on", "Mask outlines off"),
-        ("view.snapGeometry", "Snap to geometry on", "Snap to geometry off"),
-        ("view.snapObjects", "Snap to objects on", "Snap to objects off"),
-        ("view.layoutGrids", "Layout grids on", "Layout grids off"),
-        ("view.frameOutlines", "Frame outlines on", "Frame outlines off"),
-        ("view.outlinesHiddenLayers", "Hidden layers shown in outline mode", "Hidden layers left out of outline mode"),
-        ("view.outlinesObjectBounds", "Object bounds shown in outline mode", "Object bounds left out of outline mode"),
-    ] {
+    for &(cmd, on, off) in crate::app::TOGGLE_NOTES {
+        assert_ne!(on, off, "{cmd}");
         u.app.run(cmd, json!({"on": true}));
-        assert_eq!(toast(&u).as_deref(), Some(on));
+        assert_eq!(toast(&u).as_deref(), Some(on), "{cmd} on");
         u.app.run(cmd, json!({"on": false}));
-        assert_eq!(toast(&u).as_deref(), Some(off));
+        assert_eq!(toast(&u).as_deref(), Some(off), "{cmd} off");
     }
     u.app.ui.toast = None;
     assert!(u.app.session.selection().is_empty());

@@ -16,6 +16,9 @@ mod files;
 mod frame;
 mod ime;
 
+#[cfg(test)]
+pub(crate) use commands::TOGGLE_NOTES;
+
 impl FigApp {
     /// Construct `FigApp` from a session and services, taking panel widths and pages height
     /// from preferences and initializing UI, canvas, clocks, capture/IME and transient channel
