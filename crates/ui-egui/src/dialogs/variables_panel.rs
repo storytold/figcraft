@@ -946,6 +946,7 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         if resp.double_clicked() {
             start_rename(st, target.clone());
         }
+        let mut path = g.clone();
         let closed = crate::right::row_menu(&resp, r, |ui| {
             if menu_item(ui, tr("Rename group"), "") {
                 start_rename(st, target.clone());
@@ -954,6 +955,23 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
             if menu_item(ui, tr("Duplicate group"), "") {
                 duplicate_group(app, &members, &list, g);
                 ui.close();
+            }
+            // Where a drop would take it: All variables (the top level) and the other groups.
+            let onto = || std::iter::once("").chain(list.iter().map(String::as_str));
+            if onto().any(|onto| group_drop(&members, g, onto).is_some()) {
+                crate::right::submenu(ui, tr("Move to"), |ui| {
+                    for onto in onto() {
+                        let Some(plan) = group_drop(&members, g, onto) else { continue };
+                        let resp = crate::right::menu_row(ui, if onto.is_empty() { tr("All variables") } else { onto }, "", 0.0, |_, _, _| {});
+                        if resp.gained_focus() {
+                            scroll_to_row(ui, resp.rect);
+                        }
+                        if resp.clicked() {
+                            path = move_group(app, g, plan, st).unwrap_or_else(|| g.clone());
+                            ui.close();
+                        }
+                    }
+                });
             }
             sort_items(app, ui, "variable.sort", json!({"collection": coll.id, "group": g}));
             if menu_item(ui, tr("Delete group"), "") {
@@ -970,7 +988,7 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
             }
         });
         if closed {
-            st.give_back(resp.id);
+            st.give_back(group_id(view, coll, &path));
         }
     }
     // The dragged group's name follows the pointer.
@@ -1001,20 +1019,25 @@ fn drop_on_group(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, 
             app.run("command.batch", json!({"label": "Move variables", "commands": steps}));
         }
     } else if let Some((_, dg)) = st.group_drag.clone()
-        && let Some((to, moves)) = group_drop(members, &dg, onto)
+        && let Some(plan) = group_drop(members, &dg, onto)
     {
         outline(ui);
         if released {
             st.group_drag = None;
-            let steps: Vec<Value> =
-                moves.iter().map(|(id, name)| json!({"command": "variable.update", "params": {"variable": id, "name": name}})).collect();
-            let shown =
-                st.group.as_deref().filter(|s| *s == dg || s.starts_with(&format!("{dg}/"))).map(|s| tidy_name(&format!("{to}{}", &s[dg.len()..])));
-            if app.run("command.batch", json!({"label": "Move group", "commands": steps})).is_some() && shown.is_some() {
-                st.group = shown;
-            }
+            move_group(app, &dg, plan, st);
         }
     }
+}
+
+/// Move group `g` as [`group_drop`] planned, in one undo step: the table keeps showing the group it
+/// showed. The group's new path, as its variables' names have it; None when it didn't move.
+fn move_group(app: &mut FigApp, g: &str, (to, moves): (String, Vec<(String, String)>), st: &mut Editor) -> Option<String> {
+    let steps: Vec<Value> = moves.iter().map(|(id, name)| json!({"command": "variable.update", "params": {"variable": id, "name": name}})).collect();
+    app.run("command.batch", json!({"label": "Move group", "commands": steps}))?;
+    if let Some(s) = st.group.as_deref().filter(|s| *s == g || s.starts_with(&format!("{g}/"))) {
+        st.group = Some(tidy_name(&format!("{to}{}", &s[g.len()..])));
+    }
+    Some(tidy_name(&to))
 }
 
 /// What renaming group `g` (of the variables `members`) to `new` does: the group's new path and
@@ -1053,14 +1076,17 @@ fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec
     if onto == g || onto.starts_with(&format!("{g}/")) || group_of(g) == onto {
         return None;
     }
-    let path = |n: &str| if onto.is_empty() { n.to_string() } else { format!("{onto}/{n}") };
+    // As the names are kept: ` b ` and `b` are then one place, whose groups the name must not join.
+    let path = |n: &str| tidy_name(&format!("{onto}/{n}"));
     let leaf = tidy_name(g.rsplit('/').next().unwrap_or(g));
-    if leaf.is_empty() {
+    if leaf.is_empty() || path(&leaf) == g {
         return None;
     }
     let leaf = unique(&leaf, |n| {
-        let full = path(n);
-        members.iter().any(|v| v.name == full || v.name.starts_with(&format!("{full}/")))
+        [format!("{onto}/{n}"), path(n)].iter().any(|full| {
+            let inside = format!("{full}/");
+            members.iter().any(|v| v.name == *full || v.name.starts_with(&inside))
+        })
     });
     let to = path(&leaf);
     let prefix = format!("{g}/");
@@ -2284,6 +2310,10 @@ mod tests {
         assert_eq!(to, "brand 2");
         assert_eq!(moves, [("color/brand/primary".to_string(), "brand 2/primary".to_string())]);
         assert_eq!(dropped(&["color/brand/primary"], "color/brand", "color"), None, "already there");
+        // Names are kept trimmed, so a group dropped on ` B ` lands in `B`.
+        let (to, _) = dropped(&["A/g/x", " B /y", "B/g/z"], "A/g", " B ").unwrap();
+        assert_eq!(to, "B/g 2");
+        assert_eq!(dropped(&["B/g/z", " B /y"], "B/g", " B "), None, "it would keep its name");
     }
 
     #[test]
