@@ -9,7 +9,7 @@
 //! and macOS). Elsewhere the tracks still show, and [`Sound::silent_reason`] says why they are quiet.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -162,6 +162,39 @@ pub struct Sound {
     synced: Option<u64>,
     /// Frames in a row the clock has stood still while playing.
     stalled: u32,
+    /// A file waited for a decoding to end before starting its own.
+    deferred: bool,
+}
+
+/// Stops its decodings: a closed window's timeline leaves none running on.
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.keep_only(|_| false);
+        for job in &self.orphans {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Decodings running on their threads, in every window. A new one starts only when none runs, so
+/// one stopped but not yet ended (its timeline gone with its window, say) still counts against
+/// the memory budget until its thread ends.
+static DECODING: AtomicUsize = AtomicUsize::new(0);
+
+/// One running decoding, counted in [`DECODING`] until it is dropped as its thread ends.
+struct Running;
+
+impl Running {
+    fn start() -> Self {
+        DECODING.fetch_add(1, Ordering::SeqCst);
+        Running
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        DECODING.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Frames the preview plays on a clock that stands still before the output counts as stopped.
@@ -173,7 +206,16 @@ const BUDGET_FRAMES: usize = (256 << 20) / size_of::<[f32; 2]>();
 
 impl Default for Sound {
     fn default() -> Self {
-        Self { decoded: HashMap::new(), orphans: Vec::new(), budget: BUDGET_FRAMES, mix: Arc::default(), out: None, synced: None, stalled: 0 }
+        Self {
+            decoded: HashMap::new(),
+            orphans: Vec::new(),
+            budget: BUDGET_FRAMES,
+            mix: Arc::default(),
+            out: None,
+            synced: None,
+            stalled: 0,
+            deferred: false,
+        }
     }
 }
 
@@ -196,7 +238,7 @@ impl Sound {
     /// left, so the decoded samples never pass it; a file refused for want of memory is tried
     /// again once more is free.
     pub fn clip(&mut self, doc: &Document, source: &str) -> Result<Option<Arc<Clip>>, String> {
-        self.orphans.retain(Job::running);
+        self.collect();
         let room = self.room();
         let retry = match self.decoded.get(source) {
             None => true,
@@ -204,24 +246,33 @@ impl Sound {
             Some(_) => false,
         };
         if retry {
-            if self.busy() {
+            if self.busy() || DECODING.load(Ordering::SeqCst) > 0 {
+                self.deferred = true;
                 return Ok(None);
             }
             self.decoded.insert(source.to_string(), decode(doc, source, room));
+            self.collect();
         }
-        let Some(entry) = self.decoded.get_mut(source) else { return Ok(None) };
-        if let Decoded::Loading(job) = entry {
-            *entry = match job.rx.try_recv() {
-                Ok(result) => settled(result, job.room),
-                Err(TryRecvError::Empty) => return Ok(None),
-                Err(TryRecvError::Disconnected) => Decoded::Failed("the file stopped decoding".into()),
-            };
+        match self.decoded.get(source) {
+            Some(Decoded::Ready(clip)) => Ok(Some(clip.clone())),
+            Some(Decoded::Failed(why)) => Err(why.clone()),
+            Some(Decoded::NoRoom(_)) => Err(DecodeError::TooBig.to_string()),
+            Some(Decoded::Loading(_)) | None => Ok(None),
         }
-        match entry {
-            Decoded::Ready(clip) => Ok(Some(clip.clone())),
-            Decoded::Failed(why) => Err(why.clone()),
-            Decoded::NoRoom(_) => Err(DecodeError::TooBig.to_string()),
-            Decoded::Loading(_) => Ok(None),
+    }
+
+    /// Takes in every decoding that has ended, shown or not, and drops the stopped ones that have:
+    /// what is still running is then all that [`Self::busy`] sees.
+    fn collect(&mut self) {
+        self.orphans.retain(Job::running);
+        for entry in self.decoded.values_mut() {
+            if let Decoded::Loading(job) = entry {
+                *entry = match job.rx.try_recv() {
+                    Ok(result) => settled(result, job.room),
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Disconnected) => Decoded::Failed("the file stopped decoding".into()),
+                };
+            }
         }
     }
 
@@ -231,16 +282,19 @@ impl Sound {
         self.budget.saturating_sub(used)
     }
 
-    /// A decoding is running, kept or let go of.
+    /// One of this timeline's decodings is running, kept or let go of.
     fn busy(&self) -> bool {
         !self.orphans.is_empty() || self.decoded.values().any(|d| matches!(d, Decoded::Loading(_)))
     }
 
-    /// Something is on its way: a decoding, or a file refused for want of memory that now fits
-    /// better. The timeline looks again soon while it is.
-    pub fn waiting(&self) -> bool {
+    /// Something is on its way: a decoding, a file that waited for another's to end, or one
+    /// refused for want of memory that now fits better. The timeline looks again soon while it
+    /// is; each call answers for the frames since the last.
+    pub fn waiting(&mut self) -> bool {
+        self.collect();
         let room = self.room();
-        self.busy() || self.decoded.values().any(|d| matches!(d, Decoded::NoRoom(had) if room > *had))
+        let deferred = std::mem::take(&mut self.deferred);
+        deferred || self.busy() || self.decoded.values().any(|d| matches!(d, Decoded::NoRoom(had) if room > *had))
     }
 
     /// Keeps the decoded files `keep` says to; a running decoding let go of is stopped.
@@ -368,7 +422,12 @@ fn decode(doc: &Document, source: &str, room: usize) -> Decoded {
         return settled(work(), room);
     }
     let (tx, rx) = mpsc::channel();
-    match std::thread::Builder::new().name("figcraft-audio-decode".into()).spawn(move || tx.send(work())) {
+    let running = Running::start();
+    let thread = move || {
+        let _running = running;
+        tx.send(work())
+    };
+    match std::thread::Builder::new().name("figcraft-audio-decode".into()).spawn(thread) {
         Ok(_) => Decoded::Loading(Job { rx, cancel, room }),
         Err(e) => Decoded::Failed(e.to_string()),
     }
@@ -379,6 +438,7 @@ mod tests {
     use super::{Clip, Mix, STALL_FRAMES, Sound, Voice, locked};
     use figcraft_doc::anim::motion::{AudioTrack, TimelineSettings};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A clip of `ms` of a constant level at 1 kHz.
     fn clip(ms: usize, level: f32) -> Arc<Clip> {
@@ -424,7 +484,8 @@ mod tests {
     #[test]
     fn an_output_that_fails_or_stalls_hands_the_clock_back_and_says_it_is_silent() {
         for fails in [true, false] {
-            let mut s = Sound { out: Some(Ok(super::output::Output::detached())), ..Sound::default() };
+            let mut s = Sound::default();
+            s.out = Some(Ok(super::output::Output::detached()));
             *locked(&s.mix) = mix(vec![Voice { track: AudioTrack::new(0, "a", "s", 100), clip: clip(100, 0.5) }], true);
             for t in [10.0, 20.0] {
                 locked(&s.mix).clock_ms = t;
@@ -491,12 +552,14 @@ mod tests {
     #[test]
     fn decoded_sound_stays_within_its_budget() {
         let (mut session, page, sources) = with_tracks(&[100, 150]);
-        let mut s = Sound { budget: 1500, ..Sound::default() };
+        let mut s = Sound::default();
+        s.budget = 1500;
         let doc = session.doc().unwrap();
         let first = decoded(&mut s, doc, &sources[0]).unwrap();
         assert!(first.sound.frames.len() <= 1500);
         assert!(decoded(&mut s, doc, &sources[1]).is_err_and(|why| why.contains("memory")), "800 + 1200 frames don't fit in 1500");
-        assert!(!s.waiting(), "nothing to try again yet");
+        s.waiting();
+        assert!(!s.waiting(), "a frame on, nothing to try again yet");
 
         session.execute("motion.audioDelete", &serde_json::json!({"id": 0})).unwrap();
         let doc = session.doc().unwrap();
@@ -509,21 +572,81 @@ mod tests {
     /// the two never hold memory side by side.
     #[test]
     fn a_decoding_let_go_of_is_stopped_and_counted_until_it_ends() {
-        use super::{Decoded, Job};
-        use std::sync::atomic::{AtomicBool, Ordering};
         let (session, _, sources) = with_tracks(&[100]);
         let doc = session.doc().unwrap();
         let mut s = Sound::default();
         // A decoder still running, of a file no page has a track on any more.
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Clip, figcraft_format::audio::DecodeError>>();
-        let cancel = Arc::new(AtomicBool::new(false));
-        s.decoded.insert("closed".into(), Decoded::Loading(Job { rx, cancel: cancel.clone(), room: s.budget }));
+        let (loading, tx, cancel) = job(s.budget);
+        s.decoded.insert("closed".into(), super::Decoded::Loading(loading));
         s.keep_files_of([doc]);
         assert!(s.decoded.is_empty() && cancel.load(Ordering::Relaxed), "stopped once let go of");
         assert!(matches!(s.clip(doc, &sources[0]), Ok(None)) && !s.decoded.contains_key(&sources[0]), "no decoding beside it");
         assert!(s.waiting());
         drop(tx);
         assert!(decoded(&mut s, doc, &sources[0]).is_ok(), "decodes once it ended");
+    }
+
+    /// A decoder of `room` frames that the test ends by dropping (or answering through) the
+    /// sender, and its stop flag.
+    fn job(room: usize) -> (super::Job, std::sync::mpsc::Sender<Result<Clip, figcraft_format::audio::DecodeError>>, Arc<AtomicBool>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        (super::Job { rx, cancel: cancel.clone(), room }, tx, cancel)
+    }
+
+    /// A closed window's timeline stops every decoding it had running.
+    #[test]
+    fn a_timeline_dropped_while_decoding_stops_its_decoders() {
+        let mut s = Sound::default();
+        let (loading, _tx1, c1) = job(s.budget);
+        let (orphan, _tx2, c2) = job(s.budget);
+        s.decoded.insert("a".into(), super::Decoded::Loading(loading));
+        s.orphans.push(orphan);
+        drop(s);
+        assert!(c1.load(Ordering::Relaxed) && c2.load(Ordering::Relaxed));
+    }
+
+    /// While a decoder runs anywhere (a closed window's, stopping), no timeline starts another, and
+    /// the waiting one looks again.
+    #[test]
+    fn no_decoding_starts_beside_one_still_running_elsewhere() {
+        let (session, _, sources) = with_tracks(&[100]);
+        let doc = session.doc().unwrap();
+        let mut s = Sound::default();
+        let elsewhere = super::Running::start();
+        assert!(matches!(s.clip(doc, &sources[0]), Ok(None)) && !s.decoded.contains_key(&sources[0]));
+        assert!(s.waiting(), "it looks again");
+        drop(elsewhere);
+        assert!(decoded(&mut s, doc, &sources[0]).is_ok());
+    }
+
+    /// The last track deleted while its file decodes: the timeline looks again only until the
+    /// decoder has ended.
+    #[test]
+    fn a_decoding_whose_track_went_is_waited_for_only_until_it_ends() {
+        let (session, page, _) = with_tracks(&[]);
+        let doc = session.doc().unwrap();
+        let mut s = Sound::default();
+        let (loading, tx, _) = job(s.budget);
+        s.decoded.insert("deleted".into(), super::Decoded::Loading(loading));
+        s.sync(doc, page, &TimelineSettings::default(), false, 0.0);
+        assert!(s.waiting(), "still running");
+        drop(tx);
+        assert!(!s.waiting(), "ended: nothing to look again for");
+    }
+
+    /// A file whose row was scrolled out of view while it decoded is taken in all the same, and
+    /// the next file decodes.
+    #[test]
+    fn a_decoding_ended_out_of_view_does_not_hold_up_the_next() {
+        let (session, _, sources) = with_tracks(&[100]);
+        let doc = session.doc().unwrap();
+        let mut s = Sound::default();
+        let (loading, tx, _) = job(s.budget);
+        s.decoded.insert("scrolled away".into(), super::Decoded::Loading(loading));
+        tx.send(Err(figcraft_format::audio::DecodeError::Unreadable("ended".into()))).unwrap();
+        assert!(decoded(&mut s, doc, &sources[0]).is_ok());
+        assert!(matches!(s.decoded.get("scrolled away"), Some(super::Decoded::Failed(_))));
     }
 
     #[test]
