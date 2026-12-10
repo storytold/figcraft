@@ -33,15 +33,32 @@ impl FigApp {
         r
     }
 
-    /// Snap to pixel grid and Redraw layers while dragging turned on or off say which at the
-    /// bottom, as in Figma for the first: their shortcuts (Shift+Cmd/Ctrl+' and +D) change nothing
-    /// on the canvas until the next drag.
+    /// Settings whose change may not show on the canvas at once say which way they went at the
+    /// bottom: snapping and Redraw layers while dragging act on the next drag, the pixel grid shows
+    /// only zoomed in, and the outline settings only where there is something for them to outline.
     fn note_toggle(&mut self, id: &str, result: &Value) {
+        use crate::i18n::tr;
         let msg = match (id, result.get("on").and_then(Value::as_bool)) {
-            ("view.snapPixel", Some(true)) => crate::i18n::tr("Snap to pixel grid on"),
-            ("view.snapPixel", Some(false)) => crate::i18n::tr("Snap to pixel grid off"),
-            ("pref.liveDrag", Some(true)) => crate::i18n::tr("Redraw layers while dragging on"),
-            ("pref.liveDrag", Some(false)) => crate::i18n::tr("Redraw layers while dragging off: only the outline moves"),
+            ("view.pixelGrid", Some(true)) => tr("Pixel grid on"),
+            ("view.pixelGrid", Some(false)) => tr("Pixel grid off"),
+            ("view.layoutGrids", Some(true)) => tr("Layout grids on"),
+            ("view.layoutGrids", Some(false)) => tr("Layout grids off"),
+            ("view.maskOutlines", Some(true)) => tr("Mask outlines on"),
+            ("view.maskOutlines", Some(false)) => tr("Mask outlines off"),
+            ("view.frameOutlines", Some(true)) => tr("Frame outlines on"),
+            ("view.frameOutlines", Some(false)) => tr("Frame outlines off"),
+            ("view.outlinesHiddenLayers", Some(true)) => tr("Hidden layers shown in outline mode"),
+            ("view.outlinesHiddenLayers", Some(false)) => tr("Hidden layers left out of outline mode"),
+            ("view.outlinesObjectBounds", Some(true)) => tr("Object bounds shown in outline mode"),
+            ("view.outlinesObjectBounds", Some(false)) => tr("Object bounds left out of outline mode"),
+            ("view.snapGeometry", Some(true)) => tr("Snap to geometry on"),
+            ("view.snapGeometry", Some(false)) => tr("Snap to geometry off"),
+            ("view.snapObjects", Some(true)) => tr("Snap to objects on"),
+            ("view.snapObjects", Some(false)) => tr("Snap to objects off"),
+            ("view.snapPixel", Some(true)) => tr("Snap to pixel grid on"),
+            ("view.snapPixel", Some(false)) => tr("Snap to pixel grid off"),
+            ("pref.liveDrag", Some(true)) => tr("Redraw layers while dragging on"),
+            ("pref.liveDrag", Some(false)) => tr("Redraw layers while dragging off: only the outline moves"),
             _ => return,
         };
         self.toast(msg);
@@ -106,8 +123,12 @@ impl FigApp {
         }
     }
 
-    /// Show command `id`'s error.
+    /// Show command `id`'s error. One that needs a selection is quietly ignored with nothing
+    /// selected (automation still gets the error).
     pub(crate) fn failed(&mut self, id: &str, e: &figcraft_engine::EngineError) {
+        if e.is_nothing_selected() {
+            return;
+        }
         let msg = e.to_string();
         // A plugin's failure text may carry CR or terminal controls: log it escaped.
         log::warn!("{id}: {}", msg.escape_debug());

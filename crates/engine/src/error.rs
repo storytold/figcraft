@@ -39,7 +39,21 @@ impl From<figcraft_doc::DocError> for EngineError {
     }
 }
 
+/// Why a command that acts on layers refused: none was named and none is selected.
+pub const NOTHING_SELECTED: &str = "nothing is selected (pass `ids`)";
+
 impl EngineError {
+    /// Command `cmd` refused for [`NOTHING_SELECTED`].
+    pub fn nothing_selected(cmd: &str) -> Self {
+        EngineError::Disabled(cmd.to_string(), NOTHING_SELECTED.into())
+    }
+
+    /// Whether this is [`nothing_selected`](Self::nothing_selected): a key or menu item with nothing
+    /// selected does nothing, and the window says nothing about it.
+    pub fn is_nothing_selected(&self) -> bool {
+        matches!(self, EngineError::Disabled(_, why) if why == NOTHING_SELECTED)
+    }
+
     /// This error from step `step` of a batch, saying so in its message; the kind stays (errors
     /// without a message stay as they are).
     pub(crate) fn at_step(self, step: usize) -> Self {
