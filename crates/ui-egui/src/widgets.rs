@@ -1008,11 +1008,17 @@ fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font:
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let te = id.with("te");
-    // The draft outlives the focus by the frame that reports it lost (Tab, a click elsewhere), and
-    // is dropped when the selection or the value it was typed over changes (another layer's field).
+    let focused = ui.memory(|m| m.has_focus(te));
+    // A draft is dropped when the selection or the value it was typed over changes (another
+    // layer's field). It is kept only while the field has focus: one the field held last frame
+    // lost the focus before the field was drawn (Tab, a click on the canvas), and still commits;
+    // one from a field that was hidden meanwhile was never seen leaving, and is dropped.
     let (draft, snap) = sync_text_field_owner(ui, id, value);
-    let mut text = draft.clone().unwrap_or_else(|| value.to_string());
-    let mut done = false;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let held = ui.data(|d| d.get_temp::<u64>(id.with("held"))).is_some_and(|f| f + 1 == frame);
+    let left = !focused && held && draft.is_some();
+    let mut text = if focused || left { draft.clone().unwrap_or_else(|| value.to_string()) } else { value.to_string() };
+    let mut done = left;
     ui.horizontal(|ui| {
         ui.add_space(PAD);
         let w = ui.available_width() - PAD;
@@ -1028,7 +1034,7 @@ fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font:
             )
         });
         crate::shortcuts::release_field_for_save(&r.inner);
-        done = r.inner.lost_focus();
+        done |= r.inner.lost_focus();
     });
     if done {
         clear_field_editor(ui, id);
@@ -1043,6 +1049,7 @@ fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font:
                 d.insert_temp(id.with("owner_text"), value.to_string());
             }
             d.insert_temp(id.with("editing"), text);
+            d.insert_temp(id.with("held"), frame);
         });
     } else {
         clear_field_editor(ui, id);

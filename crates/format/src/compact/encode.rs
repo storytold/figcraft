@@ -420,5 +420,6 @@ fn serialize_component_and_meta_fields<S: SerializeMap>(map: &mut S, n: &Node) -
     emit_if(map, "code_links", !n.code_links.is_empty(), &n.code_links)?;
     emit_if(map, "dev_resources", !n.dev_resources.is_empty(), &n.dev_resources)?;
     emit_if(map, "measurements", !n.measurements.is_empty(), &n.measurements)?;
-    emit_if(map, "board", n.board.is_some(), &n.board)
+    emit_if(map, "board", n.board.is_some(), &n.board)?;
+    emit_if(map, "markdown", n.markdown.is_some(), &n.markdown)
 }

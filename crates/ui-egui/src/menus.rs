@@ -136,6 +136,15 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,
         "file.exportFramesPdf" => export_page_file(app, id, "pdf"),
         "file.exportPrototypeHtml" => export_page_file(app, id, "html"),
+        "file.exportMarkdown" => {
+            let sel = app.session.selection();
+            let doc = app.session.doc().ok();
+            if matches!((doc, &sel[..]), (Some(d), [i]) if figcraft_engine::markdown_doc::document_of(d, *i).is_some()) {
+                export_page_file(app, id, "md");
+            } else {
+                app.toast(tr("Select a document to export it as Markdown"));
+            }
+        }
         "edit.copyAsCss" => {
             let ids = app.session.selection();
             if let (Some(first), Ok(doc)) = (ids.first(), app.session.doc()) {
@@ -269,8 +278,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
 }
 
 /// Every visible top-level frame of the page in one file (`id` writes it, `ext` names it), through
-/// a save dialog or a browser download: a PDF page each, or the prototype as HTML. The toast counts
-/// what was left out.
+/// a save dialog or a browser download: a PDF page each, or the prototype as HTML; or the selected
+/// document's Markdown. The toast counts what was left out.
 fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
     let file = format!("{name}.{ext}");

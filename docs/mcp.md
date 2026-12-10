@@ -644,6 +644,21 @@ whatever FigCraft's settings say, as above.
   props; use `variable.bind` for other fields. `style.move {styles, before?, folder?}`
   reorders (and with `folder`, renames into it), `style.duplicate {style}` adds "<name> copy" right
   below, `style.renameFolder {folder, name}`.
+- **Animation styles** save a Motion clip's kind, duration, delay and easing (springs with their
+  mass) under a name: `style.create {type: "animation", name, from, clip?}` makes one from a
+  layer's clip (its first without `clip`) and links that clip, or takes a `value` such as
+  `{"kind": "Scale", "duration_ms": 400, "delay_ms": 0, "easing": "EaseOut"}`.
+  `style.apply {style, ids?, clip?}` puts it on that clip or on every clip of the layers,
+  `motion.clip {style}` starts a clip from it, and `motion.clipUpdate {node, id, style}` links an
+  existing clip (`style: null` unlinks and keeps the values). A clip that changes kind this way
+  starts from the new kind's own direction and amount. Linked clips (`style` on the clip) follow
+  `style.update`; editing a linked clip's kind, timing or easing unlinks it, and
+  `style.detach {which: "animation", clip?}` unlinks without changing it. Libraries publish
+  animation styles like other styles: `library.applyStyle {library, style, ids?, clip?}` copies
+  one in, and accepting the library's updates moves the clips using it. A `.fig` file has no
+  animation styles: saving to one leaves them out and says so. In the app, the clip window's
+  Style menu lists this file's and the enabled libraries' animation styles, each playing on a
+  small sample, and picks one through the same commands.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -1152,6 +1167,30 @@ design file they refuse.
 {"command": "board.vote", "params": {"action": "end"}}
 {"command": "board.voteResults", "params": {}}
 ```
+
+### Markdown documents
+
+A document is a white frame holding Markdown source (`markdown` in `get_node`), 640 wide, as tall
+as its content. Its layers are built from the source and follow every change to it:
+
+- `#` to `######` headings (and underlined `===`/`---` headings) are bold text, largest first;
+  paragraphs are text; `-`, `*`, `+` and `1.` lists are text lists, nested by indent;
+  ```` ``` ```` and `~~~` fences are code blocks highlighted by their language (`js`, `py`, `rust`…).
+- In a line, `**strong**`, `*emphasis*`, `` `code` `` and `[links](https://…)` are styled.
+  Quotes, tables and rules are shown as written.
+- Its layers are rebuilt from the source, so they are changed only through it: a layer moved,
+  created or pasted into a document is refused (a plain paste with a layer of it selected goes on the
+  page instead). A generated layer that is deleted comes back. The document is picked and moved whole.
+  Asking for its source shows the Design panel, a hidden interface and a narrow window's included.
+
+Commands:
+
+- `node.create {type: "document", x?, y?, width?, markdown?}`: a document (`markdown` up to 200,000
+  characters; only a document takes it). `tool.document` is the toolbar's Document tool: a click places one
+  and opens its source in the Design panel's Markdown field; a double-click on a document opens it again.
+- `node.set {id, props: {markdown}}`: replaces the source. One undo step.
+- `file.exportMarkdown {id?, path?}` → `{id, path, bytes}`, or `{id, format: "md", data}` (base64) without
+  a path: the document's source, byte for byte. `id` (or the one selected layer) may be the document or a layer in it.
 
 ### Sections, handoff and arrow keys
 
@@ -2195,15 +2234,17 @@ and `collab.peers` are about the **active document's** session (`doc.switch {ind
 one that is), and `sessions` in `collab.peers` lists them all. Closing a document ends its session
 only: a host stops hosting it, a guest leaves it.
 
-- `collab.share {via?, access?, server?, name?, port?, bind?}` shares the active document with a
+- `collab.share {via?, access?, server?, name?, expires?, port?, bind?}` shares the active document with a
   **join code**, the short way to do what `collab.publish` and `collab.host` do. `via: "online"`
   (the default) publishes it to the server in Preferences (`pref.publishServer {url?}`: the
   FigCraft server unless changed; `{url: ""}` turns online sharing off, `{}` goes back to the
   built-in one; `server` names another for this call, with `?key=…` when it needs its key) and
   returns `status: "connecting"`; once `collab.peers` says `"live"`, `code` is the code to give
   others (`K7M-2QX-9TD`) and `share` is `{via, access, shared, editCode, viewCode, commentCode, editLink,
-  viewLink, commentLink}`: links and codes made for others (`published.edit` / `published.view` and `link` are
-  your own way in; keep them). `access: "view"` (or calling again with it while shared) makes
+  viewLink, commentLink, expires}`: links and codes made for others (`published.edit` / `published.view` and `link` are
+  your own way in; keep them). `expires` (online, seconds since 1970, later than now) makes those
+  links and codes stop opening then: joining with them afterwards is refused with the date they
+  expired; without it they open until sharing stops, and links already given keep theirs. `access: "view"` (or calling again with it while shared) makes
   `code` the view-only one, and `access: "comment"` the one for viewing and commenting (whoever
   joins with it adds, replies to, reacts to and resolves comments but can't change the design;
   `commentCode` is null from a server older than comment links, and asking for it then fails). A server older than join codes leaves `code` null: give
@@ -2307,10 +2348,10 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.manageFile {file, action, server?, owner?, …}` manages a file published without the key,
   with its owner token. `server` and `owner` default to what is recorded for one of your online
   files (`collab.files`); give both for a file that isn't recorded here. `links` → `{links: [{id,
-  access, label, created}]}`; `createLink {access?: view|edit, label?}` → `{id, access, link}` (a
-  new share link, shown once); `revoke {link}` (whoever joined with it is disconnected); `share`
-  → `{shared: true, code, viewCode, editLink, viewLink}` (new links and join codes for others; the
-  same ones when it is shared already) and `unshare` → `{shared: false, …}` (the recorded links
+  access, label, created, expires}]}`; `createLink {access?: view|edit, label?, expires?}` → `{id,
+  access, link, expires}` (a new share link, shown once); `revoke {link}` (whoever joined with it
+  is disconnected); `share {expires?}` → `{shared: true, code, viewCode, editLink, viewLink,
+  expires}` (new links and join codes for others; the same ones when it is shared already) and `unshare` → `{shared: false, …}` (the recorded links
   and codes are revoked and whoever joined with them is disconnected; the file stays yours on the
   server); `rename {name}` (its name on the server and in your list) and `remove` (the file is
   deleted from the server, whoever is in it is disconnected, it leaves your list and a session
@@ -2756,8 +2797,12 @@ through the outlines of its layers.
     (`[{"name": "speed", "value": 2}]`). The source is one expression, after any number of
     `let name = value;` lines; `//` starts a comment. Inputs: `x` and `y` (the point about the
     layer's centre, turned by `angle`, in periods of `scale`), `time` (seconds) and `pointer.x`,
-    `pointer.y` (in the same units as `x` and `y`); a still drawing and every export use `time` 0
-    and the pointer at the centre. Constants `pi` and `tau`; operators `+ - * / %` and unary `-`,
+    `pointer.y` (in the same units as `x` and `y`). In the prototype player `time` counts the
+    seconds since the screen or overlay showed and `pointer` follows the pointer over it, and with
+    the Motion timeline open `time` is the playhead and `pointer` the pointer over the canvas: the
+    layer redraws each frame they change, through Smart Animate transitions too. A pattern fill's
+    cells play their source's `time` and read `pointer` at its centre. The editing canvas, a still drawing and every export use
+    `time` 0 and the pointer at the centre. Constants `pi` and `tau`; operators `+ - * / %` and unary `-`,
     with brackets; functions `sin cos tan asin acos atan atan2(y, x) sqrt exp ln pow(a, b) abs
     sign floor ceil round fract min(a, b) max(a, b) clamp(v, lo, hi) mix(a, b, t) step(edge, v)
     smoothstep(lo, hi, v) length(x, y)`. There are no loops: a source is refused when it would

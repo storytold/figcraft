@@ -496,6 +496,7 @@ impl Session {
                     "editLink": edit.map(|l| l.link.as_str()),
                     "viewLink": view.map(|l| l.link.as_str()),
                     "commentLink": comment.map(|l| l.link.as_str()),
+                    "expires": sh.links.as_ref().and_then(|s| s.expires),
                 })
             }),
             "hosting": l.hosting.as_ref().map(hosting_json),

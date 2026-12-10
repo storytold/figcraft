@@ -331,6 +331,9 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
     let parent = req_id(cmd, p, "parent")?;
     let index = opt_index(cmd, p, "index")?;
     let doc = s.doc_mut()?;
+    if doc.node(parent).is_some_and(|n| n.markdown.is_some()) {
+        return Err(bad(cmd, crate::markdown_doc::NO_LAYERS_IN));
+    }
     let roots = roots(doc, &ids);
     let ids = if keep_order { roots } else { z_sorted(doc, &roots) };
     // `index` is where the first moved layer ends up among the parent's children (bottom first),

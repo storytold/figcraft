@@ -578,4 +578,25 @@ impl FigApp {
         self.ui.motion.preview = Some((key, evaluated.clone()));
         Some(evaluated)
     }
+
+    /// What code shaders on the page read while Motion is open: the playhead as their `time`, and
+    /// the pointer over the canvas. Still while it is closed, and for an input no shown shader on
+    /// the page reads, so the canvas redraws for neither. What the page's shaders read is kept per
+    /// document revision.
+    pub(crate) fn motion_live(&mut self, ctx: &egui::Context) -> figcraft_render::Live {
+        let Some(ds) = self.ui.motion_open.then(|| self.session.ds().ok()).flatten() else {
+            return figcraft_render::Live::default();
+        };
+        let key = motion::Preview { uid: ds.uid, revision: ds.revision, page: ds.page, playhead: 0 };
+        let (time, follows) = match self.ui.motion.live_reads {
+            Some((built, reads)) if built == key => reads,
+            _ => {
+                let reads = figcraft_render::shader::reads_live(&ds.doc, ds.page);
+                self.ui.motion.live_reads = Some((key, reads));
+                reads
+            }
+        };
+        let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|q| follows && self.canvas.rect.contains(*q)).map(|q| self.to_page(q));
+        figcraft_render::Live { time: if time { self.ui.motion.playhead_ms / 1000.0 } else { 0.0 }, pointer }
+    }
 }

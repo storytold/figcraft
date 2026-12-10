@@ -49,6 +49,23 @@ fn a_plugin_that_reads_the_web_is_imported_only_once_its_hosts_are_approved() {
     let _ = std::fs::remove_dir_all(std::path::Path::new(&plain).parent().unwrap());
 }
 
+/// A plugin that sends data (API 12) says so in its confirmation, with its methods.
+#[test]
+fn the_confirmation_says_when_a_plugin_sends_data() {
+    let mut u = Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+    let path = folder("send", json!({}));
+    let manifest = json!({"id": "org.test.send", "name": "Sender", "version": "1.0.0", "main": "p.wasm", "api": 12,
+                          "permissions": {"access": "write", "network": {"allowedDomains": ["api.example.org"], "methods": ["GET", "POST"]}}});
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    crate::plugins_ui::picked(&mut u.app, path.clone());
+    assert!(u.app.session.prefs.plugins.is_empty(), "nothing is installed before the user approves");
+    u.frame(vec![]);
+    assert!(shows(&mut u, "send data"), "the confirmation says it sends data");
+    assert!(shows(&mut u, "GET, POST"), "and names its methods");
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+}
+
 /// A plugin that enables team libraries waits for approval too, and the confirmation names the
 /// library's server without the link's token.
 #[test]

@@ -565,14 +565,16 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         let req: Value = serde_json::from_str(request).map_err(|e| format!("a request must be JSON: {e}"))?;
         let url = string(&req, "url").ok_or("a request needs a `url`")?;
         let method = string(&req, "method").unwrap_or_else(|| "GET".into()).to_ascii_uppercase();
-        if let Some(why) = net.refusal(&method, &url) {
+        // Headers and a body of its own from API 12; an older plugin's requests stay as they were.
+        let (headers, body) = if m.api >= 12 { request_payload(&req)? } else { Default::default() };
+        if let Some(why) = net.refusal(&method, &url, &headers, &body) {
             return Err(why);
         }
         if self.requests >= MAX_REQUESTS {
             return Err(format!("a plugin can make {MAX_REQUESTS} web requests per run"));
         }
         self.requests += 1;
-        let r = match self.s.net(crate::live::NetRequest::Http { url: url.clone(), method }) {
+        let r = match self.s.net(crate::live::NetRequest::Http { url: url.clone(), method, headers, body }) {
             Ok((crate::live::NetReply::Http(r), _)) => r?,
             Ok(_) => return Err("the request got another answer".into()),
             Err(e) => return Err(e.to_string()),
@@ -590,6 +592,31 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         }
         Ok(out.to_string())
     }
+}
+
+/// A web request's headers: (name, value).
+type Headers = Vec<(String, String)>;
+
+/// A plugin request's own `headers` (`{name: text}`) and its `body` (text) or `bodyBase64`, as
+/// given; [`figcraft_plugin::Network::refusal`] checks them.
+fn request_payload(req: &Value) -> std::result::Result<(Headers, Vec<u8>), String> {
+    let headers = match req.get("headers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(h)) => h
+            .iter()
+            .map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())).ok_or_else(|| format!("the `{k}` header must be text")))
+            .collect::<std::result::Result<_, _>>()?,
+        Some(_) => return Err("a request's `headers` must be an object of texts".into()),
+    };
+    use base64::Engine as _;
+    let body = match (req.get("body"), req.get("bodyBase64")) {
+        (Some(_), Some(_)) => return Err("a request has `body` or `bodyBase64`, not both".into()),
+        (Some(Value::String(text)), None) => text.clone().into_bytes(),
+        (None, Some(Value::String(b64))) => base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "`bodyBase64` isn't base64")?,
+        (None, None) => Vec::new(),
+        _ => return Err("a request's `body` must be text (`bodyBase64` for bytes)".into()),
+    };
+    Ok((headers, body))
 }
 
 /// The installed plugin `id`.
