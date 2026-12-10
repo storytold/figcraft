@@ -341,6 +341,10 @@ fn view_toggles_say_their_state_and_nothing_selected_stays_quiet() {
         ("view.maskOutlines", "Mask outlines on", "Mask outlines off"),
         ("view.snapGeometry", "Snap to geometry on", "Snap to geometry off"),
         ("view.snapObjects", "Snap to objects on", "Snap to objects off"),
+        ("view.layoutGrids", "Layout grids on", "Layout grids off"),
+        ("view.frameOutlines", "Frame outlines on", "Frame outlines off"),
+        ("view.outlinesHiddenLayers", "Hidden layers shown in outline mode", "Hidden layers left out of outline mode"),
+        ("view.outlinesObjectBounds", "Object bounds shown in outline mode", "Object bounds left out of outline mode"),
     ] {
         u.app.run(cmd, json!({"on": true}));
         assert_eq!(toast(&u).as_deref(), Some(on));
@@ -353,6 +357,10 @@ fn view_toggles_say_their_state_and_nothing_selected_stays_quiet() {
         assert!(u.app.run(cmd, json!({})).is_none(), "{cmd} refused");
         assert_eq!(toast(&u), None, "{cmd} with nothing selected says nothing");
     }
+    // Alt+R (the rotation origin) acts only on the selection and takes no `ids`.
+    press(&mut u, Key::R, Modifiers::ALT);
+    assert!(u.app.session.ds().unwrap().origin_handle().is_none());
+    assert_eq!(toast(&u), None, "Alt+R with nothing selected says nothing");
     assert!(u.app.ui.last_error.is_none());
     // Other refusals still say why.
     u.app.run("vector.flatten", json!({"ids": [999_999]}));
