@@ -568,10 +568,10 @@ fn sample_style(def: &TextStyle, max: f64) -> TextStyle {
     TextStyle { font_size: def.font_size.clamp(6.0, max), line_height: figcraft_doc::LineHeight::Auto, ..def.clone() }
 }
 
-/// How a text style's name is drawn in the list: only its font (family and face) at one size, so
-/// every name reads whatever the style's size, line height, spacing, case or decoration.
+/// How a text style's name is drawn in the list: only its font family, in the regular face at one
+/// size, so every name reads whatever the style's face, size, line height, spacing, case or decoration.
 fn list_title_style(def: &TextStyle) -> TextStyle {
-    TextStyle { font_family: def.font_family.clone(), font_style: def.font_style.clone(), font_size: LIST_PREVIEW_SIZE, ..TextStyle::default() }
+    TextStyle { font_family: def.font_family.clone(), font_size: LIST_PREVIEW_SIZE, ..TextStyle::default() }
 }
 
 /// `text` drawn in `shown`, painted from `start` (its left, or its right end when `rtl`); falls

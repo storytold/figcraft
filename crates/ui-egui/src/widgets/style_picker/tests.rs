@@ -366,17 +366,18 @@ fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextSt
 }
 
 #[test]
-fn a_text_styles_list_title_takes_only_its_font_and_fits_its_row() {
+fn a_text_styles_list_title_takes_only_its_font_family_and_fits_its_row() {
     use figcraft_doc::{LetterSpacing, LineHeight, TextCase, TextDecoration};
-    let plain = TextStyle { font_family: "Playfair Display".into(), font_style: "Bold".into(), ..Default::default() };
+    let plain = TextStyle { font_family: "Playfair Display".into(), ..Default::default() };
     let odd = [
+        TextStyle { font_style: "Bold Italic".into(), ..plain.clone() },
         TextStyle { font_size: 120.0, line_height: LineHeight::Pixels(100.0), ..plain.clone() },
         TextStyle { font_size: 2.0, line_height: LineHeight::Percent(1000.0), ..plain.clone() },
         TextStyle { letter_spacing: LetterSpacing::Pixels(80.0), case: TextCase::Upper, decoration: TextDecoration::Strikethrough, ..plain.clone() },
         TextStyle { variations: [("wdth".to_string(), 25.0)].into(), ..plain.clone() },
     ];
     let expected = list_title_style(&plain);
-    assert_eq!((expected.font_family.as_str(), expected.font_style.as_str()), ("Playfair Display", "Bold"), "drawn in its own font");
+    assert_eq!(expected.font_family, "Playfair Display", "drawn in its own font family");
     // A generous natural ratio: the drawn line still fits inside the row.
     assert!(expected.line_height.resolve(expected.font_size, 1.5) < f64::from(TEXT_ROW_H));
     for def in &odd {
