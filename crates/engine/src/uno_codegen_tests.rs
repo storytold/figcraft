@@ -900,7 +900,7 @@ fn a_child_that_ignores_a_wrapping_layout_stays_at_its_offset_from_the_frame_as_
     set(&mut s, front, json!({"constraints": {"horizontal": "leftRight", "vertical": "scale"}}));
     let code = uno(&mut s, f);
     assert!(has_call(&code, "Canvas.SetLeft(front, 40 - bStackAt.X)"), "{code}");
-    assert!(has_call(&code, "front.Width = Math.Max(0, 10 + (bStackPanel.ActualWidth - 50))"), "{code}");
+    assert!(has_call(&code, "front.Width = System.Math.Max(0, 10 + (bStackPanel.ActualWidth - 50))"), "{code}");
     assert!(has_call(&code, "Canvas.SetTop(front, 30 * bStackPanel.ActualHeight / 100 - bStackAt.Y)"), "{code}");
     assert!(has_call(&code, "front.Height = 10 * bStackPanel.ActualHeight / 100"), "{code}");
     assert!(!code.contains("not mapped"), "the constraints are applied: {code}");
@@ -916,7 +916,11 @@ fn text_that_ignores_a_wrapping_layout_keeps_its_half_leading_as_the_lines_reflo
     let code = uno(&mut s, f);
     // Written over A (at 0, 0) moved down by its half-leading, and put back there when layout runs.
     assert!(chain(&code, "para").contains(&format!(".Canvas(left: 7, top: {})", num(9.0 + h))), "{code}");
-    assert!(has_call(&code, &format!("Canvas.SetTop(para, {} - aStackAt.Y)", num(9.0 + h))), "{code}");
+    assert!(has_call(&code, &format!("Canvas.SetTop(para, 9 + {} - aStackAt.Y)", num(h))), "{code}");
+    // Scaled with the frame, its offset scales but the half-leading doesn't (the font keeps its size).
+    set(&mut s, t, json!({"constraints": {"vertical": "scale"}}));
+    let code = uno(&mut s, f);
+    assert!(has_call(&code, &format!("Canvas.SetTop(para, 9 * aStackPanel.ActualHeight / 100 + {} - aStackAt.Y)", num(h))), "{code}");
 }
 
 #[test]
@@ -952,9 +956,11 @@ fn a_wrapping_frame_with_only_children_that_ignore_it_has_a_canvas_over_its_pane
         f,
         json!({"layout": "horizontal", "wrap": true, "padding": 10, "gap": 0, "fills": ["#FFFFFF"], "sizingH": "fixed", "sizingV": "fixed"}),
     );
+    let mut ids = Vec::new();
     for (name, x) in [("One", 30), ("Two", 50)] {
         let r = rect(&mut s, f, 10.0, 10.0, name);
         set(&mut s, r, json!({"absolute": true, "x": x, "y": 40}));
+        ids.push(r);
     }
     set(&mut s, f, json!({"reverseZ": true}));
     let code = uno(&mut s, f);
@@ -968,6 +974,24 @@ fn a_wrapping_frame_with_only_children_that_ignore_it_has_a_canvas_over_its_pane
     // At their offsets from the frame, first on top.
     assert_eq!(chain(&code, "one")[..2], [".Canvas(left: 30, top: 40)", ".Canvas(zIndex: 2)"], "{code}");
     assert_eq!(chain(&code, "two")[..2], [".Canvas(left: 50, top: 40)", ".Canvas(zIndex: 1)"], "{code}");
+    // Pinned to the top left, nothing moves them as the frame resizes.
+    assert!(!code.contains("LayoutUpdated") && !code.contains("not mapped"), "{code}");
+
+    // Pinned to the right and bottom, the canvas (as large as the frame) keeps them there.
+    set(&mut s, ids[1], json!({"constraints": {"horizontal": "right", "vertical": "bottom"}}));
+    let code = uno(&mut s, f);
+    assert!(
+        has_block(
+            &code,
+            "rowOverlay.LayoutUpdated += (_, _) =>
+            {
+                Canvas.SetLeft(two, 50 + (rowOverlay.ActualWidth - 200));
+                Canvas.SetTop(two, 40 + (rowOverlay.ActualHeight - 100));
+            };"
+        ),
+        "{code}"
+    );
+    assert!(!code.contains("SetLeft(one,") && !code.contains("not mapped"), "only the pinned one has a handler line: {code}");
 }
 
 /// The lines of `code` that add a child, in order.

@@ -507,6 +507,11 @@ pub(crate) fn uno_slot(doc: &Document, slot: NodeId, depth: usize) -> String {
     // puts in the canvas over its `FlexPanel`.
     if let Some(l) = n.layout.as_ref().filter(|l| l.wrap && l.mode != LayoutMode::Grid) {
         let (items, loose) = g.flex_items(l, &kids, (n.width, n.height), 0);
+        // The slot's canvas takes content passed in with no handler of its own.
+        let loose = loose.into_iter().map(|(mut e, c)| {
+            unpinned_note(&mut e, c);
+            e
+        });
         for e in items.into_iter().chain(loose) {
             e.write(depth + 1, &mut body);
             vars.push(e.var);
@@ -763,11 +768,15 @@ impl<'a> Gen<'a> {
         }
         let (items, loose) = self.flex_items(l, kids, (n.width, n.height), depth);
         line.kids.extend(items);
-        for mut e in loose {
+        let mut follow = Vec::new();
+        for (mut e, c) in loose {
             if routed {
+                // Declared ahead of the panel, the slot's canvas can't refer to its default content.
+                unpinned_note(&mut e, c);
                 e.into = Some(overlay.var.clone());
                 line.kids.push(e);
             } else {
+                follow.extend(following(&e, c, (0.0, 0.0)));
                 overlay.kids.push(e);
             }
         }
@@ -776,6 +785,14 @@ impl<'a> Gen<'a> {
         }
         if overlay.var.is_empty() {
             overlay.var = self.fresh(&format!("{} overlay", n.name), "canvas");
+        }
+        // The canvas covers the frame: its children keep to their constraints as it resizes.
+        let lines = follow_lines(&follow, (n.width, n.height), &overlay.var, None);
+        if !lines.is_empty() {
+            overlay.post.push(format!("{}.LayoutUpdated += (_, _) =>", overlay.var));
+            overlay.post.push("{".into());
+            overlay.post.extend(lines.into_iter().map(|l| format!("{}{l}", uno_indent(1))));
+            overlay.post.push("};".into());
         }
         Some(overlay)
     }
@@ -788,7 +805,8 @@ impl<'a> Gen<'a> {
     /// no place in the lines and paints over and under the same children as in the design (below
     /// them all, it goes on a canvas under the lowest).
     /// `frame` is the frame's size in the design, against which their constraints apply.
-    fn flex_items(&mut self, l: &AutoLayout, kids: &[NodeId], frame: (f64, f64), depth: usize) -> (Vec<Element>, Vec<Element>) {
+    /// The loose ones come with their layers (their constraints are the caller's to apply).
+    fn flex_items(&mut self, l: &AutoLayout, kids: &[NodeId], frame: (f64, f64), depth: usize) -> (Vec<Element>, Vec<(Element, &'a Node)>) {
         let doc = self.ctx.doc;
         let nodes: Vec<Option<&Node>> = kids.iter().map(|k| doc.node(*k)).collect();
         let anchors = flex_anchors(&nodes, l.reverse_z);
@@ -808,13 +826,7 @@ impl<'a> Gen<'a> {
                 }
                 (Some(c), None) => {
                     let [_, _, _, _, x, y] = c.transform.as_coeffs();
-                    let mut e = self.layer(c, depth + 1, Place::At(x, y)).map(|e| with_z(e, z));
-                    if let Some(e) =
-                        e.as_mut().filter(|_| c.constraints.horizontal != HConstraint::Left || c.constraints.vertical != VConstraint::Top)
-                    {
-                        e.note("constraints (the child stays at its top-left offset)");
-                    }
-                    loose.extend(e);
+                    loose.extend(self.layer(c, depth + 1, Place::At(x, y)).map(|e| (with_z(e, z), *c)));
                     None
                 }
             };
@@ -837,9 +849,7 @@ impl<'a> Gen<'a> {
                     .filter(|i| anchors[**i].is_some_and(|a| a.1 == over))
                     .filter_map(|i| {
                         let e = built[*i].take()?;
-                        if let (Some(n), Some((x, y))) = (nodes[*i], canvas_offset(&e)) {
-                            follow.push((e.var.clone(), n, x + ax, y + ay));
-                        }
+                        follow.extend(nodes[*i].and_then(|n| following(&e, n, (ax, ay))));
                         Some(e)
                     })
                     .collect()
@@ -898,18 +908,8 @@ impl<'a> Gen<'a> {
         wrap.post.push(format!("{i1}if ({w}.Parent is FrameworkElement {panel})"));
         wrap.post.push(format!("{i1}{{"));
         wrap.post.push(format!("{i2}var {origin} = {w}.TransformToVisual({panel}).TransformPoint(new Point(0, 0));"));
-        for (var, c, x, y) in follow {
-            let h = constrained(c.constraints.horizontal.into(), (*x, c.width), (&format!("{panel}.ActualWidth"), frame.0));
-            let v = constrained(c.constraints.vertical.into(), (*y, c.height), (&format!("{panel}.ActualHeight"), frame.1));
-            wrap.post.push(format!("{i2}Canvas.SetLeft({var}, {} - {origin}.X);", h.0));
-            wrap.post.push(format!("{i2}Canvas.SetTop({var}, {} - {origin}.Y);", v.0));
-            if let Some(size) = h.1 {
-                wrap.post.push(format!("{i2}{var}.Width = {size};"));
-            }
-            if let Some(size) = v.1 {
-                wrap.post.push(format!("{i2}{var}.Height = {size};"));
-            }
-        }
+        let lines = follow_lines(follow, frame, &panel, Some(&origin));
+        wrap.post.extend(lines.into_iter().map(|l| format!("{i2}{l}")));
         wrap.post.push(format!("{i1}}}"));
         wrap.post.push("};".into());
         wrap
@@ -1496,8 +1496,59 @@ fn flex_anchors(nodes: &[Option<&Node>], reverse_z: bool) -> Vec<Option<(usize, 
 }
 
 /// A child that ignores a wrapping layout, kept in place as the lines reflow: its local, its layer
-/// and its offset from the frame as written.
+/// and how far it was written from its place in the design (a text's half-leading).
 type Follow<'a> = (String, &'a Node, f64, f64);
+
+/// `e`, written for layer `c` on a canvas whose origin is `origin` in the frame, as a [`Follow`].
+fn following<'a>(e: &Element, c: &'a Node, origin: (f64, f64)) -> Option<Follow<'a>> {
+    let (x, y) = canvas_offset(e)?;
+    let [_, _, _, _, cx, cy] = c.transform.as_coeffs();
+    Some((e.var.clone(), c, x + origin.0 - cx, y + origin.1 - cy))
+}
+
+/// The note on a child placed at its offset whose constraints aren't applied.
+fn unpinned_note(e: &mut Element, c: &Node) {
+    if c.constraints.horizontal != HConstraint::Left || c.constraints.vertical != VConstraint::Top {
+        e.note("constraints (the child stays at its top-left offset)");
+    }
+}
+
+/// The statements that place each of `follow` where its constraints put it in a frame `frame`
+/// long in the design and as long as `now` (a local) is: its offset, less `origin` (the point of
+/// `now` its canvas starts at) when it doesn't start at `now`'s corner, and its size when that
+/// changes. Without an `origin`, one pinned to the top left needs nothing.
+fn follow_lines(follow: &[Follow], frame: (f64, f64), now: &str, origin: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (var, c, dx, dy) in follow {
+        let (h, v): (Pin, Pin) = (c.constraints.horizontal.into(), c.constraints.vertical.into());
+        if origin.is_none() && matches!((h, v), (Pin::Start, Pin::Start)) {
+            continue;
+        }
+        let [_, _, _, _, x, y] = c.transform.as_coeffs();
+        let h = constrained(h, (x, c.width), (&format!("{now}.ActualWidth"), frame.0));
+        let v = constrained(v, (y, c.height), (&format!("{now}.ActualHeight"), frame.1));
+        // The shift is added after the constraint, which moves or scales the layer, not it.
+        let at = |e: &str, shift: f64, axis: &str| {
+            let mut s = e.to_string();
+            if shift != 0.0 {
+                s.push_str(&if shift < 0.0 { format!(" - {}", num(-shift)) } else { format!(" + {}", num(shift)) });
+            }
+            if let Some(o) = origin {
+                s.push_str(&format!(" - {o}.{axis}"));
+            }
+            s
+        };
+        out.push(format!("Canvas.SetLeft({var}, {});", at(&h.0, *dx, "X")));
+        out.push(format!("Canvas.SetTop({var}, {});", at(&v.0, *dy, "Y")));
+        if let Some(size) = h.1 {
+            out.push(format!("{var}.Width = {size};"));
+        }
+        if let Some(size) = v.1 {
+            out.push(format!("{var}.Height = {size};"));
+        }
+    }
+    out
+}
 
 /// What a layer's constraint keeps on one axis as its frame resizes: its offset from the start or
 /// the end, both (it stretches), its offset from the centre, or its offset and size in proportion.
@@ -1544,7 +1595,7 @@ fn constrained(pin: Pin, (at, size): (f64, f64), (now, design): (&str, f64)) -> 
         Pin::Start => (at, None),
         Pin::End => (format!("{at} + {grow}"), None),
         Pin::Center => (format!("{at} + {grow} / 2"), None),
-        Pin::Both => (at, Some(format!("Math.Max(0, {size} + {grow})"))),
+        Pin::Both => (at, Some(format!("System.Math.Max(0, {size} + {grow})"))),
         // A frame with no length in the design has nothing to scale by.
         Pin::Scale if design == "0" => (at, None),
         Pin::Scale => (format!("{at} * {now} / {design}"), Some(format!("{size} * {now} / {design}"))),

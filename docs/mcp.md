@@ -2370,7 +2370,7 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   and a `Canvas` over it (under it for the lowest) with the other at `.Canvas(left:, top:)`, its offset from that child; a `LayoutUpdated` handler on the `Grid` keeps it where its
   constraints put it in the frame as sized now (right, bottom and centre move it, left-and-right, top-and-bottom and scale also size it;
   a text keeps its half-leading), less where the `Grid` sits in the panel, when the lines reflow. With no child in
-  the lines they go in a `Canvas` over the panel, both in a `Grid`. Slot content passed in is placed the same way; a wrapping slot always
+  the lines they go in a `Canvas` over the panel, both in a `Grid`, whose own handler keeps them to their constraints. Slot content passed in is placed the same way; a wrapping slot always
   has the `Canvas` over its panel, and content placed on a canvas (`Canvas.Left` set) goes there instead of in the lines. Children are sized per axis: fixed writes `Width` /
   `Height`, hug writes none, fill stretches with `.AutoLayout(primaryAlignment:, counterAlignment:)`, `MinWidth` / `MaxWidth` / `MinHeight`
   / `MaxHeight` go on the child; a child that ignores the layout is `.AutoLayout(isIndependentLayout: true)` at its offset as a `Margin`
