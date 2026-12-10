@@ -71,7 +71,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format, path?} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`)",
+            "{page?, node?, format, path?} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written)",
             false,
             motion_export
         ),
@@ -469,12 +469,19 @@ fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
         None => motion::animated_nodes(doc, page),
     };
     let out = crate::codegen::keyframes::motion_css(doc, page, &ids);
-    if out.layers == 0 {
+    if out.layers == 0 && out.warnings.is_empty() {
         let why = node.map_or_else(|| "nothing on this page has an animation".to_string(), |n| format!("layer {} has no animation", n.0));
         return Err(bad(CMD, format!("{why} CSS can play")));
     }
     let mut r = json!({"format": "css", "layers": out.layers, "warnings": out.warnings});
     match string(p, "path") {
+        // Only what CSS can't animate is animated: the warnings say what, and no empty file is written.
+        Some(path) if out.layers == 0 => {
+            if let Some(w) = r["warnings"].as_array_mut() {
+                w.push(json!(format!("nothing written to {path}: no layer has an animation CSS can play")));
+            }
+        }
+        None if out.layers == 0 => r["text"] = json!(""),
         Some(path) => {
             super::file::write(&path, out.css.as_bytes())?;
             r["path"] = json!(path);
@@ -802,7 +809,7 @@ mod tests {
                         ')' => (d > 0).then_some(d - 1),
                         _ => Some(d),
                     });
-                    if !ident(name) || value.is_empty() || depth != Some(0) {
+                    if !ident(name) || value.is_empty() || depth != Some(0) || !value_ok(name, value) {
                         return Err(format!("bad declaration `{name}: {value}`"));
                     }
                     if name == "animation-name" {
@@ -827,6 +834,57 @@ mod tests {
             return Err(format!("`{p}` plays no @keyframes"));
         }
         Ok(stops)
+    }
+
+    /// Whether `value` is valid CSS for `name`, by the grammar of each property the export writes
+    /// (CSS Animations, Transforms, Easing Functions, Color, Backgrounds and Filter Effects).
+    fn value_ok(name: &str, value: &str) -> bool {
+        const N: &str = r"-?(?:\d+|\d*\.\d+)";
+        let color = format!(r"(?:#[0-9A-Fa-f]{{6}}(?:[0-9A-Fa-f]{{2}})?|rgba\(\d{{1,3}}, \d{{1,3}}, \d{{1,3}}, {N}\))");
+        let shadow = format!(r"(?:inset )?{N}px {N}px {N}px {N}px {color}");
+        let pattern = match name {
+            "transform" => format!(r"translate\({N}px, {N}px\) rotate\({N}deg\) scale\({N}, {N}\)"),
+            "opacity" => r"(?:0|1|0?\.\d+)".into(),
+            "width" | "height" | "border-radius" | "font-size" => format!(r"{N}px"),
+            "line-height" => format!(r"{N}(?:px|%)"),
+            "letter-spacing" => format!(r"{N}(?:px|em)"),
+            "color" | "background-color" => color,
+            "box-shadow" => format!(r"{shadow}(?:, {shadow})*"),
+            "filter" => format!(r"blur\({N}px\)"),
+            "animation-timing-function" => {
+                let bezier = format!(r"cubic-bezier\((?:0|1|0?\.\d+), {N}, (?:0|1|0?\.\d+), {N}\)");
+                format!(r"linear|steps\(1, (?:start|end)\)|{bezier}|linear\({N}(?:, {N})+\)")
+            }
+            "animation-name" => "[a-z][a-z0-9-]*".into(),
+            "animation-duration" => r"\d+ms".into(),
+            "animation-iteration-count" => r"infinite|\d+".into(),
+            "animation-fill-mode" => "both".into(),
+            "transform-origin" => "center".into(),
+            _ => return false,
+        };
+        regex::Regex::new(&format!("^(?:{pattern})$")).expect("pattern").is_match(value)
+    }
+
+    /// The declarations of the stop at `pct`% in `css`.
+    fn stop<'a>(css: &'a str, pct: &str) -> &'a str {
+        let at = css.find(&format!("  {pct}% {{")).unwrap_or_else(|| panic!("no {pct}% stop:\n{css}"));
+        css[at..].split('}').next().unwrap_or("")
+    }
+
+    #[test]
+    fn the_value_grammar_refuses_what_a_browser_would_drop() {
+        for (name, value) in [
+            ("opacity", "1.5"),
+            ("animation-timing-function", "cubic-bezier(1.2, 0, 0.5, 1)"),
+            ("animation-timing-function", "linear(0)"),
+            ("transform", "translate(1px) rotate(2deg) scale(1, 1)"),
+            ("width", "12"),
+            ("color", "#12345"),
+        ] {
+            assert!(!value_ok(name, value), "{name}: {value}");
+        }
+        assert!(value_ok("animation-timing-function", "linear(0, 0.5, 1.0213, 1)"));
+        assert!(value_ok("box-shadow", "0px 4px 8px 0px rgba(0, 0, 0, 0.25), inset 1px 1px 0px 0px #FFFFFF"));
     }
 
     #[test]
@@ -905,6 +963,55 @@ mod tests {
         // A layer with nothing CSS can play is refused, with the reason.
         let other = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone();
         assert!(s.execute("motion.export", &json!({"format": "css", "node": other})).is_err());
+    }
+
+    #[test]
+    fn a_layer_sharing_its_name_keeps_the_class_the_html_code_gives_it() {
+        let mut s = Session::new();
+        s.execute("motion.timeline", &json!({"duration": 1000})).expect("timeline");
+        let frame = s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 200})).expect("frame")["id"].clone();
+        let mut cards = Vec::new();
+        for y in [0, 100] {
+            let p = json!({"type": "rectangle", "parent": frame, "x": 0, "y": y, "width": 50, "height": 50, "name": "Card"});
+            cards.push(s.execute("node.create", &p).expect("card")["id"].clone());
+        }
+        // Only the second card moves: its rule in the frame's code is `.card-2`.
+        key(&mut s, &cards[1], "Opacity", 0, json!({"Scalar": 0.0}));
+        key(&mut s, &cards[1], "Opacity", 1000, json!({"Scalar": 1.0}));
+        let html =
+            s.execute("inspect.code", &json!({"id": frame, "language": "html"})).expect("html")["code"].as_str().unwrap_or_default().to_string();
+        assert!(html.contains(".card-2 {"), "{html}");
+        let css = css_of(&mut s, json!({"format": "css"}));
+        assert!(css.contains(".card-2 {") && css.contains("@keyframes card-2-motion"), "{css}");
+        assert!(!css.contains(".card {"), "the first card isn't animated:\n{css}");
+    }
+
+    #[test]
+    fn every_cycle_of_a_repeating_clip_plays_to_its_end() {
+        use figcraft_doc::anim::motion::{Clip, ClipKind, ClipMode, ClipRepeat, Ease, NodeMotion};
+        use figcraft_geom::Vec2;
+        let fade = Clip::new(ClipKind::Opacity, ClipMode::Custom).custom(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).dur(400).ease(Ease::Linear);
+        for (repeat, stops) in [(ClipRepeat::Times(2), ["39.9999", "40"]), (ClipRepeat::Infinite, ["79.9999", "80"])] {
+            let (mut s, id) = card();
+            let motion = NodeMotion { tracks: Vec::new(), clips: vec![fade.clone().repeat(repeat)] };
+            s.execute("motion.replace", &json!({"node": id, "motion": motion})).expect("clip");
+            let css = css_of(&mut s, json!({"format": "css"}));
+            parse_css(&css).expect("parses");
+            // Each cycle ends faded in, then the next starts over from transparent.
+            assert!(stop(&css, stops[0]).contains("opacity: 1;"), "{repeat:?}: the cycle plays to its end:\n{css}");
+            assert!(stop(&css, stops[1]).contains("opacity: 0;"), "{repeat:?}: the next one starts over:\n{css}");
+        }
+    }
+
+    #[test]
+    fn a_layer_animating_only_its_gradient_returns_the_warnings() {
+        let (mut s, id) = card();
+        s.execute("node.set", &json!({"ids": [id], "fills": [{"type": "linearGradient", "stops": ["#ff0000", "#0000ff"]}]})).expect("gradient");
+        key(&mut s, &id, "Gradient start", 0, json!({"Vec2": {"x": 0.0, "y": 0.5}}));
+        key(&mut s, &id, "Gradient start", 1000, json!({"Vec2": {"x": 0.5, "y": 0.5}}));
+        let r = s.execute("motion.export", &json!({"format": "css"})).expect("the warnings, not an error");
+        assert_eq!((r["layers"].as_u64(), r["text"].as_str()), (Some(0), Some("")));
+        assert!(r["warnings"].to_string().contains("Gradient start"), "{r}");
     }
 
     #[test]

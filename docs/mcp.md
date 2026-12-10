@@ -661,16 +661,19 @@ whatever FigCraft's settings say, as above.
   small sample, and picks one through the same commands.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
   timeline (or one layer's) as one `@keyframes` rule and one class rule per animated layer, named
-  as the layer's class in the HTML code, so it lines up with the layer CSS. The class rule plays it
+  as the layer's class in the HTML code of its top-level frame (`inspect.code {language: "html"}`
+  on that frame), so it lines up with that code's rules even where layers share a name. The class
+  rule plays it
   for the timeline's duration, `infinite` times when the timeline loops, with
   `animation-fill-mode: both`. Position, scale and rotation become `transform`; opacity, width,
   height, corner radius (`border-radius`), the first solid fill (`background-color`, `color` on
   text), font size, line height, letter spacing, the first drop shadow (`box-shadow`) and the layer
   blur (`filter: blur()`) keep their CSS names. A stop sits at every keyframe and at both ends of
-  every clip cycle; a segment eases by `cubic-bezier()`, a spring by `linear()`, a hold by
-  `steps()`, and a segment whose properties ease differently is sampled into linear stops. Gradient
-  and stroke tracks are left out, each named in `warnings`. Without `path` the CSS comes back as
-  `text`.
+  every clip cycle, plus one just before a repeating clip starts a cycle over, so each cycle plays
+  to its end; a segment eases by `cubic-bezier()`, a spring by `linear()`, a hold by `steps()`,
+  and a segment whose properties ease differently is sampled into linear stops. Gradient and
+  stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
+  0 and nothing is written. Without `path` the CSS comes back as `text`.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

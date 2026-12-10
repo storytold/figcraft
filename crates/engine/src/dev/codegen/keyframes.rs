@@ -1,13 +1,14 @@
 //! The Motion timeline as CSS: one `@keyframes` rule per animated layer and a class rule that
-//! plays it, named as the layer's class in the markup code ([`class_name`]).
+//! plays it, named as the layer's class in the HTML code of its top-level frame.
 //!
-//! A stop sits at every keyframe and at both ends of every clip cycle, with the values
+//! A stop sits at every keyframe and at both ends of every clip cycle (and just before a cycle
+//! that starts over, so the one before plays to its end), with the values
 //! [`motion::evaluate_node`] gives there, so the stops land on what the timeline shows. The
 //! segment after a stop eases by the curve its properties share: a bezier or preset as
 //! `cubic-bezier()`, a spring as `linear()` through its samples, a hold as `steps()`. Where the
 //! properties ease differently, or a stop splits a curve, the segment is sampled into more stops.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use figcraft_color::PaintKind;
@@ -16,8 +17,8 @@ use figcraft_doc::anim::motion::{Ease, TextUnit};
 use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind};
 use figcraft_geom::Vec2;
 
-use super::html::{Names, class_name, kind_word};
-use super::num;
+use super::html::{Markup, Names, class_name, kind_word};
+use super::{CodeLang, Ctx, num};
 
 /// Most cycles of one clip written as stops; a clip repeating more often is approximated.
 const MAX_CYCLES: u32 = 500;
@@ -39,9 +40,15 @@ pub(crate) struct MotionCss {
 pub(crate) fn motion_css(doc: &Document, page: NodeId, ids: &[NodeId]) -> MotionCss {
     let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
     let duration = timeline.duration_ms.max(1);
+    let animated: Vec<&Node> = ids.iter().filter_map(|id| doc.node(*id)).filter(|n| !n.motion.is_empty()).collect();
+    let classes = html_classes(doc, page, &animated);
+    // A layer the HTML code doesn't reach (past its depth limit) takes a class of its own.
     let mut names = Names::default();
+    for c in classes.values() {
+        names.insert(c.clone());
+    }
     let mut out = MotionCss { css: String::new(), layers: 0, warnings: Vec::new() };
-    for n in ids.iter().filter_map(|id| doc.node(*id)).filter(|n| !n.motion.is_empty()) {
+    for n in animated {
         for t in n.motion.tracks.iter().filter(|t| t.visible && !css_animates(t.property)) {
             out.warnings.push(format!("{}: {} left out: CSS can't animate it", n.name, t.property.name()));
         }
@@ -49,7 +56,7 @@ pub(crate) fn motion_css(doc: &Document, page: NodeId, ids: &[NodeId]) -> Motion
         if stops.iter().all(|(t, _)| decls(n, &motion::evaluate_node(n, *t)).is_empty()) {
             continue;
         }
-        let class = class_name(&n.name, kind_word(n), &mut names);
+        let class = classes.get(&n.id).cloned().unwrap_or_else(|| class_name(&n.name, kind_word(n), &mut names));
         let name = format!("{class}-motion");
         let _ = writeln!(out.css, "/* {} */\n@keyframes {name} {{", n.name.replace("*/", "* /"));
         let mut transform = false;
@@ -75,7 +82,36 @@ pub(crate) fn motion_css(doc: &Document, page: NodeId, ids: &[NodeId]) -> Motion
         out.layers += 1;
     }
     out.css.truncate(out.css.trim_end().len());
-    out.css.push('\n');
+    if !out.css.is_empty() {
+        out.css.push('\n');
+    }
+    out
+}
+
+/// The class the HTML code of each layer's top-level frame (the layer itself, when it sits on the
+/// page) gives `layers`, so a layer shares its class with its rule there even when other layers
+/// have its name.
+fn html_classes(doc: &Document, page: NodeId, layers: &[&Node]) -> HashMap<NodeId, String> {
+    let top_level = |n: &Node| {
+        let mut cur = n;
+        for _ in 0..10_000 {
+            match cur.parent.filter(|p| *p != page).and_then(|p| doc.node(p)) {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+        cur.id
+    };
+    let roots: BTreeSet<NodeId> = layers.iter().map(|n| top_level(n)).collect();
+    let mut out = HashMap::new();
+    for root in roots {
+        let ctx = Ctx::new(doc, root);
+        let mut markup = Markup::new(&ctx, CodeLang::Html);
+        markup.node(root, None, 0, "");
+        for (id, class) in markup.classes {
+            out.entry(id).or_insert(class);
+        }
+    }
     out
 }
 
@@ -92,14 +128,22 @@ fn stops(n: &Node, duration: u32, fps: u32, warnings: &mut Vec<String>) -> Vec<(
     let tracks: Vec<&Track> = n.motion.tracks.iter().filter(|t| t.visible && css_animates(t.property)).collect();
     times.extend(tracks.iter().flat_map(|t| t.keys.iter().map(|k| k.time_ms)).filter(|t| *t <= duration));
     let clips: Vec<&Clip> = n.motion.clips.iter().filter(|c| c.visible).collect();
+    // Where a clip that doesn't yoyo starts a cycle over: the value jumps back to the cycle's start
+    // there, so a stop just before holds where the cycle before ended.
+    let mut restarts = BTreeSet::new();
     for c in &clips {
         let end = c.end_ms(duration).min(duration);
+        let (from, to) = c.endpoints();
+        let last = c.total_ms().map(|total| u64::from(c.delay_ms) + u64::from(total));
         let mut t = c.delay_ms;
-        for _ in 0..=MAX_CYCLES {
+        for cycle in 0..=MAX_CYCLES {
             if t > end {
                 break;
             }
             times.insert(t);
+            if cycle > 0 && !c.yoyo && from != to && last.is_none_or(|last| u64::from(t) < last) {
+                restarts.insert(t);
+            }
             t = t.saturating_add(c.duration_ms.max(1));
         }
         if t <= end {
@@ -109,6 +153,8 @@ fn stops(n: &Node, duration: u32, fps: u32, warnings: &mut Vec<String>) -> Vec<(
         times.insert(end);
     }
     let times: Vec<u32> = times.into_iter().collect();
+    // A millionth of the timeline: a stop of its own, and under a frame on any timeline.
+    let before = duration as f64 * 1e-6;
     let mut out = Vec::with_capacity(times.len());
     for w in times.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -120,6 +166,9 @@ fn stops(n: &Node, duration: u32, fps: u32, warnings: &mut Vec<String>) -> Vec<(
                 let k = (((b - a) as f64 * fps as f64 / 1000.0).ceil() as u32).clamp(2, MAX_SAMPLES);
                 out.extend((0..k).map(|i| (a as f64 + (b - a) as f64 * i as f64 / k as f64, None)));
             }
+        }
+        if restarts.contains(&b) {
+            out.push((b as f64 - before, None));
         }
     }
     out.push((duration as f64, None));
