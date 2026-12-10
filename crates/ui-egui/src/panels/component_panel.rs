@@ -168,9 +168,9 @@ fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, nam
 }
 
 /// The fill menu of slot `slot` inside an instance: its preferred components first, then every
-/// local component; select the slot; reset it to the main's default content.
+/// local component, under a search field as in the swap menus; then, in place while those scroll,
+/// select the slot and reset it to the main's default content.
 fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, preferred: &[NodeId], comps: &[(NodeId, String)], w: f32) {
-    let t = Tokens::get(ui.ctx());
     let edited = slot_edited(doc, slot);
     let label = match (edited, doc.node(slot).map_or(0, |n| n.children.len())) {
         (false, 0) => tr("Empty").to_string(),
@@ -178,38 +178,29 @@ fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, prefer
         (true, k) => trn("{n} layers", k, &[]),
     };
     let resp = widgets::dropdown(ui, &label, w, Some(Icon::Slot)).on_hover_text(tr("Add content to this slot"));
-    menu_popup(&resp).width(w.max(200.0)).show(|ui| {
-        let insert = |app: &mut FigApp, c: NodeId| app.run("instance.slotInsert", json!({"id": slot, "component": c.0}));
-        let heading = |ui: &mut Ui, text: &str| ui.label(egui::RichText::new(text).font(semibold(11.0)).color(t.text_secondary));
-        if !preferred.is_empty() {
-            heading(ui, tr("Preferred"));
-            for c in preferred.iter().filter(|c| doc.contains(**c)) {
-                let name = doc.node(*c).map(|n| n.name.clone()).unwrap_or_default();
-                if menu_item(ui, &name, "") {
-                    insert(app, *c);
-                    ui.close();
-                }
-            }
-        }
-        heading(ui, tr("All components"));
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-            // Never a component the slot is part of.
-            for (c, name) in comps.iter().filter(|(c, _)| !doc.is_ancestor(*c, slot)) {
-                if menu_item(ui, name, "") {
-                    insert(app, *c);
-                    ui.close();
-                }
-            }
-        });
+    let groups = || {
+        let preferred: Vec<(NodeId, &str)> = preferred.iter().filter_map(|c| doc.node(*c).map(|n| (*c, n.name.as_str()))).collect();
+        // Never a component the slot is part of.
+        let all = comps.iter().filter(|(c, _)| !doc.is_ancestor(*c, slot)).map(|(c, n)| (*c, n.as_str())).collect();
+        vec![(Some(tr("Preferred")), preferred), (Some(tr("All components")), all)]
+    };
+    let mut cmd = None;
+    let footer = |ui: &mut Ui| {
         if menu_item(ui, tr("Select slot"), "") {
-            app.run("select.set", json!({"ids": [slot.0]}));
+            cmd = Some(("select.set", json!({"ids": [slot.0]})));
             ui.close();
         }
         if edited && menu_item(ui, tr("Reset slot"), "") {
-            app.run("instance.resetSlot", json!({"id": slot.0}));
+            cmd = Some(("instance.resetSlot", json!({"id": slot.0})));
             ui.close();
         }
-    });
+    };
+    if let Some(c) = component_menu_with(ui, &resp, w.max(200.0), groups, |_| false, false, Some(footer)) {
+        app.run("instance.slotInsert", json!({"id": slot, "component": c.0}));
+    }
+    if let Some((name, params)) = cmd {
+        app.run(name, params);
+    }
 }
 
 /// The indent of a variant property's values line (under its name).
@@ -279,7 +270,7 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
         });
     }
     if variant_conflicts(doc, set).iter().any(|g| g.contains(&variant.id)) {
-        widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+        conflicts_warning(app, ui, doc, set);
     }
     // The set's other properties apply to this variant too, at their defaults: listed so they
     // don't look missing (#3020), edited on the set like the variant properties. A slot has no
@@ -303,6 +294,19 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
             }
         });
     }
+}
+
+/// The warning that variants of `set` share a combination of property values, with a button that
+/// selects every variant in the conflicting groups.
+fn conflicts_warning(app: &mut FigApp, ui: &mut Ui, doc: &Document, set: NodeId) {
+    let t = Tokens::get(ui.ctx());
+    widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+    row(ui, 32.0, |ui| {
+        if widgets::button(ui, tr("Select conflicting variants"), false, true).clicked() {
+            let ids: Vec<NodeId> = variant_conflicts(doc, set).into_iter().flatten().collect();
+            app.run("select.set", json!({"ids": ids}));
+        }
+    });
 }
 
 /// Where `owner`'s shared (non-variant) properties are read: they live on every variant of a set,
@@ -364,7 +368,7 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
         widgets::note(ui, tr("Add properties to make instances configurable"), t.text_tertiary);
     }
     if is_set && !variant_conflicts(doc, owner).is_empty() {
-        widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+        conflicts_warning(app, ui, doc, owner);
     }
     // Variant properties, one row each: the name (renamed in place), the values, a button that
     // opens Edit property (the default and the values) and delete. Dragged by their left margin to
@@ -482,12 +486,12 @@ impl PropEdit {
 }
 
 /// Renames property `name` of `owner`; the Edit property window follows a renamed property.
-fn rename_property(app: &mut FigApp, owner: NodeId, name: &str, new_name: &str) {
-    if app.run("component.editProperty", json!({"id": owner, "name": name, "newName": new_name})).is_some()
-        && let Some(e) = app.ui.prop_edit.as_mut().filter(|e| e.owner == owner && e.name == name)
-    {
+fn rename_property(app: &mut FigApp, owner: NodeId, name: &str, new_name: &str) -> bool {
+    let done = app.run("component.editProperty", json!({"id": owner, "name": name, "newName": new_name})).is_some();
+    if done && let Some(e) = app.ui.prop_edit.as_mut().filter(|e| e.owner == owner && e.name == name) {
         e.name = new_name.trim().to_string();
     }
+    done
 }
 
 /// The property an Edit property window shows.
@@ -621,18 +625,13 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
                         k => trn("{n} preferred components", k, &[]),
                     };
                     let resp = widgets::dropdown(ui, &label, w, None).on_hover_text(tip);
-                    menu_popup(&resp).width(w.max(200.0)).show(|ui| {
-                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                            for (c, cname) in comps.iter().filter(|(c, _)| *c != owner && first != Some(*c)) {
-                                let on = preferred.contains(c);
-                                if menu_item(ui, &format!("{}{cname}", if on { "✓ " } else { "" }), "") {
-                                    act = Some(PropAct::Preferred(
-                                        preferred.iter().filter(|p| *p != c).map(|p| p.0).chain((!on).then_some(c.0)).collect(),
-                                    ));
-                                }
-                            }
-                        });
-                    });
+                    // Searchable like the swap menus; it stays open so that several can be ticked.
+                    let all =
+                        || vec![(None, comps.iter().filter(|(c, _)| *c != owner && first != Some(*c)).map(|(c, n)| (*c, n.as_str())).collect())];
+                    if let Some(c) = component_menu_with(ui, &resp, w.max(200.0), all, |c| preferred.contains(&c), true, None::<fn(&mut Ui)>) {
+                        let on = preferred.contains(&c);
+                        act = Some(PropAct::Preferred(preferred.iter().filter(|p| **p != c).map(|p| p.0).chain((!on).then_some(c.0)).collect()));
+                    }
                 }
             }
         }
@@ -641,7 +640,9 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.prop_edit = Some(e);
     }
     match act {
-        Some(PropAct::Rename(nn)) => rename_property(app, owner, &name, &nn),
+        Some(PropAct::Rename(nn)) => {
+            rename_property(app, owner, &name, &nn);
+        }
         Some(PropAct::Default(v)) => {
             app.run("component.editProperty", json!({"id": owner, "name": name, "default": v}));
         }
@@ -675,7 +676,7 @@ fn bind_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     for field in bind_fields(n) {
         bind_row(app, ui, n, &defs, field);
     }
-    slot_name_row(app, ui, n);
+    slot_name_row(app, ui, doc, n);
 }
 
 /// A field of a layer a component property can control: (field, label, property type). The
@@ -726,7 +727,8 @@ fn bind_row(app: &mut FigApp, ui: &mut Ui, n: &Node, defs: &[(String, PropDef)],
 }
 
 /// The menu of a field's row ([`bind_row`]): the properties of its type, then making one (a slot
-/// is named first, in [`slot_name_row`]) and unbinding (removing the slot).
+/// is named first, in [`slot_name_row`]), renaming a slot (in the same field) and unbinding
+/// (removing the slot).
 fn bind_menu(app: &mut FigApp, ui: &mut Ui, n: &Node, defs: &[(String, PropDef)], (key, label, ty): BindField, bound: bool) {
     let fits = |d: &PropDef| {
         matches!(
@@ -746,7 +748,15 @@ fn bind_menu(app: &mut FigApp, ui: &mut Ui, n: &Node, defs: &[(String, PropDef)]
     let slot = ty == "slot";
     if slot && !bound && menu_item(ui, tr("Make slot"), "") {
         let base = if n.name.trim().is_empty() { label } else { n.name.as_str() };
-        ui.data_mut(|d| d.insert_temp(slot_naming_id(n.id), (fresh_name(base, defs), true)));
+        ui.data_mut(|d| d.insert_temp(slot_naming_id(n.id), SlotNaming { name: fresh_name(base, defs), focus: true, renaming: None }));
+        ui.close();
+    }
+    if slot
+        && bound
+        && let Some(old) = n.prop_refs.get(key)
+        && menu_item(ui, tr("Rename slot"), "")
+    {
+        ui.data_mut(|d| d.insert_temp(slot_naming_id(n.id), SlotNaming { name: old.clone(), focus: true, renaming: Some(old.clone()) }));
         ui.close();
     }
     if !slot && menu_item(ui, tr("Create property…"), "") {
@@ -763,19 +773,31 @@ fn bind_menu(app: &mut FigApp, ui: &mut Ui, n: &Node, defs: &[(String, PropDef)]
     }
 }
 
-/// Where Make slot keeps the name being typed for frame `id` (and whether its field takes the
-/// keyboard next frame).
+/// The slot name being typed for a frame, by Make slot or Rename slot.
+#[derive(Clone)]
+struct SlotNaming {
+    name: String,
+    /// The field takes the keyboard next frame.
+    focus: bool,
+    /// The slot's name before, when renaming it; `None` when making it.
+    renaming: Option<String>,
+}
+
+/// Where Make slot and Rename slot keep the name being typed for frame `id`.
 fn slot_naming_id(id: NodeId) -> Id {
     Id::unique(("make_slot_name", id))
 }
 
-/// Make slot's naming step, once it was picked for frame `n`: a name field that takes the keyboard
-/// with the suggested name selected, and a Make slot button. Enter or the button makes the slot
-/// with that name; Escape cancels.
-fn slot_name_row(app: &mut FigApp, ui: &mut Ui, n: &Node) {
+/// The naming step of Make slot or Rename slot, once picked for frame `n`: a name field that takes
+/// the keyboard with the suggested (or current) name selected, and a Make slot (or Rename) button.
+/// Enter or the button makes the slot with that name, or renames its property through
+/// [`rename_property`], which keeps its place in the list; Escape cancels.
+fn slot_name_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     let id = slot_naming_id(n.id);
-    let Some((mut name, mut focus)) = ui.data(|d| d.get_temp::<(String, bool)>(id)) else { return };
-    let mut open = !n.prop_refs.contains_key("slot");
+    let Some(SlotNaming { mut name, mut focus, renaming }) = ui.data(|d| d.get_temp::<SlotNaming>(id)) else { return };
+    // Closes once the frame is no longer what it was picked for: made a slot, or its slot removed
+    // or renamed elsewhere (undo, the Properties list).
+    let mut open = n.prop_refs.get("slot") == renaming.as_ref();
     row(ui, 32.0, |ui| {
         ui.add_space(22.0);
         let w = (ui.available_width() - 96.0).max(60.0);
@@ -790,9 +812,19 @@ fn slot_name_row(app: &mut FigApp, ui: &mut Ui, n: &Node) {
         focus &= !r.has_focus();
         let ok = !name.trim().is_empty();
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let make = widgets::button(ui, tr("Make slot"), true, ok).clicked() || (enter && ok);
+        let label = if renaming.is_some() { tr("Rename") } else { tr("Make slot") };
+        let make = widgets::button(ui, label, true, ok).clicked() || (enter && ok);
         // A refused name (one taken) keeps the field open to fix it.
-        if make && app.run("component.makeSlot", json!({"id": n.id, "name": name.trim()})).is_some() {
+        let done = match &renaming {
+            _ if !make => false,
+            None => app.run("component.makeSlot", json!({"id": n.id, "name": name.trim()})).is_some(),
+            Some(old) if old == name.trim() => true,
+            Some(old) => {
+                let comp = owning_component(doc, n.id).unwrap_or(n.id);
+                rename_property(app, variant_set(doc, comp).unwrap_or(comp), old, name.trim())
+            }
+        };
+        if done {
             open = false;
         }
         if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -801,9 +833,9 @@ fn slot_name_row(app: &mut FigApp, ui: &mut Ui, n: &Node) {
     });
     ui.data_mut(|d| {
         if open {
-            d.insert_temp(id, (name, focus));
+            d.insert_temp(id, SlotNaming { name, focus, renaming });
         } else {
-            d.remove::<(String, bool)>(id);
+            d.remove::<SlotNaming>(id);
         }
     });
 }
@@ -882,7 +914,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let more = icons::button(ui, Icon::Dots, 24.0, false, tr("More instance actions"));
             menu_popup(&more).width(220.0).show(|ui| {
-                if !missing && menu_item(ui, tr("Go to main component"), "") {
+                if !missing && menu_item(ui, tr("Go to main component"), crate::shortcuts::shortcut("component.goToMain").unwrap_or("")) {
                     app.run("component.goToMain", json!({"id": id}));
                     ui.close();
                 }
@@ -923,7 +955,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             if icons::button(ui, Icon::Component, 24.0, false, tr("Restore main component")).clicked() {
                 app.run("component.restoreMain", json!({"id": id}));
             }
-        } else if icons::button(ui, Icon::Component, 24.0, false, tr("Go to main component")).clicked() {
+        } else if icons::button(ui, Icon::Component, 24.0, false, crate::shortcuts::tip(tr("Go to main component"), "component.goToMain")).clicked() {
             app.run("component.goToMain", json!({"id": id}));
         }
     });
@@ -1201,6 +1233,8 @@ struct CompSearch<'a> {
     moved: bool,
     /// The component Enter picked.
     entered: Option<NodeId>,
+    /// The search field, which takes the keyboard back after a click on a row of a menu that stays open.
+    query: Id,
 }
 
 /// The menu `field` opens, at least `width` wide, listing `groups` (made only while it is open)
@@ -1215,26 +1249,55 @@ fn component_menu<'a>(
     groups: impl FnOnce() -> CompGroups<'a>,
     checked: impl Fn(NodeId) -> bool,
 ) -> Option<NodeId> {
-    let opened = field.clicked();
-    crate::combo_menu::Menu::new(ui, field)
-        .height(COMP_MENU_HEIGHT)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .style(crate::right::menu_style)
-        .show_ui_with_header(
-            |ui| comp_search(ui, field.id, width, opened, groups()),
-            |ui, found| found.entered.or_else(|| comp_rows(ui, &found, &checked)),
-        )
-        .flatten()
+    component_menu_with(ui, field, width, groups, checked, false, None::<fn(&mut Ui)>)
 }
 
-/// A component menu's search field over `groups`, and what it matches.
-fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, groups: CompGroups<'a>) -> CompSearch<'a> {
+/// [`component_menu`], with `footer` (rows such as commands) under the list, in place while the
+/// list scrolls. With `keep_open` picking a component (by click or Enter) leaves the menu open, so
+/// that several can be ticked in a row.
+fn component_menu_with<'a>(
+    ui: &Ui,
+    field: &egui::Response,
+    width: f32,
+    groups: impl FnOnce() -> CompGroups<'a>,
+    checked: impl Fn(NodeId) -> bool,
+    keep_open: bool,
+    footer: Option<impl FnOnce(&mut Ui)>,
+) -> Option<NodeId> {
+    let opened = field.clicked();
+    let menu = crate::combo_menu::Menu::new(ui, field)
+        .height(COMP_MENU_HEIGHT)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .style(crate::right::menu_style);
+    let header = |ui: &mut Ui| comp_search(ui, field.id, width, opened, keep_open, groups());
+    let list = |ui: &mut Ui, found: CompSearch| match found.entered {
+        // A menu that stays open keeps its rows (and so where its list is scrolled to) on that frame.
+        Some(c) if keep_open => comp_rows(ui, &found, &checked, keep_open).or(Some(c)),
+        Some(c) => Some(c),
+        None => comp_rows(ui, &found, &checked, keep_open),
+    };
+    match footer {
+        Some(footer) => menu.show_ui_with_header_and_footer(header, list, footer).and_then(|(picked, ())| picked),
+        None => menu.show_ui_with_header(header, list).flatten(),
+    }
+}
+
+/// A component menu's search field over `groups`, and what it matches (Enter closes the menu
+/// unless `keep_open`).
+fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, keep_open: bool, groups: CompGroups<'a>) -> CompSearch<'a> {
     ui.set_min_width(width);
     let state = field.with("comp_search");
     let (mut q, mut hi): (String, Option<usize>) = if opened { Default::default() } else { ui.data(|d| d.get_temp(state)).unwrap_or_default() };
     let before = q.clone();
+    let query = field.with("comp_query");
+    // Only while the search has the keyboard (or nothing has): a row such as Select slot that has
+    // it keeps its own Enter.
+    let searching = opened || ui.memory(|m| m.focused().is_none_or(|f| f == query));
     // Taken before the search field sees them (it would move its cursor, or give up the keyboard).
     let (step, enter) = ui.input_mut(|i| {
+        if !searching {
+            return (0, false);
+        }
         if !q.is_empty() && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
             q.clear();
         }
@@ -1243,7 +1306,7 @@ fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, groups: Com
     });
     let r = ui.add(
         egui::TextEdit::singleline(&mut q)
-            .id(field.with("comp_query"))
+            .id(query)
             // Escape clears the search (above) and keeps the keyboard here; with nothing to clear it closes the menu.
             .event_filter(egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: true })
             .hint_text(tr("Search"))
@@ -1271,16 +1334,16 @@ fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, groups: Com
         hi = usize::try_from(at.clamp(0, n as i64 - 1)).ok();
     }
     let entered = enter.then(|| groups.iter().flat_map(|(_, cs)| cs).nth(hi.unwrap_or(0)).map(|(c, _)| *c)).flatten();
-    if entered.is_some() {
+    if entered.is_some() && !keep_open {
         ui.close();
     }
     ui.data_mut(|d| d.insert_temp(state, (q, hi)));
-    CompSearch { groups, hi, moved, entered }
+    CompSearch { groups, hi, moved, entered, query }
 }
 
 /// A component menu's rows for what its search `found` (the one Up and Down are on lit); the
-/// component clicked.
-fn comp_rows(ui: &mut Ui, found: &CompSearch, checked: &impl Fn(NodeId) -> bool) -> Option<NodeId> {
+/// component clicked (which closes the menu unless `keep_open`).
+fn comp_rows(ui: &mut Ui, found: &CompSearch, checked: &impl Fn(NodeId) -> bool, keep_open: bool) -> Option<NodeId> {
     let t = Tokens::get(ui.ctx());
     if found.groups.is_empty() {
         widgets::label(ui, tr("No matching components"), t.text_tertiary);
@@ -1302,7 +1365,12 @@ fn comp_rows(ui: &mut Ui, found: &CompSearch, checked: &impl Fn(NodeId) -> bool)
             }
             if resp.clicked() {
                 picked = Some(*c);
-                ui.close();
+                if keep_open {
+                    // The click took the keyboard from the search: give it back, to type the next one.
+                    ui.memory_mut(|m| m.request_focus(found.query));
+                } else {
+                    ui.close();
+                }
             }
         }
     }

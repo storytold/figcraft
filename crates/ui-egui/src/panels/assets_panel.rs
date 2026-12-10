@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
 use figcraft_engine::library;
 use figcraft_engine::library_server::{is_server_link, shown_path};
@@ -26,7 +26,7 @@ use crate::a11y::Tip;
 use crate::i18n::{tr, tr_noop, trf, trn};
 use crate::icons::{self, Icon};
 use crate::theme::{COMPONENT, Tokens, regular, semibold};
-use crate::widgets::{flip_rect, flip_x, rtl};
+use crate::widgets::{flip_rect, flip_x, rtl, start_align};
 
 const TILE_LABEL: f32 = 22.0;
 const TILE_GAP: f32 = 8.0;
@@ -404,12 +404,6 @@ fn title(ui: &mut Ui, w: f32, text: &str) {
     ui.painter().text(pos2(flip_x(rtl, hr, hr.min.x + PAD), hr.center().y), start_align(rtl), text, semibold(11.0), t.text);
 }
 
-/// Where a line of text is anchored at its row's start: its left end, or its right end when the
-/// panel is mirrored.
-fn start_align(rtl: bool) -> Align2 {
-    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
-}
-
 /// A row of controls `PAD` in from the panel's start edge, running from it (from right to left
 /// when mirrored), as `ui.horizontal` lays them out from the left.
 fn start_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -584,6 +578,7 @@ fn style_rows(ui: &mut Ui, w: f32, src: &Source, list: &[StyleRow], act: &mut Op
             StyleKind::Text { .. } => Some(Icon::Text),
             StyleKind::Effect { .. } => Some(Icon::Effects),
             StyleKind::Grid { .. } => Some(Icon::Grid),
+            StyleKind::Animation { .. } => Some(Icon::Play),
         };
         if let Some(i) = icon {
             icons::paint(ui.painter(), icon_rect, i, t.icon_secondary);
@@ -1136,10 +1131,24 @@ pub(crate) fn usage_answer(ui: &mut Ui, w: f32, id: Id, v: &Value) {
     if v["assetsKnown"].as_bool() == Some(true) && v[kind].as_array().is_none_or(Vec::is_empty) {
         hint(ui, tr("Nothing counted yet"));
     }
+    let all_id = id.with(("all", kind));
+    let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
+    let rows = if all { usize::MAX } else { USAGE_ROWS };
     if kind == "components" {
-        component_rows(ui, w, v, known);
+        component_rows(ui, w, id, v, known, rows);
     } else {
-        asset_rows(ui, w, v, kind);
+        asset_rows(ui, w, id, v, kind, rows);
+    }
+    // A longer list shows its first rows until asked for the rest.
+    if v[kind].as_array().map_or(0, Vec::len) > USAGE_ROWS {
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.add_space(PAD);
+            clicked = crate::widgets::button(ui, if all { tr("Show fewer") } else { tr("Show all") }, false, true).clicked();
+        });
+        if clicked {
+            ui.data_mut(|d| d.insert_temp(all_id, !all));
+        }
     }
     ui.add_space(8.0);
 }
@@ -1170,10 +1179,12 @@ fn with_inserted(used: String, n: u64) -> String {
     if n > 0 { trf("{used} · {inserted}", &[("used", &used), ("inserted", &inserted_n(n))]) } else { used }
 }
 
-/// Show usage's rows for a style, variable or variable mode list (a mode named with its
-/// collection, as two collections often share mode names).
-fn asset_rows(ui: &mut Ui, w: f32, v: &Value, kind: &str) {
-    for a in v[kind].as_array().into_iter().flatten().take(USAGE_ROWS) {
+/// Show usage's first `rows` rows for a style, variable or variable mode list (a mode named with
+/// its collection, as two collections often share mode names), each with its weeks' chart when
+/// the server counts them.
+fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) {
+    let actions = v["assetActionsKnown"].as_bool().unwrap_or(false);
+    for (i, a) in v[kind].as_array().into_iter().flatten().take(rows).enumerate() {
         let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
         let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
         let counts = with_detached(true, with_inserted(counts, a["insertions"].as_u64().unwrap_or(0)), a["detachments"].as_u64().unwrap_or(0));
@@ -1182,13 +1193,24 @@ fn asset_rows(ui: &mut Ui, w: f32, v: &Value, kind: &str) {
             (name, _) => name.unwrap_or(tr("(no longer published)")).to_string(),
         };
         usage_row(ui, w, &name, &counts);
+        // A variable mode is set, never detached: its list keeps its counts alone, uncharted.
+        if actions && kind != "modes" {
+            usage_chart(ui, w, id.with((kind, i)), &name, v, a);
+        }
     }
 }
 
-/// Show usage's rows for the components; `known`: the server counts detached instances.
-fn component_rows(ui: &mut Ui, w: f32, v: &Value, known: bool) {
+/// The chart of the row `row` of the answer `v`, week by week over its period.
+fn usage_chart(ui: &mut Ui, w: f32, id: Id, name: &str, v: &Value, row: &Value) {
+    let weeks = super::usage_chart::series(&v["periodWeeks"], row);
+    super::usage_chart::chart(ui, w, id, name, &weeks);
+}
+
+/// Show usage's first `rows` rows for the components, each with its weeks' chart when the server
+/// counts them; `known`: the server counts detached instances.
+fn component_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, known: bool, rows: usize) {
     let actions = v["actionsKnown"].as_bool().unwrap_or(false);
-    for c in v["components"].as_array().into_iter().flatten().take(USAGE_ROWS) {
+    for (i, c) in v["components"].as_array().into_iter().flatten().take(rows).enumerate() {
         let name = c["name"].as_str().unwrap_or(tr("(no longer published)"));
         let (n, f) = (c["instances"].as_u64().unwrap_or(0), c["files"].as_u64().unwrap_or(0));
         let gone = c["detached"].as_u64().unwrap_or(0);
@@ -1200,6 +1222,9 @@ fn component_rows(ui: &mut Ui, w: f32, v: &Value, known: bool) {
         };
         let added = if actions { c["insertions"].as_u64().unwrap_or(0) } else { 0 };
         usage_row(ui, w, name, &with_inserted(right, added));
+        if actions {
+            usage_chart(ui, w, id.with(("components", i)), name, v, c);
+        }
     }
 }
 

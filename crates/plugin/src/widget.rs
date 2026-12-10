@@ -256,16 +256,16 @@ impl WidgetRender {
     }
 }
 
-/// API 10: the shortest delay a widget timer may ask for, in milliseconds.
+/// API 13: the shortest delay a widget timer may ask for, in milliseconds.
 pub const MIN_TIMER_MS: f64 = 100.0;
-/// API 10: the longest delay a widget timer may ask for (a day), in milliseconds.
+/// API 13: the longest delay a widget timer may ask for (a day), in milliseconds.
 pub const MAX_TIMER_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
-/// API 10: most timers one widget may have pending (and ask for in one call).
+/// API 13: most timers one widget may have pending (and ask for in one call).
 pub const MAX_TIMERS: usize = 8;
 /// The name of a timer that gives none.
 const DEFAULT_TIMER: &str = "timer";
 
-/// API 10: what a widget callback asks for with `widget_timer`: to be called back once, `after_ms`
+/// API 13: what a widget callback asks for with `widget_timer`: to be called back once, `after_ms`
 /// from now, with `name`. A pending timer with the same name is replaced.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WidgetTimer {

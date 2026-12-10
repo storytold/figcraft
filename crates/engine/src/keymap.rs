@@ -11,7 +11,10 @@
 
 mod custom;
 
-pub use custom::{MAX_FILE as MAX_SHORTCUTS_FILE, MAX_KEYS, active, canonical, command_id, custom, holders, is_custom, reserved, set_custom};
+pub use custom::{
+    MAX_FILE as MAX_SHORTCUTS_FILE, MAX_KEYS, active, canonical, command_id, custom, file as shortcuts_file, holders, is_custom,
+    read_kept as read_kept_shortcuts, reserved, set_custom,
+};
 pub(crate) use custom::{read as read_custom, specs};
 
 /// Which platform's keys to use.
@@ -176,6 +179,7 @@ pub static KEYS: &[Binding] = &[
     k(Essential, "file.saveAs", &["Shift+Cmd+S"]).both(),
     k(Essential, "file.saveVersion", &["Alt+Cmd+S"]),
     k(Essential, "file.close", &["Cmd+W"]),
+    k(Essential, "file.reopenClosed", &["Shift+Cmd+T"]),
     k(Essential, "edit.findReplace", &["Cmd+F"]),
     // In a live session.
     k(Essential, "collab.cursorChat", &["/"]),
@@ -370,6 +374,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Tools, "Place a shape or frame (its tool chosen)", "↵", "Enter"),
     (Tools, "Show and move the placement crosshair (its tool chosen, nothing selected)", "← ↑ → ↓", "← ↑ → ↓"),
     (Tools, "Board: stamp and emote wheel (let go over one; a tap keeps it open)", "Hold Y", "Hold Y"),
+    (Tools, "Live session: emote wheel (let go over one; a tap keeps it open)", "Hold Y", "Hold Y"),
     (Zoom, "Zoom tool: click to zoom in, drag an area", "Hold Z", "Hold Z"),
     (Zoom, "Zoom tool: zoom out", "Hold ⌥Z", "Hold Alt+Z"),
     (Zoom, "Zoom around the pointer", "⌘ scroll", "Ctrl+scroll"),

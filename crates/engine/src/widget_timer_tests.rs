@@ -1,4 +1,4 @@
-//! Widget timers (plugin API 10): a widget callback asks to be called back once after a delay; the
+//! Widget timers (plugin API 13): a widget callback asks to be called back once after a delay; the
 //! call back runs in a fresh sandbox like a click, redraws the widget and is one undo step. Timers
 //! stop with their widget, their file or their plugin, wait in read-only files and (unless they ask
 //! not to) during a presentation, and are capped per widget, with a shortest delay.
@@ -74,7 +74,7 @@ fn manifest(api: u32) -> Value {
 
 fn session() -> Session {
     let mut s = Session::new();
-    install(&mut s, manifest(10), &ticker());
+    install(&mut s, manifest(13), &ticker());
     s
 }
 
@@ -187,7 +187,7 @@ fn timers_stop_with_their_widget_file_or_plugin() {
     ex(&mut s, "plugin.remove", json!({"id": ID}));
     assert!(s.plugins.timers.is_empty(), "removing the plugin cancels its timers");
 
-    install(&mut s, manifest(10), &ticker());
+    install(&mut s, manifest(13), &ticker());
     insert(&mut s);
     ex(&mut s, "file.new", json!({}));
     let w2 = insert(&mut s);
@@ -221,9 +221,9 @@ fn timers_are_capped_per_widget_and_have_a_shortest_delay() {
 #[test]
 fn timers_need_api_10() {
     let mut s = Session::new();
-    install(&mut s, manifest(9), &ticker());
+    install(&mut s, manifest(12), &ticker());
     let e = err(&mut s, "widget.insert", json!({"plugin": ID}));
-    assert!(e.contains("API 10"), "{e}");
+    assert!(e.contains("API 13"), "{e}");
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn a_prototypes_timers_end_with_the_plugin_install_that_asked_for_them() {
     let (copy, _) = click_on(&s, s.doc().unwrap().clone(), w, "soon", &mut t).unwrap();
     assert_eq!(t.len(), 1);
     ex(&mut s, "plugin.remove", json!({"id": ID}));
-    install(&mut s, manifest(10), &ticker());
+    install(&mut s, manifest(13), &ticker());
     wait();
     let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
     assert!(fired.is_empty() && t.is_empty(), "{fired:?}");
@@ -292,7 +292,7 @@ fn a_prototypes_timers_end_with_the_plugin_install_that_asked_for_them() {
     // Replaced in place: the same.
     let (copy, _) = click_on(&s, copy, w, "soon", &mut t).unwrap();
     assert_eq!(t.len(), 1);
-    install(&mut s, manifest(10), &ticker());
+    install(&mut s, manifest(13), &ticker());
     wait();
     let (copy, fired) = fire_on(&s, copy, &mut t).unwrap();
     assert!(fired.is_empty() && t.is_empty(), "{fired:?}");

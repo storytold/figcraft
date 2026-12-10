@@ -11,7 +11,8 @@
 //! (`{"branches": [{id, name, time, client, state, baseImages, headImages}]}`) plus
 //! `branches/<id>/base.json` and `branches/<id>/head.json`; a branch's own version history is
 //! kept like the file's, under `branches/<id>/versions/`. A published file also holds its
-//! library (see [`library`]). Readers that don't know about versions, branches or libraries
+//! library (see [`library`]). A copy that keeps its images beside it lists them in
+//! `recovery/images.json` (see [`images_beside`]). Readers that don't know about versions, branches or libraries
 //! ignore those entries. Plain
 //! JSON (the `document.json` alone) also opens. Reading is lenient: structural problems are
 //! repaired (see [`Document::repair`]) and reported, damaged versions and libraries are skipped.
@@ -23,6 +24,8 @@ pub mod dtcg;
 pub mod fig;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod image_store;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod images_beside;
 pub mod jpeg;
 pub mod library;
 mod movie;
@@ -44,6 +47,8 @@ pub mod xd;
 pub use density::{pixel_density, placed_size};
 #[cfg(not(target_arch = "wasm32"))]
 pub use image_store::{DEFAULT_ENCODED_CACHE_BYTES, ZipImageStore};
+#[cfg(not(target_arch = "wasm32"))]
+pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_bytes_images_beside};
 pub use library::{is_valid_library_id, read_library, read_library_within};
 #[cfg(not(target_arch = "wasm32"))]
 pub use streaming_save::{collect_live_images, save_file_with_history};
@@ -230,7 +235,16 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
     if video::looks_like_movie(&bytes) {
         return Err(FormatError::Corrupt(video::UNAVAILABLE.to_string()));
     }
-    let (w, h) = stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
+    // A WebM is never an image, and is read once: its size, or why its video can't be decoded,
+    // as a HEIF variant says why.
+    #[cfg(not(target_arch = "wasm32"))]
+    let webm = video::webm_size(&bytes);
+    #[cfg(target_arch = "wasm32")]
+    let webm: Option<Result<(u32, u32), String>> = None;
+    let (w, h) = match webm {
+        Some(size) => size.map_err(FormatError::Corrupt)?,
+        None => stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?,
+    };
     let hash = image_hash(&bytes);
     doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));
     Ok((hash, w, h))
@@ -516,10 +530,12 @@ pub fn from_json(text: &str) -> Result<(Document, Vec<String>), FormatError> {
 fn parse_json(text: &str) -> Result<(Document, Vec<String>, ImageIndex), FormatError> {
     let (mut doc, header) = compact::parse_compact_document(text)?;
     let images = header.images.map(|hashes| hashes.into_iter().collect());
-    let issues = doc.validate();
+    let mut issues = doc.validate();
     if !issues.is_empty() {
         doc.repair();
     }
+    // Reported, not repaired: the code stays as written for whoever fixes it.
+    issues.extend(doc.shader_issues());
     Ok((doc, issues, images))
 }
 
@@ -562,7 +578,7 @@ pub fn save_bytes_with_history(
     branches: &[Branch],
 ) -> Result<Vec<u8>, FormatError> {
     let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches)?;
+    version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches, None)?;
     Ok(z.finish().map_err(io_err)?.into_inner())
 }
 
@@ -1277,6 +1293,8 @@ mod image_budget_tests;
 #[cfg(test)]
 mod image_tests;
 #[cfg(test)]
+mod images_beside_tests;
+#[cfg(test)]
 mod jpeg_tests;
 #[cfg(test)]
 mod large_tests;
@@ -1388,5 +1406,32 @@ mod tests {
         assert!(load_bytes(b"{\"nope\":1}").is_err());
         assert!(matches!(load_bytes(b"{\"version\":999}"), Err(FormatError::Newer(999))));
         assert!(add_image(&mut Document::new("x"), b"zzz".to_vec()).is_err());
+    }
+
+    #[test]
+    fn shader_code_that_cant_be_drawn_is_reported_on_open_and_kept() {
+        use figcraft_doc::{Effect, EffectKind, Shader, ShaderPattern};
+        let mut d = Document::new("shaders");
+        let p = d.first_page().unwrap();
+        let long = vec!["x"; 300].join(" + ");
+        let mut layers = Vec::new();
+        for (name, source) in [("Typo", "sin(x"), ("Long", long.as_str()), ("Fine", "fract(x)")] {
+            let r = d.create(p, NodeKind::Rectangle, name, 0.0, 0.0, 10.0, 10.0).unwrap();
+            let s = Shader { pattern: ShaderPattern::Code, source: source.into(), ..Shader::default() };
+            d.get_mut(r).unwrap().effects = vec![Effect { kind: EffectKind::Shader(s), visible: true }];
+            layers.push(r);
+        }
+        let (back, issues) = load_bytes(&save_bytes(&d, None).unwrap()).unwrap();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("“Typo”") && i.contains("character 5")), "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("“Long”") && i.contains("steps for every pixel")), "{issues:?}");
+        // The code is kept as written.
+        let sources: Vec<&str> = layers
+            .iter()
+            .filter_map(|r| back.node(*r))
+            .flat_map(|n| &n.effects)
+            .filter_map(|e| if let EffectKind::Shader(s) = &e.kind { Some(s.source.as_str()) } else { None })
+            .collect();
+        assert!(sources.contains(&"sin(x") && sources.contains(&long.as_str()), "{sources:?}");
     }
 }

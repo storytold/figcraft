@@ -29,8 +29,8 @@ pub(crate) use clipboard::apply_copied_props;
 pub use clipboard::{CLIP_CLOSE, CLIP_OPEN, copy_to_clipboard, design_clipboard_buffer, design_clipboard_file, paste_into};
 use clipboard::{copy, copy_props, copy_props_of, cut, paste, paste_design_layers, paste_over, paste_props, paste_replace};
 use props::{
-    batch_rename, effect_add, effect_copy, effect_paste, find_replace, paint_copy, paint_list, paint_paste, paint_set, pattern_fill, reparent, set,
-    stroke_brush, width_profile,
+    batch_rename, effect_add, effect_copy, effect_paste, effect_result, find_replace, paint_copy, paint_list, paint_paste, paint_set, pattern_fill,
+    reparent, set, stroke_brush, width_profile,
 };
 pub use select::opacity_from_digits;
 use select::{
@@ -456,7 +456,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "effect.add",
             "Add effect",
-            "{ids?, type? (dropShadow|innerShadow|layerBlur|backgroundBlur|noise|texture|glass), effect? {..}}",
+            "{ids?, type? (dropShadow|innerShadow|layerBlur|backgroundBlur|noise|texture|glass|shader), effect? {..}}",
             true,
             effect_add
         ),
@@ -477,7 +477,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     *slot = e.clone();
                 }
             }
-            ok()
+            effect_result(&e)
         }),
         spec!("effect.copy", "Copy effect", "{id?, index? (default the top effect)}", false, effect_copy),
         spec!("effect.paste", "Paste effect", "{ids?, index? (replace the effect there; without: add one)}", true, effect_paste),

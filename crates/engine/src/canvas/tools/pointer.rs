@@ -175,11 +175,17 @@ impl Session {
         self.tool.gesture = Gesture::None;
         self.tool.highlighter_preview = None;
         self.tool.ink_hold = Default::default();
+        self.tool.overlay.comment_area = None;
         self.cancel_interaction()
     }
 
     /// Feed one pointer event to the current tool.
     pub fn pointer(&mut self, ev: &PointerEvent) -> Result<()> {
+        // A click that added a point at a midpoint is kept now, unless this goes on its
+        // double-click.
+        if !self.continues_click(ev) {
+            self.settle_click()?;
+        }
         // A held button sends the same move every frame: running the gesture again would only
         // rebuild the same preview (a new document, and a canvas render, every frame).
         if ev.kind != PointerKind::Move {
@@ -230,6 +236,7 @@ impl Session {
                 }
                 ToolId::Text => self.text_down(ev),
                 ToolId::TextOnPath => self.text_on_path_down(ev),
+                ToolId::Document => self.document_down(ev),
                 ToolId::Pen => self.pen_down(ev),
                 ToolId::Pencil => {
                     // The preview draws in the colour the stroke will have (#1741).
@@ -239,7 +246,9 @@ impl Session {
                     Ok(())
                 }
                 ToolId::Comment => {
-                    self.request_ui("comment.new", json!({"x": ev.x, "y": ev.y}));
+                    // The release says whether it was a click (a point) or a drag (an area).
+                    self.tool.gesture = Gesture::CommentArea { start: ev.p() };
+                    self.tool.overlay.comment_area = None;
                     Ok(())
                 }
                 ToolId::Annotation => self.annotation_down(ev),
@@ -271,6 +280,16 @@ impl Session {
         }
         self.tool.overlay.cursor = Cursor::Move;
         Ok(true)
+    }
+
+    /// The Comment tool's release: a click asks the UI for a comment on the point pressed, a drag
+    /// for one on the region it marked out (from its top-left corner).
+    pub(super) fn comment_area_up(&mut self, ev: &PointerEvent, start: figcraft_geom::Point) {
+        self.tool.overlay.comment_area = None;
+        match super::comment_area(ev, start) {
+            Some([x0, y0, x1, y1]) => self.request_ui("comment.new", json!({"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0})),
+            None => self.request_ui("comment.new", json!({"x": start.x, "y": start.y})),
+        }
     }
 
     /// The Annotation tool's press: the layer under the pointer is selected and the UI is asked
@@ -327,7 +346,9 @@ impl Session {
                 cursor = resize_cursor(&doc, &sel, h);
             } else {
                 let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
-                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some() {
+                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some()
+                    || leaf.and_then(|l| crate::markdown_doc::link_at(&doc, l, ev.p())).is_some()
+                {
                     cursor = Cursor::Pointer;
                 }
                 widget_hover = leaf.map(|l| crate::widgets::hovered_at(&doc, l, ev.p())).unwrap_or_default();

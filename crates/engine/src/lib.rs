@@ -26,6 +26,7 @@ pub mod guard;
 pub mod icons;
 pub mod keymap;
 pub mod measure;
+pub mod projects;
 pub mod proto_run;
 pub mod restore;
 mod selection;
@@ -63,6 +64,7 @@ pub use canvas::textpreview;
 pub use canvas::tools;
 pub use canvas::vectoredit;
 pub use content::datafill;
+pub use content::markdown_doc;
 pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
@@ -80,8 +82,11 @@ pub use dev::devcompare;
 pub use dev::devinspect;
 pub use dev::responsive;
 pub use dev::tailwind;
+pub use dev::uno_export;
 pub use dev::visual_compare;
 pub use extensions::plugin_directory;
+pub(crate) use extensions::plugin_store;
+pub(crate) use extensions::plugin_team;
 pub use extensions::plugins;
 pub use extensions::widgets;
 pub use selection::rename;
@@ -158,6 +163,9 @@ pub struct Session {
     /// `closed_in_group` so a failed group can bring them back.
     group_depth: usize,
     closed_in_group: Vec<DocState>,
+    /// The files of the tabs closed in this session, the last closed last, for
+    /// `file.reopenClosed` (at most `MAX_CLOSED_TABS`).
+    pub(crate) closed_tabs: Vec<String>,
     /// Recently used colours.
     pub recent_colors: Vec<figcraft_color::Color>,
     /// The last undoable command executed through [`Session::execute`], excluding "Repeat".
@@ -173,6 +181,8 @@ pub struct Session {
     pub live: live::Lives,
     /// Commands the UI runs without waiting on a server ([`Session::start_background`]).
     pub background: background::Background,
+    /// The home screen's folders and favourites (`projects.*`); files opened or saved join it.
+    pub projects: projects::Projects,
     /// Session restore: the last run's session while it is on offer, online files on their way.
     pub restore: restore::State,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
@@ -187,6 +197,11 @@ pub struct Session {
     pub agent: Option<String>,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// The instance "Go to main component" came from, while the main it went to is still the
+    /// selection there (`component.returnToInstance`).
+    pub(crate) return_point: Option<cmd::component::ReturnPoint>,
+    /// The view follows that agent (`agent.follow`, [`Session::agent_following`]).
+    pub(crate) agent_follow: Option<agent::AgentFollow>,
 }
 
 impl Default for Session {
@@ -213,6 +228,8 @@ mod al_grid_tests;
 mod al_keys_tests;
 #[cfg(test)]
 mod al_nesting_tests;
+#[cfg(test)]
+mod animation_style_tests;
 #[cfg(test)]
 mod annotation_categories_tests;
 #[cfg(test)]
@@ -270,7 +287,13 @@ mod board_mindmap_down_tests;
 #[cfg(test)]
 mod board_mindmap_drag_tests;
 #[cfg(test)]
+mod board_mindmap_fold_tests;
+#[cfg(test)]
+mod board_mindmap_image_tests;
+#[cfg(test)]
 mod board_mindmap_outline_tests;
+#[cfg(test)]
+mod board_mindmap_paste_tests;
 #[cfg(test)]
 mod board_mindmap_sides_tests;
 #[cfg(test)]
@@ -279,6 +302,12 @@ mod board_mindmap_tests;
 mod board_reshape_tests;
 #[cfg(test)]
 mod board_route_around_tests;
+#[cfg(test)]
+mod board_shape_fit_tests;
+#[cfg(test)]
+mod board_stack_tests;
+#[cfg(test)]
+mod board_sticker_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
 #[cfg(test)]
@@ -299,6 +328,8 @@ mod board_widgets_tests;
 mod boolean_cap_tests;
 #[cfg(test)]
 mod boolean_radius_tests;
+#[cfg(test)]
+mod booleans_each_tests;
 #[cfg(test)]
 mod booleans_tests;
 #[cfg(test)]
@@ -354,6 +385,8 @@ mod dark_page_text_tests;
 #[cfg(test)]
 mod dash_cap_tests;
 #[cfg(test)]
+mod dash_point_styles_tests;
+#[cfg(test)]
 mod datafill_tests;
 #[cfg(test)]
 mod default_props_tests;
@@ -383,6 +416,8 @@ mod devmode_tail_tests;
 mod doc_list_paths_tests;
 #[cfg(test)]
 mod doc_urls_tests;
+#[cfg(test)]
+mod document_plugin_data_tests;
 #[cfg(test)]
 mod double_click_tests;
 #[cfg(test)]
@@ -558,6 +593,8 @@ mod lock_behaviour_tests;
 #[cfg(test)]
 mod locked_ratio_layout_tests;
 #[cfg(test)]
+mod markdown_doc_tests;
+#[cfg(test)]
 mod marquee_behaviour_tests;
 #[cfg(test)]
 mod mask_tests;
@@ -636,6 +673,8 @@ mod pen_vector_edit_tests;
 #[cfg(test)]
 mod pencil_shift_tests;
 #[cfg(test)]
+mod pencil_smooth_tests;
+#[cfg(test)]
 mod penpot_export_tests;
 #[cfg(test)]
 mod pixel_preview_tests;
@@ -660,9 +699,13 @@ mod plugin_network_tests;
 #[cfg(test)]
 mod plugin_panels_tests;
 #[cfg(test)]
+mod plugin_team_libraries_tests;
+#[cfg(test)]
 pub(crate) mod plugins_tests;
 #[cfg(test)]
 mod progressive_blur_tests;
+#[cfg(test)]
+mod projects_tests;
 #[cfg(test)]
 mod prop_order_tests;
 #[cfg(test)]
@@ -812,6 +855,8 @@ mod uno_codegen_tests;
 #[cfg(test)]
 mod uno_component_tests;
 #[cfg(test)]
+mod uno_export_tests;
+#[cfg(test)]
 mod variable_edit_scope_tests;
 #[cfg(test)]
 mod variable_props_tests;
@@ -850,6 +895,8 @@ mod vector_offset_tests;
 #[cfg(test)]
 mod vector_path_set_tests;
 #[cfg(test)]
+mod version_compare_tests;
+#[cfg(test)]
 mod version_preview_tests;
 #[cfg(test)]
 mod version_tests;
@@ -861,6 +908,8 @@ mod view_behaviour_tests;
 mod vote_history_tests;
 #[cfg(test)]
 mod vue_codegen_tests;
+#[cfg(test)]
+mod webm_import_tests;
 #[cfg(test)]
 mod widget_hover_tests;
 #[cfg(test)]

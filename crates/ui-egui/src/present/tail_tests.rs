@@ -238,7 +238,7 @@ const PAST_DUE: std::time::Duration = std::time::Duration::from_millis(TIMER_MS 
 const CLICK_TIMER_MS: u64 = 3000;
 const PAST_CLICK_DUE: std::time::Duration = std::time::Duration::from_millis(CLICK_TIMER_MS + 600);
 
-/// A widget plugin with timers (API 10): inserted it shows "one" (n: 1) and asks for timer `d`
+/// A widget plugin with timers (API 13): inserted it shows "one" (n: 1) and asks for timer `d`
 /// ([`TIMER_MS`]); a click on its square `inc` shows "two" (n: 2) and asks for `d` and for `p`
 /// ([`CLICK_TIMER_MS`]), which fires while presenting; any timer shows "fired" (n: 3).
 fn timer_module() -> Vec<u8> {
@@ -298,7 +298,7 @@ fn timer_module() -> Vec<u8> {
 /// A file with screen A and the timer widget's plugin installed; nothing presented yet.
 fn timer_setup() -> (Harness, NodeId) {
     let mut s = Session::new();
-    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 10, "widget": true, "permissions": {"access": "read"}});
+    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 13, "widget": true, "permissions": {"access": "read"}});
     ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(timer_module())}));
     let a = frame(&mut s, "A", 0.0);
     (Harness::new(s), a)
@@ -357,7 +357,7 @@ fn repaint_delay(out: &egui::FullOutput, viewport: egui::ViewportId) -> Option<s
 #[test]
 fn a_prototype_playing_in_another_window_holds_only_its_files_timers() {
     let mut s = Session::new();
-    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 10, "widget": true, "permissions": {"access": "read"}});
+    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 13, "widget": true, "permissions": {"access": "read"}});
     ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(timer_module())}));
     let a = frame(&mut s, "A", 0.0);
     let main_file = s.ds().unwrap().uid;
@@ -366,7 +366,7 @@ fn a_prototype_playing_in_another_window_holds_only_its_files_timers() {
     let other_file = s.ds().unwrap().uid;
     let mut u = Harness::new(s);
     u.ctx.set_embed_viewports(false);
-    let geo = crate::restore::Geometry { pos: None, size: egui::vec2(1000.0, 700.0), maximized: false, fullscreen: false };
+    let geo = crate::restore::Geometry { pos: None, size: egui::vec2(1000.0, 700.0), maximized: false, fullscreen: false, scale: None, settle: None };
     let win = crate::windows::push(&mut u.app, crate::UiState::default(), geo);
     crate::windows::take_tabs(&mut u.app, win, &[other_file], Some(other_file));
     u.frames(2, Vec::new);
@@ -397,13 +397,13 @@ fn a_prototype_playing_in_another_window_holds_only_its_files_timers() {
 #[test]
 fn a_timer_asked_for_in_another_window_wakes_the_main_window() {
     let mut s = Session::new();
-    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 10, "widget": true, "permissions": {"access": "read"}});
+    let manifest = json!({"id": "org.test.ticker", "name": "Ticker", "version": "1.0.0", "main": "w.wasm", "api": 13, "widget": true, "permissions": {"access": "read"}});
     ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(timer_module())}));
     ex(&mut s, "file.new", json!({}));
     let other_file = s.ds().unwrap().uid;
     let mut u = Harness::new(s);
     u.ctx.set_embed_viewports(false);
-    let geo = crate::restore::Geometry { pos: None, size: egui::vec2(1000.0, 700.0), maximized: false, fullscreen: false };
+    let geo = crate::restore::Geometry { pos: None, size: egui::vec2(1000.0, 700.0), maximized: false, fullscreen: false, scale: None, settle: None };
     let win = crate::windows::push(&mut u.app, crate::UiState::default(), geo);
     crate::windows::take_tabs(&mut u.app, win, &[other_file], Some(other_file));
     // The main window settles until it asks for no frame soon.

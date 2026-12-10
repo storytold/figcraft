@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.usage",
             "Library usage",
-            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments}], assetsKnown, assetActionsKnown, styles: [{id, name, type, layers, files, insertions, detachments}], variables: [{id, name, collection, layers, files, insertions, detachments}], modes: [{id, name, collection, layers, files, insertions}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period (an insertion is an instance placed, pasted or duplicated; a style or variable applied, or a variable mode set, on a layer, or content using it pasted or duplicated); a mode's `layers` are those that set it",
+            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], periodWeeks: [the Monday of every week the period overlaps, ascending], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments, weeks}], assetsKnown, assetActionsKnown, styles: [{id, name, type, layers, files, insertions, detachments, weeks}], variables: [{id, name, collection, layers, files, insertions, detachments, weeks}], modes: [{id, name, collection, layers, files, insertions}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period, `weeks` one row's week by week (an insertion is an instance placed, pasted or duplicated; a style or variable applied, or a variable mode set, on a layer, or content using it pasted or duplicated); a mode's `layers` are those that set it",
             false,
             usage_cmd
         ),
@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.applyStyle",
             "Apply library style",
-            "{library, style (id or name of a published style), ids?, target? (fill|stroke)}  copies the style in (linked, read-only) and applies it",
+            "{library, style (id or name of a published style), ids?, target? (fill|stroke), clip? (animation styles: this clip id; default every clip of the layers)}  copies the style in (linked, read-only) and applies it",
             true,
             apply_style
         ),
@@ -412,7 +412,7 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let link = match server {
         // The server's address with its key: the file is kept there first.
         Some(server) if key.is_some() || (server.contains("key=") && !server.contains("token=")) => {
-            let opts = PublishOptions { server, key, name: doc.name.clone(), me: String::new(), doc: doc.clone(), share: false };
+            let opts = PublishOptions { server, key, name: doc.name.clone(), me: String::new(), doc: doc.clone(), share: false, expires: None };
             let file = match s.net(NetRequest::Upload(opts))?.0 {
                 NetReply::Upload(r) => r.map_err(|e| bad(cmd, e))?,
                 _ => return Err(EngineError::Other("the server answered something else".into())),
@@ -486,6 +486,7 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let asset_weeks = asset_week_rows(s, &link, since)?;
     let asset_actions = asset_period(asset_weeks.as_deref().unwrap_or_default());
+    let asset_by_week = weeks_by_row(asset_weeks.iter().flatten().map(|w| (w.component.as_str(), w.week, w.insertions, w.detachments)));
     let m = &lib.manifest;
     let modes = snapshot_modes(&lib);
     // The variables' reports, or (`modes`) their variable modes'.
@@ -508,6 +509,7 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         per.entry(*c).or_default().2 += u64::from(*k);
     }
     let actions = period_actions(weeks.as_deref().unwrap_or_default());
+    let by_week = weeks_by_row(weeks.iter().flatten().map(|w| (w.component, w.week, w.insertions, w.detachments)));
     for c in actions.per.keys() {
         per.entry(*c).or_default();
     }
@@ -517,7 +519,8 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|(c, (n, f, d))| {
             let (ins, det) = actions.per.get(c).copied().unwrap_or_default();
-            json!({"id": c, "name": m.component(*c).map(|a| a.name.clone()), "instances": n, "files": f, "detached": d, "insertions": ins, "detachments": det})
+            let w = by_week.get(c).cloned().unwrap_or_default();
+            json!({"id": c, "name": m.component(*c).map(|a| a.name.clone()), "instances": n, "files": f, "detached": d, "insertions": ins, "detachments": det, "weeks": w})
         })
         .collect();
     Ok(json!({
@@ -531,18 +534,19 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         "detachments": actions.detachments,
         "actionsKnown": weeks.is_some(),
         "weeks": actions.weeks,
+        "periodWeeks": period_weeks(since, crate::cmd::comment::now_secs()),
         "files": rows,
         "components": components,
         "assetsKnown": assets.is_some(),
         "assetActionsKnown": asset_weeks.is_some(),
-        "styles": asset_rows(assets.iter().flatten().flat_map(|a| &a.styles), &asset_actions, |id| {
+        "styles": asset_rows(assets.iter().flatten().flat_map(|a| &a.styles), (&asset_actions, &asset_by_week), |id| {
             m.style(id).map(|x| json!({"name": x.name, "type": x.kind}))
         }),
-        "variables": asset_rows(reported(false), &asset_actions, |id| {
+        "variables": asset_rows(reported(false), (&asset_actions, &asset_by_week), |id| {
             let v = m.variable(id)?;
             Some(json!({"name": v.name, "collection": m.collection(&v.collection).map(|c| c.name.clone())}))
         }),
-        "modes": mode_rows(asset_rows(reported(true), &asset_actions, |id| modes.get(id).cloned())),
+        "modes": mode_rows(asset_rows(reported(true), (&asset_actions, &asset_by_week), |id| modes.get(id).cloned())),
     }))
 }
 
@@ -567,6 +571,42 @@ fn asset_period(weeks: &[WeekActions<String>]) -> std::collections::BTreeMap<&st
     per
 }
 
+/// Each component's, style's or variable's insertions and detachments week by week (ascending),
+/// from `(key, week, insertions, detachments)` rows; only the weeks with any.
+fn weeks_by_row<K: Ord>(rows: impl Iterator<Item = (K, u64, u32, u32)>) -> std::collections::BTreeMap<K, Vec<Value>> {
+    let mut per = std::collections::BTreeMap::<K, std::collections::BTreeMap<u64, (u64, u64)>>::new();
+    for (key, week, ins, det) in rows {
+        let e = per.entry(key).or_default().entry(week).or_default();
+        e.0 += u64::from(ins);
+        e.1 += u64::from(det);
+    }
+    let weeks = |w: std::collections::BTreeMap<u64, (u64, u64)>| -> Vec<Value> {
+        w.into_iter().map(|(week, (i, d))| json!({"week": week, "insertions": i, "detachments": d})).collect()
+    };
+    per.into_iter().map(|(k, w)| (k, weeks(w))).collect()
+}
+
+/// The start of the week `t` falls in (seconds since 1970 UTC, a Monday at 00:00), as the server
+/// keeps weeks.
+fn week_of(t: u64) -> u64 {
+    let Some(at) = i64::try_from(t).ok().and_then(|t| chrono::DateTime::from_timestamp(t, 0)) else {
+        return t;
+    };
+    let monday = at.date_naive().week(chrono::Weekday::Mon).first_day();
+    monday.and_time(chrono::NaiveTime::MIN).and_utc().timestamp().try_into().unwrap_or(0)
+}
+
+/// The Mondays of the weeks a period from `since` to `now` overlaps, ascending: the weeks a chart
+/// of it shows, those without counts too.
+fn period_weeks(since: u64, now: u64) -> Vec<u64> {
+    let (first, last) = (week_of(since), week_of(now));
+    (0..=54u64).map(|i| first + i * 7 * 86_400).take_while(|w| *w <= last).collect()
+}
+
+/// Each style's, variable's or variable mode's period totals and its weeks ([`asset_period`],
+/// [`weeks_by_row`]).
+type AssetActions<'a, 'b> = (&'b std::collections::BTreeMap<&'a str, (u64, u64)>, &'b std::collections::BTreeMap<&'a str, Vec<Value>>);
+
 /// The variable modes of library `lib`'s collections by their reported keys
 /// ([`mode_key`]), each with its name and its collection's.
 fn snapshot_modes(lib: &PublishedLibrary) -> std::collections::HashMap<String, Value> {
@@ -575,21 +615,22 @@ fn snapshot_modes(lib: &PublishedLibrary) -> std::collections::HashMap<String, V
 }
 
 /// Variable mode rows of [`asset_rows`]: a mode is set, never detached, so they have no
-/// detachments.
+/// detachments (nor the weeks charted for styles and variables).
 fn mode_rows(mut rows: Vec<Value>) -> Vec<Value> {
     for r in rows.iter_mut().filter_map(Value::as_object_mut) {
         r.remove("detachments");
+        r.remove("weeks");
     }
     rows
 }
 
 /// The style, variable or variable mode reports' totals (each file's count of one), the most used
-/// first: each one's `id`, `layers`, `files`, `insertions` and `detachments` in the period, with
-/// what `describe` says of it (nothing for one no longer published). One only inserted or
-/// detached is listed too, when it's of this kind.
+/// first: each one's `id`, `layers`, `files`, `insertions` and `detachments` in the period and
+/// their `weeks`, with what `describe` says of it (nothing for one no longer published). One only
+/// inserted or detached is listed too, when it's of this kind.
 fn asset_rows<'a>(
     reports: impl Iterator<Item = &'a (String, u32)>,
-    actions: &std::collections::BTreeMap<&str, (u64, u64)>,
+    (actions, weeks): AssetActions<'_, '_>,
     describe: impl Fn(&str) -> Option<Value>,
 ) -> Vec<Value> {
     let mut per = std::collections::BTreeMap::<&str, (u64, u64)>::new();
@@ -608,6 +649,7 @@ fn asset_rows<'a>(
         let (insertions, detachments) = actions.get(id).copied().unwrap_or_default();
         (r["id"], r["layers"], r["files"]) = (json!(id), json!(layers), json!(files));
         (r["insertions"], r["detachments"]) = (json!(insertions), json!(detachments));
+        r["weeks"] = json!(weeks.get(id).cloned().unwrap_or_default());
         r
     };
     rows.into_iter().map(row).collect()
@@ -770,9 +812,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `library.check`: the user lets this file's team libraries (or one) be checked; they are asked now.
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
+    let links = check_targets(s.doc()?, p)?;
+    check_links(s, &links, false)
+}
+
+/// The share links `library.check {library?}` checks in `doc`: that enabled team library, or all of them.
+pub(crate) fn check_targets(doc: &Document, p: &Value) -> Result<Vec<String>> {
     let cmd = "library.check";
-    let doc = s.doc()?;
-    let links: Vec<String> = match string(p, "library") {
+    Ok(match string(p, "library") {
         Some(key) => {
             let l = find_link(doc, &key).ok_or_else(|| bad(cmd, format!("no enabled library `{key}` (library.list shows them)")))?;
             if !is_server_link(&l.path) {
@@ -781,16 +828,22 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             vec![l.path.clone()]
         }
         None => doc.libraries.enabled.iter().filter(|l| is_server_link(&l.path)).map(|l| l.path.clone()).collect(),
-    };
+    })
+}
+
+/// Lets team libraries `links` be checked from now on and asks their servers now (with `only`,
+/// those alone; else every library checked before too) → `{checking}`.
+pub(crate) fn check_links(s: &mut Session, links: &[String], only: bool) -> Result<Value> {
+    let cmd = "library.check";
     // Confined to automation roots, nothing is checked (#1095): say so, and don't remember the
     // libraries as yours either.
     if let (false, Some(why)) = (links.is_empty(), crate::file_access::network_refused()) {
         return Err(EngineError::Disabled(cmd.to_string(), why));
     }
-    for l in &links {
+    for l in links {
         s.allow_library(l);
     }
-    s.refresh_server_libraries();
+    s.refresh_libraries(only.then_some(links));
     Ok(json!({"checking": links.len()}))
 }
 
@@ -944,7 +997,7 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
         .into_values()
         .next()
         .ok_or_else(|| EngineError::Other("the style didn't import".into()))?;
-    super::styles::apply(s, &with(p, &["ids", "id", "target"], json!({"style": local})))?;
+    super::styles::apply(s, &with(p, &["ids", "id", "target", "clip"], json!({"style": local})))?;
     Ok(json!({"style": local}))
 }
 

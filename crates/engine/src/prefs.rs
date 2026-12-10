@@ -29,6 +29,10 @@ pub struct Prefs {
     pub nudge_small: f64,
     pub nudge_big: f64,
     pub keep_tool: bool,
+    /// Rectangles, ellipses, polygons and stars drawn with their tools take the top solid fill of
+    /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
+    /// default).
+    pub shape_color_from_selection: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
@@ -81,6 +85,10 @@ pub struct Prefs {
     /// The desktop app starts on the Home screen instead of reopening the files open when it last
     /// quit.
     pub start_on_home: bool,
+    /// Quitting the desktop app doesn't ask about unsaved changes: the files that have them are
+    /// kept as recovery copies and open again, still unsaved, at the next start (off: quitting
+    /// asks to save them).
+    pub keep_unsaved: bool,
     /// `figcraft://` invite links open this app (`collab.registerLinks`); `None`: on for installed
     /// builds, off for development builds.
     pub invite_links: Option<bool>,
@@ -94,6 +102,10 @@ pub struct Prefs {
     /// The plugin directory browsed last (`ws://host:port/`, never with a key).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_directory: Option<String>,
+    /// The random id this app rates plugins in directories as (`plugin.directory.rate`): one
+    /// rating per plugin from it, a later one replacing the earlier. Made at the first rating.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_rater: Option<String>,
     /// The server files are shared through online (Share ▸ Online, join codes; Publish to server
     /// suggests it too): `wss://host/`, never with a key. [`live::DEFAULT_SERVER`] unless the user
     /// chose another; empty: online sharing is off (saved as empty, so it stays off).
@@ -142,6 +154,9 @@ pub struct Prefs {
     pub home_order: String,
     /// The colour picker's contrast row judges at AAA instead of AA.
     pub contrast_aaa: bool,
+    /// The colour picker's contrast section is open: its level choice shows, and lines on the
+    /// colour area part the colours that pass from those that fail.
+    pub contrast_open: bool,
     /// The View menu's toggles turned on or off (rulers, pixel grid, snapping…), by command id:
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -238,6 +253,7 @@ impl Default for Prefs {
             nudge_small: 1.0,
             nudge_big: 10.0,
             keep_tool: false,
+            shape_color_from_selection: false,
             rename_duplicates: false,
             highlight_on_hover: true,
             number_keys_opacity: true,
@@ -257,10 +273,12 @@ impl Default for Prefs {
             ui_scale: 1.0,
             auto_save: false,
             start_on_home: false,
+            keep_unsaved: false,
             invite_links: None,
             plugins: Vec::new(),
             plugin_settings: BTreeMap::new(),
             plugin_directory: None,
+            plugin_rater: None,
             publish_server: live::DEFAULT_SERVER.into(),
             recent_files: Vec::new(),
             forgotten_recents: Vec::new(),
@@ -275,6 +293,7 @@ impl Default for Prefs {
             home_sort: "modified".into(),
             home_order: "desc".into(),
             contrast_aaa: false,
+            contrast_open: false,
             view: BTreeMap::new(),
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),

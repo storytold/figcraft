@@ -1,8 +1,8 @@
 use super::swift::one_line;
 use super::{
-    CodeLang, Color, Ctx, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, drop_shadow, first_fill,
-    gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, paints_a_box, pattern_notes, radius, stroke_color,
-    visible_fills,
+    CodeLang, Color, Ctx, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, crop_frame, drop_shadow,
+    first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, num6, paints_a_box, pattern_notes,
+    radius, stroke_color, text_paints, tile_scale, visible_fills,
 };
 use figcraft_doc::Document;
 
@@ -75,12 +75,23 @@ fn compose_paint(doc: &Document, n: &Node, i: usize, p: &Paint, shape: &str) -> 
         PaintKind::Image(img) => {
             let drawable = format!("R.drawable.image_{}", image_asset(doc, img).0);
             let alpha = if p.opacity < 1.0 { format!(", alpha = {}f", num(f64::from(p.opacity))) } else { String::new() };
-            return Some(match img.scale_mode {
-                ImageScaleMode::Tile => format!(
-                    ".background(ShaderBrush(ImageShader(ImageBitmap.imageResource({drawable}), TileMode.Repeated, TileMode.Repeated)), {shape}{alpha})"
+            let tiles = format!("ImageShader(ImageBitmap.imageResource({drawable}), TileMode.Repeated, TileMode.Repeated)");
+            return Some(match (img.scale_mode, tile_scale(img), crop_frame(img, n.width, n.height)) {
+                (ImageScaleMode::Tile, Some(s), _) => format!(
+                    ".background(ShaderBrush({tiles}.apply {{ setLocalMatrix(android.graphics.Matrix().apply {{ setScale({0}f, {0}f) }}) }}), {shape}{alpha})",
+                    num6(s)
+                ),
+                (ImageScaleMode::Tile, ..) => format!(".background(ShaderBrush({tiles}), {shape}{alpha})"),
+                // The cropped picture drawn at its own place and size; the shape clips it to the box.
+                (ImageScaleMode::Crop, _, Some([x, y, w, h])) => format!(
+                    ".clip({shape}).then(painterResource({drawable}).let {{ p -> Modifier.drawBehind {{ translate({}.dp.toPx(), {}.dp.toPx()) {{ with(p) {{ draw(Size({}.dp.toPx(), {}.dp.toPx()){alpha}) }} }} }} }})",
+                    num(x),
+                    num(y),
+                    num(w),
+                    num(h)
                 ),
                 // `paint` draws past the bounds when it crops, so the shape clips it.
-                mode => format!(
+                (mode, ..) => format!(
                     ".clip({shape}).paint(painterResource({drawable}), contentScale = ContentScale.{}{alpha})",
                     if mode == ImageScaleMode::Fit { "Fit" } else { "Crop" }
                 ),
@@ -89,6 +100,21 @@ fn compose_paint(doc: &Document, n: &Node, i: usize, p: &Paint, shape: &str) -> 
         PaintKind::Pattern(_) => return None,
     };
     Some(format!(".background({background}, {shape})"))
+}
+
+/// One colour or gradient fill (the one at document index `i`) of a text layer as the `Text`
+/// argument painting its glyphs: a colour, or a `Brush` in the inherited `TextStyle` (so every copy
+/// of a stacked text keeps the same typography). Only a solid at index 0 takes the `fill` variable's
+/// name.
+fn compose_text_paint(doc: &Document, n: &Node, i: usize, p: &Paint) -> Option<String> {
+    match &p.kind {
+        PaintKind::Solid { .. } => {
+            let c = kotlin_color(p.solid_color()?);
+            Some(format!("color = {}", if i == 0 { bound(doc, n, &["fill"], c) } else { c }))
+        }
+        PaintKind::Gradient(g) => Some(format!("style = LocalTextStyle.current.copy(brush = {})", compose_gradient(g, n.width, n.height, p.opacity))),
+        PaintKind::Image(_) | PaintKind::Pattern(_) => None,
+    }
 }
 
 /// The Modifier chain for a layer (size, shadow, background, border, alpha, padding).
@@ -163,13 +189,39 @@ fn compose_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String) {
     };
     match &n.kind {
         NodeKind::Text(t) => {
-            let color = first_fill(n).map_or_else(|| "Color.Unspecified".into(), |c| bound(doc, n, &["fill"], kotlin_color(c)));
             let text = ctx.param(n, "characters").map_or_else(|| bound(doc, n, &["characters"], literal(&t.characters, true)), |p| p.ident.clone());
-            out.push_str(&format!(
-                "{pad}Text(\n{pad}    text = {text},\n{pad}    fontSize = {},\n{pad}    fontWeight = FontWeight.W{},\n{pad}    color = {color},\n{pad})\n",
-                bound(doc, n, &["fontSize"], format!("{}.sp", num(t.style.font_size))),
-                (t.style.weight().clamp(100, 900) / 100) * 100
-            ));
+            let size = bound(doc, n, &["fontSize"], format!("{}.sp", num(t.style.font_size)));
+            let weight = (t.style.weight().clamp(100, 900) / 100) * 100;
+            let paints = text_paints(n);
+            // `quiet` hides a copy from accessibility, so the text is read once.
+            let text_at = |pad: &str, paint: &str, quiet: bool| {
+                let semantics = if quiet { format!("{pad}    modifier = Modifier.clearAndSetSemantics {{}},\n") } else { String::new() };
+                format!(
+                    "{pad}Text(\n{pad}    text = {text},\n{semantics}{pad}    fontSize = {size},\n{pad}    fontWeight = FontWeight.W{weight},\n{pad}    {paint},\n{pad})\n"
+                )
+            };
+            match paints.as_slice() {
+                // One colour (or none) is written as it always was.
+                [] | [(_, Paint { kind: PaintKind::Solid { .. }, .. })] => {
+                    let color = first_fill(n).map_or_else(|| "Color.Unspecified".into(), |c| bound(doc, n, &["fill"], kotlin_color(c)));
+                    out.push_str(&text_at(&pad, &format!("color = {color}"), false));
+                }
+                [(i, p)] => {
+                    if let Some(paint) = compose_text_paint(doc, n, *i, p) {
+                        out.push_str(&text_at(&pad, &paint, false));
+                    }
+                }
+                // A Box draws its children in order: the same text once per fill, bottom first. Only
+                // the bottom copy is read out.
+                several => {
+                    out.push_str(&format!("{pad}Box {{\n"));
+                    let inner = indent(depth + 1);
+                    for (at, paint) in several.iter().filter_map(|(i, p)| compose_text_paint(doc, n, *i, p)).enumerate() {
+                        out.push_str(&text_at(&inner, &paint, at > 0));
+                    }
+                    out.push_str(&format!("{pad}}}\n"));
+                }
+            }
         }
         NodeKind::Ellipse { .. } => out.push_str(&format!("{pad}Box(modifier = {})\n", modifier(doc, n, "CircleShape", false))),
         NodeKind::Rectangle => out.push_str(&format!("{pad}Box(modifier = {})\n", modifier(doc, n, &shape, false))),

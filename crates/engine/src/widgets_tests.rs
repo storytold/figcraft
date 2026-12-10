@@ -39,7 +39,7 @@ impl W {
         )
     }
 
-    /// Ask for the timer `v` (API 10); when it's refused, output why and fail.
+    /// Ask for the timer `v` (API 13); when it's refused, output why and fail.
     pub(crate) fn timer(&mut self, v: &Value) -> String {
         let (a, l) = self.s(&v.to_string());
         format!(

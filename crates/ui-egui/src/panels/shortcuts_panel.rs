@@ -34,7 +34,7 @@ const EDGE: f32 = 8.0;
 /// The panel's content width in a window `screen` points wide: never wider than `MAX_WIDTH`, and
 /// with its margins it fits inside the window, `EDGE` from either side.
 fn panel_width(screen: f32) -> f32 {
-    (screen - 2.0 * (MARGIN + EDGE)).min(MAX_WIDTH).max(1.0)
+    (screen - 2.0 * (MARGIN + EDGE)).clamp(1.0, MAX_WIDTH)
 }
 
 /// How many columns of shortcuts a panel `width` wide shows.
@@ -68,6 +68,8 @@ pub struct Rebind {
     pub note: Option<&'static str>,
     /// A key pressed that other commands have, and them: replace it there, or not.
     pub taken: Option<(String, Vec<&'static str>)>,
+    /// Its row takes the keyboard when it is next drawn (chosen from outside the panel).
+    pub focus: bool,
 }
 
 /// One row: the action and its keys as written on this platform.
@@ -212,14 +214,19 @@ fn row(ui: &mut Ui, t: &Tokens, row: &Row, width: f32, rebind: Option<&Rebind>) 
     crate::a11y::named_button(&resp, &format!("{}, {keys}{changed}", row.label));
     crate::a11y::describe(&resp, tr("Press Enter, then the new shortcut"));
     let resp = resp.on_hover_text(if label == row.label { tr("Click, then press the new shortcut") } else { &*row.label });
-    if resp.clicked() {
+    if resp.clicked() || (selected && rebind.is_some_and(|x| x.focus)) {
         resp.request_focus();
+        resp.scroll_to_me(None);
     }
     if recording {
         // The arrows and Escape are keys to record (or to stop with), not moves between controls;
         // Tab still moves on.
         let keys = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, tab: false };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, keys));
+    }
+    // From the pass that starts recording too: the runtime reads the next frame's keys by this pass's declarations.
+    if recording || resp.clicked() {
+        crate::framework::host_recorder(ui.ctx(), resp.id);
     }
     resp.clicked()
 }
@@ -278,6 +285,10 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let id = rebind.id;
+    // Not drawn yet: its row takes the keyboard this frame.
+    if rebind.focus && app.ui.shortcuts_panel {
+        return;
+    }
     if !app.ui.shortcuts_panel || !ctx.memory(|m| m.has_focus(row_id(id))) {
         rebind.recording = false;
         return;
@@ -313,6 +324,23 @@ fn label_of(id: &'static str) -> std::borrow::Cow<'static, str> {
         .or_else(|| figcraft_engine::catalog::items().find(|m| m.id == id).map(|m| m.label))
         .or_else(|| figcraft_engine::find_command(id).map(|c| c.label));
     i18n::command(id, english.unwrap_or(id))
+}
+
+/// Open the panel on command `id`, searched for by its label, with its row recording the next key
+/// pressed, as a click on the row does (the Actions palette's "Assign shortcut…"). False, and
+/// nothing opens, for an id no command has.
+pub fn record_new_key(app: &mut FigApp, id: &str) -> bool {
+    let known = keymap::active()
+        .map(|b| b.id)
+        .find(|x| *x == id)
+        .or_else(|| figcraft_engine::catalog::items().map(|m| m.id).find(|x| *x == id))
+        .or_else(|| figcraft_engine::find_command(id).map(|c| c.id));
+    let Some(id) = known else { return false };
+    app.ui.shortcuts_panel = true;
+    app.ui.shortcuts_query = label_of(id).into_owned();
+    // The recorder takes keys only while the row has the keyboard: it takes it when drawn.
+    app.ui.shortcut_rebind = Some(Rebind { id, recording: true, focus: true, ..Rebind::default() });
+    true
 }
 
 /// The line above the list: how to change a shortcut; while a command is chosen, what to press or
@@ -488,6 +516,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         let list = rows((!searching).then_some(app.ui.shortcuts_tab), &app.ui.shortcuts_query, platform);
         let body_h = (ROW_H + 2.0) * tallest_column(columns).min(MAX_ROWS) as f32;
         if list.is_empty() {
+            if let Some(r) = app.ui.shortcut_rebind.as_mut() {
+                r.focus = false;
+            }
             ui.allocate_ui(vec2(width, body_h), |ui| {
                 ui.set_min_height(body_h);
                 ui.label(egui::RichText::new(tr("No shortcuts match")).color(t.text_secondary).font(regular(12.0)));
@@ -518,6 +549,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         });
         if let Some(id) = clicked {
             app.ui.shortcut_rebind = Some(Rebind { id, recording: true, ..Rebind::default() });
+        } else if let Some(r) = app.ui.shortcut_rebind.as_mut() {
+            r.focus = false;
         }
     });
     if !open {

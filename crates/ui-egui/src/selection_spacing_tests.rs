@@ -229,6 +229,37 @@ fn reorder_ring_drag_inserts_across_grid_rows_as_one_undo_step() {
 }
 
 #[test]
+fn an_irregular_grid_ring_drag_targets_the_slot_under_the_pointer() {
+    // An incomplete grid, gaps 20: a large layer, a small one right of it and one below it.
+    let mut s = Session::new();
+    let ids: Vec<NodeId> = [(100, 100, 200), (320, 100, 50), (100, 320, 50)]
+        .into_iter()
+        .map(|(x, y, size)| NodeId(s.execute("shape.rectangle", &json!({"x":x,"y":y,"width":size,"height":size})).unwrap()["id"].as_u64().unwrap()))
+        .collect();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let mut u = Ui::new(s);
+    let before = u.app.session.doc().unwrap().clone();
+    let history = u.app.session.undo_depth().0;
+    let p = centre(&u, ids[2]);
+    let output = u.frame_output(vec![Event::PointerMoved(p)]);
+    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::Grab, "the small layer shows a ring");
+    // Inside the large layer, yet nearer the dragged layer's own centre than the large one's.
+    let target = u.app.to_screen(130., 280.);
+    assert!(target.distance(p) < target.distance(centre(&u, ids[0])));
+    drag(&mut u, p, target - p, false);
+    let (big, right, below) = (xy(&u, ids[0]), xy(&u, ids[1]), xy(&u, ids[2]));
+    assert_eq!(below, (100., 100.), "previewed in the first slot while dragging");
+    assert!(big.0 > below.0 && big.1 == below.1 && right.0 == below.0 && right.1 > below.1);
+    u.button(target, false);
+    u.frame(vec![]);
+    assert_eq!(xy(&u, ids[2]), (100., 100.));
+    assert_eq!(u.app.session.selection(), ids);
+    assert_eq!(u.app.session.undo_depth().0, history + 1);
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+}
+
+#[test]
 fn a_click_on_one_of_several_selected_layers_selects_it() {
     let (mut u, ids) = scene(false);
     // The reorder ring sits at the layer's centre and takes the press; a click (no drag) on it is
@@ -405,4 +436,171 @@ fn small_layers_on_screen_have_no_reorder_ring_and_drag_the_selection_from_their
         "all together, in order"
     );
     assert_eq!(u.app.session.selection(), ids);
+}
+
+/// The spacing handles shrink with the layers beside them on screen as the zoom goes out, and
+/// leave the gaps once they would cover the layers: a drag there then moves the selection.
+#[test]
+fn spacing_handles_shrink_with_the_zoom_and_hide_between_small_layers() {
+    // The grid's layers are 50 x 60: a gap between columns runs along 60 units, one between rows
+    // along 50. Bars are 20 px at full size, down to 10 px, and hidden below 24 px of layer.
+    for (zoom, columns, rows) in
+        [(2.0, Some(20.0), Some(20.0)), (1.0, Some(20.0), Some(20.0)), (0.6, Some(15.0), Some(12.5)), (0.45, Some(11.25), None), (0.3, None, None)]
+    {
+        let (mut u, ids) = scene(true);
+        u.app.session.ds_mut().unwrap().view.zoom = zoom;
+        // Hover the selection away from any gap, so the handles show without being hot.
+        let corner = u.app.to_screen(101., 101.);
+        let output = u.frame_output(vec![Event::PointerMoved(corner)]);
+        let bars: Vec<(bool, f32)> = crate::live_tests::flat(&output.shapes)
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::LineSegment { points: [a, b], stroke } if stroke.color == crate::handles::PINK => Some((a.x == b.x, a.distance(*b))),
+                _ => None,
+            })
+            .collect();
+        // Upright bars sit between columns (two rows of them), flat ones between rows.
+        let upright: Vec<f32> = bars.iter().filter(|b| b.0).map(|b| b.1).collect();
+        let flat: Vec<f32> = bars.iter().filter(|b| !b.0).map(|b| b.1).collect();
+        assert_eq!(upright.len(), if columns.is_some() { 4 } else { 0 }, "zoom {zoom}");
+        assert_eq!(flat.len(), if rows.is_some() { 3 } else { 0 }, "zoom {zoom}");
+        for (lengths, expected) in [(upright, columns), (flat, rows)] {
+            for length in lengths {
+                assert!(expected.is_some_and(|e| (length - e).abs() < 1e-3), "zoom {zoom}: {length} for {expected:?}");
+            }
+        }
+        if columns.is_none() {
+            // Pressing in a gap drags the whole selection; the spacing stays.
+            let p = u.app.to_screen(165., 130.);
+            let output = u.frame_output(vec![Event::PointerMoved(p)]);
+            assert_ne!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+            drag(&mut u, p, vec2(20., 0.), true);
+            let (a, b) = (xy(&u, ids[0]), xy(&u, ids[1]));
+            assert!(a.0 > 100., "the selection moved");
+            assert!((b.0 - a.0 - 80.).abs() < 1e-6, "the gap is unchanged");
+        }
+    }
+}
+
+/// Three 50 x 60 layers 30 apart along a row from (100, 100), or along a column.
+fn line(vertical: bool) -> (Ui, Vec<NodeId>) {
+    if !vertical {
+        return scene(false);
+    }
+    let mut s = Session::new();
+    let ids: Vec<NodeId> = (0..3)
+        .map(|i| NodeId(s.execute("shape.rectangle", &json!({"x":100,"y":100+i*90,"width":50,"height":60})).unwrap()["id"].as_u64().unwrap()))
+        .collect();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    (Ui::new(s), ids)
+}
+/// The centre of a layer's reorder ring on screen.
+fn centre(u: &Ui, id: NodeId) -> Pos2 {
+    let b = u.app.session.doc().unwrap().world_bounds(id).unwrap();
+    u.app.to_screen((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5)
+}
+fn shift_click(u: &mut Ui, p: Pos2) {
+    let m = Modifiers::SHIFT;
+    u.frame_with(vec![Event::PointerMoved(p)], m);
+    u.frame_with(vec![Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: m }], m);
+    u.frame_with(vec![Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: m }], m);
+    u.frame(vec![]);
+}
+
+#[test]
+fn shift_marked_rings_drag_together_along_a_row_and_a_column_as_one_undo_step() {
+    for vertical in [false, true] {
+        let (mut u, ids) = line(vertical);
+        let at = |u: &Ui, id| if vertical { xy(u, id).1 } else { xy(u, id).0 };
+        let before = u.app.session.doc().unwrap().clone();
+        let history = u.app.session.undo_depth().0;
+        let (first, second, last) = (centre(&u, ids[0]), centre(&u, ids[1]), centre(&u, ids[2]));
+        shift_click(&mut u, first);
+        shift_click(&mut u, second);
+        assert_eq!(u.app.session.selection(), ids, "marking keeps the selection");
+        assert_eq!(u.app.session.doc().unwrap(), &before, "marking edits nothing");
+        // Drag the first marked ring onto the last slot: both marked layers go, in their order.
+        drag(&mut u, first, last - first, false);
+        assert!(at(&u, ids[2]) < at(&u, ids[0]) && at(&u, ids[0]) < at(&u, ids[1]), "previewed while dragging");
+        u.button(last, false);
+        u.frame(vec![]);
+        let step = if vertical { 90. } else { 80. };
+        assert_eq!([at(&u, ids[2]), at(&u, ids[0]), at(&u, ids[1])], [100., 100. + step, 100. + 2. * step], "gaps kept");
+        assert_eq!(u.app.session.selection(), ids);
+        assert_eq!(u.app.session.undo_depth().0, history + 1);
+        u.app.run("edit.undo", json!({}));
+        assert_eq!(u.app.session.doc().unwrap(), &before);
+    }
+}
+
+#[test]
+fn escape_cancels_a_marked_block_drag_and_shift_click_unmarks() {
+    let (mut u, ids) = line(false);
+    let before = u.app.session.doc().unwrap().clone();
+    let history = u.app.session.undo_depth().0;
+    let (first, second, last) = (centre(&u, ids[0]), centre(&u, ids[1]), centre(&u, ids[2]));
+    shift_click(&mut u, first);
+    shift_click(&mut u, second);
+    // Dragged by the second marked ring, the block still moves whole and in its order.
+    drag(&mut u, second, last - second, false);
+    assert!(xy(&u, ids[2]).0 < xy(&u, ids[0]).0 && xy(&u, ids[0]).0 < xy(&u, ids[1]).0);
+    key(&mut u, Key::Escape);
+    u.button(first, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+    assert_eq!(u.app.session.undo_depth().0, history);
+    assert!(u.app.session.ds().unwrap().interaction.is_none());
+    // Unmark the second: a drag of the first now moves it alone, as before marking.
+    shift_click(&mut u, second);
+    drag(&mut u, first, last - first, true);
+    assert_eq!([xy(&u, ids[1]).0, xy(&u, ids[2]).0, xy(&u, ids[0]).0], [100., 180., 260.]);
+}
+
+#[test]
+fn unmarked_rings_and_swapping_still_move_one_layer() {
+    for swap in [false, true] {
+        let (mut u, ids) = line(false);
+        let (first, second, last) = (centre(&u, ids[0]), centre(&u, ids[1]), centre(&u, ids[2]));
+        shift_click(&mut u, first);
+        shift_click(&mut u, second);
+        if swap {
+            // Cmd/Ctrl swaps the dragged marked layer with the target only.
+            let m = Modifiers::COMMAND;
+            u.frame_with(vec![Event::PointerMoved(first)], m);
+            u.frame_with(vec![Event::PointerButton { pos: first, button: egui::PointerButton::Primary, pressed: true, modifiers: m }], m);
+            u.frame_with(vec![Event::PointerMoved(last)], m);
+            u.frame_with(vec![Event::PointerButton { pos: last, button: egui::PointerButton::Primary, pressed: false, modifiers: m }], m);
+            u.frame(vec![]);
+            assert_eq!([xy(&u, ids[2]).0, xy(&u, ids[1]).0, xy(&u, ids[0]).0], [100., 180., 260.]);
+        } else {
+            // The unmarked ring drags its own layer, leaving the marked ones to close up.
+            drag(&mut u, last, first - last, true);
+            assert_eq!([xy(&u, ids[2]).0, xy(&u, ids[0]).0, xy(&u, ids[1]).0], [100., 180., 260.]);
+        }
+        assert_eq!(u.app.session.selection(), ids);
+    }
+}
+
+#[test]
+fn marks_lapse_when_the_selection_or_document_changes_and_do_not_come_back() {
+    for leave in ["selection", "document"] {
+        let (mut u, ids) = line(false);
+        let (first, second, last) = (centre(&u, ids[0]), centre(&u, ids[1]), centre(&u, ids[2]));
+        shift_click(&mut u, first);
+        shift_click(&mut u, second);
+        if leave == "selection" {
+            u.app.session.execute("select.set", &json!({"ids":[ids[2]]})).unwrap();
+            u.frame(vec![]);
+            u.app.session.execute("select.set", &json!({"ids":ids})).unwrap();
+        } else {
+            u.app.run("file.new", json!({}));
+            u.frame(vec![]);
+            u.app.session.active = 0;
+        }
+        u.frame(vec![]);
+        assert_eq!(u.app.session.selection(), ids);
+        // Back on the same selection, the first ring drags its layer alone.
+        drag(&mut u, first, last - first, true);
+        assert_eq!([xy(&u, ids[1]).0, xy(&u, ids[2]).0, xy(&u, ids[0]).0], [100., 180., 260.], "after leaving the {leave}");
+    }
 }

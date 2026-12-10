@@ -68,6 +68,19 @@ fn bar(u: &Ui) -> Option<Rect> {
     bar_shown(&u.ctx).then(|| u.ctx.memory(|m| m.area_rect(egui::Id::unique("board_bar")))).flatten()
 }
 
+/// The control in the pill at the board's top right whose name starts with `name` (the toolbar
+/// at the bottom has a Design panel button too). AccessKit must be on.
+fn top_pill_control(u: &mut Ui, name: &str) -> Rect {
+    let top = f64::from(u.app.canvas.rect.min.y + 60.0);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let (_, b) = nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        .find(|(label, b)| label.starts_with(name) && b.y1 < top)
+        .unwrap_or_else(|| panic!("no {name:?} in the top-right pill"));
+    Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
 #[test]
 fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let mut u = board();
@@ -80,7 +93,8 @@ fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let star = BoardShape::ALL.iter().position(|b| *b == BoardShape::Star).unwrap();
     pick_option(&mut u, 3, star, BoardShape::ALL.len());
     assert_eq!(u.app.session.tool.board.shape, BoardShape::Star);
-    pick_option(&mut u, 7, 1, Stamp::ALL.len());
+    let stamps = Stamp::ALL.len() + figcraft_doc::Sticker::ALL.len();
+    pick_option(&mut u, 7, 1, stamps);
     assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.stamp), (ToolId::Stamp, Stamp::Heart));
     // The connector's button picks it; the ink group's flyout lists the marker's siblings.
     let connector = pos2(group_x(&u, 4) + 16.0, pill(&u).center().y);
@@ -89,6 +103,36 @@ fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let ink_caret = pos2(group_x(&u, 1) + 42.0, pill(&u).center().y);
     click(&mut u, ink_caret);
     assert_eq!(u.app.ui.tool_flyout, Some("ink"));
+}
+
+/// The Stamp flyout offers the stickers after the stamps, each named for screen readers; one
+/// picked, a click on the board places it there, stuck to the sticky under it.
+#[test]
+fn the_stamp_flyout_picks_a_sticker_that_a_click_places() {
+    use figcraft_doc::Sticker;
+    let mut u = board();
+    let sticky = id(&u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap());
+    u.ctx.enable_accesskit();
+    let of = Stamp::ALL.len() + Sticker::ALL.len();
+    let rocket = Stamp::ALL.len() + Sticker::ALL.iter().position(|k| *k == Sticker::Rocket).unwrap();
+    pick_option(&mut u, 7, rocket, of);
+    assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.sticker), (ToolId::Stamp, Some(Sticker::Rocket)));
+    // Opened again, it lists every sticker by name, the picked one on.
+    let caret = pos2(group_x(&u, 7) + 42.0, pill(&u).center().y);
+    click(&mut u, caret);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    for k in Sticker::ALL {
+        assert!(nodes.iter().any(|(_, n)| n.label() == Some(k.label())), "{} in the flyout", k.label());
+    }
+    u.app.ui.tool_flyout = None;
+    u.frame(vec![]);
+    let at = u.app.to_screen(100.0, 100.0);
+    click(&mut u, at);
+    let doc = u.app.session.doc().unwrap();
+    let placed = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticker { .. }))).expect("a sticker placed");
+    assert!(matches!(placed.board, Some(BoardItem::Sticker { sticker: Sticker::Rocket, on: Some(o), .. }) if o == sticky));
+    let c = doc.world_bounds(placed.id).unwrap().center();
+    assert!((c.x - 100.0).abs() < 1.0 && (c.y - 100.0).abs() < 1.0, "at the click: {c:?}");
 }
 
 #[test]
@@ -110,6 +154,69 @@ fn a_boards_design_panel_opens_when_asked_for_and_prototyping_is_not_offered() {
     u.app.run("view.design", json!({}));
     u.frame(vec![]);
     assert!(u.app.ui.board_panel, "view.design on a design file doesn't toggle the board's panel");
+}
+
+/// In a narrow window the top-right pill's Design panel button opens the panel the way a narrow
+/// window shows it, in place of the canvas.
+#[test]
+fn a_narrow_windows_board_opens_its_panel_from_the_top_right_pill() {
+    let mut u = board();
+    u.screen = egui::vec2(600.0, 900.0);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    assert!(u.app.ui.narrow && u.app.ui.right_panel_rect.is_none(), "a narrow window, no panel");
+    let design = top_pill_control(&mut u, "Design panel").center();
+    click(&mut u, design);
+    assert!(u.app.ui.right_panel_rect.is_some(), "the Design panel opens");
+}
+
+/// With the interface minimized and nothing selected, the top-right pill's Design panel button
+/// opens the panel, whether it was asked for before or not.
+#[test]
+fn a_minimized_boards_top_right_pill_opens_its_panel() {
+    for asked in [false, true] {
+        let mut u = board();
+        u.ctx.enable_accesskit();
+        u.app.ui.board_panel = asked;
+        u.app.run("view.minimize", json!({"on": true}));
+        u.frame(vec![]);
+        assert!(u.app.ui.right_panel_rect.is_none(), "asked for {asked}: minimized, no panel");
+        let design = top_pill_control(&mut u, "Design panel").center();
+        click(&mut u, design);
+        assert!(u.app.ui.right_panel_rect.is_some(), "asked for {asked}: the Design panel opens");
+    }
+}
+
+#[test]
+fn a_board_offers_share_in_its_top_right_pill_while_its_panel_is_hidden() {
+    let mut u = board();
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let shares = |shapes: &[egui::Shape]| crate::live_tests::texts(shapes).iter().filter(|(t, ..)| t == "Share").count();
+    assert_eq!(shares(&shapes), 1, "Share shows once, without the panel");
+    let at = text_center(&shapes, "Share");
+    assert!(at.y < 80.0 && at.x > u.app.canvas.rect.center().x, "it sits at the board's top right ({at:?})");
+    click(&mut u, at);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Share this file"), "its popover opens");
+    // With the panel shown, Share is the panel's, once.
+    u.app.run("view.design", json!({}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert_eq!(shares(&shapes), 1, "the panel's Share only");
+    assert!(text_center(&shapes, "Share").x > u.app.canvas.rect.max.x, "in the panel, beside the canvas");
+    // Minimized with nothing selected, the interface hides the panel again: Share is the pill's.
+    u.app.run("view.minimize", json!({"on": true}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(u.app.ui.right_panel_rect.is_none(), "minimized: no panel");
+    assert_eq!(shares(&shapes), 1, "Share shows in the pill again");
+    assert!(text_center(&shapes, "Share").x < u.app.canvas.rect.max.x, "on the canvas");
+    // Hidden (the panel still asked for), the interface shows nothing of it, in the pill neither.
+    u.app.run("view.minimize", json!({"on": false}));
+    u.app.run("view.toggleUi", json!({"on": true}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert_eq!(shares(&shapes), 0, "hidden: no Share");
 }
 
 #[test]
@@ -142,7 +249,7 @@ fn the_selection_bar_recolours_reshapes_and_restyles() {
     }
     let cell = nodes.iter().find(|(_, n)| n.label() == Some("Ellipse")).and_then(|(_, n)| n.bounds()).unwrap();
     click(&mut u, pos2(((cell.x0 + cell.x1) / 2.0) as f32, ((cell.y0 + cell.y1) / 2.0) as f32));
-    assert_eq!(u.app.session.doc().unwrap().node(shape).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Ellipse }));
+    assert_eq!(outline_of(&u.app.session.doc().unwrap().node(shape).unwrap().board), Some(BoardShape::Ellipse));
 }
 
 #[test]
@@ -185,6 +292,21 @@ fn a_board_you_only_view_offers_no_bar() {
     h.frames(2);
     assert!(h.app.session.active_read_only().is_some());
     assert!(!bar_shown(&h.ctx), "view only: nothing to edit");
+}
+
+/// With an agent at work and no one else in the session, the top-right pill makes room for the
+/// agent's avatar: the people menu's chevron ends before the Design panel's button.
+#[test]
+fn the_top_right_pill_makes_room_for_an_agent_at_work() {
+    let mut u = board();
+    u.app.session.execute_as(Some("Helper"), "board.sticky", &json!({"x": 0, "y": 0})).unwrap();
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let agent = top_pill_control(&mut u, "Helper (agent)");
+    let chevron = top_pill_control(&mut u, "People in this file");
+    let design = top_pill_control(&mut u, "Design panel");
+    assert!(agent.max.x <= chevron.min.x, "the agent's avatar, then the chevron ({agent:?}, {chevron:?})");
+    assert!(chevron.max.x <= design.min.x, "the chevron ends before the Design panel's button ({chevron:?}, {design:?})");
 }
 
 #[test]
@@ -233,7 +355,7 @@ fn the_next_shape_from_the_keyboard_comes_connected_and_goes_on_typing() {
     let doc = u.app.session.doc().unwrap();
     let te = u.app.session.ds().unwrap().text_edit.clone().expect("typing in the new shape");
     let b = figcraft_engine::board::owner_of_text(doc, te.id).unwrap();
-    assert!(matches!(doc.node(b).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Diamond })));
+    assert!(matches!(doc.node(b).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Diamond, .. })));
     let joined = doc.nodes().any(|n| {
         matches!(&n.board, Some(BoardItem::Connector(k)) if k.from == figcraft_doc::End::Node { node: a, side: figcraft_doc::Side::Right, at: None }
             && k.to == figcraft_doc::End::Node { node: b, side: figcraft_doc::Side::Left, at: None })
@@ -538,7 +660,7 @@ fn parent(u: &Ui, n: NodeId) -> Option<NodeId> {
 }
 
 fn mind_nodes(u: &Ui) -> usize {
-    u.app.session.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count()
+    u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count()
 }
 
 fn middle(u: &Ui, n: NodeId) -> f64 {
@@ -579,7 +701,7 @@ fn the_shapes_flyout_ends_in_a_mind_map_that_a_click_places_and_types_in() {
     u.frame(vec![Event::Text("Plan".into())]);
     assert_eq!(text_of_node(&u, root), "Plan");
     let x1 = u.app.session.doc().unwrap().world_bounds(root).unwrap().x1;
-    for n in u.app.session.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode) && n.id != root) {
+    for n in u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. })) && n.id != root) {
         let k = u.app.session.doc().unwrap().world_bounds(n.id).unwrap();
         assert!((k.x0 - (x1 + 88.0)).abs() < 1e-6, "the map followed the typing");
     }
@@ -809,4 +931,12 @@ fn a_selected_code_block_has_a_language_menu() {
     // Undo puts the language back.
     u.app.run("edit.undo", json!({}));
     assert_eq!(code_language(&u, block), Some(figcraft_doc::CodeLanguage::Typescript));
+}
+
+/// The outline of a board shape item, whatever else it keeps (`fit`).
+fn outline_of(b: &Option<BoardItem>) -> Option<BoardShape> {
+    match b {
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
+        _ => None,
+    }
 }

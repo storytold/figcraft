@@ -2,8 +2,10 @@
 //! memory cap, and sees the outside world only through the host functions below. There is no WASI:
 //! no file system, network, clock or randomness.
 //!
-//! # ABI (version 10; version 1 is the first seven imports, version 2 adds panels and settings,
-//! version 3 widgets, version 4 `save_file`, version 9 `http_request`, version 10 `widget_timer`)
+//! # ABI (version 13; version 1 is the first seven imports, version 2 adds panels and settings,
+//! version 3 widgets, version 4 `save_file`, version 9 `http_request`; versions 10–12 add no
+//! import: panel images that call the plugin back, team libraries, requests that send data;
+//! version 13 `widget_timer`)
 //!
 //! The module exports its `memory` and `figcraft_run(input_len: i32) -> i32`. Host functions are
 //! imported from the module `figcraft`; strings are UTF-8 `(ptr, len)` pairs in the plugin's memory.
@@ -24,7 +26,7 @@
 //! | `setting_delete` | `(key_ptr, key_len)` | Forgets a setting. |
 //! | `widget_render` | `(ptr, len) -> i32` | Draws the widget being called back: a [`WidgetRender`] as JSON. 1: invalid, the reply says why. |
 //! | `save_file` | `(name_ptr, name_len, mime_ptr, mime_len, data_ptr, data_len) -> i32` | Offers a file to save (needs `permissions.saveFile`). The host asks the user where it goes; the plugin never gets a path. 0: accepted, 1: refused, the reply says why. |
-//! | `http_request` | `(ptr, len) -> i32` | Reads a web address the manifest allows (`permissions.network`): `{"url", "method"}` as JSON. 0: the reply holds the response JSON; 1: refused or failed, the reply says why. |
+//! | `http_request` | `(ptr, len) -> i32` | Requests a web address the manifest allows (`permissions.network`): `{"url", "method"}` as JSON, and from API 12 `headers` (`{name: value}`) and `body` (text) or `bodyBase64`. 0: the reply holds the response JSON; 1: refused or failed, the reply says why. |
 //! | `widget_timer` | `(ptr, len) -> i32` | Asks for the widget being called back to be called back again later: a [`WidgetTimer`] as JSON. 1: invalid or too many, the reply says why. |
 //!
 //! When `figcraft_run` starts, the reply holds the input JSON (`input_len` bytes):

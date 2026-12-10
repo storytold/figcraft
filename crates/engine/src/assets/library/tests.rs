@@ -437,6 +437,17 @@ fn going_to_a_library_main_opens_the_library_file() {
     assert_eq!((ds.view.vw, ds.view.vh), (900.0, 500.0), "the canvas it opens on is the one shown, so the fit stands");
     let shown = ds.doc.world_bounds(k.card).unwrap().center();
     assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y));
+    // Return to instance brings the file the instance is in back to the front, on the instance,
+    // fitted to the canvas as it is now (the window was resized while the library was shown).
+    s.ds_mut().unwrap().view.vw = 1300.0;
+    s.ds_mut().unwrap().view.vh = 760.0;
+    let r = ex(&mut s, "component.returnToInstance", json!({}));
+    assert_eq!((id_of(&r["id"]), r["index"].as_u64(), s.active), (Some(card), Some(0), 0), "{r}");
+    let ds = s.ds().unwrap();
+    assert_eq!(ds.selection, vec![card]);
+    assert_eq!((ds.view.vw, ds.view.vh), (1300.0, 760.0), "the canvas it returns on is the one shown");
+    let shown = ds.doc.world_bounds(card).unwrap().center();
+    assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y));
 
     for (layer, main) in [(nested_button, k.button), (chip, chips[1])] {
         let r = go_to_main(&mut s, layer);
@@ -855,4 +866,26 @@ fn a_refusal_names_a_renamed_asset_by_its_current_name() {
     assert!(e.contains(&format!("\"{style}\" ({})", k.button.0)), "{e}");
     let r = ex(&mut s, "library.publish", json!({"include": [k.card, style], "exclude": [k.button.0]}));
     assert_eq!((r["components"].as_u64(), r["styles"].as_u64()), (Some(1), Some(1)), "{r}");
+}
+
+#[test]
+fn a_code_shader_in_an_effect_style_carries_through_a_library() {
+    let d = dir("shader-style");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    let r = idv(&ex(&mut lib, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    let shader = json!({"type": "shader", "pattern": "code", "source": "fract(x + speed * time)", "params": [{"name": "speed", "value": 2}]});
+    ex(&mut lib, "effect.add", json!({"ids": [r], "effect": shader}));
+    ex(&mut lib, "style.create", json!({"type": "effect", "name": "Moving", "from": r.0}));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Moving", "ids": [r]}));
+    let applied = node(&s, r).effects;
+    let Some(figcraft_doc::EffectKind::Shader(sh)) = applied.first().map(|e| &e.kind) else { panic!("no shader: {applied:?}") };
+    assert_eq!((sh.source.as_str(), sh.params.len()), ("fract(x + speed * time)", 1));
+    assert!(matches!(sh.code(), Some(Ok(p)) if p.reads(figcraft_doc::ShaderInput::Time)), "it still plays");
+    let _ = std::fs::remove_dir_all(&d);
 }

@@ -19,7 +19,8 @@
 //! ```
 //!
 //! A plugin can also show a panel ([`show_ui`]): FigCraft draws its controls and calls the plugin
-//! again for each button press or changed value, with [`Input::event`] set. The module stays
+//! again for each button press or changed value, with [`Input::event`] set; with API 10 an image
+//! control with a `name` is pressed like a button (a click, or Enter or Space). The module stays
 //! loaded while the panel is open, so statics keep their values between those calls. Settings
 //! ([`setting`], [`set_setting`]) last from one run to the next.
 //!
@@ -33,7 +34,7 @@
 //! back with [`Widget::menu`] and, for a toggle or a colour, [`Widget::value`]). With API 5 a
 //! widget's callback can [`show_ui`]: the panel's callbacks then come with both [`Input::event`] and
 //! [`Input::widget`] (its state; no target, field or menu), and [`render_widget`] redraws it.
-//! With API 10 a widget's callback can ask to be called back once more after a delay
+//! With API 13 a widget's callback can ask to be called back once more after a delay
 //! ([`widget_timer`]); that call back comes with [`Widget::timer`] set.
 //!
 //! The SDK is `no_std` (it needs `alloc`); outside WebAssembly every host call fails, so a plugin's
@@ -87,16 +88,16 @@ pub struct Widget {
     /// API 4: the field's new text, a toggle's new state (`true`/`false`) or the colour chosen
     /// (null for a click or an action).
     pub value: Value,
-    /// API 10: the timer that came due (see [`widget_timer`]).
+    /// API 13: the timer that came due (see [`widget_timer`]).
     pub timer: Option<String>,
 }
 
-/// A button pressed or a value changed in the plugin's panel.
+/// A button pressed, a value changed or (API 10) a named image clicked in the plugin's panel.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
     /// The control's name.
     pub control: String,
-    /// A field's new value (null for a button).
+    /// A field's new value (null for a button or an image).
     pub value: Value,
     /// Every field's value, by name.
     pub values: Value,
@@ -180,7 +181,8 @@ pub fn notify(message: &str) {
 }
 
 /// Show the plugin's panel, or replace the one showing: `{"title", "controls": [...]}` (see
-/// `docs/plugins.md`). An invalid panel is an error.
+/// `docs/plugins.md`). An invalid panel is an error. With `"api": 10` in the manifest, an image
+/// control with a `name` calls the plugin back with that name as [`Event::control`] when clicked.
 pub fn show_ui(panel: &Value) -> Result<()> {
     let spec = serde_json::to_string(panel).map_err(|e| e.to_string())?;
     if host::ui_show(spec.as_bytes()) == 0 { Ok(()) } else { Err(String::from_utf8_lossy(&host::reply()).into_owned()) }
@@ -203,7 +205,7 @@ pub fn render_widget(widget: &Value) -> Result<()> {
 /// now (100 ms to a day), with [`Widget::timer`] set to `name`. A pending timer of the same name
 /// is replaced; a widget has at most 8 pending. It waits while the file is read-only and, unless
 /// `while_presenting`, while a prototype is presented, and ends with the widget, its file or the
-/// plugin. Needs `"api": 10`; a refusal (a bad name or delay, too many timers) is an error.
+/// plugin. Needs `"api": 13`; a refusal (a bad name or delay, too many timers) is an error.
 pub fn widget_timer(name: &str, after_ms: f64, while_presenting: bool) -> Result<()> {
     let spec = serde_json::to_string(&json!({"name": name, "afterMs": after_ms, "whilePresenting": while_presenting})).map_err(|e| e.to_string())?;
     if host::widget_timer(spec.as_bytes()) == 0 { Ok(()) } else { Err(String::from_utf8_lossy(&host::reply()).into_owned()) }
@@ -422,6 +424,11 @@ mod tests {
             .event
             .unwrap_or_default();
         assert_eq!((e.control.as_str(), &e.value, &e.values), ("go", &Value::Null, &json!({"n": 2})));
+        let clicked = Input::parse(r#"{"api":10,"command":"panel","event":{"control":"logo","value":null},"values":{}}"#)
+            .unwrap_or_default()
+            .event
+            .unwrap_or_default();
+        assert_eq!((clicked.control.as_str(), &clicked.value), ("logo", &Value::Null), "a named image clicked");
         assert!(show_ui(&json!({})).is_err() && setting("k").is_none() && set_setting("k", &json!(1)).is_err());
         assert!(render_widget(&json!({})).is_err() && i.widget.is_none());
         assert!(save_file("a.txt", "text/plain", b"x").is_err());

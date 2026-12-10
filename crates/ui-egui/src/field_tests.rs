@@ -368,6 +368,322 @@ fn moving_up_or_down_while_scrubbing_changes_the_speed_and_says_so() {
     assert_eq!(geom(&u, a).0 - x0, 20.0, "ten points before and ten after the pointer was gone, at 2x both");
 }
 
+/// One frame of `events` on a window that fills its screen (1440 x 900), as the desktop reports it.
+fn screen_frame(u: &mut Ui, events: Vec<Event>) -> egui::FullOutput {
+    screen_frame_at(u, Pos2::ZERO, events)
+}
+
+/// One frame of `events` on a window whose inside begins at `origin` (screen points), on the
+/// screens of `u.app.monitors` (the window's own screen when none is set).
+fn screen_frame_at(u: &mut Ui, origin: Pos2, mut events: Vec<Event>) -> egui::FullOutput {
+    if u.app.monitors.is_empty() {
+        u.app.monitors = vec![[0.0, 0.0, u.screen.x, u.screen.y]];
+    }
+    events.insert(0, Event::ModifiersChanged(Modifiers::NONE));
+    let mut raw = egui::RawInput { events, ..Default::default() };
+    let info = egui::ViewportInfo { inner_rect: Some(egui::Rect::from_min_size(origin, u.screen)), ..Default::default() };
+    raw.viewports.insert(egui::ViewportId::ROOT, info);
+    u.frame_raw(raw)
+}
+
+/// Where a frame asked the pointer to be moved to, if it did.
+fn moved_pointer(out: &egui::FullOutput) -> Option<Pos2> {
+    out.viewport_output.get(&egui::ViewportId::ROOT)?.commands.iter().find_map(|c| match c {
+        egui::ViewportCommand::CursorPosition(p) => Some(*p),
+        _ => None,
+    })
+}
+
+/// The pointer wraps to the other side of the screen at an edge it moves towards, on the screen
+/// it is on (screens of different sizes side by side), and a jump is taken out of the hand's move
+/// once the pointer is nearer where it was sent than where it was, on each axis on its own.
+#[test]
+fn a_scrubbed_pointer_wraps_at_the_screen_edge_it_moves_towards() {
+    use crate::widgets::{Jump, WRAP_WAIT, land, screen_of, wrap_target};
+    use egui::{Rect, Vec2, vec2};
+    let screen = Rect::from_min_max(pos2(-40.0, 0.0), pos2(1400.0, 900.0));
+    for (at, dir, want) in [
+        (pos2(1399.0, 300.0), vec2(5.0, 0.0), Some(pos2(-34.0, 300.0))),
+        (pos2(-39.0, 300.0), vec2(-5.0, 0.0), Some(pos2(1394.0, 300.0))),
+        (pos2(-39.0, 300.0), vec2(5.0, 0.0), None),
+        (pos2(700.0, 899.0), vec2(0.0, 3.0), Some(pos2(700.0, 6.0))),
+        (pos2(700.0, 1.0), vec2(2.0, -3.0), Some(pos2(700.0, 894.0))),
+        (pos2(700.0, 300.0), vec2(5.0, 5.0), None),
+        (pos2(700.0, 300.0), vec2(0.0, 0.0), None),
+    ] {
+        assert_eq!(wrap_target(screen, at, dir), want, "at {at:?} moving {dir:?}");
+    }
+    // A 1920 x 1080 screen with a 2560 x 1440 one to its right (at 1920, not 2560) and a
+    // 1280 x 1024 one above, offset: the window (inside at 2000, 100) sees each where it is.
+    let screens = [
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)),
+        Rect::from_min_size(pos2(1920.0, 0.0), vec2(2560.0, 1440.0)),
+        Rect::from_min_size(pos2(300.0, -1024.0), vec2(1280.0, 1024.0)),
+    ];
+    let inner = Rect::from_min_size(pos2(2000.0, 100.0), vec2(1440.0, 900.0));
+    let window = |r: Rect| Some(r.translate(-inner.min.to_vec2()));
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(10.0, 10.0)), window(screens[1]));
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(-100.0, 10.0)), window(screens[0]), "the part of the window on the left screen");
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(-1500.0, -150.0)), window(screens[2]));
+    assert_eq!(screen_of(&screens, 1.0, inner, pos2(-2500.0, 2000.0)), window(screens[1]), "on none: the window's own");
+    assert_eq!(screen_of(&[], 1.0, inner, pos2(10.0, 10.0)), None, "no screens known: no wrap");
+    let at_right = pos2(4479.0, 300.0) - inner.min.to_vec2();
+    assert_eq!(wrap_target(window(screens[1]).unwrap(), at_right, vec2(5.0, 0.0)), Some(pos2(1926.0 - 2000.0, 200.0)));
+    // Screens of different scales (pixels): a 1x 1920 x 1080 one and a 2x 3840 x 2160 one to its
+    // right. A window on the second, at 2 pixels a point, its inside at (1000, 50) points, sees
+    // that screen from 960 to 2880 points across, 1080 down.
+    let px = [Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Rect::from_min_size(pos2(1920.0, 0.0), vec2(3840.0, 2160.0))];
+    let inner2 = Rect::from_min_size(pos2(1000.0, 50.0), vec2(1440.0, 900.0));
+    let on2 = Rect::from_min_max(pos2(-40.0, -50.0), pos2(1880.0, 1030.0));
+    assert_eq!(screen_of(&px, 2.0, inner2, pos2(100.0, 100.0)), Some(on2));
+    assert_eq!(wrap_target(on2, pos2(1879.0, 100.0), vec2(5.0, 0.0)), Some(pos2(-34.0, 100.0)), "the screen's own left edge");
+    assert_eq!(screen_of(&px, 0.0, inner2, pos2(100.0, 100.0)), None);
+    // (the pointer now, its move, the time) → (the hand's move, the jump landed, still to land)
+    let jump = Jump { from: pos2(1438.0, 300.0), to: pos2(6.0, 300.0), asked: 1.0, gone: false };
+    let gone = Jump { gone: true, ..jump };
+    let none = Vec2::ZERO;
+    for (jump, at, delta, now, want) in [
+        (jump, Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.02, (vec2(10.0, 0.0), vec2(-1432.0, 0.0), None)),
+        // An ordinary move, even a quick one, isn't the jump.
+        (jump, Some(pos2(1430.0, 300.0)), vec2(-8.0, 0.0), 1.02, (vec2(-8.0, 0.0), none, Some(jump))),
+        (jump, Some(pos2(938.0, 300.0)), vec2(-500.0, 0.0), 1.02, (vec2(-500.0, 0.0), none, Some(jump))),
+        // Nor is one past the middle, after a jump that never happened, nor no move there.
+        (jump, Some(pos2(700.0, 300.0)), vec2(-40.0, 0.0), 1.2, (vec2(-40.0, 0.0), none, Some(jump))),
+        (jump, Some(pos2(700.0, 300.0)), vec2(0.0, 3.0), 1.2, (vec2(0.0, 3.0), none, Some(jump))),
+        // Out of the window: still waiting; back in where it was sent (egui sees no continuous move): landed.
+        (jump, None, none, 1.02, (none, none, Some(gone))),
+        (gone, Some(pos2(16.0, 300.0)), none, 1.02, (none, vec2(-1432.0, 0.0), None)),
+        (gone, Some(pos2(1430.0, 300.0)), none, 1.02, (none, none, Some(jump))),
+        // A jump that never happened, the pointer out of the window and back in on the side it
+        // was sent to but not where: no landing (a hand's own way back), and from then on only a
+        // move with the jump in it lands it.
+        (gone, Some(pos2(600.0, 300.0)), none, 1.2, (none, none, Some(jump))),
+        (gone, Some(pos2(30.0, 300.0)), none, 1.2, (none, none, Some(jump))),
+        (gone, Some(pos2(6.0, 500.0)), none, 1.2, (none, none, Some(jump))),
+        // Not landed in time: given up, and a move that would have landed it is the hand's.
+        (jump, Some(pos2(1438.0, 302.0)), vec2(0.0, 2.0), 1.0 + WRAP_WAIT, (vec2(0.0, 2.0), none, None)),
+        (jump, Some(pos2(16.0, 300.0)), vec2(-1422.0, 0.0), 1.0 + WRAP_WAIT, (vec2(-1422.0, 0.0), none, None)),
+    ] {
+        assert_eq!(land(Some(jump), at, delta, now), want, "{jump:?}: at {at:?} moved {delta:?} at {now}");
+    }
+    // Up from the bottom edge, never happened; out and back in high on the screen: not the jump,
+    // so no height is taken for it (the speed stays by where the pointer really is).
+    let up = Jump { from: pos2(700.0, 898.0), to: pos2(700.0, 6.0), asked: 1.0, gone: true };
+    let back_in = Jump { gone: false, ..up };
+    assert_eq!(land(Some(up), Some(pos2(700.0, 200.0)), none, 1.2), (none, none, Some(back_in)));
+    // Then the hand moves up to where it was sent: its own move, no landing, no height for it.
+    let (mut at, mut jump) = (pos2(700.0, 200.0), Some(back_in));
+    for k in 1..=24 {
+        let step = vec2(0.0, -8.0);
+        at += step;
+        let (hand, landed, still) = land(jump, Some(at), step, 1.2 + 0.01 * f64::from(k));
+        assert_eq!((hand, landed), (step, none), "the hand's move at {at:?}");
+        jump = still;
+    }
+    assert!(at.distance(up.to) <= crate::widgets::WRAP_NEAR, "ended up next to where it was sent ({at:?})");
+    assert_eq!(land(Some(up), Some(pos2(704.0, 12.0)), none, 1.2), (none, vec2(0.0, -892.0), None), "back where it was sent");
+    let corner = Jump { from: pos2(1438.0, 898.0), to: pos2(6.0, 6.0), asked: 1.0, gone: false };
+    let half = Jump { from: pos2(6.0, 898.0), ..corner };
+    assert_eq!(land(Some(corner), Some(pos2(9.0, 897.0)), vec2(-1429.0, -1.0), 1.02), (vec2(3.0, -1.0), vec2(-1432.0, 0.0), Some(half)));
+    assert_eq!(land(None, Some(pos2(3.0, 2.0)), vec2(3.0, 2.0), 1.0), (vec2(3.0, 2.0), none, None));
+}
+
+/// The screens the app gives (in the main window's points) are kept in pixels, by the main
+/// window's scale; another window's frame doesn't set them with its own.
+#[test]
+fn the_screens_to_wrap_on_are_kept_in_pixels_by_the_main_windows_scale() {
+    use crate::widgets::{screens, set_screens};
+    use egui::{Rect, vec2};
+    let ctx = egui::Context::default();
+    let frame = |viewport: egui::ViewportId, ppp: f32, list: Vec<[f32; 4]>| {
+        let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
+        raw.viewports.insert(viewport, egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() });
+        ctx.run_ui(raw, |ui| set_screens(ui.ctx(), &list)).textures_delta.clear();
+    };
+    frame(egui::ViewportId::ROOT, 2.0, vec![[0.0, 0.0, 960.0, 540.0], [960.0, 0.0, 1920.0, 1080.0]]);
+    let px = vec![Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Rect::from_min_size(pos2(1920.0, 0.0), vec2(3840.0, 2160.0))];
+    assert_eq!(screens(&ctx), px);
+    frame(egui::ViewportId::from_hash_of("child"), 1.0, vec![[0.0, 0.0, 960.0, 540.0]]);
+    assert_eq!(screens(&ctx), px, "a child window at another scale leaves them");
+    // The main window's scale changes before the screens are looked up again: the list it has is
+    // still in the old scale's points, and keeps the pixels it was measured in.
+    frame(egui::ViewportId::ROOT, 1.0, vec![[0.0, 0.0, 960.0, 540.0], [960.0, 0.0, 1920.0, 1080.0]]);
+    assert_eq!(screens(&ctx), px, "the same list at a new scale: the same pixels");
+    // Looked up again, at the new scale.
+    frame(egui::ViewportId::ROOT, 1.0, vec![[0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 3840.0, 2160.0]]);
+    assert_eq!(screens(&ctx), px, "the new list, measured at 1 pixel a point");
+    frame(egui::ViewportId::ROOT, 1.0, vec![[0.0, 0.0, 1920.0, 1080.0]]);
+    assert_eq!(screens(&ctx), px[..1], "a screen gone");
+}
+
+/// A jump down to up the screen that the platform never makes, then the hand takes the pointer
+/// out of the window and back in high on the screen (not where it was sent): that isn't the jump,
+/// so the scrub's speed goes by where the pointer really is.
+#[test]
+fn a_failed_jump_then_the_pointer_back_in_elsewhere_is_no_jump() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = label(&mut u, "X");
+    let bottom = pos2(from.x, u.screen.y - 1.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, (from.y + bottom.y) / 2.0))]);
+    let to = moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(bottom)])).expect("a wrap at the bottom edge");
+    // Not moved there; out of the window and back in 30 points below where it was sent.
+    screen_frame(&mut u, vec![Event::PointerGone]);
+    let back = pos2(from.x, to.y + 30.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(back)]);
+    let x0 = geom(&u, a).0;
+    for k in 1..=4 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(back.x + 10.0 * k as f32, back.y))]);
+    }
+    let end = pos2(back.x + 40.0, back.y);
+    screen_frame(&mut u, vec![press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    let (speed, _) = crate::widgets::scrub_speed(f64::from(from.y - back.y));
+    assert_eq!(geom(&u, a).0 - x0, (20.0 * speed).round(), "40 points at the speed of where the pointer is");
+}
+
+/// The same failed jump up from the bottom edge, the pointer back in away from where it was sent,
+/// then moved by the hand right up to there: still no jump, so no height is taken for it.
+#[test]
+fn a_failed_jump_isnt_landed_by_the_hand_moving_to_its_target_after_coming_back() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = label(&mut u, "X");
+    let bottom = pos2(from.x, u.screen.y - 1.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, (from.y + bottom.y) / 2.0))]);
+    let to = moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(bottom)])).expect("a wrap at the bottom edge");
+    screen_frame(&mut u, vec![Event::PointerGone]);
+    let mut at = pos2(from.x, to.y + 60.0);
+    screen_frame(&mut u, vec![Event::PointerMoved(at)]);
+    while at.y > to.y + 4.0 {
+        at.y = (at.y - 8.0).max(to.y + 4.0);
+        screen_frame(&mut u, vec![Event::PointerMoved(at)]);
+    }
+    let x0 = geom(&u, a).0;
+    for k in 1..=4 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(at.x + 10.0 * k as f32, at.y))]);
+    }
+    let end = pos2(at.x + 40.0, at.y);
+    screen_frame(&mut u, vec![press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    let (speed, _) = crate::widgets::scrub_speed(f64::from(from.y - at.y));
+    assert_ne!(speed, 0.25, "not the speed of a pointer wrapped from far below");
+    assert_eq!(geom(&u, a).0 - x0, (20.0 * speed).round(), "40 points at the speed of where the pointer is");
+}
+
+/// On a 2560-point screen to the right of a 1920-point one, a window at its right edge wraps the
+/// scrubbed pointer at that screen's own edges.
+#[test]
+fn a_scrub_wraps_on_the_screen_the_window_is_on() {
+    let (mut u, _, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.app.monitors = vec![[0.0, 0.0, 1920.0, 1080.0], [1920.0, 0.0, 2560.0, 1440.0]];
+    let origin = pos2(1920.0 + 2560.0 - u.screen.x, 0.0);
+    let from = label(&mut u, "X");
+    screen_frame_at(&mut u, origin, vec![Event::PointerMoved(from), press(true, from)]);
+    let edge = u.screen.x - 1.0;
+    let mut out = None;
+    for x in [from.x + 20.0, edge] {
+        out = Some(screen_frame_at(&mut u, origin, vec![Event::PointerMoved(pos2(x, from.y))]));
+    }
+    assert_eq!(moved_pointer(&out.unwrap()), Some(pos2(1920.0 + 6.0 - origin.x, from.y)), "to the left edge of the same screen");
+    screen_frame_at(&mut u, origin, vec![press(false, pos2(edge, from.y))]);
+}
+
+/// A jump the platform never makes is given up after a while: the scrub goes on by the mouse's own
+/// motion meanwhile, takes no move for the jump, and asks again. A pointer that leaves the window
+/// and comes back where it was sent lands the jump without moving the value by it, and the scrub
+/// can wrap again after.
+#[test]
+fn a_jump_that_does_not_land_or_lands_out_of_sight_keeps_the_scrub_going() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = label(&mut u, "X");
+    let edge = pos2(u.screen.x - 1.0, from.y);
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x + 20.0, from.y))]);
+    let to = moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(edge)])).expect("a wrap at the edge");
+    // The pointer stays at the edge: the mouse goes on (raw motion), the value with it.
+    let before = geom(&u, a).0;
+    let mut asked = 0;
+    for _ in 0..40 {
+        let o = screen_frame(&mut u, vec![Event::MouseMoved(egui::vec2(2.0, 0.0)), Event::PointerMoved(edge)]);
+        asked += usize::from(moved_pointer(&o).is_some());
+    }
+    assert_eq!(asked, 1, "asked again once the first jump was given up (40 frames, 2/3 s)");
+    assert_eq!(geom(&u, a).0 - before, 40.0, "80 points of the mouse's own motion");
+    // That jump lands with the pointer out of the window, which it comes back into where it was sent.
+    let before = geom(&u, a).0;
+    screen_frame(&mut u, vec![Event::PointerGone]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x, to.y))]);
+    let moved = geom(&u, a).0 - before;
+    assert!(moved.abs() < 1.0, "the jump doesn't move the value ({moved})");
+    let before = geom(&u, a).0;
+    for k in 1..=2 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x + 10.0 * k as f32, to.y))]);
+    }
+    assert_eq!(geom(&u, a).0 - before, 10.0, "20 points of the hand after it");
+    // And to the edge once more: wraps again.
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(700.0, to.y))]);
+    assert!(moved_pointer(&screen_frame(&mut u, vec![Event::PointerMoved(edge)])).is_some(), "wraps again");
+    screen_frame(&mut u, vec![press(false, edge)]);
+}
+
+/// A long scrub moves the pointer to the opposite edge of the screen when it reaches one, and the
+/// value goes on from where it was, the jump moving it not at all; the speed by height counts from
+/// where the pointer would be had it not wrapped.
+#[test]
+fn a_scrub_past_the_screen_edge_wraps_the_pointer_and_the_value_goes_on() {
+    let (mut u, a, _) = setup();
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let x0 = geom(&u, a).0;
+    let from = label(&mut u, "X");
+    let edge = u.screen.x - 1.0;
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    let mut x = from.x;
+    let mut out = None;
+    while x < edge {
+        x = (x + 20.0).min(edge);
+        let o = screen_frame(&mut u, vec![Event::PointerMoved(pos2(x, from.y))]);
+        assert!(x == edge || moved_pointer(&o).is_none(), "no wrap before the edge (at {x})");
+        out = Some(o);
+    }
+    let to = moved_pointer(&out.unwrap()).expect("the pointer is moved at the screen's right edge");
+    assert_eq!(to, pos2(6.0, from.y), "to the left edge, at the same height");
+    let before = geom(&u, a).0;
+    assert_eq!(before - x0, ((edge - from.x) * 0.5).round() as f64);
+    // The jump lands with ten more points of the hand in it, then ten more.
+    let o = screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x + 10.0, to.y))]);
+    assert!(moved_pointer(&o).is_none(), "no second wrap as it lands");
+    assert_eq!(geom(&u, a).0 - before, 5.0, "the jump itself doesn't move the value");
+    let end = pos2(to.x + 20.0, to.y);
+    screen_frame(&mut u, vec![Event::PointerMoved(end)]);
+    screen_frame(&mut u, vec![press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    assert_eq!(geom(&u, a).0 - x0, ((edge - from.x + 20.0) * 0.5).round() as f64, "as one scrub of the whole distance");
+    // Down to the bottom edge and over to the top: still far below where it began (1/4), not the
+    // 1x or 2x of where the pointer now is.
+    let x0 = geom(&u, a).0;
+    let bottom = u.screen.y - 1.0;
+    screen_frame(&mut u, vec![Event::PointerMoved(from), press(true, from)]);
+    screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, (from.y + bottom) / 2.0))]);
+    let o = screen_frame(&mut u, vec![Event::PointerMoved(pos2(from.x, bottom))]);
+    let to = moved_pointer(&o).expect("the pointer is moved at the screen's bottom edge");
+    assert_eq!(to, pos2(from.x, 6.0));
+    u.app.ui.toast = None;
+    screen_frame(&mut u, vec![Event::PointerMoved(to)]);
+    for k in 1..=4 {
+        screen_frame(&mut u, vec![Event::PointerMoved(pos2(to.x + 10.0 * k as f32, to.y))]);
+    }
+    let end = pos2(to.x + 40.0, to.y);
+    screen_frame(&mut u, vec![Event::PointerMoved(end), press(false, end)]);
+    screen_frame(&mut u, vec![]);
+    assert_eq!(geom(&u, a).0 - x0, 5.0, "40 points at 1/4");
+    assert!(u.app.ui.toast.is_none(), "no change of speed across the jump");
+}
+
 #[test]
 fn scrubbing_the_label_moves_the_value_and_is_one_undo_step() {
     let (mut u, a, _) = setup();
@@ -750,6 +1066,104 @@ fn mixed_values_take_edits_relative_to_each_layer() {
     assert_eq!(field(&mut u, "X").1, "64");
 }
 
+/// Scrubbing a field showing Mixed moves each layer by the scrubbed amount from its own value, at
+/// the rates of a single value's scrub, live, in one undo step when let go.
+#[test]
+fn scrubbing_a_mixed_field_moves_each_layer_from_its_own_value() {
+    let (mut u, a, b) = setup();
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "X").1, "Mixed");
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    // (points, modifiers, how far each layer moves): half a pixel a point, Shift ×10, Alt ×0.1.
+    for (dx, m, by) in [(24.0, Modifiers::NONE, 12.0), (-8.0, shift, -40.0), (20.0, alt, 1.0)] {
+        let (xa, xb) = (geom(&u, a).0, geom(&u, b).0);
+        let steps = undo_steps(&u);
+        scrub(&mut u, "X", dx, m);
+        let (na, nb) = (geom(&u, a).0, geom(&u, b).0);
+        assert!((na - xa - by).abs() < 1e-9 && (nb - xb - by).abs() < 1e-9, "{dx} points with {m:?}: A {xa} → {na}, B {xb} → {nb}");
+        assert_eq!(undo_steps(&u), steps + 1, "one undo step for the whole scrub");
+        assert_eq!(field(&mut u, "X").1, "Mixed");
+    }
+    // Live: the layers follow the pointer while the button is down, each from its own X.
+    let (xa, xb) = (geom(&u, a).0, geom(&u, b).0);
+    let from = label(&mut u, "X");
+    let m = Modifiers::NONE;
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + 2.0 * k as f32, from.y))], m);
+    }
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa + 10.0, xb + 10.0), "twenty points move both by ten while still held");
+    let to = pos2(from.x + 20.0, from.y);
+    u.frame_with(vec![Event::PointerMoved(to), press(false, to)], m);
+    u.frame(vec![]);
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa + 10.0, xb + 10.0));
+    // One undo takes the scrub back from both layers.
+    u.app.run("edit.undo", json!({}));
+    assert_eq!((geom(&u, a).0, geom(&u, b).0), (xa, xb));
+    // Width too, from each layer's own: A is 40 wide, B 20.
+    let (wa, wb) = (geom(&u, a).2, geom(&u, b).2);
+    scrub(&mut u, "Width", 16.0, Modifiers::NONE);
+    assert_eq!((geom(&u, a).2, geom(&u, b).2), (wa + 8.0, wb + 8.0));
+}
+
+/// A scrub of a Mixed field that ends where it began, or only moved up or down, changes nothing:
+/// a rectangle's unequal corners stay as they were, and there is no undo step.
+#[test]
+fn a_mixed_scrub_with_no_distance_changes_nothing() {
+    let (mut u, a, b) = setup();
+    let radii = json!({"topLeftRadius": 0, "topRightRadius": 60, "bottomRightRadius": 20, "bottomLeftRadius": 43});
+    u.app.run("node.set", json!({"ids": [a], "props": radii}));
+    u.app.run("node.set", json!({"ids": [b], "props": {"cornerRadius": 8}}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "Corner radius").1, "Mixed");
+    let corners = |u: &Ui| {
+        let doc = u.app.session.doc().unwrap();
+        (doc.node(a).unwrap().corners.radii, doc.node(b).unwrap().corners.radii)
+    };
+    let before = (corners(&u), undo_steps(&u));
+    let from = label(&mut u, "Corner radius");
+    let m = Modifiers::NONE;
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    // Out and back to where it began.
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for x in [5.0, 10.0, 20.0, 10.0, 5.0, 0.0] {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + x, from.y))], m);
+    }
+    assert_eq!(corners(&u), before.0, "back where it began, the corners are as they were while still held");
+    u.frame_with(vec![press(false, from)], m);
+    u.frame(vec![]);
+    assert_eq!((corners(&u), undo_steps(&u)), before, "out and back");
+    // Only up and down.
+    u.frame_with(vec![Event::PointerMoved(from), press(true, from)], m);
+    for y in [10.0, 20.0, 30.0] {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x, from.y + y))], m);
+    }
+    let to = pos2(from.x, from.y + 30.0);
+    u.frame_with(vec![press(false, to)], m);
+    u.frame(vec![]);
+    assert_eq!((corners(&u), undo_steps(&u)), before, "only down");
+}
+
+/// A Mixed opacity scrub moves each layer from its own opacity, fraction and all, not from the
+/// whole percent the field would show for it.
+#[test]
+fn a_mixed_opacity_scrub_keeps_each_layers_fraction() {
+    let (mut u, a, b) = setup();
+    u.app.run("node.set", json!({"ids": [a], "props": {"opacity": 0.404}}));
+    u.app.run("node.set", json!({"ids": [b], "props": {"opacity": 0.706}}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    assert_eq!(field(&mut u, "Opacity").1, "Mixed");
+    let steps = undo_steps(&u);
+    // Twenty points: ten percent.
+    scrub(&mut u, "Opacity", 20.0, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    let (oa, ob) = (f64::from(doc.node(a).unwrap().opacity), f64::from(doc.node(b).unwrap().opacity));
+    assert!((oa - 0.504).abs() < 1e-6 && (ob - 0.806).abs() < 1e-6, "A 40.4% → {oa}, B 70.6% → {ob}");
+    assert_eq!(undo_steps(&u), steps + 1);
+}
+
 /// The middle of the label (what scrubs) of the field with id `id`, as last painted.
 fn lead(u: &Ui, id: Id) -> Pos2 {
     u.ctx.read_response(id.with("lead")).unwrap_or_else(|| panic!("no field {id:?}")).rect.center()
@@ -1093,6 +1507,137 @@ fn escape_in_the_scale_field_closes_it_and_changes_nothing() {
     assert_eq!(u.app.session.tool.tool, figcraft_engine::ToolId::Move);
     assert_eq!(u.app.session.ds().unwrap().selection, vec![r]);
     assert_eq!(undo_steps(&u), steps);
+}
+
+/// A rectangle at `x` with a code shader running `source`, selected.
+fn code_shader_rect(s: &mut Session, x: f64, source: &str) -> NodeId {
+    let r = NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("effect.add", &json!({"type": "shader"})).unwrap();
+    s.execute("effect.set", &json!({"index": 0, "effect": {"type": "shader", "pattern": "code", "source": source}})).unwrap();
+    r
+}
+
+/// Layer `r`'s first effect, a shader.
+fn shader_of(u: &Ui, r: NodeId) -> figcraft_doc::Shader {
+    match &u.app.session.doc().unwrap().node(r).unwrap().effects[0].kind {
+        figcraft_doc::EffectKind::Shader(sh) => sh.clone(),
+        k => panic!("{k:?}"),
+    }
+}
+
+/// Click into effect 0's code field, type `text` over its code, run `before_tab`, then press Tab.
+fn retype_code(u: &mut Ui, text: &str, before_tab: impl FnOnce(&mut Ui)) {
+    let code = u.ctx.read_response(Id::unique(("fx_code", 0usize)).with("te")).expect("the code field").rect;
+    click(u, code.center());
+    key(u, Key::A, Modifiers::COMMAND);
+    u.frame(vec![Event::Text(text.into())]);
+    before_tab(u);
+    key(u, Key::Tab, Modifiers::NONE);
+}
+
+/// A code shader in the Design panel: broken code keeps its field and says why under it; new code
+/// redraws the layer in one undo step and brings a field for each parameter it reads, each edit of
+/// which redraws it in one step too.
+#[test]
+fn shader_code_and_its_parameters_are_edited_in_the_design_panel() {
+    let mut s = Session::new();
+    let r = code_shader_rect(&mut s, 0.0, "x +");
+    let error_shown = |u: &mut Ui| painted_texts(&u.frame_output(vec![]).shapes).iter().any(|(t, ..)| t.starts_with("Line 1: "));
+    let pixels = |u: &Ui| {
+        let ds = u.app.session.ds().unwrap();
+        let view = figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 100, height: 80 };
+        figcraft_render::render_view(&ds.doc, ds.page, &view, &Default::default()).unwrap().data().to_vec()
+    };
+    let mut u = Ui::new(s);
+    u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", 0usize)), true));
+    u.frame(vec![]);
+    assert!(error_shown(&mut u), "why the code can't be drawn shows under it");
+    let (broken, steps) = (pixels(&u), undo_steps(&u));
+    retype_code(&mut u, "fract(k * x)", |_| {});
+    let sh = shader_of(&u, r);
+    assert_eq!((sh.source.as_str(), sh.params.len()), ("fract(k * x)", 1), "{sh:?}");
+    assert!(matches!(sh.code(), Some(Ok(_))));
+    assert_eq!(undo_steps(&u), steps + 1);
+    assert!(!error_shown(&mut u));
+    let drawn = pixels(&u);
+    assert_ne!(drawn, broken, "the new code redraws the layer");
+    // The parameter's own field.
+    let k = u.ctx.read_response(Id::unique(("fx_sp", 0usize, 0usize)).with("field")).expect("a field for `k`").rect;
+    click(&mut u, k.center());
+    u.frame(vec![Event::Text("3".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(shader_of(&u, r).params[0].value, 3.0);
+    assert_eq!(undo_steps(&u), steps + 2);
+    assert_ne!(pixels(&u), drawn, "the parameter redraws the layer");
+    u.app.run("edit.undo", json!({}));
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(shader_of(&u, r).source, "x +", "each edit undoes alone");
+}
+
+/// Code typed into one layer's shader and left unfinished when another layer is selected is
+/// dropped, not saved into the other layer's shader at the same place.
+#[test]
+fn unfinished_shader_code_stays_with_its_layer() {
+    let mut s = Session::new();
+    let a = code_shader_rect(&mut s, 0.0, "x");
+    let b = code_shader_rect(&mut s, 200.0, "x");
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", 0usize)), true));
+    u.frame(vec![]);
+    retype_code(&mut u, "y", |u| {
+        u.app.run("select.set", json!({"ids": [b]}));
+        u.frame(vec![]);
+    });
+    u.frame(vec![]);
+    assert_eq!((shader_of(&u, a).source, shader_of(&u, b).source), ("x".to_string(), "x".to_string()));
+}
+
+/// Removing or hiding an effect while its code field holds unfinished code: the click that takes
+/// the field's focus acts on the row first, and the code that follows neither lands in the effect
+/// that moves into its place, even one equal to it, nor brings the hidden one back.
+#[test]
+fn a_row_action_during_a_code_edit_keeps_what_it_did() {
+    let shadow = json!({"type": "dropShadow"});
+    let same_code = json!({"type": "shader", "pattern": "code", "source": "x"});
+    for (label, next) in [("Remove", &shadow), ("Remove", &same_code), ("Toggle", &shadow)] {
+        let mut s = Session::new();
+        let r = code_shader_rect(&mut s, 0.0, "x");
+        s.execute("effect.add", &json!({"type": "dropShadow"})).unwrap();
+        s.execute("effect.set", &json!({"index": 1, "effect": next})).unwrap();
+        let shadow = effects_of(s.doc().unwrap(), r)[1].clone();
+        let mut u = Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", 0usize)), true));
+        u.frame(vec![]);
+        let code = u.ctx.read_response(Id::unique(("fx_code", 0usize)).with("te")).expect("the code field").rect;
+        // The row's button: the last one so named above the code field (the fill's is higher up).
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+        let at = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+            .filter_map(|(_, n)| n.bounds())
+            .filter(|b| (b.y1 as f32) <= code.min.y)
+            .max_by(|a, b| a.y0.total_cmp(&b.y0))
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .expect("the effect row's button");
+        retype_code(&mut u, "y", |u| click(u, at));
+        u.frame(vec![]);
+        let effects = effects_of(u.app.session.doc().unwrap(), r);
+        if label == "Remove" {
+            assert_eq!(effects, [shadow], "the effect that moved up is left as it was: {next}");
+        } else {
+            assert!(!effects[0].visible, "the effect stays hidden");
+            assert_eq!(shader_of(&u, r).source, "y", "and gets the code typed into it");
+            assert_eq!(effects[1], shadow);
+        }
+    }
+}
+
+/// Layer `r`'s effects.
+fn effects_of(doc: &figcraft_doc::Document, r: NodeId) -> Vec<figcraft_doc::Effect> {
+    doc.node(r).unwrap().effects.to_vec()
 }
 
 /// The texts painted in the last frame: what they say, whether they end in an ellipsis, and where

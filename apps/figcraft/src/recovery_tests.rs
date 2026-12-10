@@ -74,6 +74,94 @@ fn crashed(s: &Session, root: &std::path::Path) -> std::path::PathBuf {
     left
 }
 
+/// A copy whose file note can't be written isn't counted as kept (a quit then asks), and the copy
+/// on disk never sits beside a note of another file: it comes back with no path.
+#[test]
+fn a_copy_whose_file_note_cant_be_written_isnt_kept() {
+    let root = root("file-note");
+    let files = self::root("file-note-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut r = Recovery::start(&root).unwrap();
+    // A folder stands where the note goes (a full disk or a lost permission alike).
+    let note = root.join(std::process::id().to_string()).join(format!("{}.file", s.docs[0].uid));
+    std::fs::create_dir_all(&note).unwrap();
+    std::fs::write(note.join("in the way"), b"x").unwrap();
+    assert!(!r.keep_all(&s), "the note wasn't written: not kept");
+    std::fs::remove_dir_all(&note).unwrap();
+    assert!(r.keep_all(&s), "once it can be, it is");
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
+/// A run that ends after writing a copy's note but before the copy takes its place (the file was
+/// saved as another since the copy before) leaves that copy beside a note of another copy: it
+/// comes back with no path, never as the other file, where saving would replace newer work.
+#[test]
+fn a_note_written_for_another_copy_gives_no_path() {
+    let (root, other) = (root("note-of"), self::root("note-of-other"));
+    let files = self::root("note-of-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": files.join("A.figcraft").to_string_lossy()})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let left = crashed(&s, &root);
+    s.execute("file.saveAs", &json!({"path": files.join("B.figcraft").to_string_lossy()})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    let newer = crashed(&s, &other);
+    // The newer write got as far as its note.
+    let note = format!("{}.file", s.docs[0].uid);
+    std::fs::copy(newer.join(&note), left.join(&note)).unwrap();
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1);
+    assert!(next.docs[0].is_dirty() && next.docs[0].path.is_none(), "not B's, nor anyone's");
+    for d in [root, other, files] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A copy of a saved file comes back as that file (#3470): a tab already showing it as saved takes
+/// the copy in its place, so the file is one tab that saves to it; when another app saved the file
+/// before the copy was written, a save still refuses to replace that until asked.
+#[test]
+fn a_copy_comes_back_as_its_file_and_keeps_what_another_app_saved() {
+    let root = root("file");
+    let files = self::root("file-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    crashed(&s, &root);
+    // Opened from the command line before the copies are looked at.
+    let mut next = Session::empty();
+    next.execute("file.open", &json!({"path": path})).unwrap();
+    let uid = next.docs[0].uid;
+    assert_eq!(recover(&root, &mut next), 1);
+    assert_eq!(next.docs.len(), 1, "one tab of A");
+    let ds = &next.docs[0];
+    assert!(ds.uid == uid && ds.is_dirty() && ds.path.as_deref() == Some(path.as_str()));
+    // Another app saves the file while this run has unsaved changes, and the copy is written after.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&path, std::fs::read(&path).unwrap()).unwrap();
+    next.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    let _ = std::fs::remove_dir_all(root.join("crashed"));
+    crashed(&next, &root);
+    let mut later = Session::empty();
+    assert_eq!(recover(&root, &mut later), 1);
+    assert_eq!(later.docs[0].path.as_deref(), Some(path.as_str()));
+    // The save refuses to replace the other app's, as it would have in the run that made the copy.
+    assert!(later.execute("file.save", &json!({})).is_err(), "the other app's save is kept");
+    assert!(later.ds().unwrap().is_dirty());
+    later.execute("file.save", &json!({"overwrite": true})).expect("replacing it when asked");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
 fn copies_in(d: &std::path::Path) -> usize {
     std::fs::read_dir(d).map_or(0, |d| d.flatten().filter(|f| f.path().extension().is_some_and(|e| e == "figcraft")).count())
 }
@@ -298,6 +386,16 @@ fn slow_write(path: std::path::PathBuf) -> std::thread::JoinHandle<bool> {
     })
 }
 
+/// Whether `path` is gone, or goes within a few seconds: on a busy machine a cleanup can end a
+/// little after the slow write it waits for, while a copy that came back stays.
+fn gone_soon(path: &std::path::Path) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    !path.exists()
+}
+
 #[test]
 fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
     let root = root("slow-cleanup");
@@ -310,7 +408,7 @@ fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
     s.ds_mut().unwrap().mark_saved();
     r.write(&s, false);
     std::thread::sleep(std::time::Duration::from_millis(400));
-    assert!(!copy.exists(), "a saved document's copy stays removed");
+    assert!(gone_soon(&copy), "a saved document's copy stays removed");
     // Closed: the same.
     let s = edited();
     let uid = s.docs[0].uid;
@@ -318,7 +416,7 @@ fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
     r.hold(uid, 1, slow_write(copy.clone()));
     r.write(&Session::empty(), false);
     std::thread::sleep(std::time::Duration::from_millis(400));
-    assert!(!copy.exists(), "a closed document's copy stays removed");
+    assert!(gone_soon(&copy), "a closed document's copy stays removed");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -463,5 +561,272 @@ fn a_copy_made_while_a_version_is_previewed_is_of_the_file_not_the_version() {
     let next = crash_and_recover(r, &root);
     assert_eq!(rectangles(next.doc().unwrap()), 2, "the file comes back, not the version shown");
     assert_eq!(next.docs[0].versions.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["v1"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `s` with an image placed in its document: the image's key and bytes.
+fn place_image(s: &mut Session, root: &std::path::Path) -> (String, Vec<u8>) {
+    place_image_from(s, root, 7)
+}
+
+/// [`place_image`] of a picture made from `seed` (the same seed, the same picture).
+fn place_image_from(s: &mut Session, root: &std::path::Path, mut seed: u32) -> (String, Vec<u8>) {
+    // Noise, so the image doesn't compress to almost nothing.
+    let picture = image::RgbaImage::from_fn(96, 96, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgba([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8, 255])
+    });
+    let file = root.with_extension("png");
+    picture.save(&file).unwrap();
+    let placed = s.execute("image.place", &json!({"path": file.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&file);
+    let hash = placed["image"].as_str().unwrap().to_string();
+    let bytes = s.doc().unwrap().images[&hash].bytes().unwrap().to_vec();
+    (hash, bytes)
+}
+
+#[test]
+fn images_are_written_once_beside_the_copies_and_come_back_after_a_crash() {
+    // #3180: a copy rewrote every image each time the document changed.
+    let root = root("images");
+    let mut s = edited();
+    let (hash, bytes) = place_image(&mut s, &root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let dir = root.join(std::process::id().to_string());
+    let image = dir.join("images").join(&hash);
+    assert_eq!(std::fs::read(&image).unwrap(), bytes, "the image is kept beside the copy");
+    let copy = dir.join(format!("{}.figcraft", s.docs[0].uid));
+    assert!(std::fs::metadata(&copy).unwrap().len() < bytes.len() as u64, "the copy itself holds no image");
+    // A later copy leaves the image already written alone.
+    std::fs::write(&image, b"left alone").unwrap();
+    s.execute("shape.rectangle", &json!({"x": 30, "y": 0, "width": 4, "height": 4})).unwrap();
+    r.write(&s, true);
+    assert_eq!(std::fs::read(&image).unwrap(), b"left alone");
+    std::fs::write(&image, &bytes).unwrap();
+    // The run crashes; the next start puts the image back into the document.
+    drop(r);
+    let left = root.join("crashed");
+    std::fs::rename(&dir, &left).unwrap();
+    let (next, mut r) = restart(&root);
+    assert_eq!(next.doc().unwrap().images.get(&hash).and_then(|i| i.bytes()).map(|b| b.to_vec()), Some(bytes.clone()));
+    assert_eq!(rectangles(next.doc().unwrap()), 3, "two rectangles and the image layer");
+    // Once this run has its own copy, the old folder goes, images and all.
+    r.write(&next, true);
+    r.tick(&next, 100.0);
+    assert!(!left.exists());
+    assert_eq!(std::fs::read(dir.join("images").join(&hash)).unwrap(), bytes);
+    r.finish();
+    assert!(!dir.exists(), "a normal quit removes the images too");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_whose_image_is_missing_or_damaged_comes_back_without_it() {
+    for damage in ["missing", "damaged"] {
+        let root = root(&format!("image-{damage}"));
+        let mut s = edited();
+        let (hash, _) = place_image(&mut s, &root);
+        let mut r = Recovery::start(&root).unwrap();
+        r.write(&s, true);
+        let image = root.join(std::process::id().to_string()).join("images").join(&hash);
+        if damage == "missing" {
+            std::fs::remove_file(&image).unwrap();
+        } else {
+            std::fs::write(&image, b"not the image").unwrap();
+        }
+        let next = crash_and_recover(r, &root);
+        assert_eq!(rectangles(next.doc().unwrap()), 2, "the document comes back, its image layer too");
+        assert!(!next.doc().unwrap().images.contains_key(&hash), "{damage}: left out");
+        assert!(next.message.as_deref().is_some_and(|m| m.contains("missing or damaged")), "{damage}: the app says so: {:?}", next.message);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// A copy of a saved file that lost an image isn't the whole document: it comes back with no path,
+/// so a save can't replace the file, which still has the image (#3470).
+#[test]
+fn a_copy_that_lost_an_image_doesnt_come_back_as_its_file() {
+    let root = root("image-of-file");
+    let files = self::root("image-of-file-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    let (hash, _) = place_image(&mut s, &root);
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    std::fs::remove_file(root.join(std::process::id().to_string()).join("images").join(&hash)).unwrap();
+    let mut next = crash_and_recover(r, &root);
+    let ds = next.ds().unwrap();
+    assert!(ds.is_dirty() && ds.path.is_none() && !ds.doc.images.contains_key(&hash));
+    assert!(next.execute("file.save", &json!({})).is_err(), "saving asks where");
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "the file keeps its image");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
+/// A file opened with images left in it (past what is read from one file) isn't whole in its tab,
+/// nor in the tab's copy: the copy comes back with no path, so a save can't cut them from the file.
+#[test]
+fn a_copy_of_a_file_with_images_left_in_it_doesnt_come_back_as_it() {
+    let root = root("left-in-file");
+    let files = self::root("left-in-file-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    Session::new().execute("file.saveAs", &json!({"path": path})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    let mut s = Session::empty();
+    s.execute("file.open", &json!({"path": path})).unwrap();
+    let tab = s.docs.remove(0).with_images_left_in_file(&path, 3);
+    s.docs.push(tab);
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    crashed(&s, &root);
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1);
+    assert!(next.ds().unwrap().is_dirty() && next.ds().unwrap().path.is_none());
+    assert!(next.execute("file.save", &json!({})).is_err(), "saving asks where");
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "the file keeps its images");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
+/// `s` with a second unsaved document holding the same image as the first.
+fn two_documents_sharing_an_image(root: &std::path::Path) -> (Session, String) {
+    let mut s = edited();
+    let (hash, _) = place_image(&mut s, root);
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    assert_eq!(place_image(&mut s, root).0, hash);
+    (s, hash)
+}
+
+#[test]
+fn documents_sharing_an_image_write_it_once_even_at_the_same_time() {
+    let root = root("image-shared");
+    let (s, hash) = two_documents_sharing_an_image(&root);
+    let mut r = Recovery::start(&root).unwrap();
+    // Both copies are written on threads of their own at once.
+    r.write(&s, false);
+    // Wait for them.
+    r.write(&s, true);
+    assert_eq!(copy_count(&root), 2);
+    assert_eq!(r.image_writes(), 1, "one write of the shared image");
+    assert!(root.join(std::process::id().to_string()).join("images").join(&hash).is_file());
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_image_goes_once_no_copy_uses_it() {
+    let root = root("image-reclaim");
+    let (mut s, hash) = two_documents_sharing_an_image(&root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let image = root.join(std::process::id().to_string()).join("images").join(&hash);
+    // One of them is saved: the other's copy still uses the image.
+    s.docs[0].mark_saved();
+    r.write(&s, true);
+    assert_eq!(copy_count(&root), 1);
+    assert!(image.is_file());
+    // Then the other is closed without saving: nothing needs the image any more.
+    s.execute("file.close", &json!({"index": 1, "force": true})).unwrap();
+    r.write(&s, true);
+    assert_eq!(copy_count(&root), 0);
+    assert!(!image.exists(), "the image goes with the last copy that used it");
+    // Edited again, the document's copy writes it again.
+    s.execute("shape.rectangle", &json!({"x": 40, "y": 0, "width": 4, "height": 4})).unwrap();
+    r.write(&s, true);
+    assert!(image.is_file());
+    assert_eq!(r.image_writes(), 2);
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_image_a_newer_copy_no_longer_uses_goes() {
+    let root = root("image-superseded");
+    let mut s = edited();
+    let (old, _) = place_image_from(&mut s, &root, 7);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let images = root.join(std::process::id().to_string()).join("images");
+    assert!(images.join(&old).is_file());
+    // The image is taken out again and another put in its place.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().images.contains_key(&old), "undone with its layer");
+    let (new, _) = place_image_from(&mut s, &root, 8);
+    r.write(&s, true);
+    assert!(images.join(&new).is_file());
+    assert!(!images.join(&old).exists(), "no copy uses it any more");
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_that_cant_be_removed_keeps_its_images() {
+    let root = root("image-stuck");
+    let mut s = edited();
+    let (hash, _) = place_image(&mut s, &root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let dir = root.join(std::process::id().to_string());
+    // Something takes the copy's place that its removal can't remove: a folder.
+    let copy = dir.join(format!("{}.figcraft", s.docs[0].uid));
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::create_dir(&copy).unwrap();
+    s.ds_mut().unwrap().mark_saved();
+    r.write(&s, true);
+    assert!(copy.exists());
+    assert!(dir.join("images").join(&hash).is_file(), "what stays on disk keeps the images it needs");
+    std::fs::remove_dir(&copy).unwrap();
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_whose_images_cant_be_put_back_stays_as_it_was() {
+    let root = root("image-unjoinable");
+    let mut s = edited();
+    place_image(&mut s, &root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let dir = root.join(std::process::id().to_string());
+    let copy = dir.join(format!("{}.figcraft", s.docs[0].uid));
+    // The copy is cut short: its images can't be put back into it.
+    let whole = std::fs::read(&copy).unwrap();
+    let damaged = whole[..whole.len() / 2].to_vec();
+    std::fs::write(&copy, &damaged).unwrap();
+    drop(r);
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 0, "not opened without its images");
+    assert_eq!(std::fs::read(&copy).unwrap(), damaged, "left as it was, for a later start");
+    let leftovers = std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "tmp")).count();
+    assert_eq!(leftovers, 0, "no partial archive is left behind");
+    assert!(dir.join("images").is_dir(), "its images stay with it");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn entries_that_arent_regular_files_are_passed_over_at_startup() {
+    let root = root("not-files");
+    let mut s = edited();
+    let (hash, _) = place_image(&mut s, &root);
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let dir = root.join(std::process::id().to_string());
+    // A folder where an image was, and a folder named like a copy.
+    let image = dir.join("images").join(&hash);
+    std::fs::remove_file(&image).unwrap();
+    std::fs::create_dir(&image).unwrap();
+    std::fs::create_dir(dir.join("7.figcraft")).unwrap();
+    drop(r);
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1, "the real copy still comes back");
+    assert!(!next.doc().unwrap().images.contains_key(&hash), "the folder isn't read as the image");
+    assert!(next.message.as_deref().is_some_and(|m| m.contains("missing or damaged")));
+    assert!(dir.join("7.figcraft").is_dir(), "left where it is");
     let _ = std::fs::remove_dir_all(&root);
 }

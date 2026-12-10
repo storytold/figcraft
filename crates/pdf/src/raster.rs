@@ -1,7 +1,7 @@
-//! Rasterised parts: effects (shadows, blurs, noise, texture) drawn by the tiny-skia renderer
+//! Rasterised parts: effects (shadows, blurs, noise, texture, shader) drawn by the tiny-skia renderer
 //! and placed as images in page space.
 //!
-//! - Nodes with a layer blur, noise or texture are rendered whole (`figcraft_render`) and placed
+//! - Nodes with a layer blur, noise, texture or shader are rendered whole (`figcraft_render`) and placed
 //!   as one image.
 //! - Drop and inner shadows are computed from a render of the node without its effects (the
 //!   renderer's own shadows: spread offsets the outline, blur, tint, offset, knock-out), so the
@@ -98,14 +98,22 @@ impl Exporter<'_> {
         }
     }
 
-    /// Render node `id` whole (with its effects, opacity and blend) and place it as an image.
-    pub(crate) fn raster_node(&mut self, s: &mut Surface, id: NodeId) {
+    /// Render node `id` whole (with its effects, opacity and blend) and place it as an image;
+    /// `with_backdrop`: its backdrop effects in it too, drawn from what lies under it on this page.
+    pub(crate) fn raster_node(&mut self, s: &mut Surface, id: NodeId, with_backdrop: bool) {
         let doc = self.doc;
         let Some(n) = doc.node(id) else { return };
         // Blurs, shadows and texture reach beyond the painted bounds.
         let Some(view) = figcraft_render::raster_bounds(doc, id).and_then(|b| self.raster_view(b)) else { return };
-        // Its backdrop effects are placed separately (see `backdrop`).
-        let Some(pix) = figcraft_render::render_alone(doc, id, &view, Alone::WithEffects) else { return };
+        let in_mask = self.masking > self.mask_scope;
+        // Otherwise its backdrop effects are placed separately (see `backdrop`).
+        let pix = if with_backdrop {
+            // Nothing is exported past the page's edge (the renderer's export ends there too).
+            backdrop::render_with_backdrop(doc, &self.page_ids, id, &view, Some(self.page_rect), in_mask)
+        } else {
+            figcraft_render::render_alone(doc, id, &view, Alone::WithEffects, in_mask)
+        };
+        let Some(pix) = pix else { return };
         // The renderer applied opacity; the blend mode applies against the PDF backdrop.
         self.place_raster(s, &Raster::new(&pix, Self::view_rect(&view), self.ink()), 1.0, n.blend);
     }
@@ -154,7 +162,7 @@ impl Exporter<'_> {
         let view = self.raster_view(b)?;
         let rect = Self::view_rect(&view);
         let (w, h) = (view.width, view.height);
-        let layer = figcraft_render::render_alone(doc, id, &view, Alone::Plain)?;
+        let layer = figcraft_render::render_alone(doc, id, &view, Alone::Plain, self.masking > self.mask_scope)?;
         let xf = view.transform() * world;
         let caster = shadow::Caster::new(doc, n, &layer, xf, view.scale);
         let shape = figcraft_render::node_outline(doc, n);

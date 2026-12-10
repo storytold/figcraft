@@ -107,7 +107,7 @@ impl<'a> Walker<'a> {
     pub fn node(&mut self, id: NodeId, xf: Affine, depth: usize) -> Vec<Item> {
         let doc = self.doc;
         let Some(n) = doc.node(id) else { return Vec::new() };
-        if depth > MAX_EXPORT_DEPTH || !n.visible || n.is_mask {
+        if depth > MAX_EXPORT_DEPTH || !n.visible || (n.is_mask && !n.show_mask) {
             return Vec::new();
         }
         let op = n.opacity;
@@ -172,6 +172,7 @@ impl<'a> Walker<'a> {
                 EffectKind::Noise(_) => Warn::Noise,
                 EffectKind::Texture(_) => Warn::Texture,
                 EffectKind::Glass(_) => Warn::Glass,
+                EffectKind::Shader(_) => Warn::Shader,
             };
             self.note(w, n);
         }
@@ -241,6 +242,10 @@ impl<'a> Walker<'a> {
                 out.extend(self.node(first, xf, depth + 1));
                 continue;
             };
+            // A shown mask also draws as a layer, under what it masks.
+            if m.show_mask {
+                out.extend(self.node(first, xf, depth + 1));
+            }
             if m.mask_type != MaskType::Vector {
                 match self.opts.compat {
                     Compat::BestEffort => self.note(Warn::MaskApprox, m),

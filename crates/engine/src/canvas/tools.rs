@@ -27,6 +27,7 @@ mod keys;
 mod pen;
 mod pointer;
 
+pub(crate) use drag::cropped_image_fills;
 pub(crate) use handles::DRAG_SLOP_PX;
 #[cfg(test)]
 pub(crate) use handles::scale_factor;
@@ -73,10 +74,12 @@ pub enum ToolId {
     CodeBlock,
     InkLasso,
     Tape,
+    /// Places a Markdown document (a design file's tool).
+    Document,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 31] = [
+    pub const ALL: [ToolId; 32] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -108,6 +111,7 @@ impl ToolId {
         ToolId::CodeBlock,
         ToolId::InkLasso,
         ToolId::Tape,
+        ToolId::Document,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -142,6 +146,7 @@ impl ToolId {
             ToolId::CodeBlock => "codeBlock",
             ToolId::InkLasso => "inkLasso",
             ToolId::Tape => "tape",
+            ToolId::Document => "document",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -185,6 +190,7 @@ impl ToolId {
             ToolId::CodeBlock => "Code block",
             ToolId::InkLasso => "Lasso select",
             ToolId::Tape => "Washi tape",
+            ToolId::Document => "Document",
         }
     }
 
@@ -277,6 +283,13 @@ pub struct PointerEvent {
 /// The pointer is still within [`DRAG_SLOP_PX`] of where it was pressed.
 pub(crate) fn within_slop(ev: &PointerEvent, start: Point) -> bool {
     (ev.p() - start).hypot() * ev.zoom.max(1e-6) < DRAG_SLOP_PX
+}
+
+/// The region a Comment tool drag from `start` marks out (x0, y0, x1, y1), or None while it is
+/// still a click (within the slop, or with no width or height).
+pub(crate) fn comment_area(ev: &PointerEvent, start: Point) -> Option<[f64; 4]> {
+    let r = Rect::from_points(start, ev.p());
+    (!within_slop(ev, start) && r.width() > 0.0 && r.height() > 0.0).then_some([r.x0, r.y0, r.x1, r.y1])
 }
 
 impl PointerEvent {
@@ -375,6 +388,8 @@ pub enum Handle {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Overlay {
     pub marquee: Option<[f64; 4]>,
+    /// Comment tool: the region a drag is marking out for an area comment (x0, y0, x1, y1).
+    pub comment_area: Option<[f64; 4]>,
     pub guides: Vec<Guide>,
     pub cursor: Cursor,
     /// Pen tool: the in-progress path's anchor points and the rubber band to the pointer.
@@ -558,6 +573,11 @@ pub(crate) enum Gesture {
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
+    /// The Comment tool, pressed at `start`: a click starts a comment on that point, a drag one on
+    /// the region it marks out.
+    CommentArea {
+        start: Point,
+    },
     /// The tape tool: laying a strip from `start` in document `doc` (its uid), shown as `preview`
     /// (the strip's id there) meanwhile.
     Tape {
@@ -691,6 +711,9 @@ pub struct ToolState {
     /// Vector edit mode's pen: where the last press that started something new (no path being
     /// drawn) was, and the undo depth before it, so a double-click there takes that edit back.
     pub(crate) pen_press: Option<(Point, usize)>,
+    /// Vector edit mode's Move tool: a click that added a point at a segment's midpoint, kept
+    /// uncommitted until it is known not to be a double-click's first.
+    pub(crate) split_click: Option<crate::vectoredit::SplitClick>,
     /// The Scale tool's origin: column and row (0 start, 1 middle, 2 end) of the point of the
     /// selection box that stays put when the Scale field sets a factor (`tool.scaleAnchor`; the
     /// centre, `(1, 1)`, until set). Handle drags ignore it and pivot on the opposite handle.
@@ -777,6 +800,7 @@ impl ToolState {
             Gesture::Move { moved, .. } => *moved,
             Gesture::Marquee { .. } => self.overlay.marquee.is_some_and(|[x0, y0, x1, y1]| ((x1 - x0).hypot(y1 - y0) * zoom) >= DRAG_SLOP_PX),
             Gesture::Draw { id, .. } => id.is_some(),
+            Gesture::CommentArea { .. } => self.overlay.comment_area.is_some(),
             _ => false,
         }
     }

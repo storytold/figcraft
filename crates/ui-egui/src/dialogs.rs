@@ -27,9 +27,10 @@ pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
 pub(crate) use export::{fig_exported, file_saved};
-pub use menu_input::MenuInput;
 use menu_input::menu_input_dialog;
+pub use menu_input::{MenuInput, SIMPLIFY_DEFAULT, simplify_tolerance};
 pub mod branch_ui;
+pub mod check_designs;
 pub mod credits;
 pub mod import_report;
 pub mod missing_fonts;
@@ -37,6 +38,7 @@ pub mod plugins_ui;
 pub mod sampled_color;
 pub mod updates_ui;
 pub mod variables_panel;
+pub mod version_compare;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -252,6 +254,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::import_report::show(app, ctx);
     crate::missing_fonts::show(app, ctx);
     crate::sampled_color::show(app, ctx);
+    crate::check_designs::show(app, ctx);
     let t = Tokens::get(ctx);
     if app.ui.about {
         let mut open = true;
@@ -278,6 +281,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 let mut toggles = vec![];
                 for (label, val, cmd) in [
                     (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
+                    (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
                     (tr("Highlight layers on hover"), prefs.highlight_on_hover, "pref.highlightHover"),
                     (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
                     (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
@@ -301,6 +305,17 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 }
                 if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.start_on_home, tr("Start on the Home screen")) {
                     toggles.push("pref.startOnHome");
+                }
+                if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.keep_unsaved, tr("Keep unsaved files when quitting")) {
+                    toggles.push("pref.keepUnsaved");
+                }
+                if !cfg!(target_arch = "wasm32") && prefs.keep_unsaved {
+                    let note = if app.services.keeps_unsaved() {
+                        tr("Quitting doesn't ask to save: files with unsaved changes open again at the next start, still unsaved.")
+                    } else {
+                        tr("Unsaved files can't be kept on this computer right now: quitting asks to save them.")
+                    };
+                    crate::widgets::label(ui, note, t.text_secondary);
                 }
                 for c in toggles {
                     app.run(c, json!({}));
@@ -460,6 +475,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::variables_panel::show(app, ctx);
     crate::dev_compare::show(app, ctx);
     crate::branch_ui::show(app, ctx);
+    crate::version_compare::show(app, ctx);
     if app.ui.export_preview {
         export_dialog(app, ctx);
     }
@@ -468,6 +484,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::live::join_dialog(app, ctx);
     crate::live::publish_dialog(app, ctx);
     crate::online::dialogs(app, ctx);
+    crate::home_projects::dialogs(app, ctx);
     crate::windows::confirm_close(app, ctx);
     crate::windows::confirm_close_tab(app, ctx);
     crate::import_report::show_retry(app, ctx);

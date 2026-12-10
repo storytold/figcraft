@@ -190,6 +190,8 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     // A locked layer (or one in a locked layer) ignores the arrow keys.
     let ids: Vec<NodeId> = roots(doc, &ids).into_iter().filter(|i| !crate::tools::locked_in(doc, *i)).collect();
     let mut changed = false;
+    // Only freely moved layers can land on a sticky; a reordered flow child is not a drop.
+    let mut moved = Vec::new();
     // Children in an auto layout flow move one place instead (see `al_keys`).
     for i in &ids {
         if crate::al_keys::flowing_parent(doc, *i).is_none() && (dx, dy) != (0.0, 0.0) {
@@ -206,6 +208,7 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let n = doc.get_mut(*i)?;
             n.transform = Affine::translate((lx, ly)) * n.transform;
+            moved.push(*i);
             changed = true;
         }
     }
@@ -222,7 +225,17 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if changed {
+        // A sticky the arrow stacked stands for its stack, so the next arrow moves the stack, as
+        // after a drag.
+        let stacked = if crate::board::stack_drops(&mut work, &moved, &ids) {
+            Some(crate::board::select_stacks(s.doc()?, &work, &s.selection())).filter(|sel| *sel != s.selection())
+        } else {
+            None
+        };
         s.ds_mut()?.doc = std::sync::Arc::new(work);
+        if let Some(sel) = stacked {
+            s.set_selection(sel);
+        }
     }
     ok()
 }
@@ -269,11 +282,12 @@ pub(super) fn toggle(s: &mut Session, p: &Value, what: &str) -> Result<Value> {
     let skip: Vec<NodeId> =
         if what == "locked" && explicit.is_none() { ids.iter().copied().filter(|i| under_lock(*i)).collect() } else { Vec::new() };
     for i in ids.iter().filter(|i| !skip.contains(i)) {
-        let n = doc.get_mut(*i)?;
         if what == "visible" {
-            n.visible = value;
+            doc.get(*i)?;
+            // A mind map layer a fold hides keeps the wish for when the fold opens.
+            crate::board::set_visible(doc, *i, value);
         } else {
-            n.locked = value;
+            doc.get_mut(*i)?.locked = value;
         }
     }
     Ok(json!({what: value}))
@@ -308,7 +322,8 @@ pub(super) fn hide_others(s: &mut Session, _p: &Value) -> Result<Value> {
     let tops: Vec<NodeId> = doc.get(page)?.children.clone();
     for t in tops {
         if !keep.contains(&t) {
-            doc.get_mut(t)?.visible = false;
+            doc.get(t)?;
+            crate::board::set_visible(doc, t, false);
         }
     }
     ok()

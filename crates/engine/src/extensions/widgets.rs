@@ -11,7 +11,7 @@
 //! field's name and the plugin is called back), and a widget can have a small property menu
 //! (actions, toggles, a colour from a few) shown while it's selected (`widget.menu`). Since API 5 a
 //! callback can open the plugin's panel, whose callbacks get the widget and can redraw it
-//! ([`panel_callback`]). Since API 10 a callback can ask to be called back once more after a delay
+//! ([`panel_callback`]). Since API 13 a callback can ask to be called back once more after a delay
 //! (a timer: [`PendingTimer`], fired by [`Session::widget_timers_tick`] or `widget.fireTimers`).
 //! See `docs/plugins.md`.
 
@@ -425,7 +425,7 @@ fn props(d: &WidgetNode, root: bool) -> Map<String, Value> {
     p
 }
 
-/// A widget's timer waiting to fire (API 10): one call back, kept for the session only (a saved
+/// A widget's timer waiting to fire (API 13): one call back, kept for the session only (a saved
 /// file, a copy or a live session doesn't carry it).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingTimer {
@@ -466,8 +466,8 @@ fn schedule(s: &mut Session, m: &Manifest, w: NodeId, timers: Vec<WidgetTimer>) 
     if timers.is_empty() {
         return Ok(());
     }
-    if m.api < 10 {
-        return Err(bad(cmd, format!("{}: timers need plugin API 10", m.name)));
+    if m.api < 13 {
+        return Err(bad(cmd, format!("{}: timers need plugin API 13", m.name)));
     }
     let (doc, install) = (s.ds()?.uid, generation(s, &m.id));
     let pending = &mut s.plugins.timers;

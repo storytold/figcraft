@@ -268,6 +268,17 @@ impl FigApp {
         self.session.docs.iter().filter(|d| self.shows(d.uid) && needs_copy(&self.session, d))
     }
 
+    /// Whether this quit may go without asking about unsaved changes: Preferences ▸ Keep unsaved
+    /// files when quitting is on and every unsaved file's recovery copy was just written, so they
+    /// open again at the next start. Marks the quit ([`UiState::kept_unsaved`](crate::UiState)) so
+    /// the desktop app keeps the copies instead of removing them. A copy that can't be written
+    /// answers `false`: the quit asks, and nothing is lost without the person's answer.
+    pub fn quit_keeps_unsaved(&mut self) -> bool {
+        let kept = self.session.prefs.keep_unsaved && self.services.copy_unsaved(&self.session);
+        self.ui.kept_unsaved = kept;
+        kept
+    }
+
     /// The names of [`Self::unsaved_files`].
     fn unsaved(&self) -> Vec<String> {
         self.unsaved_files().map(|d| d.doc.name.clone()).collect()
@@ -296,6 +307,9 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
     std::mem::swap(&mut app.ui.property_copy, &mut p.ui.property_copy);
     std::mem::swap(&mut app.ui.quit, &mut p.ui.quit);
     std::mem::swap(&mut app.ui.dark, &mut p.ui.dark);
+    // The UI language is the app's: every window, a new one too, mirrors while it reads right to
+    // left, and all of them follow a change of language made in any one.
+    std::mem::swap(&mut app.ui.mirrored, &mut p.ui.mirrored);
     std::mem::swap(&mut app.canvas, &mut p.canvas);
     std::mem::swap(&mut app.worker, &mut p.worker);
     std::mem::swap(&mut app.field_focus, &mut p.field_focus);
@@ -306,18 +320,10 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
 
 /// Open a window (`window.new`) with open file `index` moved into it, the file at `path`, or a new
 /// file, at screen point `at` (else beside this window). Returns its id. With one window (the
-/// browser) or a screen reader running, a file opens as a tab here instead (and the error says so).
+/// browser) a file opens as a tab here instead (and the error says so). Every window publishes its
+/// own screen-reader tree, so a screen reader running changes nothing.
 pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<&str>, at: Option<Pos2>) -> Result<u64, String> {
-    // shortcut: eframe 0.37 gives only the main window an AccessKit adapter, so other windows have
-    // no screen-reader tree; while a screen reader runs files stay tabs here. Upgrade when eframe
-    // adapts every viewport.
-    let one = if ctx.embed_viewports() {
-        Some("This build has one window: files open as tabs")
-    } else if crate::a11y::active(ctx) {
-        Some("With a screen reader running, files open as tabs in the main window")
-    } else {
-        None
-    };
+    let one = ctx.embed_viewports().then_some("This build has one window: files open as tabs");
     let uid = match (index, path) {
         (Some(i), _) => match (app.session.docs.get(i), one) {
             (Some(_), Some(why)) => return Err(why.into()),
@@ -469,7 +475,7 @@ pub fn list(app: &FigApp) -> Value {
                 "active": shown.map(|d| d.doc.name.as_str()),
                 "focused": id == app.windows.focused,
             });
-            if let (Some(out), Value::Object(geo)) = (out.as_object_mut(), geo.json(&app.monitors)) {
+            if let (Some(out), Value::Object(geo)) = (out.as_object_mut(), geo.json(&app.monitors, &app.restore.screens)) {
                 out.extend(geo);
             }
             out
@@ -509,12 +515,18 @@ pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
     }
     let hold = !app.unsaved().is_empty() || !app.windows.list.is_empty();
     request_close(app, ctx);
-    if hold { CloseDecision::Hold } else { CloseDecision::Close }
+    // The project library couldn't be kept: asked first ([`FigApp::projects_kept_for_quit`]).
+    if hold || app.ui.home_view.projects.quit_unsaved.is_some() { CloseDecision::Hold } else { CloseDecision::Close }
 }
 
 /// The custom title bar's Close button uses the same unsaved-file check as a system close event.
+/// Closing the last window quits without asking when quitting keeps the unsaved files
+/// ([`FigApp::quit_keeps_unsaved`]).
 pub(crate) fn request_close(app: &mut FigApp, ctx: &Context) {
-    if !app.unsaved().is_empty() {
+    let quits = app.windows.current == 0 && app.windows.list.is_empty();
+    let unsaved = !app.unsaved().is_empty();
+    let keeps = unsaved && quits && app.quit_keeps_unsaved();
+    if unsaved && !keeps {
         app.ui.confirm_close = true;
         ctx.request_repaint();
     } else {
@@ -523,6 +535,11 @@ pub(crate) fn request_close(app: &mut FigApp, ctx: &Context) {
 }
 
 fn close_current(app: &mut FigApp, ctx: &Context) {
+    // Quitting: the project library's changes are kept first, or the person is asked.
+    if app.windows.current == 0 && app.windows.list.is_empty() && !app.projects_kept_for_quit() {
+        ctx.request_repaint();
+        return;
+    }
     // Once only: a second close of the same window before [`begin`] runs (two quits while the
     // main window is hidden, when only the app's logic runs) would act on the window that took its
     // place, without asking about that window's files.
@@ -530,6 +547,12 @@ fn close_current(app: &mut FigApp, ctx: &Context) {
         app.windows.closing.push(app.windows.current);
     }
     ctx.request_repaint_of(ViewportId::ROOT);
+}
+
+/// Quit without the project library's changes, which couldn't be kept (the person chose to).
+pub(crate) fn quit_now(app: &mut FigApp, ctx: &Context) {
+    app.ui.home_view.projects.quit_anyway = true;
+    close_current(app, ctx);
 }
 
 /// What the unsaved-changes question was answered with.
@@ -917,6 +940,7 @@ fn leave(app: &mut FigApp, mut e: Entered, ctx: Option<&Context>) {
         w.active = shown.or(w.active);
         if let Some(ctx) = ctx {
             w.geo.track(ctx);
+            w.geo.settle(ctx);
         }
         w.pane = e.pane;
     }

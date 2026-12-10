@@ -76,6 +76,10 @@ impl<'d> Exporter<'d> {
                 if let (ImageScaleMode::Crop, Some(c)) = (img.scale_mode, img.crop) {
                     f.push(("transform", matrix(Affine::new(c))));
                 }
+                // The file places a tile grid by its scale and quarter turns only.
+                if img.scale_mode == ImageScaleMode::Tile && img.tile_transform != figcraft_doc::color::IDENTITY6 {
+                    self.warn("tiled images moved, turned or flipped in their layer were written starting upright at the layer's corner");
+                }
                 let x = img.filters.sanitized();
                 if !x.is_identity() {
                     // The file's tint is positive towards magenta, ours towards green; `0.0 -` keeps zero positive.
@@ -191,8 +195,9 @@ impl<'d> Exporter<'d> {
         }
     }
 
-    /// Effect `index` of a layer, with the variables `bound` to its fields.
-    pub(super) fn effect(&mut self, x: &figcraft_doc::Effect, index: usize, bound: &Bound) -> Kv<'static> {
+    /// Effect `index` of a layer, with the variables `bound` to its fields; `None` (with a
+    /// warning) for an effect the format can't hold.
+    pub(super) fn effect(&mut self, x: &figcraft_doc::Effect, index: usize, bound: &Bound) -> Option<Kv<'static>> {
         let mut f: Fields = vec![("visible", b(x.visible))];
         let vars = [
             ("color", "colorVar"),
@@ -277,7 +282,11 @@ impl<'d> Exporter<'d> {
                 }
                 f.extend(glass);
             }
+            EffectKind::Shader(_) => {
+                self.warn("shader effects are left out: the format has none");
+                return None;
+            }
         }
-        o(f)
+        Some(o(f))
     }
 }

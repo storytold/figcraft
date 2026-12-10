@@ -109,7 +109,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
             };
             confined(&a.roots, || files::export(&a.file, &a.out, &target, io))
         }
-        Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, a.strict, io)),
+        Command::Convert(a) => confined(&a.roots, || files::convert(&a.input, &a.output, &a.library, a.strict, io)),
         Command::Render(a) => confined(&a.roots, || files::render(&a.file, &a.out, a.scale.scale, a.page.as_deref(), io)),
         Command::Run(a) => confined(&a.roots, || files::run_script(&a.script, a.input.as_deref(), a.out.as_deref(), a.strict, io)),
         Command::Commands(a) => {
@@ -297,21 +297,28 @@ fn check(command: &Command) -> CliResult<()> {
     };
     match command {
         Command::Export(a) if a.strict && !files::export_reports_losses(a.format.as_deref(), &a.out) => {
-            return unchecked(&format!("--out {}", a.out), "fig, penpot and xml exports");
+            return unchecked(&format!("--out {}", a.out), "fig, jam, penpot and xml exports");
         }
         Command::Export(a) if a.strict && a.vd_compat == figcraft_doc::VdCompat::Ignore && files::export_writes_xml(a.format.as_deref(), &a.out) => {
             return Err(CliError::Usage("--strict can't check --vd-compat ignore, which drops what it can't draw without saying so".into()));
         }
-        Command::Convert(a) if a.strict && !files::save_reports_losses(&a.output) => {
-            return unchecked(&format!("OUT {}", a.output), ".fig, .penpot and .figcraft output");
+        // With --library, --strict also holds the conversion to linking every frame.
+        Command::Convert(a) if a.strict && a.library.is_empty() && !files::save_reports_losses(&a.output) => {
+            return unchecked(&format!("OUT {}", a.output), ".fig, .jam, .penpot and .figcraft output");
         }
         Command::Run(a) if a.strict && !a.out.as_deref().is_some_and(files::save_reports_losses) => {
-            return unchecked(&format!("--out {}", a.out.as_deref().unwrap_or("")), ".fig, .penpot and .figcraft output");
+            return unchecked(&format!("--out {}", a.out.as_deref().unwrap_or("")), ".fig, .jam, .penpot and .figcraft output");
         }
         _ => {}
     }
     match command {
-        Command::Convert(a) => refuse("OUT", &a.output, &a.input, a.in_place)?,
+        Command::Convert(a) => {
+            refuse("OUT", &a.output, &a.input, a.in_place)?;
+            // A library other files link to is never replaced by the conversion, --in-place or not.
+            if let Some(library) = a.library.iter().find(|library| same_file(&a.output, library)) {
+                return Err(CliError::Usage(format!("OUT {} is the --library {library}, which it would replace: choose another file", a.output)));
+            }
+        }
         Command::Run(a) => {
             if let (Some(out), Some(input)) = (&a.out, &a.input) {
                 refuse("--out", out, input, a.in_place)?;

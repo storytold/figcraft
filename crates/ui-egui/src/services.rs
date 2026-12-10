@@ -38,9 +38,10 @@ pub trait Services {
     fn deliver_document(&mut self, name: &str, bytes: &[u8], _file: FileSnapshot) -> Delivery {
         if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
     }
-    /// The document file a host page opened, where the app runs inside one (the browser's host
-    /// mode): a Save of that document keeps this name instead of the document's own.
-    fn host_file(&self) -> Option<String> {
+    /// The document file a host page opened as the tab `doc` (a document uid), where the app runs
+    /// inside one (the browser's host mode): a Save of that document keeps this name instead of
+    /// the document's own. Any other tab has none, so it never goes out under the host's file.
+    fn host_file(&self, _doc: u64) -> Option<String> {
         None
     }
     /// A folder to write several files into.
@@ -104,9 +105,32 @@ pub trait Services {
     }
     /// After a panic in a frame: keep recovery copies of unsaved files.
     fn emergency_save(&mut self, _session: &Session) {}
+    /// Quitting can keep recovery copies of unsaved files for the next start (the desktop app,
+    /// while its recovery folder is there): only then may a quit skip the unsaved-changes question
+    /// (Preferences ▸ Keep unsaved files when quitting).
+    fn keeps_unsaved(&self) -> bool {
+        false
+    }
+    /// Write the recovery copies of `session`'s unsaved files now, and say whether every one's
+    /// latest changes are on disk. A quit skips the unsaved-changes question only then; when a
+    /// copy can't be written it asks as usual.
+    fn copy_unsaved(&mut self, _session: &Session) -> bool {
+        false
+    }
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// Keep the project library now (folders, favourites); `Err`: why it wasn't kept. Unless
+    /// `overwrite`, a library another app window saved since this one last read or kept it is
+    /// left as it is ([`ProjectsNotSaved::Changed`](crate::ProjectsNotSaved::Changed)).
+    fn save_projects(&mut self, _projects: &figcraft_engine::projects::Projects, _overwrite: bool) -> Result<(), crate::ProjectsNotSaved> {
+        Ok(())
+    }
+    /// The project library as it is kept now (another app window's changes), which later saves
+    /// build on.
+    fn reload_projects(&mut self) -> Result<figcraft_engine::projects::Projects, String> {
+        Err("no library is kept here".into())
+    }
     /// Why the last [`save_prefs`](Self::save_prefs) didn't keep the preferences, once: the app
     /// tells the person ([`FigApp::save_prefs`](crate::FigApp::save_prefs)).
     fn prefs_not_saved(&mut self) -> Option<String> {
@@ -193,9 +217,9 @@ pub fn unreadable(name: &str) -> String {
 }
 
 /// Why a document handed to a page hosting the browser build counts as not saved when the page
-/// never answered: it waited `secs` seconds.
-pub fn save_unconfirmed(secs: usize) -> String {
-    i18n::trn("the page hosting FigCraft didn't confirm it within {n} seconds", secs, &[])
+/// never answered: it waited `ms` milliseconds (shown in seconds to a tenth: "1.5 seconds").
+pub fn save_unconfirmed(ms: u64) -> String {
+    i18n::trn_decimal("the page hosting FigCraft didn't confirm it within {n} seconds", ms as f64 / 1000.0, 1, &[])
 }
 
 /// Why a document handed to a page hosting the browser build counts as not saved when the page
