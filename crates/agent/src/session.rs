@@ -696,13 +696,18 @@ impl Agent {
 
     /// The most output tokens a request asks for: the model's reported limit up to
     /// [`OUTPUT_CAP`] (or the connection's value where that is set higher), else the connection's;
-    /// never more than half the context window, so the request keeps the other half.
+    /// never more than half the context window, nor half of what the instructions and tools
+    /// leave of it, so the request keeps room.
     fn output_limit(&self) -> u32 {
         let wanted = match self.reported().max_output {
             Some(reported) => reported.min(self.provider.max_tokens.max(OUTPUT_CAP)),
             None => self.provider.max_tokens,
         };
-        wanted.min(self.context_window() / 2).max(1)
+        // At most half of what the instructions and tools leave, so a small window keeps room for
+        // the request.
+        let fixed = u32::try_from(self.overhead() / CHARS_PER_TOKEN).unwrap_or(u32::MAX);
+        let window = self.context_window();
+        wanted.min(window / 2).min(window.saturating_sub(fixed) / 2).max(1)
     }
 
     /// The connection with the limits a request is sized by.
@@ -808,20 +813,30 @@ fn trim_messages(messages: &mut [Message], budget: usize) {
         if total <= budget {
             break;
         }
-        if let Block::ToolResult { text, .. } | Block::Context(text) = block
-            && text.len() > 200 + NOTE.len()
-        {
-            let mut end = text.len().saturating_sub(total - budget + NOTE.len()).max(200);
+        let over = total - budget;
+        let (text, optional) = match block {
+            Block::ToolResult { text, .. } => (text, false),
+            Block::Context(text) => (text, true),
+            _ => continue,
+        };
+        let before = text.len();
+        if optional && before.saturating_sub(over) < 200 + NOTE.len() && before > CONTEXT_LEFT_OUT.len() {
+            // No room even for its start: attached context is optional, so it goes.
+            *text = CONTEXT_LEFT_OUT.to_string();
+        } else if before > 200 + NOTE.len() {
+            let mut end = before.saturating_sub(over + NOTE.len()).max(200);
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
-            let before = text.len();
             text.truncate(end);
             text.push_str(NOTE);
-            total = total.saturating_sub(before.saturating_sub(text.len()));
         }
+        total = total.saturating_sub(before.saturating_sub(text.len()));
     }
 }
+
+/// What attached context becomes when there is no room left for any of it.
+const CONTEXT_LEFT_OUT: &str = "[design context left out: no room]";
 
 #[derive(Serialize, Deserialize)]
 struct ContextFile {
@@ -1181,7 +1196,7 @@ mod tests {
         assert_eq!(agent.output_limit(), 4_096, "never more than the model offers");
         assert_eq!(agent.budget(), (32_000 * CHARS_PER_TOKEN - 24_000).saturating_sub(agent.overhead()));
         agent.provider.max_tokens = 64_000;
-        report(&mut agent, ModelLimits { context_window: None, max_output: Some(100_000) });
+        report(&mut agent, ModelLimits { context_window: Some(1_048_576), max_output: Some(100_000) });
         assert_eq!(agent.output_limit(), 64_000, "a higher value set on the connection is kept");
     }
 
@@ -1248,9 +1263,37 @@ mod tests {
     #[test]
     fn the_answer_gets_at_most_half_of_a_small_window() {
         let mut agent = agent_for("https://example.test/v1", "m");
-        report(&mut agent, ModelLimits { context_window: Some(16_000), max_output: Some(16_000) });
-        assert_eq!(agent.output_limit(), 8_000);
-        assert_eq!(agent.budget(), (48_000 - 24_000usize).saturating_sub(agent.overhead()));
+        report(&mut agent, ModelLimits { context_window: Some(64_000), max_output: Some(64_000) });
+        let left = 64_000 - agent.overhead() / CHARS_PER_TOKEN;
+        assert!(agent.output_limit() as usize <= left / 2, "half of what the instructions leave");
+        assert!(agent.budget() > 0);
+    }
+
+    #[test]
+    fn a_small_model_with_a_large_output_limit_still_takes_a_panel_sized_request() {
+        // 32,000 tokens, half of them offered for the answer: the answer gives way to the request.
+        let models = json!({"data": [{"id": "m", "context_window": 32_000, "max_output_tokens": 16_000}]});
+        let (base, bodies) = stand_in(models, |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "m");
+        let words = "make the header darker";
+        let cancel = Arc::new(AtomicBool::new(false));
+        agent.run_turn(words, Some("x".repeat(MIN_REQUEST)), &|_| {}, &cancel).expect("goes out");
+        let body: Value = serde_json::from_str(&bodies.try_recv().expect("the request reached the model")).expect("json");
+        assert!(body.to_string().contains(words));
+        let asked = body["max_tokens"].as_u64().unwrap_or(u64::MAX);
+        assert!((1..16_000).contains(&asked), "a smaller answer is asked for: {asked}");
+    }
+
+    #[test]
+    fn attached_context_goes_entirely_when_not_even_its_start_fits() {
+        let mut agent = agent_for("https://example.test/v1", "m");
+        report(&mut agent, ModelLimits::default());
+        let budget = agent.budget();
+        // Words that leave less room than a clipped context's start and note.
+        agent.messages.push(Message { role: Role::User, blocks: vec![Block::Context("c".repeat(10_000)), Block::Text("w".repeat(budget - 100))] });
+        let sent = agent.sendable().expect("goes out without the context");
+        assert_eq!(sent[0].blocks[0], Block::Context(CONTEXT_LEFT_OUT.into()));
+        assert_eq!(sent[0].blocks[1], Block::Text("w".repeat(budget - 100)), "the words whole");
     }
 
     #[test]

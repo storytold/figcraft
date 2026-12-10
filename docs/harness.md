@@ -254,7 +254,8 @@ limit (`max_output_tokens`, `max_completion_tokens`, `top_provider.max_completio
 after a minute, and at once when the connection changes. A lookup that takes longer than ten
 seconds counts as failed, and Stop ends the request at once while it waits. The answer may use the reported output
 limit up to 32,768 tokens (or a higher `maxTokens` saved on the connection), never more than half
-the context window; an OpenAI-compatible request sends it as `max_tokens` only when the endpoint
+the context window nor half of what the instructions and tool definitions leave of it, so a small
+model still has room for the request; an OpenAI-compatible request sends it as `max_tokens` only when the endpoint
 reported one. The conversation is sized at about three characters a token, and each image as
 about 1,600 tokens, which is what providers charge for a scaled-down image whatever its encoded
 size: the window less the
@@ -268,7 +269,8 @@ tool call keeps its result, and the person's own words are never shortened there
 conversation that still does not fit is refused before it is sent. The attached context travels
 in a block of its own beside the person's words, so older context is left out before any of them,
 and the newest request is refused as too large only when its words and images alone do not fit:
-its attached context is clipped to the room the model has. The check runs on a shortened copy, so a refused request leaves the conversation as it
+its attached context is clipped to the room the model has, or left out with a note when not even
+its start fits. The check runs on a shortened copy, so a refused request leaves the conversation as it
 was. The conversation itself is shortened only once the model's limits are known: a
 reopened one is not trimmed when it is loaded, and while a lookup has failed each request sends a
 shortened copy, so the conversation keeps every step for when the lookup succeeds. For a model that
