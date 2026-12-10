@@ -83,13 +83,16 @@ pub struct Shown {
     uid: u64,
     page: Option<NodeId>,
     listed: Weak<Document>,
+    /// The file changed during a drag or a text preview: the rows wait to be listed again and
+    /// nothing applies meanwhile.
+    pub stale: bool,
     /// Just opened: the keyboard goes to the window.
     focus: bool,
 }
 
 /// Open the window on the page in front (it lists on its first frame).
 pub fn open(app: &mut FigApp) {
-    app.ui.check_designs = Some(Shown { rows: Vec::new(), uid: 0, page: None, listed: Weak::new(), focus: true });
+    app.ui.check_designs = Some(Shown { rows: Vec::new(), uid: 0, page: None, listed: Weak::new(), stale: false, focus: true });
 }
 
 /// Ask `variable.suggest` again when the file in front, its page or its version changed since the
@@ -101,28 +104,56 @@ fn list_when_changed(app: &mut FigApp) {
         return;
     };
     let page = app.session.page().ok();
-    // A drag or a text preview changes the file every frame: the list waits for it to end.
-    if ds.interaction.is_some()
-        || ds.text_preview.is_some()
-        || (shown.uid == ds.uid && shown.page == page && shown.listed.as_ptr() == Arc::as_ptr(&ds.doc))
-    {
+    let same_file = shown.uid == ds.uid;
+    let same_view = same_file && shown.page == page;
+    if same_view && shown.listed.as_ptr() == Arc::as_ptr(&ds.doc) {
         return;
     }
     let uid = ds.uid;
+    // A drag or a text preview changes the file every frame: the list waits for it to end and
+    // nothing applies meanwhile; another file or page drops the rows at once.
+    if ds.interaction.is_some() || ds.text_preview.is_some() {
+        if let Some(shown) = app.ui.check_designs.as_mut() {
+            shown.stale = true;
+            if !same_view {
+                shown.rows.clear();
+            }
+        }
+        return;
+    }
     let found = app.run("variable.suggest", json!({"scope": "page"}));
     let mut rows: Vec<Row> = found.iter().flat_map(|r| r["suggestions"].as_array().into_iter().flatten()).filter_map(Row::of).collect();
     // The weak reference keeps the listed version's address from being reused.
     let listed = app.session.ds().map(|d| Arc::downgrade(&d.doc)).unwrap_or_default();
     let Some(shown) = app.ui.check_designs.as_mut() else { return };
-    // A row still listed keeps the match the user picked.
-    for r in &mut rows {
-        let before = shown.rows.iter().find(|o| o.node == r.node && o.property == r.property).map(|o| o.picked()["id"].clone());
-        if let Some(i) = before.and_then(|id| r.matches.iter().position(|m| m["id"] == id)) {
+    if same_file {
+        keep_picks(&shown.rows, &mut rows);
+    }
+    shown.rows = rows;
+    shown.stale = false;
+    (shown.uid, shown.page, shown.listed) = (uid, page, listed);
+}
+
+/// Rows of the same file listed again keep the match the user picked, found by its kind, library
+/// and id (an id is unique only within one file or library).
+pub(crate) fn keep_picks(before: &[Row], rows: &mut [Row]) {
+    let key = |m: &Value| [m["type"].clone(), m["library"].clone(), m["id"].clone()];
+    for r in rows {
+        let picked = before.iter().find(|o| o.node == r.node && o.property == r.property).map(|o| key(o.picked()));
+        if let Some(i) = picked.and_then(|k| r.matches.iter().position(|m| key(m) == k)) {
             r.picked = i;
         }
     }
-    shown.rows = rows;
-    (shown.uid, shown.page, shown.listed) = (uid, page, listed);
+}
+
+/// What a text style sets that a row can bind a variable to: applying the style drops those
+/// bindings.
+const TEXT_STYLE_SETS: [&str; 3] = ["fontSize", "lineHeight", "letterSpacing"];
+
+/// Whether `r` is the text style row of a layer that also has a row for a value the style sets:
+/// Apply to all binds those variables and leaves the style, so no binding it makes is dropped.
+fn left_by_apply_all(rows: &[Row], r: &Row) -> bool {
+    r.property == "textStyle" && rows.iter().any(|o| o.node == r.node && TEXT_STYLE_SETS.contains(&o.property.as_str()))
 }
 
 /// What the user did in the window this frame.
@@ -154,7 +185,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             return;
         }
         Act::Apply(i) => shown.rows.get(i).map(Row::step).into_iter().collect(),
-        Act::All => shown.rows.iter().map(Row::step).collect(),
+        Act::All => shown.rows.iter().filter(|r| !left_by_apply_all(&shown.rows, r)).map(Row::step).collect(),
     };
     apply(app, steps);
 }
@@ -165,7 +196,7 @@ fn apply(app: &mut FigApp, steps: Vec<Value>) {
     let done = match steps.as_slice() {
         [] => return,
         [one] => app.run(one["command"].as_str().unwrap_or_default(), one["params"].clone()),
-        _ => app.run("command.batch", json!({"label": "Apply suggestions", "commands": steps})),
+        _ => app.run("command.batch", json!({"label": tr("Apply suggestions"), "commands": steps})),
     };
     if done.is_some() {
         // Said aloud too: the row (and the focus on its Apply) goes.
@@ -177,16 +208,23 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
     let mut act = Act::None;
     ui.set_width(380.0);
     let focus = std::mem::take(&mut shown.focus);
+    if shown.stale {
+        ui.label(RichText::new(tr("Waiting for the edit to finish…")).color(t.text_secondary).font(regular(11.0)));
+    }
     if shown.rows.is_empty() {
-        ui.add(egui::Label::new(tr("Nothing found: no hard-coded value on this page matches a variable or style.")).wrap());
+        if !shown.stale {
+            ui.add(egui::Label::new(tr("Nothing found: no hard-coded value on this page matches a variable or style.")).wrap());
+        }
     } else {
         let n = shown.rows.len();
         let intro = trf("Hard-coded values that match a variable or style: {n}", &[("n", &n)]);
         ui.add(egui::Label::new(RichText::new(intro).color(t.text_secondary).font(regular(11.0))).wrap());
         ui.add_space(6.0);
+        let left: Vec<bool> = shown.rows.iter().map(|r| left_by_apply_all(&shown.rows, r)).collect();
+        let enabled = !shown.stale;
         egui::ScrollArea::vertical().id_salt("check_designs").max_height(320.0).show(ui, |ui| {
             for (i, r) in shown.rows.iter_mut().enumerate() {
-                if ui.push_id((r.node, i), |ui| row(ui, t, r)).inner {
+                if ui.push_id((r.node, i), |ui| row(ui, t, r, enabled, left[i])).inner {
                     act = Act::Apply(i);
                 }
             }
@@ -195,7 +233,7 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         let close = widgets::button(ui, tr("Close"), false, true);
-        let all = widgets::button(ui, tr("Apply to all"), true, !shown.rows.is_empty());
+        let all = widgets::button(ui, tr("Apply to all"), true, !shown.rows.is_empty() && !shown.stale);
         if focus {
             if shown.rows.is_empty() { close.request_focus() } else { all.request_focus() }
         }
@@ -210,8 +248,9 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &mut Shown) -> Act {
 }
 
 /// One value: a swatch for a colour, the layer, the property and value, the match menu and Apply.
-/// True when Apply was clicked.
-fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row) -> bool {
+/// `enabled`: Apply can run; `left`: Apply to all leaves this text style row (see
+/// [`left_by_apply_all`]), which it says. True when Apply was clicked.
+fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row, enabled: bool, left: bool) -> bool {
     let mut apply = false;
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -228,7 +267,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row) -> bool {
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let picked = match_label(r.picked());
-            let button = widgets::button(ui, tr("Apply"), false, true);
+            let button = widgets::button(ui, tr("Apply"), false, enabled);
             let name = trf("Apply {match} to {property} of {layer}", &[("match", &picked), ("property", &property), ("layer", &r.name)]);
             a11y::named_button(&button, &name);
             apply = button.clicked();
@@ -242,12 +281,22 @@ fn row(ui: &mut egui::Ui, t: &Tokens, r: &mut Row) -> bool {
             });
         });
     });
+    if left {
+        let note = tr("Apply to all binds this layer's variables and leaves this style, which would drop them.");
+        ui.add(egui::Label::new(RichText::new(note).color(t.text_tertiary).font(regular(11.0))).wrap());
+    }
     apply
 }
 
-/// A match as its menu shows it: its name, its library's, and a near match's value.
+/// A match as its menu shows it: its name, whether it is a style or a variable (and its
+/// collection), its library's name, and a near match's value.
 fn match_label(m: &Value) -> String {
-    let mut s = m["name"].as_str().unwrap_or_default().to_string();
+    let name = m["name"].as_str().unwrap_or_default();
+    let mut s = match (m["type"].as_str(), m.get("collection").and_then(Value::as_str)) {
+        (Some("style"), _) => format!("{name} · {}", tr("Style")),
+        (_, Some(c)) => format!("{name} · {}", trf("Variable in {collection}", &[("collection", &c)])),
+        _ => format!("{name} · {}", tr("Variable")),
+    };
     if let Some(lib) = m.get("libraryName").and_then(Value::as_str) {
         s = format!("{s} · {lib}");
     }

@@ -82,3 +82,60 @@ fn apply_to_all_binds_every_row_in_one_undo_step() {
     u.frame(vec![]);
     assert!(rows(&u).len() >= 2, "listed again after undo: {:?}", rows(&u));
 }
+
+#[test]
+fn apply_to_all_keeps_a_text_layers_variable_over_a_text_style_that_would_drop_it() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    let a = crate::present_tests::id(&ex(&mut s, "text.create", json!({"text": "Title", "x": 0, "y": 0})));
+    let size = s.doc().unwrap().node(a).unwrap().kind.text().unwrap().style.font_size;
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "size", "type": "number", "value": size}));
+    ex(&mut s, "style.create", json!({"type": "text", "name": "Body", "from": a}));
+    let b = crate::present_tests::id(&ex(&mut s, "text.create", json!({"text": "Other", "x": 0, "y": 50})));
+    let mut u = opened(s);
+    let of_b: Vec<&str> = rows(&u).iter().filter(|r| r.node == b.0).map(|r| r.property.as_str()).collect();
+    assert!(of_b.contains(&"fontSize") && of_b.contains(&"textStyle"), "both are offered: {of_b:?}");
+    let undo = u.app.session.undo_depth().0;
+    press(&mut u, "Apply to all");
+    let doc = u.app.session.doc().unwrap();
+    let n = doc.node(b).unwrap();
+    assert!(n.bound.contains_key("fontSize"), "the font size stays bound: {:?}", n.bound);
+    assert!(n.styles.text.is_none(), "the text style, which would drop it, is left");
+    assert_eq!(u.app.session.undo_depth().0, undo + 1, "one undo step");
+}
+
+#[test]
+fn a_picked_match_is_kept_by_its_library_not_only_its_id() {
+    let m = |library: &str| json!({"type": "variable", "id": "VariableID:1", "name": "red", "library": library});
+    let row = |picked| crate::check_designs::Row {
+        node: 7,
+        name: "Box".into(),
+        property: "fills/0/color".into(),
+        value: json!("#FF0000"),
+        matches: vec![m("a"), m("b")],
+        picked,
+    };
+    let before = [row(1)];
+    let mut after = [row(0)];
+    crate::check_designs::keep_picks(&before, &mut after);
+    assert_eq!(after[0].picked, 1, "library b's variable stays picked, not a's of the same id");
+}
+
+#[test]
+fn nothing_applies_while_an_edit_is_in_progress() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "space", "type": "number", "value": 16}));
+    let a = rect(&mut s, json!({"cornerRadius": 16}));
+    let mut u = opened(s);
+    assert_eq!(rows(&u).len(), 1);
+    u.app.session.begin_interaction("Edit").unwrap();
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"name": "Moved"}})).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.ui.check_designs.as_ref().unwrap().stale, "the list waits for the edit");
+    press(&mut u, "Apply to all");
+    assert!(u.app.session.doc().unwrap().node(a).unwrap().bound.is_empty(), "nothing is bound from a list that waits");
+    u.app.session.commit_interaction().unwrap();
+    u.frame(vec![]);
+    assert!(!u.app.ui.check_designs.as_ref().unwrap().stale, "listed again once the edit is over");
+}
