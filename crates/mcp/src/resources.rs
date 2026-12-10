@@ -35,10 +35,13 @@ impl DesignDocument {
 
 /// The fields a walk for documents reads.
 pub(crate) const DOCUMENT_FIELDS: [&str; 2] = ["name", "markdown"];
+/// Levels one call of the walk reads. Each level nests two JSON values, and an attached app's
+/// reply is parsed with serde_json's nesting limit of 128, so a batch stays well under it.
+const WALK_DEPTH: u64 = 32;
 
 /// Every Markdown document layer on every page, in page and layer order, however deep.
 pub fn design_documents(b: &mut dyn Backend) -> Result<Vec<DesignDocument>, String> {
-    let tree = b.call("document.inspect", json!({"allPages": true, "depth": 64, "fields": DOCUMENT_FIELDS}))?;
+    let tree = b.call("document.inspect", json!({"allPages": true, "depth": WALK_DEPTH, "fields": DOCUMENT_FIELDS}))?;
     fn children(n: &Value) -> impl Iterator<Item = Value> + '_ {
         n.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().rev().cloned()
     }
@@ -56,9 +59,9 @@ pub fn design_documents(b: &mut dyn Backend) -> Result<Vec<DesignDocument>, Stri
                     page: page_name.to_string(),
                     markdown: md.to_string(),
                 }),
-                // An inspection stops at 64 levels and only counts the children there: go on below.
+                // A batch stops at WALK_DEPTH levels and only counts the children there: go on below.
                 (Some(id), None) if n.get("childCount").is_some() => {
-                    let deeper = b.call("node.get", json!({"id": id.0, "depth": 64, "fields": DOCUMENT_FIELDS}))?;
+                    let deeper = b.call("node.get", json!({"id": id.0, "depth": WALK_DEPTH, "fields": DOCUMENT_FIELDS}))?;
                     stack.extend(children(&deeper));
                 }
                 _ => stack.extend(children(&n)),

@@ -3072,19 +3072,8 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         image_names: image_names.clone(),
         images: images.clone(),
     });
-    let context = request_context(app, &layers);
-    app.chat.draft.clear();
-    app.chat.error = None;
-    if !layers.is_empty() || !image_names.is_empty() || !skill_names.is_empty() {
-        app.chat.entries.push(Entry::Refs { layers, images: image_names, skills: skill_names });
-    }
-    app.chat.entries.push(Entry::User(text.clone()));
-    app.chat.entries.push(Entry::Assistant(String::new()));
-    app.chat.running = true;
-    app.chat.window = Some(app.windows.focused);
-    app.chat.begin_turn(&app.session);
     let variants = app.chat.agents.variants.clamp(1, 3);
-    let mut model_text = text;
+    let mut model_text = text.clone();
     if !hidden.trim().is_empty() {
         model_text.push_str("\n\n");
         model_text.push_str(hidden.trim());
@@ -3092,6 +3081,17 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     if variants > 1 {
         model_text.push_str(&variant_instruction(variants));
     }
+    let context = request_context(app, &layers, model_text.len());
+    app.chat.draft.clear();
+    app.chat.error = None;
+    if !layers.is_empty() || !image_names.is_empty() || !skill_names.is_empty() {
+        app.chat.entries.push(Entry::Refs { layers, images: image_names, skills: skill_names });
+    }
+    app.chat.entries.push(Entry::User(text));
+    app.chat.entries.push(Entry::Assistant(String::new()));
+    app.chat.running = true;
+    app.chat.window = Some(app.windows.focused);
+    app.chat.begin_turn(&app.session);
     let sent = app.chat.worker.as_ref().map(|w| w.send_turn_with(model_text, context, images));
     if let Some(Err(e)) = sent {
         app.chat.entries.push(Entry::Error(e));
@@ -3101,16 +3101,17 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// Everything a request carries besides the person's words: the skills, the design system and
-/// documents, the pages and the layers' design context.
-pub(crate) fn request_context(app: &mut FigApp, layers: &[LayerRef]) -> Option<String> {
-    let mut context = selection_context(app, layers);
-    for extra in [pages_context(app), design_system(app), skills_catalog(&mut app.chat)].into_iter().flatten() {
-        context = Some(match context {
-            Some(c) => format!("{extra}\n\n{c}"),
-            None => extra,
-        });
-    }
-    context
+/// documents, the pages and the layers' design context. The documents get what is left of the
+/// smallest request a model takes after the rest and the `asked` bytes of the person's words.
+pub(crate) fn request_context(app: &mut FigApp, layers: &[LayerRef], asked: usize) -> Option<String> {
+    let selection = selection_context(app, layers);
+    let pages = pages_context(app);
+    let skills = skills_catalog(&mut app.chat);
+    // Each part is followed by a blank line, and the context by one before the words.
+    let used = asked + [&skills, &pages, &selection].into_iter().flatten().map(|s| s.len() + 2).sum::<usize>() + 4;
+    let design = design_system(app, figcraft_agent::session::MIN_REQUEST.saturating_sub(used));
+    let parts: Vec<String> = [skills, design, pages, selection].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// What the agent is told about the open document: the design context of the layers attached to
@@ -3320,8 +3321,9 @@ const REBUILD_PROMPT: &str = "[Rebuild the attached screenshot as an editable de
 - When done, take a screenshot of the new frame, compare it with the original, and fix the differences.]";
 
 /// The file's styles, variables, components and design-language documents, for the model to build
-/// with. `None` when the file has none, or when this conversation was already told the same.
-pub(crate) fn design_system(app: &mut FigApp) -> Option<String> {
+/// with, the documents within `room` bytes with the rest. `None` when the file has none, or when
+/// this conversation was already told the same.
+pub(crate) fn design_system(app: &mut FigApp, room: usize) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let styles = app.session.execute("style.list", &json!({})).ok().filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
     let variables = app.session.execute("variable.list", &json!({})).ok().filter(|v| {
@@ -3345,7 +3347,6 @@ pub(crate) fn design_system(app: &mut FigApp) -> Option<String> {
         }
         Err(_) => Vec::new(),
     };
-    let documents = app.session.doc().ok().and_then(figcraft_agent::documents::context);
     let mut text = String::new();
     if styles.is_some() || variables.is_some() || !components.is_empty() {
         text.push_str(
@@ -3365,6 +3366,7 @@ shadows with effectStyle, existing components with instance.create. Add a raw va
         text.push_str("\nComponents: ");
         text.push_str(&components.join(", "));
     }
+    let documents = app.session.doc().ok().and_then(|doc| figcraft_agent::documents::context(doc, room.saturating_sub(text.len() + 2)));
     if let Some(d) = documents {
         if !text.is_empty() {
             text.push_str("\n\n");

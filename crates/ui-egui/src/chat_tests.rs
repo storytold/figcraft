@@ -273,32 +273,60 @@ fn a_mention_offers_components_before_other_layers_of_the_same_name() {
 #[test]
 fn the_design_system_goes_once_per_conversation_until_it_changes() {
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
-    assert!(crate::chat::design_system(&mut app).is_none(), "an empty file has none to tell");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_none(), "an empty file has none to tell");
     node(&mut app.session, json!({"type": "component", "name": "Button", "x": 0, "y": 0, "width": 80, "height": 32})).expect("created");
-    let first = crate::chat::design_system(&mut app).expect("the components are told");
+    let first = crate::chat::design_system(&mut app, usize::MAX).expect("the components are told");
     assert!(first.contains("Button"));
-    assert!(crate::chat::design_system(&mut app).is_none(), "not again while it is the same");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_none(), "not again while it is the same");
     node(&mut app.session, json!({"type": "component", "name": "Badge", "x": 0, "y": 60, "width": 40, "height": 20})).expect("created");
-    assert!(crate::chat::design_system(&mut app).is_some_and(|t| t.contains("Badge")), "again once it changed");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_some_and(|t| t.contains("Badge")), "again once it changed");
 }
 
 #[test]
 fn a_request_carries_the_design_language_documents_and_again_once_one_changed() {
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
     let d = node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nShort sentences. No exclamation marks."})).expect("created");
-    let first = crate::chat::design_system(&mut app).expect("a file with only a document still tells it");
+    let first = crate::chat::design_system(&mut app, usize::MAX).expect("a file with only a document still tells it");
     assert!(first.contains("Short sentences. No exclamation marks."), "{first}");
     assert!(!first.contains("Build with it"), "no design system to build with is claimed");
-    assert!(crate::chat::design_system(&mut app).is_none(), "not again while it is the same");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_none(), "not again while it is the same");
     app.session.execute("node.set", &json!({"id": d, "props": {"markdown": "# Voice\n\nWarm and plain."}})).expect("edited");
-    assert!(crate::chat::design_system(&mut app).is_some_and(|t| t.contains("Warm and plain.")), "again once it changed");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_some_and(|t| t.contains("Warm and plain.")), "again once it changed");
 
     // An edit of the same length in the middle a long document is shortened by is a change too.
     let long = |word: &str| format!("# Rules\n\n{0}{word}{0}", "Keep it plain. ".repeat(2_000));
     app.session.execute("node.set", &json!({"id": d, "props": {"markdown": long("alpha")}})).expect("edited");
-    assert!(crate::chat::design_system(&mut app).is_some_and(|t| !t.contains("alpha")), "the middle is left out of the request");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_some_and(|t| !t.contains("alpha")), "the middle is left out of the request");
     app.session.execute("node.set", &json!({"id": d, "props": {"markdown": long("omega")}})).expect("edited");
-    assert!(crate::chat::design_system(&mut app).is_some(), "again after an edit in the part left out");
+    assert!(crate::chat::design_system(&mut app, usize::MAX).is_some(), "again after an edit in the part left out");
+}
+
+#[test]
+fn the_documents_take_only_the_room_the_rest_of_a_request_leaves() {
+    // A full design system and long documents, in a fresh conversation each time.
+    let populated = || {
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        app.session.execute("variable.createCollection", &json!({"name": "Theme"})).expect("collection");
+        for i in 0..300 {
+            app.session
+                .execute("style.create", &json!({"type": "paint", "name": format!("Brand colour {i:03}"), "value": "#3366ff"}))
+                .expect("style");
+            let v = json!({"collection": "Theme", "name": format!("colour/brand/{i:03}"), "type": "color", "value": "#3366ff"});
+            app.session.execute("variable.create", &v).expect("variable");
+        }
+        for _ in 0..4 {
+            node(&mut app.session, json!({"type": "document", "markdown": "Use the Button component for every action. ".repeat(1_000)}))
+                .expect("created");
+        }
+        app
+    };
+    let alone = crate::chat::request_context(&mut populated(), &[], 10).expect("told");
+    assert!(alone.contains("Use the Button component"), "documents go when there is room");
+    // A long request leaves the documents less room: the whole request still fits the smallest budget.
+    let asked = 15_000;
+    let crowded = crate::chat::request_context(&mut populated(), &[], asked).expect("told");
+    assert!(crowded.len() + 2 + asked <= figcraft_agent::session::MIN_REQUEST, "{} bytes", crowded.len() + 2 + asked);
+    assert!(crowded.contains("Use the Button component") && crowded.len() < alone.len(), "the documents gave way, shortened");
 }
 
 #[test]
@@ -306,7 +334,7 @@ fn an_agent_tab_request_carries_the_documents_in_its_provider_payload() {
     use std::io::{BufRead, BufReader, Read, Write};
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
     node(&mut app.session, json!({"type": "document", "markdown": "# Voice\n\nNo exclamation marks, ever."})).expect("created");
-    let context = crate::chat::request_context(&mut app, &[]);
+    let context = crate::chat::request_context(&mut app, &[], "Make a sign-up screen".len());
 
     // A stand-in OpenAI-compatible endpoint that hands over each request body and answers "Done."
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
