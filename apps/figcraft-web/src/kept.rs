@@ -188,8 +188,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        KeptShortcuts, KeptTeams, KeptTimerMusic, restore_name, restore_shortcuts, restore_teams, restore_timer_music, shortcuts,
-        teams, timer_music,
+        KeptShortcuts, KeptTeams, KeptTimerMusic, restore_name, restore_shortcuts, restore_teams, restore_timer_music, shortcuts, teams, timer_music,
     };
 
     /// The keymap's own keys are one table for the whole process here: tests that change them take
