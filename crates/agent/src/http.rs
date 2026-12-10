@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use rustls::pki_types::CertificateDer;
 use serde_json::Value;
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig};
 
@@ -46,9 +47,14 @@ fn root_certs_from(ca_file: Option<&OsStr>, system: bool) -> Result<Vec<Certific
     if let Some(path) = ca_file {
         let shown = Path::new(path).display().to_string();
         let pem = std::fs::read(path).map_err(|e| format!("can't read {CA_FILE} ({shown}): {e}"))?;
+        // ureq hands the certificates to rustls, which quietly skips one it can't use as an
+        // authority: only those it can use count (as live sessions count them).
+        let mut usable = rustls::RootCertStore::empty();
         let before = certs.len();
         for item in ureq::tls::parse_pem(&pem) {
-            if let PemItem::Certificate(c) = item.map_err(|e| format!("can't read the certificates in {CA_FILE} ({shown}): {e}"))? {
+            if let PemItem::Certificate(c) = item.map_err(|e| format!("can't read the certificates in {CA_FILE} ({shown}): {e}"))?
+                && usable.add(CertificateDer::from(c.der())).is_ok()
+            {
                 certs.push(c);
             }
         }
@@ -228,6 +234,17 @@ mod trust_tests {
         assert!(e.contains("has no certificate"), "{e}");
     }
 
+    /// A certificate block whose contents aren't a certificate would be skipped when the agent is
+    /// built, leaving only the other authorities: the file is refused instead.
+    #[test]
+    fn a_file_without_a_usable_certificate_is_an_error_naming_the_variable() {
+        let p = temp_file("not-x509.pem", "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n");
+        let e = root_certs_from(Some(p.as_os_str()), false);
+        std::fs::remove_file(&p).unwrap();
+        let e = e.expect_err("a file whose only certificate block isn't a certificate is an error");
+        assert!(e.contains(CA_FILE), "{e}");
+    }
+
     /// Windows and macOS always have a certificate store; Linux machines may not, so it is not checked there.
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
@@ -276,6 +293,8 @@ mod trust_tests {
         let url = format!("https://localhost:{port}/v1/models");
         let agent = |roots: Vec<Certificate<'static>>| Http {
             agent: ureq::Agent::config_builder()
+                // Straight to the local server, whatever proxy the environment names.
+                .proxy(None)
                 .tls_config(TlsConfig::builder().root_certs(RootCerts::new_with_certs(&roots)).build())
                 .http_status_as_error(false)
                 .build()

@@ -208,7 +208,10 @@ An `https` endpoint's certificate is always verified, against the authorities li
 certificate store (unless `FIGCRAFT_NO_SYSTEM_ROOTS` is set) and the PEM file `FIGCRAFT_CA_FILE`
 names. A model server behind a private or company authority works once that authority is added to
 the computer's trusted certificates or named in the variable. An unknown authority's error names
-both ways; an unreadable `FIGCRAFT_CA_FILE` fails every request rather than trusting less.
+both ways; an unreadable `FIGCRAFT_CA_FILE`, or one with no certificate the app can use, fails
+every request rather than trusting less. The authorities (or that error) are read once, the first
+time the agent needs them, and kept until FigCraft quits: after adding an authority to the
+computer or setting or fixing `FIGCRAFT_CA_FILE`, restart FigCraft.
 
 ## Step limit
 
