@@ -808,6 +808,7 @@ impl AdminReply {
             AdminReply::Links(links) => links.iter_mut().for_each(|l| l.access = l.access.for_reader(reads_comments)),
             AdminReply::Link(l) => l.link.access = l.link.access.for_reader(reads_comments),
             AdminReply::Team { files, .. } => files.iter_mut().for_each(|f| f.access = f.access.for_reader(reads_comments)),
+            AdminReply::TeamProjects { files, .. } => files.iter_mut().for_each(|f| f.team.access = f.team.access.for_reader(reads_comments)),
             _ => {}
         }
         self
