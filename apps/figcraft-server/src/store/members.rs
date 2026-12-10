@@ -347,7 +347,7 @@ impl Store {
     }
 
     /// `file` is on the team list now.
-    fn team_file(&self, file: &str) -> bool {
+    pub(super) fn team_file(&self, file: &str) -> bool {
         let today = self.today();
         self.files.get(file).is_some_and(|e| shared(e, today))
     }

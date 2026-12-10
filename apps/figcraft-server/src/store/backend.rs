@@ -29,13 +29,15 @@ fn changes_files(req: &Admin) -> bool {
 
 impl Store {
     /// Revoke link `link` of `file`, and the file's team links once it isn't shared any more:
-    /// whoever joined with any of them is disconnected.
+    /// whoever joined with any of them is disconnected, and so are the team's members in it when it
+    /// left the team list.
     fn revoke_all(&mut self, file: String, link: String) -> Handled {
         match self.revoke(&file, &link) {
             Ok(()) => {
                 let mut revoked = vec![(file.clone(), link)];
                 revoked.extend(self.team_unshared(&file).into_iter().map(|l| (file.clone(), l)));
-                Handled { revoked, ..Handled::from(AdminReply::Done) }
+                let unlisted = if self.cfg.hosting.members && !self.team_file(&file) { vec![file] } else { Vec::new() };
+                Handled { revoked, unlisted, ..Handled::from(AdminReply::Done) }
             }
             Err(reason) => AdminReply::Failed { reason }.into(),
         }

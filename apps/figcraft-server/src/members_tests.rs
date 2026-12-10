@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use figcraft_collab::Client;
 use figcraft_collab::message::{
-    Access, Admin, AdminReply, ClientMsg, MemberInfo, Membership, OpenHosting, OpenTeam, PROTOCOL, Redeem, ResolveTeam, ServerMsg, Signal, TeamInfo,
+    Access, Admin, AdminReply, ClientMsg, LibraryReply, MemberInfo, Membership, OpenHosting, OpenLibrary, OpenTeam, PROTOCOL, Redeem, ResolveTeam,
+    ServerMsg, Signal, TeamInfo,
 };
 use figcraft_collab_net::{Endpoint, NetLimits, manage};
 
@@ -341,6 +342,73 @@ fn the_last_admin_stays_one() {
     assert_eq!(request(&mut team, Admin::SetMember { id: ada.id.clone(), access: Access::Edit, admin: false }), AdminReply::Done);
     let AdminReply::Members(people) = operator(dir.path(), addr, Admin::Members) else { panic!("no members") };
     assert_eq!(people.iter().filter(|m| m.admin).map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Bob"]);
+}
+
+#[test]
+fn a_library_connection_opened_with_a_members_key_ends_with_them() {
+    let dir = TempDir::new("members-library");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (bob_key, bob) = member(dir.path(), addr, "Bob", Access::Edit, false);
+    let (mut team, _) = open_team(addr, &bob_key).unwrap();
+    let file = publish(&mut team, "Library");
+    let library = || {
+        let mut raw = Raw::connect(addr);
+        raw.send(&ClientMsg::OpenLibrary(OpenLibrary {
+            protocol: PROTOCOL,
+            file: file.clone(),
+            token: bob_key.clone(),
+            client_version: figcraft_collab::message::client_version(),
+        }));
+        match raw.next() {
+            ServerMsg::Library(r) => match *r {
+                LibraryReply::Ready { access } => (raw, access),
+                other => panic!("answered {other:?}"),
+            },
+            other => panic!("answered {other:?}"),
+        }
+    };
+    let (mut lib, access) = library();
+    assert_eq!(access, Access::Edit);
+    assert_eq!(operator(dir.path(), addr, Admin::SetMember { id: bob.id.clone(), access: Access::View, admin: false }), AdminReply::Done);
+    assert_eq!(refusal(&mut lib), CHANGED);
+    let (mut lib, access) = library();
+    assert_eq!(access, Access::View, "opened again with the access he has now");
+    assert_eq!(operator(dir.path(), addr, Admin::RemoveMember { id: bob.id.clone() }), AdminReply::Done);
+    assert_eq!(refusal(&mut lib), REMOVED);
+}
+
+#[test]
+fn a_member_in_a_file_that_leaves_the_team_list_is_disconnected() {
+    let dir = TempDir::new("members-unlisted");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (bob_key, _) = member(dir.path(), addr, "Bob", Access::Edit, false);
+    // The operator shares a file of their own with a join code: it is on the team list.
+    let (file, edit, view) = match operator(dir.path(), addr, Admin::Publish { name: "Shared".into(), snapshot: snapshot("Shared") }) {
+        AdminReply::Published { file, edit, view } => (file.id, edit, view),
+        other => panic!("not published: {other:?}"),
+    };
+    assert!(matches!(operator(dir.path(), addr, Admin::Code { file: file.clone(), token: view.token.clone() }), AdminReply::Code { .. }));
+    let (mut inside, ..) = hello(addr, &file, &bob_key, "Bob").unwrap();
+    let mut lib = Raw::connect(addr);
+    let version = figcraft_collab::message::client_version();
+    lib.send(&ClientMsg::OpenLibrary(OpenLibrary { protocol: PROTOCOL, file: file.clone(), token: bob_key.clone(), client_version: version }));
+    assert!(matches!(lib.next(), ServerMsg::Library(_)));
+    // Someone with the file's own edit link is in it too.
+    let (mut guest, ..) = hello(addr, &file, &edit.token, "Cy").unwrap();
+    // Sharing stops: the file leaves the list, and Bob's key no longer keeps him in it.
+    assert_eq!(operator(dir.path(), addr, Admin::Revoke { file: file.clone(), link: view.link.id.clone() }), AdminReply::Done);
+    assert!(refusal(&mut inside).contains("left the team list"));
+    assert!(refusal(&mut lib).contains("left the team list"));
+    assert!(hello(addr, &file, &bob_key, "Bob").is_err());
+    // The link holder stays.
+    guest.send(&ClientMsg::Ping);
+    until(&mut guest, |m| match m {
+        ServerMsg::Pong => Some(()),
+        ServerMsg::Refused { reason } => panic!("the link holder was disconnected: {reason}"),
+        _ => None,
+    });
 }
 
 #[test]

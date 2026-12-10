@@ -19,8 +19,9 @@
 //! A server whose operator keeps a team of people ([`Backend::open_team`]) also takes member
 //! connections (a member's key opens them: requests about the team), invitations' codes (joining
 //! the team) and hellos with a member's key, which the hub tags with the member: such a person is
-//! shown by their name in the team (a rename signal of theirs is dropped), and changing or removing
-//! them in the team ends every connection of theirs ([`Handled::ended`]).
+//! shown by their name in the team (a rename signal of theirs is dropped), changing or removing
+//! them in the team ends every connection of theirs ([`Handled::ended`]), and a file that leaves
+//! the team list ends those in it ([`Handled::unlisted`]).
 //!
 //! Every connection is known by its client's address ([`ip_key`]; behind the configured reverse
 //! proxy, the one its `X-Forwarded-For` names): the transport caps connections per address and the
@@ -81,8 +82,9 @@ enum Kind {
     /// Managing the server's files; `comments`: its client reads comment links; `expiry`: link
     /// expiry (`message::LINK_EXPIRY`).
     Managing { comments: bool, expiry: bool },
-    /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
-    Library { file: String, access: Access, link: Option<String> },
+    /// Using `file`'s team library through link `link` of `access`, or as team member `member` (an
+    /// id): revoking the link, or changing or removing the member, disconnects.
+    Library { file: String, access: Access, link: Option<String>, member: Option<String> },
     /// Using the plugin directory; `publisher`: with the server's key; `reads`: what its client
     /// reads of an entry (`message::PLUGIN_HOSTS`, `message::PLUGIN_TEAM_LIBRARIES`).
     Plugins { publisher: bool, reads: message::PluginReads },
@@ -98,7 +100,7 @@ impl Kind {
     /// The team member whose connection this is.
     fn member(&self) -> Option<&str> {
         match self {
-            Kind::Joined { member, .. } => member.as_deref(),
+            Kind::Joined { member, .. } | Kind::Library { member, .. } => member.as_deref(),
             Kind::Team { member, .. } => Some(member),
             _ => None,
         }
@@ -180,6 +182,10 @@ pub const STOPPED: &str = "Sharing was stopped: the link you joined with no long
 /// What someone removed from a file is told: the session's end for them (they keep their copy;
 /// nothing retries).
 pub const REMOVED: &str = "You were removed from this session. Your copy stays open";
+
+/// What a team member in a file (or using its library) with their key is told when the file leaves
+/// the team list: their key no longer opens it.
+pub const UNLISTED: &str = "This file left the team list, so your key no longer opens it. Your copy stays open";
 
 /// Why a removed person's address can't join the file again.
 const BARRED: &str = "you were removed from this session";
@@ -601,11 +607,12 @@ impl<B: Backend> Hub<B> {
         if o.protocol != PROTOCOL {
             return refuse(&c.out, &unsupported(o.protocol));
         }
-        let (access, link) = match self.backend.admit(&o.file, &o.token) {
-            Ok(a) => (a.access.for_reader(message::reads_comments(&o.client_version)), a.link),
+        let (access, link, member) = match self.backend.admit(&o.file, &o.token) {
+            Ok(a) => (a.access.for_reader(message::reads_comments(&o.client_version)), a.link, a.member.map(|m| m.id)),
             Err(why) => return refuse(&c.out, &why),
         };
-        self.take_in(conn, c, Kind::Library { file: o.file, access, link }, &ServerMsg::Library(Box::new(LibraryReply::Ready { access })));
+        let kind = Kind::Library { file: o.file, access, link, member };
+        self.take_in(conn, c, kind, &ServerMsg::Library(Box::new(LibraryReply::Ready { access })));
     }
 
     /// A plugin directory connection: anyone may browse; a key, when given, must be the server's.
@@ -779,6 +786,20 @@ impl<B: Backend> Hub<B> {
         if let Some(ip) = handled.blocked {
             let users: Vec<u64> = self.conns.iter().filter(|(_, c)| c.ip == ip).map(|(k, _)| *k).collect();
             self.kick(&users, "this server no longer accepts connections from your address");
+        }
+        // Files that left the team list: the members in them by their keys are disconnected (who
+        // joined with one of the file's links stays while the link does).
+        for file in handled.unlisted {
+            let theirs: Vec<u64> = self
+                .conns
+                .iter()
+                .filter(|(_, c)| match &c.kind {
+                    Kind::Joined { file: f, member: Some(_), .. } | Kind::Library { file: f, member: Some(_), .. } => *f == file,
+                    _ => false,
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            self.kick(&theirs, UNLISTED);
         }
         // Members changed or removed: their sessions and member connections end, with the reason.
         for (member, why) in handled.ended {

@@ -14,13 +14,17 @@ pub struct Handled {
     /// An address was blocked ([`ip_key`]): its connections are dropped.
     pub blocked: Option<IpAddr>,
     /// Team members who were changed or removed: `(member id, why)`; each of their open
-    /// connections (in files and on member connections) is refused with the reason and closed.
+    /// connections (in files, on their libraries and on member connections) is refused with the
+    /// reason and closed.
     pub ended: Vec<(String, String)>,
+    /// Files that left the team list: whoever is in one, or uses its library, with a member's key
+    /// is refused ([`UNLISTED`](super::UNLISTED)) and closed.
+    pub unlisted: Vec<String>,
 }
 
 impl From<AdminReply> for Handled {
     fn from(reply: AdminReply) -> Self {
-        Self { reply, revoked: Vec::new(), removed: None, blocked: None, ended: Vec::new() }
+        Self { reply, revoked: Vec::new(), removed: None, blocked: None, ended: Vec::new(), unlisted: Vec::new() }
     }
 }
 
