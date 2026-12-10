@@ -129,6 +129,8 @@ fn answer(s: &mut Session, wire: &Arc<Mutex<Wire>>) -> usize {
             NetRequest::Share { .. } => NetReply::Share(Err("no".into())),
             NetRequest::Web { .. } => NetReply::Web(Err("no".into())),
             NetRequest::Http { .. } => NetReply::Http(Err("no".into())),
+            NetRequest::Team { .. } => NetReply::Team(Err("no".into())),
+            NetRequest::Redeem { .. } => NetReply::Redeem(Err("no".into())),
         };
         w.answers.push(Event::Net { job: *job, reply: Box::new(reply) });
     }

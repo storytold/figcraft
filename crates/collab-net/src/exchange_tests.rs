@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{
-    self, Access, Admin, AdminReply, ClientMsg, Detached, FileInfo, HostInfo, LibraryReply, LibraryReq, LinkInfo, NewLink, PluginEntry, PluginReply,
-    PluginReq, Presence, ServerMsg,
+    self, Access, Admin, AdminReply, ClientMsg, Detached, FileInfo, HostInfo, LibraryReply, LibraryReq, LinkInfo, MemberInfo, Membership, NewLink,
+    PluginEntry, PluginReply, PluginReq, Presence, ServerMsg, TeamInfo,
 };
 use figcraft_doc::{Document, NodeId};
-use figcraft_engine::live::{Event, NetReply, NetRequest, Shared, Status};
+use figcraft_engine::live::{Event, NetReply, NetRequest, Secret, Shared, Status};
 
 use crate::driver::{Driver, Socket};
 use crate::exchange::{self, Next};
@@ -54,7 +54,7 @@ fn server() -> Endpoint {
 fn job(key: Option<&str>, share: bool) -> Publish {
     let mut doc = Document::new("Poster");
     doc.repair();
-    Publish { server: server(), key: key.map(String::from), name: "Poster".into(), doc: Arc::new(doc), share, expires: None }
+    Publish { server: server(), key: key.map(String::from), name: "Poster".into(), doc: Arc::new(doc), share, expires: None, member: None }
 }
 
 fn config() -> GuestConfig {
@@ -581,4 +581,60 @@ fn a_library_check_hands_each_fetch_over_as_it_comes() {
     say(&mut d, &library(LibraryReply::Empty), t1);
     assert_eq!(fetched(&inbox.drain()), 1);
     assert!(!fetching.load(Ordering::SeqCst) && d.done());
+}
+
+/// A team member's key, and an invitation's code.
+const KEY: &str = "MemberKeyMemberKey0001";
+const CODE: &str = "InviteCodeInviteCode01";
+
+fn team_ready() -> ServerMsg {
+    let me = MemberInfo { id: "m1".into(), name: "Ada".into(), access: Access::Edit, admin: true, joined: 1, online: true };
+    ServerMsg::TeamReady(Box::new(TeamInfo { name: "Studio".into(), web: String::new(), me }))
+}
+
+/// The browser asks the team on a member connection with the key (never in the address), and an
+/// invitation's code makes a member; a key the server refuses is its refusal.
+#[test]
+fn the_browser_asks_the_team_with_the_members_key_and_joins_it_with_a_code() {
+    let ask = |req| NetRequest::Team { server: SERVER.into(), key: Secret(KEY.into()), req };
+    let (reply, sent) = background(ask(Some(Admin::Members)), &[team_ready(), admin(AdminReply::Members(Vec::new()))]);
+    assert!(matches!(&reply, NetReply::Team(Ok((info, Some(AdminReply::Members(m))))) if info.me.id == "m1" && m.is_empty()), "{reply:?}");
+    assert!(matches!(sent.as_slice(), [ClientMsg::OpenTeam(o), ClientMsg::Admin(Admin::Members)] if o.key == KEY), "{sent:?}");
+
+    let refused = ServerMsg::Refused { reason: "that key isn't a member's".into() };
+    let (reply, _) = background(ask(Some(Admin::Members)), &[refused]);
+    assert!(matches!(&reply, NetReply::Team(Err(e)) if e.contains("isn't a member's") && !e.contains(KEY)), "{reply:?}");
+
+    let joined = Membership {
+        key: KEY.into(),
+        team: TeamInfo {
+            name: "Studio".into(),
+            web: String::new(),
+            me: MemberInfo { id: "m2".into(), name: "Bo".into(), access: Access::View, admin: false, joined: 1, online: false },
+        },
+    };
+    let redeem = NetRequest::Redeem { server: SERVER.into(), code: Secret(CODE.into()), name: "Bo".into() };
+    let (reply, sent) = background(redeem, &[ServerMsg::Joined(Box::new(joined))]);
+    assert!(matches!(&reply, NetReply::Redeem(Ok(m)) if m.key == KEY && m.team.me.id == "m2"), "{reply:?}");
+    assert!(matches!(sent.as_slice(), [ClientMsg::Redeem(r)] if r.code == CODE && r.name == "Bo"), "{sent:?}");
+}
+
+/// A file put in the team from the browser goes up on a member connection; then the browser joins
+/// it with the key, and the file's links are its team link (no token).
+#[test]
+fn the_browser_puts_a_file_in_the_team_then_joins_it_with_the_key() {
+    let t0 = Instant::now();
+    let (mut d, inbox) = publish(Publish { member: Some(KEY.into()), ..job(None, false) }, t0);
+    assert_eq!(d.sock.opened, vec![SERVER], "no key in the address");
+    d.opened(t0);
+    assert!(matches!(last(&d), ClientMsg::OpenTeam(o) if o.key == KEY));
+    say(&mut d, &team_ready(), t0);
+    assert!(matches!(last(&d), ClientMsg::Admin(Admin::Publish { name, .. }) if name == "Poster"));
+    // A member's file has no share links: the server answers with the file alone.
+    say(&mut d, &admin(AdminReply::Files(vec![file()])), t0);
+    let events = inbox.drain();
+    let Some(Event::Published(p)) = events.last() else { panic!("{events:#?}") };
+    assert!(p.file == FILE && p.edit.contains("team=1") && !p.edit.contains(KEY) && p.view.is_empty() && p.owner.is_none(), "{p:?}");
+    d.opened(t0);
+    assert!(matches!(last(&d), ClientMsg::Hello(h) if h.token == KEY && h.file == FILE), "the join's hello carries the key");
 }

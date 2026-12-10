@@ -159,11 +159,17 @@ pub(crate) enum Next {
 /// gone, or the two versions can't talk. Anything else a server refuses a session with (it is
 /// busy, a limit was hit, the file couldn't be read just now) may pass, and servers of any version
 /// say so in these words, so a reason not listed here means try again.
-const FINAL_REFUSALS: [&str; 12] = [
+const FINAL_REFUSALS: [&str; 16] = [
     "isn't valid",
     "isn't on the server",
     "was removed from the server",
     "were removed from this session",
+    // A team member taken out of the team, or leaving it, and a key the team doesn't know (a
+    // member whose access changed joins again with it, and gets the new access).
+    "removed from the team",
+    "you left the team",
+    "isn't a team member's",
+    "isn't on the team list",
     "no longer accepts connections",
     "doesn't accept connections",
     "wrong session token",

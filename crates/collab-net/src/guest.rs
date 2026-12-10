@@ -197,8 +197,17 @@ pub(crate) fn upload_file(
 }
 
 /// Upload the document; the join settings for the new file, its links and the server's hosting.
+/// A team member's upload goes on a member connection, and the file is joined with the key.
 fn upload(job: &Publish, mut cfg: GuestConfig) -> Result<(GuestConfig, Published, Option<HostInfo>), String> {
-    let (edit, published, hosting) = upload_file(&job.server, job.key.as_deref(), &job.name, &job.doc, &cfg.limits, cfg.connect_timeout)?;
+    let (edit, published, hosting) = match job.member.as_deref() {
+        Some(key) => {
+            let publish = vec![requests::upload(&job.name, &job.doc)?];
+            let (_, replies) = manage::team(&job.server, key, publish, &cfg.limits, cfg.connect_timeout)?;
+            let (invite, published) = requests::member_uploaded(&job.server, replies.into_iter().next(), key)?;
+            (invite, published, None)
+        }
+        None => upload_file(&job.server, job.key.as_deref(), &job.name, &job.doc, &cfg.limits, cfg.connect_timeout)?,
+    };
     cfg.invite = edit;
     Ok((cfg, published, hosting))
 }

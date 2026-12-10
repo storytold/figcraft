@@ -2,13 +2,15 @@
 //! order: managing its files with the server's key ([`Manage`], [`request`]; the app publishes
 //! through it, and the server's command line uses it to reach a running server), and using a
 //! file's team library with one of the file's share links ([`OpenLibrary`], [`library`]), and its
-//! plugin directory ([`OpenPlugins`], [`plugins`]: anyone browses, the key publishes).
+//! plugin directory ([`OpenPlugins`], [`plugins`]: anyone browses, the key publishes). A team
+//! member asks the team with their key ([`OpenTeam`], [`team`]), and an invitation's code makes
+//! someone a member ([`Redeem`], [`redeem`]).
 
 use std::time::Duration;
 
 use figcraft_collab::message::{
-    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReply,
-    PluginReq, ServerMsg,
+    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, Membership, OpenHosting, OpenLibrary, OpenPlugins, OpenTeam,
+    PROTOCOL, PluginReply, PluginReq, Redeem, ServerMsg, TeamInfo,
 };
 use figcraft_engine::live::Shared;
 use tungstenite::{Bytes, Message, WebSocket};
@@ -18,7 +20,7 @@ use crate::join::ask;
 use crate::net::{Duplex, NetLimits, config, open};
 pub(crate) use crate::requests::REFUSED;
 use crate::requests::{
-    code_requests, comment_request, directory_error, expiry_error, hosting_error, link_requests, made_comment, made_links, shared,
+    code_requests, comment_request, directory_error, expiry_error, hosting_error, link_requests, made_comment, made_links, shared, team_error,
 };
 
 type Ws = WebSocket<Duplex>;
@@ -79,6 +81,54 @@ pub fn hosting(
     }
     close(ws);
     Ok((info, replies))
+}
+
+/// As a member of the team on the server at `server`, with the member's `key`: who the member is
+/// there, and the team's replies to `requests`, in order. Fails when the server can't be reached or
+/// refuses the key (a request the member may not make is a [`AdminReply::Failed`] reply); a server
+/// older than team members can't read the opening. Never echoes the key.
+pub fn team(
+    server: &Endpoint,
+    key: &str,
+    requests: Vec<Admin>,
+    limits: &NetLimits,
+    timeout: Duration,
+) -> Result<(TeamInfo, Vec<AdminReply>), String> {
+    let open = OpenTeam { protocol: PROTOCOL, client_version: message::client_version(), key: key.to_string() };
+    let mut ws = connect(server, limits, timeout)?;
+    send(&mut ws, &ClientMsg::OpenTeam(open))?;
+    let info = reply(&mut ws, limits, |m| match m {
+        ServerMsg::TeamReady(i) => Some(*i),
+        _ => None,
+    })
+    .map_err(|e| team_error(server, e))?;
+    let mut replies = Vec::with_capacity(requests.len());
+    for r in requests {
+        send(&mut ws, &ClientMsg::Admin(r))?;
+        replies.push(reply(&mut ws, limits, |m| match m {
+            ServerMsg::Admin(r) => Some(r.read()),
+            _ => None,
+        })?);
+    }
+    close(ws);
+    Ok((info, replies))
+}
+
+/// Join the team on the server at `server` with an invitation's `code`, going by `name` there: the
+/// new member's key (kept by the app) and the team. Fails with the server's own words for a wrong,
+/// used-up or expired code (the error starts with [`REFUSED`]); a server older than team members
+/// can't read the request. Never echoes the code.
+pub fn redeem(server: &Endpoint, code: &str, name: &str, limits: &NetLimits, timeout: Duration) -> Result<Membership, String> {
+    let ask = Redeem { protocol: PROTOCOL, client_version: message::client_version(), code: code.to_string(), name: name.to_string() };
+    let mut ws = connect(server, limits, timeout)?;
+    send(&mut ws, &ClientMsg::Redeem(ask))?;
+    let joined = reply(&mut ws, limits, |m| match m {
+        ServerMsg::Joined(m) => Some(*m),
+        _ => None,
+    })
+    .map_err(|e| team_error(server, e))?;
+    close(ws);
+    Ok(joined)
 }
 
 /// Ask `invite`'s server what `lookup` stands for: which file a join code opens, or the team link

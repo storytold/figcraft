@@ -24,6 +24,9 @@ pub struct Publish {
     pub share: bool,
     /// When the links for others stop opening (seconds since 1970; `None`: never).
     pub expires: Option<u64>,
+    /// As a member of the team on the server, with this key (`key` is then `None`): the file is
+    /// uploaded on a member connection and joined with the key.
+    pub member: Option<String>,
 }
 
 /// How an error starts when the server said no (then its reason), rather than not answering.
@@ -84,6 +87,28 @@ pub(crate) fn uploaded(server: &Endpoint, reply: Option<AdminReply>) -> Result<(
     let (edit, view) = (link(edit.token), link(view.token));
     let published = Published { server: server.display(), file: file.id, name: file.name, edit: edit.link(), view: view.link(), owner, expires };
     Ok((edit, published))
+}
+
+/// What `server`'s answer to [`upload`] on a member connection means: the invite to join the new
+/// file with (the member's `key` its token), and where it is. A member's file has no share links
+/// (the server answers with the file alone): no owner token, and its team link to hand out.
+pub(crate) fn member_uploaded(server: &Endpoint, reply: Option<AdminReply>, key: &str) -> Result<(Invite, Published), String> {
+    let file = match reply {
+        Some(AdminReply::Files(files)) => files.into_iter().next(),
+        Some(AdminReply::Failed { reason }) => return Err(reason),
+        _ => None,
+    };
+    let file = file.filter(|f| crate::invite::valid_id(&f.id, 1, 64)).ok_or("the server didn't say where the file is")?;
+    let invite = Invite { server: server.clone(), file: file.id.clone(), token: key.to_string() };
+    let edit = invite.team_link();
+    let published = Published { server: server.display(), file: file.id, name: file.name, edit, view: String::new(), owner: None, expires: None };
+    Ok((invite, published))
+}
+
+/// Why a team member's request to `server` failed with `e`: a server older than team members
+/// can't read it.
+pub(crate) fn team_error(server: &Endpoint, e: String) -> String {
+    if e.contains("couldn't be read") { format!("{} keeps no team members (it is older than this app)", server.display()) } else { e }
 }
 
 /// The links made for others: an edit and a view link, and a comment link from a server that

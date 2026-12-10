@@ -44,7 +44,9 @@ use std::sync::Arc;
 use figcraft_collab::Client;
 use figcraft_collab::code::{self, Code};
 pub use figcraft_collab::message::Signal;
-use figcraft_collab::message::{Admin, AdminReply, ClientMsg, EditingText, LibraryReply, LibraryReq, PluginReply, PluginReq, ServerMsg};
+use figcraft_collab::message::{
+    Admin, AdminReply, ClientMsg, EditingText, LibraryReply, LibraryReq, Membership, PluginReply, PluginReq, ServerMsg, TeamInfo,
+};
 
 pub use figcraft_collab::message::{Access, HostInfo, Resume, utc_date};
 use figcraft_doc::{Document, NodeId};
@@ -74,8 +76,8 @@ pub(crate) use join::start_join;
 pub use join::{can_remove_people, specs};
 pub use types::{
     Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
-    NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
-    SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
+    NO_SESSION, NO_TEAMS, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, Secret, SessionId,
+    SessionInfo, Share, Shared, SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
 /// The view a follow last applied, and the canvas size it was fitted to: any other view means the
