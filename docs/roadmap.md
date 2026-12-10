@@ -78,9 +78,11 @@ Features the reference tool has today that no milestone listed (how they were fo
 [target-app-parity](target-app-parity.md#missing-features-found-in-the-2026-12-09-review)). Each
 is one pull request, can start without waiting for other work unless noted, and has its brief
 (what to build, where, how to tell it is done) in [`gaps.md`](gaps.md). **Their hours are not in
-the milestone table above: add them to it.** M3 gains 8–16 h, M4 12–24 h, M5 7–14 h, M6 3–6 h
-(and 20–40 h for live code on the canvas once the owner decides on it) and M9 6–12 h: 36–72 h in
-all, without live code. The M13 row already holds the AI tools.
+the milestone table above: add them to it.** The review estimated 36–72 h without live code
+(M3 8–16 h, M4 12–24 h, M5 7–14 h, M6 3–6 h, M9 6–12 h). With gaps 25, 30, 31 and 34 landed and
+gaps 26–28 narrowed, about 14–29 h is left: M4 gains 6–12 h, M5 5–10 h, M6 2–3 h (and 20–40 h for
+live code on the canvas once the owner decides on it) and M9 1–4 h; M3 has nothing left. The M13
+row already holds the AI tools.
 
 | Milestone | Feature | Gap | Hours |
 |---|---|---|---|
