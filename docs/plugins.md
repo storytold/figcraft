@@ -184,8 +184,10 @@ alone, which lets it enable any library on that server:
   Libraries does, and gets the same `{checking}` back; `library.updates` then lists what changed.
   It checks only enabled team libraries its manifest names, by the same rule as `library.add`: with
   `library` (an enabled library's id, name or link) one that the manifest doesn't name is refused
-  with the reason, and without it the others are left out (`checking` counts the ones asked). Like
-  a user's check, it asks their servers from then on by themselves. A read-only plugin (one Dev
+  with the reason, and without it the others are left out (`checking` counts the ones asked). It
+  asks no other library's server, not even one the user checked before, and an unknown parameter
+  is refused before anything is asked. Like a user's check, the libraries it checked are asked from
+  then on by themselves. A read-only plugin (one Dev
   Mode runs) may name team libraries too, to check them; enabling them or accepting their updates
   (`library.acceptUpdates`) edits the file and is refused. The names allow `library.check` even
   when `permissions.commands` leaves it out.

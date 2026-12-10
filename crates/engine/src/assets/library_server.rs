@@ -315,12 +315,18 @@ impl Session {
     /// Only libraries you added or checked here are asked: opening a file that names another
     /// server contacts nothing until you check it (`library.check`, #1097).
     pub fn refresh_server_libraries(&mut self) {
+        self.refresh_libraries(None);
+    }
+
+    /// [`Self::refresh_server_libraries`], asking only the libraries behind links `only` when given
+    /// (a plugin's check asks no other library).
+    pub(crate) fn refresh_libraries(&mut self, only: Option<&[String]>) {
         let Ok(doc) = self.doc() else { return };
         let jobs: Vec<(String, LibraryReq)> = doc
             .libraries
             .enabled
             .iter()
-            .filter(|l| is_server_link(&l.path) && self.library_allowed(&l.path))
+            .filter(|l| is_server_link(&l.path) && self.library_allowed(&l.path) && only.is_none_or(|o| o.contains(&l.path)))
             .flat_map(|l| {
                 let have = match self.libraries.cached(&l.path) {
                     Some(Ok(lib)) => Some(lib.manifest.version),
