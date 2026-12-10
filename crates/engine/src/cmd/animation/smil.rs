@@ -160,9 +160,7 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
     for id in &layers {
         let Some(n) = played.node(*id) else { continue };
         let Some(&g) = tree.layers.get(id) else {
-            warnings.extend(
-                drawn_inside(&start, &tree, *id).map(|image| format!("{}: it is drawn inside {image}'s image, so its animation is left out", n.name)),
-            );
+            warnings.extend(drawn_inside(&start, &tree, *id).map(|why| format!("{}: {why}, so its animation is left out", n.name)));
             continue;
         };
         let before = inserts.values().map(String::len).sum::<usize>();
@@ -230,14 +228,12 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
         let fade_clips = clips(&[ClipKind::Opacity]);
         if !fades.is_empty() || fade_clips {
             let o0 = start.node(*id).map_or(1.0, |s| f64::from(s.opacity));
-            let (baked, swaps) = image_fade(&tree, &shapes, *id, g, o0, &name, &mut warnings);
+            let (baked, playback) = image_fade(&tree, &shapes, *id, g, o0, &name, &mut warnings);
             let mut at = |t: f64| Some(Sample::of(vec![f64::from(local_at(n, t).opacity) / baked]));
             if let Some(keys) = plan(dur, step, &fades, fade_clips, &mut at).filter(|k| changes(k)) {
                 inserts.entry(g).or_default().push_str(&animate_markup("opacity", &keys, |s| fmt(s.nums[0], 4), &timing));
-                for (el, href) in swaps {
-                    // The image's own opacity (a backdrop's) is the layer's start opacity too.
-                    let own = tree.els[el].attr("opacity").map_or("", |_| "<set attributeName=\"opacity\" to=\"1\"/>");
-                    inserts.entry(el).or_default().push_str(&format!("<set attributeName=\"href\" to=\"{href}\"/>{own}"));
+                for (el, markup) in playback {
+                    inserts.entry(el).or_default().push_str(&markup);
                 }
             }
         }
@@ -285,25 +281,47 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
     Ok(AnimatedSvg { svg: splice(&svg, &plain, &inserts), animated, warnings })
 }
 
-/// How the fade of layer `id` (group `g`, opacity `o0` at the start) plays over the images its
-/// group holds: what its opacities are divided by, and the opaque render each image swaps to.
+/// How the fade of layer `id` (group `g`, opacity `o0` at the start) plays when it is drawn as an
+/// image: what its opacities are divided by, and the markup (per element) that shows the opaque
+/// render while the animation plays.
 fn image_fade(tree: &Tree, shapes: &Shapes, id: NodeId, g: usize, o0: f64, name: &str, warnings: &mut Vec<String>) -> (f64, Vec<(usize, String)>) {
     let on_group = tree.els[g].attr("opacity");
     let images = tree.images(g);
     if on_group.is_none() && o0 < 0.999 {
-        // A layer drawn as an image has its start opacity in the pixels: SMIL swaps in a render of
-        // it opaque and fades the group, so it can fade above where it starts.
+        // The start opacity is in the pixels: each image swaps to its opaque render, and the group fades.
         let opaque = shapes.opaque_images(id);
         if opaque.len() == images.len() {
-            return (1.0, images.into_iter().zip(opaque).collect());
+            let swap = |(el, (href, _)): (usize, (String, String))| {
+                // The image's own opacity (a backdrop's) is the layer's start opacity too.
+                let own = tree.els[el].attr("opacity").map_or("", |_| "<set attributeName=\"opacity\" to=\"1\"/>");
+                (el, format!("<set attributeName=\"href\" to=\"{href}\"/>{own}"))
+            };
+            return (1.0, images.into_iter().zip(opaque).map(swap).collect());
         }
         warnings.push(format!("{name}: it is drawn as an image at its start opacity, so it fades no higher than that"));
         return (o0, Vec::new());
     }
-    if on_group == Some("0") && shapes.opaque_images(id).len() > images.len() {
-        warnings.push(format!("{name}: it starts fully transparent, so its effects drawn as an image are left out"));
+    if on_group != Some("0") {
+        return (1.0, Vec::new());
     }
-    (1.0, Vec::new())
+    // Fully transparent at the start, the exporter draws the layer as vectors without its effects.
+    // The opaque render is added hidden, and shown in their place while the animation plays.
+    let opaque = shapes.opaque_images(id);
+    if opaque.len() <= images.len() {
+        return (1.0, Vec::new());
+    }
+    let shown: String = opaque.iter().map(|(_, tag)| playback_only(tag)).collect();
+    let hide = "<set attributeName=\"display\" to=\"none\"/>".to_string();
+    let mut out: Vec<(usize, String)> = tree.kids[g].iter().map(|k| (*k, hide.clone())).collect();
+    out.push((g, shown));
+    (1.0, out)
+}
+
+/// `tag` (an empty element) as one only SMIL shows: hidden, and shown once the animation starts.
+fn playback_only(tag: &str) -> String {
+    let open = tag.trim_end_matches('>').trim_end_matches('/').trim_end();
+    let name = open.trim_start_matches('<').split(|c: char| c.is_ascii_whitespace()).next().unwrap_or("g");
+    format!("{open} display=\"none\"><set attributeName=\"display\" to=\"inline\"/></{name}>")
 }
 
 /// A square-cornered rectangle's outline (`M x0 y0 L x1 y0 L x1 y1 L x0 y1 Z`) written the way the
@@ -320,13 +338,14 @@ fn with_corners(d: &str) -> Option<String> {
     Some(format!("M{}{}{}{}{}Z", p(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1), corner(x0, y0)))
 }
 
-/// The name of the layer whose image draws `id`: a visible layer that has no group of its own
-/// because a layer above it is embedded whole as an image.
+/// Why a visible layer `id` has no group of its own to animate: a layer above it draws it, as an
+/// image or as part of its own shape (a boolean's operands). `None` for a layer that isn't drawn.
 fn drawn_inside(start: &Document, tree: &Tree, id: NodeId) -> Option<String> {
     for a in std::iter::once(id).chain(start.ancestors(id)) {
         let n = start.node(a)?;
-        if a != id && tree.layers.contains_key(&a) {
-            return Some(n.name.clone());
+        if let Some(g) = tree.layers.get(&a).filter(|_| a != id) {
+            let how = if tree.images(*g).is_empty() { "as part of its shape" } else { "as one image" };
+            return Some(format!("{} draws it {how}", n.name));
         }
         if !n.visible {
             return None;
@@ -659,8 +678,9 @@ impl Shapes<'_> {
         el.attrs.iter().find(|(k, _)| k == attr).map(|(_, v)| v.clone()).or_else(|| (attr == "fill-opacity").then(|| "1".into()))
     }
 
-    /// The `href`s of the images layer `id`'s group holds, drawn at the start but opaque.
-    fn opaque_images(&self, id: NodeId) -> Vec<String> {
+    /// The images layer `id`'s group holds, drawn at the start but opaque: each one's `href` and
+    /// its whole `<image/>` tag.
+    fn opaque_images(&self, id: NodeId) -> Vec<(String, String)> {
         let mut doc = self.marked.clone();
         if let Some(n) = doc.node_mut(id) {
             n.opacity = 1.0;
@@ -668,7 +688,13 @@ impl Shapes<'_> {
         let Ok(text) = export_text(&doc, self.ids, &self.setting) else { return Vec::new() };
         let tree = Tree::new(parse(&text));
         let images = tree.layers.get(&id).map(|g| tree.images(*g)).unwrap_or_default();
-        images.into_iter().filter_map(|i| tree.els[i].attr("href").map(str::to_string)).collect()
+        images
+            .into_iter()
+            .filter_map(|i| {
+                let el = &tree.els[i];
+                Some((el.attr("href")?.to_string(), text.get(el.start..el.end)?.to_string()))
+            })
+            .collect()
     }
 
     fn export_at(&self, t: f64) -> Option<HashMap<NodeId, Vec<Owned>>> {

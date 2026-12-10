@@ -41,12 +41,14 @@ fn animated(s: &mut Session, id: NodeId) -> (String, Vec<String>) {
     (decode(&out), warnings)
 }
 
-/// `xml`'s elements, the animation ones left out, as one comparable string.
+/// `xml`'s elements, the animation ones left out, as one comparable string. Elements only SMIL
+/// shows (hidden, with a `<set>` that shows them) count as animation.
 fn without_animation(xml: &str) -> String {
     fn walk(n: roxmltree::Node, out: &mut String) {
         if n.is_element() {
             let name = n.tag_name().name();
-            if name.starts_with("animate") || name == "set" {
+            let playback_only = n.attribute("display") == Some("none") && n.children().any(|c| c.tag_name().name() == "set");
+            if name.starts_with("animate") || name == "set" || playback_only {
                 return;
             }
             let mut attrs: Vec<String> = n.attributes().map(|a| format!("{}={}", a.name(), a.value())).collect();
@@ -264,17 +266,29 @@ fn a_layer_drawn_as_an_image_fades_above_its_start_opacity() {
 }
 
 #[test]
-fn a_layer_drawn_as_an_image_fading_in_from_nothing_says_its_effects_are_left_out() {
+fn a_layer_drawn_as_an_image_fades_in_from_nothing_as_its_image() {
     let mut s = Session::new();
     let r = embedded(&mut s, 0.0);
     key(&mut s, r, "Opacity", 0, AnimValue::Scalar(0.0));
     key(&mut s, r, "Opacity", 1000, AnimValue::Scalar(1.0));
 
     let (svg, warnings) = animated(&mut s, r);
-    assert!(warnings.iter().any(|w| w.contains("starts fully transparent")), "{warnings:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
     let doc = roxmltree::Document::parse(&svg).expect("parses as XML");
-    let fade = animations(&doc, "animate").into_iter().find(|a| a.attribute("attributeName") == Some("opacity")).expect("still fades in");
+    let fade = animations(&doc, "animate").into_iter().find(|a| a.attribute("attributeName") == Some("opacity")).expect("a fade");
     assert_eq!(fade.attribute("values"), Some("0;1;1"));
+    let group = fade.parent().expect("the layer's group");
+    // Transparent at the start, the exporter draws it as vectors: those hide while it plays, and
+    // the opaque render, with its effect, shows in their place.
+    let shown = |n: &roxmltree::Node, to: &str| n.children().any(|c| c.tag_name().name() == "set" && c.attribute("to") == Some(to));
+    let image = group.children().find(|c| c.tag_name().name() == "image").expect("the opaque render");
+    assert!(image.attribute("href").is_some_and(|h| h.starts_with("data:image/png")));
+    assert_eq!(image.attribute("display"), Some("none"), "hidden where SMIL is ignored");
+    assert!(shown(&image, "inline"));
+    let vectors: Vec<_> =
+        group.children().filter(|c| c.is_element() && !c.tag_name().name().starts_with("animate") && c.tag_name().name() != "image").collect();
+    assert!(!vectors.is_empty() && vectors.iter().all(|v| shown(v, "none")), "the stand-in vectors hide");
+    assert_still_the_static_export(&mut s, r, &svg);
 }
 
 #[test]
@@ -290,8 +304,22 @@ fn a_layer_inside_a_group_drawn_as_an_image_says_its_animation_is_left_out() {
     key(&mut s, r, "Opacity", 1000, AnimValue::Scalar(0.0));
 
     let (svg, warnings) = animated(&mut s, frame);
-    assert!(warnings.iter().any(|w| w.starts_with("Card:") && w.contains("left out")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("Card:") && w.contains("as one image")), "{warnings:?}");
     assert!(!svg.contains("<animate"));
+}
+
+#[test]
+fn a_boolean_operand_says_its_shape_draws_it_not_an_image() {
+    let mut s = Session::new();
+    let (a, b) = (rect(&mut s, 0.0, 0.0), rect(&mut s, 20.0, 0.0));
+    key(&mut s, a, "Opacity", 0, AnimValue::Scalar(1.0));
+    key(&mut s, a, "Opacity", 1000, AnimValue::Scalar(0.0));
+    let union = id_of(&ex(&mut s, "bool.union", json!({"ids": [a.0, b.0]}))["id"]).expect("union");
+
+    let (_, warnings) = animated(&mut s, union);
+    let operand: Vec<&String> = warnings.iter().filter(|w| w.contains("left out")).collect();
+    assert_eq!(operand.len(), 1, "{warnings:?}");
+    assert!(operand[0].contains("as part of its shape") && !operand[0].contains("image"), "{warnings:?}");
 }
 
 #[test]
