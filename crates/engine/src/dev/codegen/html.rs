@@ -7,7 +7,7 @@ use super::{CodeLang, Ctx, Document, LayoutMode, Node, NodeId, NodeKind, Param, 
 
 /// A word for the node's kind, naming layers whose name transliterates to nothing ("###" →
 /// `.text`, `.frame`), instead of the anonymous `layer-`.
-fn kind_word(n: &Node) -> &str {
+pub(crate) fn kind_word(n: &Node) -> &str {
     match &n.kind {
         NodeKind::Page { .. } => "page",
         NodeKind::Frame => "frame",
