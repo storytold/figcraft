@@ -108,7 +108,9 @@ pub fn specs() -> Vec<CommandSpec> {
             for &i in &ids {
                 move_world(doc, i, dx, dy)?;
             }
-            crate::board::stack_drops(doc, &ids);
+            if (dx, dy) != (0.0, 0.0) {
+                crate::board::stack_drops(doc, &ids);
+            }
             ok()
         }),
         spec!("transform.moveTo", "Move to", "{ids?, x, y} (page coordinates of the selection's top-left)", true, |s, p| {

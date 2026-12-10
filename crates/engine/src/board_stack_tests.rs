@@ -469,6 +469,31 @@ fn only_a_drop_stacks_not_a_rotation_or_an_alignment() {
 }
 
 #[test]
+fn an_arrow_reorders_overlapping_stickies_in_an_auto_layout_flow_without_stacking() {
+    let mut s = board();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 600, "height": 300})).unwrap(), "id");
+    s.execute("node.set", &json!({"id": f, "props": {"layout": "horizontal", "padding": 0, "gap": -150}})).unwrap();
+    let (a, b) = (sticky_in(&mut s, f), sticky_in(&mut s, f));
+    assert!(bx(&s, b).contains(bx(&s, a).center()), "the flow overlaps them");
+    s.execute("transform.nudge", &json!({"ids": [a], "dx": 1, "dy": 0})).unwrap();
+    assert_eq!(node(&s, f).children, [b, a], "a steps past b");
+    assert!(stacks(&s).is_empty(), "a reorder stacks nothing");
+}
+
+fn sticky_in(s: &mut Session, parent: NodeId) -> NodeId {
+    id(&s.execute("board.sticky", &json!({"x": 0, "y": 0, "parent": parent})).unwrap(), "id")
+}
+
+#[test]
+fn a_move_by_nothing_stacks_nothing() {
+    let mut s = board();
+    let (a, b) = (sticky(&mut s, 0.0, 0.0), sticky(&mut s, 40.0, 40.0));
+    assert!(bx(&s, a).contains(bx(&s, b).center()), "b's middle is on a");
+    s.execute("transform.move", &json!({"ids": [b], "dx": 0, "dy": 0})).unwrap();
+    assert!(stacks(&s).is_empty(), "nothing moved, so nothing dropped");
+}
+
+#[test]
 fn a_deleted_count_comes_back() {
     let mut s = board();
     let ids = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
