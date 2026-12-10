@@ -637,6 +637,15 @@ pub enum Admin {
     /// `None`: in 7 days). A member has at most [`MAX_DEVICES`] keys. Removing the member ends every
     /// device's key.
     LinkDevice { member: Option<String>, expires: Option<u64> },
+    // Private and archived team files, appended likewise.
+    /// Make a team file private to a member, so only they see and open it, or the whole team's
+    /// again (`member: None`) ([`AdminReply::Done`]). A member may make their own files private
+    /// to themself and share them again; team admins may make any file private to any member.
+    /// Others in the file when it becomes private are disconnected.
+    SetPrivate { file: String, member: Option<String> },
+    /// Archive a team file or bring it back ([`AdminReply::Done`]). Members who may edit (a
+    /// private file: its member).
+    SetArchived { file: String, archived: bool },
 }
 
 impl Admin {
@@ -681,6 +690,11 @@ pub struct ProjectFile {
     pub team: TeamFile,
     /// The id of its project (`None`: in no project).
     pub project: Option<String>,
+    /// The member it is private to: only they see and open it (`None`: the whole team's). A
+    /// member is only ever sent their own private files.
+    pub private_to: Option<String>,
+    /// Archived: kept and still openable, but out of the way (apps list it apart).
+    pub archived: bool,
 }
 
 /// The most files one [`Admin::Owned`] asks about.

@@ -314,6 +314,8 @@ impl Backend for Store {
             | Admin::MoveFile { .. }
             | Admin::PublishInto { .. }
             | Admin::LinkDevice { .. } => self.team_request(ip, None, req, open, &|_| false),
+            // Private and archived team files: not kept by this server yet.
+            Admin::SetPrivate { .. } | Admin::SetArchived { .. } => failed("this server keeps no private or archived files".into()),
             Admin::Code { file, token } => self.set_code(&file, &token).map_or_else(failed, |code| AdminReply::Code { code }.into()),
             Admin::Owned { files } => self.owned(&files).into(),
             Admin::Team => self.team(open).into(),

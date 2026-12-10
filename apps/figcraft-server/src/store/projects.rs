@@ -194,7 +194,8 @@ impl Store {
             AdminReply::Failed { reason } => return Err(reason),
             _ => return Err("the team list couldn't be read".into()),
         };
-        let files = files.into_iter().map(|team| ProjectFile { project: projects.of(&team.file.id), team }).collect();
+        let files =
+            files.into_iter().map(|team| ProjectFile { private_to: None, archived: false, project: projects.of(&team.file.id), team }).collect();
         let mut list: Vec<ProjectInfo> = projects.projects.iter().map(Project::info).collect();
         list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
         Ok(AdminReply::TeamProjects { web, files, projects: list })
