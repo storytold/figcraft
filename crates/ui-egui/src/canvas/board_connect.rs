@@ -285,7 +285,8 @@ fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_
     let was = ctx.data(|d| d.get_temp::<Routing>(routing_id())).unwrap_or(app.session.tool.board.routing);
     let types = routings();
     let was = types.iter().position(|r| r.2 == was).unwrap_or(0);
-    let (moved, on_line, mut routing, taken) = pick_keys(ctx, (hot, line, was), (kinds.len(), types.len()));
+    let (moved, on_line, typed, taken) = pick_keys(ctx, (hot, line, was), (kinds.len(), types.len()));
+    let mut routing = typed.unwrap_or(was);
     let mut chosen = taken.and_then(|i| kinds.get(i).copied());
     let ghost = Rect::from_center_size(centre, app.to_screen(next.0, next.1) - app.to_screen(0.0, 0.0));
     let rows = kinds.len().div_ceil(PICK_COLUMNS) as f32;
@@ -333,7 +334,7 @@ fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_
             if cell.clicked() {
                 (routing, clicked) = (j, true);
             } else if on_line && j == routing {
-                if !line || routing != was {
+                if !line || typed.is_some() {
                     cell.request_focus();
                 }
                 ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.5, t.focus), StrokeKind::Outside);
@@ -343,7 +344,8 @@ fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_
     });
     let (rect, clicked) = area.inner;
     let on_line = on_line || clicked;
-    if routing != was {
+    // A type chosen is remembered even when it is the Connector tool's now, which may change.
+    if clicked || typed.is_some() {
         ctx.data_mut(|d| d.insert_temp(routing_id(), types[routing].2));
     }
     let pressed_off = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)));
@@ -362,22 +364,26 @@ fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_
 /// The picker's keys this frame, taken from the canvas and the shortcuts: where the arrows move the
 /// keyboard from kind `hot` among `count` (a row is [`PICK_COLUMNS`]), or, on the row of connector
 /// types (`line`), from type `routing` among `types`; down from the last row of kinds is that row,
-/// up from it the kinds again. Returns the kind, whether on that row, the type, and the kind Enter
-/// or Space takes.
-fn pick_keys(ctx: &egui::Context, (hot, line, routing): (usize, bool, usize), (count, types): (usize, usize)) -> (usize, bool, usize, Option<usize>) {
+/// up from it the kinds again. Returns the kind, whether on that row, the type left or right chose
+/// (if they were pressed there), and the kind Enter or Space takes.
+fn pick_keys(
+    ctx: &egui::Context,
+    (hot, line, routing): (usize, bool, usize),
+    (count, types): (usize, usize),
+) -> (usize, bool, Option<usize>, Option<usize>) {
     // egui moves the focus with the arrows too, which would take it out of the picker.
     if ctx.input(|i| [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown].iter().any(|k| i.key_pressed(*k))) {
         ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
     }
     ctx.input_mut(|i| {
-        let (mut at, mut line, mut routing) = (hot as isize, line, routing as isize);
+        let (mut at, mut line, mut routing, mut typed) = (hot as isize, line, routing as isize, false);
         let row = PICK_COLUMNS as isize;
         let last_row = (count as isize - 1) / row;
         for (key, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1), (Key::ArrowUp, -row), (Key::ArrowDown, row)] {
             while i.consume_key(Modifiers::NONE, key) {
                 match (line, key) {
                     (true, Key::ArrowUp) => line = false,
-                    (true, Key::ArrowLeft | Key::ArrowRight) => routing = (routing + step).clamp(0, types as isize - 1),
+                    (true, Key::ArrowLeft | Key::ArrowRight) => (routing, typed) = ((routing + step).clamp(0, types as isize - 1), true),
                     (true, _) => {}
                     (false, Key::ArrowDown) if at / row == last_row => line = true,
                     (false, _) => at = (at + step).clamp(0, count as isize - 1),
@@ -386,7 +392,7 @@ fn pick_keys(ctx: &egui::Context, (hot, line, routing): (usize, bool, usize), (c
         }
         let at = at.max(0) as usize;
         let take = i.consume_key(Modifiers::NONE, Key::Enter) | i.consume_key(Modifiers::NONE, Key::Space);
-        (at, line, routing as usize, take.then_some(at))
+        (at, line, typed.then_some(routing as usize), take.then_some(at))
     })
 }
 

@@ -176,6 +176,8 @@ fn the_connector_is_of_the_style_asked_for() {
     let r = s.execute("board.addConnected", &json!({"id": a})).unwrap();
     assert_eq!(connector(&s, id(&r, "connector")).routing, default, "the Connector tool's style without one");
     let count = s.doc().unwrap().ids().count();
-    assert!(s.execute("board.addConnected", &json!({"id": a, "style": "wavy"})).is_err());
-    assert_eq!(s.doc().unwrap().ids().count(), count, "nothing made for an unknown style");
+    for wrong in [json!("wavy"), json!({}), json!(["curved"]), json!(1), json!(true)] {
+        assert!(s.execute("board.addConnected", &json!({"id": a, "style": wrong})).is_err(), "{wrong}");
+    }
+    assert_eq!(s.doc().unwrap().ids().count(), count, "nothing made for an unknown or malformed style");
 }

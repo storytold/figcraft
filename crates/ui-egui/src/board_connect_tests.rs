@@ -493,6 +493,23 @@ fn the_arrows_reach_the_connector_types() {
     assert_eq!(routing_from(&u, a), Some(routings()[0].2), "the first type, chosen by the arrows");
 }
 
+/// A type picked is remembered even when it was already the Connector tool's: changing the tool's
+/// type afterwards doesn't change what the next drop offers.
+#[test]
+fn picking_the_default_type_is_remembered_too() {
+    let (mut u, a) = board_with_shape();
+    let default = u.app.session.tool.board.routing;
+    let at = routings().iter().position(|r| r.2 == default).expect("the default is offered");
+    let r = drop_right(&mut u, a);
+    click(&mut u, line_cell(r, at).center());
+    key(&mut u, Key::Escape);
+    let other = routings().into_iter().map(|r| r.2).find(|r| *r != default).expect("another type");
+    u.app.session.tool.board.routing = other;
+    drop_right(&mut u, a);
+    key(&mut u, Key::Enter);
+    assert_eq!(routing_from(&u, a), Some(default), "the type picked, not the tool's new one");
+}
+
 /// Escape after picking a type still makes nothing.
 #[test]
 fn escape_after_picking_a_type_makes_nothing() {

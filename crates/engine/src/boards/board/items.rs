@@ -224,7 +224,11 @@ pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(shape_of(cmd, v)?),
     };
     // The connector's style, as `board.setStyle {style}` sets it; default the Connector tool's.
-    let routing = string(p, "style").map(|v| routing_of(cmd, &v)).transpose()?.unwrap_or(s.tool.board.routing);
+    let routing = match get(p, "style") {
+        None => s.tool.board.routing,
+        Some(Value::String(v)) => routing_of(cmd, v)?,
+        Some(other) => return Err(bad(cmd, format!("`style` is straight, elbow or curved, not `{other}`"))),
+    };
     let side = string(p, "side").unwrap_or_else(|| "right".into());
     let parent = n.parent.ok_or_else(|| bad(cmd, "that object has no parent"))?;
     let at = n.transform.translation();
