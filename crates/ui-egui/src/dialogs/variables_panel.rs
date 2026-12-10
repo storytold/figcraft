@@ -182,6 +182,8 @@ fn new_group_item(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection,
     if menu_item(ui, tr("Move to new group"), "") {
         if app.run("command.batch", json!({"label": "Move variables", "commands": steps})).is_some() {
             st.group = Some(group);
+            // The new names may not match the search, which would hide the rows and deselect them.
+            st.query.clear();
             st.selected = vars.iter().map(|v| v.id.clone()).collect();
             st.anchor = st.selected.first().cloned();
         }
