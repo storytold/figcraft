@@ -233,11 +233,17 @@ pub fn import(v: &Value, profile: ColorProfile, default_mode: &dyn Fn(&str) -> O
     let mut vars = Variables::default();
     let mut read = Reader::default();
     let mut w = Warnings::default();
-    let add_collection = |vars: &mut Variables, name: &str, group: Option<&Map<String, Value>>| {
+    // The collections a file declares through our extension (its modes listed), which are kept
+    // even with no variables: an empty collection exported reads back.
+    let mut declared = HashSet::new();
+    let mut add_collection = |vars: &mut Variables, name: &str, group: Option<&Map<String, Value>>| {
         let listed: Vec<&str> = group
             .and_then(|g| extension(g)?.get("modes")?.as_array())
             .map(|m| m.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
+        if !listed.is_empty() {
+            declared.insert(format!("c{}", vars.collections.len()));
+        }
         let mut seen = BTreeSet::new();
         let mut names: Vec<String> = listed.into_iter().filter(|n| seen.insert(*n)).map(str::to_string).collect();
         if names.is_empty() {
@@ -333,6 +339,8 @@ pub fn import(v: &Value, profile: ColorProfile, default_mode: &dyn Fn(&str) -> O
             code_syntax: BTreeMap::new(),
         });
     }
+    // A group whose tokens were all skipped (a file of shadows) adds no collection.
+    vars.collections.retain(|c| declared.contains(&c.id) || vars.variables.iter().any(|v| v.collection == c.id));
     if rems {
         w.push(format!("rem dimensions were read at {REM_PX} px to the rem"));
     }
