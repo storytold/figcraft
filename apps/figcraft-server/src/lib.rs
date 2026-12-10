@@ -92,6 +92,8 @@ pub fn start(cfg: &Config) -> Result<Running, String> {
 #[cfg(test)]
 mod admin_budget_tests;
 #[cfg(test)]
+mod archive_tests;
+#[cfg(test)]
 mod background_tests;
 #[cfg(test)]
 mod cli_tests;
@@ -131,8 +133,6 @@ mod members_tests;
 mod owned_tests;
 #[cfg(test)]
 mod plugin_team_library_tests;
-#[cfg(test)]
-mod privacy_tests;
 #[cfg(test)]
 mod projects_tests;
 #[cfg(test)]

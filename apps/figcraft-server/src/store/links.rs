@@ -161,7 +161,7 @@ impl Store {
     }
 
     /// Remove a file and its links for good. `Err` when its folder couldn't be deleted (it is no
-    /// longer served either way): its project and whether it is private stay kept, as the folder
+    /// longer served either way): its project and whether it is archived stay kept, as the folder
     /// is read again at the next start.
     pub fn remove(&mut self, file: &str) -> Result<(), String> {
         // Closed first: an open log would keep the folder from being deleted on Windows.

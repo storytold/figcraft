@@ -22,7 +22,7 @@
 //! shown by their name in the team (a rename signal of theirs is dropped), changing or removing
 //! them in the team ends every connection of theirs ([`Handled::ended`]), a file that leaves the
 //! team list ends those in it ([`Handled::unlisted`], or [`Backend::wake`] when its sharing
-//! expired), and a file made private to one member ends the other members' ([`Handled::private`]).
+//! expired).
 //!
 //! Every connection is known by its client's address ([`ip_key`]; behind the configured reverse
 //! proxy, the one its `X-Forwarded-For` names): the transport caps connections per address and the
@@ -188,10 +188,6 @@ pub const REMOVED: &str = "You were removed from this session. Your copy stays o
 /// What a team member in a file (or using its library) with their key is told when the file leaves
 /// the team list: their key no longer opens it.
 pub const UNLISTED: &str = "This file left the team list, so your key no longer opens it. Your copy stays open";
-
-/// What a team member in a file (or using its library) with their key is told when the file is made
-/// private to another member: only that member opens it now.
-pub const MADE_PRIVATE: &str = "this file was made private";
 
 /// Why a removed person's address can't join the file again.
 const BARRED: &str = "you were removed from this session";
@@ -795,23 +791,6 @@ impl<B: Backend> Hub<B> {
             self.kick(&users, "this server no longer accepts connections from your address");
         }
         self.unlist(handled.unlisted);
-        // Files made private: the other members in one by their keys are disconnected (its member
-        // stays, and so does who joined with one of its links while the link does).
-        for (file, keeps) in handled.private {
-            let others: Vec<u64> = self
-                .conns
-                .iter()
-                .filter(|(_, c)| match &c.kind {
-                    Kind::Joined { file: f, member: Some(m), .. } | Kind::Library { file: f, member: Some(m), .. } => *f == file && *m != keeps,
-                    _ => false,
-                })
-                .map(|(k, _)| *k)
-                .collect();
-            if !others.is_empty() {
-                log::info!("event=made_private file={file} connections={}", others.len());
-            }
-            self.kick(&others, MADE_PRIVATE);
-        }
         // Members changed or removed: their sessions and member connections end, with the reason.
         for (member, why) in handled.ended {
             let theirs: Vec<u64> = self.conns.iter().filter(|(_, c)| c.kind.member() == Some(member.as_str())).map(|(k, _)| *k).collect();

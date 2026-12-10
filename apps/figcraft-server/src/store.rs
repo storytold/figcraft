@@ -21,7 +21,7 @@
 //! <data>/members.json            the team's members and invitations (see `members`)
 //! <data>/projects.json           the team's projects and the project each file is in (see
 //!                                `projects`)
-//! <data>/team-files.json         the team's private and archived files (see `privacy`)
+//! <data>/team-files.json         the team's archived files (see `archive`)
 //! ```
 //!
 //! A server open to the public ([`HostingConfig::open`]) also keeps files anyone published
@@ -58,13 +58,13 @@ use crate::codes::{self, Sealed};
 use crate::directory::{Directory, DirectoryConfig};
 use crate::disk::{self, ACTIONS, ASSET_ACTIONS, LIBRARY, LINKS, LOG, LOG_HEADER, META, SNAPSHOT, USAGE};
 
+pub(crate) mod archive;
 mod backend;
 mod files;
 mod journal;
 mod library;
 mod links;
 pub(crate) mod members;
-pub(crate) mod privacy;
 pub(crate) mod projects;
 pub(crate) mod team;
 
@@ -439,9 +439,9 @@ pub struct Store {
     /// The team's projects, or why `projects.json` couldn't be read (then nobody changes them,
     /// and nothing is written over it).
     projects: Result<projects::Projects, String>,
-    /// The team's private and archived files, or why `team-files.json` couldn't be read (then
-    /// members open no team file with their keys, and nothing is written over it).
-    team_files: Result<privacy::TeamFiles, String>,
+    /// The team's archived files, or why `team-files.json` couldn't be read (then nobody archives
+    /// files or brings them back, and nothing is written over it).
+    team_files: Result<archive::TeamFiles, String>,
     _lock: File,
 }
 
@@ -568,9 +568,10 @@ impl Store {
     /// `None` when someone else holds the directory.
     pub fn try_open(root: &Path, cfg: StoreConfig) -> Result<Option<Store>, String> {
         let Some(lock) = lock(root)? else { return Ok(None) };
-        for name in [KEY, BLOCKED, REPORTS, members::MEMBERS, projects::PROJECTS, privacy::TEAM_FILES] {
+        for name in [KEY, BLOCKED, REPORTS, members::MEMBERS, projects::PROJECTS, archive::TEAM_FILES] {
             let _ = fs::remove_file(disk::temp_of(&root.join(name)));
         }
+        archive::no_private_files(root)?;
         let key = load_key(root)?;
         let dir = root.join(FILES);
         fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
@@ -599,7 +600,7 @@ impl Store {
             free: None,
             roster: members::load(root),
             projects: projects::load(root),
-            team_files: privacy::load(root),
+            team_files: archive::load(root),
             _lock: lock,
         };
         for problem in startup_problems {
@@ -614,13 +615,10 @@ impl Store {
             store.note(why);
         }
         if let Err(e) = &store.team_files {
-            let why = format!(
-                "{e}: members get no team list and open no team file with their keys until it is restored, as nobody can tell which files are private (nothing is written over it)"
-            );
+            let why = format!("{e}: the team's archived files can't be listed or changed until it is restored (nothing is written over it)");
             store.note(why);
         }
         store.scan(&dir);
-        store.release_departed();
         store.blocked = store.read_list::<String>(BLOCKED).iter().filter_map(|s| s.parse().ok()).map(ip_key).collect();
         store.reports = store.read_list(REPORTS);
         Ok(Some(store))

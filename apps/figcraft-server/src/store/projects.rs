@@ -14,7 +14,6 @@ use figcraft_collab::message::{MAX_PROJECTS, ProjectFile, ProjectInfo, TeamFile}
 use serde::{Deserialize, Serialize};
 
 use super::members::{ADMINS_ONLY, EDITORS_ONLY, NEEDS_KEY, NOT_TEAM_FILE, OPERATOR};
-use super::privacy::Viewer;
 use super::{Access, Admin, AdminReply, BTreeMap, Change, FileInfo, Handled, OpenFile, Path, Store, disk, is_bidi_control, now, token, write_json};
 
 /// The team's projects and the project each file is in.
@@ -168,14 +167,8 @@ impl Store {
         let refused = |reason: &str| Handled::from(AdminReply::Failed { reason: reason.to_string() });
         let done = |r: Result<(), String>| r.map_or_else(|reason| refused(&reason), |()| AdminReply::Done.into());
         let by_name = by.unwrap_or(OPERATOR);
-        let viewer = Viewer::of(by);
-        // Another member's private file is answered as one that isn't the team's.
-        let unseen = match &req {
-            Admin::MoveFile { file, .. } => self.sees(file, viewer).err(),
-            _ => None,
-        };
         match req {
-            Admin::TeamProjects => self.team_projects(access, viewer, open).unwrap_or_else(|reason| AdminReply::Failed { reason }).into(),
+            Admin::TeamProjects => self.team_projects(access, open).unwrap_or_else(|reason| AdminReply::Failed { reason }).into(),
             Admin::RemoveProject { .. } if !admin => refused(ADMINS_ONLY),
             Admin::RemoveProject { id } => done(self.remove_project(&id)),
             _ if access != Access::Edit => refused(EDITORS_ONLY),
@@ -183,7 +176,7 @@ impl Store {
                 self.create_project(by_name, &name).map_or_else(|reason| refused(&reason), |p| AdminReply::Project(p).into())
             }
             Admin::RenameProject { id, name } => done(self.rename_project(&id, &name)),
-            Admin::MoveFile { .. } if unseen.is_some() => refused(unseen.as_deref().unwrap_or(NOT_TEAM_FILE)),
+            Admin::MoveFile { file, .. } if !self.team_file(&file) => refused(NOT_TEAM_FILE),
             Admin::MoveFile { file, project } => done(self.move_file(&file, project.as_deref())),
             Admin::PublishInto { name, snapshot, project } => self
                 .publish_into(by_name, &name, &snapshot, project.as_deref())
@@ -192,20 +185,19 @@ impl Store {
         }
     }
 
-    /// The team list as `viewer`, who opens its files with `access`, sees it, each file with its
-    /// project, whom it is private to and whether it is archived, and the projects by name.
-    fn team_projects(&self, access: Access, viewer: Viewer, open: &dyn Fn(&str) -> Option<OpenFile>) -> Result<AdminReply, String> {
+    /// The team list as someone who opens its files with `access` sees it, each file with its
+    /// project and whether it is archived, and the projects by name.
+    fn team_projects(&self, access: Access, open: &dyn Fn(&str) -> Option<OpenFile>) -> Result<AdminReply, String> {
         let projects = self.projects()?;
-        // Read for the server key too: a list that says nothing private would mislead it.
         let marks = self.team_files()?;
-        let (web, files) = match self.team_with(access, viewer, open) {
+        let (web, files) = match self.team_with(access, open) {
             AdminReply::Team { web, files } => (web, files),
             AdminReply::Failed { reason } => return Err(reason),
             _ => return Err("the team list couldn't be read".into()),
         };
         let file = |team: TeamFile| {
             let id = &team.file.id;
-            ProjectFile { private_to: marks.private_to(id).map(str::to_string), archived: marks.archived(id), project: projects.of(id), team }
+            ProjectFile { archived: marks.archived(id), project: projects.of(id), team }
         };
         let files = files.into_iter().map(file).collect();
         let mut list: Vec<ProjectInfo> = projects.projects.iter().map(Project::info).collect();

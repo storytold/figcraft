@@ -95,14 +95,13 @@ fn only_the_server_key_makes_a_device_link_for_someone_else() {
     let (mut cy_team, _) = open_team(addr, &cy_key).unwrap();
     let (mut team, _) = open_team(addr, &bob_key).unwrap();
     let secret = publish(&mut cy_team, "Cy's secret");
-    assert_eq!(request(&mut cy_team, Admin::SetPrivate { file: secret.clone(), member: Some(cy.id.clone()) }), AdminReply::Done);
     let ask = |raw: &mut Raw, whose: Option<&str>| request(raw, Admin::LinkDevice { member: whose.map(str::to_string), expires: None });
     // Eve, an admin, gets no link for Cy (another admin) or Bob; Bob none for Cy.
     assert!(failed(&ask(&mut eve, Some(&cy.id)), OTHERS_DEVICE), "Eve can't become Cy on a device");
     assert!(failed(&ask(&mut eve, Some(&bob.id)), OTHERS_DEVICE));
     assert!(failed(&ask(&mut team, Some(&cy.id)), OTHERS_DEVICE), "Bob can't become Cy on a device");
     assert!(invites(&mut eve).is_empty(), "no link was made");
-    // Removed, Eve keeps nothing that opens the team or Cy's private file.
+    // Removed, Eve keeps nothing that opens the team or Cy's file.
     assert_eq!(request(&mut cy_team, Admin::RemoveMember { id: eve_me.id }), AdminReply::Done);
     assert!(open_team(addr, &eve_key).is_err());
     assert!(hello(addr, &secret, &eve_key, "Eve").is_err());

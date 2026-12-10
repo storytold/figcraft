@@ -555,14 +555,20 @@ fn the_team_survives_a_restart() {
     assert!(open_team(off.addr(), &ada_key).is_err_and(|e| e.contains("no team members")));
 }
 
+/// A `members.json` that isn't JSON, or that misses one of its lists (an incomplete one would read
+/// as a team nobody joined): each counts as damaged.
 #[test]
 fn a_damaged_member_list_is_reported_and_never_written_over() {
-    let dir = TempDir::new("members-damaged");
-    std::fs::write(dir.path().join(MEMBERS), b"{ not json").unwrap();
-    let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
-    assert!(store.problems().iter().any(|p| p.contains(MEMBERS)));
-    let invite = Admin::Invite { access: Access::Edit, admin: true, label: String::new(), max_uses: 1, expires: None };
-    assert!(failed(&store.team_request(ip("127.0.0.1"), None, invite, &|_| None, &|_| false).reply, "can't be read"));
-    assert!(store.redeem(ip("127.0.0.1"), "AAAAAAAAAAAAAAAAAAAAAA", "Ada").is_err());
-    assert_eq!(std::fs::read(dir.path().join(MEMBERS)).unwrap(), b"{ not json");
+    let damaged: [&[u8]; 4] = [b"{ not json", b"{}", br#"{"members": []}"#, br#"{"invites": []}"#];
+    for kept in damaged {
+        let what = String::from_utf8_lossy(kept);
+        let dir = TempDir::new("members-damaged");
+        std::fs::write(dir.path().join(MEMBERS), kept).unwrap();
+        let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+        assert!(store.problems().iter().any(|p| p.contains(MEMBERS)), "{what}");
+        let invite = Admin::Invite { access: Access::Edit, admin: true, label: String::new(), max_uses: 1, expires: None };
+        assert!(failed(&store.team_request(ip("127.0.0.1"), None, invite, &|_| None, &|_| false).reply, "can't be read"), "{what}");
+        assert!(store.redeem(ip("127.0.0.1"), "AAAAAAAAAAAAAAAAAAAAAA", "Ada").is_err(), "{what}");
+        assert_eq!(std::fs::read(dir.path().join(MEMBERS)).unwrap(), kept, "{what}");
+    }
 }
