@@ -40,7 +40,7 @@ fn disconnected_squares_split_with_their_own_loops_and_fills() {
     n.vertices.push(Vertex::new(80.0, 300.0));
     n.segments.push(Segment::line(8, 9));
     let fills = Some(vec![Paint::solid(figcraft_color::Color::DEFAULT_SHAPE)]);
-    n.regions.push(Region { loops: vec![a, b], winding: WindingRule::EvenOdd, fills: fills.clone(), paint_space: None });
+    n.regions.push(Region { loops: vec![a, b], winding: WindingRule::EvenOdd, fills: fills.clone(), ..Default::default() });
 
     let pieces = n.islands();
     assert_eq!(pieces.len(), 3);

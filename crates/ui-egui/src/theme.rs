@@ -2,7 +2,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals};
+use egui::epaint::text::VariationCoords;
+use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Stroke, TextStyle, Visuals};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
@@ -312,7 +313,12 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     r
 }
 
-/// UI fonts: Inter and the Archivo wordmark (from the craft-fonts build input) when present;
+/// The weight of the semibold family (headings, titles, layer names) on a variable face: Figtree's
+/// SemiBold (600) reads heavy at the panels' 11–13 px.
+const HEADING_WEIGHT: f32 = 550.0;
+
+/// UI fonts: Figtree (Inter for the letters it lacks, or in its place) and the Archivo wordmark
+/// (from the craft-fonts build input) when present;
 /// otherwise egui's defaults. With
 /// `system`, also system faces for scripts those lack (Hebrew, joined Arabic, Ethiopic, the Indic
 /// scripts and the others [`crate::bidi::script_fallbacks`] names) so names in them show,
@@ -324,23 +330,30 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
 pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
     let mut fonts = FontDefinitions::default();
     let find = |family: &str, style: &str| figcraft_text::CRAFT_FONTS.iter().find(|f| f.family == family && f.style == style).map(|f| f.bytes);
-    let regular = find("Inter", "Regular");
-    let semibold = find("Inter", "SemiBold").or_else(|| find("Inter", "Bold"));
-    if let Some(r) = regular {
-        fonts.font_data.insert("inter".into(), Arc::new(FontData::from_static(r)));
-        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-            list.insert(0, "inter".into());
-        }
+    // Figtree first; Inter after it draws the letters Figtree lacks (Cyrillic, Greek, Vietnamese)
+    // and the whole UI with a craft-fonts checkout that has no Figtree.
+    let (mut regular, mut semi) = (Vec::new(), Vec::new());
+    for family in ["Figtree", "Inter"] {
+        let Some(r) = find(family, "Regular") else { continue };
+        let key = family.to_lowercase();
+        fonts.font_data.insert(key.clone(), Arc::new(FontData::from_static(r)));
+        // A variable face draws the semibold family at HEADING_WEIGHT; else its static SemiBold (or Bold).
+        let variable = find(family, "Variable").map(|bytes| {
+            let coords = VariationCoords::new([(b"wght", HEADING_WEIGHT)]);
+            FontData::from_static(bytes).tweak(FontTweak { coords, ..FontTweak::default() })
+        });
+        semi.push(match variable.or_else(|| find(family, "SemiBold").or_else(|| find(family, "Bold")).map(FontData::from_static)) {
+            Some(data) => {
+                let sb_key = format!("{key}-semibold");
+                fonts.font_data.insert(sb_key.clone(), Arc::new(data));
+                sb_key
+            }
+            None => key.clone(),
+        });
+        regular.push(key);
     }
-    let sb_name = if let Some(sb) = semibold {
-        fonts.font_data.insert("inter-semibold".into(), Arc::new(FontData::from_static(sb)));
-        "inter-semibold"
-    } else {
-        "inter"
-    };
-    let mut semi: Vec<String> = Vec::new();
-    if fonts.font_data.contains_key(sb_name) {
-        semi.push(sb_name.into());
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+        list.splice(0..0, regular);
     }
     semi.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("semibold".into()), semi);
@@ -356,8 +369,9 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
     }
     brand.extend(fonts.families.get(&FontFamily::Name("semibold".into())).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("brand".into()), brand);
-    // CJK and other scripts from craft-fonts as fallbacks (Noto Sans CJK only with FIGCRAFT_EMBED_CJK).
-    const BUILT_IN: [&str; 8] = [
+    // CJK and other scripts from craft-fonts as fallbacks after Figtree and Inter, which lack them
+    // (Noto Sans CJK only with FIGCRAFT_EMBED_CJK; web builds keep the other scripts by request).
+    const BUILT_IN: [&str; 17] = [
         "Inter",
         "BIZ UDPGothic",
         "Noto Sans CJK SC",
@@ -365,7 +379,16 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         "Noto Sans Hebrew",
         "Noto Sans Georgian",
         "Noto Sans Thai",
+        "Noto Sans Lao",
         "Noto Sans Devanagari",
+        "Noto Sans Bengali",
+        "Noto Sans Gurmukhi",
+        "Noto Sans Gujarati",
+        "Noto Sans Oriya",
+        "Noto Sans Tamil",
+        "Noto Sans Telugu",
+        "Noto Sans Kannada",
+        "Noto Sans Malayalam",
     ];
     let lang = crate::i18n::current().map_or("en", |l| l.code);
     // A Chinese UI draws Han in a Chinese face: the built-in Japanese one goes after the system faces.
@@ -640,6 +663,35 @@ mod tests {
         ctx.fonts_mut(|f| {
             for font in [regular(11.0), semibold(11.0)] {
                 assert!(f.has_glyphs(&font, thai), "UI font draws {thai:?}");
+            }
+        });
+    }
+
+    /// Lao and the Indic scripts other than Devanagari draw in craft-fonts' Noto faces, not system
+    /// ones, like Thai and Hindi: each embedded face is a built-in UI fallback.
+    #[test]
+    fn ui_font_draws_lao_and_indic_scripts_with_their_built_in_noto_faces() {
+        let samples = [
+            ("Noto Sans Lao", "ພາສາລາວ"),
+            ("Noto Sans Bengali", "বাংলা"),
+            ("Noto Sans Gurmukhi", "ਪੰਜਾਬੀ"),
+            ("Noto Sans Gujarati", "ગુજરાતી"),
+            ("Noto Sans Oriya", "ଓଡ଼ିଆ"),
+            ("Noto Sans Tamil", "தமிழ்"),
+            ("Noto Sans Telugu", "తెలుగు"),
+            ("Noto Sans Kannada", "ಕನ್ನಡ"),
+            ("Noto Sans Malayalam", "മലയാളം"),
+        ];
+        let ctx = Context::default();
+        install_fonts(&ctx, false, 0);
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0))), ..Default::default() };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        ctx.fonts_mut(|f| {
+            for (family, text) in samples.iter().filter(|(family, _)| figcraft_text::CRAFT_FONTS.iter().any(|c| c.family == *family)) {
+                for font in [regular(11.0), semibold(11.0)] {
+                    assert!(f.has_glyphs(&font, text), "UI font draws {text:?} with {family}");
+                }
             }
         });
     }

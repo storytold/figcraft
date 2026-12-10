@@ -2,7 +2,8 @@
 //! 0.3 MB of the page's one wasm file, which has to stay under Cloudflare's 25 MiB per-file cap.
 //! This stands in for `video.rs` with the same names and no decoding. A file saved on the desktop
 //! with a video fill keeps the video's bytes through the browser, like any image the browser
-//! can't read, and plays again on the desktop.
+//! can't read, and plays again on the desktop. The WebM reader is left out too: a WebM is refused
+//! with the same message as an MP4.
 
 use std::sync::Arc;
 
@@ -97,6 +98,8 @@ mod tests {
         const { assert!(MAX_SIDE > 0) };
         assert!(UNAVAILABLE.contains("desktop app"));
         assert!(looks_like_movie(MP4));
+        // A WebM's EBML header: `add_image` refuses it with `UNAVAILABLE` as it does an MP4.
+        assert!(looks_like_movie(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01"));
         assert!(Clip::open(Arc::new(MP4.to_vec())).is_none());
         assert!(size(MP4).is_none());
         assert!(poster(MP4).is_none());

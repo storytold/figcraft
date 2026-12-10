@@ -72,6 +72,7 @@ pub const NODE_KEYS: &[&str] = &[
     "locked",
     "mainComponent",
     "mainComponentName",
+    "markdown",
     "maskType",
     "maxHeight",
     "maxLines",
@@ -92,6 +93,7 @@ pub const NODE_KEYS: &[&str] = &[
     "rotation",
     "sectionContentsHidden",
     "segments",
+    "showMask",
     "sizing",
     "slot",
     "startCap",
@@ -384,6 +386,7 @@ fn dev_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, o
     if n.is_mask {
         insert_prop(o, options, "isMask", || json!(true));
         insert_prop(o, options, "maskType", || json!(n.mask_type.id()));
+        insert_prop(o, options, "showMask", || json!(n.show_mask));
     }
     if !n.grids.is_empty() {
         insert_prop(o, options, "grids", || camel(serde_json::to_value(&n.grids).unwrap_or(Value::Null)));
@@ -393,6 +396,9 @@ fn dev_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, o
     }
     if let Some(b) = &n.board {
         insert_prop(o, options, "board", || serde_json::to_value(b).unwrap_or(Value::Null));
+    }
+    if let Some(md) = &n.markdown {
+        insert_prop(o, options, "markdown", || json!(md.as_str()));
     }
     if !n.annotations.is_empty() {
         insert_prop(o, options, "annotations", || serde_json::to_value(&n.annotations).unwrap_or(Value::Null));

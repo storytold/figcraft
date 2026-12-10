@@ -2,14 +2,17 @@
 //! batches. A pure state machine: the transport feeds it messages and delivers what it returns.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, ImageData, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::change::{Change, Entry, Family, Prop, Target};
+use crate::change::{Change, Entry, Family, Prop, Reads, Target};
 use crate::message::{
-    Accepted, Access, BranchEvent, BranchReq, BranchStatus, CatchUp, ClientMsg, Hello, MAX_SHARED_BRANCHES, PROTOCOL, Peer, Presence, Processed,
-    Resume, ServerMsg, SharedBranch, Signal, reads_branches, reads_comments, reads_delta_snapshot, reads_design_review, reads_signals,
+    Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageBytes, ImageRef,
+    MAX_IMAGES_PER_REQUEST, MAX_SHARED_BRANCHES, MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer,
+    Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments,
+    reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_signals,
 };
 use crate::replica::{Mode, Replica, create_change};
 use crate::{Error, Limits, diff, docprops, same_secret};
@@ -57,6 +60,31 @@ pub enum Journal {
     BranchUpdateFromMain { id: String, rev: u64, base_changes: Vec<Change>, head_changes: Vec<Change> },
     /// A shared branch changed state (merged or archived).
     BranchState { id: String, rev: u64, status: BranchStatus },
+    /// A version was saved in a shared branch's history (`diff` from the branch's base then).
+    BranchVersionSave { branch: String, version: SharedVersion },
+    /// A version in a shared branch's history was renamed.
+    BranchVersionRename { branch: String, id: String, name: String, description: String },
+    /// A version was deleted from a shared branch's history.
+    BranchVersionDelete { branch: String, id: String },
+}
+
+/// A shared branch's version history as saved with the session's state: each version's `diff`
+/// turns the branch's base (as [`SessionState::branches`] holds it) into the version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchHistory {
+    pub branch: String,
+    pub versions: Vec<SharedVersion>,
+}
+
+/// One version of a shared branch kept on the server.
+#[derive(Clone, Debug)]
+struct VersionData {
+    id: String,
+    name: String,
+    description: String,
+    time: u64,
+    auto: bool,
+    doc: Replica,
 }
 
 /// One shared branch kept on the server.
@@ -69,11 +97,30 @@ struct BranchData {
     status: BranchStatus,
     rev: u64,
     base: Replica,
+    /// The `rev` of the branch's last update from main (or what it was restored at): a version
+    /// saved from another base is refused, to be sent again.
+    base_rev: u64,
     head: Replica,
     /// Node ids deleted on this branch (so undo can bring a peer-created layer back with its id).
     deleted: BTreeSet<NodeId>,
     /// Document-level entries removed on this branch (so undo can bring them back).
     removed: BTreeSet<Entry>,
+    /// The branch's own version history, oldest first.
+    versions: Vec<VersionData>,
+}
+
+impl BranchData {
+    /// Put saved version `v` (its diff from this branch's base) at the end of the history, unless
+    /// the history has it or is full.
+    fn add_version(&mut self, v: SharedVersion) -> Result<(), Error> {
+        if self.versions.len() >= MAX_SHARED_VERSIONS || self.versions.iter().any(|o| o.id == v.id) {
+            return Ok(());
+        }
+        let mut doc = self.base.clone();
+        doc.apply(&v.diff, Mode::Lenient)?;
+        self.versions.push(VersionData { id: v.id, name: v.name, description: v.description, time: v.time, auto: v.auto, doc });
+        Ok(())
+    }
 }
 
 /// A session server for one file.
@@ -116,12 +163,20 @@ pub struct Server {
     branches_capable: BTreeSet<u32>,
     /// Shared branches kept by this session, oldest first.
     branches: Vec<BranchData>,
-    /// The connected clients that read the design review settings (`DocProp::DesignReview`): a
-    /// peer that doesn't announce them can't decode the variant, so the server keeps review
-    /// edits out of everything it sends them.
-    design_review: BTreeSet<u32>,
+    /// The connected clients that read shared branches' version histories.
+    branch_versions_capable: BTreeSet<u32>,
+    /// What each connected client reads of the document properties and entries added after the
+    /// protocol (`DocProp::DesignReview`, `Entry::PluginData`): a peer that doesn't announce one
+    /// can't decode its variant, so the server keeps those edits out of everything it sends them.
+    reads: BTreeMap<u32, Reads>,
     /// Who spotlights now (a newcomer is told).
     spotlight: Option<u32>,
+    /// The hand each connected client last raised that was passed on: high-fives are rate limited
+    /// per sender (on top of the transport's signal limit), and matched with the one raised back on
+    /// this clock.
+    high_fives: BTreeMap<u32, RaisedHand>,
+    /// The connected clients that read high-fives (they announced [`crate::message::HIGH_FIVES`] with signals).
+    high_five_capable: BTreeSet<u32>,
     /// Saved history this server restored or replayed left image entries out (or may give a
     /// resuming client other bytes under a key it holds): every resuming client catches up with
     /// the snapshot, not the log.
@@ -129,6 +184,21 @@ pub struct Server {
     /// Cached compressed [`CatchUp::DeltaSnapshot`] for `self.seq`, so repeated joins of large
     /// files pay ~0 ms server CPU while no edit has arrived (#1819).
     delta_cache: Option<(u64, Vec<u8>)>,
+    /// The same for the document without its content-addressed images ([`CatchUp::Lean`]): small
+    /// even for a file that is mostly pictures, so it stays cached (unless images that stayed in
+    /// make it bigger than [`MAX_DELTA_CACHE_BYTES`]).
+    lean_cache: Option<(u64, Vec<u8>)>,
+}
+
+/// A hand a client raised, as the server passed it on.
+#[derive(Clone, Copy, Debug)]
+struct RaisedHand {
+    /// Who it was raised to.
+    to: u32,
+    /// When, on the server's clock.
+    at: Instant,
+    /// It met the other's hand: the high-five (it can't make another).
+    met: bool,
 }
 
 impl std::fmt::Debug for Server {
@@ -152,6 +222,11 @@ const MAX_REMEMBERED: usize = 65_536;
 /// layer is in the undoing client's own id space, which it may always create.
 pub(crate) const MAX_DELETED: usize = 1 << 18;
 
+/// The biggest compressed delta snapshot a server keeps for the next join (the whole document's,
+/// and the one without its content-addressed images): a bigger one is built again each time, so a
+/// room's memory stays bounded.
+const MAX_DELTA_CACHE_BYTES: usize = 16 << 20;
+
 /// What a session server needs to carry on after a restart: the document, the sequence number,
 /// the client-id counter (so ids are never handed out twice), the clients that can reconnect,
 /// the deleted ids and removed entries that may be created again and the log of recent batches.
@@ -170,6 +245,9 @@ pub struct SessionState {
     /// Absent in states saved before shared branches.
     #[serde(default)]
     pub branches: Vec<SharedBranch>,
+    /// Absent in states saved before shared branch histories.
+    #[serde(default)]
+    pub branch_versions: Vec<BranchHistory>,
 }
 
 impl Server {
@@ -200,10 +278,14 @@ impl Server {
             signals: BTreeSet::new(),
             branches_capable: BTreeSet::new(),
             branches: Vec::new(),
-            design_review: BTreeSet::new(),
+            branch_versions_capable: BTreeSet::new(),
+            reads: BTreeMap::new(),
             spotlight: None,
+            high_fives: BTreeMap::new(),
+            high_five_capable: BTreeSet::new(),
             resync: false,
             delta_cache: None,
+            lean_cache: None,
         }
     }
 
@@ -219,6 +301,7 @@ impl Server {
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
+            branch_versions: self.branches.iter().map(|b| BranchHistory { branch: b.id.clone(), versions: wire_versions(b) }).collect(),
         })
     }
 
@@ -262,6 +345,14 @@ impl Server {
                     server.next_client = server.next_client.max(b.client.saturating_add(1));
                 }
                 server.branches.push(b);
+            }
+        }
+        for h in state.branch_versions {
+            if let Some(b) = server.branches.iter_mut().find(|b| b.id == h.branch) {
+                for v in h.versions {
+                    // A version that no longer applies is left out, not the rest of the state.
+                    let _ = b.add_version(v);
+                }
             }
         }
         Ok(server)
@@ -343,6 +434,7 @@ impl Server {
                     b.base.apply(&base_changes, Mode::Lenient)?;
                     b.head.apply(&head_changes, Mode::Lenient)?;
                     b.rev = rev;
+                    b.base_rev = rev;
                 }
                 Ok(())
             }
@@ -350,6 +442,26 @@ impl Server {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
                     b.status = status;
                     b.rev = rev;
+                }
+                Ok(())
+            }
+            Journal::BranchVersionSave { branch, version } => {
+                if let Some(b) = self.branches.iter_mut().find(|b| b.id == branch) {
+                    b.add_version(version)?;
+                }
+                Ok(())
+            }
+            Journal::BranchVersionRename { branch, id, name, description } => {
+                if let Some(v) = self.branches.iter_mut().find(|b| b.id == branch).and_then(|b| b.versions.iter_mut().find(|v| v.id == id)) {
+                    v.name = name;
+                    v.description = description;
+                    v.auto = false;
+                }
+                Ok(())
+            }
+            Journal::BranchVersionDelete { branch, id } => {
+                if let Some(b) = self.branches.iter_mut().find(|b| b.id == branch) {
+                    b.versions.retain(|v| v.id != id);
                 }
                 Ok(())
             }
@@ -432,27 +544,32 @@ impl Server {
         }
         // The log holds every batch after `floor`.
         let floor = self.log.front().map_or(self.seq, |a| a.seq.saturating_sub(1));
-        let reads_design_review = reads_design_review(&hello.client_version);
+        let reads = Reads::of(&hello.client_version);
         let reads_delta = reads_delta_snapshot(&hello.client_version);
+        let delta_fits = self.state.document().node_count() <= Limits::default().max_nodes;
         let catch_up = match resume {
             Some(r) if !self.resync && r.seq <= self.seq && r.seq >= floor => {
                 CatchUp::Delta(self.log.iter().filter(|a| a.seq > r.seq).cloned().collect())
             }
+            // A client that keeps the images it has seen gets the document without the bytes of
+            // its content-addressed images, and takes them from its cache or asks for them.
+            _ if reads_image_cache(&hello.client_version) && self.state.document().images.keys().any(|k| ImageData::claims_content_hash(k)) => {
+                self.lean_catch_up(reads_delta && reads.design_review && delta_fits).map_err(|e| refuse(&e.to_string()))?
+            }
             // Only send the cached delta snapshot to peers that also read `design-review`, since
             // the compressed payload carries the document's review config without per-peer filtering,
-            // and only when the document fits within the client decoder's default node cap.
+            // and only when the document fits within the client decoder's default node cap. (Its
+            // plugin data is a key older decoders pass over.)
             // If delta encoding fails (e.g. materialized budget exceeded), fall back to `Snapshot`.
-            _ if reads_delta && reads_design_review && self.state.document().node_count() <= Limits::default().max_nodes => {
-                match self.cached_delta_snapshot() {
-                    Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
-                    Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
-                }
-            }
+            _ if reads_delta && reads.design_review && delta_fits => match self.cached_delta_snapshot() {
+                Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
+                Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
+            },
             _ => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
         };
-        // A peer that doesn't read the review settings can't decode them: its catch-up carries
-        // everything else.
-        let catch_up = filter_catch_up(catch_up, reads_design_review);
+        // A peer that doesn't read the review settings or the plugin data can't decode them: its
+        // catch-up carries everything else.
+        let catch_up = filter_catch_up(catch_up, reads);
         let (id, secret) = match resume {
             Some(r) => (r.client_id, *self.secrets.entry(r.client_id).or_insert(r.secret)),
             None => {
@@ -469,7 +586,9 @@ impl Server {
         let processed = self.issued.get(&id).cloned().unwrap_or_default();
         self.presence.remove(&id);
         let signals = reads_signals(&hello.client_version);
+        let hello_version = hello.client_version.clone();
         let branches = reads_branches(&hello.client_version);
+        let branch_versions = branches && reads_branch_versions(&hello.client_version);
         let peer = Peer { client_id: id, name: hello.name, color: hello.color };
         let others = self.peers.values().filter(|p| p.client_id != id).cloned().collect();
         let welcome = ServerMsg::Welcome { session: self.session, client_id: id, seq: self.seq, catch_up, processed, peers: others, access, secret };
@@ -483,30 +602,41 @@ impl Server {
         if signals {
             self.signals.insert(id);
             outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready() }));
+            if reads_high_fives(&hello_version) {
+                self.high_five_capable.insert(id);
+                outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready_for(Signal::HIGH_FIVE) }));
+            } else {
+                self.high_five_capable.remove(&id);
+            }
             if let Some(p) = self.spotlight.filter(|p| *p != id) {
                 outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: p, signal: Signal::spotlight(true) }));
             }
         } else {
             self.signals.remove(&id);
+            self.high_five_capable.remove(&id);
         }
         if branches {
             self.branches_capable.insert(id);
-            outs.push(Outgoing::To(id, ServerMsg::Branches(self.wire_branches_within_limit())));
+            outs.push(Outgoing::To(id, readable(ServerMsg::Branches(self.wire_branches_within_limit()), reads)));
         } else {
             self.branches_capable.remove(&id);
         }
-        if reads_design_review {
-            self.design_review.insert(id);
+        if branch_versions {
+            self.branch_versions_capable.insert(id);
+            outs.push(Outgoing::To(id, ServerMsg::BranchVersion(Box::new(BranchVersionEvent::Ready))));
+            for b in &self.branches {
+                outs.extend(self.history_messages(b).into_iter().map(|h| Outgoing::To(id, readable(ServerMsg::BranchVersion(Box::new(h)), reads))));
+            }
         } else {
-            self.design_review.remove(&id);
+            self.branch_versions_capable.remove(&id);
         }
+        self.reads.insert(id, reads);
         Ok((id, outs))
     }
 
-    /// Whether every connected peer reads the design review settings: then a batch goes out as
-    /// one message, the common case.
-    fn everyone_reads_design_review(&self) -> bool {
-        self.peers.keys().all(|id| self.design_review.contains(id))
+    /// What peer `id` reads of the newer document properties.
+    fn reads(&self, id: u32) -> Reads {
+        self.reads.get(&id).copied().unwrap_or(Reads::ALL)
     }
 
     /// Whether `r` may take its client id back: it carries the secret that id was given with, or
@@ -525,8 +655,14 @@ impl Server {
         self.acked.remove(&id);
         self.limited.remove(&id);
         self.signals.remove(&id);
+        self.high_five_capable.remove(&id);
         self.branches_capable.remove(&id);
-        self.design_review.remove(&id);
+        self.branch_versions_capable.remove(&id);
+        self.reads.remove(&id);
+        self.high_fives.remove(&id);
+        // Hands raised to the leaver can't meet one any more (clients took them down; it may
+        // resume under the same id), but their senders keep their gap.
+        self.high_fives.values_mut().filter(|h| h.to == id).for_each(|h| h.met = true);
         if self.spotlight == Some(id) {
             self.spotlight = None;
         }
@@ -534,6 +670,24 @@ impl Server {
             Some(_) => vec![Outgoing::Others(id, ServerMsg::PeerLeft { client_id: id })],
             None => Vec::new(),
         }
+    }
+
+    /// Client `from` raises a hand to client `to` at `now` (the server's clock). `None` when it may
+    /// not: `from` didn't announce it reads high-fives, `to` isn't someone else in the session, or
+    /// `from`'s last hand passed on is less than [`Signal::HIGH_FIVE_GAP_MS`] old. Otherwise noted
+    /// as `from`'s latest hand, and whether it is the high-five: `to`'s latest hand was raised to
+    /// `from` less than [`Signal::HIGH_FIVE_WAIT_MS`] ago and hasn't met one yet (both have then).
+    pub(crate) fn high_five_ok(&mut self, from: u32, to: u32, now: Instant) -> Option<bool> {
+        let gap = Duration::from_millis(Signal::HIGH_FIVE_GAP_MS);
+        let too_soon = self.high_fives.get(&from).is_some_and(|h| now.saturating_duration_since(h.at) < gap);
+        if !self.high_five_capable.contains(&from) || to == from || !self.peers.contains_key(&to) || too_soon {
+            return None;
+        }
+        let wait = Duration::from_millis(Signal::HIGH_FIVE_WAIT_MS);
+        let theirs = self.high_fives.get_mut(&to).filter(|h| h.to == from && !h.met && now.saturating_duration_since(h.at) < wait);
+        let met = theirs.map(|h| h.met = true).is_some();
+        self.high_fives.insert(from, RaisedHand { to, at: now, met });
+        Some(met)
     }
 
     /// A message from client `from` (which has joined).
@@ -586,6 +740,15 @@ impl Server {
                 if sig.kind == Signal::NAME {
                     return self.rename(from, sig.text);
                 }
+                // A high-five goes on with the server's verdict (whatever the client claimed), to
+                // every client that reads them, its sender too: they all show what the server
+                // decided, whenever it reaches them.
+                if let Some((to, _)) = sig.high_five_of() {
+                    let Some(clap) = self.high_five_ok(from, to, Instant::now()) else { return Vec::new() };
+                    let sig = if clap { Signal::high_five_clap(to) } else { Signal::high_five(to) };
+                    let to = self.high_five_capable.iter();
+                    return to.map(|id| Outgoing::To(*id, ServerMsg::Signal { client_id: from, signal: sig.clone() })).collect();
+                }
                 if sig.kind == Signal::SPOTLIGHT {
                     if sig.on() {
                         self.spotlight = Some(from);
@@ -602,6 +765,8 @@ impl Server {
             }
             ClientMsg::Ping => vec![Outgoing::To(from, ServerMsg::Pong)],
             ClientMsg::Branch(req) => self.branch_request(from, *req),
+            ClientMsg::BranchVersion(req) => self.branch_version_request(from, *req),
+            ClientMsg::Images { keys } => self.images_for(from, keys),
             ClientMsg::Manage(_)
             | ClientMsg::Admin(_)
             | ClientMsg::OpenLibrary(_)
@@ -618,10 +783,12 @@ impl Server {
     }
 
     /// Send an accepted batch to every connected peer. A peer that doesn't read the review
-    /// settings can't decode them, so it gets the same batch (its seq, batch id and the peer's
-    /// own accounting included) with those edits left out and everything else in order.
+    /// settings or the plugin data can't decode them, so it gets the same batch (its seq, batch id
+    /// and the peer's own accounting included) with those edits left out and everything else in
+    /// order.
     fn relay_changes(&self, acc: Accepted) -> Vec<Outgoing> {
-        if !acc.changes.iter().any(Change::is_design_review) || self.everyone_reads_design_review() {
+        let oldest = Reads { design_review: false, plugin_data: false };
+        if acc.changes.iter().all(|c| oldest.reads(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
             return vec![Outgoing::All(ServerMsg::Changes(acc))];
         }
         // Every peer hears the batch, even one with nothing left for it: the batch still carries
@@ -631,13 +798,11 @@ impl Server {
             .keys()
             .copied()
             .map(|id| {
-                if self.design_review.contains(&id) || id == acc.author {
-                    Outgoing::To(id, ServerMsg::Changes(acc.clone()))
-                } else {
-                    let mut filtered = acc.clone();
-                    filtered.changes = Change::without_design_review(filtered.changes);
-                    Outgoing::To(id, ServerMsg::Changes(filtered))
+                let mut sent = acc.clone();
+                if id != acc.author {
+                    sent.changes = self.reads(id).keep(sent.changes);
                 }
+                Outgoing::To(id, ServerMsg::Changes(sent))
             })
             .collect()
     }
@@ -714,6 +879,7 @@ impl Server {
         self.state = next;
         self.seq += 1;
         self.delta_cache = None;
+        self.lean_cache = None;
         Ok(())
     }
 
@@ -721,7 +887,6 @@ impl Server {
     /// Snapshots larger than 16 MiB compressed (e.g. files with large embedded images) are still
     /// sent, but are not pinned in `self.delta_cache` so room memory stays bounded.
     fn cached_delta_snapshot(&mut self) -> Result<Vec<u8>, Error> {
-        const MAX_DELTA_CACHE_BYTES: usize = 16 << 20;
         if let Some((seq, bytes)) = &self.delta_cache
             && *seq == self.seq
         {
@@ -732,6 +897,89 @@ impl Server {
             self.delta_cache = Some((self.seq, bytes.clone()));
         }
         Ok(bytes)
+    }
+
+    /// The document without the bytes of its content-addressed images, and those images by key,
+    /// size and length ([`CatchUp::Lean`]): as a delta snapshot when `delta` (cached like
+    /// [`cached_delta_snapshot`](Self::cached_delta_snapshot), and as long as the document and
+    /// the images left out of it fit a delta snapshot reader's ceiling together), else as a
+    /// snapshot.
+    fn lean_catch_up(&mut self, delta: bool) -> Result<CatchUp, Error> {
+        use crate::delta_snapshot::{DEFAULT_MAX_MATERIALIZED_BYTES, encode_delta_snapshot_with_budget};
+        // An image too big for one images message stays in the document: it couldn't be sent alone.
+        let room = self.image_room();
+        let left_out = |k: &String, img: &ImageData| ImageData::claims_content_hash(k) && image_message_bytes(k, img.byte_len()) <= room;
+        let images: Vec<ImageRef> = self
+            .state
+            .document()
+            .images
+            .iter()
+            .filter(|(k, img)| left_out(k, img))
+            .map(|(k, img)| ImageRef { key: k.clone(), width: img.width, height: img.height, len: img.byte_len(), bytes: None })
+            .collect();
+        let mut lean = self.state.clone();
+        lean.document_mut().images.retain(|k, img| !left_out(k, img));
+        // The client counts the images against the ceiling its reader has for the delta snapshot
+        // (as when the snapshot carries them): what they take, the snapshot may not.
+        let left = DEFAULT_MAX_MATERIALIZED_BYTES.saturating_sub(crate::message::left_out_bytes(&images));
+        let cached = self.lean_cache.as_ref().filter(|(seq, _)| *seq == self.seq).map(|(_, b)| b.clone());
+        let base = match cached {
+            Some(bytes) if delta => CatchUp::DeltaSnapshot(bytes),
+            _ if delta => match encode_delta_snapshot_with_budget(&lean, left) {
+                Ok(bytes) => {
+                    // Small without the images left out; with big ones that stayed in, it is
+                    // sent but not kept, like the whole document's.
+                    if bytes.len() <= MAX_DELTA_CACHE_BYTES {
+                        self.lean_cache = Some((self.seq, bytes.clone()));
+                    }
+                    CatchUp::DeltaSnapshot(bytes)
+                }
+                Err(_) => CatchUp::Snapshot(lean.snapshot()?),
+            },
+            _ => CatchUp::Snapshot(lean.snapshot()?),
+        };
+        Ok(CatchUp::Lean { base: Box::new(base), images })
+    }
+
+    /// How many bytes of images one [`ServerMsg::Images`] may carry: the message size limit, less
+    /// room for the message's own fields and the keys it names as missing (at most
+    /// [`MAX_IMAGES_PER_REQUEST`] content hashes of 64 characters, about a quarter of the margin).
+    fn image_room(&self) -> usize {
+        const MARGIN: usize = 256 << 10;
+        self.limits.max_message_bytes.saturating_sub(MARGIN).max(1)
+    }
+
+    /// The answer to client `to`'s [`ClientMsg::Images`]: the bytes of the content-addressed
+    /// images it asks for (at most [`MAX_IMAGES_PER_REQUEST`]), in as many messages as the message
+    /// size limit takes, the last one `done`, with the keys the document doesn't hold (or can't
+    /// read) as `missing`. A key that isn't a content hash names no image a lean welcome leaves
+    /// out: it gets no answer, so whatever a client asks for, the answer stays within the limit.
+    fn images_for(&self, to: u32, keys: Vec<String>) -> Vec<Outgoing> {
+        let room = self.image_room();
+        let mut outs = Vec::new();
+        let (mut images, mut missing, mut size) = (Vec::new(), Vec::new(), 0usize);
+        let mut seen = std::collections::HashSet::new();
+        // Each key once: a repeated one would take another slot and send the bytes again.
+        let keys = keys.into_iter().take(MAX_IMAGES_PER_REQUEST).filter(|k| ImageData::claims_content_hash(k) && seen.insert(k.clone()));
+        for key in keys {
+            let found = self.state.document().images.get(&key).and_then(|img| img.bytes().map(|b| (img.width, img.height, b)));
+            // One too big for a message on its own isn't sent (a lean welcome keeps such images).
+            let Some((width, height, bytes)) =
+                found.filter(|(_, _, b)| image_message_bytes(&key, u64::try_from(b.len()).unwrap_or(u64::MAX)) <= room)
+            else {
+                missing.push(key);
+                continue;
+            };
+            let n = image_message_bytes(&key, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            if !images.is_empty() && size.saturating_add(n) > room {
+                outs.push(Outgoing::To(to, ServerMsg::Images { images: std::mem::take(&mut images), missing: Vec::new(), done: false }));
+                size = 0;
+            }
+            size = size.saturating_add(n);
+            images.push(ImageBytes { key, width, height, bytes });
+        }
+        outs.push(Outgoing::To(to, ServerMsg::Images { images, missing, done: true }));
+        outs
     }
 
     /// The document-level entries (styles, variables, collections, comments) a batch adds or
@@ -906,7 +1154,7 @@ impl Server {
             .iter()
             .copied()
             .filter(|id| Some(*id) != skip)
-            .map(|id| Outgoing::To(id, ServerMsg::Branch(Box::new(ev.clone()))))
+            .map(|id| Outgoing::To(id, readable(ServerMsg::Branch(Box::new(ev.clone())), self.reads(id))))
             .collect()
     }
 
@@ -1017,9 +1265,11 @@ impl Server {
             status: BranchStatus::Active,
             rev: 0,
             base,
+            base_rev: 0,
             head,
             deleted: BTreeSet::new(),
             removed: BTreeSet::new(),
+            versions: Vec::new(),
         };
         if !self.branches_fit_wire(None, &candidate) {
             return self.branch_reject(from, &id, "shared branches would exceed the session's message size limit");
@@ -1040,20 +1290,17 @@ impl Server {
             return self.branch_reject(from, id, "the branch isn't active");
         };
         let branch = &self.branches[bi];
-        if !self.branch_node_ids_ok(from, changes, &[branch.head.document(), branch.base.document()], Some(&branch.deleted)) {
+        // A version in the branch's history may bring back what was deleted since (a restore).
+        let versions = branch.versions.iter().map(|v| v.doc.document());
+        let existing: Vec<&Document> = [branch.head.document(), branch.base.document()].into_iter().chain(versions.clone()).collect();
+        if !self.branch_node_ids_ok(from, changes, &existing, Some(&branch.deleted)) {
             return self.branch_reject(from, id, "branch edit uses a node id outside your id space");
         }
         let Some((next, deleted)) = self.apply_branch(&branch.head, changes) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
-        let Some(entries) = self.branch_entries_ok(
-            from,
-            branch.head.document(),
-            changes,
-            next.document(),
-            &[self.state.document(), branch.base.document()],
-            Some(&branch.removed),
-        ) else {
+        let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
+        let Some(entries) = self.branch_entries_ok(from, branch.head.document(), changes, next.document(), &existing, Some(&branch.removed)) else {
             return self.branch_reject(from, id, "branch edit uses an entry id outside your id space");
         };
         let Ok(applied) = diff(&branch.head, next.document()) else {
@@ -1150,6 +1397,12 @@ impl Server {
         candidate.base = next_base;
         candidate.head = next_head;
         candidate.rev = branch.rev.saturating_add(1);
+        candidate.base_rev = candidate.rev;
+        // Every version still goes out in a message of its own from the new base: a history is
+        // sent whole, never cut short.
+        if !candidate.versions.iter().all(|v| wire_version(&candidate, v).is_some_and(|w| self.version_fits(&candidate, &w))) {
+            return self.branch_reject(from, id, "a version in the branch's history would exceed the session's message size limit");
+        }
         candidate.deleted.extend(deleted);
         for (entry, now) in entries {
             if now {
@@ -1184,6 +1437,186 @@ impl Server {
         let rev = b.rev;
         self.note(Journal::BranchState { id: id.to_string(), rev, status });
         self.broadcast_branch(None, BranchEvent::State { id: id.to_string(), author: from, rev, status })
+    }
+
+    /// The bytes a history message of branch `b` has for its versions: the limit less an empty
+    /// part, its base revision at its widest and the most its lists' length prefixes can grow, so
+    /// the room never shrinks after a version was let in.
+    fn version_room(&self, b: &BranchData) -> usize {
+        let empty = BranchVersionEvent::History { branch: b.id.clone(), base_rev: u64::MAX, versions: Vec::new(), withheld: Vec::new(), done: true };
+        let empty = crate::message::encode(&ServerMsg::BranchVersion(Box::new(empty))).map_or(usize::MAX, |e| e.len());
+        self.limits.max_message_bytes.saturating_sub(empty.saturating_add(2 * LIST_PREFIX))
+    }
+
+    /// Whether version `v` of branch `b` goes out in a history message: the one rule saves,
+    /// renames, updates from main and [`history_messages`](Self::history_messages) share.
+    fn version_fits(&self, b: &BranchData, v: &SharedVersion) -> bool {
+        encoded_len(v) <= self.version_room(b)
+    }
+
+    /// Branch `b`'s whole history for a joining client, in as many messages as it takes to stay
+    /// within the message size limit (at least one, the last `done`). Saves, renames and updates
+    /// from main keep every version within [`version_fits`](Self::version_fits); one that isn't
+    /// (the limit was lowered since) goes by name only, `withheld`, never left out.
+    fn history_messages(&self, b: &BranchData) -> Vec<BranchVersionEvent> {
+        let chunk = |versions: Vec<SharedVersion>, withheld: Vec<String>, done: bool| BranchVersionEvent::History {
+            branch: b.id.clone(),
+            base_rev: b.base_rev,
+            versions,
+            withheld,
+            done,
+        };
+        let room = self.version_room(b);
+        let mut out = Vec::new();
+        let (mut versions, mut withheld, mut used) = (Vec::new(), Vec::new(), 0usize);
+        for data in &b.versions {
+            let (v, held, n) = match wire_version(b, data) {
+                Some(v) if encoded_len(&v) <= room => {
+                    let n = encoded_len(&v);
+                    (v, None, n)
+                }
+                _ => {
+                    let v = name_only(data, room);
+                    let n = encoded_len(&v).saturating_add(encoded_len(&v.id));
+                    (v, Some(data.id.clone()), n)
+                }
+            };
+            if used.saturating_add(n) > room && !versions.is_empty() {
+                out.push(chunk(std::mem::take(&mut versions), std::mem::take(&mut withheld), false));
+                used = 0;
+            }
+            used = used.saturating_add(n);
+            versions.push(v);
+            withheld.extend(held);
+        }
+        out.push(chunk(versions, withheld, true));
+        out
+    }
+
+    fn version_reject(&self, from: u32, branch: &str, id: &str, reason: impl Into<String>) -> Vec<Outgoing> {
+        self.version_refuse(from, branch, id, reason, false)
+    }
+
+    fn version_refuse(&self, from: u32, branch: &str, id: &str, reason: impl Into<String>, retry: bool) -> Vec<Outgoing> {
+        if !self.branch_versions_capable.contains(&from) {
+            return Vec::new();
+        }
+        let ev = BranchVersionEvent::Rejected { branch: branch.to_string(), id: id.to_string(), reason: reason.into(), retry };
+        vec![Outgoing::To(from, ServerMsg::BranchVersion(Box::new(ev)))]
+    }
+
+    fn broadcast_version(&self, ev: BranchVersionEvent) -> Vec<Outgoing> {
+        self.branch_versions_capable
+            .iter()
+            .map(|id| Outgoing::To(*id, readable(ServerMsg::BranchVersion(Box::new(ev.clone())), self.reads(*id))))
+            .collect()
+    }
+
+    fn branch_version_request(&mut self, from: u32, req: BranchVersionReq) -> Vec<Outgoing> {
+        let (branch, id) = (req.branch().to_string(), req.version().to_string());
+        if let Some(access) = self.limited.get(&from) {
+            let why = if *access == Access::View { VIEW_ONLY } else { COMMENT_ONLY };
+            return self.version_reject(from, &branch, &id, why);
+        }
+        let Some(bi) = self.branches.iter().position(|b| b.id == branch) else {
+            return self.version_reject(from, &branch, &id, "no such shared branch");
+        };
+        match req {
+            BranchVersionReq::Save { base_rev, version, .. } => self.version_save(from, bi, base_rev, version),
+            BranchVersionReq::Rename { name, description, .. } => {
+                let name = clean_version_text(&name, MAX_SHARED_VERSION_NAME, false);
+                if name.is_empty() {
+                    return self.version_reject(from, &branch, &id, "a version name can't be empty");
+                }
+                let description = clean_version_text(&description, MAX_SHARED_VERSION_DESCRIPTION, true);
+                let Some(b) = self.branches.get(bi) else { return Vec::new() };
+                let Some(mut renamed) = b.versions.iter().find(|v| v.id == id).cloned() else {
+                    return self.version_reject(from, &branch, &id, "no such version in the branch's history");
+                };
+                (renamed.name, renamed.description) = (name.clone(), description.clone());
+                // A longer name or description mustn't push the version out of the history sent to
+                // whoever joins next.
+                if !wire_version(b, &renamed).is_some_and(|w| self.version_fits(b, &w)) {
+                    return self.version_reject(from, &branch, &id, "the version would exceed the session's message size limit");
+                }
+                let Some(v) = self.branches.get_mut(bi).and_then(|b| b.versions.iter_mut().find(|v| v.id == id)) else {
+                    return self.version_reject(from, &branch, &id, "no such version in the branch's history");
+                };
+                v.name = name.clone();
+                v.description = description.clone();
+                v.auto = false;
+                self.note(Journal::BranchVersionRename {
+                    branch: branch.clone(),
+                    id: id.clone(),
+                    name: name.clone(),
+                    description: description.clone(),
+                });
+                self.broadcast_version(BranchVersionEvent::Renamed { branch, author: from, id, name, description })
+            }
+            BranchVersionReq::Delete { .. } => {
+                let Some(b) = self.branches.get_mut(bi).filter(|b| b.versions.iter().any(|v| v.id == id)) else {
+                    return self.version_reject(from, &branch, &id, "no such version in the branch's history");
+                };
+                b.versions.retain(|v| v.id != id);
+                self.note(Journal::BranchVersionDelete { branch: branch.clone(), id: id.clone() });
+                self.broadcast_version(BranchVersionEvent::Deleted { branch, author: from, id })
+            }
+        }
+    }
+
+    /// Keep version `v` at the end of branch `bi`'s history. It may hold only what the branch, its
+    /// base, main or another version has, or what is new in its sender's id space (restoring it is
+    /// a branch edit, checked the same way).
+    fn version_save(&mut self, from: u32, bi: usize, base_rev: u64, v: SharedVersion) -> Vec<Outgoing> {
+        let Some(b) = self.branches.get(bi) else { return Vec::new() };
+        let reject = |why: &str| self.version_reject(from, &b.id, &v.id, why);
+        // Diffed from another base, the version would take that base's values for what it left
+        // out: the sender makes it again from the base it hears of next.
+        if base_rev != b.base_rev {
+            return self.version_refuse(from, &b.id, &v.id, "the branch was updated from main meanwhile", true);
+        }
+        if !valid_branch_id(&v.id) {
+            return reject("invalid version id");
+        }
+        if b.versions.iter().any(|o| o.id == v.id) {
+            return reject("a version with that id already exists");
+        }
+        if b.versions.len() >= MAX_SHARED_VERSIONS {
+            return reject(&format!("the branch's history is full ({MAX_SHARED_VERSIONS} versions)"));
+        }
+        if v.diff.len() > self.limits.max_changes {
+            return reject("too many changes in one version");
+        }
+        let name = clean_version_text(&v.name, MAX_SHARED_VERSION_NAME, false);
+        if name.is_empty() {
+            return reject("a version name can't be empty");
+        }
+        let existing: Vec<&Document> =
+            [b.head.document(), b.base.document(), self.state.document()].into_iter().chain(b.versions.iter().map(|o| o.doc.document())).collect();
+        if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
+            return reject("the version uses a node id outside your id space");
+        }
+        let Some((doc, _)) = self.apply_branch(&b.base, &v.diff) else {
+            return reject("the version couldn't be applied");
+        };
+        if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {
+            return reject("the version uses an entry id outside your id space");
+        }
+        let description = clean_version_text(&v.description, MAX_SHARED_VERSION_DESCRIPTION, true);
+        let data = VersionData { id: v.id.clone(), name, description, time: v.time, auto: v.auto, doc };
+        // What every client and the journal get is what the server holds.
+        let Some(wire) = wire_version(b, &data) else {
+            return reject("the version couldn't be encoded");
+        };
+        if !self.version_fits(b, &wire) {
+            return reject("the version would exceed the session's message size limit");
+        }
+        let branch = b.id.clone();
+        if let Some(b) = self.branches.get_mut(bi) {
+            b.versions.push(data);
+        }
+        self.note(Journal::BranchVersionSave { branch: branch.clone(), version: wire.clone() });
+        self.broadcast_version(BranchVersionEvent::Saved { branch, author: from, version: wire })
     }
 }
 
@@ -1234,6 +1667,11 @@ fn valid_branch_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// What an image of `len` bytes under `key` takes in a [`ServerMsg::Images`].
+fn image_message_bytes(key: &str, len: u64) -> usize {
+    usize::try_from(len).unwrap_or(usize::MAX).saturating_add(key.len()).saturating_add(16)
+}
+
 fn clean_branch_name(name: &str) -> String {
     name.trim().chars().filter(|c| !c.is_control()).take(256).collect()
 }
@@ -1251,10 +1689,55 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch) -> Result<BranchData, Erro
         status: wb.status,
         rev: wb.rev,
         base,
+        base_rev: wb.rev,
         head,
         deleted: BTreeSet::new(),
         removed: BTreeSet::new(),
+        versions: Vec::new(),
     })
+}
+
+/// A branch's history as sent and saved: each version as the diff from the branch's base (a
+/// version whose diff can't be made is left out).
+fn wire_versions(b: &BranchData) -> Vec<SharedVersion> {
+    b.versions.iter().filter_map(|v| wire_version(b, v)).collect()
+}
+
+fn wire_version(b: &BranchData, v: &VersionData) -> Option<SharedVersion> {
+    Some(SharedVersion {
+        id: v.id.clone(),
+        name: v.name.clone(),
+        description: v.description.clone(),
+        time: v.time,
+        auto: v.auto,
+        diff: diff(&b.base, v.doc.document()).ok()?.changes,
+    })
+}
+
+/// Version `v` by name only (a withheld version in a history message): no diff or description,
+/// and its name cut short so that it and its id in `withheld` take no more than `room` bytes.
+fn name_only(v: &VersionData, room: usize) -> SharedVersion {
+    let mut out = SharedVersion { id: v.id.clone(), name: String::new(), description: String::new(), time: v.time, auto: v.auto, diff: Vec::new() };
+    let fixed = encoded_len(&out).saturating_add(encoded_len(&out.id)).saturating_add(LIST_PREFIX);
+    let budget = room.saturating_sub(fixed);
+    let mut end = v.name.len().min(budget);
+    while !v.name.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.name = v.name[..end].to_string();
+    out
+}
+
+/// The most a list's length prefix can grow as items go in (a varint of a `usize`).
+const LIST_PREFIX: usize = 10;
+
+/// The bytes `v` takes in a message.
+fn encoded_len<T: Serialize>(v: &T) -> usize {
+    crate::message::encode(v).map_or(usize::MAX, |e| e.len())
+}
+
+fn clean_version_text(text: &str, max: usize, lines: bool) -> String {
+    text.trim().chars().filter(|c| !c.is_control() || (lines && *c == '\n')).take(max).collect()
 }
 
 /// A fresh session identity: random per server (std's hasher keys are seeded from the OS).
@@ -1297,22 +1780,55 @@ pub fn weight(changes: &[Change]) -> usize {
         .fold(0, usize::saturating_add)
 }
 
-/// A catch-up a peer that doesn't read the design review settings can decode: the review-setting
-/// edits are left out of a delta and out of a snapshot, everything else as it was.
-fn filter_catch_up(cu: CatchUp, reads_design_review: bool) -> CatchUp {
-    if reads_design_review {
+/// `msg` as a peer that reads only `reads` of the newer document properties can decode: the
+/// changes a shared branch or branch version message carries leave out the others' edits.
+fn readable(mut msg: ServerMsg, reads: Reads) -> ServerMsg {
+    if reads == Reads::ALL {
+        return msg;
+    }
+    let keep = |v: &mut Vec<Change>| *v = reads.keep(std::mem::take(v));
+    let shared = |b: &mut SharedBranch| {
+        keep(&mut b.base_diff);
+        keep(&mut b.head_diff);
+    };
+    match &mut msg {
+        ServerMsg::Branches(list) => list.iter_mut().for_each(shared),
+        ServerMsg::Branch(ev) => match ev.as_mut() {
+            BranchEvent::Created { branch, .. } => shared(branch),
+            BranchEvent::Edited { changes, .. } => keep(changes),
+            BranchEvent::UpdatedFromMain { base_changes, head_changes, .. } => {
+                keep(base_changes);
+                keep(head_changes);
+            }
+            BranchEvent::State { .. } | BranchEvent::Rejected { .. } => {}
+        },
+        ServerMsg::BranchVersion(ev) => match ev.as_mut() {
+            BranchVersionEvent::History { versions, .. } => versions.iter_mut().for_each(|v| keep(&mut v.diff)),
+            BranchVersionEvent::Saved { version, .. } => keep(&mut version.diff),
+            _ => {}
+        },
+        _ => {}
+    }
+    msg
+}
+
+/// A catch-up a peer that reads only `reads` of the newer document properties can decode: the
+/// others' edits are left out of a delta and out of a snapshot, everything else as it was.
+fn filter_catch_up(cu: CatchUp, reads: Reads) -> CatchUp {
+    if reads == Reads::ALL {
         return cu;
     }
     match cu {
         CatchUp::Delta(list) => CatchUp::Delta(
             list.into_iter()
                 .map(|mut a| {
-                    a.changes = Change::without_design_review(a.changes);
+                    a.changes = reads.keep(a.changes);
                     a
                 })
                 .collect(),
         ),
-        CatchUp::Snapshot(changes) => CatchUp::Snapshot(Change::without_design_review(changes)),
+        CatchUp::Snapshot(changes) => CatchUp::Snapshot(reads.keep(changes)),
+        CatchUp::Lean { base, images } => CatchUp::Lean { base: Box::new(filter_catch_up(*base, reads)), images },
         packed => packed,
     }
 }

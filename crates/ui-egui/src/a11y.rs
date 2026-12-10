@@ -1014,6 +1014,14 @@ pub fn number(resp: &Response, label: &str, value: Option<f64>, suffix: &str, em
     });
 }
 
+/// An area drawn in with the pointer (a sketch), named by `label`, `description` saying what's in it.
+pub fn drawing(resp: &Response, label: &str, description: &str) {
+    node(resp, label, |n| {
+        n.set_role(Role::Canvas);
+        n.set_description(description);
+    });
+}
+
 /// A picture described by `label`.
 pub fn image(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Image));

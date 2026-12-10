@@ -3,7 +3,7 @@
 //! Board objects are ordinary nodes (frames, vectors, text) with a [`BoardItem`] on them, so
 //! rendering, hit testing, undo, saving, export, copy and paste and live sessions treat them like
 //! any other layer. The metadata says what the object is for: which text a sticky note fits, what
-//! a connector joins, who placed a stamp.
+//! a connector joins, who placed a stamp or sticker.
 
 use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -45,8 +45,13 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         author: String,
     },
-    /// A shape with text: a frame holding the outline (a vector) and a centred text.
-    Shape { shape: BoardShape },
+    /// A shape with text: a frame holding the outline (a vector) and a centred text. It grows
+    /// taller to fit its text and shrinks back, never below the height it was last given ([`ShapeFit`]).
+    Shape {
+        shape: BoardShape,
+        #[serde(default, skip_serializing_if = "ShapeFit::is_unset")]
+        fit: ShapeFit,
+    },
     /// A line between two objects or points (a vector, re-routed when they move).
     Connector(Connector),
     /// The label in the middle of connector `connector` (a frame holding its text).
@@ -59,14 +64,30 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<NodeId>,
     },
+    /// A sticker: a frame holding its picture's parts (vectors scaled with it), who placed it, and
+    /// the object it sits on, as a stamp's (it moves with it).
+    Sticker {
+        sticker: crate::Sticker,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        author: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<NodeId>,
+    },
     /// A marker or highlighter stroke (what the eraser takes).
     Ink,
     /// A table: a frame of row frames holding cell frames with text (its column lines are thin
     /// rectangles laid over it).
     Table,
     /// A mind map's node: a frame hugging its text, with no outline. What it hangs from is the
-    /// branch (a connector with `branch`) arriving at it.
-    MindNode,
+    /// branch (a connector with `branch`) arriving at it. `folded`: the branches leaving it and
+    /// every node under them are hidden, and the map is laid out without them. `kept_hidden`: the
+    /// layers under it a fold hides that were hidden by hand, so they stay hidden when it unfolds.
+    MindNode {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        folded: bool,
+        #[serde(default, rename = "keptHidden", skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+        kept_hidden: std::collections::BTreeSet<NodeId>,
+    },
     /// A code block: a dark panel holding one monospace text (its first text layer), as wide as
     /// it was made and as tall as its lines. `language` picks the highlighting.
     CodeBlock {
@@ -88,6 +109,15 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         print: Option<NodeId>,
     },
+    /// A stack of stickies: a frame holding them (the first at the bottom), moved as one, with a
+    /// badge counting them on top. `layout` says how they lie in it.
+    Stack {
+        #[serde(default, skip_serializing_if = "crate::node::is_default")]
+        layout: StackLayout,
+    },
+    /// What a [`BoardItem::Stack`] makes to count its stickies: its badge (a frame) and the number
+    /// in it (a text). The stack keeps nothing else in its badge.
+    StackCount,
 }
 
 impl BoardItem {
@@ -100,11 +130,13 @@ impl BoardItem {
                 | BoardItem::Shape { .. }
                 | BoardItem::Label { .. }
                 | BoardItem::Stamp { .. }
+                | BoardItem::Sticker { .. }
                 | BoardItem::Table
-                | BoardItem::MindNode
+                | BoardItem::MindNode { .. }
                 | BoardItem::CodeBlock { .. }
                 | BoardItem::Link { .. }
                 | BoardItem::Tape { .. }
+                | BoardItem::Stack { .. }
         )
     }
 
@@ -112,24 +144,41 @@ impl BoardItem {
     pub fn has_text(&self) -> bool {
         matches!(
             self,
-            BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode | BoardItem::CodeBlock { .. }
+            BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode { .. } | BoardItem::CodeBlock { .. }
         )
     }
 
-    /// Who made it (stickies and stamps; empty when unknown).
+    /// Who made it (stickies, stamps and stickers; empty when unknown).
     pub fn author(&self) -> &str {
         match self {
-            BoardItem::Sticky { author } | BoardItem::Stamp { author, .. } => author,
+            BoardItem::Sticky { author } | BoardItem::Stamp { author, .. } | BoardItem::Sticker { author, .. } => author,
             _ => "",
         }
     }
 
+    /// What a stamp or sticker sits on (`Some(None)`: nothing); `None` for other objects.
+    pub fn stuck_on(&self) -> Option<Option<NodeId>> {
+        match self {
+            BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. } => Some(*on),
+            _ => None,
+        }
+    }
+
+    /// What a stamp or sticker sits on, to change; `None` for other objects.
+    pub fn stuck_on_mut(&mut self) -> Option<&mut Option<NodeId>> {
+        match self {
+            BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. } => Some(on),
+            _ => None,
+        }
+    }
+
     /// Point the layers this object refers to (a connector's ends, a label's connector, the object
-    /// a stamp sits on) at their copies in `map`; a connector's or label's others stay, and a stamp
-    /// whose object wasn't copied sits on nothing (its object isn't among the copies).
+    /// a stamp or sticker sits on) at their copies in `map`; a connector's or label's others stay,
+    /// and a stamp or sticker whose object wasn't copied sits on nothing (its object isn't among
+    /// the copies).
     pub fn remap(&mut self, map: &std::collections::BTreeMap<NodeId, NodeId>) {
         match self {
-            BoardItem::Stamp { on, .. } => {
+            BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. } => {
                 *on = on.and_then(|o| map.get(&o).copied());
             }
             BoardItem::Connector(c) => {
@@ -145,6 +194,9 @@ impl BoardItem {
                 if let Some(m) = map.get(connector) {
                     *connector = *m;
                 }
+            }
+            BoardItem::MindNode { kept_hidden, .. } => {
+                *kept_hidden = kept_hidden.iter().filter_map(|k| map.get(k).copied()).collect();
             }
             BoardItem::Tape { outline, print, .. } => {
                 for part in [outline, print].into_iter().flatten() {
@@ -164,13 +216,38 @@ impl BoardItem {
             BoardItem::Connector(_) => "connector",
             BoardItem::Label { .. } => "label",
             BoardItem::Stamp { .. } => "stamp",
+            BoardItem::Sticker { .. } => "sticker",
             BoardItem::Ink => "ink",
             BoardItem::Table => "table",
-            BoardItem::MindNode => "mindNode",
+            BoardItem::MindNode { .. } => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
             BoardItem::Tape { .. } => "tape",
+            BoardItem::Stack { .. } => "stack",
+            BoardItem::StackCount => "stackCount",
         }
+    }
+}
+
+/// How the stickies of a [`BoardItem::Stack`] lie: piled up, each a little below and right of the
+/// one under it, or fanned out side by side in a row so every note reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StackLayout {
+    #[default]
+    Pile,
+    Fan,
+}
+
+impl StackLayout {
+    pub fn id(self) -> &'static str {
+        match self {
+            StackLayout::Pile => "pile",
+            StackLayout::Fan => "fan",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<StackLayout> {
+        [StackLayout::Pile, StackLayout::Fan].into_iter().find(|l| l.id().eq_ignore_ascii_case(s))
     }
 }
 
@@ -194,6 +271,42 @@ pub fn board_color(s: &str) -> Option<Color> {
 
 /// The page colour boards start with: a warm light grey the colours stand out on.
 pub const BOARD_PAGE: Color = Color::from_rgb8_const(0xF4, 0xF3, 0xF0);
+
+/// How a shape with text fits its text, kept by the normalize pass. Old files have none: a shape
+/// then takes its height as the one it was given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeFit {
+    /// The height it was last given, as a number of its own (not as "the height it has"), so it
+    /// survives a live session's edits merging another person's height with this item: it is at
+    /// least that tall, growing taller for its text and shrinking back to it, never below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_height: Option<f64>,
+    /// Where its box was as given (its transform's translation), while it is grown: it shrinks
+    /// back to exactly there, whichever way its outline grows ([`BoardShape::grows_both_ways`]),
+    /// also after its outline changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<[f64; 2]>,
+    /// Made shorter than its text by hand: it keeps that height, its text cut off with an
+    /// ellipsis, until it is fitted again (`board.fitShape`) or given another height.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short: bool,
+    /// Its text was made a truncating box to cut it off ([`ShapeFit::short`]), and grows with its
+    /// lines again once it fits. Text set to truncate otherwise (`textAutoResize`) is left as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// Its height was given on purpose by the edit being normalized (a resize, `node.set`): the
+    /// normalize pass takes it as the height it keeps and clears this. Never saved or sent to a
+    /// live session, so a height arriving from elsewhere is never taken for one given here.
+    #[serde(skip)]
+    pub given: bool,
+}
+
+impl ShapeFit {
+    pub fn is_unset(&self) -> bool {
+        *self == ShapeFit::default()
+    }
+}
 
 /// The outlines shapes with text come in: the basic ones, then arrows and flowchart symbols.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -428,6 +541,15 @@ impl BoardShape {
         }
     }
 
+    /// Whether it grows taller to fit its text both ways, its centre staying put (round and
+    /// diamond-like outlines); the others grow downwards, their top staying put.
+    pub fn grows_both_ways(self) -> bool {
+        matches!(
+            self,
+            BoardShape::Ellipse | BoardShape::Diamond | BoardShape::Hexagon | BoardShape::Octagon | BoardShape::SummingJunction | BoardShape::Or
+        )
+    }
+
     /// Where the text goes, as insets of the box (top, right, bottom, left, in fractions of its
     /// size): inside the outline's widest part.
     pub fn text_insets(self) -> [f64; 4] {
@@ -603,7 +725,8 @@ pub struct MarkPart {
 pub const STAMP_SIZE: f64 = 40.0;
 
 /// The object a stamp at `p` among `parent`'s layers sits on: the topmost child of `parent` whose
-/// box holds `p`, other than stamps, connectors and their labels, ink and `except`.
+/// box holds `p`, other than stamps, stickers, connectors and their labels, ink and `except`.
+/// Stickers sit on objects by the same rules.
 pub fn stamp_target(doc: &crate::Document, parent: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
     let top = doc.node(parent)?.children.clone();
     top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| stamp_takes(doc, *c) && doc.world_bounds(*c).is_some_and(|b| b.contains(p)))
@@ -626,10 +749,15 @@ pub fn stamp_holder(doc: &crate::Document, parent: NodeId) -> bool {
     doc.node(parent).and_then(|p| p.board.as_ref()).is_some_and(|b| matches!(b, BoardItem::Sticky { .. } | BoardItem::Shape { .. }))
 }
 
-/// Whether layer `id` is one a stamp may sit on: visible, and not a stamp, connector, label or ink.
+/// Whether layer `id` is one a stamp may sit on: visible, and not a stamp, sticker, connector,
+/// label or ink.
 fn stamp_takes(doc: &crate::Document, id: NodeId) -> bool {
     doc.node(id).is_some_and(|n| {
-        n.visible && !matches!(n.board, Some(BoardItem::Stamp { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink))
+        n.visible
+            && !matches!(
+                n.board,
+                Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink)
+            )
     })
 }
 

@@ -281,6 +281,7 @@ pub(crate) fn take(mut m: ServerMsg, cfg: &GuestConfig, inbox: &Inbox, seen: &mu
                 network: !inv.loopback(),
                 access,
                 view: None,
+                comment: None,
             };
             seen.peers = peers.clone();
             // The sync client keeps the roster of the welcome it is handed: the bounded one.
@@ -333,14 +334,20 @@ pub(crate) fn take(mut m: ServerMsg, cfg: &GuestConfig, inbox: &Inbox, seen: &mu
             }
             inbox.push(Event::Sync(m));
         }
-        ServerMsg::Reject { .. } | ServerMsg::Branches(_) | ServerMsg::Branch(_) => inbox.push(Event::Sync(m)),
+        ServerMsg::Reject { .. } | ServerMsg::Branches(_) | ServerMsg::Branch(_) | ServerMsg::BranchVersion(_) => inbox.push(Event::Sync(m)),
         // Checked again by the engine (the host is as untrusted as any peer).
         ServerMsg::Signal { client_id, signal } => inbox.push(Event::Signal(client_id, signal)),
         ServerMsg::Hosting(info) => inbox.push(Event::Hosting(*info)),
         ServerMsg::Reported { error } => inbox.push(Event::Reported(error)),
         ServerMsg::LibraryPublished { library, version } => inbox.push(Event::LibraryPublished { library, version }),
         // Answers for managing and library connections, and to a join code: not this one's.
-        ServerMsg::Pong | ServerMsg::Admin(_) | ServerMsg::Library(_) | ServerMsg::Plugins(_) | ServerMsg::Resolved { .. } => {}
+        // Images arrive for a lean welcome, which the connection fills before this sees it.
+        ServerMsg::Pong
+        | ServerMsg::Admin(_)
+        | ServerMsg::Library(_)
+        | ServerMsg::Plugins(_)
+        | ServerMsg::Resolved { .. }
+        | ServerMsg::Images { .. } => {}
     }
     Taken::Continue
 }

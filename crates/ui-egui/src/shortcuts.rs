@@ -70,6 +70,28 @@ pub(crate) fn applies(app: &FigApp, b: &keymap::Binding) -> bool {
     b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some()
 }
 
+/// The commands whose shortcuts still apply on the home screen, where the keymap doesn't run.
+const HOME_COMMANDS: &[&str] = &["app.preferences", "file.reopenClosed"];
+
+/// The home screen's share of the keymap: a key bound (by default or by the user) to one of
+/// [`HOME_COMMANDS`] runs it, unless a field has the keyboard.
+pub(crate) fn home_keys(app: &mut FigApp, ctx: &Context) {
+    // Keys are handled in the first pass only, as on the canvas: a rerun of a discarded pass must
+    // not take them again.
+    if ctx.current_pass_index() > 0 || crate::a11y::field_focused(ctx) {
+        return;
+    }
+    let events: Vec<Event> = ctx.input(|i| i.events.clone());
+    for ev in events {
+        if let Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } = ev
+            && let Some(b) = lookup(keymap::Context::Canvas, key, physical_key, modifiers).filter(|b| HOME_COMMANDS.contains(&b.id))
+        {
+            ctx.input_mut(|i| i.consume_key(modifiers, key));
+            crate::menus::invoke(app, b.id);
+        }
+    }
+}
+
 /// The key a menu shows for a command.
 pub fn shortcut(id: &str) -> Option<&'static str> {
     keymap::primary(id, platform())
@@ -378,6 +400,12 @@ pub(crate) fn take_field_save_cancellation(ctx: &Context, editor: egui::Id) -> b
     })
 }
 
+/// Whether a rejected field save waits for `editor` to drop its draft, left for it to take.
+pub(crate) fn field_save_cancelled(ctx: &Context, editor: egui::Id) -> bool {
+    let cancelled = field_save_cancellation(ctx, editor);
+    ctx.data(|d| d.get_temp::<bool>(cancelled).unwrap_or(false))
+}
+
 /// A shared custom field calls this after its TextEdit has consumed the current events, before
 /// its existing lost-focus commit branch. Only the original editor can consume the request.
 pub(crate) fn release_field_for_save(response: &egui::Response) {
@@ -510,6 +538,12 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     }
     // Enter or Escape finishes crop mode (the crop is already applied).
     if matches!(key, Key::Enter | Key::Escape) && m.is_none() && app.ui.crop.take().is_some() {
+        return true;
+    }
+    // So does Enter for the crop handles of a Crop image open in the colour picker (Escape closed
+    // the picker above), unless one of its dropdowns takes this Enter (#3347).
+    if key == Key::Enter && m.is_none() && !egui::Popup::is_any_open(ctx) && crate::handles::picker_cropping(app) {
+        crate::colorpicker::close(app);
         return true;
     }
     // A gradient open in the colour picker: Delete removes its selected stop.
@@ -855,6 +889,10 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
             }
             Event::Ime(ime) => ime_event(app, ctx, ime),
             Event::Paste(t) => paste_text(app, ctx, t, match_style),
+            // An image copied in another app, while typing in a mind map node: it goes on the node.
+            Event::PasteImage(_) if !paste_in_batch => {
+                crate::menus::paste_mind_image(app);
+            }
             Event::Copy => copy_or_cut(app, ctx, false),
             Event::Cut => copy_or_cut(app, ctx, true),
             // On the desktop the chord comes without a paste event: paste the clipboard's characters.
@@ -897,8 +935,12 @@ fn match_style_chord(m: Modifiers) -> bool {
 }
 
 /// Paste `t` into the edit: with the formatting it was copied with when it's the characters
-/// FigCraft last copied and `match_style` is off, otherwise in the style at the caret.
+/// FigCraft last copied and `match_style` is off, otherwise in the style at the caret. In a mind
+/// map node, a list of several lines becomes topics after it instead.
 fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
+    if crate::menus::paste_mind_topics(app, t) {
+        return;
+    }
     let pasted = t.replace("\r\n", "\n").replace('\r', "\n");
     let Some(copied) = app.ui.text_copy.clone().filter(|c| !match_style && c.text == pasted) else {
         insert_text(app, ctx, t);

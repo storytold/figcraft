@@ -151,8 +151,14 @@ impl Session {
             // not progress: counted as processed, a long run of them could cut every pass short
             // with nothing applied, and the headless drain (`while live_poll && live_backlog`)
             // would spin until that gesture ends, which only a later call can do.
-            if let ServerMsg::Branch(ev) = &m
-                && crate::branches::tab_of(self, uid, ev.id()).and_then(|ti| self.docs.get(ti)).is_some_and(busy)
+            let branch = match &m {
+                ServerMsg::Branch(ev) => Some(ev.id()),
+                // After the branch's own events, in order: a version's diff is from its base then.
+                ServerMsg::BranchVersion(ev) => ev.branch(),
+                _ => None,
+            };
+            if let Some(branch) = branch
+                && crate::branches::tab_of(self, uid, branch).and_then(|ti| self.docs.get(ti)).is_some_and(busy)
             {
                 still_waiting.push(m);
                 continue;
@@ -173,6 +179,10 @@ impl Session {
                 }
                 ServerMsg::Branch(ev) => {
                     self.live_branch_event(id, *ev);
+                    continue;
+                }
+                ServerMsg::BranchVersion(ev) => {
+                    self.live_branch_version_event(id, *ev);
                     continue;
                 }
                 _ => {}
@@ -393,6 +403,8 @@ impl Session {
         live.follow = Some(peer);
         live.followed = None;
         let id = live.id;
+        // One view follows one at a time: following a person stops following an AI agent.
+        self.agent_unfollow();
         self.live_follow_apply(id);
         Ok(())
     }
@@ -426,7 +438,8 @@ impl Session {
                 let presence = l.presence.get(&p.client_id);
                 let typing = presence.and_then(|pr| pr.editing_text.as_deref()).map(editing);
                 let chat = l.chats.get(&p.client_id);
-                json!({"id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "presence": presence})
+                let hand = super::high_five::hand_json(&l.hands, p.client_id);
+                json!({"id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "highFive": hand, "presence": presence})
             })
             .collect();
         let mine = synced.and_then(|d| d.text_edit.as_ref()).map(|t| editing(&editing_of(t)));
@@ -484,12 +497,15 @@ impl Session {
                     "editLink": edit.map(|l| l.link.as_str()),
                     "viewLink": view.map(|l| l.link.as_str()),
                     "commentLink": comment.map(|l| l.link.as_str()),
+                    "expires": sh.links.as_ref().and_then(|s| s.expires),
                 })
             }),
             "hosting": l.hosting.as_ref().map(hosting_json),
             "follow": l.follow,
             "signals": l.signals,
             "chat": l.chat,
+            "highFives": l.high_fives,
+            "highFive": info.map_or(Value::Null, |i| super::high_five::hand_json(&l.hands, i.me)),
             "spotlight": l.spotlight,
             "spotlighting": l.spotlighting,
             "syncing": l.syncing(),

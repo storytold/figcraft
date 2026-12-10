@@ -24,7 +24,7 @@ use crate::Error;
 use fields::FieldDelta;
 
 pub use decode::{decode_delta_snapshot, decode_delta_snapshot_with_budget};
-pub use encode::encode_delta_snapshot;
+pub use encode::{encode_delta_snapshot, encode_delta_snapshot_with_budget};
 
 /// Wire header magic for [`CatchUp::DeltaSnapshot`](crate::CatchUp::DeltaSnapshot).
 pub const DELTA_MAGIC: &[u8; 4] = b"FCDS";
@@ -133,6 +133,8 @@ struct WireMeta {
     vote_history: Vec<VoteRecord>,
     #[serde(default)]
     images: Vec<WireImage>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    plugin_data: figcraft_doc::PluginStore,
 }
 
 /// Serialization envelope written in canonical order (`meta`, `vectors`, `records`).

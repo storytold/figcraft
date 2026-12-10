@@ -2,13 +2,14 @@
 //! settings of video actions. Edits run `proto.videoPlayback` and `proto.action.set`.
 
 use egui::Ui;
+use figcraft_color::VideoPlayback;
 use figcraft_doc::proto::{Action, VideoOp};
 use figcraft_doc::{Document, NodeId};
-use figcraft_engine::cmd::proto_video::has_video;
+use figcraft_engine::cmd::proto_video::{has_video, video_fills};
 use serde_json::json;
 
 use crate::FigApp;
-use crate::i18n::tr;
+use crate::i18n::{local_numbers, tr};
 use crate::proto_editor::{Slot, set_action};
 use crate::right::{menu_item, menu_popup, row};
 use crate::theme::Tokens;
@@ -67,6 +68,8 @@ pub(crate) fn video_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: 
 }
 
 /// Playback of the selected layers' video fills in a presented prototype, when they all have one.
+/// One layer with several video fills shows each fill's options on their own, topmost first as the
+/// Fill section lists them; otherwise one set of options covers every video fill.
 pub(crate) fn playback_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     if sel.is_empty() || !sel.iter().all(|i| has_video(doc, *i)) {
         return;
@@ -74,21 +77,37 @@ pub(crate) fn playback_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, se
     let t = Tokens::get(ui.ctx());
     widgets::separator(ui);
     widgets::section_header(ui, tr("Video playback"), &[], false);
-    let video = sel.first().and_then(|i| doc.node(*i)).and_then(|n| {
-        n.fills.iter().find_map(|p| match &p.kind {
-            figcraft_color::PaintKind::Image(img) if figcraft_render::images::is_video(&img.image, doc.images.get(&img.image)) => {
-                Some(img.video.clone())
-            }
-            _ => None,
-        })
-    });
-    let Some(v) = video else { return };
+    let options = |id: NodeId, k: usize| match doc.node(id).and_then(|n| n.fills.get(k)).map(|p| &p.kind) {
+        Some(figcraft_color::PaintKind::Image(img)) => Some(img.video.clone()),
+        _ => None,
+    };
+    let fills = match sel {
+        [id] => video_fills(doc, *id),
+        _ => Vec::new(),
+    };
+    if fills.len() > 1 {
+        for (n, k) in fills.iter().rev().enumerate() {
+            let Some(v) = options(sel[0], *k) else { continue };
+            widgets::sublabels(ui, &format!("{} {}", tr("Video"), local_numbers(&(n + 1).to_string())), None);
+            playback_rows(app, ui, &v, json!({"ids": sel, "index": k}));
+        }
+    } else {
+        let Some(v) = sel.first().and_then(|i| options(*i, *video_fills(doc, *i).first()?)) else { return };
+        playback_rows(app, ui, &v, json!({"ids": sel}));
+    }
+    widgets::note(ui, tr("Videos play without sound in FigCraft: Mute is saved, but nothing is heard either way."), t.text_secondary);
+}
+
+/// Autoplay, Loop and Mute checkboxes showing `v`; a click runs `proto.videoPlayback` with `target`
+/// (the layers, and the fill when it is one) and the option turned over.
+fn playback_rows(app: &mut FigApp, ui: &mut Ui, v: &VideoPlayback, target: serde_json::Value) {
     for (on, label, key) in [(v.autoplay, tr("Autoplay"), "autoplay"), (v.looping, tr("Loop"), "loop"), (v.muted, tr("Mute"), "mute")] {
         row(ui, 28.0, |ui| {
             if widgets::checkbox(ui, on, label) {
-                app.run("proto.videoPlayback", json!({"ids": sel, (key): !on}));
+                let mut p = target.clone();
+                p[key] = json!(!on);
+                app.run("proto.videoPlayback", p);
             }
         });
     }
-    widgets::note(ui, tr("Videos play without sound in FigCraft: Mute is saved, but nothing is heard either way."), t.text_secondary);
 }

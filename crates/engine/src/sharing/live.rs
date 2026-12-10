@@ -36,6 +36,8 @@
 //! Cursor chat (`collab.cursorChat`) and spotlights (`collab.spotlight`) travel as signals:
 //! short-lived presence the host passes on to everyone, never stored. A spotlight makes everyone
 //! follow the person who started it; moving your own view stops following, as with any follow.
+//! High-fives (`collab.highFive`, or a wave of the pointer next to someone's cursor) travel the
+//! same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -59,13 +61,17 @@ use crate::params::{get, num, req_string, string};
 use crate::tools::ToolId;
 use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, spec};
 
+mod branch_versions;
 mod branches;
+mod embed;
 mod events;
+mod high_five;
 mod host;
 mod join;
 mod sync;
 mod types;
 
+pub use high_five::{HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hand, Hands, WAVE_NEAR, Wave};
 use host::unavailable;
 pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
@@ -141,6 +147,11 @@ pub struct Live {
     pub spotlight: Option<u32>,
     /// You spotlight: everyone follows you.
     pub spotlighting: bool,
+    /// The host passes high-fives on (it said so after its `ready`; a host that reads signals but
+    /// is older than high-fives doesn't).
+    pub high_fives: bool,
+    /// The hands raised for high-fives, yours among them (under your client id).
+    pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every
     /// layer of their base was in it (see [`crate::branches`]).
     branch_bases: BTreeSet<String>,
@@ -148,6 +159,10 @@ pub struct Live {
     pub shared_branches: bool,
     /// Synced replicas of each shared branch on this client.
     branch_replicas: BTreeMap<String, branches::SyncedBranch>,
+    /// The server syncs shared branches' version histories (it said so after the welcome).
+    pub shared_versions: bool,
+    /// What this client knows of each shared branch's history on the server.
+    branch_histories: BTreeMap<String, branch_versions::KnownHistory>,
     /// Shared-branch merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be
     /// accepted by the server before marking the branch `Merged` (`batch_id` -> `branch_id`).
     pending_merges: BTreeMap<u64, String>,

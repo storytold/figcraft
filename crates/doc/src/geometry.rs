@@ -188,14 +188,39 @@ pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
     }
     let below = parent.children.iter().position(|k| *k == c).and_then(|i| parent.children.get(..i)).unwrap_or(&[]);
     let mask = below.iter().rev().filter_map(|k| doc.node(*k).map(|n| (*k, n))).find(|(_, n)| n.is_mask);
-    mask.is_some_and(|(m, n)| n.visible && !covers(doc, m, n, pt, 0))
+    mask.is_some_and(|(m, n)| n.visible && !lets_through(doc, m, n, pt, 0))
 }
 
-/// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw).
+/// Whether mask `id` lets what it masks show at `pt`: where it covers, unless it is fully
+/// transparent (a vector mask masks with its outline, whatever its opacity).
+fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
+    (n.mask_type == crate::MaskType::Vector || n.opacity > 0.0) && covers(doc, id, n, pt, depth)
+}
+
+/// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
+/// shown masks among them, and what lies over a mask only where that mask covers the point).
 fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
-    depth < 512
-        && (hits_node_itself(doc, id, n, pt, 0.0, false, None)
-            || n.children.iter().any(|c| doc.node(*c).is_some_and(|k| k.visible && !k.is_mask && covers(doc, *c, k, pt, depth + 1))))
+    if depth >= 512 {
+        return false;
+    }
+    if hits_node_itself(doc, id, n, pt, 0.0, false, None) {
+        return true;
+    }
+    // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one masks
+    // nothing); each child's coverage is worked out once.
+    let mut through = true;
+    for c in &n.children {
+        let Some(k) = doc.node(*c) else { continue };
+        if k.is_mask {
+            through = !k.visible || lets_through(doc, *c, k, pt, depth + 1);
+            if k.visible && k.show_mask && k.opacity > 0.0 && through {
+                return true;
+            }
+        } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, pt, depth + 1) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Like [`hit_leaf`], but only within layer `root` (it included).

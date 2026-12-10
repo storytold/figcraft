@@ -105,6 +105,7 @@ impl fmt::Display for Key {
                 Entry::Image(k) => write!(f, "image/{k}"),
                 Entry::Ballot(k) => write!(f, "ballot/{k}"),
                 Entry::Timeline(k) => write!(f, "timeline/{k}"),
+                Entry::PluginData(id, k) => write!(f, "pluginData/{id}/{k}"),
             },
         }
     }

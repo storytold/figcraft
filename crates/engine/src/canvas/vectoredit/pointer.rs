@@ -443,7 +443,7 @@ impl Session {
 
     /// Each edited layer's selection to add to with Shift (empty selections otherwise).
     fn select_base(ve: &VectorEdit, shift: bool) -> Vec<EditPart> {
-        ve.parts().into_iter().map(|p| EditPart { vertices: if shift { p.vertices } else { vec![] }, segments: vec![], id: p.id }).collect()
+        ve.parts().into_iter().map(|p| EditPart::new(p.id, if shift { p.vertices } else { vec![] }, vec![])).collect()
     }
 
     /// Select `base` plus the points `found` in each layer (marquee and lasso).
@@ -564,8 +564,8 @@ impl Session {
                     self.tool.overlay.cursor = crate::tools::handle_cursor(&b.corners(), handle);
                     self.tool.overlay.vector_hover = None;
                     self.tool.overlay.vector_add = None;
-                } else if shown.is_none_or(|(on, h)| on == ve.id && !matches!(h, VHit::Handle { .. })) {
-                    region = Self::region_under(&doc, ve, h, ev);
+                } else if shown.is_none_or(|(_, h)| !matches!(h, VHit::Handle { .. })) {
+                    region = Self::region_hovered(&doc, ve, h, shown, ev);
                     if region.is_some() {
                         self.tool.overlay.vector_hover = None;
                         self.tool.overlay.vector_hover_on = None;
@@ -614,34 +614,49 @@ impl Session {
             VTool::Width => self.width_hover(ve, ev)?,
             _ => {}
         }
-        let topo = region.and_then(|_| network(&doc, ve.id)).map(VectorNetwork::topology_key);
+        let topo = region.and_then(|(on, _)| network(&doc, on)).map_or(0, VectorNetwork::topology_key);
         if let Ok(ds) = self.ds_mut() {
-            if let Some(e) = ds.vector_edit.as_mut()
-                && e.region_hover != region
-            {
-                e.region_hover = region;
-                if let Some(k) = topo {
-                    e.region_topo = k;
-                }
+            if let Some(e) = ds.vector_edit.as_mut() {
+                e.set_region_hover(region, topo);
             }
             ds.revision += 1;
         }
         Ok(())
     }
 
-    /// The region of the active layer a press at `ev` would take (Move tool, `h` the network's part
-    /// there). Inside the transform box around points selected in their own right (in any edited
-    /// layer), the box keeps its drag unless the region is already selected.
-    fn region_under(doc: &Document, ve: &VectorEdit, h: Option<VHit>, ev: &PointerEvent) -> Option<usize> {
-        let r = region_hit(doc, ve, ev.p(), ev.zoom)?;
-        let own = !ve.shown_vertices().is_empty() || !ve.segments.is_empty() || ve.others_selected();
+    /// The region to hatch under the pointer: the one a press there would take. A press on another
+    /// layer's point or segment (`shown`) makes that layer active first (see `vector_down`), so
+    /// its region is judged the same way, with the region clearances rather than the hit radius.
+    fn region_hovered(doc: &Document, ve: &VectorEdit, h: Option<VHit>, shown: Option<(NodeId, VHit)>, ev: &PointerEvent) -> Option<(NodeId, usize)> {
+        match shown {
+            Some((on, sh)) if on != ve.id => {
+                let mut active = ve.clone();
+                active.activate(on);
+                Self::region_under(doc, &active, Some(sh), ev)
+            }
+            _ => Self::region_under(doc, ve, h, ev),
+        }
+    }
+
+    /// The region a press at `ev` would take (Move tool, `h` the active layer's part there): the
+    /// active layer's, else, clear of every edited layer's points and segments, another edited
+    /// layer's (in the order [`hit_any`] tries them). Inside the transform box around points
+    /// selected in their own right (in any edited layer), the box keeps its drag unless the region
+    /// is already selected.
+    fn region_under(doc: &Document, ve: &VectorEdit, h: Option<VHit>, ev: &PointerEvent) -> Option<(NodeId, usize)> {
+        let mut views = std::iter::once(ve.clone()).chain(ve.others.iter().filter(|_| h.is_none()).map(|o| ve.view(o)));
+        let (view, r) = views.find_map(|v| region_hit(doc, &v, ev.p(), ev.zoom).map(|r| (v, r)))?;
+        let own = !ve.shown_vertices().is_empty()
+            || !ve.segments.is_empty()
+            || ve.others.iter().any(|o| o.vertices.iter().any(|v| !o.region_vertices.contains(v)) || !o.segments.is_empty());
         let in_box = !ev.shift && own && transform::box_hit(doc, ve, h, ev.p(), ev.zoom) == Some(BoxHit::Inside);
-        (!in_box || ve.regions.contains(&r)).then_some(r)
+        (!in_box || view.regions.contains(&r)).then_some((view.id, r))
     }
 
     /// A press inside region `r` of the active layer (Move tool): select it with its points (Shift
-    /// adds it, or takes it out when it is selected) and drag them. A press on a selected region
-    /// keeps the whole selection and drags it.
+    /// adds it, or takes it out when it is selected) and drag them, with the points selected in the
+    /// other edited layers (their regions' included) when Shift is held or the region was already
+    /// selected. A press on a selected region keeps the whole selection and drags it.
     fn region_down(&mut self, ve: &VectorEdit, doc: &Document, r: usize, ev: &PointerEvent) -> Result<()> {
         let id = ve.id;
         let Some(net) = network(doc, id) else { return Ok(()) };
@@ -777,16 +792,16 @@ impl Session {
         let region = if tool == VTool::Move && !matches!(h, Some(VHit::Handle { .. })) { Self::region_under(&doc, ve, h, ev) } else { None };
         // Any press without Shift drops the selected regions, except one on a selected region
         // (which keeps the selection to drag it); no hover hatch while the button is down.
-        let keep_regions = ev.shift || region.is_some_and(|r| ve.regions.contains(&r));
+        let keep_regions = ev.shift || region.is_some_and(|(on, r)| ve.regions_of(on).contains(&r));
         set_state(self, |e| {
-            e.region_hover = None;
+            e.set_region_hover(None, 0);
             if !keep_regions {
                 e.drop_regions();
             }
         })?;
         // The rest of the press sees the selection without them.
         let dropped;
-        let ve = if keep_regions || ve.regions.is_empty() {
+        let ve = if keep_regions || !ve.any_regions() {
             ve
         } else {
             dropped = editing(self)?;
@@ -805,8 +820,20 @@ impl Session {
             return Ok(true);
         }
         if tool == VTool::Move
-            && let Some(r) = region
+            && let Some((on, r)) = region
         {
+            // A region of another edited layer makes that layer the active one (keeping every
+            // layer's selection, as a press on its points does).
+            let switched;
+            let ve = if on == ve.id {
+                ve
+            } else {
+                set_state(self, |e| {
+                    e.activate(on);
+                })?;
+                switched = editing(self)?;
+                &switched
+            };
             self.region_down(ve, &doc, r, ev)?;
             return Ok(true);
         }

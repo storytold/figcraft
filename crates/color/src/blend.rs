@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum BlendMode {
-    /// Layers only: children blend with what's behind the group (Figma's default for groups/frames).
+    /// Layers only: the layer's paints and children blend with what's behind it (every layer's default).
     PassThrough,
     #[default]
     Normal,

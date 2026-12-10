@@ -92,6 +92,7 @@ fn limits(n: &Node) -> Vec<Value> {
             EffectKind::Noise(_) => limit(&mut out, "effects", "CSS has no noise effect"),
             EffectKind::Texture(_) => limit(&mut out, "effects", "CSS has no roughened edge effect"),
             EffectKind::Glass(_) => limit(&mut out, "effects", "CSS has no curved glass effect"),
+            EffectKind::Shader(_) => limit(&mut out, "effects", "CSS has no generated pattern effect"),
             _ => {}
         }
     }

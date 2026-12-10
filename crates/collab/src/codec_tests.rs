@@ -2,14 +2,160 @@
 
 use figcraft_doc::{Document, NodeId, NodeKind};
 
+use crate::address::TeamLibrary;
 use crate::change::{Change, Json, Prop};
 use crate::message::{
     Accepted, Access, Admin, AdminReply, CatchUp, ClientMsg, Detached, EditingText, FileDetached, FileInfo, FileRow, FileUsage, Hello, HostInfo,
-    LibraryReply, LibraryReq, LinkInfo, Manage, NewLink, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, Peer, PluginEntry, PluginReply, PluginReq,
-    Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION, WeekActions, decode, decode_json, encode, encode_json,
+    LibraryReply, LibraryReq, LinkInfo, Manage, NO_PLUGIN_HOSTS, NO_PLUGIN_TEAM_LIBRARIES, NewLink, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL,
+    Peer, PluginEntry, PluginReads, PluginReply, PluginReq, Presence, Processed, ReportInfo, Resume, ServerMsg, Signal, Usage, WIRE_VERSION,
+    WeekActions, client_version, decode, decode_json, encode, encode_json, plugin_reads, reads_plugin_hosts,
 };
+use crate::message::{NO_PLUGIN_RATINGS, PLUGIN_RATINGS, PluginRating, reads_plugin_ratings};
 use crate::sim::Rng;
 use crate::{Error, Replica, diff};
+
+/// A link's expiry goes only to managing clients that read it: the plain answers keep the shape
+/// older clients decode, and the newer ones read back as the plain answer with the expiry.
+#[test]
+fn a_links_expiry_goes_only_to_clients_that_read_it() {
+    let link = LinkInfo { id: "l".into(), file: "f".into(), access: Access::View, label: "Client".into(), created: 6, expires: Some(1_800_000_000) };
+    #[derive(serde::Serialize)]
+    struct Before {
+        id: String,
+        file: String,
+        access: Access,
+        label: String,
+        created: u64,
+    }
+    let plain = AdminReply::Links(vec![link.clone()]).with_expiry(false);
+    let before = vec![Before { id: "l".into(), file: "f".into(), access: Access::View, label: "Client".into(), created: 6 }];
+    let bytes = encode(&plain).unwrap();
+    // The wire version, the `Links` discriminant, then the links as an older build encoded them.
+    assert_eq!(bytes[..2], [WIRE_VERSION, 3]);
+    assert_eq!(bytes[2..], postcard::to_allocvec(&before).unwrap()[..], "an older client reads the plain answer as before");
+    let AdminReply::Links(read) = decode::<AdminReply>(&encode(&plain).unwrap(), usize::MAX).unwrap() else { panic!() };
+    assert_eq!(read[0].expires, None);
+    let newer = AdminReply::Links(vec![link.clone()]).with_expiry(true);
+    assert_eq!(decode::<AdminReply>(&encode(&newer).unwrap(), usize::MAX).unwrap().read(), AdminReply::Links(vec![link]));
+    assert!(crate::message::reads_link_expiry(&client_version()) && !crate::message::reads_link_expiry("0.12.1 comments hosting"));
+}
+
+/// The older plugin answers encode an entry as before the hosts (an older client reads them, and
+/// gets no hosts); the newer ones, sent only to clients that read them, keep the hosts.
+#[test]
+fn plugin_entries_carry_their_hosts_only_in_the_newer_answers() {
+    let entry =
+        PluginEntry { id: "org.example.web".into(), version: "1.0.0".into(), hosts: vec!["api.example.org".into()], ..PluginEntry::default() };
+    let without = PluginEntry { hosts: Vec::new(), ..entry.clone() };
+    let old = |r: &PluginReply| encode(&ServerMsg::Plugins(Box::new(r.clone()))).unwrap();
+    assert_eq!(old(&PluginReply::List(vec![entry.clone()])), old(&PluginReply::List(vec![without.clone()])), "the older form has no hosts");
+    let back = |bytes: Vec<u8>| match decode::<ServerMsg>(&bytes, 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(back(old(&PluginReply::Published(entry.clone()))), PluginReply::Published(without.clone()));
+    // A server answers each client in the form it reads; a client reads both the same way.
+    let list = PluginReply::List(vec![entry.clone()]);
+    assert_eq!(list.clone().for_client(PluginReads::Hosts), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(list.clone().for_client(PluginReads::Plain), list);
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(PluginReads::Hosts), PluginReply::ReadyWithHosts { publisher: true });
+    assert_eq!(PluginReply::Ready { publisher: true }.for_client(PluginReads::Plain), PluginReply::Ready { publisher: true });
+    assert_eq!(back(old(&list.clone().for_client(PluginReads::Hosts))).plain(), list);
+    assert_eq!(
+        back(old(&PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] }.for_client(PluginReads::Hosts))).plain(),
+        PluginReply::Bundle { entry, bundle: vec![1] }
+    );
+    assert!(reads_plugin_hosts(&client_version()) && !reads_plugin_hosts("0.19.0"));
+}
+
+/// The `…WithHosts` answers encode an entry as before the team libraries (a client that reads only
+/// hosts gets none); the `…WithTeamLibraries` ones, sent only to clients that read them, keep them.
+#[test]
+fn plugin_entries_carry_their_team_libraries_only_in_the_newest_answers() {
+    let lib = TeamLibrary { server: "ws://127.0.0.1:7878/".into(), file: Some("f1".into()) };
+    let entry = PluginEntry {
+        id: "org.example.team".into(),
+        version: "1.0.0".into(),
+        hosts: vec!["api.example.org".into()],
+        team_libraries: vec![lib, TeamLibrary { server: "ws://127.0.0.1:7879/".into(), file: None }],
+        ..PluginEntry::default()
+    };
+    let without = PluginEntry { team_libraries: Vec::new(), ..entry.clone() };
+    let bytes = |r: &PluginReply| encode(&ServerMsg::Plugins(Box::new(r.clone()))).unwrap();
+    let back = |bytes: Vec<u8>| match decode::<ServerMsg>(&bytes, 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => *r,
+        other => panic!("{other:?}"),
+    };
+    let list = PluginReply::List(vec![entry.clone()]);
+    // A client that reads hosts only decodes the same bytes as before, with the hosts and no libraries.
+    let hosts = list.clone().for_client(PluginReads::Hosts);
+    assert_eq!(bytes(&hosts), bytes(&PluginReply::ListWithHosts(vec![without.clone()])));
+    assert_eq!(back(bytes(&hosts)).plain(), PluginReply::List(vec![without.clone()]));
+    // A client that reads them gets them.
+    let teams = list.clone().for_client(PluginReads::TeamLibraries);
+    assert_eq!(teams, PluginReply::ListWithTeamLibraries(vec![entry.clone()]));
+    assert_eq!(back(bytes(&teams)).plain(), list);
+    let bundle = PluginReply::Bundle { entry: entry.clone(), bundle: vec![1] };
+    assert_eq!(back(bytes(&bundle.clone().for_client(PluginReads::TeamLibraries))).plain(), bundle);
+    assert_eq!(
+        PluginReply::ReadyWithHosts { publisher: true }.for_client(PluginReads::TeamLibraries),
+        PluginReply::ReadyWithTeamLibraries { publisher: true }
+    );
+    assert_eq!(PluginReply::ReadyWithTeamLibraries { publisher: false }.for_client(PluginReads::Plain), PluginReply::Ready { publisher: false });
+    assert_eq!(PluginReply::PublishedWithTeamLibraries(entry.clone()).for_client(PluginReads::Hosts), PluginReply::PublishedWithHosts(entry));
+    // What a client announces, and what an opening says the server lists.
+    assert_eq!(plugin_reads("0.21.0 plugin-hosts plugin-team-libraries"), PluginReads::TeamLibraries);
+    assert_eq!(plugin_reads("0.20.0 plugin-hosts"), PluginReads::Hosts);
+    assert_eq!(plugin_reads("0.19.0"), PluginReads::Plain);
+    assert_eq!(PluginReply::ReadyWithHosts { publisher: true }.lists(), Some(PluginReads::Hosts));
+    assert_eq!(PluginReply::Removed(Vec::new()).lists(), None);
+    // A publish whose plugin a directory couldn't show isn't sent there.
+    let publish = PluginReq::PublishWithTeamLibraries { bundle: vec![1] };
+    assert_eq!(publish.unshown_by(PluginReads::Hosts), Some(NO_PLUGIN_TEAM_LIBRARIES));
+    assert_eq!(publish.unshown_by(PluginReads::TeamLibraries), None);
+    assert_eq!(PluginReq::PublishWithHosts { bundle: vec![1] }.unshown_by(PluginReads::Plain), Some(NO_PLUGIN_HOSTS));
+}
+
+/// Ratings go only to clients that read them: older ones get the listing they read, without them,
+/// and a client reads a rated listing as entries carrying their ratings, and whether the server
+/// keeps them even when it lists nothing.
+#[test]
+fn plugin_ratings_go_only_to_clients_that_read_them() {
+    let entry = PluginEntry { id: "org.example.tiny".into(), version: "1.0.0".into(), ..PluginEntry::default() };
+    let rating = PluginRating { count: 2, stars: 7 };
+    let rated = PluginReply::ListWithRatings(vec![(entry.clone(), rating)]);
+    assert_eq!(rated.clone().for_client(PluginReads::Ratings), rated);
+    assert_eq!(rated.clone().for_client(PluginReads::TeamLibraries), PluginReply::ListWithTeamLibraries(vec![entry.clone()]));
+    assert_eq!(rated.clone().for_client(PluginReads::Hosts), PluginReply::ListWithHosts(vec![entry.clone()]));
+    assert_eq!(rated.clone().for_client(PluginReads::Plain), PluginReply::List(vec![entry.clone()]));
+    assert_eq!(PluginReply::Ready { publisher: false }.for_client(PluginReads::Ratings), PluginReply::ReadyWithRatings { publisher: false });
+    assert_eq!(PluginReply::ReadyWithRatings { publisher: true }.for_client(PluginReads::Hosts), PluginReply::ReadyWithHosts { publisher: true });
+    assert_eq!(PluginReply::ReadyWithRatings { publisher: true }.lists(), Some(PluginReads::Ratings));
+    let back = match decode::<ServerMsg>(&encode(&ServerMsg::Plugins(Box::new(rated))).unwrap(), 1 << 20).unwrap() {
+        ServerMsg::Plugins(r) => r.listing(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(back, Some((vec![PluginEntry { rating: Some(rating), ..entry.clone() }], true)));
+    // Whether the server keeps ratings doesn't hang on its entries: an empty listing says so too.
+    assert_eq!(PluginReply::ListWithRatings(Vec::new()).listing(), Some((Vec::new(), true)));
+    assert_eq!(PluginReply::ListWithHosts(Vec::new()).listing(), Some((Vec::new(), false)));
+    assert_eq!(PluginReply::List(vec![entry.clone()]).listing(), Some((vec![entry], false)));
+    assert_eq!(PluginReply::Removed(Vec::new()).listing(), None);
+    assert_eq!(rating.average(), Some(3.5));
+    assert_eq!(PluginRating::default().average(), None);
+    assert_eq!(plugin_reads(&client_version()), PluginReads::Ratings);
+    assert!(
+        reads_plugin_ratings(&client_version()) && !reads_plugin_ratings(&format!("0.20.0 plugin-hosts {PLUGIN_RATINGS}")),
+        "only beside the team libraries"
+    );
+    let rate = PluginReq::Rate { id: String::new(), rater: String::new(), stars: 1 };
+    assert!(rate.needs_ratings());
+    assert!(!PluginReq::List { query: String::new() }.needs_ratings());
+    // A rating for a directory that keeps none isn't sent there.
+    assert_eq!(rate.unshown_by(PluginReads::TeamLibraries), Some(NO_PLUGIN_RATINGS));
+    assert_eq!(PluginReq::ClearRatings { id: String::new() }.unshown_by(PluginReads::Hosts), Some(NO_PLUGIN_RATINGS));
+    assert_eq!(rate.unshown_by(PluginReads::Ratings), None);
+}
 
 #[test]
 fn legacy_welcome_without_secret_preserves_access_and_snapshot() {
@@ -119,6 +265,8 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ClientMsg::Plugins(PluginReq::Fetch { id: "org.example.p".into(), version: Some("1.0.0".into()) }),
         ClientMsg::Plugins(PluginReq::Publish { bundle: vec![b'F', b'C'] }),
         ClientMsg::Plugins(PluginReq::Unpublish { id: "org.example.p".into(), version: None }),
+        ClientMsg::Plugins(PluginReq::PublishWithHosts { bundle: vec![b'F', b'C'] }),
+        ClientMsg::Plugins(PluginReq::PublishWithTeamLibraries { bundle: vec![b'F', b'C'] }),
         ClientMsg::OpenHosting(OpenHosting { protocol: PROTOCOL, client_version: "0.3.2 hosting".into(), file: "f".into(), owner: "o".into() }),
         ClientMsg::Admin(Admin::Rename { file: "f".into(), name: "Café 2".into() }),
         ClientMsg::Admin(Admin::Listing),
@@ -127,11 +275,12 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ClientMsg::Admin(Admin::Unblock { ip: "2001:db8::".into() }),
         ClientMsg::Admin(Admin::Blocked),
         ClientMsg::Admin(Admin::RemovePeer { file: "f".into(), client: 7 }),
+        ClientMsg::Admin(Admin::CreateExpiringLink { file: "f".into(), access: Access::Comment, label: "Client".into(), expires: 1_800_000_000 }),
         ClientMsg::Report { reason: "Spam ☕".into() },
     ];
     let snapshot = Replica::new(Document::new("Snap")).snapshot().unwrap();
     let file = FileInfo { id: "f".into(), name: "Café".into(), created: 1, updated: 2, seq: 3, bytes: 4, people: 5 };
-    let link = LinkInfo { id: "l".into(), file: "f".into(), access: Access::Edit, label: String::new(), created: 6 };
+    let link = LinkInfo { id: "l".into(), file: "f".into(), access: Access::Edit, label: String::new(), created: 6, expires: None };
     let new_link = NewLink { link: link.clone(), token: "t".into() };
     let entry = PluginEntry {
         id: "org.example.p".into(),
@@ -175,7 +324,12 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ServerMsg::Admin(Box::new(AdminReply::Ready)),
         ServerMsg::Admin(Box::new(AdminReply::Published { file: file.clone(), edit: new_link.clone(), view: new_link.clone() })),
         ServerMsg::Admin(Box::new(AdminReply::Files(vec![file.clone()]))),
-        ServerMsg::Admin(Box::new(AdminReply::Links(vec![link]))),
+        ServerMsg::Admin(Box::new(AdminReply::Links(vec![link.clone()]))),
+        ServerMsg::Admin(Box::new(AdminReply::LinksWithExpiry(vec![LinkInfo { expires: Some(1_800_000_000), ..link.clone() }, link]))),
+        ServerMsg::Admin(Box::new(AdminReply::LinkWithExpiry(NewLink {
+            link: LinkInfo { expires: Some(7), ..new_link.link.clone() },
+            token: "t".into(),
+        }))),
         ServerMsg::Admin(Box::new(AdminReply::Link(new_link.clone()))),
         ServerMsg::Admin(Box::new(AdminReply::Done)),
         ServerMsg::Admin(Box::new(AdminReply::Failed { reason: "no".into() })),
@@ -205,7 +359,28 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         ServerMsg::Plugins(Box::new(PluginReply::Ready { publisher: true })),
         ServerMsg::Plugins(Box::new(PluginReply::List(vec![entry.clone()]))),
         ServerMsg::Plugins(Box::new(PluginReply::Bundle { entry: entry.clone(), bundle: vec![1, 2] })),
-        ServerMsg::Plugins(Box::new(PluginReply::Published(entry))),
+        ServerMsg::Plugins(Box::new(PluginReply::Published(entry.clone()))),
+        ServerMsg::Plugins(Box::new(PluginReply::ReadyWithHosts { publisher: false })),
+        ServerMsg::Plugins(Box::new(PluginReply::ListWithHosts(vec![PluginEntry { hosts: vec!["api.example.org".into()], ..entry.clone() }]))),
+        ServerMsg::Plugins(Box::new(PluginReply::BundleWithHosts {
+            entry: PluginEntry { hosts: vec!["a.example".into()], ..entry.clone() },
+            bundle: vec![3],
+        })),
+        ServerMsg::Plugins(Box::new(PluginReply::PublishedWithHosts(PluginEntry { hosts: vec!["a.example".into()], ..entry.clone() }))),
+        ServerMsg::Plugins(Box::new(PluginReply::ReadyWithTeamLibraries { publisher: true })),
+        ServerMsg::Plugins(Box::new(PluginReply::ListWithTeamLibraries(vec![PluginEntry {
+            hosts: vec!["api.example.org".into()],
+            team_libraries: vec![TeamLibrary { server: "ws://127.0.0.1:7878/".into(), file: Some("f1".into()) }],
+            ..entry.clone()
+        }]))),
+        ServerMsg::Plugins(Box::new(PluginReply::BundleWithTeamLibraries {
+            entry: PluginEntry { team_libraries: vec![TeamLibrary { server: "ws://h:1/".into(), file: None }], ..entry.clone() },
+            bundle: vec![4],
+        })),
+        ServerMsg::Plugins(Box::new(PluginReply::PublishedWithTeamLibraries(PluginEntry {
+            team_libraries: vec![TeamLibrary { server: "ws://h:1/".into(), file: Some("f".into()) }],
+            ..entry
+        }))),
         ServerMsg::Plugins(Box::new(PluginReply::Removed(vec!["1.0.0".into()]))),
         ServerMsg::Plugins(Box::new(PluginReply::Failed { reason: "no".into() })),
         ServerMsg::Admin(Box::new(AdminReply::Hosted {

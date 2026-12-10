@@ -14,13 +14,22 @@ use crate::http::Http;
 use crate::neutral::{Block, Message, Role};
 use crate::{Invocation, Step, Usage};
 
-/// How many model steps one request may take before the loop stops (each step may run tools).
-const MAX_STEPS: usize = 60;
+/// How many model steps one request may take before the loop stops (each step may run tools),
+/// unless [`MAX_STEPS_ENV`] says otherwise.
+pub const DEFAULT_MAX_STEPS: usize = 60;
+/// The most steps [`MAX_STEPS_ENV`] can ask for, so a typo can't leave a turn running for ever.
+pub const MAX_STEPS_CEILING: usize = 10_000;
+/// The environment variable that sets the step limit (a whole number from 1 to
+/// [`MAX_STEPS_CEILING`]; anything else keeps [`DEFAULT_MAX_STEPS`]).
+pub const MAX_STEPS_ENV: &str = "FIGCRAFT_AGENT_MAX_STEPS";
 /// Characters of conversation kept before the oldest tool output is shortened, per the model's
 /// context window (about three characters a token, with room for the answer).
 const CHARS_PER_TOKEN: usize = 3;
 /// Tool output longer than this is clipped before the model sees it.
 const TOOL_TEXT_MAX: usize = 60_000;
+/// Characters of request the smallest context window takes; a request longer than its model's
+/// budget is refused.
+pub const MIN_REQUEST: usize = 60_000;
 /// The name every command runs as in the app (its avatar, its comment signature).
 pub const AGENT_NAME: &str = "FigCraft Agent";
 /// What the agent is told when it is handed the canvas to check its own work.
@@ -78,6 +87,35 @@ pub struct Agent {
     cli_edited: Arc<AtomicBool>,
     /// The skills `load_skill` answers from.
     pub skills: crate::skills::SkillBook,
+    /// How many model steps one request may take through an API connection (a command-line agent
+    /// runs its own loop). Read from [`MAX_STEPS_ENV`] when the agent is made.
+    pub max_steps: usize,
+}
+
+/// The step limit `value` (the environment variable's text) asks for: a whole number from 1 to
+/// [`MAX_STEPS_CEILING`] (larger ones are capped), else [`DEFAULT_MAX_STEPS`].
+pub fn max_steps_from(value: Option<&str>) -> usize {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => DEFAULT_MAX_STEPS,
+        Some(v) => match v.parse::<u64>() {
+            Ok(0) => {
+                log::warn!("{MAX_STEPS_ENV}=0 is not a step limit; using {DEFAULT_MAX_STEPS}");
+                DEFAULT_MAX_STEPS
+            }
+            Ok(n) => usize::try_from(n).unwrap_or(MAX_STEPS_CEILING).min(MAX_STEPS_CEILING),
+            // Digits too many for a u64 are still a large number: cap it rather than ignore it.
+            Err(_) if v.bytes().all(|b| b.is_ascii_digit()) => MAX_STEPS_CEILING,
+            Err(_) => {
+                log::warn!("{MAX_STEPS_ENV}={v:?} is not a whole number; using {DEFAULT_MAX_STEPS}");
+                DEFAULT_MAX_STEPS
+            }
+        },
+    }
+}
+
+/// The step limit the environment sets, or [`DEFAULT_MAX_STEPS`].
+fn max_steps_from_env() -> usize {
+    max_steps_from(std::env::var(MAX_STEPS_ENV).ok().as_deref())
 }
 
 impl Agent {
@@ -105,6 +143,7 @@ impl Agent {
             endpoint: None,
             cli_edited: Arc::new(AtomicBool::new(false)),
             skills: Arc::new(std::sync::RwLock::new(crate::skills::builtins())),
+            max_steps: max_steps_from_env(),
         }
     }
 
@@ -173,7 +212,8 @@ impl Agent {
             return Err("this request is too large for the model's context window; attach fewer or smaller images, or shorten it".into());
         }
 
-        for _step in 0..MAX_STEPS {
+        let max_steps = self.max_steps.max(1);
+        for _step in 0..max_steps {
             if cancel.load(Ordering::Relaxed) {
                 out(ChatEvent::Done { stopped: true });
                 return Ok(());
@@ -242,7 +282,7 @@ impl Agent {
             self.trim();
         }
         out(ChatEvent::Done { stopped: false });
-        Err(format!("the agent stopped after {MAX_STEPS} steps without finishing; ask it to continue"))
+        Err(format!("the agent stopped after {max_steps} steps without finishing; ask it to continue (set {MAX_STEPS_ENV} for a higher limit)"))
     }
 
     /// One turn through an installed command-line agent: it runs its own loop and calls
@@ -408,7 +448,10 @@ impl Agent {
         {
             let (tx, rx) = std::sync::mpsc::channel();
             out(ChatEvent::Permission { id: call.id.clone(), name: call.name.clone(), args: call.args.clone(), reason: reason.clone(), reply: tx });
-            let allowed = rx.recv_timeout(std::time::Duration::from_secs(600)).unwrap_or(false);
+            let allowed = rx.recv_timeout(std::time::Duration::from_secs(600)).unwrap_or_else(|e| {
+                log::warn!("no answer to the permission request: {e}");
+                false
+            });
             if !allowed {
                 let result = denied(format!("the user denied this action ({reason})"));
                 out(ChatEvent::ToolEnd {
@@ -490,10 +533,10 @@ impl Agent {
 
     /// Read back a conversation saved by [`save_history`](Self::save_history).
     pub fn load_history(&mut self, path: &Path) -> Result<(), String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
-        let file: ContextFile = serde_json::from_slice(&bytes).map_err(|e| format!("{} is damaged: {e}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("can't read the conversation: {}", e.kind()))?;
+        let file: ContextFile = serde_json::from_slice(&bytes).map_err(|e| format!("the conversation file is damaged: {e}"))?;
         if file.version != 1 {
-            return Err(format!("{} was saved by another version", path.display()));
+            return Err("the conversation file was saved by another version".to_string());
         }
         self.messages = file.messages;
         self.usage = file.usage;
@@ -511,7 +554,7 @@ impl Agent {
 
     /// Characters of conversation the model's context window takes, with room for the answer.
     fn budget(&self) -> usize {
-        (self.provider.context_window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(24_000).clamp(60_000, 800_000)
+        (self.provider.context_window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(24_000).clamp(MIN_REQUEST, 800_000)
     }
 }
 
@@ -696,6 +739,7 @@ fn command_reason(cmd: &str) -> Option<String> {
         "file.exportLayers",
         "file.exportFramesPdf",
         "file.openRecent",
+        "file.reopenClosed",
     ];
     if file.iter().any(|p| cmd.starts_with(p)) {
         return Some("reads or writes a file".into());
@@ -880,6 +924,81 @@ mod tests {
         assert_eq!(back.messages.len(), 1);
         assert_eq!(back.usage.input, 12);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_step_limit_defaults_to_sixty_and_takes_a_whole_number() {
+        assert_eq!(max_steps_from(None), DEFAULT_MAX_STEPS);
+        assert_eq!(DEFAULT_MAX_STEPS, 60);
+        assert_eq!(max_steps_from(Some("")), DEFAULT_MAX_STEPS);
+        assert_eq!(max_steps_from(Some("  ")), DEFAULT_MAX_STEPS);
+        assert_eq!(max_steps_from(Some("200")), 200);
+        assert_eq!(max_steps_from(Some(" 1 ")), 1);
+        // Nothing that isn't a positive whole number changes it.
+        for bad in ["0", "-5", "abc", "12.5", "1e3", "+"] {
+            assert_eq!(max_steps_from(Some(bad)), DEFAULT_MAX_STEPS, "{bad}");
+        }
+        // Large numbers are capped, not ignored.
+        assert_eq!(max_steps_from(Some("1000000")), MAX_STEPS_CEILING);
+        assert_eq!(max_steps_from(Some("99999999999999999999999")), MAX_STEPS_CEILING);
+    }
+
+    /// A stand-in OpenAI-compatible endpoint whose every answer asks for one more tool call;
+    /// returns its address and how many requests it has answered.
+    fn endless_tool_caller() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let call = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": format!("c{n}"),
+                    "function": {"name": crate::skills::TOOL_NAME, "arguments": "{\"name\":\"none\"}"}}]}, "finish_reason": "tool_calls"}]});
+                let sse = format!("data: {call}\n\ndata: [DONE]\n\n");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v1"), count)
+    }
+
+    #[test]
+    fn a_turn_stops_at_the_configured_step_limit() {
+        let (base, count) = endless_tool_caller();
+        let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
+        p.model = "m".into();
+        p.api_key = "k".into();
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        drop(bridge);
+        let mut agent = Agent::new(p, remote);
+        agent.max_steps = 3;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = agent.run_turn("go", None, &|_| {}, &cancel).expect_err("the limit ends the turn");
+        assert!(err.contains("after 3 steps"), "{err}");
+        assert!(err.contains(MAX_STEPS_ENV), "the message says how to raise it: {err}");
+        assert_eq!(count.load(Ordering::SeqCst), 3, "one request per step, no more");
     }
 
     #[test]

@@ -91,8 +91,11 @@ impl Session {
                 Ok(())
             }
             ToolId::Stamp => {
-                // Stamps go on one after another: the tool stays.
-                self.execute("board.stamp", &json!({"x": ev.x, "y": ev.y}))?;
+                // Stamps (or the sticker picked) go on one after another: the tool stays.
+                match self.tool.board.sticker {
+                    Some(k) => self.execute("board.sticker", &json!({"name": k.id(), "x": ev.x, "y": ev.y}))?,
+                    None => self.execute("board.stamp", &json!({"x": ev.x, "y": ev.y}))?,
+                };
                 Ok(())
             }
             ToolId::Tape => self.tape_down(ev),
@@ -188,11 +191,11 @@ impl Session {
         self.tool.overlay.drop_target = end.and_then(|e| e.node());
     }
 
-    /// A stamp among the layers `moving` (being dragged): the object it would stick to where it is
-    /// now, under its centre (as [`super::settle_stamps`] decides when it is let go).
+    /// A stamp or sticker among the layers `moving` (being dragged): the object it would stick to
+    /// where it is now, under its centre (as [`super::settle_stamps`] decides when it is let go).
     pub(crate) fn dragged_stamp_target(&self, moving: &[NodeId]) -> Option<NodeId> {
         let doc = self.doc().ok().filter(|d| is_board(d))?;
-        let stamp = moving.iter().copied().find(|id| matches!(doc.node(*id).and_then(|n| n.board.as_ref()), Some(BoardItem::Stamp { .. })))?;
+        let stamp = moving.iter().copied().find(|id| doc.node(*id).and_then(|n| n.board.as_ref()).is_some_and(|b| b.stuck_on().is_some()))?;
         figcraft_doc::stamp_target_of(doc, stamp, doc.world_bounds(stamp)?.center())
     }
 
@@ -412,7 +415,7 @@ impl Session {
         if self.tool.tool == ToolId::Highlighter {
             self.highlighter_drag(&shape.to_svg())?;
         } else {
-            (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = ink_shape::preview_points(&shape);
+            (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = ink_shape::preview_points(&shape, 0.25);
         }
         self.tool.ink_hold.shape = Some(shape);
         if let Ok(ds) = self.ds_mut() {

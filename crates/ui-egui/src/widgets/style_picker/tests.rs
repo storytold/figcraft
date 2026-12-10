@@ -366,6 +366,36 @@ fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextSt
 }
 
 #[test]
+fn a_text_styles_list_title_takes_only_its_font_family_and_fits_its_row() {
+    use figcraft_doc::{LetterSpacing, LineHeight, TextCase, TextDecoration};
+    let plain = TextStyle { font_family: "Playfair Display".into(), ..Default::default() };
+    let odd = [
+        TextStyle { font_style: "Bold Italic".into(), ..plain.clone() },
+        TextStyle { font_size: 120.0, line_height: LineHeight::Pixels(100.0), ..plain.clone() },
+        TextStyle { font_size: 2.0, line_height: LineHeight::Percent(1000.0), ..plain.clone() },
+        TextStyle { letter_spacing: LetterSpacing::Pixels(80.0), case: TextCase::Upper, decoration: TextDecoration::Strikethrough, ..plain.clone() },
+        TextStyle { variations: [("wdth".to_string(), 25.0)].into(), ..plain.clone() },
+    ];
+    let expected = list_title_style(&plain);
+    assert_eq!(expected.font_family, "Playfair Display", "drawn in its own font family");
+    // A generous natural ratio: the drawn line still fits inside the row.
+    assert!(expected.line_height.resolve(expected.font_size, 1.5) < f64::from(TEXT_ROW_H));
+    for def in &odd {
+        assert_eq!(list_title_style(def), expected, "nothing but the font carries over: {def:?}");
+    }
+}
+
+#[test]
+fn a_text_styles_sample_tile_ignores_its_line_height() {
+    use figcraft_doc::LineHeight;
+    for line_height in [LineHeight::Pixels(100.0), LineHeight::Percent(1000.0)] {
+        let def = TextStyle { font_size: 120.0, line_height, ..Default::default() };
+        let shown = sample_style(&def, 24.0);
+        assert!(shown.line_height.resolve(shown.font_size, 1.5) < f64::from(TILE.y), "{line_height:?}");
+    }
+}
+
+#[test]
 fn text_style_editor_commits_line_height_and_letter_spacing() {
     use figcraft_doc::{LetterSpacing, LineHeight};
     let def = TextStyle { line_height: LineHeight::Auto, letter_spacing: LetterSpacing::Percent(0.0), ..Default::default() };
@@ -594,6 +624,101 @@ fn text_style_editor_binds_variables_from_its_fields() {
     let Some(StyleKind::Text { style: def, .. }) = doc.style("Body").map(|s| &s.kind) else { panic!("a text style") };
     assert_eq!((def.font_size, def.font_style.as_str()), (18.0, "Bold"), "the style takes the variables' values");
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+/// A library "Type" (modes Base and Large) publishing `Lib size` (a font size: 20, 32), `Lib font`
+/// (a family) and `Lib color`, saved to `dir`; a file with the text style "Body" on a text layer
+/// inside a frame, the library enabled, saved there too. Returns (the library's session, its path,
+/// the file's path, the frame, the text layer).
+fn library_type_files(dir: &std::path::Path) -> (Session, String, String, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let (library, file) = (path("type.figcraft"), path("site.figcraft"));
+    let mut lib = Session::new();
+    lib.execute("variable.createCollection", &json!({"name": "Type", "modes": ["Base", "Large"]})).unwrap();
+    for (name, ty, values, scope) in [
+        ("Lib size", "number", json!({"Base": 20, "Large": 32}), Some("FONT_SIZE")),
+        ("Lib font", "string", json!({"Base": "Inter", "Large": "Inter"}), Some("FONT_FAMILY")),
+        ("Lib color", "color", json!({"Base": "#FF0000", "Large": "#00FF00"}), None),
+    ] {
+        lib.execute("variable.create", &json!({"collection": "Type", "name": name, "type": ty, "values": values})).unwrap();
+        if let Some(sc) = scope {
+            lib.execute("variable.update", &json!({"variable": name, "scopes": [sc]})).unwrap();
+        }
+    }
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.saveAs", &json!({"path": library})).unwrap();
+    let mut s = Session::new();
+    let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap()["id"].clone();
+    let t = s.execute("text.create", &json!({"text": "Hello", "x": 10, "y": 10, "parent": f})).unwrap()["id"].clone();
+    s.execute("style.create", &json!({"type": "text", "name": "Body", "value": {"fontFamily": "Inter", "fontStyle": "Regular", "fontSize": 14}}))
+        .unwrap();
+    s.execute("style.apply", &json!({"ids": [t], "style": "Body"})).unwrap();
+    s.execute("library.add", &json!({"path": library})).unwrap();
+    s.execute("file.saveAs", &json!({"path": file})).unwrap();
+    let id = |v: &serde_json::Value| figcraft_engine::params::id_of(v).unwrap();
+    (lib, library, file, id(&f), id(&t))
+}
+
+#[test]
+fn a_style_field_binds_a_library_variable_from_the_editor() {
+    let dir = std::env::temp_dir().join(format!("figcraft-style-library-var-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let (mut lib, library, file, frame_id, text_id) = library_type_files(&dir);
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"path": file})).unwrap();
+    s.execute("select.set", &json!({"ids": [text_id]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    open_for_selection(&mut u.app, StyleSlot::Text, Some("Body"));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let left = editor_left(&mut u);
+    let size_row = text_at(&drawn_texts(&mut u), "Size").y;
+    click(&mut u, Pos2::new(left + W - 11.0, size_row));
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens");
+    let texts = drawn_texts(&mut u);
+    let shown: Vec<&String> = texts.iter().map(|t| &t.0).collect();
+    // The library's variables, under its name, within the field's scopes.
+    assert!(texts.iter().any(|(t, _)| t.ends_with(" · Type")), "the library's collection is captioned: {shown:?}");
+    assert!(!texts.iter().any(|(t, _)| t == "Lib font" || t == "Lib color"), "other scopes and types aren't offered: {shown:?}");
+    click(&mut u, text_at(&texts, "Lib size"));
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+
+    let size_of = |s: &Session, id| s.doc().unwrap().node(id).unwrap().kind.text().unwrap().style.font_size;
+    let bound_copy = |s: &Session| -> Option<String> {
+        let doc = s.doc().unwrap();
+        let v = doc.style("Body")?.bound.get("fontSize")?;
+        figcraft_engine::library::is_remote_variable(doc, v).then(|| doc.variables.get_by_id(v).map(|x| x.name.clone())).flatten()
+    };
+    // Bound to a read-only linked copy; the style and its layer take the value.
+    assert_eq!(bound_copy(&u.app.session).as_deref(), Some("Lib size"));
+    assert_eq!(size_of(&u.app.session, text_id), 20.0);
+    // One undo step takes the binding and the copy back.
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(bound_copy(&u.app.session), None);
+    assert!(u.app.session.doc().unwrap().variables.variables.is_empty(), "the copy goes with the binding");
+    u.app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(bound_copy(&u.app.session).as_deref(), Some("Lib size"));
+
+    // A layer using the style resolves it in its mode.
+    let lid = u.app.session.doc().unwrap().libraries.enabled[0].id.clone();
+    u.app.session.execute("library.setVariableMode", &json!({"library": lid, "collection": "Type", "mode": "Large", "ids": [frame_id]})).unwrap();
+    assert_eq!(size_of(&u.app.session, text_id), 32.0);
+
+    // Saved and reopened, the binding stays; the library's update reaches the layer.
+    u.app.session.execute("file.save", &json!({})).unwrap();
+    let mut t = Session::new();
+    t.execute("file.open", &json!({"path": file})).unwrap();
+    assert_eq!(bound_copy(&t).as_deref(), Some("Lib size"));
+    assert_eq!(size_of(&t, text_id), 32.0);
+    lib.execute("variable.set", &json!({"variable": "Lib size", "mode": "Large", "value": 40})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    lib.execute("file.save", &json!({})).unwrap();
+    t.execute("library.acceptUpdates", &json!({})).unwrap();
+    assert_eq!(bound_copy(&t).as_deref(), Some("Lib size"), "the binding survives the update");
+    assert_eq!(size_of(&t, text_id), 40.0);
+    let _ = (std::fs::remove_dir_all(&dir), library);
 }
 
 /// The picker's 24 pt icon buttons paint their glyphs at 16 pt; a smaller button keeps a smaller one
