@@ -25,6 +25,7 @@ pub mod handoff;
 pub mod ids;
 mod image_data;
 pub mod library;
+mod markdown;
 pub mod node;
 pub mod props;
 pub mod proto;
@@ -56,6 +57,7 @@ pub use font_record::FontRecord;
 pub use handoff::*;
 pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
+pub use markdown::*;
 pub use node::*;
 pub use props::*;
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
@@ -1477,6 +1479,8 @@ mod handoff_tests;
 mod ids_tests;
 #[cfg(test)]
 mod image_data_tests;
+#[cfg(test)]
+mod markdown_tests;
 #[cfg(test)]
 mod print_tests;
 #[cfg(test)]

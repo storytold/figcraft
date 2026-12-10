@@ -193,6 +193,12 @@ impl FigApp {
                         self.toast(e.to_string());
                     }
                 }
+                "document.editSource" => {
+                    self.ui.right_tab = RightTab::Design;
+                    // Boards hide the Design panel until asked for: the field is in it.
+                    self.ui.board_panel |= self.session.doc().is_ok_and(figcraft_engine::board::is_board);
+                    self.ui.focus_markdown = true;
+                }
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
                 "panel.designPrototype" => {
                     self.ui.right_tab = if self.ui.right_tab == RightTab::Prototype { RightTab::Design } else { RightTab::Prototype };

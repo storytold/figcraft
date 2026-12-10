@@ -63,6 +63,7 @@ pub use canvas::textpreview;
 pub use canvas::tools;
 pub use canvas::vectoredit;
 pub use content::datafill;
+pub use content::markdown_doc;
 pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
@@ -581,6 +582,8 @@ mod live_upload_tests;
 mod lock_behaviour_tests;
 #[cfg(test)]
 mod locked_ratio_layout_tests;
+#[cfg(test)]
+mod markdown_doc_tests;
 #[cfg(test)]
 mod marquee_behaviour_tests;
 #[cfg(test)]
