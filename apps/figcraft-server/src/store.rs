@@ -18,6 +18,7 @@
 //! <data>/plugins/                the plugin directory (see `directory`)
 //! <data>/blocked.json            addresses the operator blocked
 //! <data>/reports.json            reports people sent about files
+//! <data>/members.json            the team's members and invitations (see `members`)
 //! ```
 //!
 //! A server open to the public ([`HostingConfig::open`]) also keeps files anyone published
@@ -59,6 +60,7 @@ mod files;
 mod journal;
 mod library;
 mod links;
+pub(crate) mod members;
 pub(crate) mod team;
 
 pub use library::library_name;
@@ -159,6 +161,11 @@ pub struct HostingConfig {
     pub team_publish: bool,
     /// Where the browser build is served (`web_url`; empty: not said).
     pub web: String,
+    /// The team list is for the team's members (`members`): each joins with an invitation and a
+    /// key of their own (see `members`).
+    pub members: bool,
+    /// The team's name, as its members are told (`team_name`; the server's address when unset).
+    pub team_name: String,
 }
 
 impl Default for HostingConfig {
@@ -176,6 +183,8 @@ impl Default for HostingConfig {
             team: None,
             team_publish: false,
             web: String::new(),
+            members: false,
+            team_name: String::new(),
         }
     }
 }
@@ -199,9 +208,13 @@ struct Meta {
     /// When someone last opened it (seconds since 1970).
     #[serde(default)]
     opened: u64,
-    /// Published without the key for the team list (`team_publish`): on the list while it is kept.
+    /// Published without the key for the team list (`team_publish`), or by a team member: on the
+    /// list while it is kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     team: bool,
+    /// Published by this team member (an id): its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member: Option<String>,
 }
 
 impl Meta {
@@ -411,6 +424,9 @@ pub struct Store {
     cut_short: Vec<String>,
     /// The free space last seen on the data directory's disk, and when.
     free: Option<(Instant, Option<u64>)>,
+    /// The team's members and invitations, or why `members.json` couldn't be read (then nobody
+    /// joins or changes the team, and nothing is written over it).
+    roster: Result<members::Roster, String>,
     _lock: File,
 }
 
@@ -537,7 +553,7 @@ impl Store {
     /// `None` when someone else holds the directory.
     pub fn try_open(root: &Path, cfg: StoreConfig) -> Result<Option<Store>, String> {
         let Some(lock) = lock(root)? else { return Ok(None) };
-        for name in [KEY, BLOCKED, REPORTS] {
+        for name in [KEY, BLOCKED, REPORTS, members::MEMBERS] {
             let _ = fs::remove_file(disk::temp_of(&root.join(name)));
         }
         let key = load_key(root)?;
@@ -565,10 +581,15 @@ impl Store {
             compactions: 0,
             cut_short: Vec::new(),
             free: None,
+            roster: members::load(root),
             _lock: lock,
         };
         for problem in startup_problems {
             store.note(problem);
+        }
+        if let Err(e) = &store.roster {
+            let why = format!("{e}: team members can't join or be changed until it is restored (nothing is written over it)");
+            store.note(why);
         }
         store.scan(&dir);
         store.blocked = store.read_list::<String>(BLOCKED).iter().filter_map(|s| s.parse().ok()).map(ip_key).collect();

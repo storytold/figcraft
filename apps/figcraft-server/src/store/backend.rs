@@ -1,5 +1,9 @@
+use figcraft_collab::message::{Membership, TeamInfo};
+use figcraft_collab_net::hub::about_members;
+
 use super::journal::flush_log;
-use super::team::team_admits;
+use super::members::MEMBERS_ONLY;
+use super::team::{shared, team_admits};
 use super::{
     Access, Action, Admin, AdminReply, Admission, BUSY_ADMIN, BUSY_DOWNLOADS, Backend, ClientMsg, Closing, Handled, HostInfo, IpAddr, LibraryReply,
     LibraryReq, OpenFile, PluginReply, PluginReq, Server, Store, disk, hash, now, same_secret,
@@ -18,6 +22,8 @@ fn changes_files(req: &Admin) -> bool {
             | Admin::Owned { .. }
             | Admin::RemovePeer { .. }
             | Admin::Team
+            | Admin::Members
+            | Admin::Invites
     )
 }
 
@@ -38,13 +44,24 @@ impl Store {
 
 impl Backend for Store {
     fn admit(&mut self, file: &str, token: &str) -> Result<Admission, String> {
-        let (team, today) = (self.cfg.hosting.team, self.today());
+        let members = self.cfg.hosting.members;
+        // The team's members join with their keys: team links don't let anyone in then.
+        let (team, today) = (if members { None } else { self.cfg.hosting.team }, self.today());
+        // Looked up whatever the token is, so timing doesn't tell a link from a key.
+        let member = self.member_by_key(token);
         let entry = self.entry(file)?;
         let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i, today)).and_then(|i| entry.links.get(i));
-        let l = link.ok_or("this link isn't valid (it may have been revoked)")?;
-        match l.expired(today) {
-            Some(why) => Err(why),
-            None => Ok(Admission { access: l.access, link: Some(l.id.clone()), member: None }),
+        if let Some(l) = link {
+            return match l.expired(today) {
+                Some(why) => Err(why),
+                None => Ok(Admission { access: l.access, link: Some(l.id.clone()), member: None }),
+            };
+        }
+        match member {
+            Some((member, access)) if shared(entry, today) => Ok(Admission { access, link: None, member: Some(member) }),
+            Some(_) => Err("this file isn't on the team list now (it may have been removed, or its sharing stopped)".into()),
+            None if members => Err("this link or key isn't valid (it may have been revoked, or you were removed from the team)".into()),
+            None => Err("this link isn't valid (it may have been revoked)".into()),
         }
     }
 
@@ -193,6 +210,8 @@ impl Backend for Store {
     fn hosted(&mut self, ip: IpAddr, owns: Option<&str>, req: Admin, open: &dyn Fn(&str) -> Option<OpenFile>) -> Handled {
         let failed = |reason: &str| Handled::from(AdminReply::Failed { reason: reason.to_string() });
         let file = match &req {
+            // A team with members publishes and lists its files on its members' connections.
+            Admin::Publish { .. } | Admin::Team if self.cfg.hosting.members => return failed(MEMBERS_ONLY),
             // A workspace for the team: published straight to the team list, kept as with the key.
             Admin::Publish { name, snapshot } if self.cfg.hosting.team_publish => {
                 if !self.abuse.allow(ip, Action::Admin, self.clock()) {
@@ -243,6 +262,11 @@ impl Backend for Store {
 
     fn admin(&mut self, ip: IpAddr, req: Admin, open: &dyn Fn(&str) -> Option<OpenFile>) -> Handled {
         let failed = |reason: String| Handled::from(AdminReply::Failed { reason });
+        // The operator as the team's top admin (the hub sends these to `team_request` itself, with
+        // who is online; on the data directory nobody is).
+        if about_members(&req) {
+            return self.team_request(ip, None, req, open, &|_| false);
+        }
         if changes_files(&req) && !self.abuse.allow(ip, Action::Admin, self.clock()) {
             log::info!("event=refused ip={ip} reason=admin_per_address");
             return failed(BUSY_ADMIN.into());
@@ -270,14 +294,14 @@ impl Backend for Store {
             },
             Admin::Unblock { ip } => self.block(&ip, false).map_or_else(failed, |_| AdminReply::Done.into()),
             Admin::Blocked => AdminReply::Blocked(self.blocked()).into(),
-            // Team members: not kept by this server yet.
+            // Answered above.
             Admin::Members
             | Admin::Invite { .. }
             | Admin::Invites
             | Admin::RevokeInvite { .. }
             | Admin::SetMember { .. }
             | Admin::RemoveMember { .. }
-            | Admin::RenameMember { .. } => failed("this server has no team members".into()),
+            | Admin::RenameMember { .. } => self.team_request(ip, None, req, open, &|_| false),
             Admin::Code { file, token } => self.set_code(&file, &token).map_or_else(failed, |code| AdminReply::Code { code }.into()),
             Admin::Owned { files } => self.owned(&files).into(),
             Admin::Team => self.team(open).into(),
@@ -347,6 +371,25 @@ impl Backend for Store {
 
     fn resolve_team(&mut self, _ip: IpAddr, file: &str) -> Result<String, String> {
         self.team_link(file).map(|l| l.token)
+    }
+
+    fn redeem(&mut self, ip: IpAddr, code: &str, name: &str) -> Result<Membership, String> {
+        Store::redeem(self, ip, code, name)
+    }
+
+    fn open_team(&mut self, ip: IpAddr, key: &str) -> Result<(String, TeamInfo), String> {
+        Store::open_team(self, ip, key)
+    }
+
+    fn team_request(
+        &mut self,
+        ip: IpAddr,
+        member: Option<&str>,
+        req: Admin,
+        open: &dyn Fn(&str) -> Option<OpenFile>,
+        online: &dyn Fn(&str) -> bool,
+    ) -> Handled {
+        Store::team_request(self, ip, member, req, open, online)
     }
 
     fn closing(&self) -> Closing {

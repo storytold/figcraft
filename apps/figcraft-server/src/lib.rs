@@ -59,7 +59,7 @@ impl Running {
 /// Start serving `cfg.data` on `cfg.listen`. Files that can't be read are skipped and logged.
 pub fn start(cfg: &Config) -> Result<Running, String> {
     cfg.check()?;
-    let store = Store::open(&cfg.data, cfg.store())?;
+    let mut store = Store::open(&cfg.data, cfg.store())?;
     for p in store.problems() {
         log::warn!("{p}");
     }
@@ -72,6 +72,9 @@ pub fn start(cfg: &Config) -> Result<Running, String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     cli::write_running(&cfg.data, addr)?;
     let public = cli::public_endpoint(cfg, addr)?;
+    // Without a `team_name`, the team goes by the server's address.
+    let host = public.host.strip_suffix(if public.secure { ":443" } else { ":80" }).unwrap_or(&public.host);
+    store.name_team(host);
     let hosting = Hosting::serve(listener, store, cfg.net()).map_err(|e| format!("can't start serving: {e}"))?;
     log::info!(
         "figcraft-server {}: {files} file{} in {}; listening on {addr}; links name {}",
@@ -118,6 +121,8 @@ mod library_modes_tests;
 mod library_notice_tests;
 #[cfg(test)]
 mod library_tests;
+#[cfg(test)]
+mod members_tests;
 #[cfg(test)]
 mod owned_tests;
 #[cfg(test)]
