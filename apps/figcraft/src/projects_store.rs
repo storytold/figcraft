@@ -143,6 +143,11 @@ pub fn read(dir: &Path) -> Loaded {
         Ok(Some(bytes)) => bytes,
         // Gone with its backup still there (removed by hand): the backup comes back.
         Ok(None) if lock.is_some() => return from_backup(dir, None),
+        // A backup that couldn't be looked at under the lock is no first run: nothing is saved
+        // that could replace it.
+        Ok(None) if dir.join(BACKUP).try_exists().unwrap_or(true) => {
+            return Loaded::blocked(format!("{}: another FigCraft window is saving it", path.display()));
+        }
         Ok(None) => return Loaded::default(),
         Err(e) => {
             log::warn!("projects: can't read {}: {e}", path.display());

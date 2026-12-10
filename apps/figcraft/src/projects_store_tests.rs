@@ -348,6 +348,36 @@ fn a_damaged_file_is_left_in_place_while_another_window_saves() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A missing library whose backup can't be looked at under the lock: never a first run that a
+/// later save would put in place of the backup.
+#[test]
+fn a_backup_read_while_another_window_saves_is_never_replaced() {
+    use craft_settings::SettingsFiles;
+    let d = dir("backup-locked");
+    save(&d, &library()).unwrap();
+    std::fs::rename(d.join(FILE), d.join(BACKUP)).unwrap();
+    let held = craft_settings::DiskFiles.lock(&d.join(FILE)).unwrap();
+    let back = std::thread::spawn({
+        let d = d.clone();
+        move || read(&d)
+    })
+    .join()
+    .unwrap();
+    drop(held);
+    // Saving is blocked for this run, so a seeded library never becomes the file a second save
+    // would turn into the backup.
+    assert!(back.projects.is_none() && back.blocked.is_some(), "{:?}", back.notice);
+    // Once the lock is free, the backup comes back as before.
+    assert_eq!(
+        read(&d).projects.map(|mut p| {
+            p.unsaved = false;
+            p
+        }),
+        Some(library())
+    );
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn a_damaged_backup_is_kept_aside_rather_than_replaced_unseen() {
     let d = dir("damaged-backup");
