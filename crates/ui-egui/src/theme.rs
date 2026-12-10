@@ -2,7 +2,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals};
+use egui::epaint::text::VariationCoords;
+use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Stroke, TextStyle, Visuals};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
@@ -312,6 +313,10 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     r
 }
 
+/// The weight of the semibold family (headings, titles, layer names) on a variable face: Figtree's
+/// SemiBold (600) reads heavy at the panels' 11–13 px.
+const HEADING_WEIGHT: f32 = 550.0;
+
 /// UI fonts: Figtree (Inter for the letters it lacks, or in its place) and the Archivo wordmark
 /// (from the craft-fonts build input) when present;
 /// otherwise egui's defaults. With
@@ -332,10 +337,15 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         let Some(r) = find(family, "Regular") else { continue };
         let key = family.to_lowercase();
         fonts.font_data.insert(key.clone(), Arc::new(FontData::from_static(r)));
-        semi.push(match find(family, "SemiBold").or_else(|| find(family, "Bold")) {
-            Some(sb) => {
+        // A variable face draws the semibold family at HEADING_WEIGHT; else its static SemiBold (or Bold).
+        let variable = find(family, "Variable").map(|bytes| {
+            let coords = VariationCoords::new([(b"wght", HEADING_WEIGHT)]);
+            FontData::from_static(bytes).tweak(FontTweak { coords, ..FontTweak::default() })
+        });
+        semi.push(match variable.or_else(|| find(family, "SemiBold").or_else(|| find(family, "Bold")).map(FontData::from_static)) {
+            Some(data) => {
                 let sb_key = format!("{key}-semibold");
-                fonts.font_data.insert(sb_key.clone(), Arc::new(FontData::from_static(sb)));
+                fonts.font_data.insert(sb_key.clone(), Arc::new(data));
                 sb_key
             }
             None => key.clone(),
