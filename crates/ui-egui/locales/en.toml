@@ -1777,6 +1777,7 @@ name = "English"
 "Save files automatically" = "Save files automatically"
 "Search templates" = "Search templates"
 "See all templates" = "See all templates"
+"See all {n} colors" = { one = "See all {n} color", other = "See all {n} colors" }
 "Select layers and they space themselves as their content changes" = "Select layers and they space themselves as their content changes"
 "SHA-256: {sha}…" = "SHA-256: {sha}…"
 "Same as file ({profile})" = "Same as file ({profile})"

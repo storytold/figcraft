@@ -1855,6 +1855,7 @@ status = "draft — needs native review"
 "Scroll wheel changes number fields" = "A roda do mouse altera campos numéricos"
 "Search templates" = "Buscar modelos"
 "See all templates" = "Ver todos os modelos"
+"See all {n} colors" = { one = "Ver {n} cor", many = "Ver todas as {n} de cores", other = "Ver todas as {n} cores" }
 "Select layers and they space themselves as their content changes" = "Selecione camadas e elas ajustarão o espaçamento conforme o conteúdo mudar"
 "Search files and templates" = "Buscar arquivos e modelos"
 "Search results" = "Resultados da busca"
