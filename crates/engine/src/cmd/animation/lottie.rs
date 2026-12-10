@@ -1,0 +1,369 @@
+//! The Motion timeline as a Lottie (Bodymovin JSON) animation.
+//!
+//! One layer per drawn layer under the exported node, the node itself included: rectangles,
+//! ellipses, vectors, polygons, stars, lines and frames become shape layers (`ty: 4`) with their
+//! outline, solid fills and solid strokes; groups become null layers (`ty: 3`). Layers keep their
+//! nesting through `parent`. Position, scale, rotation and opacity go to each layer's transform,
+//! corner radius to a rectangle's `r` and the first solid fill's colour to that fill's `c`, keyed at
+//! the keyframe times; a spring segment, and a property a clip drives, are sampled at every frame.
+//! What Lottie cannot carry here is left out and named in the warnings.
+
+use figcraft_color::{Paint, PaintKind};
+use figcraft_doc::anim::motion::{self, AnimProperty, AnimValue, Ease, TimelineSettings};
+use figcraft_doc::{Document, Node, NodeId, NodeKind, StrokeAlign, StrokeCap, StrokeJoin};
+use figcraft_geom::kurbo::{PathEl, Point};
+use figcraft_geom::{BezPath, Vec2};
+use serde_json::{Value, json};
+
+/// The animated properties the export carries; the others are left out with a warning.
+const CARRIED: [AnimProperty; 6] =
+    [AnimProperty::Position, AnimProperty::Scale, AnimProperty::Rotation, AnimProperty::Opacity, AnimProperty::CornerRadius, AnimProperty::FillColor];
+
+/// The Lottie document of `root`'s animation on a timeline of `settings`, and what was left out.
+pub(super) fn lottie(doc: &Document, root: NodeId, settings: TimelineSettings) -> (Value, Vec<String>) {
+    let fps = settings.fps as f64;
+    let op = settings.duration_ms as f64 * fps / 1000.0;
+    let mut w = Writer { doc, fps, op, root, layers: Vec::new(), warnings: Vec::new() };
+    w.layer(root, None);
+    let (width, height) = doc.node(root).map_or((0.0, 0.0), |n| (n.width, n.height));
+    // Lottie lists layers top first; they were collected in paint order.
+    w.layers.reverse();
+    let name = doc.node(root).map_or("", |n| n.name.as_str());
+    let out = json!({
+        "v": "5.7.0",
+        "fr": settings.fps,
+        "ip": 0,
+        "op": op,
+        "w": width.ceil().max(1.0) as u64,
+        "h": height.ceil().max(1.0) as u64,
+        "nm": name,
+        "ddd": 0,
+        "assets": [],
+        "layers": w.layers,
+    });
+    (out, w.warnings)
+}
+
+struct Writer<'a> {
+    doc: &'a Document,
+    fps: f64,
+    op: f64,
+    root: NodeId,
+    layers: Vec<Value>,
+    warnings: Vec<String>,
+}
+
+impl Writer<'_> {
+    /// Writes `id` and the layers inside it, in paint order, below layer `parent`.
+    fn layer(&mut self, id: NodeId, parent: Option<usize>) {
+        let doc = self.doc;
+        let Some(n) = doc.node(id).filter(|n| n.visible) else { return };
+        let name = &n.name;
+        let ty = match &n.kind {
+            NodeKind::Text(_) => return self.warn(name, "text layers are left out (fonts are not embedded)"),
+            NodeKind::BooleanOp { .. } => return self.warn(name, "boolean groups are left out"),
+            NodeKind::Page { .. } | NodeKind::Slice => return,
+            _ if n.is_mask => return self.warn(name, "masks are left out"),
+            NodeKind::Group => 3,
+            _ => 4,
+        };
+        if n.effects.iter().any(|e| e.visible) {
+            self.warn(name, "effects are left out");
+        }
+        for t in n.motion.tracks.iter().filter(|t| t.visible && !CARRIED.contains(&t.property)) {
+            self.warn(name, &format!("its {} animation is left out", t.property.name()));
+        }
+        if n.motion.clips.iter().any(|c| c.visible && !c.kind.properties().iter().all(|p| CARRIED.contains(p))) {
+            self.warn(name, "its resize animation is left out");
+        }
+        let has_children = n.children.iter().any(|c| doc.node(*c).is_some_and(|c| c.visible));
+        if has_children && (n.opacity < 1.0 || n.motion.animates(AnimProperty::Opacity)) {
+            self.warn(name, "its opacity does not reach the layers inside it");
+        }
+        let ind = self.layers.len() + 1;
+        let mut layer = json!({
+            "ddd": 0,
+            "ind": ind,
+            "ty": ty,
+            "nm": name,
+            "sr": 1,
+            "ks": self.transform(n),
+            "ao": 0,
+            "ip": 0,
+            "op": self.op,
+            "st": 0,
+            "bm": 0,
+        });
+        if ty == 4 {
+            layer["shapes"] = Value::Array(self.shapes(n));
+        }
+        if let Some(p) = parent {
+            layer["parent"] = json!(p);
+        }
+        self.layers.push(layer);
+        for c in &n.children {
+            self.layer(*c, Some(ind));
+        }
+    }
+
+    fn warn(&mut self, name: &str, what: &str) {
+        self.warnings.push(format!("{name}: {what}"));
+    }
+
+    /// The layer's `ks`: about its centre, in its parent's space (the exported node's own top-left
+    /// is the composition's origin).
+    fn transform(&self, n: &Node) -> Value {
+        let h = Vec2::new(n.width / 2.0, n.height / 2.0);
+        let origin = if n.id == self.root { motion::base_position(n) } else { Vec2::ZERO };
+        let c = n.transform.as_coeffs();
+        // A mirrored layer: the flip goes to its vertical scale, its rotation stays the column's.
+        let flip = if c[0] * c[3] - c[1] * c[2] < 0.0 { -1.0 } else { 1.0 };
+        json!({
+            "a": {"a": 0, "k": [h.x, h.y, 0.0]},
+            "p": self.property(n, AnimProperty::Position, |v| vec![v[0] - origin.x + h.x, v[1] - origin.y + h.y, 0.0]),
+            "s": self.property(n, AnimProperty::Scale, |v| vec![v[0] * 100.0, v[1] * flip * 100.0, 100.0]),
+            // Lottie turns clockwise; a layer's rotation is counter-clockwise.
+            "r": self.property(n, AnimProperty::Rotation, |v| vec![-v[0]]),
+            "o": self.property(n, AnimProperty::Opacity, |v| vec![v[0] * 100.0]),
+        })
+    }
+
+    /// The outline, then the strokes and the fills, each list top first (Lottie draws an earlier
+    /// shape item over a later one).
+    fn shapes(&mut self, n: &Node) -> Vec<Value> {
+        let mut out = self.outline(n);
+        for p in n.strokes.iter().rev().filter(|p| p.visible) {
+            if let Some(color) = self.paint(n, p, None) {
+                out.push(self.stroke(n, color));
+            }
+        }
+        let first_solid = n.fills.iter().position(|p| matches!(p.kind, PaintKind::Solid { .. }));
+        for (i, p) in n.fills.iter().enumerate().rev().filter(|(_, p)| p.visible) {
+            if let Some((c, o)) = self.paint(n, p, (first_solid == Some(i)).then_some(AnimProperty::FillColor)) {
+                out.push(json!({"ty": "fl", "c": c, "o": o, "r": 1}));
+            }
+        }
+        out
+    }
+
+    /// A solid paint's colour and opacity (`animated`: the property that animates its colour);
+    /// `None`, with a warning, for the paints Lottie cannot carry here.
+    fn paint(&mut self, n: &Node, p: &Paint, animated: Option<AnimProperty>) -> Option<(Value, Value)> {
+        let color = match &p.kind {
+            PaintKind::Solid { color } => *color,
+            PaintKind::Gradient(_) => {
+                self.warn(&n.name, "gradients are left out");
+                return None;
+            }
+            PaintKind::Image(_) | PaintKind::Pattern(_) => {
+                self.warn(&n.name, "images are left out");
+                return None;
+            }
+        };
+        let paint_opacity = wide(p.opacity) * 100.0;
+        Some(match animated {
+            Some(prop) => (self.property(n, prop, |c| c[..3].to_vec()), self.property(n, prop, |c| vec![c[3] * paint_opacity])),
+            None => (json!([wide(color.r), wide(color.g), wide(color.b)]), json!({"a": 0, "k": wide(color.a) * paint_opacity})),
+        })
+    }
+
+    fn stroke(&mut self, n: &Node, (c, o): (Value, Value)) -> Value {
+        let s = &n.stroke;
+        if s.align != StrokeAlign::Center {
+            self.warn(&n.name, "its stroke is drawn centred on the outline");
+        }
+        let cap = match s.cap_start {
+            StrokeCap::Round => 2,
+            StrokeCap::Square => 3,
+            _ => 1,
+        };
+        let join = match s.join {
+            StrokeJoin::Miter => 1,
+            StrokeJoin::Round => 2,
+            StrokeJoin::Bevel => 3,
+        };
+        let mut st = json!({"ty": "st", "c": c, "o": o, "w": {"a": 0, "k": s.weight}, "lc": cap, "lj": join, "ml": s.miter_limit});
+        if !s.dashes.is_empty() {
+            let dashes = s.dashes.iter().enumerate().map(|(i, v)| json!({"n": if i % 2 == 0 { "d" } else { "g" }, "v": {"a": 0, "k": v}}));
+            st["d"] = Value::Array(dashes.chain([json!({"n": "o", "v": {"a": 0, "k": 0}})]).collect());
+        }
+        st
+    }
+
+    /// The layer's outline: a rectangle shape (`rc`) where its corners are one radius, else its
+    /// path.
+    fn outline(&self, n: &Node) -> Vec<Value> {
+        let boxed = matches!(n.kind, NodeKind::Rectangle | NodeKind::Section { .. }) || n.kind.is_frame_like();
+        let r = n.corners.radii;
+        let one_radius = r.iter().all(|v| *v == r[0]) && n.corners.smoothing == 0.0;
+        if boxed && (one_radius || n.motion.animates(AnimProperty::CornerRadius)) {
+            let (w, h) = (n.width, n.height);
+            return vec![json!({
+                "ty": "rc",
+                "d": 1,
+                "p": {"a": 0, "k": [w / 2.0, h / 2.0]},
+                "s": {"a": 0, "k": [w, h]},
+                "r": self.property(n, AnimProperty::CornerRadius, |v| vec![v[0]]),
+            })];
+        }
+        figcraft_doc::geometry::shape_path(n).map(|p| paths(&p)).unwrap_or_default()
+    }
+
+    /// A Lottie property: keyed (`a: 1`) where the layer animates `prop`, else its static value,
+    /// each value through `map`.
+    fn property(&self, n: &Node, prop: AnimProperty, map: impl Fn(Vec<f64>) -> Vec<f64>) -> Value {
+        let value = |v: AnimValue| map(numbers(v));
+        let frame = |ms: f64| ms * self.fps / 1000.0;
+        let ms = |f: f64| f * 1000.0 / self.fps;
+        let mut keys = Vec::new();
+        let clipped = n.motion.clips.iter().any(|c| c.visible && c.kind.properties().contains(&prop));
+        if clipped {
+            // A clip adds to the keyframes: the result, at every frame.
+            for f in 0..=self.op.ceil() as u64 {
+                if let Some(v) = motion::value_at(n, prop, ms(f as f64)) {
+                    keys.push(key(f as f64, value(v), Ease::Linear));
+                }
+            }
+        } else if let Some(t) = n.motion.track(prop).filter(|t| t.visible) {
+            for (i, k) in t.keys.iter().enumerate() {
+                let at = frame(k.time_ms as f64);
+                keys.push(key(at, value(k.value), k.easing));
+                // A spring has no bezier: its segment is sampled at the frames inside it.
+                if let (Some(next), true) = (t.keys.get(i + 1), k.easing.is_spring()) {
+                    let end = frame(next.time_ms as f64);
+                    let mut f = at.floor() + 1.0;
+                    while f < end {
+                        if let Some(v) = t.value_at(ms(f)) {
+                            keys.push(key(f, value(v), Ease::Linear));
+                        }
+                        f += 1.0;
+                    }
+                }
+            }
+        }
+        if keys.len() > 1 {
+            return json!({"a": 1, "k": keys});
+        }
+        let still = keys.pop().map(|k| k["s"].clone()).or_else(|| motion::base_value(n, prop).map(|v| json!(value(v))));
+        match still {
+            Some(Value::Array(v)) if v.len() == 1 => json!({"a": 0, "k": v[0]}),
+            Some(v) => json!({"a": 0, "k": v}),
+            None => json!({"a": 0, "k": 0}),
+        }
+    }
+}
+
+/// One keyframe at frame `t`, easing into the next one by `ease`.
+fn key(t: f64, s: Vec<f64>, ease: Ease) -> Value {
+    let mut k = json!({"t": t, "s": s});
+    match ease.control_points() {
+        Some([x1, y1, x2, y2]) => {
+            k["o"] = json!({"x": [wide(x1)], "y": [wide(y1)]});
+            k["i"] = json!({"x": [wide(x2)], "y": [wide(y2)]});
+        }
+        None if ease == Ease::Hold => k["h"] = json!(1),
+        // A spring's own key leads linearly into its first sample.
+        None => {
+            k["o"] = json!({"x": [0.0], "y": [0.0]});
+            k["i"] = json!({"x": [1.0], "y": [1.0]});
+        }
+    }
+    k
+}
+
+fn numbers(v: AnimValue) -> Vec<f64> {
+    match v {
+        AnimValue::Scalar(s) => vec![s],
+        AnimValue::Vec2(p) => vec![p.x, p.y],
+        AnimValue::Color(c) => vec![wide(c.r), wide(c.g), wide(c.b), wide(c.a)],
+    }
+}
+
+/// `x` as the f64 it was written as (0.42, not 0.41999998…).
+fn wide(x: f32) -> f64 {
+    x.to_string().parse().unwrap_or(x as f64)
+}
+
+/// A path as Lottie path shapes (`sh`), one per subpath: vertices with their in and out tangents
+/// relative to them.
+fn paths(path: &BezPath) -> Vec<Value> {
+    #[derive(Default)]
+    struct Sub {
+        v: Vec<Point>,
+        i: Vec<Vec2>,
+        o: Vec<Vec2>,
+    }
+    fn flush(out: &mut Vec<Value>, mut s: Sub, closed: bool) {
+        if s.v.is_empty() {
+            return;
+        }
+        // A closed subpath that comes back to its start: the last vertex is the first one.
+        if closed && s.v.len() > 1 && s.v.first().zip(s.v.last()).is_some_and(|(a, b)| (*a - *b).hypot() < 1e-9) {
+            s.v.pop();
+            s.o.pop();
+            if let Some(i) = s.i.pop() {
+                s.i[0] = i;
+            }
+        }
+        let pts = |v: &[Point]| v.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>();
+        let vecs = |v: &[Vec2]| v.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>();
+        out.push(json!({"ty": "sh", "ks": {"a": 0, "k": {"c": closed, "v": pts(&s.v), "i": vecs(&s.i), "o": vecs(&s.o)}}}));
+    }
+    fn curve(sub: &mut Sub, c1: Point, c2: Point, p: Point) {
+        if let (Some(last), Some(o)) = (sub.v.last().copied(), sub.o.last_mut()) {
+            *o = c1 - last;
+        }
+        sub.v.push(p);
+        sub.i.push(c2 - p);
+        sub.o.push(Vec2::ZERO);
+    }
+    let mut out = Vec::new();
+    let mut sub = Sub::default();
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                flush(&mut out, std::mem::take(&mut sub), false);
+                sub.v.push(p);
+                sub.i.push(Vec2::ZERO);
+                sub.o.push(Vec2::ZERO);
+            }
+            PathEl::LineTo(p) => {
+                let last = sub.v.last().copied().unwrap_or(p);
+                curve(&mut sub, last, p, p);
+            }
+            PathEl::QuadTo(c, p) => {
+                let last = sub.v.last().copied().unwrap_or(p);
+                curve(&mut sub, last + (c - last) * (2.0 / 3.0), p + (c - p) * (2.0 / 3.0), p);
+            }
+            PathEl::CurveTo(c1, c2, p) => curve(&mut sub, c1, c2, p),
+            PathEl::ClosePath => flush(&mut out, std::mem::take(&mut sub), true),
+        }
+    }
+    flush(&mut out, sub, false);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paths;
+    use figcraft_geom::BezPath;
+
+    #[test]
+    fn a_closed_path_ends_on_its_first_vertex_once() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.curve_to((5.0, 0.0), (10.0, 5.0), (10.0, 10.0));
+        p.line_to((0.0, 10.0));
+        p.line_to((0.0, 0.0));
+        p.close_path();
+        p.move_to((20.0, 20.0));
+        p.line_to((30.0, 20.0));
+        let out = paths(&p);
+        assert_eq!(out.len(), 2, "one shape per subpath");
+        let k = &out[0]["ks"]["k"];
+        assert_eq!((k["c"].as_bool(), k["v"].as_array().map(Vec::len)), (Some(true), Some(3)), "{k}");
+        assert_eq!(k["o"][0], serde_json::json!([5.0, 0.0]), "the curve leaves the first vertex along its first handle");
+        assert_eq!(k["i"][1], serde_json::json!([0.0, -5.0]), "and reaches the second along its second");
+        assert_eq!(out[1]["ks"]["k"]["c"], false, "an open subpath stays open");
+    }
+}
