@@ -668,6 +668,31 @@ fn a_copy_that_lost_an_image_doesnt_come_back_as_its_file() {
     let _ = std::fs::remove_dir_all(&files);
 }
 
+/// A file opened with images left in it (past what is read from one file) isn't whole in its tab,
+/// nor in the tab's copy: the copy comes back with no path, so a save can't cut them from the file.
+#[test]
+fn a_copy_of_a_file_with_images_left_in_it_doesnt_come_back_as_it() {
+    let root = root("left-in-file");
+    let files = self::root("left-in-file-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    Session::new().execute("file.saveAs", &json!({"path": path})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    let mut s = Session::empty();
+    s.execute("file.open", &json!({"path": path})).unwrap();
+    let tab = s.docs.remove(0).with_images_left_in_file(&path, 3);
+    s.docs.push(tab);
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    crashed(&s, &root);
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1);
+    assert!(next.ds().unwrap().is_dirty() && next.ds().unwrap().path.is_none());
+    assert!(next.execute("file.save", &json!({})).is_err(), "saving asks where");
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "the file keeps its images");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
 /// `s` with a second unsaved document holding the same image as the first.
 fn two_documents_sharing_an_image(root: &std::path::Path) -> (Session, String) {
     let mut s = edited();
