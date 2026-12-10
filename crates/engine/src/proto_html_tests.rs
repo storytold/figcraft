@@ -1007,7 +1007,7 @@ fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
     // The script plays the reached entry's transition forward and the left entry's reverse back.
     assert!(
         html.contains("history.replaceState({i,t:m.t,r:m.r},'')")
-            && html.contains("go(back?'back':a.hash,0,a.dataset)")
+            && html.contains("go(back?'back':a.hash,0,a.dataset,")
             && html.contains("n.i<st.i?st.r")
     );
     // While a transition plays, neither screen's hotspots can be clicked or focused; the classes
@@ -1196,6 +1196,37 @@ fn every_link_of_an_interaction_plays_in_order() {
     assert_eq!(r["delay"]["opened"].as_array().unwrap().last(), Some(&json!("https://example.com")), "{r}");
     assert_eq!(r["delay"]["tabs"], json!(["https://example.com"]), "{r}");
     assert_eq!(r["delay"]["shown"], json!([]), "{r}");
+}
+
+#[test]
+fn a_mail_link_and_a_link_to_the_screen_shown_do_not_stop_or_add_to_an_interaction() {
+    let mut s = Session::new();
+    let mut frames = Vec::new();
+    for (x, name) in [(0, "Home"), (200, "One"), (400, "Two")] {
+        frames.push(idv(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 100, "height": 100, "name": name}))));
+    }
+    let (home, one, two) = (frames[0], frames[1], frames[2]);
+    let layer = |s: &mut Session, parent: NodeId, x: i64, name: &str, actions: Value| {
+        let id = idv(&ex(s, "shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20, "parent": parent, "name": name})));
+        ex(s, "proto.interaction.add", json!({"id": id, "actions": actions}));
+    };
+    let mail = json!({"type": "openUrl", "url": "mailto:hi@example.com", "newTab": false});
+    layer(&mut s, home, 0, "Mail", json!([mail, {"type": "navigate", "dest": one}]));
+    // The start screen, opened without a fragment, links to itself first.
+    layer(&mut s, home, 30, "Stay", json!([{"type": "navigate", "dest": home}, {"type": "navigate", "dest": two}]));
+    layer(&mut s, two, 0, "Back", json!([{"type": "back"}]));
+    ex(&mut s, "proto.flow.add", json!({"start": home}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    assert!(!r["warnings"].to_string().contains("open link in the same tab"), "{}", r["warnings"]);
+    let html = html_of(&r);
+    let id = |name: &str| format!("s{}", (0..3).find(|i| screen(&html, *i).contains(&format!("aria-label=\"{name}\""))).unwrap());
+    let (h, o, t) = (id("Home"), id("One"), id("Two"));
+    let scenario = format!("tap('{h}', 'Stay'); step(10, 'stay'); tap('{t}', 'Back'); step(20, 'back'); tap('{h}', 'Mail'); step(30, 'mail');");
+    let Some(r) = play(&html, &scenario) else { return };
+    assert_eq!(r["stay"]["visits"], json!([format!("#{t}")]), "the link to the screen shown adds no entry: {r}");
+    assert_eq!(r["back"]["hash"], "", "Back returns to the start screen at once: {r}");
+    assert_eq!(r["mail"]["order"], json!([format!("#{t}"), "", "here:mailto:hi@example.com", format!("#{o}")]), "{r}");
 }
 
 #[test]

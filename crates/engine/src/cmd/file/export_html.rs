@@ -91,10 +91,13 @@ const NAV_SCRIPT: &str = concat!(
     "tm.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};",
     "const go=(t,nt,m,l)=>{if(t==='back'){if(h)unhover();else if(!history.state)return;else{stop();bi=history.state.i-1;history.back();return 3}}",
     "else if(t[0]==='#'){if(m.g&&last[m.g])t='#'+last[m.g];if(h&&t==='#'+under().id)unhover();",
-    "else if(t!==location.hash){const i=(history.state||{i:0}).i+1;inside=[];location.hash=t;history.replaceState({i,t:m.t,r:m.r},'');seen(document.querySelector(t));arm()}else return}",
+    // In an interaction with several links (`l`), a link to the screen shown does nothing, as in
+    // the player, also on the start screen opened without a fragment.
+    "else if(t!==(l?'#'+under().id:location.hash)){const i=(history.state||{i:0}).i+1;inside=[];location.hash=t;history.replaceState({i,t:m.t,r:m.r},'');seen(document.querySelector(t));arm()}else return}",
     // Without a click a browser may block the new tab as a pop-up: then the link opens here, or
-    // with `l` (the interaction goes on after this link) shows to click.
-    "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else if(nt&&l)tab(t);else{location.href=t;return 2}}return 1};",
+    // with `l` (the interaction goes on after this link) shows to click. A mail link hands off to
+    // the mail app and leaves the page where it is.
+    "else{const w=nt&&open(t,'_blank');if(w)w.opener=null;else if(nt&&l)tab(t);else{location.href=t;if(!/^\\s*mailto:/i.test(t))return 2}}return 1};",
     // An interaction's links after its first (`data-more` and so on) play in order: after a Back
     // once it has shown its screen (`rest`), and none after the page is left (`go` answers 2).
     "const run=(s,did)=>{for(let i=0;i<s.length;i++){const d=s[i];q=!!d.q;const k=go(d.to,d.blank,d,1);if(k!==3)q=0;",
@@ -108,7 +111,9 @@ const NAV_SCRIPT: &str = concat!(
     // is the only `javascript:` link.
     "document.addEventListener('click',e=>{const a=e.target.closest('a');if(lt&&e.isTrusted!==false&&!(a&&lt.contains(a))){lt.hidden=true;lt.replaceChildren();lt=null}if(!a)return;rest=null;",
     "if(a.target){const s='after'in a.dataset?[]:more(a,'');if(s.length){e.preventDefault();const w=open(a.href,'_blank');if(w)w.opener=null;else tab(a.href);run(s,1)}return}",
-    "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();then(a,'',go(back?'back':a.hash,0,a.dataset))}});",
+    "const back=a.href.startsWith('javascript:');if(back||a.matches('[href^=\"#s\"]')){e.preventDefault();then(a,'',go(back?'back':a.hash,0,a.dataset,more(a,'').length))}",
+    // A mail link in the same tab with links after it (no other same-tab link has any).
+    "else if(more(a,'').length){e.preventDefault();then(a,'',go(a.href,0,a.dataset,1))}});",
     "const unhover=left=>{if(h){const a=h.a;h.s.classList.remove('hov');b.classList.remove('h');h=null;inside=[];",
     "return left&&act(a,'leave')}};",
     // A hotspot counts only where it shows: inside the box its screen scrolls in, if it has one.
@@ -506,9 +511,11 @@ fn links_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_o
 }
 
 /// The links of one interaction, played in order up to an open link in the same tab: the page
-/// leaves the prototype there, so what comes after it can't play.
+/// leaves the prototype there, so what comes after it can't play. A mail link only opens the mail
+/// app, so what follows it plays.
 fn in_order(mut steps: Vec<Link>, left_out: &mut BTreeSet<String>) -> Vec<Link> {
-    if let Some(i) = steps.iter().position(|l| matches!(l, Link::Url { new_tab: false, .. }))
+    let leaves = |l: &Link| matches!(l, Link::Url { url, new_tab: false } if !url.trim().to_ascii_lowercase().starts_with("mailto:"));
+    if let Some(i) = steps.iter().position(leaves)
         && i + 1 < steps.len()
     {
         left_out.insert("links after an open link in the same tab (the prototype's page is left)".into());
