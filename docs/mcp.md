@@ -5,6 +5,88 @@ design with it: create and edit layers, run any menu command, inspect the result
 it as a PNG. It speaks newline-delimited JSON-RPC 2.0 over stdio (MCP protocol `2025-06-18`;
 `2025-03-26` and `2024-11-05` clients are accepted too).
 
+## Set up
+
+Build the CLI with `cargo build --release -p figcraft-cli` (the binary is
+`target/release/figcraft-cli`, `figcraft-cli.exe` on Windows), then register it with your agent tool
+as a stdio MCP server by its absolute path (the build does not put it on `PATH`). There are two
+setups: the agent works in the open FigCraft window, where you watch it, or in a session of its own
+without a window.
+
+### In the open FigCraft window
+
+1. In FigCraft, open **Preferences › AI agents…** and tick **Let AI agents use this window** (off
+   by default; **Allow Agent Control** stays on). With the Craft suite's `AI-MCP` flag on, that
+   page has no such checkbox: turn on the ArtCraft Launcher's *Settings › AI agents* switch for
+   FigCraft instead (see below). FigCraft starts listening at once, no restart: on
+   a free loopback port (or the **Control Port** you set), with a token kept in an owner-only file
+   in its settings folder, and it publishes where in `agent-connection.json` there. Unticking it,
+   or turning Allow Agent Control off, stops it and removes the file. Only you can tick it: an
+   agent's request can't change these settings, over any channel.
+2. Register `figcraft-cli mcp` with both automation roots and no `--headless`. Like every agent
+   entry point it refuses to start without them. Every call carries them, and the window runs it
+   only while the folders it confines that call to lie inside them, checked with the very folders
+   the call then runs under: the agent folders (Preferences › AI agents…; `Documents/ArtCraft/Agents/FigCraft` unless you picked your
+   own), or the roots FigCraft was started with. Otherwise the call says so and nothing reaches the
+   window. Giving the agent folder itself as both roots is enough. It picks its route when it
+   starts: if agents were still off then, it runs headless in those folders, so restart the MCP
+   server, or the agent tool, after turning agents on:
+
+```sh
+/path/to/target/release/figcraft-cli mcp --automation-read-root /path/to/Documents/ArtCraft/Agents/FigCraft --automation-write-root /path/to/Documents/ArtCraft/Agents/FigCraft
+```
+
+```json
+{"mcpServers": {"figcraft": {"command": "/path/to/target/release/figcraft-cli",
+  "args": ["mcp", "--automation-read-root", "/path/to/Documents/ArtCraft/Agents/FigCraft", "--automation-write-root", "/path/to/Documents/ArtCraft/Agents/FigCraft"]}}}
+```
+
+Before every call the CLI reads `agent-connection.json` and signs in with the challenge handshake
+(the window proves it holds the token first, and the token never crosses the wire), so the client's
+configuration holds no port and no token, and FigCraft may start, quit or restart while the client
+stays connected. What agents ask the window to read or write is confined to the agent folder,
+`Documents/ArtCraft/Agents/FigCraft` (made when missing), or to the folders set on the AI agents
+page (shown with the `AI-MCP` flag; once set, they apply without it too), unless the app was started
+with automation roots of its own, which apply instead; agents can't change these settings
+(`pref.agents` refuses every request from an agent or the control channel), and the
+`agent_folders` tool tells an agent where it may work. A call that finds FigCraft closed follows
+*When FigCraft is closed* (on the same page with the `AI-MCP` flag; start it by default): `launch`
+starts it and waits for it, `headless` serves a session without a window instead (in the agent
+folders, or the automation roots given to `mcp`), and `error` answers with an error that asks to
+open FigCraft. `--when-closed launch|headless|error` overrides the saved setting. The channel takes requests of
+up to 1 MiB and answers with up to 8 MiB: put large images in a file in the agent folder and open it
+rather than sending them inline. A Nightly never listens, and neither does a window started with
+`--control` (that channel stays the script's, see below).
+
+This is the same agent link every Craft app has (craft-libs `craft_automation::agents::AgentLink`).
+With the Craft suite's `AI-MCP` flag on, the ArtCraft Launcher's *Settings › AI agents › Let AI agents
+use Craft apps* decides instead of the checkbox, and the page adds the folders agents may open
+from and save to, *When FigCraft is closed*, and *Servers agents can reach* (none by default: each
+entry is a `ws://` or `wss://` address with no query or key that agents may join and publish to, as
+`--automation-allow-server` allows below).
+
+The older way still works for now: start FigCraft with `figcraft --control 7979` and register
+`figcraft-cli mcp --attach 7979` (deprecated, see the table below).
+
+### Without a window (headless)
+
+```sh
+/path/to/target/release/figcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
+```
+
+A generic MCP client configuration:
+
+```json
+{"mcpServers": {"figcraft": {"command": "/path/to/target/release/figcraft-cli",
+  "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
+```
+
+The server runs its own engine session with one untitled document, no window. Both roots are
+required and must be existing folders: every file a call reads must lie inside a read root or a
+write root, and every file it writes inside a write root; anything else is refused. FigCraft's own
+folders, which no call names (such as the icons folder), are not confined (see
+[Confining file access](#confining-file-access)). `--headless` keeps every call in that session.
+
 Incoming lines are limited to **32 MiB before the newline**, including whitespace. The limit is
 enforced while reading: an oversized or unterminated frame stops at the first excess byte, returns
 JSON-RPC error `-32600` (`message too large`, null id), and closes the stdio session without reading
@@ -14,36 +96,9 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 
 | Command | Backend |
 |---|---|
-| `figcraft-cli mcp` | **The open app, through the ArtCraft Launcher**: while the launcher's *Settings › AI agents › Let AI agents use Craft apps* names FigCraft, each call goes to the open FigCraft window; while FigCraft is closed, *When FigCraft is closed* in Preferences decides (start it, headless, or an error). Without the switch: headless. |
-| `figcraft-cli mcp --when-closed launch\|headless\|error` | The same, with this choice instead of the one in Preferences while FigCraft is closed. |
+| `figcraft-cli mcp` (both roots) | **The open app**: chosen when the server starts. If agents may use FigCraft then (Preferences › AI agents, or the ArtCraft Launcher's switch with the `AI-MCP` flag, see [Set up](#in-the-open-figcraft-window)), each call goes to the open FigCraft window while they still may, which runs it only while its agent folders lie inside the roots (otherwise the call fails and says why, with no fallback to headless); while it is closed, the saved *When FigCraft is closed* setting decides (start it by default), or `--when-closed launch\|headless\|error` instead. Otherwise the server is headless in the roots for its whole run: restart it after turning agents on. |
 | `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
 | `figcraft-cli mcp --attach <port>` | **Attached** (deprecated, goes in a future release; it prints a line saying so): drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
-
-**Through the ArtCraft Launcher.** The launcher's switch is the one place a person lets agents use
-the Craft apps; FigCraft has no agents switch of its own, and only the launcher writes MCP client
-configurations (its one `ArtCraft` entry reaches every app). While the switch names FigCraft (with
-the suite's `AI-MCP` flag on), the app serves an agents channel on loopback (any free port, or the
-Control Port set in Preferences) with a token kept in an owner-only file in its settings folder, and
-publishes `agent-connection.json` there; `figcraft-cli mcp` reads that file before every call and
-signs in with the challenge handshake (the window proves it holds the token first, and the token
-never crosses the wire), so the client's configuration holds no port and no token, and the app may
-start, quit or restart while the client stays connected. Turning the switch off stops the channel,
-cancels requests still waiting for the window and removes the file, with no restart; a port that is
-taken is tried again every few seconds. A Nightly never listens, and neither does a window started
-with `--control` (that channel is for scripts). The link, the handshake and the connection file are
-the suite's (craft-libs `craft_automation::agents::AgentLink`), the same in every Craft app. The agents
-channel takes requests of up to 1 MiB and answers with up to 8 MiB: put large images in a file in the
-agent folder and open it rather than sending them inline.
-
-What agents ask the window to read or write is confined to the agent folders: the folders set in
-*Preferences › AI agents* (shown with the launcher's switch, as every Craft app shows it), or
-`Documents/ArtCraft/Agents/FigCraft` (made when missing) for an empty one, unless the app was started
-with automation roots of its own, which apply instead. Agents can't change these settings
-(`pref.agents` refuses a request confined to automation roots). A call that finds no window follows
-*When FigCraft is closed*: start FigCraft and wait for it (the default), a session without a window,
-or an error that asks to open FigCraft. A session without a window uses the automation roots given
-to the command, or else the agent folders. Without the switch, plain `mcp` runs headless and needs
-both roots, as before. The `agent_folders` tool tells an agent which folders it may use.
 
 `--attach` (deprecated) also takes `host:port`. The control channel only listens on 127.0.0.1, and every
 connection shows the app's per-launch token first: `--attach` reads it from the token file the app
@@ -57,7 +112,17 @@ Comments), joins the people row at the top of the right panel, and the canvas ou
 its last edit changed, or that it last selected, with its name. Both go 8 seconds after its last
 command, and only the file it works in shows them. This is display only: no undo step, nothing
 saved, nothing sent to a live session's other people, and nothing changes in what the agent may
-do.
+do. The avatar's menu offers **Follow agent** (`agent.follow {on?}`, `on` omitted toggles; it
+answers `{following, agent?}`): the view goes to the page of the layers the agent works on and
+fits them when they aren't all in view, after each of its commands, while a frame around the
+canvas says so; when the agent goes to another page itself, the view stays there with it, and
+starting to follow with none of its layers to show goes to the page it last worked on. The view
+follows one at a time: following the agent stops following a person in a live session
+(`collab.follow`), and following a person, or their spotlight, stops following the agent.
+**Stop following**, Escape, moving the view yourself or putting another tab in front stops it
+(a request that only names another file's `document` doesn't), and it ends when the avatar goes
+or another agent starts working in the file; with no agent at work in the open file
+`agent.follow` is refused.
 
 An attached agent's copies stay inside FigCraft: `edit.copy` and `edit.cut` fill the app's own
 clipboard, which the agent's `edit.paste` uses, but never the system clipboard, so nothing the
@@ -86,19 +151,34 @@ which can't report a minimised window, about half a second). Only a capture
 of the window itself (`screenshot` with `window`) needs it on screen: it is then an error at once;
 `screenshot` without `window` renders the document instead.
 
+### A file open in a window and in a headless session
+
+A headless session (`--headless`, or a call made with no window) edits its own copy of the file in
+memory: the window sees nothing until the agent calls `save_file`. The open window notices that save
+by itself and reloads the tab in place (`file.refresh`, see [Control protocol](control-protocol.md)),
+keeping the tab, its view and the selection that still exists. Close and reopen are not needed. A
+tab with unsaved changes of its own is not reloaded: the app says once for each such save that the
+file changed on disk, and *Revert to saved* loads the agent's version (or *Save as* keeps both). A save still being
+written, or one the app can't read, leaves the tab as it was and is tried again later. Through the
+ArtCraft Launcher, with the window open, the agent edits the window's own document and every change
+shows at once, with no save needed.
+
 ### Confining file access
 
-The roots below belong to the **headless** side: the session `figcraft-cli mcp` runs itself, with
-no window. A server attached with `--attach` runs the commands inside the app instead, so the app
-confines them — from the flags it was started with, not from anything passed to the CLI.
+The roots below confine the session `figcraft-cli mcp` runs itself, with no window. On the open
+window's route the window confines each call to its agent folders (or the roots it was started
+with); every call carries the roots and the window runs it only while those folders lie inside
+them, checked with the folders the call then runs under. A server attached with `--attach` runs the commands inside
+the app instead, so the app confines them — from the flags it was started with, not from anything
+passed to the CLI.
 
 ```sh
-figcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
+figcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 ```json
 {"mcpServers": {"figcraft": {"command": "/path/to/figcraft-cli",
-  "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
+  "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
 ```
 
 The two flags (the other Craft apps take the same ones) keep an agent to the folders you give it.
@@ -109,11 +189,10 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   and correct, for example `automation path rejected: /etc/x.png is outside the folders that may be
   written: /work/project/out`. Nothing is written and the server keeps serving.
 - Read and write authority are separate. With only `--automation-read-root` nothing can be written
-  to disk (`export` and the export commands without a `path` still return the bytes). Without the
-  ArtCraft Launcher's switch, or with `--headless`, headless MCP refuses to start unless both
-  `--automation-read-root` and `--automation-write-root` are supplied; with the switch on, a session
-  given no roots uses the agent folder.
-  Attached MCP takes neither flag; the attached app's roots govern its file access.
+  to disk (`export` and the export commands without a `path` still return the bytes). `mcp`
+  refuses to start unless both `--automation-read-root` and `--automation-write-root` are supplied,
+  headless or for the open window. Attached MCP takes neither flag; the attached app's roots govern
+  its file access.
 - The roots must be existing folders: a missing one, or a file, stops the server at startup.
   `initialize`'s `instructions` name the folders, so the agent knows where it may work.
 - **What is covered:** everything a call does, because the engine reaches the file system through
@@ -121,7 +200,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   anywhere else in the engine, so a command added later is covered too. That is `open_file` (and the
   `variables` file it may name), `save_file`, `export {path}`, and through `run_command` / `batch`
   every command that names a file: `file.open`, `file.openRecent` (recent files outside the roots
-  are never listed, opened, removed or named: `index` counts the files listed), `file.import`,
+  are never listed, opened, removed or named: `index` counts the files listed), `file.reopenClosed`
+  (closed files outside the roots are passed over, never opened or named), `file.import`,
   `file.placeImage`, `image.place`, `file.save`, `file.saveAs`, `file.revert`, `file.recover`,
   `file.export`, `file.exportSvg`, `file.exportLayers` (and the folders it makes), `file.exportFramesPdf`, `file.exportPrototypeHtml`, the images and variables JSON read next to an imported REST API
   file, `library.add` and the library files open documents link to, `variable.import` /
@@ -170,7 +250,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   its read roots: `open_file`, then `collab.publish {server: "wss://figcraft.example.com/?key=…"}`,
   and `collab.peers` has the new file's edit and view links once the upload is done.
 
-  It also lets an agent join a file that was published once from the desktop app. Give headless MCP
+  It also lets an agent join a file that was published once from the desktop app, or on the
+  server's machine with `figcraft-server files add design.figcraft` ([server.md](server.md)). Give headless MCP
   the file's **edit link**, then call `collab.join` with it. The server-hosted document is the shared
   source of truth: the agent's edits sync to the server and other clients in the live session, and
   the server keeps confirmed edits after everyone disconnects. A later headless MCP process can
@@ -181,7 +262,7 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   For example:
 
   ```sh
-  figcraft-cli mcp --automation-read-root /work/designs --automation-write-root /work/designs \
+  figcraft-cli mcp --headless --automation-read-root /work/designs --automation-write-root /work/designs \
     --automation-allow-server wss://figcraft.example.com/
   ```
 
@@ -195,7 +276,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   reach that server, with the same matching rules. The app refuses to start when an allowed server
   isn't a `ws://` or `wss://` address without a query, or when it is given without a root.
 - Not confined: the app's own folders, which no tool names (preferences, Data Recovery copies,
-  plugins installed from a plugin directory, the system fonts).
+  plugins installed from a plugin directory, the system fonts, and the icons folder: `icons.search`
+  lists its icon names and `icons.insert` reads an icon's SVG from it, also in a headless session).
 - `--attach` with either flag is a usage error: the app runs the commands, so only the app can
   confine them. Start it with the same flags, `figcraft --control 7979 --automation-read-root DIR
   --automation-write-root DIR` (see [Control protocol](control-protocol.md#confining-file-access)),
@@ -210,8 +292,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
 The headless server lays text out with the same fonts as the app: the fonts built into FigCraft
 plus the installed system fonts, indexed once, the first time text is laid out (a session that
 never touches text never pays for it). So text sizes, auto layout and exports match what users see
-in the app. For renders that come out the same on every machine (CI), start it with
-`figcraft-cli mcp --no-system-fonts` or set `FIGCRAFT_NO_SYSTEM_FONTS=1`: text then uses only the
+in the app. For renders that come out the same on every machine (CI), add `--no-system-fonts`
+(`figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
+--no-system-fonts`) or set `FIGCRAFT_NO_SYSTEM_FONTS=1`: text then uses only the
 built-in fonts. Attached, the app's own fonts apply. The browser build has no system fonts.
 
 ## Configure a client
@@ -225,10 +308,11 @@ The Linux AppImage bundles the CLI: `FigCraft.AppImage cli <args>` runs `figcraf
 ### Claude Code
 
 ```sh
-# headless (or, with the ArtCraft Launcher's agents switch on, the open app)
-claude mcp add figcraft -- /path/to/figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
-# drive the running app (start it with: figcraft --control 7979); deprecated: plain `mcp` with the
-# launcher's switch on finds the open window
+# the open FigCraft window (turn on agents in Preferences › AI agents… first)
+claude mcp add figcraft-window -- /path/to/figcraft-cli mcp --automation-read-root AGENT_FOLDER --automation-write-root AGENT_FOLDER
+# headless, confined to two folders
+claude mcp add figcraft -- /path/to/figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
+# drive the running app (start it with: figcraft --control 7979); deprecated
 claude mcp add figcraft-app -- /path/to/figcraft-cli mcp --attach 7979
 ```
 
@@ -237,7 +321,7 @@ Or in a project's `.mcp.json`:
 ```json
 {
   "mcpServers": {
-    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] }
+    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] }
   }
 }
 ```
@@ -249,17 +333,18 @@ Or in a project's `.mcp.json`:
 ```json
 {
   "mcpServers": {
-    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] },
+    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] },
     "figcraft-app": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--attach", "7979"] }
   }
 }
 ```
 
 On Windows, write the paths with doubled backslashes (`"C:\\Users\\me\\FigCraft\\figcraft-cli.exe"`)
-or forward slashes. A configuration from before 0.19 that passes only `["mcp"]` now stops at start
-(Claude Desktop says it failed to connect, and its log for the server reads `headless mcp requires
-both --automation-read-root and --automation-write-root`): add both roots, as above, or turn on the
-ArtCraft Launcher's agents switch for FigCraft.
+or forward slashes. A configuration that passes only `["mcp"]` stops at start (Claude Desktop says
+it failed to connect, and its log for the server reads `mcp requires both --automation-read-root
+and --automation-write-root`). Add both roots: around FigCraft's agent folder for the open window
+([Set up](#in-the-open-figcraft-window)), or with `--headless` for a session without a window
+whatever FigCraft's settings say, as above.
 
 ## Conventions agents must know
 
@@ -368,9 +453,10 @@ ArtCraft Launcher's agents switch for FigCraft.
   channel take them too. Effects passed through the MCP tools may use hex `color` strings as well.
 - **Blend modes**: `blend` on a layer (`node.set`) or a paint (`fill.set` / `stroke.set`) is a
   menu label or CSS keyword (`"Normal"`, `"pass through"`, `"multiply"`, `"plusDarker"`, ...;
-  `normal` is Normal). Groups and frames start as pass-through: their children blend with what is
-  behind them, through clipping too (SVG exports put a clipping frame's clip on what it holds, since
-  a clipped group would isolate it); Normal blends the children among themselves first (SVG
+  `normal` is Normal). Every layer starts as pass-through: a shape's or text's blended paints blend
+  with what is behind the layer, and a group's or frame's children with what is behind it, through
+  clipping too (SVG exports put a clipping frame's clip on what it holds, since a clipped group
+  would isolate it); Normal blends the paints and children among themselves first (SVG
   `isolation:isolate`, a PDF isolated group). Plus darker is exact in renders and pixel exports;
   PDF has no such mode (multiply) and SVG writes the CSS `plus-darker` keyword. Inspecting a layer
   reports a paint's `blend` when it isn't normal.
@@ -387,7 +473,7 @@ ArtCraft Launcher's agents switch for FigCraft.
   `sRGB` / `gAMA` / `cHRM` chunks, else sRGB (also for CMYK or damaged profiles); `image.place` reports
   the profile's name as `imageProfile` (`null`: none usable, taken as sRGB). PNG exports are tagged (`sRGB` chunk, or a Display P3 ICC profile plus
   `cICP`), JPG embeds the ICC profile for sRGB and for Display P3, WebP embeds it for Display P3 only (sRGB WebP is untagged), and SVG and RGB PDF export Display P3 files
-  converted to sRGB (out-of-gamut colours clip). PDF with `cmyk` converts them to sRGB the same way and then to DeviceCMYK. The app's canvas shows sRGB (P3 colours outside sRGB clip on screen):
+  converted to sRGB (out-of-gamut colours clip). PDF with `cmyk` converts them to sRGB the same way and then to DeviceCMYK (with `outputIntent`, tagged by FigCraft's CMYK profile of that conversion). The app's canvas shows sRGB (P3 colours outside sRGB clip on screen):
   `view.proofSrgb {on?}` (View ▸ Soft-proof sRGB) stripes those pixels so `screenshot {window:
   true}` shows where they are (after the next canvas render), and the colour picker says Outside
   sRGB for such a colour.
@@ -397,7 +483,10 @@ ArtCraft Launcher's agents switch for FigCraft.
   `fade`, `reset`) or one saved in the file, with any `filters` values on top.
   `image.replace {ids?, target?: fill|stroke, index?, data | path}` puts another image in a paint
   (by default each layer's top image paint), keeping its fill mode, crop, position and adjustments;
-  a paint at `index` that isn't an image becomes one, filling the layer.
+  a paint at `index` that isn't an image becomes one, filling the layer. In place of `ids`, pass
+  `style` (a colour style's id or name, with `index?`) to put it in the style's paint, or `slots`
+  (`[{id, fills, index, range: [start, end] | null}]`, the paint slots `selection.colors` lists, a
+  text range's fill among them) to put it in each slot's paint.
   `image.data {image | ids?, target?, index?}` reads an image the file holds, by its key (a paint's
   `image`) or a layer's paint, as `{image, format, width, height, bytes, data}`: `data` is base64 of
   the original file, never re-encoded. Plugins with read access may call it.
@@ -413,6 +502,21 @@ ArtCraft Launcher's agents switch for FigCraft.
   blend along an edge) go to the nearest one kept. `detail` traces more pixels, keeps smaller
   specks and holds outlines closer to them. The layer is replaced, or hidden under the result with
   `keepOriginal`; one undo step. Returns `{ids}` (the groups), which become the selection.
+  `image.editInPhotoCraft {ids? (one layer), index?, path?}` (Edit in PhotoCraft) writes the
+  layer's top image fill (or fill `index`) as its original file to `path` (default a new file in
+  a `FigCraft image edits` folder only this user can reach: the temporary folder, or on Linux and the BSDs the runtime folder (`XDG_RUNTIME_DIR`) or `~/.cache`, which the write root must allow) and links the file to that fill;
+  it returns `{path, image, format}`. Linking the same fill again reopens its file. The desktop app opens the file in PhotoCraft; over MCP the
+  agent edits the file itself. `image.syncEdits` then puts every linked file saved since into its
+  fill, one undo step, keeping the fill's mode, crop and adjustments, and returns
+  `{updated: [{id, path}], errors}`. A missing file keeps its link until it is saved again; a
+  removed fill unlinks its file; fills have no identity, so when another fill of the layer shows the
+  image and the layer's fills changed since, no fill is guessed: the save waits until its fill can be
+  told apart again (an undo that brings the fills back puts it in) or is linked again. Linking without a
+  different `path` reopens the file when it is the layer's only link of that image that lost its
+  fill; with several, none is guessed: the fill gets a new file and the waiting saves stay in theirs.
+  A different `path` links the fill to that file instead, and the waiting save is no longer taken
+  in. A file holding a save not taken in yet is never written over: such a `path` is refused. A file written by a batch that fails is not
+  taken in as a save. A file that can't be decoded yet is read again at its next save. The desktop app runs it when it notices the save.
 - Text props (`fontFamily`, `fontStyle`, `fontSize`, `lineHeight`, `letterSpacing`, `textDecoration`,
   `textCase`, `textFills`, `fontVariations`…) apply to the whole layer, or to chars `start`..`end`
   when given (`text.style {id, start, end, …}` does the same). Styled ranges come back as
@@ -420,8 +524,36 @@ ArtCraft Launcher's agents switch for FigCraft.
   user units, e.g. `{"wght": 550, "wdth": 85}` (`null` = back to what the style name implies);
   `text.setVariations {variations, replace?}` merges instead. `text.fonts {family, style?, axes: true}`
   lists a font's axes and named instances (named instances are also valid `fontStyle` values).
+  `text.calculate {ids?}` replaces each text layer whose text is an expression (`12 * 4 + 3`,
+  `spacing * 2` with variables read in the layer's modes, `"Total: " + 3 * 5`) with its value, one
+  undo step; it returns `{calculated: [{id, text}], skipped: [{id, reason}]}` and is refused when
+  none of the text is an expression.
   `text.missingFonts` lists the families the document names that aren't installed
-  (`{families: [{family, layers, source}]}`); their text draws in a fallback font. On the desktop,
+  (`{families: [{family, layers, source, shownIn}]}`); their text draws in a fallback font, the
+  families `shownIn` names in the styles the text is set in (a close stand-in such as Inter for
+  SF Pro, else the default face's; usually one).
+  `font.replace {"from": {"family": "Helvetica Neue"}, "to": {"family": "Inter"}}` sets every text
+  layer (instance layers included), styled range and text style in `from` in the installed family
+  `to`, in one undo step (`edit.undo` takes it all back); auto-sizing text then fits the new font.
+  `from` and `to` also take a family name on its own. Each keeps its style name when `to` has it,
+  else takes the style of `to` with the same slant and nearest weight; `to.style` sets one for all,
+  and `from.style` replaces only that style. Font family variables holding `from` hold `to` instead
+  (an inherited mode changes in the variable it inherits from), so bound layers follow and keep
+  their bindings; a style or weight variable keeps setting the style, and those whose style `to`
+  lacks are listed under `styleFromVariable`. Read-only library copies (library components' layers,
+  library styles and variables) keep `from` and are listed under `kept` with the reason. It is
+  refused when `to` isn't installed or lacks `to.style`, or when nothing that can change uses `from`
+  (`{family, layers, styles, variables, kept?, styleFromVariable?}`).
+  `text.usedFonts` lists each family and style the text is set in (a layer or text style
+  bound to font family, style or weight variables in each of their modes), with what the file recorded
+  about it, as the file was when it was opened (`recorded: {postscript, version, source}`), the face here (`here`,
+  null when this computer lacks that style) and how they compare (`match`: `exact` when every
+  field the file recorded is the same here, `otherVersion` when one differs or can't be read here, `installed` when the file recorded nothing to compare, or `missing`). Saving
+  writes a new record to the file for every font the text uses (the open document keeps the one
+  it was opened with); a font this computer lacks keeps what the file had (#1025). `complete` is
+  false when a layer or text style's font variables have more than 4,096 mode combinations: only
+  that many are tried, so the list may be short; saving then keeps the file's other records and
+  its result carries a `warnings` entry saying the font record may be incomplete. On the desktop,
   `font.download {family}` installs a family whose `source` isn't null (Google Fonts, Noto) from
   the font store, in the background: pinned, checksum-verified files into the Craft apps' shared
   font folder. It works only while the user has allowed downloading fonts, which only the user can
@@ -456,6 +588,15 @@ ArtCraft Launcher's agents switch for FigCraft.
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
   24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
   `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`.
+  `icons.sketch {strokes, query?, library?, variant?, limit?}` finds icons by drawing: `strokes` is
+  a list of strokes, each a list of points `[x, y]` or `{x, y}` (any units, y down, at most 20000
+  points), and the answer is the icons ranked by how like the drawing their shape is
+  (`{icons: [{library, variant, name, score}], total}`, `score` from 0 to 1, default limit 50).
+  Where and how big the drawing is doesn't matter; it is compared on a 32 × 32 grid with each
+  icon's outline, so a drawn outline also finds a filled icon. It matches shape only: a rotated or
+  mirrored drawing doesn't find the upright icon, and stroke order and direction are ignored. An
+  empty drawing or a single dot is refused. The first sketch search of a library's variant renders
+  each of its icons once (a second or so); later ones reuse that.
 - **Wrap style** (`auto`, `balance`, `pretty`) works at three levels: `wrapStyle` on `node.set`
   sets the layer (every paragraph); with `start`/`end` it sets the paragraphs those chars touch,
   and a paragraph's own style beats the layer's. `text.wrapStyle` sets the selected paragraphs while
@@ -503,6 +644,21 @@ ArtCraft Launcher's agents switch for FigCraft.
   props; use `variable.bind` for other fields. `style.move {styles, before?, folder?}`
   reorders (and with `folder`, renames into it), `style.duplicate {style}` adds "<name> copy" right
   below, `style.renameFolder {folder, name}`.
+- **Animation styles** save a Motion clip's kind, duration, delay and easing (springs with their
+  mass) under a name: `style.create {type: "animation", name, from, clip?}` makes one from a
+  layer's clip (its first without `clip`) and links that clip, or takes a `value` such as
+  `{"kind": "Scale", "duration_ms": 400, "delay_ms": 0, "easing": "EaseOut"}`.
+  `style.apply {style, ids?, clip?}` puts it on that clip or on every clip of the layers,
+  `motion.clip {style}` starts a clip from it, and `motion.clipUpdate {node, id, style}` links an
+  existing clip (`style: null` unlinks and keeps the values). A clip that changes kind this way
+  starts from the new kind's own direction and amount. Linked clips (`style` on the clip) follow
+  `style.update`; editing a linked clip's kind, timing or easing unlinks it, and
+  `style.detach {which: "animation", clip?}` unlinks without changing it. Libraries publish
+  animation styles like other styles: `library.applyStyle {library, style, ids?, clip?}` copies
+  one in, and accepting the library's updates moves the clips using it. A `.fig` file has no
+  animation styles: saving to one leaves them out and says so. In the app, the clip window's
+  Style menu lists this file's and the enabled libraries' animation styles, each playing on a
+  small sample, and picks one through the same commands.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -514,11 +670,14 @@ ArtCraft Launcher's agents switch for FigCraft.
   (index 0 is the default mode, which layers on Auto follow). `variable.move {variables, before?}`
   reorders variables within their collection (the order the Variables window and the pickers list),
   `variable.sort {collection, group?, descending?}` sorts them by name, numbers by value (50 before
-  100). `variable.update {codeSyntax: {WEB?,
+  100), `variable.sortCollections {descending?}` sorts the file's collections the same way (their
+  variables keep their order, and copies of library collections their places), and
+  `variable.moveCollection {collection, before?}` puts one of them before another (by default last; copies of library collections keep their places). `variable.update {codeSyntax: {WEB?,
   iOS?, ANDROID?}}` sets code names (`""` clears); generated CSS uses the Web one, SwiftUI the iOS one and
   Compose the Android one (a variable without one keeps its value there).
 - **Live previews**: `text.preview {command, params}` shows what `style.apply`,
-  `library.applyStyle`, `text.setVariations` or `text.style` would do on the canvas without an undo
+  `library.applyStyle`, `selection.applyColorStyle`, `variable.bind`, `library.bindVariable`,
+  `selection.bindColorVariable`, `text.setVariations` or `text.style` (among others) would do on the canvas without an undo
   step (in place of an earlier preview); `text.endPreview` puts the document back. Any other command
   ends the preview first, so running the command for real commits it as one undo step.
 - Every mutation is one undo step (`batch` makes several one step). A failing command leaves the
@@ -542,12 +701,12 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | Tool | What it does |
 |---|---|
 | `list_commands {filter?, brief?}` | Every command: id, label, menu, shortcut, undoable, params doc. `brief: true` leaves the params docs out (a fraction of the size, for scanning all commands) and matches `filter` against the id, label and menu only; one command's params come from `figcraft://command/{id}` (#2534). |
-| `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
+| `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, Android layout XML (`android`), ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
 | `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
-| `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
-| `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
-| `create_node {type, x, y, width, height, parent, index, name, text, path, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
-| `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
+| `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
+| `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
+| `create_node {type, x, y, width, height, parent, index, name, text, path, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
+| `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
@@ -556,16 +715,16 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `component_mappings {ids?, unmapped?, root?}` | Which code component each design component is: `import`, `name`, `source` (and `sourceFound` under `root`, default the server's folder), a ready `snippet`, `properties` with variants, and `values` that need translating. |
 | `sync_mappings {direction, path?}` | Apply a code repository's `figcraft.connect.json` to the open design (`import`) or write the design's mappings to it (`export`); `path` defaults to that file in the server's folder. |
 | `select {ids}` | Replace the selection (`[]` deselects). |
-| `export {ids, format, scale \| size, path?, bleed?, cropMarks?, bleedMarks?, cmyk?, contentsOnly?, includeBoundingBox?, svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, vdCompat?, colorProfile?, quality?}` | png, jpg, svg, webp, pdf, xml (an Android Vector Drawable: `svgIdAttribute` writes `android:name`, `vdCompat` is `bestEffort` (default: approximated with a warning), `exact` (left out with a warning) or `ignore` (no warnings: overlapping layer opacity dropped, even-odd fills kept as `fillType="evenOdd"`, diamond gradients left out), and the result lists `warnings` for what was changed or left out), or `fig`: the whole file as `.fig`, experimental (see Exporting `.fig` files below); `size` is `2x`, `512w` or `512h`; `quality` is the JPG quality, 1 to 100 (default 90). The image covers what the layers paint (shadows towards their offset, strokes, unclipped children, a mask group's mask; hidden layers take no room; a slice is its area with everything under it, or only the frame or group it sits in while `contentsOnly` is on); `contentsOnly: false` also draws every other layer showing in that area, `includeBoundingBox` exports the layers' own boxes; SVG: `svgOutlineText: false` keeps `<text>`, `svgIdAttribute` writes unique ids from layer names, `svgSimplifyStroke: false` writes every stroke as an outline; png, jpg and webp: `colorProfile` is `sameAsFile` (default: the document's profile), `srgb` or `displayP3`, the pixels converted (out-of-gamut colors clip) and the file tagged for it (PNG: `sRGB` chunk, or ICC and `cICP` for Display P3; JPG: ICC profile; WebP: ICC profile for Display P3, none for sRGB) (SVG, XML and RGB PDF output are always sRGB; PDF with `cmyk` is DeviceCMYK). The same options go in export settings (`export.add` / `export.update`). PDF: frames one page each (sized in points), anything else together on one page; print options: `bleed` (points or a length like `"3mm"`, `"0.125in"`), crop and bleed marks, CMYK colour (see Exports below), also taken by `file.export`, `file.exportLayers`, `file.exportFramesPdf` and stored per export setting by `export.add` / `export.update`; `run_command` `file.exportFramesPdf {page?, path?}` writes every top-level frame of a page. Without `path`, images come back as MCP image content, SVG as text, XML as text followed by `{format, bytes, warnings}`. Layers' own export settings: `run_command` with `export.add` / `export.update {index, size?, suffix?, format?}` / `export.remove` and `file.exportLayers {ids?, dir?, assets?}` (every layer once per setting, named `<layer><suffix>.<format>`, a slash in a layer name making a folder; `assets: true` exports the Inspect tab's assets instead: icons as SVG, images as PNG; `layout: "flutter" | "ios" | "android"` exports the layers as PNGs in that app project's folders instead: `2.0x/` and `3.0x/` folders, an `.imageset` with `@2x`, `@3x` and `Contents.json`, or `drawable-mdpi` … `drawable-xxxhdpi`, names in lower snake case). |
+| `export {ids, format, scale \| size, path?, bleed?, cropMarks?, bleedMarks?, cmyk?, contentsOnly?, includeBoundingBox?, svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, vdCompat?, colorProfile?, quality?}` | png, jpg, svg, webp, pdf, xml (an Android Vector Drawable: `svgIdAttribute` writes `android:name`, `vdCompat` is `bestEffort` (default: approximated with a warning), `exact` (left out with a warning) or `ignore` (no warnings: overlapping layer opacity dropped, even-odd fills kept as `fillType="evenOdd"`, diamond gradients left out), and the result lists `warnings` for what was changed or left out), or `fig`: the whole file as `.fig`, experimental (see Exporting `.fig` files below); `size` is `2x`, `512w` or `512h`; `quality` is the JPG quality, 1 to 100 (default 90). The image covers what the layers paint (shadows towards their offset, strokes, unclipped children, a mask group's mask; hidden layers take no room; a slice is its area with everything under it, or only the frame or group it sits in while `contentsOnly` is on); `contentsOnly: false` also draws every other layer showing in that area, `includeBoundingBox` exports the layers' own boxes; SVG: `svgOutlineText: false` keeps `<text>`, `svgIdAttribute` writes unique ids from layer names, `svgSimplifyStroke: false` writes every stroke as an outline; png, jpg and webp: `colorProfile` is `sameAsFile` (default: the document's profile), `srgb` or `displayP3`, the pixels converted (out-of-gamut colors clip) and the file tagged for it (PNG: `sRGB` chunk, or ICC and `cICP` for Display P3; JPG: ICC profile; WebP: ICC profile for Display P3, none for sRGB) (SVG, XML and RGB PDF output are always sRGB; PDF with `cmyk` is DeviceCMYK). The same options go in export settings (`export.add` / `export.update`). PDF: frames one page each (sized in points), anything else together on one page; print options: `bleed` (points or a length like `"3mm"`, `"0.125in"`), crop and bleed marks, CMYK colour and `outputIntent` (see Exports below), also taken by `file.export`, `file.exportLayers`, `file.exportFramesPdf` and stored per export setting by `export.add` / `export.update`; `run_command` `file.exportFramesPdf {page?, path?}` writes every top-level frame of a page. Without `path`, images come back as MCP image content, SVG as text, XML as text followed by `{format, bytes, warnings}`. Layers' own export settings: `run_command` with `export.add` / `export.update {index, size?, suffix?, format?}` / `export.remove` and `file.exportLayers {ids?, dir?, assets?}` (every layer once per setting, named `<layer><suffix>.<format>`, a slash in a layer name making a folder; `assets: true` exports the Inspect tab's assets instead: icons as SVG, images as PNG; `layout: "flutter" | "ios" | "android"` exports the layers as PNGs in that app project's folders instead: `2.0x/` and `3.0x/` folders, an `.imageset` with `@2x`, `@3x` and `Contents.json`, or `drawable-mdpi` … `drawable-xxxhdpi`, names in lower snake case). |
 | `screenshot {ids?, scale?, maxSize?, window?}` | PNG of the page (with background) or of layers, scaled to fit `maxSize` (default 1600). `window: true` captures the app window in front when attached, a window id (see Windows below) that window. |
-| `open_file {path, variables?, reload?}` / `save_file {path?}` | Open `.figcraft`, `.json` (FigCraft JSON or REST API file JSON with its variables, see below), `.fig` or FigJam `.jam` (best effort, see below), `.sketch` (Sketch 48 and newer, best effort), `.xd` (Adobe XD, best effort, with `warnings`), `.svg` (see Importing SVG below) or an image; save as `.figcraft`. `open_file` returns `opened` (for a file opened anew, a `summary` of `name`, `pages`, `layers` and `images`, and `warnings` or `repairs`; a file that was already open gives its `index`, with `stale: true` when the file changed on disk since that tab read or saved it; `reload: true` reads it again into the tab, refused while the tab has unsaved changes) and the document's `document` outline. |
+| `open_file {path, variables?, reload?}` / `save_file {path?}` | Open `.figcraft`, `.json` (FigCraft JSON or REST API file JSON with its variables, see below), `.fig` or FigJam `.jam` (best effort, see below), `.sketch` (Sketch 48 and newer, best effort), `.xd` (Adobe XD, best effort, with `warnings`), `.svg` (see Importing SVG below) or an image; save as `.figcraft`. `open_file` returns `opened` (for a file opened anew, a `summary` of `name`, `pages`, `layers` and `images`, and `warnings` or `repairs`; a file that was already open gives its `index`, with `stale: true` when the file changed on disk since that tab read or saved it; `reload: true` reads it again into the tab, refused while the tab has unsaved changes) and the document's `document` outline. `save_file` refuses to write over the open file when it changed on disk since the tab read or saved it (another session or app wrote to it), with or without `path`: a `path` naming the open file, or another spelling of it, gets the same check as a save without one. Through `run_command`, `file.revert` loads those changes (dropping the tab's unsaved edits) and `file.save {overwrite: true}` replaces them. |
 | `undo` / `redo` | Step through history. |
-| `pointer {kind, x, y, to?, steps?, tool?, shift, alt, cmd, pressure?, pressureTo?}` | Mouse gestures in page coordinates with the current tool: `click`, `double`, `drag`, `down`, `move`, `up`, `hover`. A dragged layer drops into the frame or auto layout slot under the pointer, except one inside a group, a boolean group or an instance (outside its slots), which only moves. `pressure` (0–1) is pen pressure; a drag goes from `pressure` to `pressureTo` (see Brushes and pen pressure). |
+| `pointer {kind, x, y, to?, steps?, tool?, shift, alt, cmd, space, pressure?, pressureTo?}` | Mouse gestures in page coordinates with the current tool: `click`, `double`, `drag`, `down`, `move`, `up`, `hover`. A dragged layer drops into the frame or auto layout slot under the pointer, except one inside a group, a boolean group or an instance (outside its slots), which only moves; with `space` (Space held) a dragged layer keeps its parent and only moves. `pressure` (0–1) is pen pressure; a drag goes from `pressure` to `pressureTo` (see Brushes and pen pressure). |
 | `key {key, shift, alt, cmd}` | A shortcut or key as if typed on the canvas (every default shortcut, tool keys, Escape, Delete, arrows, number keys for opacity, arrows that pan the view when nothing is selected; while editing text, the text shortcuts and then text editing keys). Keys are names like `A`, `0`, `Enter`, `ArrowLeft`, `=`, `/`, or egui's (`Plus`, `Questionmark`); `cmd` is Cmd on macOS and Ctrl elsewhere. |
 | `type_text {text, id?}` | Type into the text being edited, or replace the contents of text layer `id`. |
 | `inspect_ui {}` | Tool, view and status (and panels, timings and the app's `windows` when attached). |
 | `wait_for_changes {after?, timeoutMs?, topics?, limit?}` | Wait for new comment events in the attached app; returns pending events at once, else waits up to `timeoutMs` (default 20 s, max 25 s). Pass the returned `cursor` back to keep watching. Headless returns immediately. |
-| `agent_folders {}` | Where FigCraft opens and saves files for agents: `{read_folder, write_folder, confined}`, the folders this session's file access is confined to (the window's answer while it is open, otherwise the headless session's); `null` for a direction it may not use, `confined: false` for a window attached with `--attach` that has no roots. |
+| `agent_folders {}` | Where FigCraft opens and saves files for agents: `{read_folder, write_folder, confined, roots}`, the folders this session's file access is confined to (the window's answer while it is open, otherwise the headless session's); `null` for a direction it may not use, `confined: false` (and `roots: null`) for a window attached with `--attach` that has no roots. `roots` is `{read, write, allowedServers}`: every folder that may be read and written, as confinement applies them now. |
 
 ### Design context
 
@@ -751,7 +910,7 @@ Returns `{fitted: [{id, fontSize, lines, fits, orphan}]}`. Use case: a carousel 
 
 A board is a file of its own kind for thinking together: `file.newBoard {name?}` opens one (its
 page is light; `inspect_document` says `kind: "board"`). Board objects are ordinary layers with a
-`board` entry `get_node` shows (`{type: sticky|shape|connector|label|stamp|ink|mindNode|codeBlock, …}`; a connector may say
+`board` entry `get_node` shows (`{type: sticky|shape|connector|label|stamp|sticker|ink|mindNode|codeBlock, …}`; a connector may say
 `branch: true`), so the usual
 commands move, resize, recolour, copy, delete and undo them. On a design file the board commands
 refuse; on a board `proto.*`, `dev.*`, `view.prototype` and `view.devMode` refuse. Each of these is
@@ -787,11 +946,15 @@ one undo step and returns the ids it made:
   session's change) a touched map is laid out again from its first node, so moving the first node
   moves the map, a child moved by hand goes back (or swaps with the sibling whose middle it
   passed), and a deleted node's children stay where they are, without their branch.
-- `board.mindMapAdd {id?, relation?: child|sibling, text?, edit?}` → `{id, text, connector}`: a node
+- `board.mindMapAdd {id?, relation?: child|sibling, side?: right|left|down, text?, edit?}` → `{id, text, connector}`: a node
   of the map that the given (or selected, or edited) one belongs to: a child below its other
   children, or a sibling right after it (the first node has none); the map lays itself out again.
   One undo step. With `edit: true` the app goes on typing in it. A child of the first node goes on
   the side its map grows on (on both sides, the side with fewer children; the right on a tie).
+  `side` picks a child's way, as the "+" handles beside a node do: a node's own way, a first node's
+  right or left unless its map is an org chart, any way for a first node with no children; another
+  way, a `side` that isn't one of those strings, or `side` with `relation: sibling`, is refused.
+  `relation: sibling` is what a node's sibling handle runs (under it; right of it in an org chart).
 - `board.mindMapLayout {id?, layout: right|left|both|down}` → `{id, layout}`: the sides of its first
   node the map of the given (or selected, or edited) node grows on, or `down` from it as an org chart
   (`id` in the result: the first node). An org chart has a row per level under its parent and
@@ -805,10 +968,52 @@ one undo step and returns the ids it made:
   first, siblings in the map's order (the right side top to bottom, then the left side, then an org
   chart's row left to right). The Outline section of a board's side panel shows it (#2642).
 - `board.mindMapMove {id, parent?, index?}` → `{id, parent, index}`: the node (not a first one) and
-  everything under it hang from `parent` (a mind map node on the same page, not under it; default
-  its own) at `index` among that parent's other children in outline order (default the end),
-  growing the way of the sibling it lands next to; the map lays itself out in that order at once.
-  One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it.
+  everything under it hang from `parent` (a node of the same map, not under it; default its own)
+  at `index` among that parent's other children in outline order (a whole number from 0 to their
+  count; default the end), growing the way of the sibling it lands next to; the map lays itself out
+  in that order at once. Another map's node, a node under it and an index out of range are refused.
+  One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it, and so does
+  a node dragged onto another node or between two siblings on the canvas.
+- `board.mindMapFold {id?, folded?}` → `{id, folded, count}`: folds the branches of the given (or
+  selected, or edited) node, which must have nodes under it, or unfolds them with `folded: false`
+  (no `folded`: the other way). Folded, the branches leaving the node and every node and branch
+  under them are hidden, and the map lays itself out without them; `count` is how many nodes hang
+  under it. Unfolded, they show again where the layout puts them, and a fold made further down
+  stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
+  and synced in live sessions. A layer already hidden by hand when a fold reaches it is recorded on
+  the folded node (`keptHidden`) and stays hidden when it unfolds. A folded-away layer shown or
+  hidden while folded (`object.toggleVisible`, `object.hideOthers`, `node.set {visible}`) stays
+  hidden until the fold opens, then shows or stays hidden as asked. Deleting a folded node shows
+  what hung under it, except what was hidden by hand. A folded node left with nothing under it (its
+  last branch deleted) unfolds, and what it hid shows. The outline still lists folded nodes and moves them. A child added
+  under a folded node, or a node in sight moved there, unfolds it; a selection inside what folds
+  away moves to the node. One undo step. With the Move tool a selected node with nodes under it
+  shows a fold toggle at the edge its branches leave from, and a folded node shows its count there,
+  which unfolds it.
+- `board.mindMapPaste {id?, text, relation?}` → `{ids, more}`: one topic per non-empty line of
+  `text`, in order, added through `board.mindMapAdd` to the given (or selected, or edited) node: as
+  its last children (`relation: child`, the default for a selected node and always for a first
+  node) or right after it (`relation: sibling`, the default while typing in it). A line indented
+  further than the line above it (a tab or two spaces a step) hangs under that line; leading `-`,
+  `*`, `•`, `1.` and `1)` markers and blank lines are dropped. Text with fewer than two topics is
+  refused (it pastes as text), and so is a list that would nest deeper than 64 levels below the
+  map's first node or with a line longer than the 500 characters a topic holds (nothing is cut
+  short); at most 200 topics are added, `more` saying the rest was left out. On a first node with
+  children on both sides, all the top-level topics go on its left after the children there, so
+  they come last in outline order, in order.
+  The new topics are selected. One undo step. Pasting a list while a mind map node is selected or
+  being typed in runs it.
+- `board.mindMapImage {id?, data | path | image}` → `{id, image, hash, width, height}`: the given (or
+  selected, or edited) node shows a picture above its text, both centred, 8 apart, the picture's
+  corners rounded 8: `data` (base64) or `path` of an image file, or `image`, the hash of an image the
+  file already holds. Its longest side is at most 240 (a smaller picture keeps its size). It takes
+  the place of a picture the node had (`image` is the picture's layer, a rectangle filled with it).
+  The node grows to hold the picture (keeping its middle where the map grows sideways, so its
+  siblings keep their order), and the map lays itself out around it in every layout. One undo step. Pasting an image while a node is selected or being typed in, or
+  letting an image file go on the selected node, runs it; so does the node bar's Layout ▸ Image….
+- `board.mindMapRemoveImage {id?}` → `{id, removed}`: the node's picture goes and the node is its text
+  alone again (keeping its middle where the map grows sideways); the map lays itself out again. A node with no picture is refused.
+  One undo step (the node bar's Layout ▸ Remove image).
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json
@@ -829,7 +1034,13 @@ one undo step and returns the ids it made:
   build, scripts without the network and a server with automation roots refuse with a reason and leave the card as it was.
 - `board.openLink {id?}` → `{id, url}`: asks the app to open the card's page in the browser.
 - `board.shape {shape, x, y, width?, height?, text?, color?, parent?}` → `{id, text}`: a shape with centred,
-  wrapping text: `rectangle roundedRectangle ellipse diamond triangle triangleDown parallelogramRight parallelogramLeft trapezoid pentagon hexagon octagon star plus arrowLeft arrowRight chevron speechBubble database document predefinedProcess manualInput internalStorage`.
+  wrapping text: `rectangle roundedRectangle ellipse diamond triangle triangleDown parallelogramRight parallelogramLeft trapezoid pentagon hexagon octagon star plus arrowLeft arrowRight chevron speechBubble database queue document multipleDocuments file folder predefinedProcess manualInput internalStorage shield summingJunction or`.
+  It grows taller to fit its text (downwards; both ways about its centre for `ellipse diamond hexagon octagon summingJunction or`)
+  and shrinks back to the height it was given. A height given shorter than the text is kept, the text
+  cut off with an ellipsis, and typing doesn't grow it. Text set to
+  truncate (`textAutoResize`) is left as it is.
+- `board.fitShape {ids?}` → `{ids}`: shapes with text (default the selection) made shorter than their
+  text fit it again and go on growing as they are typed in; anything that isn't a shape with text refuses.
 - `board.connector {from, to, fromSide?, toSide?, fromAt?, toAt?, style?: straight|elbow|curved, startCap?, endCap?, label?}`
   → `{id, label?}`: `from`/`to` are layer ids or `{x, y}` page points; sides are `auto` (the side
   facing the other end) or `top right bottom left`; `fromAt`/`toAt` are `[x, y]` fractions of the
@@ -847,13 +1058,39 @@ one undo step and returns the ids it made:
 - `board.reshape {id?, portion, x, y}` → `{id}`: moves one portion of a connector's path to that
   page point, as dragging a path handle in the app does: run `portion` of an elbow (a first or last
   run gains an extra run to stay on its end), or a curve's middle (`portion` 0). The sides its ends
-  leave by are kept from then on, and the shape travels with what it joins. Refused for a straight
-  connector, a portion it doesn't have and a path of more than 64 runs. `board.setStyle {style}`
+  leave by are kept from then on, and the shape travels with what it joins. On a straight connector
+  an even `portion` 2k is the middle of run k and adds a bend of its own there, and 2k+1 moves bend
+  k; its ends stay free to face the bends next to them, and the bends travel with what it joins and
+  stay when an end is re-attached. Refused for a portion it doesn't have, a point beyond 1e9 and a
+  path of more than 64 runs. `board.setStyle {style}`
   keeps the bend in another style: a curve bends through the point halfway along the elbow, an
   elbow runs through the curve's middle, and a straight line keeps it unused until the style bends
   again.
+- `board.removeBend {id?, bend?}` → `{id, bends}`: removes bend `bend` (0 is the first) of a
+  straight connector, or every bend without one, as a double-click on a bend does in the app; the
+  line runs straight there again, and `bends` is how many are left. Refused for a connector with no
+  bends of its own and a bend it doesn't have.
 - `board.stamp {x, y, stamp: thumbsUp|heart|plusOne|star|question|check}` → `{id}`: a round badge
   centred there, with your name on it for hover.
+- `board.sticker {name, x?, y?}` → `{id, name}`: a sticker (a small picture on a white backing,
+  100 across) centred at `x, y` on the page, or the middle of the view. `name` is an id from
+  `board.stickers` (`[{id, name}]`: sun, smile, idea, rocket, rainbow, coffee) or its name. Like a
+  stamp it sticks to the object under its centre and moves with it, and dragged elsewhere it
+  sticks to what it lands on; it resizes, its picture with it, and turns like any layer. One undo
+  step. `tool.stamp {sticker}` makes clicks place that sticker; `tool.stamp {stamp}` goes back to
+  stamps.
+- `board.tape {x1, y1, x2, y2, pattern?: stripes|dots|grid|plain|image, path? | data?, color?}` →
+  `{id}`: a see-through strip of washi tape 32 wide with torn ends, from the first point to the
+  second at any angle (1 to 10000 apart); `board.setColor` recolours it. With `pattern: image`, a
+  picture (`path` within the read roots, or base64 `data`) is tiled along it, as tall as the strip
+  is wide. `board.setTapePattern {ids?, pattern, path? | data?}` → `{ids}` changes the print of
+  placed strips (the selection by default), keeping their colour and length; anything else
+  selected is left, and a selection without tape is refused. `tool.tape {pattern?, color?}` (`W`)
+  lays strips along drags, a short piece on a click, and stays until Escape.
+- `board.emote {kind: heart|thumbsUp|laugh|fire|clap, x, y}` → `{kind, x, y, shared}`: a reaction
+  that floats up and fades at that point of the page for about 1.5 s. It is not an edit (nothing in
+  the file, no undo step); in a live session it goes to the others as a signal (`shared: true` says
+  it was sent; a host older than this version drops it).
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
   wide, see-through highlighter) stroke.
 - `board.setColor {ids?, color}`: stickies and shapes take it as their fill, connectors and ink as
@@ -874,7 +1111,7 @@ one undo step and returns the ids it made:
   with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, or every cell through the table's id.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
-  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
+  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
   there, and types in it), `tool.codeBlock` (a click places a code block centred there and types in
   it); Text and Section are the usual tools.
 
@@ -903,23 +1140,25 @@ design file they refuse.
   `text` as `m:ss` (or `h:mm:ss`).
 - `board.vote {action: start|cast|retract|end|clear|delete, …}` → the vote as `board.voteResults` gives
   it. One vote at a time: `start {votes? (per person, 1–99, default 3), on?: all|stickies|selection
-  (default all), ids? (with selection; default the selected layers)}` (a vote that ended may be
-  replaced; one still running is refused), `cast {id}` puts one of your votes on an object (several
+  (default all), ids? (with selection; default the selected layers), prompt? (the question it asks:
+  kept as one line, control characters dropped, at most 200 characters; blank is none)}` (a vote
+  that ended may be replaced; one still running is refused), `cast {id}` puts one of your votes on an object (several
   on the same object are fine; once yours are used up it refuses), `retract {id}` takes one back,
   `end` shows everyone's votes and keeps the results in the file (the last 20 votes'), `clear` takes the vote and its
   results off the board (kept results stay), `delete {index}` removes kept results (0 the oldest). `voter` (any action)
   votes as someone else, for scripts and tests; by default you are your live-session client, or
   your name (`pref.userName`) when the file isn't shared. In the app a click on an object votes
   while a vote runs, and a click on your badge (or an Alt-click) takes the vote back.
-- `board.voteResults {voter?}` → `{state: off|running|ended, votesPerPerson, on, by, left, mine:
-  [{id, votes}], voters, results?, sessions}` (off: `{state, sessions}`): while it runs you see your own votes only (`mine`, `left`) and
+- `board.voteResults {voter?}` → `{state: off|running|ended, votesPerPerson, on, by, prompt, left, mine:
+  [{id, votes}], voters, results?, sessions}` (off: `{state, sessions}`; `prompt` is `null` for a vote
+  without one, as in files from before prompts): everyone sees the prompt; while it runs you see your own votes only (`mine`, `left`) and
   how many have voted; once it ends `results` lists `[{id, name, votes, rank, voters}]`, most votes
   first (ties share a rank), with `name` the sticky's text or the layer's name and `voters` who
   voted for it: `[{voter, name, votes}]`, `voter` as the ballots key it (a live-session client as
   `peer <id>`, else a name) and `name` what they go by (`null` for someone no longer in the live
   session). `sessions` lists every ended vote's results, newest first:
   `[{index (in the kept results, 0 the oldest; null for a vote that ended before results were kept), onBoard, ended (ms
-  since 1970), votesPerPerson, on, by, results}]`. Votes on deleted objects don't count.
+  since 1970), votesPerPerson, on, by, prompt, results}]`. Votes on deleted objects don't count.
 
 ```json
 {"command": "board.timer", "params": {"action": "start", "minutes": 10}}
@@ -928,6 +1167,30 @@ design file they refuse.
 {"command": "board.vote", "params": {"action": "end"}}
 {"command": "board.voteResults", "params": {}}
 ```
+
+### Markdown documents
+
+A document is a white frame holding Markdown source (`markdown` in `get_node`), 640 wide, as tall
+as its content. Its layers are built from the source and follow every change to it:
+
+- `#` to `######` headings (and underlined `===`/`---` headings) are bold text, largest first;
+  paragraphs are text; `-`, `*`, `+` and `1.` lists are text lists, nested by indent;
+  ```` ``` ```` and `~~~` fences are code blocks highlighted by their language (`js`, `py`, `rust`…).
+- In a line, `**strong**`, `*emphasis*`, `` `code` `` and `[links](https://…)` are styled.
+  Quotes, tables and rules are shown as written.
+- Its layers are rebuilt from the source, so they are changed only through it: a layer moved,
+  created or pasted into a document is refused (a plain paste with a layer of it selected goes on the
+  page instead). A generated layer that is deleted comes back. The document is picked and moved whole.
+  Asking for its source shows the Design panel, a hidden interface and a narrow window's included.
+
+Commands:
+
+- `node.create {type: "document", x?, y?, width?, markdown?}`: a document (`markdown` up to 200,000
+  characters; only a document takes it). `tool.document` is the toolbar's Document tool: a click places one
+  and opens its source in the Design panel's Markdown field; a double-click on a document opens it again.
+- `node.set {id, props: {markdown}}`: replaces the source. One undo step.
+- `file.exportMarkdown {id?, path?}` → `{id, path, bytes}`, or `{id, format: "md", data}` (base64) without
+  a path: the document's source, byte for byte. `id` (or the one selected layer) may be the document or a layer in it.
 
 ### Sections, handoff and arrow keys
 
@@ -964,10 +1227,12 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   (`Shift+Cmd+\`) switch the right panel's tab or hide the left sidebar in the app (no-ops headless).
 - `doc.nextTab` / `doc.previousTab` (`Ctrl+Tab` / `Ctrl+Shift+Tab`): the next or previous open file.
 - Board tools (boards only): `tool.sticky` (`Q`), `tool.shape` (`B`), `tool.connector` (`X`),
-  `tool.marker` (`M`), `tool.highlighter` (`U`), `tool.eraser` (`E`), `tool.stamp` (`W`), `tool.codeBlock` (`` ` ``), and
+  `tool.marker` (`M`), `tool.highlighter` (`U`), `tool.eraser` (`E`), `tool.tape` (`W`), `tool.stamp` (no key), `tool.codeBlock` (`` ` ``), and
   `board.nextSticky` (`Shift+Cmd/Ctrl+Enter`, also while typing in a sticky; on a mind map node it
   makes the node's next sibling) and `board.mindMapAdd` (`Cmd/Ctrl+Enter` on a mind map node, also
-  while typing in one). Keys no design-file shortcut uses; on a design file they refuse.
+  while typing in one). Keys no design-file shortcut uses; on a design file they refuse. Holding `Y`
+  over a board opens the stamp wheel in the app (`board.stamp` and `board.emote` do the same
+  headless).
 - `view.pan {dx, dy, big?}`: the arrow keys with nothing selected (`key ArrowRight` does the same)
   pan the view by 64 screen pixels a step, 320 with `big` (Shift).
 - `view.multiplayerCursors {on?}` (`Alt+Cmd+\`): show or hide others' cursors in a live session.
@@ -1032,8 +1297,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   frame on touch; any other frame or section only when the box covers it, otherwise the layers in it
   the box touches, except that once the box takes a frame whole, a partly covered frame comes whole
   too, and the frame the box starts in is selected only then (when the box also takes another
-  top-level frame); `add` toggles like a Shift marquee, `deep` takes nested layers
-  like Cmd/Ctrl. Returns `{selection}`. Without a box (`F8` in the app) it draws one for the
+  top-level frame); `add` toggles like a Shift marquee, `deep` takes the layers
+  wholly inside the box, nested ones too, like Cmd/Ctrl. Returns `{selection}`. Without a box (`F8` in the app) it draws one for the
   keyboard around the selection (or in the middle of the view): the arrows move it, Shift+arrows
   move its far corner (10 screen pixels a press), Enter selects (Shift+Enter adds, Cmd/Ctrl+Enter
   nested layers), Escape or a click drops it.
@@ -1063,12 +1328,43 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   Menus, tooltips, the Actions palette, the canvas, the control channel's `key` and MCP `key` use the
   new keys at once. `pref.shortcutsReset {}` puts every command's defaults back (`{reset}`: how many
   had their own).
+- `pref.shortcutsExport {path?}`: the keys the user chose as a shortcuts file (#3182):
+  `{format: "figcraft.shortcuts", version: 1, shortcuts: {<command id>: [keys]}}`, keys in
+  `pref.shortcut`'s notation, `[]` for a command whose keys were taken away. Returns
+  `{text, shortcuts}` (how many commands), or `{path, shortcuts}` when written to `path`.
+- `pref.shortcutsImport {path | shortcuts}`: a shortcuts file (read from `path`, or the file itself
+  as an object or JSON text; at most 1 MiB whichever way it comes) in place of the user's own keys: commands it doesn't
+  name go back to their defaults, and a default key it gives another command is taken from the
+  command that had it. Unknown commands, keys that don't parse or that the canvas keeps, a key two
+  of its commands share (the first keeps it) and keys past the fourth are left out, each named in
+  `warnings`; a command all of whose keys were left out keeps its defaults. A file that isn't a
+  shortcuts file, or is of a later version, is refused and changes nothing. Returns
+  `{shortcuts, warnings}`.
 - `pref.autoSave {on?}`: files that have a path save themselves a few seconds after they change
   (off by default; the desktop app's timer does it, so scripts still call `file.save`).
 - `pref.startOnHome {on?}`: the desktop app starts on the Home screen instead of reopening the
-  files open when it last quit (off by default; with nothing to reopen it starts on the Home screen
-  too; files named on the command line still open, and with nothing open `--control` starts in a new
-  file, so control callers have a document).
+  windows and tabs open when it last quit (off by default; with nothing to reopen it starts on the
+  Home screen too; files named on the command line still open, and with nothing open `--control`
+  starts in a new file, so control callers have a document). The Home screen then offers Restore
+  last session.
+- `pref.keepUnsaved {on?}`: quitting the desktop app doesn't ask about unsaved changes: the files
+  that have them are kept as recovery copies and open again, still unsaved and without a path, at
+  the next start (off by default; a file that has a path comes back as an unsaved copy beside the
+  saved file). The copies are written first: when one can't be (a full disk, a folder it can't
+  write to) the quit asks as usual, so nothing is lost without an answer. Closing a window that
+  isn't the last still asks, and so does a quit when the app can't keep recovery copies
+  (Preferences then says so). The message at the next start says the files are from the app's
+  last run, whether it quit or stopped unexpectedly.
+- `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
+  `session` it restores the last run's session when this run started without it (else the one kept
+  with the preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?,
+  view?: [cx, cy, zoom]], front?, rect?, scale?, maximized?, fullscreen?}]}` (`rect` in the
+  points of the window's screen, `scale` that screen's pixels a point), those tabs open in that order
+  with their page and view. Returns `{windows, opened, joining (your online files on their way from
+  their servers), missing (names of files that are gone)}`; a file open already is used as it is.
+  Headless there are no windows and no preferences file, so pass `session`: every window's tabs open
+  in the one session, and the first window's front tab is the active document. Attached,
+  `inspect_ui` reports the kept session as `session.saved`.
 - `pref.language {language: system|en|bs|cs|ru|es|es-419|fr|de|pt-BR|ja|ka|ko|sv|vi|zh-Hans|zh-Hant|…}`: the app's interface language, applied live ("system":
   the OS or browser language; a language without a catalog shows English). Command ids, labels and
   every result stay English.
@@ -1120,7 +1416,9 @@ page line crosses; parts that come apart move to layers of their own above, list
 curve is cut where the arc meets it and keeps the rest of its shape; drawn and exported;
 `node.set {cornerRadius}` on a vector rounds every point, and on a boolean group every sharp corner of its result, while its layers keep their own radius), `vector.edit.strokeCap {cap, vertices?}`
 and `vector.edit.strokeJoin {join, vertices?}` (the stroke's cap where it ends at these points and
-its join where it turns there, `null` for the layer's; drawn, exported and outlined),
+its join where it turns there, `null` for the layer's; drawn, exported and outlined, on
+variable-width strokes too, scaled to the width at the point; dashed and brush strokes keep the
+layer's),
 `vector.edit.moveHandles {dx, dy, handles?}` (moves the selected handles by a page offset),
 `vector.edit.end`. Point indices refer to `network.vertices` in `vector.edit.state`; local
 coordinates are the layer's own.
@@ -1155,6 +1453,9 @@ held while dragging turns the object snapping off.
 
 Dash caps: `node.set {dashCap}` takes `none`, `round` or `square` for both ends of every dash of a
 dashed stroke, and `null` clears it (dashes then take `startCap` and `endCap`, the default).
+Points' own caps and joins (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) apply to dashed
+strokes too: a dash running through a point draws that point's join there, and a dash at the start
+or end of an open path takes that point's cap; every other dash end keeps the dash cap.
 
 Variable width strokes: `stroke.widthProfile {ids?, preset?: uniform|wedge|taper|eye|rounded|pinch,
 points?: [[t, scale], ...]}` (also `node.set {widthProfile}`; `t` runs 0–1 along each subpath by
@@ -1190,7 +1491,12 @@ Alt, Shift and Cmd, all held and no others) or a controller button (`key: "Gamep
 followed by `A`, `B`, `X`, `Y`, `LB`, `RB`, `LT`, `RT`, `View`, `Menu`, `LS`, `RS`, `Up`, `Down`,
 `Left`, `Right` or `Home`: the standard layout, face buttons by position), which the player reads
 from controllers on Windows and in the browser and which the control channel presses with
-`ui.input {events: [{gamepad: "A"}]}`. Widgets react to clicks in the player, on its own copy of
+`ui.input {events: [{gamepad: "A"}]}`. `{type: "keyRelease", key}` takes the same keys and fires
+as the key or button comes back up. On either, `delayMs` is a hold time (up to 600000): a press
+fires once the key has been held that long (letting go sooner cancels it) and a release only when
+it was held at least that long; without one, a press fires as the key goes down and a release
+whenever it comes up. `ui.input` holds a key or button down with `pressed: true` and lets it go
+with `pressed: false` (`{gamepad: "A", pressed: true}`). Widgets react to clicks in the player, on its own copy of
 the file (see [plugins.md](plugins.md)). In the player, an "on drag" trigger with a move, push
 or slide animation starts only for a drag that way, and the animation follows the pointer until it
 lets go; spring easings play until they settle (their duration follows from the spring, not
@@ -1201,7 +1507,17 @@ variable, value}` sets a value, or with `expr` an expression computed when it ru
 `{type: "setVariableMode", collection, mode}` switches a collection's mode for the prototype (ids or
 names; modes chosen on layers inside the screen still win); `{type: "conditional", blocks:
 [{condition?, actions}]}` runs the first block whose condition holds (a block without one is the
-"else"). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
+"else"). Videos: `{type: "video", dest, op, secs?}` plays the video of layer `dest` (`op`: `playPause`,
+`play`, `pause`, `muteUnmute`, `mute`, `unmute`, `skipForward`, `skipBackward` or `skipTo`; `secs`,
+0–86400, is how far a skip goes or where `skipTo` goes), and the triggers `{type: "afterVideoEnds"}`
+and `{type: "videoTime", secs}` fire on a layer with a video fill as its video comes round (each
+time round when it loops). `proto.videoPlayback {ids?, index?, autoplay?, loop?, mute?}` sets a video
+fill's playback (all on by default) and answers `{autoplay, loop, mute, sound: false, note}`:
+FigCraft plays videos without sound, so mute is state only. Without `index` it sets every video
+fill of the layers and reads the first; `index`, the fill's place among the layer's fills as the
+`fill.*` commands count it, sets or reads only that fill and is refused when it isn't a video fill.
+The presenter's `ui.inspect` lists the video fills on screen under `videos` (`id`, `fill`, `time`,
+`playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
 a variable) or `{op: {op, args}}` with `add` (text joins when a string is involved), `subtract`,
 `multiply`, `divide`, `equals`, `notEqual`, `less`, `lessOrEqual`, `greater`, `greaterOrEqual`,
 `and`, `or`, `not` and `negate`; `{inMode: {variable, mode}}` reads a variable's value in one mode
@@ -1232,8 +1548,9 @@ the else, `proto.conditional.setCondition {index, path, block, expression | cond
 `proto.conditional.removeBlock {index, path, block}` (removing the if when only an else is left
 removes the whole conditional). Every one is an undo step and applies to all `ids` given (layers
 with the same interactions). Flows `proto.flow.add` / `rename` / `remove`,
-and the device, its rotation and the background `proto.settings {device?, background?,
-rotation?, color?, width?, height?, responsive?}` (`None`, `iPhone 16`, `iPhone 16 Pro Max`,
+and the device, its rotation and the background `proto.settings {page?, device?, background?,
+rotation?, color?, width?, height?, responsive?}` (`page`: another page of the file by id, changed
+without the page on screen or the selection moving; default the page on screen; `None`, `iPhone 16`, `iPhone 16 Pro Max`,
 `Android Compact`, `iPad mini`, `MacBook Air`, `Desktop` or `Custom size`, in any case; another
 name is an error that lists the devices, and nothing changes; `rotation` `portrait` or
 `landscape`, which turns phones and tablets; `color` one of the device's colours by name, e.g.
@@ -1248,7 +1565,7 @@ past the frame's own edges scrolls only as its `overflow` allows (else it's clip
 layers stay on screen (pinned to the edges their constraints name). With `responsive: true` (saved
 in the file) the presented frame is instead resized to the device's screen, or without a device to
 the presenter's window at 100%, and its constraints and auto layout respond as when it is resized
-in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?, link?}` plays the prototype full-window (`link`: a prototype link, `figcraft://present/<frame id>`, as `proto.link {start?}` gives it and Cmd/Ctrl+L in the presenter copies it) and `proto.preview
+in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?, link?, window?}` plays the prototype full-window (`link`: a prototype link, `figcraft://present/<frame id>`, as `proto.link {start?}` gives it and Cmd/Ctrl+L in the presenter, or over the preview pane or in its own window, copies it for the frame on screen; `window: true`, or Options ▸ Open in new window in a presentation tab, plays it in an OS window of its own beside the editor, which stays usable: the window keeps the presenter's bar, navigation, device and input, follows edits to its file and `proto.presentOptions`, saves a device or size picked in it to its own file whichever file is in front, and comments on its own file with a thread and draft of its own, apart from the editor's; controller buttons go to whichever window has the focus; closing it, Close, Escape or closing its file ends the presentation; `ui.inspect` reports its player as `presentWindow`; the browser build presents in a tab instead and says so) and `proto.preview
 {start?, window?}` in a resizable pane over the canvas that follows edits live (`window: true`, or
 the pane's pop-out button, shows it in an OS window of its own that can go on another screen;
 closing that window puts it back over the canvas; the browser build keeps it in the page); `proto.closePreview` closes
@@ -1281,7 +1598,9 @@ build has no file system, so there the commands that read library files return a
 - **Publish** (in the library file): `library.publish {description?, include?, exclude?}` publishes
   the file's components, component sets, styles and variable collections as a new version (by
   default everything except names starting with `.` or `_`, or what the last publish offered;
-  `include`/`exclude` take component ids and style or collection ids or names). A collection comes
+  `include`/`exclude` take component ids and style or collection ids or names). An `include` that
+  leaves out an asset the last version offered is refused, naming it, unless `exclude` names it too:
+  `exclude` is how an asset stops being offered. A collection comes
   with its variables (values per mode, aliases, scopes), except those hidden from publishing
   (`variable.update {variable, hiddenFromPublishing: true}`). Components, styles and variables that
   published assets use (a component's bound variables, a variable's alias targets) come along,
@@ -1489,6 +1808,16 @@ a subtracted hole reaches what's behind it); while the group or one of its opera
 operands are hit instead, so each can be picked. `bool.flatten` bakes the result. Only the operands from the edited one up are
 recombined during a drag (`figcraft_render::boolean`; timed by `cargo xtask bench`).
 
+`bool.subtractEach` / `bool.intersectEach {ids?}` take two or more layers, none inside another, and
+let the topmost cut each of the others in a new boolean group of its own (a copy of it for all but
+the layer right beneath it), in that layer's place (its frame or group and stacking order, its mask
+role, auto layout sizing and constraints) and painted like it (fills, or the default shape fill
+when it has none, strokes, effects, opacity and blend; in an outer boolean group it keeps how the
+layer combined there). A plain group is cut layer by layer, so its layers keep their colours; its
+hidden layers stay as they are. One undo step; the new groups are returned as `ids` and, when on
+the current page, selected. Fewer than two layers (after dropping layers inside other selected ones)
+are refused.
+
 ### Shape builder
 
 The selected shapes' outlines split the canvas into regions (areas covered by the same shapes).
@@ -1687,11 +2016,16 @@ string variable.
 Comment threads live in the file, pinned to a page point or to a layer (`anchor`: a node id, or
 `true` for the innermost frame under the point) so they move with it; when the layer is deleted the
 pin stays where it was, on the nearest surviving parent. Driven with `run_command`:
-`comment.add {x, y, text, page?, anchor?}` (returns `{id, link}`), `comment.reply {id, text}`,
+`comment.add {x, y, text, page?, anchor?, width?, height?}` (returns `{id, link}`; with `width` and
+`height`, both positive and given together, an area comment on the page rectangle from `x, y`, its
+top-left corner and where the pin sits, that size; `anchor: true` then pins it to the innermost frame
+under the rectangle's middle, and the rectangle keeps its place and shape on the page whatever that
+frame's rotation or scale), `comment.reply {id, text}`,
 `comment.edit {id, text, reply?}` and `comment.delete {id, reply?}` (a message is the thread's
 first one, or `reply`: an index into its replies; deleting the first message deletes the thread),
 `comment.react {id, emoji, reply?, on?}` (toggles your reaction), `comment.resolve {id, resolved?}`,
-`comment.move {id, x, y, anchor?}` (pins it to the frame under the new point unless `anchor: false`).
+`comment.move {id, x, y, anchor?}` (pins it to the frame under the new point unless `anchor: false`;
+an area comment's rectangle moves along with its pin, unchanged on the page).
 An agent comments under its own name, never the user's: every command an MCP client runs acts as
 that client's name from `initialize` (`clientInfo.title`, else `clientInfo.name`) with " (agent)"
 after it, e.g. "Claude (agent)", or "AI agent" when the client gave none. Its messages, reactions
@@ -1699,14 +2033,22 @@ and read state are its own, it can edit and delete only its own messages, and it
 `"agent": true` in `comment.list` (the app shows an **Agent** label by the name); the user's name in
 Preferences is unchanged. It is set once per connection, so no command needs `author`; an `author`
 param still wins. In the app, comments act as the name from Preferences (`pref.userName {name}`,
-default "You"); only a message's author can edit or delete it. `@Name` in a message mentions
-someone (`comment.people` lists the names used in the file: everyone who wrote or reacted, and
-every name a message @mentions, once each in any case; and, as `you`, who is acting).
+default "You"); only a message's author can edit or delete it. A first desktop start takes the
+operating system account's name into that preference instead of "You"; the CLI, this server and a
+`--control` run never ask the account (a `--control` run keeps a name already saved in Preferences),
+so what an agent signs is the same on every machine. Threads signed or `@You`-mentioned from before a profile took a real
+name stay in that person's Mine filter (and `@You` reports `you`); a file can't say which "You"
+wrote a message, so editing, deleting, reacting and read marks still go by the name a message was
+signed with. `@Name` in a
+message mentions someone (`comment.people` lists the names used in the file: everyone who wrote or
+reacted, and every name a message @mentions, once each in any case; and, as `you`, who is acting).
 
 Read state is kept per name: a new message is unread for everyone but its author;
 `comment.markRead {id? | link?, read?}` marks one thread (or, without `id`, all of them) read or
 unread (not an undo step). `comment.list {page? | "all", filter? (all|open|resolved|mine|unread),
-sort? (date|page), query?, frame?, mentions?}` returns the threads with their position, `frame`/`frameName`,
+sort? (date|page), query?, frame?, mentions?}` returns the threads with their position, `area`
+(an area comment's `{width, height, corners}`: its side lengths and its four corners from the pin's,
+page units; null for a comment on a point), `frame`/`frameName`,
 `pageName`, `unread`, `link` and replies (with `edited` times and `reactions`). Each message, the
 first and every reply, has `mentions`: the names it @mentions by the rule the app highlights them
 with, `{name, known, you}` each. `known` means the file's people (`comment.people`, or you) have
@@ -1719,10 +2061,12 @@ those `mentions` report it, combined with the other filters: `{"mentions": "Clau
 "Ada", when the file knows Ada Lovelace; a name nobody in the file has can still be several words
 (`"Zoe Smith"` finds `@Zoe Smith`). Links are
 `figcraft://comment/<id>`: `comment.link {id}` returns one, `comment.open {id | link, view?}` goes
-to its page, zooms to its frame (`fit`, the default; `center` keeps the zoom; `keep` doesn't move)
+to its page, zooms to its frame (`fit`, the default, takes an area comment's whole region in too;
+`center` keeps the zoom, centring an area comment's region and zooming out only when it doesn't
+fit; `keep` doesn't move)
 and opens it in the app, and `comment.next {id?, dir?, …list params}` (`mentions` too) steps to the
 next or previous thread of a list the same way. Both return the thread as `comment.list` lists it,
-with each message's `mentions`. `comment.zoom {ids}` zooms in on a group of pins. Comment ids made in
+with each message's `mentions`. `comment.zoom {ids}` zooms in on a group of pins (their pins only, not an area comment's region). Comment ids made in
 a live session are large numbers (their creator's id space): pass them back as given.
 
 An agent can read every open thread as one resource (`figcraft://comments`) or call
@@ -1759,6 +2103,13 @@ design it replaces is first kept as an autosave unless a version of it was just 
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
 `version.delete {id | index}` and
 `version.duplicate {id | index}` (opens the version as a new document tab).
+`version.compare {from, to?, show?}` compares two versions without editing anything: each side is a
+version id or index, or `"current"` (the default for `to`: the file as it is now, also while
+another version is shown). It returns `{name, from, to, changed, added, removed, modified,
+truncated, changes}`, where `from` and `to` are the versions as `version.list` lists them (`null`
+for the current file) and each change is a layer added, removed or changed, page by page (`depth`
+0 is a page), with its property changes as Inspect formats them (`width 120 → 136`), like
+`dev.compare`. `show: true` opens the compare window in the app, side by side or overlaid.
 `version.preview {id | index}` shows a version in place of the document, read-only: edits, undo and
 gestures are refused until `version.restore` keeps it or `version.exitPreview` goes back. Saving,
 closing or saving a version ends the preview first, and `version.list` marks the shown version
@@ -1851,7 +2202,13 @@ Tools act on the file in front, so with an attached app a tab the user clicks mi
 change where the next edit lands. `run_command`, `batch`, `create_node`, `set_properties`,
 `inspect_document`, `get_node`, `select`, `export`, `screenshot`, `save_file`, `undo` and `redo`
 take an optional `document`: the file's `id` (in `run_command {command: "doc.list"}`, and the `id`
-of the `document` outline `open_file` and `inspect_document` return) or the path of an open file.
+of the `document` outline `open_file` and `inspect_document` return), the file's link
+(`figcraft://file/12`) or the path of an open file.
+A user can hand an agent a file open in the app: Copy file ID in its tab's right-click menu
+(Shift+F10 or the Menu key on a focused tab), or in File and the Actions palette for the file in
+front, copies its link, `figcraft://file/12`. Passed as
+`document`, the link names that file only, never a path, so a file saved under a name like `12`
+can't be taken for it. It lasts while the file stays open in that run of the app.
 The call acts on that file and ordinary reads and edits keep the tab in front. Explicit file/tab
 commands (`file.open`, `file.new`, `doc.switch`, `doc.nextTab`, `doc.previousTab`) and player commands
 (`proto.present`, `proto.preview`) keep the requested file in front, including successful commands
@@ -1877,22 +2234,26 @@ and `collab.peers` are about the **active document's** session (`doc.switch {ind
 one that is), and `sessions` in `collab.peers` lists them all. Closing a document ends its session
 only: a host stops hosting it, a guest leaves it.
 
-- `collab.share {via?, access?, server?, name?, port?, bind?}` shares the active document with a
+- `collab.share {via?, access?, server?, name?, expires?, port?, bind?}` shares the active document with a
   **join code**, the short way to do what `collab.publish` and `collab.host` do. `via: "online"`
   (the default) publishes it to the server in Preferences (`pref.publishServer {url?}`: the
   FigCraft server unless changed; `{url: ""}` turns online sharing off, `{}` goes back to the
   built-in one; `server` names another for this call, with `?key=…` when it needs its key) and
   returns `status: "connecting"`; once `collab.peers` says `"live"`, `code` is the code to give
   others (`K7M-2QX-9TD`) and `share` is `{via, access, shared, editCode, viewCode, commentCode, editLink,
-  viewLink, commentLink}`: links and codes made for others (`published.edit` / `published.view` and `link` are
-  your own way in; keep them). `access: "view"` (or calling again with it while shared) makes
+  viewLink, commentLink, expires}`: links and codes made for others (`published.edit` / `published.view` and `link` are
+  your own way in; keep them). `expires` (online, seconds since 1970, later than now) makes those
+  links and codes stop opening then: joining with them afterwards is refused with the date they
+  expired; without it they open until sharing stops, and links already given keep theirs. `access: "view"` (or calling again with it while shared) makes
   `code` the view-only one, and `access: "comment"` the one for viewing and commenting (whoever
   joins with it adds, replies to, reacts to and resolves comments but can't change the design;
   `commentCode` is null from a server older than comment links, and asking for it then fails). A server older than join codes leaves `code` null: give
   `share.editLink` / `share.viewLink` instead. `via: "local"`
   hosts the document for people on the same network and returns at once with a longer `code`
   (20 symbols, carrying this machine's IPv4 address, the port and the session's secret; `bind:
-  "local"` keeps it to this machine); everyone who joins edits. **Calling it publishes the
+  "local"` keeps it to this machine); it has an edit code, a view-only code and a comment code
+  (`share` lists all three, each with its link), and `access` picks which one `code`, `link` and
+  `url` are, as online. **Calling it publishes the
   document to a server other people run: do it only when asked to share.** `collab.stop {}` stops
   the sharing. Local: the session ends for everyone (`{ended: true}`). Online: `{ended: false,
   shared: false}`: the others' links and codes are revoked and they are disconnected at once (with
@@ -1914,7 +2275,9 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.join {code}` or `collab.join {link}` (a join code of either kind: spaces, dashes and
   case don't matter, `O` reads as `0` and `I` or `L` as `1`; or a link in any form: an app's
   invite, a `figcraft-server` share link, or the `ws(s)://…?file=…&token=…` URL; either parameter
-  takes either) returns at once with the new session (`session`, `status:
+  takes either; either may end with `&node=<layer id>`, which the server never sees: once the file
+  is ready it opens on that layer's page with the layer selected and zoomed to, or on that page
+  for a page's id, and an id that isn't there opens the file as usual) returns at once with the new session (`session`, `status:
   "connecting"`) and touches no other document's session. Its file opens as a new document, which
   becomes the active one: poll
   `collab.peers` until `status` is `"live"`. Until then the join shows on the document it was
@@ -1985,10 +2348,10 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.manageFile {file, action, server?, owner?, …}` manages a file published without the key,
   with its owner token. `server` and `owner` default to what is recorded for one of your online
   files (`collab.files`); give both for a file that isn't recorded here. `links` → `{links: [{id,
-  access, label, created}]}`; `createLink {access?: view|edit, label?}` → `{id, access, link}` (a
-  new share link, shown once); `revoke {link}` (whoever joined with it is disconnected); `share`
-  → `{shared: true, code, viewCode, editLink, viewLink}` (new links and join codes for others; the
-  same ones when it is shared already) and `unshare` → `{shared: false, …}` (the recorded links
+  access, label, created, expires}]}`; `createLink {access?: view|edit, label?, expires?}` → `{id,
+  access, link, expires}` (a new share link, shown once); `revoke {link}` (whoever joined with it
+  is disconnected); `share {expires?}` → `{shared: true, code, viewCode, editLink, viewLink,
+  expires}` (new links and join codes for others; the same ones when it is shared already) and `unshare` → `{shared: false, …}` (the recorded links
   and codes are revoked and whoever joined with them is disconnected; the file stays yours on the
   server); `rename {name}` (its name on the server and in your list) and `remove` (the file is
   deleted from the server, whoever is in it is disconnected, it leaves your list and a session
@@ -2051,6 +2414,15 @@ only: a host stops hosting it, a guest leaves it.
   spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
+- `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared}` plays a
+  reaction in the open file's live session, a design file or a board: a few copies float up and
+  fade over about 1.5 s at that page point, for you and everyone in the session, shown with your
+  name. Without `x` and `y` it plays at your cursor in the session (`collab.cursor`). It is not an
+  edit: nothing goes into the file or the undo history. It needs a live session whose host reads
+  signals, and the file in front must be the session's file; otherwise it says why. The host passes
+  emotes on within its signal rate limit, dropping the excess, and a host older than emotes drops
+  them (`shared: true` says it was sent, not that it arrived). In the app, holding Y over the canvas
+  of a design file in a live session opens a wheel of the five emotes at the pointer.
 - Styles, variables, collections, modes and comments you create on the session's document take
   ids from your own id space (`S:<n>`, `VariableID:<n>`, … with large numbers), so two people
   creating them at once never overwrite each other's; outside a session ids look as before (`S:1`,
@@ -2082,7 +2454,7 @@ the last plugin command again.
 A plugin that shows a panel (API 2) can be used headless too: `plugin.ui {id?}` returns plugin
 `id`'s open panel, or without `id` the one opened last (`{plugin, command, title, controls,
 values}`, or null; several plugins can have panels open at once), `plugin.event {id, control, value?}`
-presses a button or sets a field as a click would (the plugin is called back; one undo step;
+presses a button (with API 10, a named image too) or sets a field as a click would (the plugin is called back; one undo step;
 returns like `plugin.run`, with the updated `panel`), and `plugin.close {id}` ends the session.
 Plugin settings are kept per plugin with the preferences (in a headless session, for the session).
 
@@ -2119,7 +2491,9 @@ Plugins from a `figcraft-server`'s plugin directory ([`plugins.md`](plugins.md#p
 permissions it asks for (`access`, `commands`), its size and SHA-256, and `installed` / `update`;
 `plugin.directory.install {id, version?, confirm: true, sha256?}` downloads it, checks the SHA-256 and
 installs it for the session (an agent must pass `confirm: true`, after showing its user the
-permissions: without it nothing is downloaded); `plugin.directory.publish {path | plugin, server}` and
+permissions: without it nothing is downloaded); `plugin.directory.updates {}` asks the directories the
+installed plugins came from for newer versions (`updates`, with `permissionsChanged` for those that
+ask for other permissions); `plugin.directory.publish {path | plugin, server}` and
 `plugin.directory.unpublish {id, version?, server}` need the server's key in `server`
 (`ws://host:port/?key=…`).
 
@@ -2197,8 +2571,8 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   with the family missing it is a note; a line height below the font's natural height keeps `LineHeight` and adds `LineStackingStrategy.BlockLineHeight`, with no shift. Vectors, booleans and shapes are a
   `Microsoft.UI.Xaml.Shapes.Path` with `Data("F1 M …")` (`F1` non-zero, `F0` even-odd; at most 5,000 elements), one solid `Fill` and one
   solid `Stroke`; gradients, several fills or strokes, effects and bigger outlines are an `Image` on `ms-appx:///Assets/<name>.png` with a
-  comment to export it. Image fills are an `ImageBrush` on `<name>.png` (names lowercase ASCII, unique in the snippet; the files are not
-  written). Shadows, blurs, blend modes, masks, gradients beyond the first stop, pattern fills, stroke alignment other than inside,
+  comment to export it. Image fills are an `ImageBrush` on `<name>.png` (names lowercase ASCII starting with a letter, unique in the
+  snippet, never a Windows device name such as `con`; `inspect.code` doesn't write the files, `inspect.exportUno` below does). Shadows, blurs, blend modes, masks, gradients beyond the first stop, pattern fills, stroke alignment other than inside,
   corner smoothing and arcs are `// not mapped: …` comments. A component (or set) is a `public sealed partial class Card :
   UserControl` whose constructor takes its properties as optional named parameters: text `string`, boolean `bool`, a variant
   property a `public enum CardSize { Small, Large }` (component and property name), an instance swap a `FrameworkElement?` that
@@ -2211,6 +2585,16 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   `Component` (`GridComponent`), and locals never take a parameter's name. `inspect.componentCode {language: uno}` returns the
   same parts as for the other languages; `inspect.code` on an instance writes its call as a comment above the namespace, since
   no statement may come before a file-scoped namespace.
+- **Uno code as a folder:** `inspect.exportUno {id?, dir?, zip?}` writes the layer's Uno code (the same text `inspect.code
+  {language: uno}` returns) as `<Class>.cs` into `dir`, with every PNG it refers to at the path it uses: `ms-appx:///Assets/<name>.png`
+  is `Assets/<name>.png` in the folder. Asset names are unique across the whole file (also between the view, slot content and a
+  component's definition). An image fill's picture is the file's own PNG byte for byte, or re-encoded as PNG when the file holds
+  another format; a layer a path can't draw is rendered by itself at 2x in its own coordinates (the frames around it don't turn or
+  clip it), visible even when hidden (a component property may show it), and without its own opacity and rotation, which the code
+  sets on the `Image`. Files already there are replaced. Without `dir`, each file comes back as base64 `data`, or with `zip: true` all of them as
+  one base64 zip. → `{files: [{path, bytes, source: code|original|converted|rendered, id, file? | data?}], skipped: [{path, id, why}],
+  dir?, data?}`; an asset that can't be made (the file doesn't hold the image) is listed in `skipped` and its path stays missing. The
+  Inspect tab's Code section offers the same as **Export to folder…** under Uno code (a zip download in the browser).
 - **Code connect:** link a component (a variant links its set) to the code component it is built
   as, per language (`react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui`, `flutter`, `uno`, `raw`; Uno's import path is a C#
   namespace, `importPath: "Acme.Ui"` giving `using Acme.Ui;`, its default template `new AcmeCard(title: {title})`): `codeConnect.set {id?, language?, importPath?,
@@ -2377,13 +2761,15 @@ unbinds): `fill` or `fills/<i>/color` and `fills/<i>/stops/<j>/color` on a paint
 `letterSpacing`, `fontWeight` (numbers; a weight picks the family's face nearest it and sets the
 `wght` axis of a variable font), `fontFamily`, `fontStyle` (strings; a bound weight and a bound style
 name replace each other) on a text style. Each layer using the style shows the
-field in its own modes and stays linked; `style.list` gives a style's `bound` map.
+field in its own modes and stays linked; `style.list` gives a style's `bound` map. With `library`
+(an enabled library), `variable` is one that library publishes: it is copied in as a linked,
+read-only copy and the style binds that copy, in one step.
 
 `effect.add {ids?, type? | effect?}` adds an effect (`dropShadow`, `innerShadow`, `layerBlur`,
-`backgroundBlur`, `noise`, `texture`, `glass`) with its defaults, or the full `effect` object;
+`backgroundBlur`, `noise`, `texture`, `glass`, `shader`) with its defaults, or the full `effect` object;
 `effect.set {ids?, index, effect}` replaces one. A layer paints its drop shadows first, then its
 fills, inner shadows, children and strokes (strokes draw over inner shadows), with layer blur,
-noise and texture over the result. A group has no outline of its own: its inner shadows are cast
+noise, texture and shader over the result. A group has no outline of its own: its inner shadows are cast
 from around what its layers draw together, over them, and its background blur and glass show
 through the outlines of its layers.
 
@@ -2395,10 +2781,51 @@ through the outlines of its layers.
   10,000. In the app, the Design panel's blur row picks Uniform or Progressive, and while a
   progressive blur's settings are open its start and end points are handles on the canvas.
   Generated CSS leaves progressive blurs out (CSS blurs are uniform); Inspect lists the ramp.
+- **Shader** (`shader`) draws a generated pattern over the layer's pixels, from `color` to
+  `secondary` (each with its opacity) with the shader's `blend` mode, within the layer's own
+  coverage (it changes colours, not opacity: a translucent fill or a soft edge stays as it was): `pattern` is `waves`
+  (parallel bands), `rings` (around the layer's centre), `swirl` (three arms turning round the
+  centre) or `plasma` (overlapping waves); `scale` is one period in document units (0.5–10,000)
+  and `angle` turns the pattern clockwise in degrees. The pattern is in the layer's own
+  coordinates: it moves, turns and scales with the layer, and scaling the layer scales `scale`.
+  For example `{"type": "shader", "pattern": "rings", "scale": 24, "color": "#3366FF80",
+  "secondary": "#FF5A9980"}`. Over a background blur or glass in the same layer it recolours them
+  too; PDF and SVG then embed the layer with them in it, as one image. Generated CSS and `.fig`
+  export leave it out with a note.
+  - **Shader code:** `pattern` `code` draws the value its `source` works out at every point, from
+    0 (`color`) to 1 (`secondary`), clamped; `params` are named numbers the source reads
+    (`[{"name": "speed", "value": 2}]`). The source is one expression, after any number of
+    `let name = value;` lines; `//` starts a comment. Inputs: `x` and `y` (the point about the
+    layer's centre, turned by `angle`, in periods of `scale`), `time` (seconds) and `pointer.x`,
+    `pointer.y` (in the same units as `x` and `y`). In the prototype player `time` counts the
+    seconds since the screen or overlay showed and `pointer` follows the pointer over it, and with
+    the Motion timeline open `time` is the playhead and `pointer` the pointer over the canvas: the
+    layer redraws each frame they change, through Smart Animate transitions too. A pattern fill's
+    cells play their source's `time` and read `pointer` at its centre. The editing canvas, a still drawing and every export use
+    `time` 0 and the pointer at the centre. Constants `pi` and `tau`; operators `+ - * / %` and unary `-`,
+    with brackets; functions `sin cos tan asin acos atan atan2(y, x) sqrt exp ln pow(a, b) abs
+    sign floor ceil round fract min(a, b) max(a, b) clamp(v, lo, hi) mix(a, b, t) step(edge, v)
+    smoothstep(lo, hi, v) length(x, y)`. There are no loops: a source is refused when it would
+    take more than 256 steps a pixel or nest more than 32 values deep, when it is longer than
+    4,000 characters, or when the shader has more than 32 `params`. A source with an error, or
+    one refused, is kept but draws nothing (the layer looks and exports as without the effect);
+    `effect.add`, `effect.set` and `node.set` with `effects` still succeed and say why in
+    `warnings`, with the character where it went wrong; opening a file that holds one says so too
+    (the layer and the reason, among the open's `repairs`), and keeps the code as written. The four built-in patterns written this
+    way draw the same pixels, for example rings: `0.5 + 0.5 * sin(tau * length(x, y))`, and
+    swirl: `0.5 + 0.5 * sin(tau * (length(x, y) + 3 * atan2(y, x) / tau))`.
+  - **In the Design panel:** a code shader's settings show its source in a code field, saved
+    when the field loses focus (Tab, or a click elsewhere) as one undo step; code left unfinished
+    when another layer is selected is dropped. Why the code can't be drawn shows under the field,
+    with its line, and the field stays editable. Each name the code reads that the language
+    doesn't define (not an input, constant, function or `let` name) becomes a parameter with a
+    number field of its own: a new one starts at 1, one still read keeps its value, and one no
+    longer read goes. Each parameter edit is one undo step. Through `effect.set`, `source` and
+    `params` are set as given, without this.
 - **Exports:** PNG, PDF and SVG draw the same pixels as the canvas. PDF and SVG keep layers vector
   and embed images for what vectors can't show: background blur and glass (from what lies under
-  the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise and texture
-  in PDF; noise grains (an image over the vector layer), texture and progressive layer blur (the
+  the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise, texture and shader
+  in PDF; noise grains (an image over the vector layer), texture, shader and progressive layer blur (the
   layer whole) in SVG, where uniform layer blur and shadows stay SVG filters.
 - **PDF for print:** a bleed grows each page by that much on every side and shows what lies past
   the frame there (the frame's fills reach out to the bleed edge with gradients and images in
@@ -2408,9 +2835,11 @@ through the outlines of its layers.
   starting 3 pt outside the bleed, in registration colour. MediaBox is the sheet, BleedBox the
   trim grown by the bleed, TrimBox the frame. CMYK converts every colour (fills, strokes, text,
   gradient stops, images and rasterised effects) from sRGB with `K = 1 − max(R, G, B)`,
-  `C = (1 − R − K) / (1 − K)` (M and Y alike), deterministic and profile-free: the file is
-  DeviceCMYK without an output intent, because embedding one needs a CMYK ICC profile and none
-  ships with FigCraft. Soft masks stay RGB (they aren't printed) and transparency groups blend in
+  `C = (1 − R − K) / (1 − K)` (M and Y alike), deterministic: the file is DeviceCMYK.
+  `outputIntent: true` (turns `cmyk` on; with `cmyk: false` it is refused) also names an ICC
+  profile FigCraft generates from that conversion as the file's output intent (`GTS_PDFX`,
+  condition `Custom`), so viewers and print software know which colours the CMYK stands for; the
+  profile describes the arithmetic, not a press. Soft masks stay RGB (they aren't printed) and transparency groups blend in
   RGB, as the PDF writer declares them.
 
 ### Brushes and pen pressure
@@ -2424,7 +2853,12 @@ through the outlines of its layers.
   `rotationJitter` (0–1, up to half a turn) and `scatter` (0–4 weights off the path), repeatably
   from `seed`. The stroke weight sets the brush's size and a width profile scales it along the
   path. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
-  flattens them; dashes don't apply to brushes.
+  flattens them; dashes don't apply to brushes. The layer's caps and joins don't change a brush,
+  but a point's own (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) do: a stretch brush draws a
+  point's join on the outside of a bend there, on each strand of the brush and as far out as the
+  brush is wide there, and a point's cap where an open path starts or ends on it, as wide as the
+  brush is at that end (a pointed end, as the taper's, stays pointed). A scatter brush draws no joins,
+  and a point's cap as a whole disc or square a weight wide, centred on the path's end. A point's own arrow cap puts an arrowhead there.
 - **Pen pressure**: the Pencil records pressure into the stroke's width profile (up to 32 points by
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,
@@ -2455,6 +2889,14 @@ Pass the returned target list to:
   colors row's style picker offers, as for `variable.bind`. With `library` (an enabled library's id,
   name or path) the variable is one that library publishes, copied in linked and read-only in the
   same undo step, as `selection.applyColorStyle` does with a library style.
+- `selection.createColorVariable {targets, collection?, name?, description?}` to make a color
+  variable of the solid color the targets share and bind it to them, as
+  `selection.bindColorVariable` does, in one undo step. It goes in `collection` (a local
+  collection's id or name), else the file's first local collection, else a new collection made in
+  the same step; it is named `name`, else the next free `Color n` in that collection, and holds the
+  color, alpha included, in every mode. It returns `{id, collection}`. Gradients and other paints,
+  text ranges with fills of their own (which can't hold a binding), a name the collection already
+  has, and targets that no longer share one paint are refused.
 - `selection.detachColor {targets}` to unlink the color style and the color variable of those
   slots, keeping their values.
 

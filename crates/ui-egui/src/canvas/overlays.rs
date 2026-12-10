@@ -23,19 +23,20 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     if view.pixel_grid_shown() {
         pixel_grid(app, painter);
     }
-    // Layout grids and frame labels for top-level frames (also those in sections); the focus view
-    // labels only its frame.
+    // Frame labels for top-level frames (also those in sections), layout grids for them and the
+    // frames nested inside; the focus view shows only its frame.
     let focus = ds.focused();
-    for c in boards(&doc, page).iter().filter(|c| focus.is_none_or(|f| f == **c)) {
+    let shown = boards(&doc, page).into_iter().filter(|c| focus.is_none_or(|f| f == *c)).collect::<Vec<_>>();
+    if view.layout_grids {
+        all_layout_grids(app, painter, &doc, &shown);
+    }
+    for c in &shown {
         let Some(n) = doc.node(*c) else { continue };
         let Some(b) = doc.world_bounds(*c) else { continue };
-        // Off-screen frames draw neither grids nor a label (labels sit just outside the frame).
+        // Off-screen frames draw no label (labels sit just outside the frame).
         let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1)).expand(20.0);
         if !on_screen.intersects(app.canvas.rect) {
             continue;
-        }
-        if view.layout_grids && !n.grids.is_empty() && figcraft_layout::grids_shown(&doc, *c) {
-            layout_grids(app, painter, &doc, *c, n);
         }
         // The focus view's bar names its frame.
         // Board objects (stickies, shapes with text, stamps) are frames without a name label.
@@ -199,17 +200,56 @@ fn pixel_grid(app: &FigApp, painter: &egui::Painter) {
     }
 }
 
+/// The layers whose layout grids draw: those of `boards` with grids and every visible layer with
+/// grids inside them, nested at any depth, parents before their children so a child's grid draws
+/// over its parent's. A section's children are boards of their own, so a section isn't entered;
+/// a hidden layer hides its whole branch.
+pub(crate) fn grid_frames(doc: &Document, boards: &[NodeId]) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(NodeId, usize)> = boards.iter().rev().map(|b| (*b, 0)).collect();
+    while let Some((id, depth)) = stack.pop() {
+        let Some(n) = doc.node(id) else { continue };
+        if !n.visible {
+            continue;
+        }
+        if !n.grids.is_empty() {
+            out.push(id);
+        }
+        if !matches!(n.kind, NodeKind::Section { .. }) && depth < 256 {
+            stack.extend(n.children.iter().rev().map(|c| (*c, depth + 1)));
+        }
+    }
+    out
+}
+
+/// The layout grids of every visible frame in `boards`, nested ones too (#3259); off-screen
+/// frames and frames turned off 0° draw none.
+fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, boards: &[NodeId]) {
+    for c in grid_frames(doc, boards) {
+        let Some(n) = doc.node(c) else { continue };
+        let Some(b) = doc.world_bounds(c) else { continue };
+        let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
+        if on_screen.intersects(app.canvas.rect) && figcraft_layout::grids_shown(doc, c) {
+            layout_grids(app, painter, doc, c, n);
+        }
+    }
+}
+
 /// The layout grids of frame `c` (`n`).
 fn layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, c: NodeId, n: &figcraft_doc::Node) {
     let w = doc.world_transform(c);
     for g in n.grids.iter().filter(|g| g.visible) {
         let col = doc_c32(painter.ctx(), g.color);
+        let outlined = figcraft_layout::grid_outlined(g);
         for r in figcraft_layout::grid_lines(g, n.width, n.height) {
             let a = w * Point::new(r.x0, r.y0);
             let b = w * Point::new(r.x1, r.y1);
             let (sa, sb) = (app.to_screen(a.x, a.y), app.to_screen(b.x, b.y));
             if g.kind == figcraft_doc::GridKind::Grid {
                 painter.line_segment([sa, sb], stroke(col, 1.0));
+            } else if outlined {
+                // Opaque columns and rows: their edges only, so the artwork stays visible.
+                painter.rect_stroke(Rect::from_two_pos(sa, sb), CornerRadius::ZERO, stroke(col, 1.0), egui::StrokeKind::Inside);
             } else {
                 painter.rect_filled(Rect::from_two_pos(sa, sb), CornerRadius::ZERO, col);
             }
@@ -437,8 +477,9 @@ fn selection_overlay(
         // Mode: no handles either.
         // Crop mode draws its own marks on the box instead (`handles::crop_marks`).
         let cropping = app.ui.crop.is_some();
-        // A code block keeps only its width: handles on its left and right edges instead of corners.
-        let width_only = figcraft_engine::board::is_one_code_block(doc, sel);
+        // A code block keeps only its width, tape only its length: handles on its left and right
+        // edges (a strip's ends) instead of corners.
+        let width_only = figcraft_engine::board::width_only(doc, sel);
         let handles = if cropping || measuring || app.session.tool.dev_mode || connector.is_some() || geo.locked {
             0
         } else if is_line {
@@ -456,12 +497,18 @@ fn selection_overlay(
                 edge_handle(painter, a, c, col);
             }
         }
-        // Its path handles, one for each portion that can be dragged.
+        // Its path handles, one for each portion that can be dragged: a straight line's own bends
+        // are rings, like its ends but smaller.
         let paths = if app.session.tool.dev_mode { Vec::new() } else { figcraft_engine::board::selected_connector_handles(doc, sel, zoom) };
-        for (_, at) in paths {
+        for (portion, at) in paths {
             let c = app.to_screen(at.x, at.y);
-            painter.circle_filled(c, 3.5, col);
-            painter.circle_stroke(c, 3.5, stroke(Color32::WHITE, 1.0));
+            if sel.first().and_then(|id| figcraft_engine::board::bend_of(doc, *id, portion)).is_some() {
+                painter.circle_filled(c, 4.0, Color32::WHITE);
+                painter.circle_stroke(c, 4.0, stroke(col, 1.5));
+            } else {
+                painter.circle_filled(c, 3.5, col);
+                painter.circle_stroke(c, 3.5, stroke(Color32::WHITE, 1.0));
+            }
         }
         for end in connector.into_iter().flatten().filter(|_| !app.session.tool.dev_mode) {
             let c = app.to_screen(end.x, end.y);
@@ -523,6 +570,16 @@ fn crosshair_overlay(app: &FigApp, painter: &egui::Painter) {
     painter.circle_stroke(c, 3.0, stroke(col, 1.5));
 }
 
+/// `pts` cut where each later piece starts (`breaks`, indices into it, ascending): a held marker
+/// stroke turned arrow draws its head apart from its shaft (#2641).
+fn pieces<'a>(pts: &'a [Pos2], breaks: &[usize]) -> impl Iterator<Item = &'a [Pos2]> {
+    let mut cuts: Vec<usize> = breaks.iter().copied().filter(|b| *b > 0 && *b < pts.len()).collect();
+    cuts.dedup();
+    let starts = std::iter::once(0).chain(cuts.clone());
+    let ends = cuts.into_iter().chain(std::iter::once(pts.len()));
+    starts.zip(ends).filter(|(a, b)| a < b).map(move |(a, b)| &pts[a..b])
+}
+
 fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
     let ov = &app.session.tool.overlay;
     if !ov.pen.is_empty() {
@@ -541,7 +598,10 @@ fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
             let width = (weight * zoom) as f32;
             // The pencil's line is at least a point when zoomed out.
             let width = if app.session.tool.tool == ToolId::Pencil { width.max(1.0) } else { width };
-            painter.add(Shape::line(pts, stroke(doc_c32(painter.ctx(), color), width)));
+            let ink = stroke(doc_c32(painter.ctx(), color), width);
+            for piece in pieces(&pts, &ov.pen_breaks) {
+                painter.add(Shape::line(piece.to_vec(), ink));
+            }
         } else {
             for [x0, y0, x1, y1] in &ov.pen_handles {
                 bezier_handle(painter, app.to_screen(*x0, *y0), app.to_screen(*x1, *y1), 3.5, Color32::WHITE);
@@ -834,6 +894,10 @@ fn vector_overlay(
         Some(VHit::Segment { seg, .. }) => Some(seg),
         _ => None,
     };
+    // Where the fill closes an open loop: fainter than a segment, as there is none to pick there.
+    for [a, b] in &o.fill_edges {
+        painter.line_segment([sp(a), sp(b)], stroke(accent(painter).gamma_multiply(0.6), 1.0));
+    }
     for (i, seg) in o.segments.iter().enumerate() {
         let [a, b, c, d] = [sp(&seg[0]), sp(&seg[1]), sp(&seg[2]), sp(&seg[3])];
         let w = if o.selected_segments.contains(&i) {

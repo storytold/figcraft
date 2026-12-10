@@ -658,6 +658,129 @@ impl Texture {
     }
 }
 
+/// The pattern a shader effect draws: a smooth value between its two colours at every point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ShaderPattern {
+    /// Parallel bands, across the layer at the shader's angle.
+    #[default]
+    Waves,
+    /// Rings around the layer's centre.
+    Rings,
+    /// Arms turning round the layer's centre.
+    Swirl,
+    /// Overlapping waves in several directions.
+    Plasma,
+    /// The value the shader's own [`Shader::source`] works out (see [`crate::shader_code`]).
+    Code,
+}
+
+impl ShaderPattern {
+    pub const ALL: [ShaderPattern; 4] = [ShaderPattern::Waves, ShaderPattern::Rings, ShaderPattern::Swirl, ShaderPattern::Plasma];
+    pub fn label(self) -> &'static str {
+        match self {
+            ShaderPattern::Waves => "Waves",
+            ShaderPattern::Rings => "Rings",
+            ShaderPattern::Swirl => "Swirl",
+            ShaderPattern::Plasma => "Plasma",
+            ShaderPattern::Code => "Code",
+        }
+    }
+}
+
+/// A generated pattern over the layer's pixels, from `color` to `secondary`, in the layer's own
+/// coordinates: it moves, turns and scales with the layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shader {
+    pub pattern: ShaderPattern,
+    /// One period of the pattern (document units).
+    pub scale: f64,
+    /// The pattern's turn about the layer's centre, in degrees clockwise.
+    pub angle: f64,
+    /// Where the pattern is lowest, with its opacity.
+    pub color: Color,
+    /// Where the pattern is highest, with its opacity.
+    pub secondary: Color,
+    pub blend: BlendMode,
+    /// The code a [`ShaderPattern::Code`] shader runs for every pixel.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Named numbers the code reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ShaderParam>,
+}
+
+/// A named number a shader's code reads by name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ShaderParam {
+    pub name: String,
+    pub value: f64,
+}
+
+impl Default for Shader {
+    fn default() -> Self {
+        Self {
+            pattern: ShaderPattern::Waves,
+            scale: 32.0,
+            angle: 0.0,
+            color: Color::new(0.2, 0.3, 1.0, 0.5),
+            secondary: Color::new(1.0, 0.35, 0.6, 0.5),
+            blend: BlendMode::Normal,
+            source: String::new(),
+            params: Vec::new(),
+        }
+    }
+}
+
+impl Shader {
+    /// The smallest and largest period drawn (document units).
+    pub const SCALE_RANGE: (f64, f64) = (0.5, 10_000.0);
+
+    /// The values made safe to draw: the scale within [`Self::SCALE_RANGE`], the angle turned
+    /// into -180–180 and colours sanitised (non-finite numbers at their defaults).
+    pub fn sanitized(&self) -> Shader {
+        let d = Shader::default();
+        let (lo, hi) = Self::SCALE_RANGE;
+        Shader {
+            pattern: self.pattern,
+            scale: if self.scale.is_finite() { self.scale.clamp(lo, hi) } else { d.scale },
+            angle: if self.angle.is_finite() { wrap_degrees(self.angle) } else { d.angle },
+            color: self.color.sanitized(),
+            secondary: self.secondary.sanitized(),
+            blend: self.blend,
+            source: self.source.clone(),
+            params: self
+                .params
+                .iter()
+                .map(|p| ShaderParam { name: p.name.clone(), value: if p.value.is_finite() { p.value } else { 0.0 } })
+                .collect(),
+        }
+    }
+
+    /// A code shader's checked code, or why it can't be drawn (a code shader that can't draws
+    /// nothing); `None` for a built-in pattern.
+    pub fn code(&self) -> Option<Result<crate::ShaderProgram, crate::proto::ExprError>> {
+        (self.pattern == ShaderPattern::Code).then(|| crate::ShaderProgram::compile(&self.source, &self.params))
+    }
+
+    /// The shader with new code whose parameters are the names it reads
+    /// ([`crate::shader_param_names`], at most [`crate::MAX_SHADER_PARAMS`]): a kept name keeps its
+    /// value, a new one starts at 1.
+    pub fn with_source(&self, source: String) -> Shader {
+        let params = crate::shader_param_names(&source)
+            .into_iter()
+            .take(crate::MAX_SHADER_PARAMS)
+            .map(|name| {
+                let value = self.params.iter().find(|p| p.name == name).map_or(1.0, |p| p.value);
+                ShaderParam { name, value }
+            })
+            .collect();
+        Shader { source, params, ..self.clone() }
+    }
+}
+
 /// Glass: the backdrop seen through a pane whose curved edges bend it, split its colours and catch
 /// the light, optionally frosted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -863,6 +986,8 @@ pub enum EffectKind {
     Texture(Texture),
     /// The backdrop through curved glass.
     Glass(Glass),
+    /// A generated pattern over the layer.
+    Shader(Shader),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -878,8 +1003,21 @@ fn yes() -> bool {
 }
 
 impl Effect {
+    /// Whether the effect draws anything: it is visible, and a code shader's code can be drawn.
+    pub fn shows(&self) -> bool {
+        self.visible && !matches!(&self.kind, EffectKind::Shader(s) if matches!(s.code(), Some(Err(_))))
+    }
+
+    /// Why a code shader's code can't be drawn, and where, for people (it is kept, and draws
+    /// nothing); `None` for every other effect.
+    pub fn code_problem(&self) -> Option<String> {
+        let EffectKind::Shader(s) = &self.kind else { return None };
+        let err = s.code()?.err()?;
+        Some(format!("Shader code, at character {}: {}. The shader draws nothing until it is fixed", err.at, err.message))
+    }
+
     /// Effect types in the order the Design panel lists them: (label, type name).
-    pub const TYPES: [(&str, &str); 7] = [
+    pub const TYPES: [(&str, &str); 8] = [
         ("Drop shadow", "dropShadow"),
         ("Inner shadow", "innerShadow"),
         ("Layer blur", "layerBlur"),
@@ -887,6 +1025,7 @@ impl Effect {
         ("Noise", "noise"),
         ("Texture", "texture"),
         ("Glass", "glass"),
+        ("Shader", "shader"),
     ];
 
     fn of(kind: EffectKind) -> Self {
@@ -913,6 +1052,9 @@ impl Effect {
     pub fn glass() -> Self {
         Self::of(EffectKind::Glass(Glass::default()))
     }
+    pub fn shader() -> Self {
+        Self::of(EffectKind::Shader(Shader::default()))
+    }
 
     /// A new effect of a type named like `dropShadow`, `drop shadow` or `DROP_SHADOW` (`blur` is
     /// a layer blur), with its defaults.
@@ -925,6 +1067,7 @@ impl Effect {
             "noise" => Self::noise(),
             "texture" => Self::texture(),
             "glass" => Self::glass(),
+            "shader" => Self::shader(),
             _ => return None,
         })
     }
@@ -938,6 +1081,7 @@ impl Effect {
             EffectKind::Noise(_) => "Noise",
             EffectKind::Texture(_) => "Texture",
             EffectKind::Glass(_) => "Glass",
+            EffectKind::Shader(_) => "Shader",
         }
     }
     /// How far outside the node's bounds this effect can paint (a shadow's spread at a sharp
@@ -972,12 +1116,14 @@ impl Effect {
             _ => None,
         }
     }
-    /// The effect's colour (`secondary`: a duo noise's second colour), if it has one.
+    /// The effect's colour (`secondary`: a duo noise's or a shader's second colour), if it has one.
     pub fn color(&self, secondary: bool) -> Option<Color> {
         match (&self.kind, secondary) {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(s.color),
             (EffectKind::Noise(n), false) => Some(n.color),
             (EffectKind::Noise(n), true) => Some(n.secondary),
+            (EffectKind::Shader(s), false) => Some(s.color),
+            (EffectKind::Shader(s), true) => Some(s.secondary),
             _ => None,
         }
     }
@@ -987,6 +1133,8 @@ impl Effect {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(&mut s.color),
             (EffectKind::Noise(n), false) => Some(&mut n.color),
             (EffectKind::Noise(n), true) => Some(&mut n.secondary),
+            (EffectKind::Shader(s), false) => Some(&mut s.color),
+            (EffectKind::Shader(s), true) => Some(&mut s.secondary),
             _ => None,
         }
     }
@@ -1455,7 +1603,7 @@ impl ExportSize {
     }
 }
 
-/// Print settings of a PDF export: bleed, printer's marks and CMYK colour.
+/// Print settings of a PDF export: bleed, printer's marks, CMYK colour and its output intent.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PrintSettings {
@@ -1470,6 +1618,9 @@ pub struct PrintSettings {
     pub bleed_marks: bool,
     /// CMYK colour (converted from RGB) instead of RGB.
     pub cmyk: bool,
+    /// With `cmyk`: name the profile of the CMYK conversion as the file's output intent.
+    #[serde(alias = "output_intent")]
+    pub output_intent: bool,
 }
 
 impl PrintSettings {
@@ -1483,6 +1634,11 @@ impl PrintSettings {
     /// The bleed made safe: finite, within `0..=MAX_BLEED`.
     pub fn bleed(&self) -> f64 {
         if self.bleed.is_finite() { self.bleed.clamp(0.0, Self::MAX_BLEED) } else { 0.0 }
+    }
+
+    /// Whether the file gets an output intent: CMYK colour with the option on.
+    pub fn writes_output_intent(&self) -> bool {
+        self.cmyk && self.output_intent
     }
 
     pub fn marks(&self) -> bool {

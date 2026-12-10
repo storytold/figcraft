@@ -12,8 +12,9 @@ export DIST="$TEST_WORK/dist"
 mkdir -p "$TEST_WORK/stage/FigCraft.app/Contents/MacOS" "$TEST_WORK/stage/FigCraft.app/Contents/Resources" "$TEST_WORK/checks"
 APP="$TEST_WORK/stage/FigCraft.app"
 cp /usr/bin/true "$APP/Contents/MacOS/FigCraft"
-# Stands in for the bundled CLI (HAS_CLI): the check runs `figcraft-cli --version`.
-cp /usr/bin/true "$APP/Contents/MacOS/figcraft-cli"
+# Stands in for the bundled CLI (HAS_CLI): the check runs `figcraft-cli --version`. Compiled,
+# not copied: /usr/bin/true is arm64e, and macOS kills an ad-hoc re-signed arm64e binary on exec.
+printf 'int main(void) { return 0; }\n' | cc -x c -o "$APP/Contents/MacOS/figcraft-cli" -
 sed -e 's/@VERSION@/0.0.0/g' -e 's/@SHORT_VERSION@/0.0.0/g' -e 's/@BUILD_SHA@/test/g' \
   "$HERE/Info.plist.in" >"$APP/Contents/Info.plist"
 printf 'Test licence\n' >"$APP/Contents/Resources/License.txt"

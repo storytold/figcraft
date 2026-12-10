@@ -600,7 +600,9 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
     n.constrain_proportions = false;
     // A text's resize mode is its sizing (the editor keeps them together; generated documents
     // don't): auto width hugs both axes, auto height its height.
-    if let NodeKind::Text(t) = &n.kind {
+    if let NodeKind::Text(t) = &mut n.kind {
+        // The size an opened file keeps for auto-size text is the layer's size, compared as that.
+        t.saved_size = None;
         let cl = &mut n.child_layout;
         let hug = |s: &mut Sizing| *s = if *s == Sizing::Fixed { Sizing::Hug } else { *s };
         match t.auto_resize {
@@ -727,7 +729,8 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
             | Action::OpenOverlay { dest, .. }
             | Action::SwapOverlay { dest }
             | Action::ChangeTo { dest }
-            | Action::ScrollTo { dest, .. } => *dest = ix(*dest),
+            | Action::ScrollTo { dest, .. }
+            | Action::Video { dest, .. } => *dest = ix(*dest),
             _ => {}
         });
         let animated = it.actions.iter().any(|a| {
@@ -824,6 +827,40 @@ fn a_boolean_groups_corner_radius_round_trips() {
     let n = back.nodes().find(|n| matches!(n.kind, NodeKind::BooleanOp { .. })).unwrap();
     assert!(n.corners.radii.iter().all(|r| (r - 20.0).abs() < 1e-4), "{:?}", n.corners);
     assert!((n.corners.smoothing - 0.6).abs() < 1e-4, "{:?}", n.corners);
+}
+
+#[test]
+fn a_shader_effect_is_left_out_with_a_warning_and_the_others_kept() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let (shadow, blur) = (Effect::drop_shadow(), Effect::of_type("layerBlur").unwrap());
+    doc.get_mut(r).unwrap().effects = vec![shadow.clone(), Effect::shader(), blur.clone()];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("shader")), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    let n = back.nodes().find(|n| n.name == "R").unwrap();
+    let kinds: Vec<&str> = n.effects.iter().map(Effect::label).collect();
+    assert_eq!(kinds, vec![shadow.label(), blur.label()], "the rest keep their order");
+}
+
+/// A tile grid placed away from its layer's corner (a boolean group's, #3423) has no field in the
+/// file: the export says so, and an upright grid at the corner says nothing.
+#[test]
+fn a_tile_grid_placed_in_its_layer_is_a_warning() {
+    use figcraft_doc::color::{ImageScaleMode, Paint, PaintKind};
+    for (placement, warns) in [([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], false), ([0.0, 1.0, -1.0, 0.0, 30.0, -12.0], true)] {
+        let mut doc = Document::new("t");
+        let page = doc.first_page().unwrap();
+        let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+        let mut paint = Paint::image("tiles", ImageScaleMode::Tile);
+        if let PaintKind::Image(img) = &mut paint.kind {
+            img.tile_transform = placement;
+        }
+        doc.get_mut(r).unwrap().fills = vec![paint];
+        let (_, warnings) = export(&doc, None).unwrap();
+        assert_eq!(warnings.iter().any(|w| w.contains("tiled images")), warns, "{placement:?}: {warnings:?}");
+    }
 }
 
 #[test]
@@ -1599,6 +1636,50 @@ fn set_properties_round_trip() {
     assert_eq!(props.get("Label"), Some(&Value::String("Hi".into())));
 }
 
+/// #2045: an instance layer bound to a property and then edited directly (the editor keeps the
+/// edit over the property's value) opens again as it was shown, not with the older value.
+#[test]
+fn edited_layers_bound_to_a_property_round_trip() {
+    let (mut doc, inst) = set_with_properties();
+    // A second text bound to the same property, on the main and (following it) on the instance.
+    let large = doc.nodes().find(|n| n.name == "Size=Large").unwrap().id;
+    let caption = doc.create(large, NodeKind::Text(TextData::new("Button").into()), "Caption", 0.0, 20.0, 60.0, 20.0).unwrap();
+    doc.node_mut(caption).unwrap().prop_refs.insert("characters".into(), "Label".into());
+    let mut copy = doc.node(caption).unwrap().clone();
+    (copy.id, copy.source, copy.parent) = (doc.alloc_id(), Some(caption), None);
+    if let NodeKind::Text(td) = &mut copy.kind {
+        td.characters = "Hi".into();
+        td.runs.clear();
+    }
+    doc.insert(copy, inst, None).unwrap();
+    // Only one of the two is edited directly; the icon is hidden though its property shows it.
+    let kids = doc.node(inst).unwrap().children.clone();
+    for k in kids {
+        let n = doc.node_mut(k).unwrap();
+        match &mut n.kind {
+            NodeKind::Text(td) if n.name == "Label" => td.characters = "Edited".into(),
+            NodeKind::Instance { .. } => {
+                n.visible = false;
+                n.overrides.insert("visible".into());
+            }
+            _ => {}
+        }
+    }
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, _) = import(&bytes, "File").unwrap();
+    let i = back.nodes().find(|n| n.name == "Button" && matches!(n.kind, NodeKind::Instance { .. })).unwrap();
+    let layer = |name: &str| i.children.iter().filter_map(|c| back.node(*c)).find(|c| c.name == name).unwrap();
+    assert_eq!(layer("Label").kind.text().map(|t| t.characters.as_str()), Some("Edited"));
+    assert_eq!(layer("Caption").kind.text().map(|t| t.characters.as_str()), Some("Hi"));
+    assert!(!layer("Icon").visible);
+    // Only the edited layers come back unbound, so the editor finds them edited.
+    assert!(!layer("Label").prop_refs.contains_key("characters") && layer("Caption").prop_refs.contains_key("characters"));
+    // The instance's own value is the one it had: the edit is the layer's, not the property's.
+    let NodeKind::Instance { props, .. } = &i.kind else { panic!() };
+    assert_eq!(props.get("Label"), Some(&Value::String("Hi".into())));
+}
+
 #[test]
 fn an_instance_without_its_mains_maximum_size_overrides_it_with_infinity() {
     let mut doc = Document::new("File");
@@ -1766,4 +1847,55 @@ fn an_ellipse_starting_many_turns_round_comes_back_the_same() {
             assert!((w - sweep).abs() < 1e-5, "start {start}, sweep {sweep}: came back sweeping {w}");
         }
     }
+}
+
+/// Video triggers and every video action are written as the media triggers and the media runtime
+/// action, with their times, and come back the same without a warning.
+#[test]
+fn video_triggers_and_actions_round_trip() {
+    use figcraft_doc::proto::VideoOp;
+    let mut doc = Document::new("Videos");
+    let page = doc.first_page().unwrap();
+    let (video, _, _) = crate::add_image(&mut doc, crate::video::test_clip(&[40, 200, 120]).unwrap()).unwrap();
+    let clip = doc.create(page, NodeKind::Rectangle, "Clip", 0.0, 0.0, 64.0, 64.0).unwrap();
+    let other = doc.create(page, NodeKind::Rectangle, "Other", 100.0, 0.0, 64.0, 64.0).unwrap();
+    for id in [clip, other] {
+        doc.node_mut(id).unwrap().fills = vec![Paint::image(video.clone(), ImageScaleMode::Fill)];
+    }
+    let v = |dest, op, secs| Action::Video { dest, op, secs };
+    let actions = vec![
+        v(clip, VideoOp::Play, 0.0),
+        v(other, VideoOp::Pause, 0.0),
+        v(other, VideoOp::PlayPause, 0.0),
+        v(other, VideoOp::Mute, 0.0),
+        v(other, VideoOp::Unmute, 0.0),
+        v(other, VideoOp::MuteUnmute, 0.0),
+        v(other, VideoOp::SkipForward, 5.0),
+        v(other, VideoOp::SkipBackward, 2.5),
+        v(clip, VideoOp::SkipTo, 0.1),
+    ];
+    let it =
+        |trigger, actions| Interaction { trigger, actions, transition: Transition::Instant, duration_ms: 300, easing: Easing::EaseOut, delay_ms: 0 };
+    doc.node_mut(clip).unwrap().interactions = vec![
+        it(Trigger::AfterVideoEnds, vec![v(other, VideoOp::Play, 0.0)]),
+        it(Trigger::VideoTime { secs: 0.2 }, vec![v(clip, VideoOp::Pause, 0.0)]),
+        it(Trigger::VideoTime { secs: 75.25 }, vec![v(other, VideoOp::SkipTo, 12.125)]),
+        it(Trigger::OnClick, actions.clone()),
+    ];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, warnings) = import(&bytes, "Videos").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_same(&doc, &back, "video interactions");
+    let id = |name: &str| back.nodes().find(|n| n.name == name).unwrap().id;
+    let (clip_back, other_back) = (id("Clip"), id("Other"));
+    let its = &back.node(clip_back).unwrap().interactions;
+    let triggers: Vec<Trigger> = its.iter().map(|i| i.trigger.clone()).collect();
+    assert_eq!(triggers, [Trigger::AfterVideoEnds, Trigger::VideoTime { secs: 0.2 }, Trigger::VideoTime { secs: 75.25 }, Trigger::OnClick]);
+    let relink = |a: &Action| match a {
+        Action::Video { dest, op, secs } => v(if *dest == clip { clip_back } else { other_back }, *op, *secs),
+        a => a.clone(),
+    };
+    assert_eq!(its[2].actions, [v(other_back, VideoOp::SkipTo, 12.125)]);
+    assert_eq!(its[3].actions, actions.iter().map(relink).collect::<Vec<_>>());
 }

@@ -51,6 +51,7 @@ struct Frame {
     background: Option<figcraft_color::Color>,
     dots: Option<crate::Dots>,
     dark_sections: bool,
+    live: crate::Live,
     scale: u64,
     /// The view's top-left in device pixels (page origin × scale).
     px: (i64, i64),
@@ -93,9 +94,15 @@ fn pattern_source(p: &figcraft_color::Paint) -> Option<NodeId> {
 
 /// The pattern sources of every paint `n` draws with: its fills and strokes, its vector regions'
 /// own fills and its text runs' own fills.
-fn pattern_sources_of(n: &Node) -> impl Iterator<Item = NodeId> + '_ {
+pub fn pattern_sources_of(n: &Node) -> impl Iterator<Item = NodeId> + '_ {
     let more = matches!(n.kind, NodeKind::Vector { .. } | NodeKind::Text(_)).then(|| own_paints(n));
     n.fills.iter().chain(&n.strokes).filter_map(pattern_source).chain(more.into_iter().flatten().filter_map(pattern_source))
+}
+
+/// What `n` lends a sibling's edge when the sibling snaps to it, so a frame drawn beside it depends
+/// on it: its box in its parent's space and whether it is opaque; None when it lends none.
+pub fn snap_edge_of(n: &Node) -> Option<(figcraft_geom::Rect, bool)> {
+    crate::draw::snap_edge(n)
 }
 
 /// Whether `n`'s look depends on where a render cuts it: grain effects (noise, texture) work on
@@ -399,6 +406,8 @@ impl Retained {
             && last.background == opts.background
             && last.dots == opts.dots
             && last.dark_sections == opts.dark_sections
+            // shortcut: a moving shader redraws the whole view; patch only its layers' areas if playback profiles slow.
+            && last.live == opts.live
             && last.scale == snapped.scale.to_bits()
             && last.pix.width() == snapped.width
             && last.pix.height() == snapped.height
@@ -440,6 +449,7 @@ impl Retained {
             background: opts.background,
             dots: opts.dots,
             dark_sections: opts.dark_sections,
+            live: opts.live,
             scale: view.scale.to_bits(),
             px,
             fonts,

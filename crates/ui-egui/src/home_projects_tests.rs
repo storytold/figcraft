@@ -1,7 +1,9 @@
 //! The home screen's project library, drawn headless: the sidebar's sections and Favorites, a
-//! folder's page and its breadcrumb, New folder, Delete folder (its files are kept), the context
-//! menu's favourites and Move to folder, dragging a file onto a folder, grid and list keeping the
-//! folder and the filters, empty pages, the search, a missing file, and a save that fails.
+//! folder's page, New folder, Delete folder (its files are kept), the context menu's favourites
+//! and Move to folder, dragging a file onto a folder, grid and list keeping the folder and the
+//! filters, boards found before their pictures are read, empty pages, the search, a missing file,
+//! a save that fails, a library another window changed, a quit that can't keep the library, and
+//! inspection confined to the automation roots.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -12,28 +14,37 @@ use figcraft_engine::Session;
 use figcraft_engine::projects::{Favorite, Projects};
 use serde_json::Value;
 
-use crate::Services;
 use crate::home_projects::KindFilter;
 use crate::layers_drag_tests::Ui;
 use crate::live_tests::{flat, has_text, text_center, texts};
+use crate::{ProjectsNotSaved, Services};
 
 #[derive(Default)]
 struct Log {
     saved: Vec<Projects>,
     /// Saving fails while this is set.
     fail: bool,
+    /// Another window saved this library: a save that doesn't overwrite it is refused.
+    theirs: Option<Projects>,
     revealed: usize,
 }
 
 struct Watch(Arc<Mutex<Log>>);
 impl Services for Watch {
-    fn save_projects(&mut self, projects: &Projects) -> Result<(), String> {
+    fn save_projects(&mut self, projects: &Projects, overwrite: bool) -> Result<(), ProjectsNotSaved> {
         let mut log = self.0.lock().unwrap();
         if log.fail {
-            return Err("disk full".into());
+            return Err(ProjectsNotSaved::Failed("disk full".into()));
         }
+        if log.theirs.is_some() && !overwrite {
+            return Err(ProjectsNotSaved::Changed);
+        }
+        log.theirs = None;
         log.saved.push(projects.clone());
         Ok(())
+    }
+    fn reload_projects(&mut self) -> Result<Projects, String> {
+        self.0.lock().unwrap().theirs.take().ok_or_else(|| "nothing saved".into())
     }
     fn reveal_path(&mut self, _: &std::path::Path) {
         self.0.lock().unwrap().revealed += 1;
@@ -41,7 +52,7 @@ impl Services for Watch {
 }
 
 /// A library on disk: `brand.figcraft` in NORTHWIND BUILDERS (a favourite), `post.figcraft` in no
-/// folder, an empty Social Media folder in Northwind, and `missing.figcraft`, which isn't there.
+/// folder, an empty Social Media folder, and `missing.figcraft`, which isn't there.
 struct Lib {
     u: Ui,
     log: Arc<Mutex<Log>>,
@@ -66,8 +77,10 @@ fn lib(tag: &str) -> Lib {
     let gone = dir.join("missing.figcraft").to_string_lossy().into_owned();
     let mut s = Session::empty();
     s.prefs.getting_started_dismissed = true;
-    let northwind = s.projects.create_folder("NORTHWIND BUILDERS", None, 1).unwrap();
-    let social = s.projects.create_folder("Social Media", Some(&northwind), 2).unwrap();
+    // As the desktop app has it: kept between runs.
+    s.projects.kept = true;
+    let northwind = s.projects.create_folder("NORTHWIND BUILDERS", 1).unwrap();
+    let social = s.projects.create_folder("Social Media", 2).unwrap();
     s.projects.move_files(&[brand.clone(), gone.clone()], Some(&northwind), 3).unwrap();
     s.projects.touch(&post, None, 4);
     s.projects.set_favorite(&Favorite::Folder(northwind.clone()), true, 5).unwrap();
@@ -144,8 +157,8 @@ fn the_sidebar_has_the_library_and_its_favourites_open_a_folder() {
     let s = sidebar(&mut l.u, "NORTHWIND BUILDERS");
     assert_eq!(l.u.app.inspect()["homeSection"], "folder");
     assert_eq!(projects(&l.u)["folder"], l.northwind.as_str());
-    // Its folder, its files (one of them missing) and the breadcrumb back to every folder.
-    for item in ["All folders", "Social Media", "brand", "missing", "File not found"] {
+    // Its files (one of them missing) and the way back to every folder.
+    for item in ["All folders", "brand", "missing", "File not found"] {
         assert!(has_text(&s, item), "{item}: {:?}", texts(&s).iter().map(|t| &t.0).collect::<Vec<_>>());
     }
     assert_eq!(projects(&l.u)["files"], serde_json::json!(["brand", "missing"]));
@@ -169,7 +182,7 @@ fn a_new_folder_is_named_in_its_dialog_and_kept() {
     let s = shapes(&mut l.u);
     click(&mut l.u, last_center(&s, "Create"));
     let lib = &l.u.app.session.projects;
-    let lumen = lib.children(None).into_iter().find(|f| f.name == "LUMEN").expect("made").id.clone();
+    let lumen = lib.folders.iter().find(|f| f.name == "LUMEN").expect("made").id.clone();
     assert_eq!(projects(&l.u)["folder"], lumen.as_str(), "its page shows");
     settle(&mut l.u);
     assert!(l.log.lock().unwrap().saved.last().is_some_and(|p| p.folder(&lumen).is_some()), "kept at once");
@@ -179,14 +192,13 @@ fn a_new_folder_is_named_in_its_dialog_and_kept() {
 }
 
 #[test]
-fn renaming_a_folder_refuses_a_name_beside_it() {
+fn renaming_a_folder_refuses_a_name_another_folder_has() {
     let mut l = lib("rename");
     crate::home_projects::open_folder(&mut l.u.app, &l.social.clone());
-    l.u.app.ui.home_view.projects.dialog = Some(crate::home_projects::Dialog::Rename { id: l.social.clone(), name: "Social Media".into() });
-    let _ = l.u.app.session.projects.create_folder("Apresentações", Some(&l.northwind), 9);
+    let _ = l.u.app.session.projects.create_folder("Apresentações", 9);
     l.u.app.ui.home_view.projects.dialog = Some(crate::home_projects::Dialog::Rename { id: l.social.clone(), name: "apresentações".into() });
     let s = settle(&mut l.u);
-    assert!(has_text(&s, "Another folder here has this name."));
+    assert!(has_text(&s, "Another folder has this name."));
     click(&mut l.u, last_center(&s, "Rename"));
     assert_eq!(l.u.app.session.projects.folder(&l.social).unwrap().name, "Social Media", "refused");
     l.u.app.ui.home_view.projects.dialog = Some(crate::home_projects::Dialog::Rename { id: l.social.clone(), name: "Social".into() });
@@ -203,12 +215,13 @@ fn deleting_a_folder_asks_and_keeps_its_files() {
     let s = shapes(&mut l.u);
     click(&mut l.u, text_center(&s, "Delete folder…"));
     let s = settle(&mut l.u);
-    for line in ["Delete the folder NORTHWIND BUILDERS?", "The 1 folder inside it is deleted too.", "No file is deleted from your disk."] {
+    for line in ["Delete the folder NORTHWIND BUILDERS?", "Its 2 files stay in All projects, in no folder.", "No file is deleted from your disk."] {
         assert!(has_text(&s, line), "{line}: {:?}", texts(&s).iter().map(|t| &t.0).collect::<Vec<_>>());
     }
     click(&mut l.u, last_center(&s, "Delete folder"));
     let p = &l.u.app.session.projects;
-    assert!(p.folders.is_empty());
+    assert!(p.folder(&l.northwind).is_none());
+    assert!(p.folder(&l.social).is_some(), "another folder stays");
     assert_eq!(p.files.len(), 3, "every file is still in the library");
     assert!(p.files.iter().all(|f| f.folder.is_none()));
     assert!(std::path::Path::new(&l.brand).exists(), "and on disk");
@@ -250,6 +263,8 @@ fn the_file_menu_adds_to_favorites_and_moves_to_a_folder() {
 #[test]
 fn a_file_dragged_onto_a_folder_goes_in_it() {
     let mut l = lib("drag");
+    // Social Media in the sidebar's Favorites, to drop on.
+    l.u.app.session.projects.set_favorite(&Favorite::Folder(l.social.clone()), true, 6).unwrap();
     crate::home_projects::open_folder(&mut l.u.app, &l.northwind.clone());
     let s = settle(&mut l.u);
     let (from, to) = (text_center(&s, "brand"), text_center(&s, "Social Media"));
@@ -339,7 +354,7 @@ fn a_failed_save_is_said_once_and_tried_again() {
     l.u.advance_clock(1000.0);
     l.u.frame(vec![]);
     assert!(!l.u.app.session.projects.unsaved);
-    assert!(l.log.lock().unwrap().saved.last().is_some_and(|p| p.children(None).iter().any(|f| f.name == "HARBOR CONSTRUCTION")));
+    assert!(l.log.lock().unwrap().saved.last().is_some_and(|p| p.folders.iter().any(|f| f.name == "HARBOR CONSTRUCTION")));
     assert!(l.u.app.ui.toast.as_ref().is_some_and(|t| t.0 == "Your folders and favorites are saved again"));
 }
 
@@ -355,4 +370,84 @@ fn favorites_show_folders_and_files_and_go_away_without_deleting() {
     let s = settle(&mut l.u);
     assert!(!texts(&s).iter().any(|(t, p, _)| t == "NORTHWIND BUILDERS" && p.x >= 240.0), "off the page");
     assert!(l.u.app.session.projects.folder(&l.northwind).is_some(), "the folder stays");
+}
+
+/// A board not drawn yet reads as a design file: picking Boards first still finds it.
+#[test]
+fn the_boards_filter_finds_boards_whose_pictures_were_never_read() {
+    let mut l = lib("boards");
+    let mut board = figcraft_doc::Document::new("Board");
+    board.kind = figcraft_doc::FileKind::Board;
+    let path = l.dir.join("standup.figcraft");
+    std::fs::write(&path, figcraft_format::save_bytes(&board, None).unwrap()).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    l.u.app.session.projects.touch(&path, None, 7);
+    // Boards picked before All projects was ever drawn: no card has asked for a picture.
+    l.u.app.ui.home_view.projects.kind = KindFilter::Board;
+    l.u.app.ui.home_view.section = crate::home::Section::Projects;
+    let s = settle(&mut l.u);
+    assert!(has_text(&s, "standup"), "{:?}", texts(&s).iter().map(|t| &t.0).collect::<Vec<_>>());
+    assert!(!has_text(&s, "brand") && !has_text(&s, "post"), "design files aren't boards");
+    // The library remembers, so the next start knows without reading the file.
+    assert_eq!(l.u.app.session.projects.file(&path).and_then(|f| f.kind), Some(figcraft_doc::FileKind::Board));
+}
+
+#[test]
+fn a_library_another_window_changed_is_asked_about_not_written_over() {
+    for keep_mine in [false, true] {
+        let mut l = lib(if keep_mine { "changed-mine" } else { "changed-theirs" });
+        let mut theirs = l.u.app.session.projects.clone();
+        theirs.create_folder("STUDIO NINE", 8).unwrap();
+        theirs.kept = false;
+        l.log.lock().unwrap().theirs = Some(theirs);
+        l.u.app.run("projects.createFolder", serde_json::json!({"name": "HARBOR CONSTRUCTION"}));
+        let s = settle(&mut l.u);
+        assert_eq!(projects(&l.u)["changedElsewhere"], true);
+        assert!(l.log.lock().unwrap().saved.is_empty(), "nothing written over theirs");
+        click(&mut l.u, last_center(&s, if keep_mine { "Keep this window's" } else { "Use the other window's" }));
+        settle(&mut l.u);
+        let names: Vec<&str> = l.u.app.session.projects.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names.contains(&"HARBOR CONSTRUCTION"), keep_mine, "{names:?}");
+        assert_eq!(names.contains(&"STUDIO NINE"), !keep_mine, "{names:?}");
+        assert!(l.u.app.session.projects.kept, "still this app's library");
+        assert!(!l.u.app.session.projects.unsaved);
+        assert_eq!(projects(&l.u)["changedElsewhere"], false);
+        assert_eq!(l.log.lock().unwrap().saved.len(), usize::from(keep_mine));
+    }
+}
+
+#[test]
+fn quitting_asks_when_the_library_cant_be_kept() {
+    let mut l = lib("quit");
+    l.log.lock().unwrap().fail = true;
+    l.u.app.run("projects.createFolder", serde_json::json!({"name": "HARBOR CONSTRUCTION"}));
+    let ctx = l.u.ctx.clone();
+    crate::windows::request_close(&mut l.u.app, &ctx);
+    let s = settle(&mut l.u);
+    assert!(!l.u.app.ui.quit, "the app stays open");
+    assert!(projects(&l.u)["quitUnsaved"].as_str().is_some_and(|w| w.contains("disk full")));
+    // Cancel: still open, nothing lost.
+    click(&mut l.u, last_center(&s, "Cancel"));
+    settle(&mut l.u);
+    assert!(!l.u.app.ui.quit && l.u.app.session.projects.unsaved);
+    // Asked again, and quit anyway.
+    crate::windows::request_close(&mut l.u.app, &ctx);
+    let s = settle(&mut l.u);
+    click(&mut l.u, last_center(&s, "Quit anyway"));
+    settle(&mut l.u);
+    assert!(l.u.app.ui.quit);
+}
+
+#[test]
+fn inspection_names_no_file_outside_the_automation_roots() {
+    let mut l = lib("confined");
+    l.u.app.run("projects.favorite", serde_json::json!({"path": l.post.clone(), "on": true}));
+    l.u.app.ui.home_view.projects.dialog = Some(crate::home_projects::Dialog::Forget { paths: vec![l.post.clone()] });
+    let open = projects(&l.u);
+    assert_eq!(open["dialog"]["paths"], serde_json::json!([l.post.clone()]));
+    let roots = Some(Arc::new(figcraft_engine::file_access::Roots::none()));
+    let v = figcraft_engine::file_access::confined(roots.as_ref(), || projects(&l.u));
+    assert_eq!(v["dialog"]["paths"], serde_json::json!([]));
+    assert_eq!(v["favorites"], serde_json::json!(["NORTHWIND BUILDERS"]), "the folder, not the file");
+    assert_eq!(v["files"], serde_json::json!([]));
 }

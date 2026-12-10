@@ -35,7 +35,9 @@ Releases also ship it ready-built for Linux (`figcraft-server-<version>-linux-x8
 - Logs go to standard output (`RUST_LOG=debug` for more). They name files, link ids and addresses,
   never keys, tokens or what files contain; what the operator watches for comes as `key=value`
   lines (`event=published file=… bytes=… ip=… by=public`, `event=refused ip=… reason=…`,
-  `event=report`, `event=expired`, `event=blocked`).
+  `event=report`, `event=expired`, `event=blocked`, and `event=unloaded file=… reason=…` when a
+  file everyone left is let go: `idle` after its minute, `room` to make room for another,
+  `too_large` at once).
 - `GET /healthz` on the same port answers `200 ok` (on any path ending in `/healthz`), for uptime
   checks; nothing else listens. `figcraft-server healthcheck` asks the server on the `listen`
   address for it and exits 0 when it answers, for a container's health check where there is no
@@ -83,6 +85,13 @@ turns online sharing off), then shows a **join code** such as `K7M-2QX-9TD` in p
 Someone else types it under **Share ▸ Join with a code** (or on the home screen, or
 `collab.join {code}`) with the same server in their Preferences, and is in the file. The popover
 switches between the code that lets people edit and the one that only lets them view.
+
+Before **Start sharing**, **Links and codes stop working after** picks how long they open: never
+(the default), a day, a week or 30 days (`collab.share {expires}` takes any time, in seconds since
+1970). The popover then says the date. After it, joining with the code or a link refuses with
+"this link expired on …", as a revoked link refuses; the file and its owner's own links are
+unaffected, and **Stop sharing** then **Start sharing** gives new codes with a new choice. People
+already in the file when the time passes stay until they leave or their connection drops.
 
 The file is its owner's: the app keeps the file's first links and its owner token for itself and
 makes two more links ("Shared (edit)", "Shared (view)" in `figcraft-server links list`) for
@@ -181,7 +190,8 @@ shared from it now for everyone who reaches it: set `team_files = "edit"` (or `"
 someone in, so keep it off on a server open to anyone.
 
 - **What is listed.** A file is on the list while a link of its own has a join code: **Share ▸
-  Start sharing** puts it there (the app makes such links), **Stop sharing** takes it off. Files
+  Start sharing** puts it there (the app makes such links), **Stop sharing** takes it off, and so
+  does the time those links expire (its team link stops opening then too). Files
   only published, or shared with links that have no code, aren't listed. The list names each file,
   when it last changed and how many people are in it, most recently changed first (at most 500).
 - **In the app.** Home ▸ Online asks the server in **Preferences ▸ Server for online sharing** for
@@ -285,7 +295,10 @@ which other files use without anyone copying the library file around.
   panel like a library file: placing a component or applying a style copies it in as a read-only
   linked copy, as for library files. While the Assets panel shows, the app asks the server for a
   newer version at once and then every 30 seconds (a few bytes when nothing changed) and shows
-  **Library updates available**; accepting keeps instance overrides. While the server can't be
+  **Library updates available**; accepting keeps instance overrides. When the file you're in is
+  itself on the server, a publish reaches you at once: the server tells everyone in a file that
+  enables the library over their live session, and the app fetches the new version then (servers
+  and apps from before these notices keep finding updates by asking). While the server can't be
   reached, the last version fetched stays in use. The file keeps the link, token included:
   sharing that file shares read access to the library. When the library file is on the server's
   team list, its team-list link (`figcraft://join?…&team=1`, from **Your online files**) can be
@@ -300,12 +313,18 @@ which other files use without anyone copying the library file around.
 - **Usage.** Each time a file's app asks for the library it reports which of its components the
   file uses and how often, and then how many instances of each the file has detached and inserted
   (counted in the file when you detach one, or place, paste or duplicate one), and how many of its
-  layers use each of the library's styles and variables. **Show usage** in the library file
+  layers use each of the library's styles and variables and set each of its variable modes.
+  **Show usage** in the library file
   (`library.usage`) lists the files and the instances and detaches of each component, the
   insertions and detachments of the past 30 days, 90 days or year, and, by its Type choice, the
-  layers and files using each style and variable with their insertions and detachments. Applying
-  a style or variable, or copying or duplicating content that uses it, inserts it, and the Detach
-  button detaches it. Layers inside instances count for their component. Files are
+  layers and files using each style and variable with their insertions and detachments, and
+  those setting each variable mode with its insertions. Applying a style or variable, or setting
+  a mode, or copying or duplicating content that uses it, inserts it, and the Detach button
+  detaches it. Under each component, style and variable (not variable modes) a small chart shows
+  the period week by week: insertions rise above its middle line and detachments hang below it. Point
+  at a week, or Tab to the chart and step through the weeks with ← and →, to see that week's date
+  and both counts. A row with nothing in the period says so instead. A list longer than eight
+  rows shows the rest with **Show all**. Layers inside instances count for their component. Files are
   told apart by their names; a file's report changes only when its usage does. The server counts
   what a file's totals grow past their highest in the week it hears of it, keeps a year of weeks,
   and counts an undo and a redo once. A server from before these counts refuses the reports
@@ -352,6 +371,16 @@ port as everything else; no other service is involved.
   `figcraft-server plugins remove ID [--version V]` takes a version, or the whole plugin, down (it
   works on a running server too). Installed copies keep working; users can't tell the server to
   remove anything without the key.
+- **Ratings.** Anyone who installed a plugin can rate it 1–5 stars; listings carry each plugin's
+  average and count. There are no accounts: the app rates as a random id it keeps, the server keeps
+  one rating per id (a later one replaces it) and stores only the id's SHA-256, in
+  `plugins/ratings.json`, at most 50,000 ratings in all. Ratings count in the per-address budget of
+  requests that change the server's files. A rating outside 1–5 or for a plugin the directory
+  doesn't hold is refused. `figcraft-server plugins` shows each plugin's average and count, and
+  `figcraft-server plugins clear-ratings ID` forgets a plugin's ratings (moderation; it works on a
+  running server too). Unpublishing a plugin's last version forgets its ratings as well. Since
+  anyone who reaches the server can make up new ids, ratings show what people say, not a vote
+  that can't be stuffed: put the server behind your network if that matters.
 - **Turning it off**: `max_plugins = 0`.
 
 ## Managing files and links
@@ -362,12 +391,14 @@ port as everything else; no other service is involved.
 | `figcraft-server check` | Check the settings (after editing the `--config` file) |
 | `figcraft-server healthcheck` | Exit 0 if the server on the `listen` address answers `/healthz`, 1 if not |
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
+| `figcraft-server files add PATH [--name TEXT]` | Publish a `.figcraft` file as the operator (named after the file unless `--name` is given) and print its id with a new edit and view link: no key travels and no app is needed, so a script on the server's machine can put designs into its own server |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
-| `figcraft-server links list FILE` | A file's links: id, access, created, label |
-| `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT]` | A new link, printed once |
+| `figcraft-server links list FILE` | A file's links: id, access, created, expiry (`never` when it has none), label |
+| `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT] [--expires DAY\|TIME]` | A new link, printed once; with `--expires` it stops opening after that day (`2027-01-31`, UTC) or at that time (`2027-01-31T18:00:00Z`), and joining with it then says it expired |
 | `figcraft-server links revoke FILE LINK` | Revoke a link: it no longer joins, and whoever joined with it is disconnected |
-| `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size and SHA-256 |
+| `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size, rating (average and count) and SHA-256 |
 | `figcraft-server plugins remove ID [--version V]` | Unpublish a version of a plugin, or every version |
+| `figcraft-server plugins clear-ratings ID` | Forget every rating of a plugin |
 | `figcraft-server reports` | What people in files reported to you: when, which file, the link and address they came with, why |
 | `figcraft-server block-ip IP` | Refuse an address (an IPv6 address: its /64) and drop its connections; kept in `blocked.json` |
 | `figcraft-server unblock-ip IP` / `blocked` | Accept it again / list the blocked addresses |
@@ -445,6 +476,7 @@ behaves as before (blocked addresses, report rates and the limits on
 <data>/files/<id>/actions.json its components' insertions and detachments week by week
 <data>/plugins/index.json      the plugin directory: every version kept (manifest fields, size, SHA-256)
 <data>/plugins/<sha256>.bin    a plugin bundle, named by the SHA-256 of its bytes
+<data>/plugins/ratings.json    plugin ratings: by plugin, the stars of each rater (by its id's SHA-256)
 <data>/blocked.json            the addresses the operator blocked
 <data>/reports.json            the last 1,000 reports people sent about files
 ```
@@ -463,6 +495,11 @@ file is used, and when the server stops).
   a leftover, its edits the snapshot lacks are recovered the same way and the damage is reported.
 - **A file everyone left stays loaded for a minute** (at most 16 such files, 256 MiB together),
   its log already synced: someone joining in that time gets it without anything being read again.
+  The 256 MiB count the files' size on disk; loaded, a file takes several times that in memory (a
+  64 MiB file of tens of thousands of layers, several hundred MB). When the minute is up it is let
+  go whether or not anyone connects, and the log says so (`event=unloaded`); how soon the process
+  hands that memory back to the system is up to its memory allocator (see
+  [Deploy on a Linux server](#deploy-on-a-linux-server)).
 - **Damage is skipped and reported, never deleted.** At startup a folder whose description, links
   or snapshot can't be read is left out and logged; a log that ends in a cut-short or damaged
   record loses only that end (logged when the file opens). Leftover temporary files are removed.
@@ -471,7 +508,7 @@ file is used, and when the server stops).
 - An index entry whose bundle is missing or the wrong size is left out at startup and reported;
   bundles are deleted only when their last version is unpublished. A `plugins/index.json` that
   can't be read lists nothing and refuses publishing (nothing is written over it) until it is
-  restored or removed.
+  restored or removed; a `plugins/ratings.json` that can't be read refuses ratings the same way.
 
 ## Backups
 
@@ -583,7 +620,7 @@ What someone can do, by what they hold (the server is reached through TLS at the
 
 | Who | Can | Cannot |
 |---|---|---|
-| Anyone who reaches the server, with nothing | Ask about its hosting (open, operator, terms, limits); on an open server publish files within the limits per address and for everyone; list and download the plugin directory; ask `/healthz`; try join codes, within the limits on wrong ones | Join, read or list any file; see links, reports or blocked addresses; use or learn the server key or anyone's token (none are ever sent back; a presented secret is hashed with SHA-256 and the two digests, always the same length, are compared without stopping at the first difference; hashing and the rest of the request still take time that depends on what was sent); publish plugins; spoof their address through `X-Forwarded-For` (believed only from `trusted_proxy`); get past a block |
+| Anyone who reaches the server, with nothing | Ask about its hosting (open, operator, terms, limits); on an open server publish files within the limits per address and for everyone; list and download the plugin directory and rate its plugins (within the budget of changes per address); ask `/healthz`; try join codes, within the limits on wrong ones | Join, read or list any file; see links, reports or blocked addresses; use or learn the server key or anyone's token (none are ever sent back; a presented secret is hashed with SHA-256 and the two digests, always the same length, are compared without stopping at the first difference; hashing and the rest of the request still take time that depends on what was sent); publish plugins; spoof their address through `X-Forwarded-For` (believed only from `trusted_proxy`); get past a block |
 | Someone with a **join code** | Exactly what its link gives (a view code: the view link's row; a comment code: the comment link's; an edit code: the edit link's), until the code or its link is gone | Get a code for any other link; learn anything from a wrong code but that it is wrong |
 | Someone with a file's **view link** | See that file and everyone's changes and presence in it; read its team library and usage; report it | Change it (the server refuses a viewer's edits); reach any other file; manage links |
 | Someone with a file's **comment link** | What a view link gives, and add, reply to, react to, resolve, move and remove that file's comment threads (anyone's: comments are signed with the name in Preferences, there are no accounts) | Change anything else in it (the server refuses a batch that touches more than comment threads); reach any other file; manage links |
@@ -623,11 +660,12 @@ are larger.
 | Message size | A file's size and 1 MiB (`max_file_mb`, 16 by default when open, or `max_plugin_mb` if larger): checked as the message is read, before anything is decoded; 64 KiB on a connection that only browses plugins (a client sending more is disconnected with the limit as the reason; the app keeps its own copy). On a private server, the larger of that and the core's 64 MiB |
 | A file as it grows | Every batch is checked first (*always*): past `max_file_mb`, past its publisher's `max_mb_per_ip` or past `max_total_mb`, it is refused with the reason and the app rolls it back. A long log is compacted to make room at most once a minute per file (a compaction rewrites the whole file). A file's snapshot also holds the recent batches kept for reconnecting clients, at most `max_log_mb` and a quarter of `max_file_mb` |
 | Recent batches in memory | A quarter of `max_file_mb` (256 KiB at least) per open file; older ones are dropped (a client that missed them catches up with the whole file) |
+| Files everyone left | Kept loaded a minute, at most 16 of them and 256 MiB of them on disk together (the ones left longest go first; a larger file isn't kept), then let go, whether or not anyone connects (*always*) |
 | Bytes queued for slow clients | The largest message and 1 MiB per connection, 32 MiB per block of addresses, 256 MiB for everyone. A message sent to many people counts once for everyone and once per block (twenty colleagues behind one office address cost their block one copy of a broadcast), and welcomes (bounded by the file's size) don't count against blocks, so a whole office can join a file at once. A client that doesn't read its answers is dropped; when everyone's budget runs out, the connection holding the most is dropped |
 | Bytes being read | Messages not yet whole: the largest message and 1 MiB per block, 192 MiB for everyone; past everyone's budget the readers holding the most are cut off until it fits (their bytes count as free at once), and a reader is refused only when it is the biggest |
 | Bytes waiting for the server | 128 MiB of read messages not handled yet: past it a connection is dropped as busy |
 | Connections | `max_connections` (512) in all (*always*); `max_connections_per_ip` (32) per address, ×2 per IPv6 /56 (at most a sixteenth of all), ×4 per /48 (at most an eighth of all), joins included, so no block can take every connection; one-shot requests (asking about hosting, libraries, browsing plugins) can't take the last eighth, which stays for people joining files, and are dropped after 20 idle seconds |
-| Rates | Per address and block: `connects_per_minute`, `publishes_per_hour` (and 32 addresses' worth for everyone), `messages_per_second` (cursors, selections, cursor chat and pings have their own budget beside it, twice that, so an office moving its cursors together doesn't trip it); reports, ten an hour (*always*); requests that change files (join codes, links, renames, removals, blocks, publishing with the key), sixty a minute, with the server key or an owner token too ("too many changes to this server's files from your address…"; listing and looking aren't counted) (*always*); downloads of libraries and plugins, 1 MiB a second with bursts of 16 MiB per address (*always*; a larger one is served once the address's budget is full, which it then pays back at that rate before its next download), checked before anything is read, within 32 MiB a second (512 MiB at once) for libraries and for plugins, everyone together |
+| Rates | Per address and block: `connects_per_minute`, `publishes_per_hour` (and 32 addresses' worth for everyone), `messages_per_second` (cursors, selections, cursor chat and pings have their own budget beside it, twice that, so an office moving its cursors together doesn't trip it); reports, ten an hour (*always*); requests that change files (join codes, links, renames, removals, blocks, publishing with the key, plugin ratings), sixty a minute, with the server key or an owner token too ("too many changes to this server's files from your address…"; listing and looking aren't counted) (*always*); downloads of libraries and plugins, 1 MiB a second with bursts of 16 MiB per address (*always*; a larger one is served once the address's budget is full, which it then pays back at that rate before its next download), checked before anything is read, within 32 MiB a second (512 MiB at once) for libraries and for plugins, everyone together |
 | Team libraries | Only files published with the key hold one on a public server; an archive is at most `max_file_mb` and everything it unpacks to counts against the same cap (*always*), so a zip bomb is refused before it expands |
 | Usage reports | Kept in memory, written at most once a minute per library and when the server stops; at most 1,000 components per file and 200 files per library (*always*) |
 | Disk writes | A batch is confirmed only once it is on disk; when its log can't be written, nobody hears it was accepted: the file closes, everyone in it reconnects and their apps send again what wasn't confirmed. Below 1 GiB (or two of the largest files) free, changes and new files are refused with "the server's disk is nearly full" instead (*always*, where the free space can be told: Unix). The server keeps the last 200 problems for the operator |
@@ -778,6 +816,17 @@ sudo cp figcraft-server.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now figcraft-server
 systemctl status figcraft-server        # logs: journalctl -u figcraft-server
+```
+
+On a small machine with large files (tens of MiB each), the memory allocator matters: with the
+system's (glibc) allocator, memory the server has let go of can stay with the process long after a
+file is unloaded. jemalloc hands it back within seconds and uses less while files are open. To use
+it, install it (`sudo apt install -y libjemalloc2`) and add to the unit's `[Service]` section
+(`sudo systemctl edit figcraft-server`):
+
+```ini
+Environment=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+Environment=MALLOC_CONF=background_thread:true,dirty_decay_ms:2000,muzzy_decay_ms:0
 ```
 
 **4. TLS in front of it.** Point the DNS name's A (and AAAA) record at the server first, then set

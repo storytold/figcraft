@@ -1,4 +1,4 @@
-use figcraft_doc::proto::{Expr, ExprOp, MAX_ACTION_DEPTH};
+use figcraft_doc::proto::{Expr, ExprOp, MAX_ACTION_DEPTH, VideoOp};
 use figcraft_doc::{VariableType, VariableValue};
 
 use super::common::key_codes;
@@ -81,7 +81,20 @@ impl<'d> Exporter<'d> {
                 };
                 let device = e(if pad { "UNKNOWN_CONTROLLER" } else { "KEYBOARD" });
                 event.push(("keyTrigger", o(vec![("keyCodes", arr(codes.into_iter().map(int).collect())), ("triggerDevice", device)])));
+                if it.hold_secs() > 0.0 {
+                    self.warn("key triggers' hold times aren't in the format: they fire as the key goes down");
+                }
                 "ON_KEY_DOWN"
+            }
+            Trigger::KeyRelease { .. } => {
+                self.warn("key release triggers aren't in the format and were left out");
+                return None;
+            }
+            // The layer's own video ends, or reaches the time.
+            Trigger::AfterVideoEnds => "ON_MEDIA_END",
+            Trigger::VideoTime { secs } => {
+                event.push(("mediaHitTime", fl(*secs)));
+                "ON_MEDIA_HIT"
             }
         };
         // A mouse trigger's delay is the event's timeout.
@@ -195,6 +208,30 @@ impl<'d> Exporter<'d> {
                 Some(o(vec![("connectionType", e("CONDITIONAL")), ("conditionalActions", arr(encoded))]))
             }
             Action::Conditional { .. } => None,
+            Action::Video { dest, op, secs } => {
+                let Some(g) = self.guid_of(*dest) else {
+                    self.warn("prototype actions whose destination isn't written were left out");
+                    return None;
+                };
+                let media = match op {
+                    VideoOp::Play => "PLAY",
+                    VideoOp::Pause => "PAUSE",
+                    VideoOp::PlayPause => "TOGGLE_PLAY_PAUSE",
+                    VideoOp::Mute => "MUTE",
+                    VideoOp::Unmute => "UNMUTE",
+                    VideoOp::MuteUnmute => "TOGGLE_MUTE_UNMUTE",
+                    VideoOp::SkipForward => "SKIP_FORWARD",
+                    VideoOp::SkipBackward => "SKIP_BACKWARD",
+                    VideoOp::SkipTo => "SKIP_TO",
+                };
+                let mut f: Fields = vec![("transitionNodeID", g), ("connectionType", e("UPDATE_MEDIA_RUNTIME")), ("mediaAction", e(media))];
+                match op {
+                    VideoOp::SkipForward | VideoOp::SkipBackward => f.push(("mediaSkipByAmount", fl(*secs))),
+                    VideoOp::SkipTo => f.push(("mediaSkipToTime", fl(*secs))),
+                    _ => {}
+                }
+                Some(o(f))
+            }
         }
     }
 

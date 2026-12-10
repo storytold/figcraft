@@ -10,7 +10,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Collection, Document, ModeId, NodeId, PublishedLibrary, Variable, VariableId, VariableType, VariableValue, Variables};
 use figcraft_engine::library;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::a11y::Tip;
@@ -121,10 +121,26 @@ pub struct Pick {
 
 /// Bind `field` of `ids` to `pick` (a library variable is copied in first).
 pub fn bind(app: &mut FigApp, ids: &[NodeId], field: &str, pick: &Pick) {
+    let (cmd, params) = bind_command(ids, field, pick);
+    app.run(cmd, params);
+}
+
+/// The command (and its params) [`bind`] runs.
+pub fn bind_command(ids: &[NodeId], field: &str, pick: &Pick) -> (&'static str, Value) {
     match &pick.library {
-        Some(lib) => app.run("library.bindVariable", json!({"library": lib, "variable": pick.id, "ids": ids, "field": field})),
-        None => app.run("variable.bind", json!({"ids": ids, "field": field, "variable": pick.id})),
-    };
+        Some(lib) => ("library.bindVariable", json!({"library": lib, "variable": pick.id, "ids": ids, "field": field})),
+        None => ("variable.bind", json!({"ids": ids, "field": field, "variable": pick.id})),
+    }
+}
+
+/// The command (and its params) binding `field` of the shared style `style` to `pick` (a library
+/// variable is copied in first, in the same step).
+pub fn style_bind_command(style: &str, field: &str, pick: &Pick) -> (&'static str, Value) {
+    let mut params = json!({"style": style, "field": field, "variable": pick.id});
+    if let Some(lib) = &pick.library {
+        params["library"] = json!(lib);
+    }
+    ("style.bind", params)
 }
 
 /// The enabled libraries this session has read, for pickers and the Variables editor.
@@ -161,7 +177,9 @@ pub fn unconnected_rows(ui: &mut Ui, missing: &[(String, String)], width: f32) {
             let text = trf("{library} isn't connected, so its styles and variables aren't listed: {reason}", &[("library", name), ("reason", why)]);
             let galley = ui.painter().layout(text.clone(), regular(10.0), t.danger, width - 8.0);
             let (r, resp) = ui.allocate_exact_size(vec2(width, galley.size().y + 8.0), Sense::hover());
-            ui.painter().galley(pos2(r.min.x + 4.0, r.min.y + 4.0), galley, t.danger);
+            // Mirrored, the text ends 4 in from the right edge, where its lines start.
+            let x = if widgets::rtl(ui) { r.max.x - 4.0 - galley.size().x } else { r.min.x + 4.0 };
+            ui.painter().galley(pos2(x, r.min.y + 4.0), galley, t.danger);
             crate::a11y::label(&resp, &text);
         }
     });
@@ -239,8 +257,8 @@ pub fn mode_rows<'a>(doc: &'a Document, libs: &'a [Arc<PublishedLibrary>]) -> Ve
 }
 
 /// A picker row: the variable's swatch (colours) or icon, its name, (other types) its value in
-/// the default modes and a check when it is `current` (what the field uses now); true when clicked.
-pub fn variable_row(ui: &mut Ui, vars: &Variables, v: &Variable, width: f32, current: bool) -> bool {
+/// the default modes and a check when it is `current` (what the field uses now).
+pub fn variable_row(ui: &mut Ui, vars: &Variables, v: &Variable, width: f32, current: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     crate::a11y::radio(&resp, &v.name, current);
@@ -248,7 +266,10 @@ pub fn variable_row(ui: &mut Ui, vars: &Variables, v: &Variable, width: f32, cur
         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
     }
     let value = vars.resolve(&v.id, &std::collections::BTreeMap::new());
-    let lead = Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(14.0, 14.0));
+    // Laid out from the left, then mirrored across the row in a mirrored window: the swatch and
+    // name from the right, the value and check on the left.
+    let rtl = widgets::rtl(ui);
+    let lead = widgets::flip_rect(rtl, r, Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(14.0, 14.0)));
     match &value {
         Some(VariableValue::Color(c)) => widgets::paint_swatch(ui.painter(), lead, &figcraft_color::Paint::solid(*c)),
         _ => icons::paint(ui.painter(), lead.shrink(1.0), Icon::Variable, t.menu_text),
@@ -256,17 +277,19 @@ pub fn variable_row(ui: &mut Ui, vars: &Variables, v: &Variable, width: f32, cur
     let end = if current {
         reveal_if_asked(ui, r);
         let check = Rect::from_center_size(pos2(r.max.x - 14.0, r.center().y), vec2(12.0, 12.0));
-        icons::paint(ui.painter(), check, Icon::Check, t.menu_text);
+        icons::paint(ui.painter(), widgets::flip_rect(rtl, r, check), Icon::Check, t.menu_text);
         check.min.x - 4.0
     } else {
         r.max.x - 6.0
     };
-    let name_r = Rect::from_min_max(pos2(r.min.x + 26.0, r.min.y), pos2(end, r.max.y));
+    let name_r = widgets::flip_rect(rtl, r, Rect::from_min_max(pos2(r.min.x + 26.0, r.min.y), pos2(end, r.max.y)));
     if let Some(val) = value.filter(|v| !matches!(v, VariableValue::Color(_))) {
-        ui.painter().text(pos2(end, r.center().y), Align2::RIGHT_CENTER, val.display(), regular(11.0), t.menu_dim);
+        let align = if rtl { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER };
+        ui.painter().text(pos2(widgets::flip_x(rtl, r, end), r.center().y), align, val.display(), regular(11.0), t.menu_dim);
     }
-    ui.painter().with_clip_rect(name_r).text(name_r.left_center(), Align2::LEFT_CENTER, &v.name, regular(11.0), t.menu_text);
-    resp.clicked()
+    let start = if rtl { name_r.right_center() } else { name_r.left_center() };
+    ui.painter().with_clip_rect(name_r).text(start, widgets::start_align(rtl), &v.name, regular(11.0), t.menu_text);
+    resp
 }
 
 /// A group's caption: the collection's name, after its library's name for library variables.
@@ -276,7 +299,7 @@ pub fn group_caption(ui: &mut Ui, lib: Option<&PublishedLibrary>, coll: &Collect
         Some(l) => format!("{} · {}", l.manifest.name, coll.name),
         None => coll.name.clone(),
     };
-    ui.label(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim));
+    widgets::at_start(ui, |ui| ui.label(egui::RichText::new(text).font(regular(10.0)).color(t.menu_dim)));
 }
 
 /// Open the picker for `field` of `ids` at `at`.
@@ -544,8 +567,8 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
         Target::Style { style, field } => doc.style(style).and_then(|st| figcraft_engine::style_vars::field_scopes(&st.kind, field)),
         _ => None,
     };
-    // Prototypes and styles use this file's variables.
-    let local_only = matches!(p.target, Target::Proto(_) | Target::Style { .. } | Target::StyleWeight { .. });
+    // Prototypes use this file's variables; a style's fields copy a library's in too.
+    let local_only = matches!(p.target, Target::Proto(_));
     // A picker offering only this file's variables has no library to warn about.
     let missing = if local_only { Vec::new() } else { unconnected_libraries(app, &doc) };
     let weight_target = matches!(p.target, Target::StyleWeight { .. });
@@ -572,7 +595,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
             && (lib.is_some() || own.is_none_or(|o| figcraft_engine::cmd::variables::alias_target(&doc.variables, o, &v.id).is_ok()))
     };
     let groups = groups(&doc, &libs, keep);
-    let mut chosen: Option<Pick> = None;
+    let mut chosen: Option<(Pick, VariableType)> = None;
     let mut close = false;
     let area = egui::Area::new(Id::unique("variable_picker_area")).order(egui::Order::Foreground).fixed_pos(p.at + vec2(0.0, 4.0)).show(ctx, |ui| {
         // The whole screen's height, not last frame's, so the list grows back after a search (#2043);
@@ -580,7 +603,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
         ui.set_max_height(crate::popover::max_height(ctx.content_rect()));
         egui::Frame::NONE.fill(t.menu).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(240.0);
-            ui.horizontal(|ui| {
+            widgets::start_row(ui, 0.0, |ui| {
                 ui.label(egui::RichText::new(tr("Variables")).font(semibold(11.0)).color(t.menu_text));
             });
             ui.add_space(4.0);
@@ -596,8 +619,8 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                     group_caption(ui, *lib, c);
                     let all = lib.map_or(&doc.variables, |l| &l.doc.variables);
                     for v in vars {
-                        if variable_row(ui, all, v, 224.0, is_current(&doc, current.as_deref(), *lib, v)) {
-                            chosen = Some(Pick { library: lib.map(|l| l.manifest.id.clone()), id: v.id.clone() });
+                        if variable_row(ui, all, v, 224.0, is_current(&doc, current.as_deref(), *lib, v)).clicked() {
+                            chosen = Some((Pick { library: lib.map(|l| l.manifest.id.clone()), id: v.id.clone() }, v.kind));
                         }
                     }
                 }
@@ -621,7 +644,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                     None => (tr("No variables fit here."), tr("No variables yet. Create them in Local variables.")),
                 };
                 let msg = if groups_any_kind(&doc, &libs, p.kind) { fit } else { none };
-                ui.label(egui::RichText::new(msg).font(regular(11.0)).color(t.menu_dim));
+                widgets::at_start(ui, |ui| ui.label(egui::RichText::new(msg).font(regular(11.0)).color(t.menu_dim)));
             }
         });
     });
@@ -636,7 +659,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || clicked_outside {
         close = true;
     }
-    if let Some(pick) = chosen {
+    if let Some((pick, kind)) = chosen {
         match (&p.target, &pick.library) {
             (Target::Bind { ids, field }, _) => bind(app, ids, field, &pick),
             (Target::Alias { variable, mode }, None) => {
@@ -647,12 +670,13 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
             }
             (Target::Proto(slot), _) => crate::proto_editor::pick_variable(app, slot, &pick.id),
             (Target::Style { style, field }, _) => {
-                app.run("style.bind", json!({"style": style, "field": field, "variable": pick.id}));
+                let (cmd, params) = style_bind_command(style, field, &pick);
+                app.run(cmd, params);
             }
             (Target::StyleWeight { style }, _) => {
-                let number = app.session.ds().is_ok_and(|d| d.doc.variables.get_by_id(&pick.id).is_some_and(|v| v.kind == VariableType::Number));
-                let field = if number { "fontWeight" } else { "fontStyle" };
-                app.run("style.bind", json!({"style": style, "field": field, "variable": pick.id}));
+                let field = if kind == VariableType::Number { "fontWeight" } else { "fontStyle" };
+                let (cmd, params) = style_bind_command(style, field, &pick);
+                app.run(cmd, params);
             }
         }
         close = true;

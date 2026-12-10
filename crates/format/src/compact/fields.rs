@@ -13,7 +13,7 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, StrokeProps,
+    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, Shared, StrokeProps,
     StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
 };
 use serde::Serialize;
@@ -128,6 +128,7 @@ compact_mirror_fields! {
         "clip" => clip: bool => eq_plain,
         "is_mask" => is_mask: bool => eq_plain,
         "mask_type" => mask_type: MaskType => eq_plain,
+        "show_mask" => show_mask: bool => eq_plain,
         "grids" => grids: Vec<LayoutGrid> => eq_vec_exact,
         "exports" => exports: Vec<ExportSetting> => eq_vec_exact,
         "interactions" => interactions: Vec<Interaction> => eq_vec_exact,
@@ -151,6 +152,7 @@ compact_mirror_fields! {
         "dev_resources" => dev_resources: Vec<DevResource> => eq_plain,
         "measurements" => measurements: Vec<Measurement> => eq_vec_exact,
         "board" => board: Option<BoardItem> => eq_opt_exact,
+        "markdown" => markdown: Option<Shared<String>> => eq_plain,
     ]
 }
 
@@ -182,6 +184,7 @@ fn every_node_field_visited(n: &Node) {
         clip: _,
         is_mask: _,
         mask_type: _,
+        show_mask: _,
         grids: _,
         guides: _,
         exports: _,
@@ -208,6 +211,7 @@ fn every_node_field_visited(n: &Node) {
         dev_resources: _,
         measurements: _,
         board: _,
+        markdown: _,
     } = n;
 }
 
@@ -471,7 +475,7 @@ fn eq_region(a: &Region, b: &Region) -> bool {
         (Some(pa), Some(pb)) => eq_f64(&pa.width, &pb.width) && eq_f64(&pa.height, &pb.height) && eq_affine(&pa.transform, &pb.transform),
         _ => false,
     };
-    a.winding == b.winding && a.loops == b.loops && fills_ok && space_ok
+    a.winding == b.winding && a.loops == b.loops && fills_ok && space_ok && a.fill_style == b.fill_style && a.bound == b.bound
 }
 
 pub(super) fn exact_vector_network_eq(a: &VectorNetwork, b: &VectorNetwork) -> bool {
@@ -542,6 +546,7 @@ fn eq_text_data(a: &TextData, b: &TextData) -> bool {
         && eq_vec_exact(&a.runs, &b.runs)
         && eq_opt_exact(&a.path, &b.path)
         && eq_opt_exact(&a.saved_breaks, &b.saved_breaks)
+        && eq_opt_exact(&a.saved_size, &b.saved_size)
 }
 
 pub(super) fn exact_kind_eq(a: &NodeKind, b: &NodeKind) -> bool {

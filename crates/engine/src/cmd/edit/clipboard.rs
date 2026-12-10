@@ -48,9 +48,12 @@ fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
     let ids = z_sorted(doc, &roots(doc, ids));
     let mut nodes = Vec::new();
     let mut images = BTreeMap::new();
+    // A mind map layer hidden only by a fold is copied shown: a fold pasted with it hides it again.
+    let away = crate::board::hidden_by_fold(doc);
     for i in &ids {
         let world = doc.world_transform(*i);
         let mut sub: Vec<Node> = doc.subtree(*i).into_iter().filter_map(|x| doc.node(x).cloned()).collect();
+        sub.iter_mut().filter(|n| away.contains(&n.id)).for_each(|n| n.visible = true);
         // Store the root's transform in page space so pastes land where it was.
         if let Some(r) = sub.first_mut() {
             r.transform = world;
@@ -290,6 +293,9 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     let foreign = clip.source.as_ref().filter(|_| s.ds().is_ok_and(|d| d.uid != clip.source_doc));
     let copy_local = s.ds()?.uid == clip.source_doc;
     let doc = s.doc_mut()?;
+    if crate::markdown_doc::document_of(doc, parent).is_some() {
+        return Err(bad("edit.paste", crate::markdown_doc::NO_LAYERS_IN));
+    }
     for (k, v) in &clip.images {
         doc.images.entry(k.clone()).or_insert_with(|| v.clone());
     }
@@ -363,10 +369,19 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
 /// binding that names no variable here would dangle (#2524).
 fn drop_dangling_bindings(doc: &mut Document, pasted: impl Iterator<Item = NodeId>) {
     for id in pasted {
-        let Some(n) = doc.node(id).filter(|n| n.bound.values().any(|v| doc.variables.get_by_id(v).is_none())) else { continue };
+        let Some(n) = doc.node(id).filter(|n| n.bound_variables().any(|v| doc.variables.get_by_id(v).is_none())) else { continue };
         let kept = n.bound.iter().filter(|(_, v)| doc.variables.get_by_id(v).is_some()).map(|(f, v)| (f.clone(), v.clone())).collect();
+        let known: std::collections::BTreeSet<String> = doc.variables.variables.iter().map(|v| v.id.clone()).collect();
         if let Ok(n) = doc.get_mut(id) {
             n.bound = kept;
+            // A vector region's paints, as the layer's.
+            if let figcraft_doc::NodeKind::Vector { network } = &mut n.kind
+                && network.regions.iter().any(|r| r.bound.values().any(|v| !known.contains(v)))
+            {
+                for region in network.regions.iter_mut() {
+                    crate::cmd::styles::unbind_region(region, |v| !known.contains(v));
+                }
+            }
         }
     }
 }
@@ -427,11 +442,22 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         _ if below_the_variants.is_some() => below_the_variants,
         _ => {
             let b = s.clipboard.bounds;
+            let v = &s.ds()?.view;
+            let (ox, oy) = v.origin();
+            let vr = figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom.max(1e-9), oy + v.vh / v.zoom.max(1e-9));
             match (target, b) {
                 (Some(t), Some(b)) => match doc.world_bounds(t) {
                     Some(tb) => {
+                        let seen = tb.intersect(vr);
+                        // Kept only where it shows when any of the frame does: a tall frame scrolled
+                        // to its end hides its top (#3035).
+                        // Overlap along one axis; a straight line's zero length counts on the edges.
+                        let meets = |a0: f64, a1: f64, b0: f64, b1: f64| if a1 > a0 { a0 < b1 && b0 < a1 } else { b0 <= a0 && a0 <= b1 };
                         let fits = |(x, y): (f64, f64)| {
-                            tb.contains(figcraft_geom::Point::new(x, y)) && tb.contains(figcraft_geom::Point::new(x + b.width(), y + b.height()))
+                            let r = figcraft_geom::Rect::new(x, y, x + b.width(), y + b.height());
+                            tb.contains(r.origin())
+                                && tb.contains(figcraft_geom::Point::new(r.x1, r.y1))
+                                && (seen.is_zero_area() || (meets(r.x0, r.x1, vr.x0, vr.x1) && meets(r.y0, r.y1, vr.y0, vr.y1)))
                         };
                         // Copied from inside a frame: the same place in this one, when it fits (#2967).
                         let same_place =
@@ -439,16 +465,25 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                         match same_place {
                             Some(at) => Some(at),
                             None if fits((b.x0, b.y0)) => None,
-                            None => Some((tb.center().x - b.width() / 2.0, tb.center().y - b.height() / 2.0)),
+                            // The middle of the frame's part in view, kept inside the frame: a tall
+                            // frame's centre can be far off screen (#3035). A turned frame's bounds
+                            // reach past its shape, so it keeps its centre.
+                            None => {
+                                let turned = !figcraft_geom::is_axis_aligned(doc.world_transform(t));
+                                let c = if seen.is_zero_area() || turned { tb.center() } else { seen.center() };
+                                // Centred, then moved inside the frame when it fits there, else centred on the frame.
+                                let place = |c: f64, len: f64, lo: f64, hi: f64| {
+                                    let at = c - len / 2.0;
+                                    if len <= hi - lo { at.clamp(lo, hi - len) } else { (lo + hi - len) / 2.0 }
+                                };
+                                Some((place(c.x, b.width(), tb.x0, tb.x1), place(c.y, b.height(), tb.y0, tb.y1)))
+                            }
                         }
                     }
                     None => None,
                 },
                 (None, Some(b)) => {
                     // Off-screen originals paste at the viewport centre.
-                    let v = &s.ds()?.view;
-                    let (ox, oy) = v.origin();
-                    let vr = figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom.max(1e-9), oy + v.vh / v.zoom.max(1e-9));
                     if vr.intersect(b).is_zero_area() { Some((v.cx - b.width() / 2.0, v.cy - b.height() / 2.0)) } else { None }
                 }
                 _ => None,

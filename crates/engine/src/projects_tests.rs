@@ -19,23 +19,23 @@ fn restarted(p: &Projects) -> Projects {
 #[test]
 fn a_folder_is_created_named_and_kept() {
     let mut p = Projects::default();
-    let id = p.create_folder("  NORTHWIND BUILDERS ", None, 100).unwrap();
+    let id = p.create_folder("  NORTHWIND BUILDERS ", 100).unwrap();
     assert!(p.unsaved);
     let f = p.folder(&id).unwrap();
-    assert_eq!((f.name.as_str(), f.parent.as_deref(), f.created), ("NORTHWIND BUILDERS", None, 100));
+    assert_eq!((f.name.as_str(), f.created), ("NORTHWIND BUILDERS", 100));
     let back = restarted(&p);
     assert_eq!(back.folder(&id).unwrap().name, "NORTHWIND BUILDERS");
     assert!(!back.unsaved);
 }
 
 #[test]
-fn renaming_keeps_the_id_and_refuses_a_name_beside_it() {
+fn renaming_keeps_the_id_and_refuses_a_name_another_folder_has() {
     let mut p = Projects::default();
-    let a = p.create_folder("Lumen", None, 0).unwrap();
-    let b = p.create_folder("Studio Nine", None, 0).unwrap();
+    let a = p.create_folder("Lumen", 0).unwrap();
+    let b = p.create_folder("Studio Nine", 0).unwrap();
     p.rename_folder(&a, "LUMEN Branding").unwrap();
     assert_eq!(restarted(&p).folder(&a).unwrap().name, "LUMEN Branding");
-    // Another folder beside it has the name (case aside): refused, nothing changes.
+    // Another folder has the name (case aside): refused, nothing changes.
     assert!(p.rename_folder(&b, "lumen branding").is_err());
     assert!(p.rename_folder(&b, "   ").is_err());
     assert_eq!(p.folder(&b).unwrap().name, "Studio Nine");
@@ -45,30 +45,13 @@ fn renaming_keeps_the_id_and_refuses_a_name_beside_it() {
 }
 
 #[test]
-fn subfolders_keep_their_hierarchy() {
+fn the_same_name_twice_gets_a_number() {
     let mut p = Projects::default();
-    let northwind = p.create_folder("NORTHWIND BUILDERS", None, 0).unwrap();
-    let social = p.create_folder("Social Media", Some(&northwind), 0).unwrap();
-    let posts = p.create_folder("Posts", Some(&social), 0).unwrap();
-    let back = restarted(&p);
-    assert_eq!(back.children(None).iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), [northwind.as_str()]);
-    assert_eq!(back.children(Some(&northwind))[0].id, social);
-    assert_eq!(back.folder_path(&posts), "NORTHWIND BUILDERS / Social Media / Posts");
-    assert_eq!(back.depth(&posts), 3);
-    assert_eq!(back.descendants(&northwind), [northwind.clone(), social.clone(), posts.clone()]);
-    assert!(p.create_folder("x", Some("f999"), 0).is_err(), "an unknown parent is refused");
-}
-
-#[test]
-fn the_same_name_twice_gets_a_number_and_other_parents_may_repeat_it() {
-    let mut p = Projects::default();
-    let a = p.create_folder("Branding", None, 0).unwrap();
-    let b = p.create_folder("branding", None, 0).unwrap();
-    let c = p.create_folder("Branding", None, 0).unwrap();
+    let a = p.create_folder("Branding", 0).unwrap();
+    let b = p.create_folder("branding", 0).unwrap();
+    let c = p.create_folder("Branding", 0).unwrap();
     assert_eq!(p.folder(&b).unwrap().name, "branding 2");
     assert_eq!(p.folder(&c).unwrap().name, "Branding 3");
-    let inside = p.create_folder("Branding", Some(&a), 0).unwrap();
-    assert_eq!(p.folder(&inside).unwrap().name, "Branding", "another parent may have it");
     assert_ne!(a, b);
     assert_ne!(b, c);
 }
@@ -76,19 +59,19 @@ fn the_same_name_twice_gets_a_number_and_other_parents_may_repeat_it() {
 #[test]
 fn names_are_cleaned_and_capped() {
     let mut p = Projects::default();
-    let id = p.create_folder("a\nb\tc", None, 0).unwrap();
+    let id = p.create_folder("a\nb\tc", 0).unwrap();
     assert_eq!(p.folder(&id).unwrap().name, "a b c");
     let long = "é".repeat(MAX_NAME + 50);
-    let id = p.create_folder(&long, None, 0).unwrap();
+    let id = p.create_folder(&long, 0).unwrap();
     assert_eq!(p.folder(&id).unwrap().name.chars().count(), MAX_NAME);
-    let id = p.create_folder("", None, 0).unwrap();
+    let id = p.create_folder("", 0).unwrap();
     assert_eq!(p.folder(&id).unwrap().name, UNTITLED);
 }
 
 #[test]
 fn files_move_into_folders_and_out_and_stay_known() {
     let mut p = Projects::default();
-    let northwind = p.create_folder("Northwind", None, 0).unwrap();
+    let northwind = p.create_folder("Northwind", 0).unwrap();
     assert!(p.touch("/w/logo.figcraft", None, 5));
     assert!(!p.touch("/w/logo.figcraft", None, 6), "a known file is left as it is");
     assert_eq!(p.move_files(&paths(&["/w/logo.figcraft", "/w/post.figcraft"]), Some(&northwind), 7).unwrap(), 2);
@@ -107,7 +90,7 @@ fn files_move_into_folders_and_out_and_stay_known() {
 #[test]
 fn favourite_folders_and_files_come_and_go_without_touching_them() {
     let mut p = Projects::default();
-    let northwind = p.create_folder("Northwind", None, 0).unwrap();
+    let northwind = p.create_folder("Northwind", 0).unwrap();
     p.move_files(&paths(&["/w/a.figcraft"]), Some(&northwind), 0).unwrap();
     assert!(p.set_favorite(&Favorite::Folder(northwind.clone()), true, 0).unwrap());
     assert!(!p.set_favorite(&Favorite::Folder(northwind.clone()), true, 0).unwrap(), "once only");
@@ -125,44 +108,20 @@ fn favourite_folders_and_files_come_and_go_without_touching_them() {
 }
 
 #[test]
-fn deleting_a_folder_keeps_its_files_in_its_parent() {
+fn deleting_a_folder_keeps_its_files_in_no_folder() {
     let mut p = Projects::default();
-    let northwind = p.create_folder("Northwind", None, 0).unwrap();
-    let social = p.create_folder("Social", Some(&northwind), 0).unwrap();
-    let posts = p.create_folder("Posts", Some(&social), 0).unwrap();
-    p.move_files(&paths(&["/w/a.figcraft"]), Some(&social), 0).unwrap();
-    p.move_files(&paths(&["/w/b.figcraft"]), Some(&posts), 0).unwrap();
+    let northwind = p.create_folder("Northwind", 0).unwrap();
+    let social = p.create_folder("Social", 0).unwrap();
+    p.move_files(&paths(&["/w/a.figcraft", "/w/b.figcraft"]), Some(&social), 0).unwrap();
     p.move_files(&paths(&["/w/c.figcraft"]), Some(&northwind), 0).unwrap();
-    p.set_favorite(&Favorite::Folder(posts.clone()), true, 0).unwrap();
-    let d = p.delete_folder(&social).unwrap();
-    assert_eq!(d, Deleted { folders: 2, files: 2, to: Some(northwind.clone()) });
-    assert!(p.folder(&social).is_none() && p.folder(&posts).is_none());
+    p.set_favorite(&Favorite::Folder(social.clone()), true, 0).unwrap();
+    assert_eq!(p.delete_folder(&social).unwrap(), 2);
+    assert!(p.folder(&social).is_none());
     assert_eq!(p.files.len(), 3, "no file is lost");
-    assert_eq!(p.files_in(Some(&northwind)).count(), 3);
+    assert_eq!(p.files_in(None).count(), 2);
+    assert_eq!(p.files_in(Some(&northwind)).count(), 1, "another folder's files stay in it");
     assert!(p.favorites.is_empty(), "a deleted folder's favourite goes with it");
-    // At the top level the files end up in no folder.
-    let d = p.delete_folder(&northwind).unwrap();
-    assert_eq!(d.to, None);
-    assert_eq!(p.files_in(None).count(), 3);
     assert!(p.delete_folder("f404").is_err());
-}
-
-#[test]
-fn a_folder_moves_but_never_into_itself() {
-    let mut p = Projects::default();
-    let a = p.create_folder("A", None, 0).unwrap();
-    let b = p.create_folder("B", Some(&a), 0).unwrap();
-    let c = p.create_folder("C", None, 0).unwrap();
-    assert!(p.move_folder(&a, Some(&b)).is_err(), "into a folder inside it");
-    assert!(p.move_folder(&a, Some(&a)).is_err());
-    p.move_folder(&b, Some(&c)).unwrap();
-    assert_eq!(p.folder(&b).unwrap().parent.as_deref(), Some(c.as_str()));
-    // A folder with that name there already: a number.
-    let b2 = p.create_folder("B", None, 0).unwrap();
-    p.move_folder(&b2, Some(&c)).unwrap();
-    assert_eq!(p.folder(&b2).unwrap().name, "B 2");
-    p.move_folder(&b, None).unwrap();
-    assert_eq!(p.folder(&b).unwrap().parent, None);
 }
 
 #[test]
@@ -178,7 +137,7 @@ fn removing_from_the_library_forgets_only_the_record() {
 #[test]
 fn a_moved_file_is_found_again_with_its_place() {
     let mut p = Projects::default();
-    let northwind = p.create_folder("Northwind", None, 0).unwrap();
+    let northwind = p.create_folder("Northwind", 0).unwrap();
     p.move_files(&paths(&["/old/a.figcraft"]), Some(&northwind), 0).unwrap();
     p.set_favorite(&Favorite::File("/old/a.figcraft".into()), true, 0).unwrap();
     p.relink("/old/a.figcraft", "/new/a.figcraft").unwrap();
@@ -193,13 +152,13 @@ fn a_moved_file_is_found_again_with_its_place() {
 #[test]
 fn ids_are_never_reused() {
     let mut p = Projects::default();
-    let a = p.create_folder("A", None, 0).unwrap();
+    let a = p.create_folder("A", 0).unwrap();
     p.delete_folder(&a).unwrap();
-    let b = p.create_folder("B", None, 0).unwrap();
+    let b = p.create_folder("B", 0).unwrap();
     assert_ne!(a, b);
     let back = restarted(&p);
     let mut back = back;
-    let c = back.create_folder("C", None, 0).unwrap();
+    let c = back.create_folder("C", 0).unwrap();
     assert!(c != a && c != b);
 }
 
@@ -208,11 +167,11 @@ fn damaged_references_are_repaired_and_counted() {
     let text = r#"{
         "version": 1, "next_id": 1,
         "folders": [
-            {"id": "f1", "name": "A", "parent": "f2"},
-            {"id": "f2", "name": "B", "parent": "f1"},
+            {"id": "f1", "name": "A"},
+            {"id": "f2", "name": "B"},
             {"id": "f1", "name": "duplicate"},
-            {"id": "f3", "name": "  ", "parent": "gone"},
-            {"id": "f4", "name": "Self", "parent": "f4"}
+            {"id": "f3", "name": "  "},
+            {"id": "", "name": "No id"}
         ],
         "files": [
             {"path": "/a.figcraft", "folder": "gone"},
@@ -230,19 +189,14 @@ fn damaged_references_are_repaired_and_counted() {
     }"#;
     let (p, fixes) = Projects::from_json(text).unwrap();
     assert!(fixes > 0);
-    assert_eq!(p.folders.len(), 4);
-    // The cycle is broken: every folder reaches the top.
-    for f in &p.folders {
-        assert!(p.ancestors(&f.id).first().is_some_and(|top| top.parent.is_none()), "{} reaches the top", f.id);
-    }
+    assert_eq!(p.folders.len(), 3, "a duplicate id and an empty one go");
+    assert_eq!(p.folder("f1").unwrap().name, "A", "the first of a duplicate id stays");
     assert_eq!(p.folder("f3").unwrap().name, UNTITLED);
-    assert_eq!(p.folder("f3").unwrap().parent, None);
-    assert_eq!(p.folder("f4").unwrap().parent, None);
     assert_eq!(p.files.len(), 3, "duplicates and empty paths go; /c.figcraft joins as a favourite");
     assert_eq!(p.file("/a.figcraft").unwrap().folder, None, "its folder was gone");
     assert_eq!(p.file("/b.figcraft").unwrap().folder.as_deref(), Some("f2"));
     assert_eq!(p.favorites, [Favorite::File("/c.figcraft".into()), Favorite::Folder("f2".into())]);
-    assert!(p.next_id > 4);
+    assert!(p.next_id > 3);
     // Repaired once, it stays as it is.
     assert_eq!(restarted(&p), p);
 }
@@ -257,17 +211,6 @@ fn text_that_isnt_a_library_is_refused() {
     assert_eq!(empty, Projects::default());
 }
 
-#[test]
-fn files_count_in_a_folder_and_below() {
-    let mut p = Projects::default();
-    let a = p.create_folder("A", None, 0).unwrap();
-    let b = p.create_folder("B", Some(&a), 0).unwrap();
-    p.move_files(&paths(&["/1", "/2"]), Some(&a), 0).unwrap();
-    p.move_files(&paths(&["/3"]), Some(&b), 0).unwrap();
-    assert_eq!(p.count_in(&a, false), 2);
-    assert_eq!(p.count_in(&a, true), 3);
-}
-
 // ------------------------------------------------------------------------------------------------
 // The `projects.*` commands.
 
@@ -276,6 +219,13 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// A session whose library an app keeps, as the desktop app's is.
+fn kept() -> Session {
+    let mut s = Session::empty();
+    s.projects.kept = true;
+    s
 }
 
 fn run(s: &mut Session, id: &str, p: serde_json::Value) -> serde_json::Value {
@@ -306,9 +256,9 @@ fn a_saved_file_joins_the_library_and_stays_when_it_leaves_the_recent_files() {
 
 #[test]
 fn folders_files_and_favourites_through_commands() {
-    let mut s = Session::empty();
+    let mut s = kept();
     let northwind = run(&mut s, "projects.createFolder", json!({"name": "NORTHWIND BUILDERS"}))["id"].as_str().unwrap().to_string();
-    let social = run(&mut s, "projects.createFolder", json!({"name": "Social Media", "parent": northwind}))["id"].as_str().unwrap().to_string();
+    let social = run(&mut s, "projects.createFolder", json!({"name": "Social Media"}))["id"].as_str().unwrap().to_string();
     let r = run(&mut s, "projects.moveFiles", json!({"paths": ["/w/post.figcraft"], "folder": social}));
     assert_eq!(r["moved"], 1);
     run(&mut s, "projects.favorite", json!({"folder": northwind}));
@@ -323,8 +273,9 @@ fn folders_files_and_favourites_through_commands() {
     assert_eq!(all["favorites"][0], json!({"type": "folder", "id": northwind}));
     // Toggled off again.
     assert_eq!(run(&mut s, "projects.favorite", json!({"folder": northwind}))["favorite"], false);
-    let d = run(&mut s, "projects.deleteFolder", json!({"id": northwind}));
-    assert_eq!(d, json!({"folders": 2, "files": 1, "to": null}));
+    run(&mut s, "projects.deleteFolder", json!({"id": northwind}));
+    let d = run(&mut s, "projects.deleteFolder", json!({"id": social}));
+    assert_eq!(d, json!({"files": 1}));
     assert_eq!(s.projects.files.len(), 1);
     assert_eq!(run(&mut s, "projects.removeFiles", json!({"path": "/w/post.figcraft"}))["removed"], 1);
     assert!(s.projects.files.is_empty() && s.projects.favorites.is_empty());
@@ -332,14 +283,12 @@ fn folders_files_and_favourites_through_commands() {
 
 #[test]
 fn bad_parameters_are_refused_and_change_nothing() {
-    let mut s = Session::empty();
+    let mut s = kept();
     let before = s.projects.clone();
     for (id, p) in [
-        ("projects.createFolder", json!({"name": "x", "parent": "f9"})),
         ("projects.renameFolder", json!({"id": "f9", "name": "x"})),
         ("projects.renameFolder", json!({"id": "f9"})),
         ("projects.deleteFolder", json!({})),
-        ("projects.moveFolder", json!({"id": "f9"})),
         ("projects.moveFiles", json!({"paths": []})),
         ("projects.moveFiles", json!({"paths": [""]})),
         ("projects.moveFiles", json!({"paths": "nope"})),
@@ -347,7 +296,6 @@ fn bad_parameters_are_refused_and_change_nothing() {
         ("projects.favorite", json!({})),
         ("projects.favorite", json!({"folder": "f9"})),
         ("projects.relink", json!({"from": "/a", "to": "/definitely/not/here.figcraft"})),
-        ("projects.importFolder", json!({"path": "/definitely/not/here"})),
         ("projects.list", json!({"folder": "f9"})),
     ] {
         assert!(s.execute(id, &p).is_err(), "{id} {p}");
@@ -357,15 +305,14 @@ fn bad_parameters_are_refused_and_change_nothing() {
 
 #[test]
 fn a_malformed_folder_or_path_list_is_refused_whole() {
-    let mut s = Session::empty();
-    let a = run(&mut s, "projects.createFolder", json!({"name": "A"}))["id"].as_str().unwrap().to_string();
-    let b = run(&mut s, "projects.createFolder", json!({"name": "B", "parent": a}))["id"].as_str().unwrap().to_string();
+    let mut s = kept();
+    let b = run(&mut s, "projects.createFolder", json!({"name": "B"}))["id"].as_str().unwrap().to_string();
     run(&mut s, "projects.moveFiles", json!({"paths": ["/w/a.figcraft", "/w/b.figcraft"], "folder": b}));
     let before = s.projects.clone();
     for (id, p) in [
-        // Not the top level: these would take B and its files out of A.
+        // Not "no folder": these would take the files out of B.
         ("projects.moveFiles", json!({"paths": ["/w/a.figcraft"], "folder": {}})),
-        ("projects.moveFolder", json!({"id": b, "parent": 5})),
+        ("projects.moveFiles", json!({"paths": ["/w/a.figcraft"], "folder": 5})),
         // One entry that isn't a path: nothing moves or goes.
         ("projects.moveFiles", json!({"paths": ["/w/a.figcraft", 42]})),
         ("projects.removeFiles", json!({"paths": ["/w/a.figcraft", null]})),
@@ -373,41 +320,8 @@ fn a_malformed_folder_or_path_list_is_refused_whole() {
         assert!(s.execute(id, &p).is_err(), "{id} {p}");
     }
     assert_eq!(s.projects, before);
-    // `null` still means the top level.
+    // `null` still means no folder.
     assert_eq!(run(&mut s, "projects.moveFiles", json!({"paths": ["/w/a.figcraft"], "folder": null}))["moved"], 1);
-}
-
-#[test]
-fn a_folder_on_disk_is_mirrored_without_touching_its_files() {
-    let dir = temp_dir("import");
-    let root = dir.join("CLIENTS");
-    std::fs::create_dir_all(root.join("Northwind/Social")).unwrap();
-    std::fs::create_dir_all(root.join("Empty")).unwrap();
-    std::fs::create_dir_all(root.join(".hidden")).unwrap();
-    for f in ["Northwind/brand.figcraft", "Northwind/Social/post.fig", "loose.sketch", "Northwind/note.txt", ".hidden/x.figcraft", "Empty/readme.md"]
-    {
-        std::fs::write(root.join(f), b"bytes").unwrap();
-    }
-    let mut s = Session::empty();
-    // A file the user already put in a folder keeps it.
-    let kept = s.projects.create_folder("Mine", None, 0).unwrap();
-    let brand = root.join("Northwind").join("brand.figcraft").to_string_lossy().into_owned();
-    s.projects.move_files(std::slice::from_ref(&brand), Some(&kept), 0).unwrap();
-    let r = run(&mut s, "projects.importFolder", json!({"path": root.to_string_lossy()}));
-    assert_eq!((r["folders"].as_u64(), r["files"].as_u64(), r["capped"].as_bool()), (Some(3), Some(2), Some(false)));
-    let top = r["folder"].as_str().unwrap();
-    assert_eq!(s.projects.folder(top).unwrap().name, "CLIENTS");
-    let names = |parent: &str| s.projects.children(Some(parent)).iter().map(|f| f.name.clone()).collect::<Vec<_>>();
-    assert_eq!(names(top), ["Northwind"], "no folder for one without design files, none for hidden ones");
-    assert_eq!(s.projects.file(&brand).unwrap().folder.as_deref(), Some(kept.as_str()));
-    let post = root.join("Northwind").join("Social").join("post.fig").to_string_lossy().into_owned();
-    assert_eq!(s.projects.folder_path(s.projects.file(&post).unwrap().folder.as_deref().unwrap()), "CLIENTS / Northwind / Social");
-    // The files on disk are as they were.
-    assert_eq!(std::fs::read(root.join("Northwind/Social/post.fig")).unwrap(), b"bytes");
-    assert!(root.join("Empty/readme.md").exists());
-    // A folder without design files is refused.
-    assert!(s.execute("projects.importFolder", &json!({"path": root.join("Empty").to_string_lossy()})).is_err());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -415,8 +329,8 @@ fn a_moved_file_is_located_again() {
     let dir = temp_dir("relink");
     let now = dir.join("new.figcraft");
     std::fs::write(&now, b"x").unwrap();
-    let mut s = Session::empty();
-    let f = s.projects.create_folder("Northwind", None, 0).unwrap();
+    let mut s = kept();
+    let f = s.projects.create_folder("Northwind", 0).unwrap();
     s.projects.move_files(&["/missing/old.figcraft".to_string()], Some(&f), 0).unwrap();
     run(&mut s, "projects.relink", json!({"from": "/missing/old.figcraft", "to": now.to_string_lossy()}));
     assert_eq!(s.projects.file(&now.to_string_lossy()).unwrap().folder.as_deref(), Some(f.as_str()));
@@ -430,7 +344,7 @@ fn a_moved_file_is_located_again() {
 fn folder_ids_running_out_refuse_a_new_folder_instead_of_hanging() {
     let text = format!(r#"{{"next_id":{max},"folders":[{{"id":"f{max}","name":"Last"}}]}}"#, max = u64::MAX);
     let (mut p, _) = Projects::from_json(&text).unwrap();
-    assert!(p.create_folder("Next", None, 0).is_err());
+    assert!(p.create_folder("Next", 0).is_err());
     assert_eq!(p.folders.len(), 1, "nothing was added");
 }
 
@@ -438,27 +352,6 @@ fn folder_ids_running_out_refuse_a_new_folder_instead_of_hanging() {
 fn a_library_text_past_the_size_cap_is_refused() {
     let text = format!(r#"{{"files":[],"pad":"{}"}}"#, " ".repeat(MAX_BYTES));
     assert!(Projects::from_json(&text).is_err());
-}
-
-/// An unreadable folder inside the one imported is counted, not passed over in silence.
-#[cfg(unix)]
-#[test]
-fn an_unreadable_folder_in_an_import_is_reported() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = temp_dir("import-unreadable").join("CLIENTS");
-    std::fs::create_dir_all(root.join("Locked")).unwrap();
-    std::fs::write(root.join("open.figcraft"), b"bytes").unwrap();
-    std::fs::write(root.join("Locked").join("hidden.figcraft"), b"bytes").unwrap();
-    std::fs::set_permissions(root.join("Locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
-    let readable = std::fs::read_dir(root.join("Locked")).is_ok();
-    let mut s = Session::empty();
-    let r = run(&mut s, "projects.importFolder", json!({"path": root.to_string_lossy()}));
-    std::fs::set_permissions(root.join("Locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    if readable {
-        return; // Running as root: nothing is unreadable.
-    }
-    assert_eq!(r["files"].as_u64(), Some(1));
-    assert!(r["skipped"].as_u64().is_some_and(|n| n > 0), "{r}");
 }
 
 #[test]
@@ -496,4 +389,21 @@ fn a_library_at_its_limits_reads_back_with_its_favourites() {
     assert_eq!(fixes, 10);
     assert!(p.is_favorite(&Favorite::File("/w/0.figcraft".into())));
     assert!(!p.is_favorite(&Favorite::File(format!("/w/{MAX_FILES}.figcraft"))));
+}
+
+#[test]
+fn without_an_app_that_keeps_the_library_the_commands_are_refused() {
+    // The CLI and headless MCP: nothing would keep a change, so nothing is pretended.
+    let mut s = Session::empty();
+    for (id, p) in [
+        ("projects.list", json!({})),
+        ("projects.createFolder", json!({"name": "A"})),
+        ("projects.moveFiles", json!({"path": "/w/a.figcraft"})),
+        ("projects.favorite", json!({"path": "/w/a.figcraft"})),
+    ] {
+        let e = s.execute(id, &p).unwrap_err();
+        assert!(e.to_string().contains("window"), "{id}: {e}");
+    }
+    assert_eq!(s.projects, Projects::default());
+    // A saved file still joins the session's library, for the app to keep once it has one.
 }

@@ -214,6 +214,12 @@ impl Session {
         self.prefs.online_files.iter().position(|f| f.is(server, file))
     }
 
+    /// The record of `file` on `server`, while its server still has it as far as this run knows
+    /// (`None`: forgotten here, or removed from the server).
+    pub(crate) fn online_record(&self, server: &str, file: &str) -> Option<&OnlineFile> {
+        self.online_index(server, file).and_then(|i| self.prefs.online_files.get(i)).filter(|f| f.state != FileState::Gone)
+    }
+
     /// The recorded file command `cmd` names with `file` (and `server`, when several servers have
     /// a file of that id).
     fn online_named(&self, cmd: &str, file: &str, server: Option<&str>) -> Result<usize> {
@@ -434,6 +440,7 @@ impl Session {
                     "commentCode": code(f.shared.as_ref().and_then(|s| s.comment.as_ref())),
                     "state": f.state,
                     "expires": f.expires,
+                    "linksExpire": f.shared.as_ref().and_then(|s| s.expires),
                     "session": session.map(|l| l.id),
                     "document": session.and_then(|l| l.doc_uid).and_then(|u| self.docs.iter().position(|d| d.uid == u)),
                     "hasOwnerToken": true,
@@ -472,7 +479,7 @@ fn named(s: &Session, cmd: &str, p: &Value) -> Result<usize> {
     s.online_named(cmd, file.trim(), string(p, "server").as_deref().map(str::trim))
 }
 
-fn open_file(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn open_file(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.openFile";
     let i = named(s, CMD, p)?;
     let Some(f) = s.prefs.online_files.get(i).cloned() else { return Err(bad(CMD, "no such file")) };
@@ -592,8 +599,9 @@ pub(crate) fn removed(s: &mut Session, server: &str, file: &str) {
 }
 
 /// `collab.manageFile {action: "share" | "unshare"}`: give others new links and codes for `file`,
-/// or take away the ones they have. The file itself stays where it is, its owner's.
-pub(crate) fn set_shared(s: &mut Session, cmd: &str, server: &str, file: &str, owner: &str, on: bool) -> Result<Value> {
+/// or take away the ones they have; new links stop opening at `expires`. The file itself stays
+/// where it is, its owner's.
+pub(crate) fn set_shared(s: &mut Session, cmd: &str, server: &str, file: &str, owner: &str, on: bool, expires: Option<u64>) -> Result<Value> {
     let shared = s.online_index(server, file).and_then(|i| s.prefs.online_files.get(i)).and_then(|f| f.shared.clone());
     let result = |links: Option<&Shared>| {
         let (edit, view, comment) = (links.map(|l| &l.edit), links.and_then(|l| l.view.as_ref()), links.and_then(|l| l.comment.as_ref()));
@@ -606,8 +614,12 @@ pub(crate) fn set_shared(s: &mut Session, cmd: &str, server: &str, file: &str, o
             "editLink": edit.map(|l| l.link.as_str()),
             "viewLink": view.map(|l| l.link.as_str()),
             "commentLink": comment.map(|l| l.link.as_str()),
+            "expires": links.and_then(|l| l.expires),
         })
     };
+    if on && expires.is_some() && shared.is_some() {
+        return Err(bad(cmd, "this file is shared already and its links keep their expiry: unshare it, then share it again with `expires`"));
+    }
     // As asked already: nothing to tell the server.
     if on == shared.is_some() && (on || s.online_index(server, file).is_some()) {
         return Ok(result(shared.as_ref()));
@@ -616,7 +628,7 @@ pub(crate) fn set_shared(s: &mut Session, cmd: &str, server: &str, file: &str, o
         return Err(bad(cmd, "the links others got aren't recorded on this computer: revoke them by id (action: links, then revoke)"));
     }
     let revoke: Vec<String> = shared.iter().flat_map(Shared::all).map(|l| l.id.clone()).collect();
-    let req = NetRequest::Share { server: server.to_string(), file: file.to_string(), owner: owner.to_string(), revoke, create: on };
+    let req = NetRequest::Share { server: server.to_string(), file: file.to_string(), owner: owner.to_string(), revoke, create: on, expires };
     let links = crate::live::share_answer(s, req)?.map(clean_shared);
     if on && links.is_none() {
         return Err(crate::EngineError::Other("the server made no links".into()));
@@ -630,7 +642,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.files",
             "Your online files",
-            "{refresh? (true: ask each server once what became of its files, and the server in Preferences for its team list; default false: no network)} → {files: [{server, host, file (its id), name, created, opened (seconds since 1970), shared (others get in with a code now), code, viewCode, commentCode (the join codes, while shared; commentCode null from a server older than comment links), state: unknown | online | gone (the server no longer has it: removed or expired), expires, session, document (the session and open document it is in now, or null), hasOwnerToken: true}], problems: [{server, host, state: offline | unsupported (a server older than this request), reason}], max, team: {server, host, state: listed | none (the server keeps no team list) | offline, reason, web (where its browser build is, or null), files: [{file, name, updated, people, access, link (figcraft://join?server=…&file=…&team=1: joins it, no secret in it), webLink (the same in the browser build, or null)}]} or null (not asked yet)}: the files you published or shared without a server key, most recently opened first, as recorded on this computer with the preferences, and the files shared now on the server in Preferences when its operator keeps a team list (everyone who reaches it may open them; `collab.join {link}` does). Owner tokens and your own links are never in the result",
+            "{refresh? (true: ask each server once what became of its files, and the server in Preferences for its team list; default false: no network)} → {files: [{server, host, file (its id), name, created, opened (seconds since 1970), shared (others get in with a code now), code, viewCode, commentCode (the join codes, while shared; commentCode null from a server older than comment links), state: unknown | online | gone (the server no longer has it: removed or expired), expires, linksExpire (when the links and codes others got stop opening, or null), session, document (the session and open document it is in now, or null), hasOwnerToken: true}], problems: [{server, host, state: offline | unsupported (a server older than this request), reason}], max, team: {server, host, state: listed | none (the server keeps no team list) | offline, reason, web (where its browser build is, or null), files: [{file, name, updated, people, access, link (figcraft://join?server=…&file=…&team=1: joins it, no secret in it), webLink (the same in the browser build, or null)}]} or null (not asked yet)}: the files you published or shared without a server key, most recently opened first, as recorded on this computer with the preferences, and the files shared now on the server in Preferences when its operator keeps a team list (everyone who reaches it may open them; `collab.join {link}` does). Owner tokens and your own links are never in the result",
             false,
             files
         ),

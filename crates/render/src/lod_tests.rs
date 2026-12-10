@@ -180,7 +180,9 @@ fn exports_never_use_lod() {
         magnified_image_pixels: false,
         under: None,
         time: 0.0,
+        live: crate::Live::default(),
         casting: false,
+        masking: false,
         dark_sections: false,
         bounds: &bounds,
     };

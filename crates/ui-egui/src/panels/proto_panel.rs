@@ -73,7 +73,7 @@ pub fn close_editor(ctx: &egui::Context) -> bool {
     }
 }
 
-const TRIGGERS: [&str; 10] = [
+const TRIGGERS: [&str; 12] = [
     tr_noop("On click"),
     tr_noop("On drag"),
     tr_noop("While hovering"),
@@ -84,6 +84,8 @@ const TRIGGERS: [&str; 10] = [
     tr_noop("Mouse down"),
     tr_noop("Mouse up"),
     tr_noop("After delay"),
+    tr_noop("After video ends"),
+    tr_noop("Video reaches a time"),
 ];
 
 fn trigger_kind(t: &Trigger) -> &'static str {
@@ -92,12 +94,14 @@ fn trigger_kind(t: &Trigger) -> &'static str {
         Trigger::OnDrag => "On drag",
         Trigger::OnHover => "While hovering",
         Trigger::OnPress => "While pressing",
-        Trigger::KeyPress { .. } => "Key/Gamepad",
+        Trigger::KeyPress { .. } | Trigger::KeyRelease { .. } => "Key/Gamepad",
         Trigger::MouseEnter => "Mouse enter",
         Trigger::MouseLeave => "Mouse leave",
         Trigger::MouseDown => "Mouse down",
         Trigger::MouseUp => "Mouse up",
         Trigger::AfterDelay { .. } => "After delay",
+        Trigger::AfterVideoEnds => "After video ends",
+        Trigger::VideoTime { .. } => "Video reaches a time",
     }
 }
 
@@ -107,7 +111,7 @@ fn trigger_of(kind: &str, cur: &Trigger) -> Trigger {
         "While hovering" => Trigger::OnHover,
         "While pressing" => Trigger::OnPress,
         "Key/Gamepad" => match cur {
-            Trigger::KeyPress { key } => Trigger::KeyPress { key: key.clone() },
+            Trigger::KeyPress { .. } | Trigger::KeyRelease { .. } => cur.clone(),
             _ => Trigger::KeyPress { key: String::new() },
         },
         "Mouse enter" => Trigger::MouseEnter,
@@ -117,6 +121,11 @@ fn trigger_of(kind: &str, cur: &Trigger) -> Trigger {
         "After delay" => match cur {
             Trigger::AfterDelay { ms } => Trigger::AfterDelay { ms: *ms },
             _ => Trigger::AfterDelay { ms: 800 },
+        },
+        "After video ends" => Trigger::AfterVideoEnds,
+        "Video reaches a time" => match cur {
+            Trigger::VideoTime { secs } => Trigger::VideoTime { secs: *secs },
+            _ => Trigger::VideoTime { secs: 1.0 },
         },
         _ => Trigger::OnClick,
     }
@@ -129,7 +138,11 @@ fn trigger_summary(t: &Trigger) -> String {
         // A controller button names itself ("Gamepad A").
         Trigger::KeyPress { key } if is_gamepad_button(key) => key.clone(),
         Trigger::KeyPress { key } => trf("Key/Gamepad {key}", &[("key", key)]),
+        Trigger::KeyRelease { key } if key.is_empty() => tr("Key/Gamepad release").into(),
+        Trigger::KeyRelease { key } if is_gamepad_button(key) => trf("{key} release", &[("key", key)]),
+        Trigger::KeyRelease { key } => trf("Key/Gamepad release {key}", &[("key", key)]),
         Trigger::AfterDelay { ms } => trf("After delay {ms}ms", &[("ms", ms)]),
+        Trigger::VideoTime { secs } => trf("Video reaches {secs}s", &[("secs", secs)]),
         other => tr(trigger_kind(other)).into(),
     }
 }
@@ -280,7 +293,7 @@ pub(crate) fn action_of(label: &str, doc: &Document, page: NodeId, node: NodeId,
                 actions: vec![],
             }],
         },
-        _ => return None,
+        _ => return crate::proto_media::video_action(label, doc, node, cur),
     })
 }
 
@@ -334,6 +347,7 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     }
     widgets::separator(ui);
     scroll_section(app, ui, &doc, &sel, &node);
+    crate::proto_media::playback_section(app, ui, &doc, &sel);
 }
 
 /// Several layers with different interactions: "+" replaces them all with one click interaction
@@ -693,7 +707,7 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
                 // it was last frame: the minimum lets the list grow when an action opens.)
                 let max_h = (screen.max.y - pos.y - 64.0).max(160.0);
                 egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
-                    trigger_rows(app, ui, node, k, it);
+                    trigger_rows(app, ui, doc, node, k, it);
                     widgets::separator(ui);
                     widgets::sublabels(ui, if it.actions.len() > 1 { tr("Actions") } else { tr("Action") }, None);
                     let cx = Cx { doc, page, node, k };
@@ -730,14 +744,16 @@ fn capturing(ctx: &egui::Context) -> bool {
 
 /// Draw an interaction's trigger controls: trigger picker, mouse/delay fields, key capture
 /// and controller-button selection, patching the interaction.
-fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Interaction) {
+fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: usize, it: &Interaction) {
     let t = Tokens::get(ui.ctx());
     widgets::sublabels(ui, tr("Trigger"), None);
     row(ui, 32.0, |ui| {
         let resp = widgets::dropdown(ui, tr(trigger_kind(&it.trigger)), ui.available_width(), None);
         menu_popup(&resp).show(|ui| {
-            for (i, l) in TRIGGERS.iter().enumerate() {
-                if i == 4 || i == 5 || i == 9 {
+            // Video triggers only where there's a video.
+            let video = figcraft_engine::cmd::proto_video::has_video(doc, node);
+            for (i, l) in TRIGGERS.iter().enumerate().filter(|(i, _)| video || *i < 10) {
+                if i == 4 || i == 5 || i == 9 || i == 10 {
                     ui.separator();
                 }
                 if menu_item(ui, tr(l), "") {
@@ -775,7 +791,20 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Inte
                 }
             });
         }
-        Trigger::KeyPress { key } => {
+        Trigger::VideoTime { secs } => {
+            row(ui, 32.0, |ui| {
+                widgets::label(ui, tr("Time"), t.text_secondary);
+                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
+                    widgets::number_field(ui, Id::unique(("proto_video_time", node, k)), Lead::None, Some(*secs), "s", 96.0, 0.5)
+                    && v.is_finite()
+                {
+                    patch(app, node, k, json!({"trigger": {"type": "videoTime", "secs": v.clamp(0.0, proto::MAX_VIDEO_SECS)}}));
+                }
+            });
+        }
+        Trigger::KeyPress { key } | Trigger::KeyRelease { key } => {
+            let release = matches!(it.trigger, Trigger::KeyRelease { .. });
+            let ty = if release { "keyRelease" } else { "keyPress" };
             row(ui, 32.0, |ui| {
                 let cap = capturing(ui.ctx());
                 let label = if cap {
@@ -806,7 +835,7 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Inte
                         if kk != egui::Key::Escape || key.is_empty() {
                             // Held modifiers make it a combination (`Shift+K`).
                             let combo = KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd }.combo(kk.name());
-                            patch(app, node, k, json!({"trigger": {"type": "keyPress", "key": combo}}));
+                            patch(app, node, k, json!({"trigger": {"type": ty, "key": combo}}));
                         }
                     }
                 } else if resp.hovered() {
@@ -834,18 +863,41 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Inte
                             };
                             if crate::right::menu_item_with(ui, &mark, "", PAD_NAMES_W, names) {
                                 ui.ctx().data_mut(|d| d.remove::<bool>(capture_id()));
-                                patch(app, node, k, json!({"trigger": {"type": "keyPress", "key": b}}));
+                                patch(app, node, k, json!({"trigger": {"type": ty, "key": b}}));
                                 ui.close();
                             }
                         }
                     });
                 });
             });
+            // When it fires (as the key goes down or comes up), and how long it is held first.
+            row(ui, 32.0, |ui| {
+                let resp = widgets::dropdown(ui, tr(if release { "On release" } else { "On press" }), KEY_PHASE_W, None);
+                menu_popup(&resp).show(|ui| {
+                    for (l, next) in [(tr_noop("On press"), "keyPress"), (tr_noop("On release"), "keyRelease")] {
+                        let mark = if next == ty { format!("✓ {}", tr(l)) } else { tr(l).to_string() };
+                        if menu_item(ui, &mark, "") {
+                            patch(app, node, k, json!({"trigger": {"type": next, "key": key}}));
+                            ui.close();
+                        }
+                    }
+                });
+                widgets::label(ui, tr("Hold"), t.text_secondary);
+                let id = Id::unique(("proto_key_hold", node, k));
+                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
+                    widgets::number_field(ui, id, Lead::None, Some(f64::from(it.delay_ms)), "ms", 72.0, 10.0)
+                    && v.is_finite()
+                {
+                    patch(app, node, k, json!({"delayMs": v.clamp(0.0, 600_000.0).round()}));
+                }
+            });
         }
         _ => {}
     }
 }
 
+/// The width of the On press / On release menu under a key trigger's key.
+const KEY_PHASE_W: f32 = 104.0;
 /// The width of the controller button menu beside a key trigger's key.
 const PAD_MENU_W: f32 = 92.0;
 /// The room in a row of that menu for what other controllers call the button, and its inset.
@@ -1107,6 +1159,7 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                 });
             });
         }
+        Action::Video { dest, op, secs } => crate::proto_media::video_fields(app, ui, doc, slot, (*dest, *op, *secs)),
         // Edited by `proto_editor`; Back and Close overlay have no settings.
         Action::SetVariable { .. } | Action::Conditional { .. } | Action::Back | Action::CloseOverlay => {}
     }

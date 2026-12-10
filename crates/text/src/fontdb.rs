@@ -64,6 +64,17 @@ impl Axis {
 pub struct NamedInstance {
     pub name: String,
     pub coords: Vec<f64>,
+    /// The instance's PostScript name, when the font gives it one.
+    pub postscript: Option<String>,
+}
+
+/// Which face a family and style draw in, as a file records it ([`figcraft_doc::FontRecord`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FaceIdentity {
+    /// The face's PostScript name, or a variable face's named instance's.
+    pub postscript: Option<String>,
+    /// The font's version string ("Version 4.001").
+    pub version: Option<String>,
 }
 
 /// Normalized variation coordinates to draw a glyph with (empty = the font's default instance).
@@ -88,6 +99,8 @@ pub struct Face {
     pub style: String,
     /// The face's PostScript name ("HelveticaNeue-Bold").
     pub postscript: Option<String>,
+    /// The font's version string ("Version 4.001").
+    pub version: Option<String>,
     pub weight: u16,
     pub italic: bool,
     pub bytes: FontBytes,
@@ -209,6 +222,7 @@ impl Face {
             italic: !matches!(attrs.style, skrifa::attribute::Style::Normal) || style.to_ascii_lowercase().contains("italic"),
             weight,
             postscript: name_string(&f, StringId::POSTSCRIPT_NAME),
+            version: name_string(&f, StringId::VERSION_STRING),
             family,
             style,
             index,
@@ -334,6 +348,20 @@ impl Face {
     pub fn instance(&self, style: &str) -> Option<&NamedInstance> {
         let want = norm_style(style);
         self.instances.iter().find(|i| norm_style(&i.name) == want)
+    }
+
+    /// This face draws `style` as asked: it is that style or a named instance of it, or it has the
+    /// weight the name implies (a variable face, within its range) and its slant (an upright
+    /// variable face through its `ital` or `slnt` axis, as [`axis_values`](Self::axis_values) sets it).
+    pub fn draws_style(&self, style: &str) -> bool {
+        if norm_style(&self.style) == norm_style(style) || self.instance(style).is_some() {
+            return true;
+        }
+        let want_w = i32::from(figcraft_doc::style_weight(style));
+        let want_i = style.to_ascii_lowercase().contains("italic");
+        let w = self.axis("wght").map_or(i32::from(self.weight), |a| a.clamp(f64::from(want_w)).round() as i32);
+        let slants = self.axis("ital").is_some_and(|a| a.max >= 1.0) || self.axis("slnt").is_some_and(|a| a.min < 0.0);
+        w == want_w && (self.italic == want_i || (want_i && slants))
     }
 
     /// The user-space axis values `style` asks of this face, one per axis in axis order (empty for
@@ -494,7 +522,8 @@ fn variation_info(f: &skrifa::FontRef) -> (Vec<Axis>, Vec<NamedInstance>) {
         if coords.len() != axes.len() || coords.iter().any(|c| !c.is_finite()) || instances.iter().any(|i| norm_style(&i.name) == norm_style(&name)) {
             continue;
         }
-        instances.push(NamedInstance { name, coords });
+        let postscript = inst.postscript_name_id().and_then(|id| name_string(f, id));
+        instances.push(NamedInstance { name, coords, postscript });
     }
     (axes, instances)
 }
@@ -1098,22 +1127,51 @@ impl FontDb {
         faces.into_iter().min_by_key(|f| cost(f)).cloned()
     }
 
+    /// Which face draws `family` + `style` when this database has that very style, the face's own
+    /// or a variable face's named instance; `None` when it has only a near style or none.
+    pub fn identity(&mut self, family: &str, style: &str) -> Option<FaceIdentity> {
+        let (family, style) = self.resolve(family, style);
+        let f = self.find(&family, &style)?;
+        let postscript = if norm_style(&f.style) == norm_style(&style) { f.postscript.clone() } else { f.instance(&style)?.postscript.clone() };
+        Some(FaceIdentity { postscript, version: f.version.clone() })
+    }
+
     /// The face to draw `family` + `style` with: the family's own, else for a well-known family
     /// that isn't installed a close stand-in in the same style ([`stand_ins`]), else the default.
     pub fn find_or_stand_in(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
-        self.find(family, style)
-            .or_else(|| stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)))
-            .or_else(|| self.default_face())
+        self.find(family, style).or_else(|| self.stand_in(family, style))
+    }
+
+    /// The face that draws `family` + `style` when the family isn't installed: a close stand-in in
+    /// the same style ([`stand_ins`]), else the default family's face nearest that style.
+    pub fn stand_in(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
+        stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)).or_else(|| self.default_face_in(style))
+    }
+
+    /// The family of the face that draws `family` + `style` when the family isn't installed
+    /// ([`stand_in`](Self::stand_in)), so the user can be told what they see; `None` with no face
+    /// at all. Styles of one family can come from different families: a weight installed as a
+    /// family of its own ("Roboto Medium") stands in for that weight only.
+    pub fn stand_in_family(&mut self, family: &str, style: &str) -> Option<String> {
+        self.stand_in(family, style).map(|f| f.family.clone())
     }
 
     /// The default face (Inter Regular if embedded, else any system sans).
     pub fn default_face(&mut self) -> Option<Arc<Face>> {
+        self.default_face_in("Regular")
+    }
+
+    /// The first default family's face nearest `style`, so a missing family set in Bold draws bold
+    /// (#3447).
+    fn default_face_in(&mut self, style: &str) -> Option<Arc<Face>> {
         for fam in ["Inter", "Helvetica Neue", "Helvetica", "Arial", "Segoe UI", "Roboto", "DejaVu Sans", "Liberation Sans", "Noto Sans"] {
-            if let Some(f) = self.find(fam, "Regular") {
+            if let Some(f) = self.find(fam, style) {
                 return Some(f);
             }
         }
-        self.faces.first().cloned()
+        // None of those: the first font read, in its face nearest `style`.
+        let first = self.faces.first()?;
+        self.best(&first.family, style).or_else(|| Some(first.clone()))
     }
 
     /// Faces to try for characters the primary face lacks.
@@ -1634,6 +1692,16 @@ pub const EMOJI_FAMILIES: [&str; 3] = ["Apple Color Emoji", "Segoe UI Emoji", "N
 pub fn find_face(family: &str, style: &str) -> Option<Arc<Face>> {
     let mut db = db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
     db.find_or_stand_in(family, style)
+}
+
+/// [`FontDb::identity`] with the global db.
+pub fn face_identity(family: &str, style: &str) -> Option<FaceIdentity> {
+    db().write().unwrap_or_else(std::sync::PoisonError::into_inner).identity(family, style)
+}
+
+/// [`FontDb::stand_in_family`] with the global db: the family missing `family` + `style` draws in.
+pub fn stand_in_family(family: &str, style: &str) -> Option<String> {
+    db().write().unwrap_or_else(std::sync::PoisonError::into_inner).stand_in_family(family, style)
 }
 
 /// All family names known to the global db.

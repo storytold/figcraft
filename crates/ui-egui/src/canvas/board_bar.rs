@@ -3,7 +3,7 @@
 //! board tools' flyouts share.
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use figcraft_doc::{BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, Stamp, StrokeCap};
+use figcraft_doc::{BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, Stamp, Sticker, StrokeCap, TapePattern};
 use figcraft_engine::ToolId;
 use figcraft_engine::board::{BoardTool, MindSides, STICKY_SIZES, TEXT_SIZES};
 use figcraft_engine::board_grid::GridStyle;
@@ -21,6 +21,8 @@ pub(crate) enum Mark {
     Color(figcraft_color::Color),
     Shape(BoardShape),
     Stamp(Stamp),
+    Sticker(Sticker),
+    Tape(TapePattern, figcraft_color::Color),
     Icon(Icon),
 }
 
@@ -58,9 +60,33 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 tool: Some(ToolId::MindMap),
             }])
             .collect(),
+        // The stamps, then the stickers the same tool places.
         Options::Stamps => Stamp::ALL
             .iter()
-            .map(|b| Choice { label: b.label(), params: json!({"stamp": b.id()}), on: board.stamp == *b, mark: Mark::Stamp(*b), tool: None })
+            .map(|b| Choice {
+                label: b.label(),
+                params: json!({"stamp": b.id()}),
+                on: board.sticker.is_none() && board.stamp == *b,
+                mark: Mark::Stamp(*b),
+                tool: None,
+            })
+            .chain(Sticker::ALL.iter().map(|k| Choice {
+                label: k.label(),
+                params: json!({"sticker": k.id()}),
+                on: board.sticker == Some(*k),
+                mark: Mark::Sticker(*k),
+                tool: None,
+            }))
+            .collect(),
+        Options::Tapes => TapePattern::ALL
+            .iter()
+            .map(|t| Choice {
+                label: t.label(),
+                params: json!({"pattern": t.id()}),
+                on: board.tape == *t,
+                mark: Mark::Tape(*t, board.tape_color),
+                tool: None,
+            })
             .collect(),
         Options::None => Vec::new(),
     }
@@ -81,7 +107,7 @@ pub(crate) fn color_label(name: &str) -> &'static str {
     }
 }
 
-/// Paint `mark` in `r`: a colour chip, a shape's outline in `ink`, or a stamp badge.
+/// Paint `mark` in `r`: a colour chip, a shape's outline in `ink`, a stamp badge or a sticker.
 pub(crate) fn paint_choice(p: &egui::Painter, r: Rect, mark: &Mark, ink: Color32) {
     match mark {
         Mark::Color(c) => {
@@ -94,12 +120,29 @@ pub(crate) fn paint_choice(p: &egui::Painter, r: Rect, mark: &Mark, ink: Color32
             icons::paint_outlines(p, r, 16.0, &[(&path, false)], ink, 1.2);
         }
         Mark::Icon(icon) => icons::paint(p, r, *icon, ink),
+        Mark::Tape(t, c) => {
+            // A short strip of the tape, as the canvas draws it, across the swatch.
+            let (len, w) = (64.0, figcraft_doc::TAPE_WIDTH);
+            let at = figcraft_geom::Affine::translate((0.0, (len - w) / 2.0));
+            let (outline, print) = (at * figcraft_doc::tape_outline(len, w), at * t.path(len, w));
+            icons::paint_outlines(p, r, len, &[(&outline, true)], c32(*c), 1.0);
+            icons::paint_outlines(p, r, len, &[(&print, true)], Color32::from_black_alpha(70), 1.0);
+            icons::paint_outlines(p, r, len, &[(&outline, false)], ink, 2.0);
+        }
         Mark::Stamp(s) => {
             p.circle_filled(r.center(), r.width().min(r.height()) / 2.0, c32(s.color()));
             let parts: Vec<(figcraft_geom::BezPath, bool)> =
                 s.mark().iter().filter_map(|m| figcraft_geom::BezPath::from_svg(m.d).ok().map(|b| (b, m.filled))).collect();
             let refs: Vec<(&figcraft_geom::BezPath, bool)> = parts.iter().map(|(b, f)| (b, *f)).collect();
             icons::paint_outlines(p, r, figcraft_doc::STAMP_SIZE, &refs, Color32::WHITE, 3.0);
+        }
+        Mark::Sticker(k) => {
+            // Its parts in their own colours, bottom first, as the canvas draws them.
+            for part in k.parts() {
+                if let Ok(path) = figcraft_geom::BezPath::from_svg(part.d) {
+                    icons::paint_outlines(p, r, figcraft_doc::STICKER_SIZE, &[(&path, true)], c32(part.color), 1.0);
+                }
+            }
         }
     }
 }
@@ -126,8 +169,12 @@ struct Has {
     code: Option<CodeLanguage>,
     /// One link card selected: the bar offers to open its page.
     link: Option<NodeId>,
+    /// One layer with an image fill selected: the bar offers to crop it (`image.crop`).
+    crop: Option<NodeId>,
     /// The sides the first selected mind map node's map grows on: the bar ends in the layout menu.
     mind: Option<MindSides>,
+    /// The first selected strip of tape's pattern, and the selected strips: the pattern menu.
+    tape: Option<(TapePattern, Vec<NodeId>)>,
 }
 
 /// The selected connectors' line as the bar shows it (the first one's), and their ids.
@@ -163,7 +210,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.sticky.get_or_insert(size);
             }
             Some(BoardItem::Ink) => h.color = true,
-            Some(BoardItem::Shape { shape }) => {
+            Some(BoardItem::Shape { shape, .. }) => {
                 h.color = true;
                 h.text = true;
                 h.shape = Some(*shape);
@@ -184,7 +231,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 line.branch &= c.branch;
                 line.ids.push(n.id);
             }
-            Some(BoardItem::MindNode) => {
+            Some(BoardItem::MindNode { .. }) => {
                 // A node's text takes the board colours as its colour.
                 h.color = true;
                 h.text = true;
@@ -199,11 +246,25 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.code.get_or_insert(*language);
             }
             Some(BoardItem::Link { .. }) if ds.selection.len() == 1 => h.link = Some(n.id),
-            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. }) | None => {}
+            Some(BoardItem::Tape { pattern, .. }) => {
+                h.color = true;
+                h.tape.get_or_insert_with(|| (*pattern, Vec::new())).1.push(n.id);
+            }
+            None if ds.selection.len() == 1 && n.kind.is_shape() && figcraft_engine::cmd::image::top_image_fill(n).is_some() => h.crop = Some(n.id),
+            Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Link { .. }) | None => {}
         }
     }
     h.only_lines = h.connector.is_some() && !others;
-    (h.color || h.text || h.connector.is_some() || h.table || h.code.is_some() || h.link.is_some() || h.mind.is_some()).then_some(h)
+    (h.color
+        || h.text
+        || h.connector.is_some()
+        || h.table
+        || h.code.is_some()
+        || h.link.is_some()
+        || h.crop.is_some()
+        || h.mind.is_some()
+        || h.tape.is_some())
+    .then_some(h)
 }
 
 const CELL: f32 = 28.0;
@@ -221,6 +282,8 @@ const LANGUAGE_W: f32 = 104.0;
 const OPEN_W: f32 = 88.0;
 /// The mind map layout menu's width: its name ("Both sides") and the chevron.
 const MIND_W: f32 = 92.0;
+/// The tape pattern menu's width: its name ("Striped tape") and the chevron.
+const TAPE_W: f32 = 104.0;
 
 impl Has {
     /// The bar's width for these parts.
@@ -250,11 +313,14 @@ impl Has {
         if self.code.is_some() {
             w += LANGUAGE_W + PART_END;
         }
-        if self.link.is_some() {
+        if self.link.is_some() || self.crop.is_some() {
             w += OPEN_W;
         }
         if self.mind.is_some() {
             w += MIND_W + PART_END;
+        }
+        if self.tape.is_some() {
+            w += TAPE_W + PART_END;
         }
         w
     }
@@ -284,6 +350,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     if crate::board_connect::shown(app) {
         sel = sel.expand2(vec2(0.0, crate::board_connect::REACH));
     }
+    // Clear of the "+" below an org chart's node too.
+    if crate::mind_handles::below(app) {
+        sel.max.y += crate::board_connect::REACH;
+    }
     let size = vec2(h.width(), 40.0);
     let at = place(sel, size, app.canvas.rect);
     let t = Tokens::get(ctx);
@@ -312,11 +382,17 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         if let Some(sides) = h.mind {
             x = mind_part(app, ui, sides, pos2(x, cy), &t);
         }
+        if let Some((pattern, ids)) = &h.tape {
+            x = tape_part(app, ui, *pattern, ids, pos2(x, cy), &t);
+        }
         if let Some(line) = &h.connector {
             line_part(app, ui, line, pos2(x, cy), &t);
         }
         if let Some(id) = h.link {
-            open_part(app, ui, id, pos2(x, cy), &t);
+            button_part(app, ui, ("bb_open_link", tr("Open link")), ("board.openLink", json!({"id": id})), pos2(x, cy), &t);
+        }
+        if let Some(id) = h.crop {
+            button_part(app, ui, ("bb_crop", tr("Crop image")), ("image.crop", json!({"ids": [id]})), pos2(x, cy), &t);
         }
     });
 }
@@ -326,9 +402,9 @@ pub(crate) fn bar(ui: &mut Ui, size: egui::Vec2, t: &Tokens) -> Rect {
     let (rect, _) = ui.allocate_exact_size(size, Sense::click());
     a11y::container_bounds(ui, rect);
     let p = ui.painter();
-    p.rect_filled(rect.expand(2.0).translate(vec2(0.0, 1.0)), CornerRadius::same(12), Color32::from_black_alpha(18));
-    p.rect_filled(rect, CornerRadius::same(10), t.panel);
-    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.rect_filled(rect.expand(2.0).translate(vec2(0.0, 1.0)), CornerRadius::same(crate::theme::PANEL_RADIUS + 2), Color32::from_black_alpha(18));
+    p.rect_filled(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), t.panel);
+    p.rect_stroke(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), Stroke::new(1.0, t.border), StrokeKind::Inside);
     rect
 }
 
@@ -360,7 +436,7 @@ fn color_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: &Tokens, li
         app.picker_control(crate::colorpicker::PickerTarget::Paint { fills: false, index: 0, ids: ids.to_vec() }, &resp);
         x += SWATCH + GAP;
     }
-    divider(ui, t, x, cy)
+    divider(x)
 }
 
 /// A small colour wheel: the button for any colour.
@@ -414,7 +490,7 @@ fn shape_part(app: &mut FigApp, ui: &mut Ui, shape: BoardShape, at: Pos2, t: &To
             }
         });
     });
-    divider(ui, t, at.x + CELL + 12.0 + GAP, at.y)
+    divider(at.x + CELL + 12.0 + GAP)
 }
 
 /// The text sizes from `x` (`board.setStyle {fontSize}`); where the next part starts.
@@ -432,7 +508,7 @@ fn size_part(app: &mut FigApp, ui: &mut Ui, mut x: f32, cy: f32, t: &Tokens) -> 
         }
         x += CELL + 2.0;
     }
-    divider(ui, t, x, cy)
+    divider(x)
 }
 
 /// A sticky size's name as the UI says it (`None` when no entry has that size).
@@ -461,7 +537,7 @@ fn sticky_size_part(app: &mut FigApp, ui: &mut Ui, size: f64, at: Pos2, t: &Toke
             }
         }
     });
-    divider(ui, t, at.x + STICKY_W, at.y)
+    divider(at.x + STICKY_W)
 }
 
 /// The code language menu at `at` (its left edge and middle), showing `language`:
@@ -477,22 +553,53 @@ fn language_part(app: &mut FigApp, ui: &mut Ui, language: CodeLanguage, at: Pos2
             }
         }
     });
-    divider(ui, t, at.x + LANGUAGE_W, at.y)
+    divider(at.x + LANGUAGE_W)
 }
 
-/// The Open link button at `at` (its left edge and middle): `board.openLink` on card `id`.
-fn open_part(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Pos2, t: &Tokens) {
+/// A text button of the bar at `at` (its left edge and middle), named `label`: runs `cmd` with
+/// `params` (Open link on a card, Crop image on an image).
+fn button_part(app: &mut FigApp, ui: &mut Ui, (key, label): (&str, &str), (cmd, params): (&str, serde_json::Value), at: Pos2, t: &Tokens) {
     let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(OPEN_W - 8.0, CELL));
-    let label = tr("Open link");
-    let resp = ui.interact(r, ui.scope_id().with("bb_open_link"), Sense::click());
+    let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
     a11y::button(&resp, label);
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, semibold(11.0), t.text);
     if resp.clicked() {
-        app.run("board.openLink", json!({"id": id}));
+        app.run(cmd, params);
     }
+}
+
+/// The tape pattern menu at `at` (its left edge and middle), showing `pattern`:
+/// `board.setTapePattern` on the selected strips `ids`, a picture from a file too; where the next
+/// part starts.
+fn tape_part(app: &mut FigApp, ui: &mut Ui, pattern: TapePattern, ids: &[NodeId], at: Pos2, t: &Tokens) -> f32 {
+    let (tip, name) = (tr("Pattern"), tr(pattern.label()));
+    let resp = menu_button(ui, (at, TAPE_W), "bb_tape_pattern", (tip, &format!("{tip} {name}")), name, t);
+    crate::right::menu_popup(&resp).show(|ui| {
+        for p in TapePattern::ALL {
+            if crate::right::menu_check(ui, p == pattern, tr(p.label()), "") {
+                app.run("board.setTapePattern", json!({"ids": ids, "pattern": p.id()}));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if crate::right::menu_check(ui, pattern == TapePattern::Image, tr("Image…"), "") {
+            let ids = ids.to_vec();
+            app.pick_file(tr("Choose image"), &crate::colorpicker::IMAGE_FILES, true, move |app, file| {
+                let mut params = json!({"ids": ids, "pattern": TapePattern::Image.id()});
+                for key in ["path", "data"] {
+                    if let Some(v) = file.get(key) {
+                        params[key] = v.clone();
+                    }
+                }
+                app.run("board.setTapePattern", params);
+            });
+            ui.close();
+        }
+    });
+    divider(at.x + TAPE_W)
 }
 
 /// The mind map layout menu at `at` (its left edge and middle), showing the sides `sides` the map
@@ -513,8 +620,33 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
             app.run("view.design", json!({}));
             ui.close();
         }
+        mind_image_items(app, ui);
     });
-    divider(ui, t, at.x + MIND_W, at.y)
+    divider(at.x + MIND_W)
+}
+
+/// The layout menu's picture entries for the selected mind map node: a picture from a file above
+/// its text (`board.mindMapImage`, in place of the one it has), and Remove image when it has one.
+fn mind_image_items(app: &mut FigApp, ui: &mut Ui) {
+    let Some(node) = figcraft_engine::board::mind_node_target(&app.session) else { return };
+    let has = app.session.doc().is_ok_and(|d| figcraft_engine::board::mind_has_image(d, node));
+    ui.separator();
+    if crate::right::menu_check(ui, false, tr("Image…"), "") {
+        app.pick_file(tr("Choose image"), &crate::colorpicker::IMAGE_FILES, true, move |app, file| {
+            let mut params = json!({"id": node});
+            for key in ["path", "data"] {
+                if let Some(v) = file.get(key) {
+                    params[key] = v.clone();
+                }
+            }
+            app.run("board.mindMapImage", params);
+        });
+        ui.close();
+    }
+    if has && crate::right::menu_check(ui, false, tr("Remove image"), "") {
+        app.run("board.mindMapRemoveImage", json!({"id": node}));
+        ui.close();
+    }
 }
 
 /// A menu button of the bar at `at` (its left edge and middle) and that wide, named `tip` on hover
@@ -544,24 +676,28 @@ const WEIGHTS: [f64; 4] = [1.0, 2.0, 4.0, 6.0];
 /// A dashed connector's dashes and gaps.
 const DASHES: [f64; 2] = [8.0, 6.0];
 
+/// The connector types, as the bar and the "+" picker offer them: icon, translated name, routing.
+pub(crate) fn routings() -> [(Icon, &'static str, Routing); 3] {
+    [
+        (Icon::Line, tr("Straight"), Routing::Straight),
+        (Icon::Connector, tr("Elbow"), Routing::Elbow),
+        (Icon::CurvedConnector, tr("Curved"), Routing::Curved),
+    ]
+}
+
 /// A connector's routing (straight, elbow, curved), its start and end points and its line style at
 /// `at`, as they are now (`line`): `board.setStyle`, and the stroke's dashes and weight.
 fn line_part(app: &mut FigApp, ui: &mut Ui, line: &Line, at: Pos2, t: &Tokens) {
-    let cells = [
-        (Icon::Line, tr("Straight"), Routing::Straight, "straight"),
-        (Icon::Connector, tr("Elbow"), Routing::Elbow, "elbow"),
-        (Icon::CurvedConnector, tr("Curved"), Routing::Curved, "curved"),
-    ];
     let mut x = at.x;
     if !line.branch {
-        for (i, (icon, tip, routing, id)) in cells.into_iter().enumerate() {
+        for (i, (icon, tip, routing)) in routings().into_iter().enumerate() {
             let r = Rect::from_center_size(pos2(x + CELL / 2.0, at.y), vec2(CELL, CELL));
             if crate::toolbar::tool_cell(ui, t, r, ("bb_line", i), icon, line.routing == routing, tip).clicked() {
-                app.run("board.setStyle", json!({"style": id}));
+                app.run("board.setStyle", json!({"style": routing.id()}));
             }
             x += CELL + 2.0;
         }
-        x = divider(ui, t, x - 2.0, at.y);
+        x = divider(x - 2.0);
     }
     // Each end's menu sits on the side where that end lies on the canvas, so the left menu sets
     // the left end whichever way the connector was drawn (#1744).
@@ -570,7 +706,7 @@ fn line_part(app: &mut FigApp, ui: &mut Ui, line: &Line, at: Pos2, t: &Tokens) {
         cap_menu(app, ui, t, pos2(x, at.y), start, cap, i == 0);
         x += CAP_W + 2.0;
     }
-    x = divider(ui, t, x - 2.0, at.y);
+    x = divider(x - 2.0);
     style_menu(app, ui, t, pos2(x, at.y), line);
 }
 
@@ -654,9 +790,9 @@ fn style_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens, at: Pos2, line: &Line) 
     });
 }
 
-/// A thin separator after `x`; where the next part starts.
-pub(crate) fn divider(ui: &Ui, t: &Tokens, x: f32, cy: f32) -> f32 {
-    ui.painter().line_segment([pos2(x + 2.0, cy - 10.0), pos2(x + 2.0, cy + 10.0)], Stroke::new(1.0, t.border));
+/// The gap between two parts of a bar after `x`; where the next part starts. No line is drawn in
+/// it: the space alone sets the parts apart (#543).
+pub(crate) fn divider(x: f32) -> f32 {
     x + 8.0
 }
 
@@ -779,11 +915,11 @@ pub(crate) fn grid_settings(app: &mut FigApp, ui: &mut Ui) {
     }
 }
 
-/// The name of the person who placed the stamp under the pointer, beside it.
+/// The name of the person who placed the stamp or sticker under the pointer, beside it.
 pub fn stamp_author(app: &FigApp, painter: &egui::Painter, pointer: Option<Pos2>) {
     let (Some(at), Ok(ds)) = (pointer, app.session.ds()) else { return };
     let Some(n) = ds.hover.and_then(|h| ds.doc.node(h)) else { return };
-    let Some(BoardItem::Stamp { author, .. }) = &n.board else { return };
+    let Some(BoardItem::Stamp { author, .. } | BoardItem::Sticker { author, .. }) = &n.board else { return };
     if author.is_empty() || !matches!(n.kind, NodeKind::Frame) {
         return;
     }

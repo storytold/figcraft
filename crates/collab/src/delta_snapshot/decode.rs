@@ -146,6 +146,10 @@ pub(super) fn est_meta_bytes(meta: &WireMeta) -> usize {
         .iter()
         .flatten()
         .fold(0usize, |a, c| a.saturating_add(c.id.len()).saturating_add(c.name.len()).saturating_add(128));
+    let plugin_data = meta.plugin_data.iter().fold(0usize, |a, (id, data)| {
+        data.iter()
+            .fold(a.saturating_add(id.len()).saturating_add(64), |b, (k, v)| b.saturating_add(k.len()).saturating_add(v.len()).saturating_add(64))
+    });
     meta.name
         .len()
         .saturating_add(images)
@@ -156,6 +160,7 @@ pub(super) fn est_meta_bytes(meta: &WireMeta) -> usize {
         .saturating_add(libs)
         .saturating_add(votes)
         .saturating_add(categories)
+        .saturating_add(plugin_data)
         .saturating_add(meta.vote_history.len().saturating_mul(128))
         .saturating_add(meta.image_presets.len().saturating_mul(64))
         .saturating_add(meta.document_colors.len().saturating_mul(32))
@@ -413,6 +418,8 @@ fn apply_meta(doc: &mut Document, mut meta: WireMeta) {
     doc.vote = meta.vote;
     doc.votes = meta.votes;
     doc.vote_history = meta.vote_history;
+    doc.plugin_data = meta.plugin_data;
+    figcraft_doc::plugin_store::clamp_store(&mut doc.plugin_data);
     for wi in meta.images {
         // Leave out images that fail validation or attempt to replace bytes under an existing
         // key, matching legacy `Replica::from_snapshot_leaving_out`.

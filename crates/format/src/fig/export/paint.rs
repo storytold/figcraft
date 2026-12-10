@@ -76,6 +76,10 @@ impl<'d> Exporter<'d> {
                 if let (ImageScaleMode::Crop, Some(c)) = (img.scale_mode, img.crop) {
                     f.push(("transform", matrix(Affine::new(c))));
                 }
+                // The file places a tile grid by its scale and quarter turns only.
+                if img.scale_mode == ImageScaleMode::Tile && img.tile_transform != figcraft_doc::color::IDENTITY6 {
+                    self.warn("tiled images moved, turned or flipped in their layer were written starting upright at the layer's corner");
+                }
                 let x = img.filters.sanitized();
                 if !x.is_identity() {
                     // The file's tint is positive towards magenta, ours towards green; `0.0 -` keeps zero positive.
@@ -191,8 +195,9 @@ impl<'d> Exporter<'d> {
         }
     }
 
-    /// Effect `index` of a layer, with the variables `bound` to its fields.
-    pub(super) fn effect(&mut self, x: &figcraft_doc::Effect, index: usize, bound: &Bound) -> Kv<'static> {
+    /// Effect `index` of a layer, with the variables `bound` to its fields; `None` (with a
+    /// warning) for an effect the format can't hold.
+    pub(super) fn effect(&mut self, x: &figcraft_doc::Effect, index: usize, bound: &Bound) -> Option<Kv<'static>> {
         let mut f: Fields = vec![("visible", b(x.visible))];
         let vars = [
             ("color", "colorVar"),
@@ -256,10 +261,32 @@ impl<'d> Exporter<'d> {
                 ]);
             }
             EffectKind::Glass(g) => {
-                self.warn("glass effects keep only their frost");
-                f.extend([("type", e("GLASS")), ("radius", fl(g.sanitized().frost))]);
+                let g = g.sanitized();
+                // The inverse of the import: a radius of at most 1 is the bend and `bevelSize` is
+                // how far it reaches; a larger radius is that reach, used when the bend is the
+                // default (a deep pane in the kit). Frost stays the blur radius.
+                let d = figcraft_doc::Glass::default();
+                let mut glass = vec![
+                    ("type", e("GLASS")),
+                    ("radius", fl(g.frost)),
+                    ("specularAngle", fl(g.light_angle)),
+                    ("specularIntensity", fl(g.light_intensity)),
+                    ("chromaticAberration", fl(g.dispersion)),
+                ];
+                let deep = (g.depth - d.depth).abs() > 1e-6 && (g.refraction - d.refraction).abs() <= 1e-6 && g.depth > 1.0;
+                if deep {
+                    glass.push(("refractionRadius", fl(g.depth)));
+                } else {
+                    glass.push(("refractionRadius", fl(g.refraction)));
+                    glass.push(("bevelSize", fl(g.depth)));
+                }
+                f.extend(glass);
+            }
+            EffectKind::Shader(_) => {
+                self.warn("shader effects are left out: the format has none");
+                return None;
             }
         }
-        o(f)
+        Some(o(f))
     }
 }

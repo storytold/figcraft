@@ -23,6 +23,7 @@
 mod blur_tests;
 #[cfg(test)]
 mod conditional_tests;
+pub(crate) mod connector_path;
 #[cfg(test)]
 mod effects_tests;
 mod fig_sources;
@@ -48,6 +49,8 @@ mod text;
 #[cfg(test)]
 mod text_position_tests;
 mod variables;
+#[cfg(test)]
+mod video_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -70,6 +73,9 @@ pub const MAX_NODES: usize = 200_000;
 const MAX_DEPTH: usize = 256;
 /// The `.fig` mapping's private handoffs, read only by the `.fig` import ([`import_with_networks`]).
 pub(crate) use craft_fig::rest::{FIG_CAPPED_MAINS_FIELD, FIG_LIBRARY_CONTEXTS_FIELD, FIG_SOURCE_FIELD};
+/// The `.fig` mapping's handoff naming the shared paint style a vector region's fills come from
+/// (an id of `styleDefinitions`), next to the region's `_figRegionFills`.
+pub(crate) const FIG_REGION_FILL_STYLE: &str = "_figRegionFillStyle";
 /// Longest SVG path string read from one geometry entry.
 const MAX_PATH_BYTES: usize = 4 << 20;
 /// Most path elements in one vector.
@@ -84,6 +90,8 @@ pub(crate) use craft_figma_rest::Warnings;
 const MAX_KEY: usize = 128;
 /// Most shared style definitions read.
 const MAX_STYLES: usize = 10_000;
+/// Most layer boxes the stamps of one file look through, in all, for what each sits on.
+pub(crate) const MAX_STAMP_LOOKUPS: usize = 1 << 22;
 /// Image key used for image fills without an `imageRef`.
 const MISSING_IMAGE: &str = "rest-image-missing";
 
@@ -505,6 +513,12 @@ impl<'a> Ctx<'a> {
         if let Some(n) = self.doc.node_mut(page).filter(|_| !modes.is_empty()) {
             n.var_modes = modes;
         }
+        // The ruler guides only the `.fig` mapping hands over.
+        if self.fig_sources.is_some()
+            && let Some(n) = self.doc.node_mut(page)
+        {
+            n.guides = crate::fig::layer_guides(c);
+        }
         if let Some(bg) = c.get("backgroundColor").and_then(props::color)
             && let Some(NodeKind::Page { background, .. }) = self.doc.node_mut(page).map(|n| &mut n.kind)
         {
@@ -581,6 +595,9 @@ impl<'a> Ctx<'a> {
         }
         n.transform = local(space.world, world);
         self.common(&mut n, j, parent_mode);
+        if self.fig_sources.is_some() {
+            n.guides = crate::fig::layer_guides(j);
+        }
         let (container, follows, mode) = (n.kind.is_container(), n.kind.bounds_follow_children(), n.layout.as_ref().map(|l| l.mode));
         if self.doc.insert(n, parent, None).is_err() {
             return;
@@ -798,15 +815,17 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The `board` field (a FigCraft extension): what the object is on a board. A sticky or shape
-    /// is set at once, a connector (a vector) or a connector's label (a frame) once every layer is
-    /// in and what it names can be found; anything else, or junk, is ignored with a warning.
+    /// The `board` field (a FigCraft extension): what the object is on a board. A sticky, shape,
+    /// code block (`language`), table or mind map node is set at once; a connector (a vector), a connector's label
+    /// (a frame) or a stamp (a frame, `stamp` its kind) once every layer is in and what it names or
+    /// sits on can be found; anything else, or junk, is ignored with a warning.
     fn board_item(&mut self, n: &mut Node, b: &'a Value) {
         // A sticky or shape is a frame holding its layers: on anything else it is ignored.
         let frame = n.kind.is_frame_like();
         let pending = match text(b, "type") {
             Some("connector") => matches!(n.kind, NodeKind::Vector { .. }),
             Some("label") => frame,
+            Some("stamp") => frame && text(b, "stamp").and_then(figcraft_doc::Stamp::from_id).is_some(),
             _ => false,
         };
         if pending {
@@ -818,9 +837,14 @@ impl<'a> Ctx<'a> {
                 let author = text(b, "author").unwrap_or("").trim();
                 Some(figcraft_doc::BoardItem::Sticky { author: author.chars().filter(|c| !c.is_control()).take(64).collect() })
             }
-            Some("shape") if frame => {
-                text(b, "shape").and_then(figcraft_doc::BoardShape::from_id).map(|shape| figcraft_doc::BoardItem::Shape { shape })
+            Some("shape") if frame => text(b, "shape")
+                .and_then(figcraft_doc::BoardShape::from_id)
+                .map(|shape| figcraft_doc::BoardItem::Shape { shape, fit: Default::default() }),
+            Some("codeBlock") if frame => {
+                text(b, "language").and_then(figcraft_doc::CodeLanguage::from_id).map(|language| figcraft_doc::BoardItem::CodeBlock { language })
             }
+            Some("table") if frame => Some(figcraft_doc::BoardItem::Table),
+            Some("mindNode") if frame => Some(figcraft_doc::BoardItem::MindNode { folded: false, kept_hidden: Default::default() }),
             _ => None,
         };
         match item {
@@ -833,12 +857,19 @@ impl<'a> Ctx<'a> {
     /// layer is imported and `ids` can resolve them.
     /// A connector's `from` and `to` are each `{node: <REST id>, side?, at?: [x, y]}` (`at`: where
     /// on the layer, as fractions of its box) or a page point `{x, y}`; `routing` is straight,
-    /// elbow or curved. One whose ends don't resolve is ignored with a warning (it stays a vector).
+    /// elbow or curved; `branch: true` makes one joining two layers a mind map's branch, from the
+    /// parent to the child. One whose ends don't resolve is ignored with a warning (it stays a vector).
+    /// `controlPoints` keep a path reshaped by hand ([`connector_path`]); `reversedCaps`
+    /// (`[start, end]`) turns a triangle cap into a reversed one.
     /// A label's `connector` is the REST id of a connector beside it; labels resolve after every
-    /// connector, and one whose connector isn't one is ignored with a warning.
+    /// connector, and one whose connector isn't one is ignored with a warning. A stamp sits on the
+    /// sticky or shape it is in, or else on the topmost layer beside it under its middle, as one
+    /// moved here does.
     fn resolve_boards(&mut self) {
-        let (labels, connectors): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.pending_boards).into_iter().partition(|(_, b)| text(b, "type") == Some("label"));
+        let (stamps, pending): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.pending_boards).into_iter().partition(|(_, b)| text(b, "type") == Some("stamp"));
+        let (labels, connectors): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, b)| text(b, "type") == Some("label"));
+        let mut redrawn = BTreeSet::new();
         for (id, b) in connectors {
             let end = |e: &Value| -> Option<figcraft_doc::End> {
                 let Some(rest_id) = text(e, "node") else {
@@ -856,9 +887,28 @@ impl<'a> Ctx<'a> {
             };
             let ends = b.get("from").and_then(end).zip(b.get("to").and_then(end));
             let routing = text(b, "routing").and_then(figcraft_doc::Routing::from_id).unwrap_or_default();
-            let item =
-                ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch: false }));
+            // A mind map's branch joins two layers; one with a free end is a plain connector.
+            let branch = flag(b, "branch") == Some(true) && ends.is_some_and(|(f, t)| f.node().is_some() && t.node().is_some());
+            let item = ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch }));
+            let attached = item.is_some();
             self.set_board(id, item);
+            // A triangle cap the file keeps as reversed (written as a triangle, the format's nearest).
+            if attached
+                && let [Some(start), Some(end)] = [0, 1].map(|i| b.get("reversedCaps").and_then(|r| r.get(i)).and_then(Value::as_bool))
+                && let Some(n) = self.doc.node_mut(id)
+            {
+                for (reversed, cap) in [(start, &mut n.stroke.cap_start), (end, &mut n.stroke.cap_end)] {
+                    if reversed && *cap == figcraft_doc::StrokeCap::TriangleArrow {
+                        *cap = figcraft_doc::StrokeCap::ReversedTriangle;
+                    }
+                }
+            }
+            if attached
+                && let Some(points) = connector_path::controls(b)
+                && connector_path::apply(&mut self.doc, id, &points)
+            {
+                redrawn.insert(id);
+            }
         }
         for (id, b) in labels {
             let connector = text(b, "connector").and_then(|c| self.ids.get(c)).copied().filter(|c| {
@@ -866,6 +916,44 @@ impl<'a> Ctx<'a> {
                 c.is_some_and(|c| matches!(c.board, Some(figcraft_doc::BoardItem::Connector(_))) && c.parent == label.and_then(|l| l.parent))
             });
             self.set_board(id, connector.map(|connector| figcraft_doc::BoardItem::Label { connector }));
+            if let Some(c) = connector.filter(|c| redrawn.contains(c)) {
+                connector_path::centre_label(&mut self.doc, id, c);
+            }
+        }
+        // Every stamp first, so one stamp never takes another for what it sits on.
+        let stamps: Vec<_> = stamps.into_iter().filter_map(|(id, b)| Some((id, text(b, "stamp").and_then(figcraft_doc::Stamp::from_id)?))).collect();
+        for &(id, stamp) in &stamps {
+            if let Some(n) = self.doc.node_mut(id) {
+                n.board = Some(figcraft_doc::BoardItem::Stamp { stamp, author: String::new(), on: None });
+            }
+        }
+        // As `figcraft_doc::stamp_target_of` decides for a stamp moved here: one in a sticky or
+        // shape sits on it, any other on the topmost layer beside it under its middle. What lies
+        // beside the stamps is filed by place once per parent, and the boxes looked at are bounded
+        // in all: past that, a stamp sits on nothing, with a note.
+        let mut beside: std::collections::HashMap<NodeId, figcraft_doc::StampTargets> = std::collections::HashMap::new();
+        let (mut budget, mut unresolved) = (MAX_STAMP_LOOKUPS, 0usize);
+        for (id, _) in stamps {
+            let doc = &self.doc;
+            let Some(parent) = doc.node(id).and_then(|n| n.parent) else { continue };
+            let on = if figcraft_doc::stamp_holder(doc, parent) {
+                Some(parent)
+            } else {
+                let targets = beside.entry(parent).or_insert_with(|| figcraft_doc::StampTargets::new(doc, parent));
+                match doc.world_bounds(id).map(|b| b.center()) {
+                    Some(middle) => targets.find(middle, &mut budget).unwrap_or_else(|| {
+                        unresolved += 1;
+                        None
+                    }),
+                    None => None,
+                }
+            };
+            if let Some(figcraft_doc::BoardItem::Stamp { on: slot, .. }) = self.doc.node_mut(id).and_then(|n| n.board.as_mut()) {
+                *slot = on;
+            }
+        }
+        if unresolved > 0 {
+            self.warn(format!("{unresolved} stamps weren't stuck to the object under them: the board has too many layers to look through"));
         }
     }
 
@@ -904,6 +992,16 @@ impl<'a> Ctx<'a> {
                         region.fills = props::paints(self, &wrapper, "fills");
                         if region.fills.as_ref().is_some_and(|parsed| parsed.len() < before) {
                             self.warn("invalid vector region paints were skipped");
+                        }
+                        // A shared paint style the region shows stays linked; its own paints are
+                        // what it shows when the style isn't there. Variables bound to the style's
+                        // paints are the style's, so only an unlinked region keeps its own.
+                        region.fill_style = source.get(FIG_REGION_FILL_STYLE).and_then(Value::as_str).map(clip_str).and_then(|sid| {
+                            let shows = |st: &Style| matches!(&st.kind, StyleKind::Paint { paints } if Some(paints) == region.fills.as_ref());
+                            self.doc.style(sid).filter(|st| shows(st)).map(|st| st.id.clone())
+                        });
+                        if region.fill_style.is_none() {
+                            self.region_bindings(region, list);
                         }
                     }
                 }
@@ -1050,6 +1148,7 @@ impl<'a> Ctx<'a> {
                     sample.kind = NodeKind::Text(text::text_data(self, node).into());
                     "text"
                 }
+                StyleKind::Animation { .. } => continue,
             };
             self.bindings(&mut sample, node);
             let bound = sample.bound.iter().filter_map(|(k, v)| Some((style_binding(slot, k)?, v.clone()))).collect();
@@ -1198,7 +1297,7 @@ impl<'a> Ctx<'a> {
         }
         self.rename_props();
         for (id, j) in std::mem::take(&mut self.protos) {
-            let list = self.interactions(j);
+            let list = self.interactions(id, j);
             if let Some(n) = self.doc.node_mut(id) {
                 n.interactions = list;
             }
@@ -1726,6 +1825,7 @@ pub(crate) fn network(v: &Value) -> Option<VectorNetwork> {
     for r in &mut net.regions {
         r.fills = None;
         r.paint_space = None;
+        r.unlink();
     }
     for p in &mut net.vertices {
         p.radius = p.radius.clamp(0.0, MAX_SIZE);

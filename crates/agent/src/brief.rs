@@ -646,7 +646,13 @@ fn exec(b: &mut dyn figcraft_mcp::Backend, document: Option<u64>, cmd: &str, par
 
 /// The id of the file in front, which the whole operation then works in.
 fn front_document(b: &mut dyn figcraft_mcp::Backend) -> Option<u64> {
-    let list = exec(b, None, "doc.list", json!({})).ok()?;
+    let list = match exec(b, None, "doc.list", json!({})) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("can't list the open files: {e}");
+            return None;
+        }
+    };
     list.as_array()?.iter().find(|d| d.get("active").and_then(Value::as_bool) == Some(true))?.get("id")?.as_u64()
 }
 

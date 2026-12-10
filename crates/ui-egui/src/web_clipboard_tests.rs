@@ -145,6 +145,31 @@ fn text_copied_elsewhere_after_our_copy_still_pastes_as_text() {
     assert_eq!(p.count(text), 1, "newer text from elsewhere becomes a text layer");
 }
 
+/// #3024: several frames copied together mirror a large SVG, and some clipboards hand back only
+/// its beginning. That cut-off SVG is still our copy: the frames paste, not a failed SVG import.
+#[test]
+fn a_cut_off_svg_of_several_copied_frames_pastes_the_frames() {
+    let mut p = Page::new();
+    let mut frames = Vec::new();
+    for i in 0..3 {
+        let f = p.app.session.execute("node.create", &json!({"type": "frame", "x": i * 300, "y": 200, "width": 200, "height": 200})).unwrap();
+        p.app.session.execute("node.create", &json!({"type": "rectangle", "parent": f["id"], "x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        frames.push(f["id"].clone());
+    }
+    p.app.session.execute("select.set", &json!({"ids": frames})).unwrap();
+    p.frame(vec![]);
+    p.copy();
+    let full = p.clipboard.clone();
+    assert!(full.contains("<svg") && full.len() > 600, "the frames' SVG was mirrored: {full}");
+    let cut = (full.len() / 2..).find(|i| full.is_char_boundary(*i)).unwrap();
+    p.clipboard = full[..cut].to_string();
+    let frame = |k: &NodeKind| matches!(k, NodeKind::Frame);
+    p.paste();
+    assert_eq!(p.count(frame), 6, "the three frames were pasted, not an SVG import");
+    assert_eq!(p.count(rect), 7, "with their contents");
+    assert!(p.app.ui.toast.is_none(), "no import error: {:?}", p.app.ui.toast);
+}
+
 #[test]
 fn copying_text_layers_puts_their_text_on_the_clipboard() {
     // #808: other apps get a text layer's text, not its SVG; FigCraft still pastes the layers.
@@ -272,4 +297,84 @@ fn a_paste_event_its_own_text_never_triggers_the_synchronous_text_read() {
     p.frame(vec![Page::key(Key::V, true), Event::Paste(text.to_string())]);
     p.frame(vec![Page::key(Key::V, false)]);
     assert_eq!(reads.load(Ordering::Relaxed), 0, "still the event's text: no blocking re-read");
+}
+
+/// Alt+Shift+Cmd+C as a copy event, alone, after its key press or after the held key's repeat, and
+/// with the modifiers let go later in the same frame, and with only the key press telling the
+/// modifiers (no modifier change event): Copy as SVG writes the SVG to the clipboard once, and
+/// neither Copy properties (Alt+Cmd+C) nor a plain Copy takes the chord.
+#[test]
+fn alt_shift_cmd_c_copies_svg_once() {
+    let m = Modifiers::ALT | Modifiers::SHIFT | Modifiers::MAC_CMD | Modifiers::COMMAND;
+    for key in [None, Some(false), Some(true)] {
+        for (release, announce) in [(false, true), (true, true), (false, false)] {
+            if !announce && key.is_none() {
+                continue;
+            }
+            let case =
+                format!("key press {key:?} (Some(true): a repeat), modifiers let go in the frame: {release}, modifier change event: {announce}");
+            let mut p = Page::new();
+            let mut events = if announce { vec![Event::ModifiersChanged(m)] } else { vec![] };
+            // egui marks a press a repeat only while the key is down, so C goes down a frame
+            // before, and only the repeat frame is checked.
+            if key == Some(true) {
+                p.frame(
+                    [events.clone(), vec![Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: true, repeat: false, modifiers: m }]]
+                        .concat(),
+                );
+                p.clipboard.clear();
+                p.app.ui.toast = None;
+            }
+            if let Some(repeat) = key {
+                events.push(Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: true, repeat, modifiers: m });
+            }
+            events.push(Event::Copy);
+            if release {
+                events.push(Event::ModifiersChanged(Modifiers::NONE));
+            }
+            let out = p.frame(events);
+            let copies = out.iter().filter(|c| matches!(c, OutputCommand::CopyText(_))).count();
+            assert_eq!(copies, 1, "one clipboard write ({case})");
+            assert!(p.clipboard.contains("<svg"), "the clipboard holds SVG ({case}): {}", p.clipboard);
+            assert!(p.app.ui.toast.as_ref().is_some_and(|(t, _)| t.contains("SVG")), "{case}: {:?}", p.app.ui.toast);
+        }
+    }
+}
+
+/// A key event tells the modifiers with no modifier change event, and the copy event comes a frame
+/// later: it still runs the chord that key event told (Copy as SVG), not a plain Copy.
+#[test]
+fn a_key_events_modifiers_carry_to_a_later_frames_copy_event() {
+    let m = Modifiers::ALT | Modifiers::SHIFT | Modifiers::MAC_CMD | Modifiers::COMMAND;
+    let mut p = Page::new();
+    p.frame(vec![Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: false, repeat: false, modifiers: m }]);
+    p.frame(vec![Event::Copy]);
+    assert!(p.app.ui.toast.as_ref().is_some_and(|(t, _)| t.contains("SVG")), "Copy as SVG ran: {:?}", p.app.ui.toast);
+}
+
+/// Two copy chords in one frame, Copy as SVG by its key press and Copy as PNG by its copy event
+/// alone, in either order: each copy event runs its own chord, and the SVG press's event doesn't
+/// run it a second time.
+#[test]
+fn two_copy_chords_in_one_frame_each_run_once() {
+    let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+    let svg = Modifiers::ALT | Modifiers::SHIFT | cmd;
+    let png = Modifiers::SHIFT | cmd;
+    let svg_press = || {
+        [
+            Event::ModifiersChanged(svg),
+            Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: true, repeat: false, modifiers: svg },
+            Event::Copy,
+        ]
+    };
+    let png_event = || [Event::ModifiersChanged(png), Event::Copy];
+    for svg_first in [true, false] {
+        let mut p = Page::new();
+        let events = if svg_first { [&svg_press()[..], &png_event()[..]].concat() } else { [&png_event()[..], &svg_press()[..]].concat() };
+        let out = p.frame(events);
+        let texts = out.iter().filter(|c| matches!(c, OutputCommand::CopyText(_))).count();
+        let images = out.iter().filter(|c| matches!(c, OutputCommand::CopyImage(_))).count();
+        assert_eq!((texts, images), (1, 1), "one SVG and one PNG write (SVG first: {svg_first})");
+        assert!(p.clipboard.contains("<svg"), "the text written is the SVG (SVG first: {svg_first}): {}", p.clipboard);
+    }
 }

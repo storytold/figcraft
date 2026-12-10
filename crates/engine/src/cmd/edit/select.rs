@@ -1,5 +1,6 @@
 use super::{
-    Affine, BTreeMap, BTreeSet, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num, req_string, req_targets, roots,
+    Affine, BTreeMap, BTreeSet, EngineError, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num, req_string,
+    req_targets, roots,
 };
 
 pub(super) fn layers_at(s: &mut Session, p: &Value) -> Result<Value> {
@@ -268,17 +269,29 @@ pub(super) fn toggle(s: &mut Session, p: &Value, what: &str) -> Result<Value> {
     let skip: Vec<NodeId> =
         if what == "locked" && explicit.is_none() { ids.iter().copied().filter(|i| under_lock(*i)).collect() } else { Vec::new() };
     for i in ids.iter().filter(|i| !skip.contains(i)) {
-        let n = doc.get_mut(*i)?;
         if what == "visible" {
-            n.visible = value;
+            doc.get(*i)?;
+            // A mind map layer a fold hides keeps the wish for when the fold opens.
+            crate::board::set_visible(doc, *i, value);
         } else {
-            n.locked = value;
+            doc.get_mut(*i)?.locked = value;
         }
     }
-    if what == "locked" && value {
-        s.set_selection(vec![]);
-    }
     Ok(json!({what: value}))
+}
+
+/// `object.unlockAll`: unlock every locked layer on the current page, nested ones too.
+pub(super) fn unlock_all(s: &mut Session, _p: &Value) -> Result<Value> {
+    let page = s.page()?;
+    let doc = s.doc_mut()?;
+    let locked: Vec<NodeId> = doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.locked)).collect();
+    if locked.is_empty() {
+        return Err(EngineError::Disabled("object.unlockAll".into(), "no layer on this page is locked".into()));
+    }
+    for i in &locked {
+        doc.get_mut(*i)?.locked = false;
+    }
+    Ok(json!({"unlocked": locked}))
 }
 
 pub(super) fn hide_others(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -296,7 +309,8 @@ pub(super) fn hide_others(s: &mut Session, _p: &Value) -> Result<Value> {
     let tops: Vec<NodeId> = doc.get(page)?.children.clone();
     for t in tops {
         if !keep.contains(&t) {
-            doc.get_mut(t)?.visible = false;
+            doc.get(t)?;
+            crate::board::set_visible(doc, t, false);
         }
     }
     ok()

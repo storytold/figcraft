@@ -29,12 +29,12 @@ fn device_picker_reflows_without_resizing_the_saved_frame_and_can_revert() {
     assert_eq!(ui.app.session.doc().unwrap().node(frame).unwrap().width, 894.0, "the saved design keeps its geometry");
 
     let area = Rect::from_min_max(pos2(0.0, 40.0), pos2(1440.0, 900.0));
-    let screen_before = layout(ui.app.ui.present.as_mut().unwrap(), area, FULL).unwrap().screen;
+    let screen_before = layout(ui.app.ui.present.as_mut().unwrap(), area, FULL, 1.0).unwrap().screen;
     ui.button(pos2(720.0, 440.0), true);
     ui.frame(vec![egui::Event::PointerMoved(pos2(300.0, 300.0))]);
     ui.button(pos2(300.0, 300.0), false);
     assert_eq!(ui.app.inspect()["presenter"]["scroll"], json!([0.0, 0.0]), "fitted content does not move");
-    assert_eq!(layout(ui.app.ui.present.as_mut().unwrap(), area, FULL).unwrap().screen, screen_before);
+    assert_eq!(layout(ui.app.ui.present.as_mut().unwrap(), area, FULL, 1.0).unwrap().screen, screen_before);
 
     let mut presenter = ui.app.ui.present.take().unwrap();
     choose_device(&mut ui.app, &mut presenter, "None");
@@ -61,7 +61,7 @@ fn device_presets_show_their_screen_at_the_real_resolution_in_their_body() {
         ui.frame(vec![]);
 
         let presenter = ui.app.ui.present.as_mut().unwrap();
-        let laid = layout(presenter, area, FULL).unwrap();
+        let laid = layout(presenter, area, FULL, 1.0).unwrap();
         assert!(laid.color.is_some(), "{name}: drawn in its body");
         assert!((f64::from(laid.screen.width()) / laid.scale - width).abs() < 0.1, "{name}: width");
         assert!((f64::from(laid.screen.height()) / laid.scale - height).abs() < 0.1, "{name}: height");
@@ -110,12 +110,12 @@ fn a_phone_scrolls_only_what_the_frames_overflow_allows() {
     // device itself stays fixed on the stage.
     ui.frames(60, Vec::new);
     let area = Rect::from_min_max(pos2(0.0, 40.0), pos2(1440.0, 900.0));
-    let screen_before = layout(ui.app.ui.present.as_mut().unwrap(), area, FULL).unwrap().screen;
+    let screen_before = layout(ui.app.ui.present.as_mut().unwrap(), area, FULL, 1.0).unwrap().screen;
     ui.button(start, true);
     ui.frame(vec![egui::Event::PointerMoved(pos2(300.0, 300.0))]);
     let during = ui.app.inspect()["presenter"].clone();
     assert!(during["scroll"][0].as_f64().unwrap() > 0.0, "{during}");
-    assert_eq!(layout(ui.app.ui.present.as_mut().unwrap(), area, FULL).unwrap().screen, screen_before);
+    assert_eq!(layout(ui.app.ui.present.as_mut().unwrap(), area, FULL, 1.0).unwrap().screen, screen_before);
     ui.button(pos2(300.0, 300.0), false);
 }
 
@@ -230,6 +230,113 @@ fn smart_interpolate_tweens_matched_and_fades_the_rest() {
     let s = start.world_bounds(rb).unwrap();
     let f = start.world_bounds(b).unwrap();
     assert!((s.x0 - f.x0).abs() < 1e-6 && (s.y0 - f.y0).abs() < 1e-6 && (s.width() - 20.0).abs() < 1e-6);
+}
+
+#[test]
+fn smart_animate_renders_heavy_frames_at_a_resolution_that_keeps_up() {
+    use draw::{ANIM_DETAIL_MIN, ANIM_FRAME_MS, next_anim_detail};
+    // A slow frame lowers the next one's resolution, a quick one raises it back to full; it
+    // never goes past full nor below the floor, and junk timings leave it be.
+    assert!(next_anim_detail(1.0, 4.0 * ANIM_FRAME_MS) < 1.0);
+    assert_eq!(next_anim_detail(0.5, ANIM_FRAME_MS / 100.0), 1.0);
+    assert_eq!(next_anim_detail(1.0, 1e9), ANIM_DETAIL_MIN);
+    for ms in [f64::NAN, f64::INFINITY, 0.0, -5.0] {
+        assert_eq!(next_anim_detail(0.7, ms), 0.7, "{ms}");
+    }
+    assert_eq!(next_anim_detail(f64::NAN, ANIM_FRAME_MS), 1.0);
+}
+
+/// What a bouncy Smart Animate showed, read from the images the presenter uploaded: for each of its
+/// frames, how far the red box had travelled (0 where it starts, 1 where it lands) and the image's
+/// size; then the same for the screen it landed on.
+struct Played {
+    frames: Vec<(f64, [usize; 2])>,
+    landed: (f64, [usize; 2]),
+}
+
+/// A red box moves 140 points down (and 50 across) between two 200 × 400 screens with a bouncy
+/// Smart Animate, played frame by frame in the full-window presenter. Each frame starts once the
+/// last is done, after the time `cost` gives for rendering it at a resolution (a fraction of the
+/// device's).
+fn play_heavy_bouncy(cost: fn(f64) -> f64) -> Played {
+    let mut s = figcraft_engine::Session::new();
+    let frame = |s: &mut figcraft_engine::Session, x: f64, name: &str| {
+        id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 400, "name": name})).unwrap())
+    };
+    let (a, b) = (frame(&mut s, 0.0, "A"), frame(&mut s, 300.0, "B"));
+    for (parent, x, y) in [(a, 10.0, 10.0), (b, 60.0, 150.0)] {
+        let props = json!({"name": "Box", "fills": [{"type": "solid", "color": "#FF0000"}]});
+        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 60, "height": 60, "parent": parent, "props": props})).unwrap();
+    }
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": a}));
+    ui.frames(2, Vec::new);
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.anim_cost = Some(cost);
+    p.uploaded.clear();
+    // Started as a click does: the frame drawn next is the transition's first.
+    p.go(b, Transition::SmartAnimate, Easing::Bouncy.seconds(300), Easing::Bouncy, ui.time + 1.0 / 60.0, true, false);
+    let mut last = 0.0;
+    for _ in 0..600 {
+        ui.time += last / 1000.0;
+        ui.frame(vec![]);
+        let p = ui.app.ui.present.as_ref().unwrap();
+        if p.anim.is_none() {
+            break;
+        }
+        last = p.render_ms;
+    }
+    let p = ui.app.ui.present.as_ref().unwrap();
+    assert!(p.anim.is_none(), "it lands");
+    // The box's centre row in an image of the 400-point-high screen, as travel.
+    let travel = |img: &egui::ColorImage| {
+        let [w, h] = img.size;
+        let rows: Vec<usize> =
+            (0..w * h).filter(|i| matches!(img.pixels[*i].to_array(), [r, g, b, _] if r > 200 && g < 60 && b < 60)).map(|i| i / w).collect();
+        assert!(!rows.is_empty(), "the box shows");
+        let cy = rows.iter().sum::<usize>() as f64 / rows.len() as f64 + 0.5;
+        (cy / h as f64 * 400.0 - 40.0) / 140.0
+    };
+    let smart = p.uploaded.iter().rposition(|(id, _)| id.is_none()).expect("it played");
+    assert!(p.uploaded[..smart].iter().all(|(id, _)| id.is_none()), "the screen it lands on isn't rendered while it plays");
+    let (_, landed) = p.uploaded[smart + 1..].iter().find(|(id, _)| *id == Some(b)).expect("the screen it lands on is drawn");
+    Played { frames: p.uploaded[..=smart].iter().map(|(_, img)| (travel(img), img.size)).collect(), landed: (travel(landed), landed.size) }
+}
+
+/// A heavy pair of screens (8 frame budgets to render at the full resolution): the spring's quick
+/// travel up to its first overshoot shows in steps instead of a jump, then overshoots and lands
+/// where the box ends; its later frames are rendered smaller, the screen it lands on sharp.
+#[test]
+fn a_heavy_bouncy_smart_animate_shows_its_travel_and_lands_sharp() {
+    use draw::ANIM_FRAME_MS;
+    let played = play_heavy_bouncy(|detail| 8.0 * ANIM_FRAME_MS * detail * detail);
+    let travel: Vec<f64> = played.frames.iter().map(|f| f.0).collect();
+    assert!(travel[0].abs() < 0.03, "the first frame is where it starts, its render time isn't cut from the motion: {travel:?}");
+    let top = travel.iter().copied().fold(f64::MIN, f64::max);
+    assert!(top > 1.1, "it overshoots: {travel:?}");
+    let rising: Vec<f64> = travel.iter().copied().take_while(|t| *t < top).collect();
+    assert!(rising.iter().filter(|t| **t > 0.03).count() >= 3, "the travel shows in steps: {travel:?}");
+    assert!(rising.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] < 0.5), "it moves on each frame and no frame skips most of the way: {travel:?}");
+    assert!((played.landed.0 - 1.0).abs() < 0.03, "it lands where the box ends: {:?}", played.landed);
+    let [full, _] = played.landed.1;
+    assert!(played.frames[0].1[0].abs_diff(full) <= 1, "the first frame is at the full resolution: {:?}", played.frames);
+    assert!((played.frames.last().unwrap().1[0] as f64) < full as f64 * 0.75, "later frames are smaller: {:?}", played.frames);
+}
+
+/// When much of a frame's time goes on work the resolution doesn't change (matching and tweening
+/// the layers, say: here two frame budgets of a frame's eight), the resolution drops to its floor
+/// and the frames, still over budget, come less often; the motion still shows in between and lands.
+#[test]
+fn a_bouncy_smart_animate_with_fixed_overhead_bottoms_out_and_still_shows_its_travel() {
+    use draw::{ANIM_DETAIL_MIN, ANIM_FRAME_MS};
+    let played = play_heavy_bouncy(|detail| 2.0 * ANIM_FRAME_MS + 6.0 * ANIM_FRAME_MS * detail * detail);
+    let travel: Vec<f64> = played.frames.iter().map(|f| f.0).collect();
+    let full = played.landed.1[0] as f64;
+    assert!((played.frames.last().unwrap().1[0] as f64) < full * (ANIM_DETAIL_MIN + 0.05), "at the floor: {:?}", played.frames);
+    let top = travel.iter().copied().fold(f64::MIN, f64::max);
+    let rising: Vec<f64> = travel.iter().copied().take_while(|t| *t < top).collect();
+    assert!(rising.iter().filter(|t| **t > 0.03).count() >= 2, "the travel still shows in between: {travel:?}");
+    assert!((played.landed.0 - 1.0).abs() < 0.03, "it lands where the box ends: {:?}", played.landed);
 }
 
 #[test]
@@ -710,44 +817,134 @@ fn detail_plan_edge_cases() {
 #[test]
 fn the_detail_replaces_the_whole_frame_texture_instead_of_drawing_over_it() {
     // A frame with no fill holding a 50% rectangle: both textures start from a transparent pixmap,
-    // so drawn over each other the rectangle would count twice (75%, not 50%).
+    // so drawn over each other the rectangle would count twice (75%, not 50%). Wider than the
+    // window, it is shown at a fractional zoom.
     let mut session = figcraft_engine::Session::new();
-    let frame = id(&session.execute("node.create", &json!({"type": "frame", "width": 1440, "height": 9701, "props": {"fills": []}})).unwrap());
+    let frame = id(&session.execute("node.create", &json!({"type": "frame", "width": 1500, "height": 9701, "props": {"fills": []}})).unwrap());
     let r =
-        id(&session.execute("node.create", &json!({"type": "rectangle", "parent": frame, "x": 0, "y": 0, "width": 1440, "height": 9701})).unwrap());
+        id(&session.execute("node.create", &json!({"type": "rectangle", "parent": frame, "x": 0, "y": 0, "width": 1500, "height": 9701})).unwrap());
     session.execute("node.set", &json!({"id": r, "props": {"fill": "#ff0000", "opacity": 0.5}})).unwrap();
     let mut ui = Ui::new(session);
-    ui.hidpi = Some((2.0, 16_384));
+    ui.hidpi = Some((1.5, 16_384));
     ui.run("proto.present", json!({"start": frame}));
     ui.app.ui.present.as_mut().unwrap().view.scale = PresentScale::FitWidth;
+    ui.frames(2, Vec::new);
+    // Scrolled part way down, so the detail starts at no whole page or screen position.
+    ui.app.ui.present.as_mut().unwrap().pan = Some((0.0, 3000.37));
     ui.frames(2, Vec::new);
     settle_detail(&mut ui);
 
     // The pixel's alpha is the rectangle's 0.5 in the whole-frame render and in the detail render.
     let doc = ui.app.session.doc().unwrap();
     let alpha = |pix: &figcraft_render::Pixmap| pix.data()[3];
-    let whole = figcraft_render::render_node_at(doc, frame, 0.5, 0.0).unwrap();
-    let detail = figcraft_render::render_area_at(doc, &[frame], figcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 2.0, 0.0).unwrap();
+    let whole = figcraft_render::render_node(doc, frame, 0.5).unwrap();
+    let detail = figcraft_render::render_area(doc, &[frame], figcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 2.0).unwrap();
     assert!((i32::from(alpha(&whole)) - 128).abs() <= 1 && (i32::from(alpha(&detail)) - 128).abs() <= 1);
 
     // On screen, no whole-frame texture is drawn under the detail: one texture covers its centre.
+    let present = present_meshes(&mut ui, 1.5);
+    let detail = present.iter().find(|m| m.name.starts_with("present-detail-")).expect("the detail is drawn");
+    let centre = detail.rect.intersect(detail.clip).center();
+    let covering: Vec<_> = present.iter().filter(|m| m.rect.contains(centre) && m.clip.contains(centre)).map(|m| m.name.as_str()).collect();
+    assert_eq!(covering.len(), 1, "only the detail covers the view's centre:: {covering:?}");
+    // The detail and the frame's texture under it are drawn on one device-pixel grid, the detail
+    // pixel for pixel: it starts a whole number of device pixels from where the frame is drawn,
+    // its own page offset, so nothing jumps or shows a seam where one gives way to the other
+    // (#3049). Snapped each on its own, the two would land on different grids.
+    for m in &present {
+        assert!(on_device_pixels(m.rect.min, 1.5), "{m:?}");
+    }
+    assert!(detail.pixel_for_pixel(1.5), "{detail:?}");
+    let (_, place, _) = ui.app.ui.present.as_ref().unwrap().shown.unwrap();
+    let bounds = detail_bounds(&ui).unwrap();
+    let px = place.scale * 1.5;
+    let offset = egui::vec2(((bounds.x0 - place.page_min.0) * px) as f32, ((bounds.y0 - place.page_min.1) * px) as f32);
+    assert!((offset - offset.round()).length() < 1e-2, "the detail starts on the frame's pixel grid: {offset:?}");
+    let frame_at = (place.origin.to_vec2() * 1.5).round();
+    assert!((detail.rect.min.to_vec2() * 1.5 - frame_at - offset).length() < 1e-2, "{detail:?} at {offset:?} from {frame_at:?}");
+}
+
+/// A texture of the presenter as drawn: its name, its size in pixels, the rect it covers and the
+/// clip it is drawn in.
+#[derive(Debug)]
+struct PresentMesh {
+    name: String,
+    size: [usize; 2],
+    rect: egui::Rect,
+    clip: egui::Rect,
+}
+
+impl PresentMesh {
+    /// Drawn at its own size on a display of `ppp`: one texture pixel a device pixel.
+    fn pixel_for_pixel(&self, ppp: f32) -> bool {
+        (self.rect.width() * ppp - self.size[0] as f32).abs() < 1e-2 && (self.rect.height() * ppp - self.size[1] as f32).abs() < 1e-2
+    }
+}
+
+/// The presenter's textures drawn in the next frame, on a display of `ppp`.
+fn present_meshes(ui: &mut Ui, ppp: f32) -> Vec<PresentMesh> {
     let out = ui.frame_output(Vec::new());
-    let prims = ui.ctx.tessellate(out.shapes, 2.0);
-    let names: std::collections::HashMap<egui::TextureId, String> =
-        ui.ctx.tex_manager().read().allocated().map(|(id, m)| (*id, m.name.clone())).collect();
-    let mut present: Vec<(String, egui::Rect, egui::Rect)> = Vec::new();
-    for prim in &prims {
-        if let egui::epaint::Primitive::Mesh(m) = &prim.primitive
-            && let Some(n) = names.get(&m.texture_id).filter(|n| n.starts_with("present-"))
-        {
-            let bbox = m.vertices.iter().fold(egui::Rect::NOTHING, |r, v| r.union(egui::Rect::from_min_max(v.pos, v.pos)));
-            present.push((n.clone(), bbox, prim.clip_rect));
+    let prims = ui.ctx.tessellate(out.shapes, ppp);
+    let textures: std::collections::HashMap<egui::TextureId, (String, [usize; 2])> =
+        ui.ctx.tex_manager().read().allocated().map(|(id, m)| (*id, (m.name.clone(), m.size))).collect();
+    prims
+        .iter()
+        .filter_map(|prim| match &prim.primitive {
+            egui::epaint::Primitive::Mesh(m) => textures.get(&m.texture_id).filter(|(n, _)| n.starts_with("present-")).map(|(name, size)| {
+                let rect = m.vertices.iter().fold(egui::Rect::NOTHING, |r, v| r.union(egui::Rect::from_min_max(v.pos, v.pos)));
+                PresentMesh { name: name.clone(), size: *size, rect, clip: prim.clip_rect }
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn on_device_pixels(p: egui::Pos2, ppp: f32) -> bool {
+    let whole = |v: f32| (v * ppp - (v * ppp).round()).abs() < 1e-3;
+    whole(p.x) && whole(p.y)
+}
+
+/// A presented frame at 100% shows its texture pixel for pixel: on whole device pixels and at the
+/// texture's own size, not stretched half a pixel over (#3049).
+#[test]
+fn a_frame_at_100_percent_draws_its_texture_on_device_pixels() {
+    let mut session = figcraft_engine::Session::new();
+    let frame = id(&session.execute("node.create", &json!({"type": "frame", "x": 0.3, "y": 0.6, "width": 375.3, "height": 200.7})).unwrap());
+    session.execute("node.create", &json!({"type": "rectangle", "parent": frame, "x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    let mut ui = Ui::new(session);
+    ui.hidpi = Some((1.5, 16_384));
+    ui.run("proto.present", json!({"start": frame}));
+    ui.app.ui.present.as_mut().unwrap().view.scale = PresentScale::Actual;
+    ui.frames(2, Vec::new);
+
+    let drawn = present_meshes(&mut ui, 1.5);
+    assert!(!drawn.is_empty(), "the frame is drawn");
+    for m in drawn {
+        assert!(on_device_pixels(m.rect.min, 1.5) && m.pixel_for_pixel(1.5), "{m:?}");
+    }
+}
+
+/// On a device the frame fills the screen it is clipped to: moved onto device pixels, it moves
+/// with that screen, leaving no sliver of it uncovered at any display density (#3049).
+#[test]
+fn a_frame_on_a_device_covers_its_screen_on_device_pixels() {
+    for ppp in [1.1, 1.25, 1.5, 1.75] {
+        let mut session = figcraft_engine::Session::new();
+        let frame = id(&session.execute("node.create", &json!({"type": "frame", "width": 393, "height": 852})).unwrap());
+        session.execute("proto.settings", &json!({"device": "iPhone 16"})).unwrap();
+        let mut ui = Ui::new(session);
+        ui.hidpi = Some((ppp, 16_384));
+        ui.run("proto.present", json!({"start": frame}));
+        ui.app.ui.present.as_mut().unwrap().view.scale = PresentScale::Actual;
+        ui.frames(2, Vec::new);
+
+        let drawn = present_meshes(&mut ui, ppp);
+        assert!(!drawn.is_empty(), "the frame is drawn at {ppp}");
+        for m in drawn {
+            assert!(on_device_pixels(m.rect.min, ppp) && m.pixel_for_pixel(ppp), "{ppp}: {m:?}");
+            assert!(m.rect.min.x <= m.clip.min.x + 1e-3 && m.rect.min.y <= m.clip.min.y + 1e-3, "the screen's corner shows at {ppp}: {m:?}");
         }
     }
-    let (_, dbox, dclip) = present.iter().find(|(n, ..)| n.starts_with("present-detail-")).expect("the detail is drawn");
-    let centre = dbox.intersect(*dclip).center();
-    let covering: Vec<_> = present.iter().filter(|(_, b, c)| b.contains(centre) && c.contains(centre)).map(|(n, ..)| n.as_str()).collect();
-    assert_eq!(covering.len(), 1, "only the detail covers the view's centre:: {covering:?}");
 }
 
 #[test]
@@ -819,9 +1016,175 @@ fn without_a_device_fixed_and_sticky_layers_keep_to_the_window_to_the_end_of_the
     ui.frames(60, Vec::new);
     // The full-window player's area, under its bar.
     let area = Rect::from_min_max(pos2(0.0, 40.0), pos2(1440.0, 900.0));
-    let l = layout(ui.app.ui.present.as_mut().unwrap(), area, FULL).unwrap();
+    let l = layout(ui.app.ui.present.as_mut().unwrap(), area, FULL, 1.0).unwrap();
     let on_screen = |id| l.place.rect(l.disp.world_bounds(id).unwrap());
     assert!(on_screen(page).min.y < area.min.y - 3000.0, "scrolled to the end of the page: {:?}", on_screen(page));
     assert!((on_screen(header).min.y - area.min.y).abs() < 1.0, "the fixed header stays at the window's top: {:?}", on_screen(header));
     assert!((on_screen(sticky).min.y - area.min.y).abs() < 1.0, "the sticky bar holds at the window's top: {:?}", on_screen(sticky));
+}
+
+#[test]
+fn the_presenter_keeps_a_bounded_number_of_frame_textures() {
+    let mut d = Document::new("t");
+    let page = d.add_page("Page 1");
+    let frames: Vec<NodeId> =
+        (0..super::actions::MAX_TEXTURES + 4).map(|i| d.create(page, NodeKind::Frame, "F", i as f64 * 120.0, 0.0, 100.0, 100.0).unwrap()).collect();
+    let mut p = player_on(d.clone(), frames[0]);
+    let ctx = egui::Context::default();
+    for id in &frames {
+        p.texture(&ctx, &d, *id, 1.0, 0.0).expect("a frame is drawn");
+    }
+    assert_eq!(p.textures.len(), super::actions::MAX_TEXTURES, "the textures held are capped");
+    assert!(p.textures.contains_key(frames.last().unwrap()), "the frame drawn last is kept");
+    assert!(p.textures.contains_key(&p.current), "the frame presented is kept, though it was drawn first");
+    assert!(!p.textures.contains_key(&frames[1]), "the least recently drawn other frame is let go");
+}
+
+#[test]
+fn a_frames_texture_is_kept_across_an_unrelated_edit_and_replaced_by_a_related_one() {
+    let mut s = figcraft_engine::Session::new();
+    let a = NodeId(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(s.execute("frame.create", &json!({"x": 200, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    let mut p = player_on(s.doc().unwrap().clone(), a);
+    let ctx = egui::Context::default();
+    let first = p.texture(&ctx, s.doc().unwrap(), a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+
+    let rev = p.rev;
+    s.execute("node.set", &json!({"id": b.0, "props": {"opacity": 0.5}})).unwrap();
+    p.sync(&Arc::new(s.doc().unwrap().clone()), 0.0);
+    assert_ne!(p.rev, rev, "the edit is a new revision");
+    let kept = p.texture(&ctx, s.doc().unwrap(), a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+    assert_eq!(kept, first, "an edit to a frame beside it keeps the texture");
+
+    let rev = p.rev;
+    s.execute("node.set", &json!({"id": a.0, "props": {"opacity": 0.5}})).unwrap();
+    p.sync(&Arc::new(s.doc().unwrap().clone()), 0.0);
+    assert_ne!(p.rev, rev, "the edit is a new revision");
+    let replaced = p.texture(&ctx, s.doc().unwrap(), a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+    assert_ne!(replaced, first, "the frame's own edit replaces the texture");
+}
+
+/// Frame `A` (100 × 100 at the page's origin) filled by a rectangle whose shader runs `source`,
+/// red to blue.
+fn shaded(source: &str) -> (Document, NodeId) {
+    use figcraft_doc::{Effect, EffectKind, Shader, ShaderPattern};
+    let mut d = Document::new("shaders");
+    let page = d.first_page().unwrap();
+    let a = d.create(page, NodeKind::Frame, "A", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let r = d.create(a, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+    let shader = Shader {
+        pattern: ShaderPattern::Code,
+        source: source.into(),
+        color: Color::from_hex("FF0000").unwrap(),
+        secondary: Color::from_hex("0000FF").unwrap(),
+        ..Shader::default()
+    };
+    n.effects = vec![Effect { kind: EffectKind::Shader(shader), visible: true }];
+    (d, a)
+}
+
+#[test]
+fn a_shader_reading_time_moves_on_in_the_presenter_and_a_still_one_keeps_its_texture() {
+    let ctx = egui::Context::default();
+    for (source, moves) in [("fract(x + time)", true), ("fract(x)", false)] {
+        let (d, a) = shaded(source);
+        let mut p = player_on(d.clone(), a);
+        let first = p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+        let later = p.texture(&ctx, &d, a, 1.0, 0.25).expect("a frame is drawn").tex.id();
+        assert_eq!(later != first, moves, "{source}");
+        if moves {
+            let n = p.uploaded.len();
+            assert!(p.uploaded[n - 1].1.pixels != p.uploaded[n - 2].1.pixels, "a quarter of a second on, the pattern has moved");
+        }
+    }
+}
+
+#[test]
+fn a_shader_reading_the_pointer_follows_it_in_the_presenter() {
+    // Blue within a quarter period (8 units) of the pointer.
+    let (d, a) = shaded("1 - step(0.25, length(x - pointer.x, y - pointer.y))");
+    let mut p = player_on(d.clone(), a);
+    let ctx = egui::Context::default();
+    let blue_at = |p: &Presenter, x: usize, y: usize| {
+        let img = &p.uploaded.last().expect("an image").1;
+        img.pixels[y * img.size[0] + x].b() > 200
+    };
+    p.pointers = vec![(a, Point::new(20.0, 80.0))];
+    let first = p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn").tex.id();
+    assert!(blue_at(&p, 20, 80) && !blue_at(&p, 80, 20));
+    assert_eq!(p.texture(&ctx, &d, a, 1.0, 0.0).unwrap().tex.id(), first, "a still pointer keeps the picture");
+    p.pointers = vec![(a, Point::new(80.0, 20.0))];
+    p.texture(&ctx, &d, a, 1.0, 0.0).expect("a frame is drawn");
+    assert!(blue_at(&p, 80, 20) && !blue_at(&p, 20, 80), "the shader follows the pointer");
+}
+
+/// Screens `A` and `B` (200 × 200), each filled by a rectangle named `Bg` whose shader reads
+/// `time`, alike in everything else: a Smart Animate between them changes nothing but the shader.
+fn shaded_pair() -> (figcraft_engine::Session, NodeId, NodeId) {
+    let mut s = figcraft_engine::Session::new();
+    let mut screen = |x: f64, name: &str| {
+        let f = id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 200, "name": name})).unwrap());
+        let props = json!({"name": "Bg", "fills": [{"type": "solid", "color": "#808080"}]});
+        let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200, "parent": f, "props": props})).unwrap());
+        let shader = json!({"type": "shader", "pattern": "code", "source": "fract(x + time)", "color": "#FF0000", "secondary": "#0000FF"});
+        s.execute("effect.add", &json!({"ids": [r], "effect": shader})).unwrap();
+        f
+    };
+    let (a, b) = (screen(0.0, "A"), screen(300.0, "B"));
+    (s, a, b)
+}
+
+#[test]
+fn a_shader_reading_time_plays_on_through_a_smart_animate() {
+    let (s, a, b) = shaded_pair();
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": a}));
+    ui.frames(2, Vec::new);
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.anim_cost = Some(|_| 1.0);
+    p.uploaded.clear();
+    p.go(b, Transition::SmartAnimate, 1.0, Easing::Linear, ui.time + 1.0 / 60.0, true, false);
+    for _ in 0..4 {
+        ui.time += 0.1;
+        ui.frame(vec![]);
+    }
+    let p = ui.app.ui.present.as_ref().unwrap();
+    assert!(p.anim.is_some(), "still playing");
+    let frames: Vec<&egui::ColorImage> = p.uploaded.iter().filter(|(id, _)| id.is_none()).map(|(_, img)| img).collect();
+    assert!(frames.len() >= 3, "{} frames", frames.len());
+    assert!(frames.windows(2).all(|w| w[0].pixels != w[1].pixels), "each frame of the transition shows the shader moved on");
+}
+
+#[test]
+fn a_detail_rendering_slower_than_the_display_is_waited_for_while_a_shader_plays() {
+    let (s, a, _) = shaded_pair();
+    let mut doc = s.doc().unwrap().clone();
+    // Tall enough to need a detail at twice the frame's size.
+    doc.get_mut(a).unwrap().height = 9701.0;
+    let ctx = egui::Context::default();
+    let mut p = player_on(doc.clone(), a);
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go = std::sync::Mutex::new(go_rx);
+    p.detail_worker = Some(super::detail::DetailWorker::with_render(&ctx, move |_| {
+        let _ = go.lock().map(|rx| rx.recv());
+        Some(egui::ColorImage::filled([1, 1], egui::Color32::WHITE))
+    }));
+    let (whole, view) = (figcraft_geom::Rect::new(0.0, 0.0, 200.0, 9701.0), figcraft_geom::Rect::new(0.0, 0.0, 200.0, 860.0));
+    let ask = |p: &mut Presenter, now: f64| {
+        p.detail_texture(&ctx, &doc, a, 2.0, whole, view, false, now);
+        p.detail_asked.map(|asked| asked.seq)
+    };
+    let first = ask(&mut p, 0.0).expect("a detail is asked for");
+    // The shader moves on every display frame while that render is still going.
+    for k in 1..5 {
+        assert_eq!(ask(&mut p, f64::from(k) / 60.0), Some(first), "the render in flight is waited for, not replaced");
+    }
+    go_tx.send(()).unwrap();
+    p.settle_detail(&ctx);
+    assert!(p.detail.is_some(), "it is shown");
+    let next = ask(&mut p, 0.1).expect("a detail is asked for");
+    assert!(next > first, "then the next one is asked for the time now");
+    go_tx.send(()).unwrap();
 }

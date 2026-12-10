@@ -1,6 +1,6 @@
 use super::handles::{
-    SNAP_PX, handle_at, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box, selection_frame,
-    shape_hint, shared_rotation_degrees,
+    SNAP_PX, handle_at, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box,
+    selection_frame, shape_hint, shared_rotation_degrees,
 };
 use super::{
     Affine, ArcHandle, ArcHint, Cursor, Document, Gesture, Guide, Handle, ImageScaleMode, LayoutMode, NodeId, NodeKind, PaintKind, Point,
@@ -138,6 +138,11 @@ impl Session {
             }
             _ => target,
         };
+        // A Cmd/Ctrl press on a layer that isn't selected marks out a marquee over it once it
+        // becomes a drag, so a large layer behind others doesn't move (#3050); a click selects
+        // that layer, as a Cmd/Ctrl-click does. A selected layer still moves.
+        let marquee_over = target.filter(|t| ev.cmd && !ev.shift && !ev.alt && label.is_none() && !sel.contains(t));
+        let target = target.filter(|_| marquee_over.is_none());
         match target {
             Some(target) => {
                 // Clicking inside the current selection's box keeps it (drag them all); a click
@@ -201,7 +206,8 @@ impl Session {
                     }
                     return Err(e);
                 }
-                self.tool.gesture = Gesture::Move { start: ev.p(), ids, targets, duplicate: ev.alt, moved: false, deselect, keep };
+                self.tool.gesture =
+                    Gesture::Move { start: ev.p(), ids, targets, duplicate: ev.alt, moved: false, deselect, keep, keep_parent: ev.space };
                 self.tool.overlay.cursor = if ev.alt { Cursor::Copy } else { Cursor::Default };
             }
             None => {
@@ -210,17 +216,28 @@ impl Session {
                 // out to that frame. Keep the marquee gesture (without a Move interaction), so
                 // dragging here still selects its contents and cannot leave a stale snapshot.
                 let parent = hit.filter(|f| !ev.shift && !ev.cmd && within == Some(*f) && sel.iter().any(|s| doc.is_ancestor(*f, *s)));
+                // A Cmd/Ctrl press on a board's background, or on a layer that isn't selected, picks
+                // it for a click. A marquee that small holds nothing wholly, so it too waits for a
+                // real drag. With Shift the click toggles the board.
+                let board = background_under_cmd;
+                let picked = board.or(marquee_over);
                 if let Some(f) = parent {
                     self.set_selection(vec![f]);
+                } else if let Some(b) = board.filter(|_| ev.shift) {
+                    let mut t: Vec<NodeId> = sel.iter().copied().filter(|s| *s != b).collect();
+                    if t.len() == sel.len() {
+                        t.push(b);
+                    }
+                    self.set_selection(t);
                 } else if !ev.shift {
-                    self.set_selection(background_under_cmd.into_iter().collect());
+                    self.set_selection(picked.into_iter().collect());
                 }
                 self.tool.gesture = Gesture::Marquee {
                     start: ev.p(),
                     additive: ev.shift,
                     base: if ev.shift { sel } else { vec![] },
                     within,
-                    pending_click: parent.is_some(),
+                    pending_click: parent.is_some() || picked.is_some(),
                 };
             }
         }
@@ -256,7 +273,7 @@ impl Session {
             Gesture::Marquee { start, additive, base, within, .. } => {
                 let r = Rect::from_points(*start, ev.p());
                 self.tool.overlay.marquee = Some([r.x0, r.y0, r.x1, r.y1]);
-                // Cmd/Ctrl: the nested layers it touches.
+                // Cmd/Ctrl: the layers wholly inside it, nested ones too.
                 let sel = self.marquee_selection(r, *within, ev.cmd, base, *additive)?;
                 self.set_selection(sel);
                 Ok(())
@@ -270,6 +287,16 @@ impl Session {
                     } else {
                         d.x = 0.0;
                     }
+                }
+                // A mind map node leaves its branch and follows the pointer, unsnapped: the map
+                // places it where it is let go.
+                if !*duplicate && let Some((node, root)) = self.mind_dragged(ids) {
+                    self.mind_drag(node, root, d, ev.p())?;
+                    self.tool.gesture = g.clone();
+                    if let Gesture::Move { moved, .. } = &mut self.tool.gesture {
+                        *moved = true;
+                    }
+                    return Ok(());
                 }
                 // Cmd/Ctrl (and Control on macOS) held while dragging suspends snapping.
                 // The pointer's own drag, before snapping: a reorder in auto layout follows it.
@@ -325,11 +352,14 @@ impl Session {
                     let home = moving.first().and_then(|i| doc.node(*i)).and_then(|n| n.parent);
                     // Absolute children of an auto layout frame stay in it, and so do the layers of
                     // groups, boolean groups and instances ([`crate::drop::keeps_layers`]); the
-                    // rest may change parent.
+                    // rest may change parent, unless Space is held (they keep it and only move).
                     let flow = moving.iter().all(|i| doc.node(*i).is_some_and(|n| !n.child_layout.absolute))
                         && !home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
-                    let target = if flow { crate::drop::drag_parent(doc, page, p, &moving) } else { home.unwrap_or(page) };
-                    let mode = doc.node(target).and_then(|n| n.layout.as_ref()).map(|l| l.mode);
+                    let target = if flow && !ev.space { crate::drop::drag_parent(doc, page, p, &moving) } else { home.unwrap_or(page) };
+                    // With Space, layers from different parents each keep their own: none is placed
+                    // in another's auto layout frame.
+                    let one_parent = moving.iter().all(|m| doc.node(*m).is_some_and(|n| n.parent == home));
+                    let mode = doc.node(target).and_then(|n| n.layout.as_ref()).map(|l| l.mode).filter(|_| !ev.space || one_parent);
                     if let (true, Some(mode)) = (flow, mode) {
                         // Into (or within) an auto layout frame: the layers take the slot (a grid: the
                         // cell) under the pointer, as the frame shows it now. A frame other than the
@@ -373,9 +403,50 @@ impl Session {
                     // A free move. Layers dragged out of an auto layout flow leave it (onto the page
                     // while dragging; the drop puts them in the frame under the pointer).
                     shifted &= only_shifted(doc, &moving);
-                    for m in &moving {
+                    // Space with layers from different parents: those in an auto layout flow move
+                    // within their own frame as they would alone (to the slot, or grid cell, their
+                    // moved box reaches); the rest move freely.
+                    let mut placed = Vec::new();
+                    if ev.space && !one_parent {
+                        placed = moving
+                            .iter()
+                            .copied()
+                            .filter(|m| {
+                                doc.node(*m).is_some_and(|n| {
+                                    !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some())
+                                })
+                            })
+                            .collect();
+                        let mut frames: Vec<NodeId> = Vec::new();
+                        for m in &placed {
+                            if let Some(f) = doc.node(*m).and_then(|n| n.parent).filter(|f| !frames.contains(f)) {
+                                frames.push(f);
+                            }
+                        }
+                        for f in frames {
+                            let group: Vec<NodeId> = placed.iter().copied().filter(|m| doc.node(*m).is_some_and(|n| n.parent == Some(f))).collect();
+                            let Some(b) = doc.bounds_of(&group) else { continue };
+                            let moved = Rect::new(b.x0 + raw.x, b.y0 + raw.y, b.x1 + raw.x, b.y1 + raw.y);
+                            let at = Point::new((moved.x0 + moved.x1) / 2.0, (moved.y0 + moved.y1) / 2.0);
+                            if doc.node(f).and_then(|n| n.layout.as_ref()).map(|l| l.mode) == Some(LayoutMode::Grid) {
+                                if let (Some(first), Some((col, row, _))) = (group.first().copied(), crate::drop::grid_cell_at(doc, f, at)) {
+                                    let cl = &mut doc.get_mut(first)?.child_layout;
+                                    cl.grid_column = Some(col);
+                                    cl.grid_row = Some(row);
+                                }
+                                continue;
+                            }
+                            let idx = crate::drop::auto_layout_slot_within(doc, f, at, &group, moved, Point::new(raw.x, raw.y)).map_or(0, |(i, _)| i);
+                            let mut kids: Vec<NodeId> = doc.get(f)?.children.iter().copied().filter(|c| !group.contains(c)).collect();
+                            for (k, m) in group.iter().enumerate() {
+                                kids.insert((idx + k).min(kids.len()), *m);
+                            }
+                            doc.get_mut(f)?.children = kids;
+                        }
+                    }
+                    for m in moving.iter().filter(|m| !placed.contains(*m)) {
                         let in_al = doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some());
-                        if flow && in_al {
+                        if flow && in_al && !ev.space {
                             doc.reparent(*m, page, None)?;
                         }
                         move_world(doc, *m, d.x, d.y)?;
@@ -383,7 +454,7 @@ impl Session {
                             shifted &= !crate::snap::settle_on_pixels(doc, *m)?;
                         }
                     }
-                    drop_target = (flow && target != page).then_some(target);
+                    drop_target = (flow && !ev.space && target != page).then_some(target);
                     Ok(())
                 })?;
                 if let Some(it) = self.ds_mut()?.interaction.as_mut() {
@@ -408,7 +479,7 @@ impl Session {
                 });
                 self.tool.overlay.drop_cell = drop_cell;
                 self.tool.overlay.drop_target = drop_target;
-                self.tool.overlay.stamp_target = self.dragged_stamp_target(&placed, page);
+                self.tool.overlay.stamp_target = self.dragged_stamp_target(&placed);
                 self.tool.overlay.cursor = if self.refused(&placed, true) {
                     Cursor::NotAllowed
                 } else if dup {
@@ -417,8 +488,9 @@ impl Session {
                     Cursor::Default
                 };
                 self.tool.gesture = g.clone();
-                if let Gesture::Move { moved, .. } = &mut self.tool.gesture {
+                if let Gesture::Move { moved, keep_parent, .. } = &mut self.tool.gesture {
                     *moved = true;
+                    *keep_parent = ev.space;
                 }
                 return Ok(());
             }
@@ -484,18 +556,29 @@ impl Session {
                 Ok(())
             }
             Gesture::Pencil { points, pressure } => {
+                // Once a held stroke became a shape, the shape stays until it is let go.
                 let (mut pts, mut pressure) = (points.clone(), pressure.clone());
+                if self.tool.ink_hold.shape.is_some() && matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) {
+                    self.tool.gesture = Gesture::Pencil { points: pts, pressure };
+                    return Ok(());
+                }
                 pencil_add(&mut pts, &mut pressure, ev);
-                if self.tool.tool != ToolId::Highlighter {
+                if self.tool.tool != ToolId::Highlighter && pts.len() < 2 {
                     self.tool.overlay.pen = pts.iter().map(|p| [p.x, p.y]).collect();
+                    self.tool.overlay.pen_breaks.clear();
+                } else if self.tool.tool != ToolId::Highlighter {
+                    // The preview is the smoothed stroke that letting go makes (#3224), flattened
+                    // to within a quarter of a screen pixel.
+                    let fitted = super::pen::fitted_ink_path(&pts, ev.zoom);
+                    (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = crate::board::preview_points(&fitted, 0.25 / ev.zoom.max(1e-6));
                 } else if pts.len() >= 2 {
-                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts).to_svg())?;
+                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts, ev.zoom).to_svg())?;
                 }
                 self.tool.gesture = Gesture::Pencil { points: pts, pressure };
                 if let Ok(ds) = self.ds_mut() {
                     ds.revision += 1;
                 }
-                return Ok(());
+                return self.ink_hold(ev, web_time::Instant::now());
             }
             Gesture::TextSelect { id } => {
                 let id = *id;
@@ -504,10 +587,18 @@ impl Session {
                 Ok(())
             }
             Gesture::Vector(_) | Gesture::ShapeBuild { .. } | Gesture::Origin => Ok(()),
+            Gesture::CommentArea { start } => {
+                self.tool.overlay.comment_area = super::comment_area(ev, *start);
+                Ok(())
+            }
             Gesture::Connect { from, start } => {
                 let (from, start) = (*from, *start);
                 self.connect_drag(ev, from, start);
                 return Ok(());
+            }
+            Gesture::Tape { start, preview, doc } => {
+                let (start, preview, doc) = (*start, *preview, *doc);
+                return self.tape_drag(ev, start, preview, doc);
             }
             Gesture::InkLasso { points } => {
                 let points = points.clone();
@@ -567,12 +658,22 @@ impl Session {
         let page = self.page()?;
         let snap = self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl;
         let ids: Vec<NodeId> = r.nodes.iter().map(|n| n.0).collect();
-        let targets = if snap { Some(Targets::gather(self.doc()?, page, &ids)) } else { None };
+        // In the handle box's own axes (one layer: its local space).
+        let (frame, w0, h0) = r.frame;
+        let image_box = ids.first().filter(|_| ev.cmd && r.single).and_then(|i| self.image_box(*i));
+        // Constrain proportions (Shift, or the node's lock; cropping an image ignores the lock).
+        let locked =
+            r.single && image_box.is_none() && ids.first().and_then(|i| self.doc().ok()?.node(*i).map(|n| n.constrain_proportions)).unwrap_or(false);
+        let keep = ev.shift || locked;
+        // The Scale tool scales what's in a frame along with it, so only a resize snaps to it.
+        let targets = match (snap, scale_tool) {
+            (false, _) => None,
+            (true, true) => Some(Targets::gather(self.doc()?, page, &ids)),
+            (true, false) => Some(Targets::gather_for_resize(self.doc()?, page, &ids, held_sides(r.handle, w0, h0, keep, ev.alt))),
+        };
         let mut p = ev.p();
         let mut guides = Vec::new();
         let _ = start;
-        // In the handle box's own axes (one layer: its local space).
-        let (frame, w0, h0) = r.frame;
         // The pixel grid: an upright box's dragged sides land on whole pixels (the Scale tool
         // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
         // it snaps.
@@ -621,11 +722,6 @@ impl Session {
             self.tool.overlay.guides = guides;
             return Ok(());
         }
-        let image_box = ids.first().filter(|_| ev.cmd && r.single).and_then(|i| self.image_box(*i));
-        // Constrain proportions (Shift, or the node's lock; cropping an image ignores the lock).
-        let locked =
-            r.single && image_box.is_none() && ids.first().and_then(|i| self.doc().ok()?.node(*i).map(|n| n.constrain_proportions)).unwrap_or(false);
-        let keep = ev.shift || locked;
         let resized = resized_box(r.handle, q, w0, h0, keep, ev.alt);
         let (x0, y0, x1, y1) = match image_box {
             Some(image) => within_the_image(resized, image, (w0, h0), keep),
@@ -672,7 +768,9 @@ impl Session {
                 if kept.is_empty() {
                     crate::cmd::props::resize_node(doc, *id, nw.max(0.01), nh.max(0.01))?;
                 } else {
+                    let old = doc.get(*id).map(|n| (n.width, n.height))?;
                     figcraft_layout::set_size(doc, *id, nw.max(0.01), nh.max(0.01));
+                    crate::cmd::props::give_size(doc, *id, old, (nw.max(0.01), nh.max(0.01)));
                     crate::cmd::props::restore_worlds(doc, &kept)?;
                 }
                 let n = doc.get_mut(*id)?;
@@ -750,7 +848,8 @@ impl Session {
             PaintKind::Image(img) if img.scale_mode != ImageScaleMode::Tile => {
                 let data = snapshot.images.get(&img.image)?;
                 let crop = img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height);
-                let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::crop_rect(crop);
+                // A turned image (a boolean group's) stops the crop at the box around it.
+                let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::image_bounds(crop)?;
                 Some((x0 * n.width, y0 * n.height, x1 * n.width, y1 * n.height))
             }
             _ => None,
@@ -857,7 +956,7 @@ fn only_shifted(doc: &Document, moving: &[NodeId]) -> bool {
 /// `before`'s fills (from the snapshot `doc`) with each image cropped to the box `dragged` (the
 /// layer's new transform, `nw` × `nh`), its pixels left where they were on the page (`world`:
 /// the layer's transform before the drag).
-fn cropped_image_fills(
+pub(crate) fn cropped_image_fills(
     doc: &Document,
     before: &figcraft_doc::Node,
     world: Affine,

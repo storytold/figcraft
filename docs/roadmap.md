@@ -55,14 +55,14 @@ blockers.
 | M3 Components & styles depth | ~78% (extended collections, variables import/export, gradient stop and variant bindings landed 2026-10-11; stored references keep exact variable and collection ids) | real libraries, component playground | 7–14 |
 | M4 Vector & text depth | ~80% (live booleans, arc fields, shape builder on strokes, boolean hit testing on the result, one-sided widths, text on a path, pattern fills, brushes and pen pressure landed 2026-10-11; vector edit mode regions 2026-10-13) | spell check, Figma Draw multi-edit | 7–18 |
 | M5 Prototype & present | ~85% | media, controllers on macOS/Linux/FreeBSD, separate window | 2–5 |
-| M6 Interop & Dev Mode | ~65% (code connect, Dev Mode plugins and best-effort `.fig` import landed 2026-10-11; best-effort `.sketch` import 2026-10-21) | `.fig` import's tail, video/HEIC (animated GIFs and TIFF landed 2026-10-11), CMYK intent | 15–30 |
+| M6 Interop & Dev Mode | ~65% (code connect, Dev Mode plugins and best-effort `.fig` import landed 2026-10-11; best-effort `.sketch` import 2026-10-21) | `.fig` import's tail, video/HEIC (animated GIFs and TIFF landed 2026-10-11; the CMYK output intent 2026-12-06) | 15–30 |
 | M7 Release & fidelity (signed builds, look & feel, shortcuts) | builds done; fidelity pass started | tool-by-tool pass | 40–60 |
 | M8 Hardening & performance (bench, retained canvas, accessibility, idle) | ~60% (damaged font tracking table offsets are checked instead of wrapping on 32-bit targets and existing font index bounds made explicit, #1125; `.fig` ZIP image reads bounded in total, #1076) (explicit variables files capped at 256 MiB 2026-10-30, part of #1114) | real-file corpus, platform QA, GPU canvas, screen readers | 60–110 |
 | M9 Real-time collaboration | core done (#103: ids, change sets, server ordering, convergence); live sessions (WebSocket transport with limits and reconnect, hosting from the app, invite links, document sync between apps, cursors, selections, avatars, follow, `collab.*` commands); per-user undo, rejection handling, offline queue and resuming after a reconnect; styles, variables, collections, modes and comments created in a session get ids from their creator's space; others' text carets and selections on the canvas; the browser client (joins desktop-hosted sessions); `figcraft://` links open the app and join (Windows registers per user; macOS and Linux packages declare the scheme); the standalone `figcraft-server` (persistence with compaction, restarts that lose nothing confirmed, publishing from the app, share links to edit or view, revocable); team libraries kept on the server and enabled by a share link, with usage counts, and swapping a library; `wss://` from the desktop app, server releases and a deployment guide; the server key compared by its hash (#1130) | accounts, teams | 45–90 |
 | M10 Localization | ~39%: the layer, English, Russian and Turkish reviewed by native speakers; Spanish (with a Latin American overlay), French, German, Brazilian Portuguese, Japanese, Korean, Simplified Chinese, Indonesian and Czech drafts; Arabic draft: 2,508 entries, native review and panel mirroring pending | native reviews (including the Arabic draft), Hindi, Vietnamese, Arabic panel mirroring, engine messages and number formatting ([localization-parity](localization-parity.md)) | 29–51 |
 | M11 Plugins | runtime, API, menu, manager and SDK done (#101); plugin panels and settings (ABI v2); widgets (API 3), panels side by side, colour picker on plugin fields; a plugin directory on `figcraft-server` (publish, browse, install, update); widget fields and property menus (API 4) | a public catalogue, publisher accounts and signatures, the directory in the browser, widget hover and timers; Figma plugin compatibility is an owner decision | 6–22 |
 | M12 Boards (new) | first slice landed (2026-10-24): board files, sticky notes, shapes with text, connectors that follow, marker, highlighter, eraser, stamps, board toolbar and contextual bar, live sessions; then a shared timer and voting sessions | widgets, templates, tables, mind maps ([boards-parity](boards-parity.md)) | 20–44 |
-| M13 AI features (new, owner decision) | not started | local models | 30–60 |
+| M13 AI features (new, owner decision) | started: the in-app agent (the Agent tab, `crates/agent`, [harness](harness.md)) edits the open file through the MCP tools with a model the person connects; MCP agent feedback through comments | the one-click AI tools (first draft, rename layers, image tools, visual search) and local models ([gap 19](gaps.md#19-ai-features)) | 30–60 |
 
 ## Next, after the current focus
 
@@ -72,10 +72,41 @@ blockers.
 - Figma Draw multi-edit and pen pressure on macOS/Linux tablets (2–5 h).
 - Mobile viewer and prototype mirror (20–40 h).
 
+### Features found missing in the 2026-12-09 review
+
+Features the reference tool has today that no milestone listed (how they were found:
+[target-app-parity](target-app-parity.md#missing-features-found-in-the-2026-12-09-review)). Each
+is one pull request, can start without waiting for other work unless noted, and has its brief
+(what to build, where, how to tell it is done) in [`gaps.md`](gaps.md). **Their hours are not in
+the milestone table above: add them to it.** M3 gains 8–16 h, M4 12–24 h, M5 7–14 h, M6 3–6 h
+(and 20–40 h for live code on the canvas once the owner decides on it) and M9 6–12 h: 36–72 h in
+all, without live code. The M13 row already holds the AI tools.
+
+| Milestone | Feature | Gap | Hours |
+|---|---|---|---|
+| M3 | Check designs: hard-coded values listed with the styles and variables that match, bound with Apply | [25](gaps.md#25-checking-designs-against-the-design-system) | 4–8 |
+| M3 | Design-language documents: Markdown on the canvas linking layers, components and variables, read by agents | [31](gaps.md#31-design-language-documents) | 4–8 |
+| M4 | 3D rotation of layers around x and y, in perspective, with its CSS | [29](gaps.md#29-3d-rotation-of-layers) | 6–12 |
+| M4 | Shaders written as code, animated and following the pointer (after the Shader effect, landed) | [30](gaps.md#30-shaders-written-as-code-animated-and-following-the-pointer) | 6–12 |
+| M5 | Timeline audio tracks and text animated by character, word or line | [33](gaps.md#33-timeline-audio-and-text-animation) | 5–10 |
+| M5 | Saved animation styles (timing, easing, springs) with previews | [34](gaps.md#34-saved-animation-styles) | 2–4 |
+| M6 | Developer Mode code in UIKit and Android view XML | [26](gaps.md#26-code-in-uikit-and-android-views) | 3–6 |
+| M6 | Live code on the canvas (**owner decision** on the runtime first) | [32](gaps.md#32-live-code-on-the-canvas) | 20–40 |
+| M9 | Passwords and expiry on share links (needs a security review) | [28](gaps.md#28-passwords-and-expiry-on-share-links) | 2–4 |
+| M9 | Embed code for a file, frame or prototype on another page; follows #1975 (prototypes in the browser, open), and the hours are for the embedding alone | [27](gaps.md#27-embedding-a-file-or-prototype-in-another-page) | 4–8 + #1975 |
+| M13 | One-click AI tools beside the in-app agent: rename layers, image tools (several options, selecting an object in an image), visual search, generated plugins, shaders and vectors, the agent in the handoff mode, videos attached to a request (owner decision on models) | [19](gaps.md#19-ai-features) | in 30–60 |
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | M5 gains saved animation styles (gap 34); the M5 rows come before M6. Milestone percentages unchanged. |
+| 2026-12-10 | minor | M5 gains timeline audio and text animation (gap 33); the M13 row lists the AI releases of June to December 2026. Milestone percentages unchanged. |
+| 2026-12-10 | minor | Four more features found missing in the reference tool's public release notes of 23 June to 4 December 2026, placed in M3, M4 and M6 (gaps 29–32); the hours note covers them. Milestone percentages unchanged. |
+| 2026-12-09 | minor | Features found missing in a review of the reference tool's current features against the code, placed in milestones M3, M6, M9 and M13 (gaps 25–28, and gap 19's remaining AI tools). Milestone percentages and hours unchanged. |
+| 2026-12-07 | minor | M5, #555: key/gamepad triggers fire on press or on release, each with an optional hold time (a press waits until the key or button has been held that long, a release fires only after such a hold). |
+| 2026-12-07 | minor | #860: Effects gain a Shader: a generated pattern (waves, rings, swirl or plasma) between two colours over a layer, with scale and angle, in the layer's own coordinates; it recolours the layer within its own coverage (translucent fills and soft edges keep their opacity). Design panel, `effect.add` / `effect.set`, canvas, PNG, and PDF and SVG as embedded renders. Limits: built-in patterns only (no custom shader code); `.fig` and Android Vector Drawable export leave it out with a warning; generated CSS notes it. |
+| 2026-12-06 | minor | M3, gap 10: library analytics count variable modes. Setting a library collection's mode on a layer, or pasting or duplicating content that sets it, inserts it; a file reports the layers setting each mode beside its variables, and Show usage (Type: Variable modes) and `library.usage` (`modes`) list each mode with its collection, layers, files and insertions. Tests: `library_mode_counts_tests`, `library_modes_tests` |
 | 2026-12-02 | minor | #2955: pages of a large image-heavy file show and zoom far sooner. The decoded-image cache holds up to 4096 copies within its 512 MB (it held 256, fewer than such a page shows, so a render dropped copies it needed again); a canvas copy at a new, smaller size is averaged down from a larger copy in the cache instead of decoding the image again (exports still decode, or reuse the full decode: their pixels are unchanged); an image's opacity, looked at once for its shadow, is remembered; and image adjustments are looked up in a table of the colours met (the same results). On a 1.6 GB file of 146,020 layers and 1,663 images, desktop app: Flat HUD UI shows in 8 s instead of 30–45, a zoom in there takes 2.5 s instead of 9–11 and a zoom out 0.2 s instead of 16–23, and All Screens shows in 1.9–3.8 s instead of 5.4–6.9. Opening the file and peak memory are unchanged. Tests: `image_reuse_tests`; timings: `real_file_bench_tests` (`FIGCRAFT_BENCH_FILE`). |
 | 2026-11-28 | minor | Smaller mutation results (M0.9, #2535): `create_node` and `set_properties` take the same `fields` and `outline` options as `get_node`, so the layers they return can be cut to the keys an agent needs. A bad option is rejected before the edit runs, and without either option the result is unchanged. |
 | 2026-11-26 | minor | #1396, craft-contrib#95: `figcraft-cli` follows RFC-0018. The CLI is a library with `run(args, out, err)` (`main` is a thin wrapper), failures are typed errors (exit 1, usage errors exit 2), output goes through the caller's writers, a closed stdout is quiet, `-V` works after subcommands, `FIGCRAFT_NO_SYSTEM_FONTS` and `FIGCRAFT_SERVER_KEY` are declared on `--no-system-fonts` and `plugin publish --key`, the packages install the man pages and Bash, Zsh and Fish completions (Linux and FreeBSD). Changed behaviour: `convert`/`run` refuse an output that is the input unless `--in-place` is given (it needs `--in`/`--out`); `export -o` and `render -o` refuse the file they read; `plugin publish` accepts `--key`; a blank `FIGCRAFT_NO_SYSTEM_FONTS` counts as unset and an unrecognised value is a usage error. Tests in `apps/figcraft-cli/tests/it/rfc18.rs`. Numbers unchanged |

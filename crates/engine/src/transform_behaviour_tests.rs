@@ -401,7 +401,8 @@ fn command_resize_crops_in_auto_layout_against_the_box_layout_leaves() {
         set(&mut s, &[frame], json!({"layout": "horizontal", "padding": 20}));
         let (layer, to_x, width) = match case {
             "auto layout frame" => {
-                set(&mut s, &[frame], json!({"fills": fills}));
+                // A fixed frame may be narrower than its padding (#3245); its minimum width stops it.
+                set(&mut s, &[frame], json!({"fills": fills, "minWidth": 40}));
                 (frame, 10.0, 40.0)
             }
             _ => {
@@ -1002,6 +1003,37 @@ fn snapping_to_layers_wins_over_the_pixel_grid() {
     ex(&mut s, "edit.undo", json!({}));
     drag(&mut s, Point::new(250.0, 400.0), Point::new(250.0, 450.6), NONE);
     assert_eq!(size(&s, b), (100.0, 151.0));
+}
+
+#[test]
+fn a_resized_frame_snaps_to_the_layers_in_it() {
+    // #3047: dragging a frame's bottom edge near its content's bottom fits it there.
+    let mut s = Session::new();
+    let f = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    let inner = rect(&mut s, 20.0, 20.0, 100.0, 60.0, Some(f));
+    ex(&mut s, "select.set", json!({"ids": [f]}));
+    drag(&mut s, Point::new(100.0, 200.0), Point::new(100.0, 83.0), NONE);
+    assert_eq!(bounds(&s, f).y1, bounds(&s, inner).y1, "frame {:?}, inner {:?}", bounds(&s, f), bounds(&s, inner));
+}
+
+#[test]
+fn a_resized_frame_skips_the_layers_its_edge_carries() {
+    // A layer pinned to the top moves with the top edge, so the edge lands where it was dropped
+    // rather than on where that layer started; one pinned to the bottom stays and is snapped to.
+    // Auto layout places its layers from the edge too, so they move with it.
+    for (pinned, snaps) in [("top", false), ("bottom", true), ("auto layout", false)] {
+        let mut s = Session::new();
+        let f = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+        let inner = rect(&mut s, 20.0, 20.0, 100.0, 60.0, Some(f));
+        match pinned {
+            "auto layout" => set(&mut s, &[f], json!({"layout": "vertical", "padding": 20})),
+            _ => set(&mut s, &[inner], json!({"constraints": {"vertical": pinned}})),
+        }
+        let top = bounds(&s, inner).y0;
+        ex(&mut s, "select.set", json!({"ids": [f]}));
+        drag(&mut s, Point::new(100.0, 0.0), Point::new(100.0, top - 3.0), NONE);
+        assert_eq!(bounds(&s, f).y0 == top, snaps, "{pinned}: frame {:?}, inner {:?}", bounds(&s, f), bounds(&s, inner));
+    }
 }
 
 #[test]

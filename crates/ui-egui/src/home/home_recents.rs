@@ -7,7 +7,7 @@
 //! frame's thread: only the cards in view read their pictures, each cached by path and modification
 //! time, and a frame never waits for a file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::Datelike;
@@ -342,6 +342,10 @@ struct Known {
     shown: Option<Ready>,
     /// The picture being read, by the file's modification time.
     wanted: Option<Option<u64>>,
+    /// What the file is, read without its picture ([`Recents::discover_kind`]), and whether that
+    /// was asked for.
+    kind: Option<figcraft_doc::FileKind>,
+    kind_asked: bool,
 }
 
 /// The recent files' state: what is known about each file, the reader, the selection.
@@ -366,11 +370,13 @@ const RECHECK_SECS: f64 = 2.0;
 enum Job {
     Stat(String),
     Preview(String, Option<u64>),
+    Kind(String),
 }
 
 enum Reply {
     Stat(String, Stat),
     Preview(String, Option<u64>, Preview),
+    Kind(String, figcraft_doc::FileKind),
 }
 
 fn secs(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
@@ -391,6 +397,10 @@ fn run(job: Job) -> Reply {
         Job::Preview(path, modified) => {
             let preview = figcraft_format::thumbnail::file_preview(Path::new(&path), PICTURE_PX);
             Reply::Preview(path, modified, preview)
+        }
+        Job::Kind(path) => {
+            let kind = figcraft_format::thumbnail::file_preview(Path::new(&path), 1).kind;
+            Reply::Kind(path, kind)
         }
     }
 }
@@ -499,10 +509,17 @@ impl Recents {
                         k.wanted = None;
                     }
                 }
+                Reply::Kind(path, kind) => {
+                    if let Some(k) = self.files.get_mut(&path) {
+                        k.kind = Some(kind);
+                    }
+                }
             }
         }
-        self.files.retain(|p, _| paths.contains(p));
-        if self.selected.as_ref().is_some_and(|s| !paths.contains(s)) {
+        // Looked up once per file: the library lists many thousands.
+        let listed: HashSet<&String> = paths.iter().collect();
+        self.files.retain(|p, _| listed.contains(p));
+        if self.selected.as_ref().is_some_and(|s| !listed.contains(s)) {
             self.selected = None;
         }
         for p in paths {
@@ -531,6 +548,28 @@ impl Recents {
         }
         let r = k.shown.as_ref()?;
         Some((r.page, r.texture.clone(), (((time - r.arrived) / FADE_SECS) as f32).clamp(0.0, 1.0)))
+    }
+
+    /// What `path` is, once its picture or a read of its own ([`Recents::discover_kind`]) says.
+    pub(crate) fn known_kind(&self, path: &str) -> Option<figcraft_doc::FileKind> {
+        let k = self.files.get(path)?;
+        k.shown.as_ref().map(|r| r.kind).or(k.kind)
+    }
+
+    /// Find out what `path` is without waiting for its card to be drawn (a page filtered to boards
+    /// draws none of the files not known yet): once, for a file known to be there. Only a
+    /// `.figcraft` file can be a board, so nothing else is read.
+    pub(crate) fn discover_kind(&mut self, path: &str) {
+        let Some(k) = self.files.get_mut(path) else { return };
+        if k.kind_asked || k.shown.is_some() || !k.stat.is_some_and(|s| s.exists) {
+            return;
+        }
+        k.kind_asked = true;
+        if !Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("figcraft")) {
+            k.kind = Some(figcraft_doc::FileKind::Design);
+        } else if let Some(loader) = self.loader.as_mut() {
+            loader.submit(Job::Kind(path.to_string()));
+        }
     }
 
     /// The files as listed, with what is known about them.
@@ -660,15 +699,15 @@ pub(crate) fn apply(app: &mut FigApp, action: Action, section: &str) {
         Action::Reveal(path) => app.services.reveal_path(Path::new(&path)),
         Action::Remove(path) => {
             app.run("file.openRecent", json!({"remove": path}));
-            app.services.save_prefs(&app.session.prefs);
+            app.save_prefs();
         }
         Action::Sort(sort) => {
             sort.store(&mut app.session.prefs);
-            app.services.save_prefs(&app.session.prefs);
+            app.save_prefs();
         }
         Action::View(view) => {
             view.store_section(&mut app.session.prefs, section);
-            app.services.save_prefs(&app.session.prefs);
+            app.save_prefs();
         }
         Action::Favorite(path, on) => {
             app.run("projects.favorite", json!({"path": path, "on": on}));
@@ -676,7 +715,7 @@ pub(crate) fn apply(app: &mut FigApp, action: Action, section: &str) {
         Action::MoveTo(paths, folder) => {
             app.run("projects.moveFiles", json!({"paths": paths, "folder": folder}));
         }
-        Action::NewFolderFor(paths) => crate::home_projects::new_folder_dialog(app, None, paths),
+        Action::NewFolderFor(paths) => crate::home_projects::new_folder_dialog(app, paths),
         Action::Forget(path) => crate::home_projects::confirm_forget(app, vec![path]),
         Action::Locate(path) => crate::home_projects::locate(app, path),
     }
@@ -1092,7 +1131,12 @@ pub(crate) fn list(
         let mut cells: Vec<(f32, f32, String)> = Vec::new();
         if menu.library {
             cells.push((type_x, type_w, type_label(file)));
-            let folder = menu.projects.file(&file.path).and_then(|f| f.folder.as_deref()).map(|id| menu.projects.folder_path(id)).unwrap_or_default();
+            let folder = menu
+                .projects
+                .file(&file.path)
+                .and_then(|f| f.folder.as_deref())
+                .map(|id| menu.projects.folder_name(id).to_string())
+                .unwrap_or_default();
             cells.push((folder_x, folder_w, folder));
         }
         for (i, (key, _)) in columns.iter().enumerate().skip(1) {

@@ -16,8 +16,8 @@ use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, export
 use figcraft_engine::file_access::Roots;
 use serde_json::{Value, json};
 
+use crate::FigApp;
 use crate::control::{ControlReply, ControlRequest, in_document};
-use crate::{FigApp, i18n};
 
 enum DoneSave {
     Control { id: Value, reply: Sender<ControlReply>, result: Result<CompletedNativeSave, String> },
@@ -78,8 +78,8 @@ fn finish(app: &mut FigApp, done: DoneSave) {
             let _ = reply.send(ControlReply { id, result: res });
         }
         DoneSave::Ui(Ok(saved)) => {
-            saved.commit(&mut app.session);
-            app.toast(i18n::tr("Saved"));
+            let r = saved.commit(&mut app.session);
+            app.toast_saved(&r);
         }
         DoneSave::Ui(Err(err)) => app.show_error(err),
     }

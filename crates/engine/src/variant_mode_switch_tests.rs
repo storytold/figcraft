@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use crate::Session;
-use figcraft_doc::{NodeId, NodeKind};
+use figcraft_doc::{NodeId, NodeKind, Sizing};
 
 fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
     match s.execute(cmd, &p) {
@@ -92,6 +92,294 @@ fn a_nested_variant_bound_to_a_mode_keeps_its_mains_overrides_when_the_mode_swit
     let (mut s, screen, used) = scene();
     ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Dark"}));
     assert_dark_with_red_tint(&s, used);
+}
+
+/// Rebuilding the instances of a component that just arrived (what loading the file as a library
+/// does) keeps a nested instance a component stretched past its own main.
+#[test]
+fn rebuilding_a_component_keeps_a_nested_instance_stretched_past_its_variant() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
+    ex(
+        &mut s,
+        "shape.rectangle",
+        json!({"x": 0, "y": 0, "width": 48, "height": 48, "parent": glass, "name": "Fill", "props": {"constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+    );
+    ex(&mut s, "component.create", json!({"ids": [glass]}));
+    let main = {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(glass)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { glass } else { n.children[0].0 }
+    };
+    let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 200, "height": 40, "name": "Bar"})));
+    let nested = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 0, "parent": bar})));
+    ex(
+        &mut s,
+        "node.set",
+        json!({"id": nested, "props": {"x": -4, "y": -4, "width": 208, "height": 48, "absolute": true, "constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+    );
+    ex(&mut s, "component.create", json!({"ids": [bar]}));
+    let inside = {
+        let doc = s.doc().unwrap();
+        doc.subtree(NodeId(bar)).into_iter().find(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).unwrap()
+    };
+    crate::components::sync_instance(s.doc_mut().unwrap(), inside);
+    let doc = s.doc().unwrap();
+    let n = doc.node(inside).unwrap();
+    assert!(n.width > 150.0 && n.height > 40.0, "the stretched glass stays, got {}×{}", n.width, n.height);
+    let fill = doc.subtree(inside).into_iter().find(|i| doc.node(*i).is_some_and(|c| c.name == "Fill")).unwrap();
+    let f = doc.node(fill).unwrap();
+    assert!(f.width > 150.0, "its fill stretches with it, got {}", f.width);
+}
+
+/// An unresized nested instance still has its main's previous size, so growing the main reaches it.
+/// One the enclosing component stretched keeps that size. A full rebuild is what a size edit falls
+/// back to when another copy of the main no longer matches it.
+#[test]
+fn an_unresized_nested_instance_follows_its_main_while_a_stretched_one_keeps_its_size() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
+    ex(&mut s, "component.create", json!({"ids": [glass]}));
+    let main = {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(glass)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { glass } else { n.children[0].0 }
+    };
+    let mut hold = |name: &str, y: f64, resize: bool| {
+        let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": y, "width": 220, "height": 60, "name": name})));
+        let nested = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 0, "parent": bar})));
+        if resize {
+            ex(
+                &mut s,
+                "node.set",
+                json!({"id": nested, "props": {"width": 200, "height": 48, "absolute": true, "constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+            );
+        }
+        ex(&mut s, "component.create", json!({"ids": [bar]}));
+        let doc = s.doc().unwrap();
+        doc.subtree(NodeId(bar)).into_iter().find(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).unwrap()
+    };
+    let plain = hold("Plain", 80.0, false);
+    let stretched = hold("Stretched", 180.0, true);
+    crate::components::FULL_REBUILD.with(|f| f.set(true));
+    ex(&mut s, "node.set", json!({"id": main, "props": {"width": 80, "height": 70}}));
+    crate::components::FULL_REBUILD.with(|f| f.set(false));
+    let doc = s.doc().unwrap();
+    let plain_n = doc.node(plain).unwrap();
+    assert!(plain_n.width > 70.0 && plain_n.height > 60.0, "the unresized copy follows the main, got {}×{}", plain_n.width, plain_n.height);
+    assert!(!plain_n.overrides.contains("size"), "following the main is not a size override");
+    let stretched_n = doc.node(stretched).unwrap();
+    assert!(stretched_n.width > 150.0, "the stretched copy keeps the component's size, got {}", stretched_n.width);
+}
+
+/// A 48×48 Glass main and a Bar component holding an instance of it sized 120×48; returns the
+/// session, the Glass main and that nested instance.
+fn bar_with_wide_glass() -> (Session, u64, NodeId) {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
+    ex(&mut s, "component.create", json!({"ids": [glass]}));
+    let main = {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(glass)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { glass } else { n.children[0].0 }
+    };
+    let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 220, "height": 60, "name": "Bar"})));
+    ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 0, "parent": bar}));
+    ex(&mut s, "component.create", json!({"ids": [bar]}));
+    let nested = {
+        let doc = s.doc().unwrap();
+        doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == NodeId(main))).unwrap().id
+    };
+    ex(&mut s, "node.set", json!({"id": nested.0, "props": {"width": 120, "height": 48}}));
+    (s, main, nested)
+}
+
+/// The Glass main grows to the nested instance's 120 and then shrinks to 80.
+fn pass_main_through_120(s: &mut Session, main: u64) {
+    for width in [120, 80] {
+        ex(s, "node.set", json!({"id": main, "props": {"width": width}}));
+    }
+}
+
+/// A nested instance the user sized keeps that size while its main grows to it and then past it:
+/// meeting the main's size once does not hand the size back to the main.
+#[test]
+fn a_users_nested_size_stays_after_the_main_reaches_it_and_moves_on() {
+    let (mut s, main, nested) = bar_with_wide_glass();
+    pass_main_through_120(&mut s, main);
+    let n = s.doc().unwrap().node(nested).unwrap();
+    assert!(n.width > 100.0, "the user's width stays, got {}", n.width);
+    assert!(n.overrides.contains("size"), "the size is still the user's override");
+}
+
+/// The same with a size the component placed and no override recorded (as a file can carry it):
+/// the first edit sees the width differ from the main's old one, so the second keeps it too.
+#[test]
+fn a_placed_nested_size_stays_after_the_main_passes_through_it() {
+    let (mut s, main, nested) = bar_with_wide_glass();
+    s.doc_mut().unwrap().node_mut(nested).unwrap().overrides.clear();
+    pass_main_through_120(&mut s, main);
+    let n = s.doc().unwrap().node(nested).unwrap();
+    assert!(n.width > 100.0, "the placed width stays, got {}", n.width);
+}
+
+/// A size the component placed is a size override like a user's resize: one override holds both
+/// axes, so the two answer later main edits (width, then height) with the same size.
+#[test]
+fn a_placed_nested_size_answers_main_edits_as_a_users_size_does() {
+    let edited = |placed: bool| {
+        let (mut s, main, nested) = bar_with_wide_glass();
+        if placed {
+            s.doc_mut().unwrap().node_mut(nested).unwrap().overrides.clear();
+        }
+        ex(&mut s, "node.set", json!({"id": main, "props": {"width": 60}}));
+        ex(&mut s, "node.set", json!({"id": main, "props": {"height": 70}}));
+        let n = s.doc().unwrap().node(nested).unwrap();
+        (n.width, n.height)
+    };
+    assert_eq!(edited(true), edited(false));
+}
+
+/// A placed instance under a hugging main, with no size or resizing override yet, keeps the size
+/// it was given and the Fixed sizing that holds it. The rebuild would otherwise take the main's Hug.
+#[test]
+fn a_placed_instance_under_a_hugging_main_keeps_its_fixed_size() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
+    ex(&mut s, "node.set", json!({"id": glass, "props": {"layout": "horizontal", "padding": 0, "gap": 0, "sizingH": "hug", "sizingV": "hug"}}));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 48, "height": 48, "parent": glass, "name": "Fill"}));
+    ex(&mut s, "component.create", json!({"ids": [glass]}));
+    let main = {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(glass)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { glass } else { n.children[0].0 }
+    };
+    let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 220, "height": 60, "name": "Bar"})));
+    let nested = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 0, "parent": bar})));
+    ex(&mut s, "node.set", json!({"id": nested, "props": {"width": 200, "height": 44, "sizingH": "fixed", "sizingV": "fixed"}}));
+    ex(&mut s, "component.create", json!({"ids": [bar]}));
+    let inside = {
+        let doc = s.doc().unwrap();
+        doc.subtree(NodeId(bar)).into_iter().find(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).unwrap()
+    };
+    {
+        let n = s.doc_mut().unwrap().node_mut(inside).unwrap();
+        n.overrides.remove("size");
+        n.overrides.remove("resizing");
+    }
+    crate::components::sync_instance(s.doc_mut().unwrap(), inside);
+    let n = s.doc().unwrap().node(inside).unwrap();
+    assert!(n.width > 150.0 && n.height > 40.0, "the placed size stays, got {}×{}", n.width, n.height);
+    assert_eq!((n.child_layout.sizing_h, n.child_layout.sizing_v), (Sizing::Fixed, Sizing::Fixed), "Hug from the main does not replace it");
+}
+
+/// A 48×48 Light glass variant and a `dark_width`×48 Dark one, a Bar main placing the Light one at
+/// `placed` with its Mode bound to the variable, and a Bar instance in a frame switched to Dark.
+/// Returns the session and the glass pane in that instance.
+fn switched_pane(dark_width: f64, placed: (f64, f64)) -> (Session, NodeId) {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Scheme", "modes": ["Light", "Dark"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "Mode", "type": "string", "values": {"Light": "Light", "Dark": "Dark"}}));
+    let mut pane = |name: &str, x: f64, width: f64| {
+        let f = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": width, "height": 48, "name": name})));
+        ex(
+            &mut s,
+            "shape.rectangle",
+            json!({"x": 0, "y": 0, "width": width, "height": 48, "parent": f, "name": "Fill", "props": {"constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+        );
+        f
+    };
+    let light = pane("Mode=Light", 0.0, 48.0);
+    let dark = pane("Mode=Dark", 80.0, dark_width);
+    for f in [light, dark] {
+        ex(&mut s, "component.create", json!({"ids": [f]}));
+    }
+    let comps: Vec<u64> = [light, dark]
+        .iter()
+        .map(|f| {
+            let doc = s.doc().unwrap();
+            let n = doc.node(NodeId(*f)).unwrap();
+            if matches!(n.kind, NodeKind::Component { .. }) { *f } else { n.children[0].0 }
+        })
+        .collect();
+    ex(&mut s, "component.combineVariants", json!({"ids": comps}));
+    let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 120, "width": 236, "height": 54, "name": "Bar"})));
+    ex(&mut s, "node.set", json!({"id": bar, "props": {"layout": "horizontal"}}));
+    let glass = id_of(&ex(&mut s, "instance.create", json!({"component": comps[0], "x": 0, "y": 0, "parent": bar})));
+    ex(
+        &mut s,
+        "node.set",
+        json!({"id": glass, "props": {"x": -4, "y": -4, "width": placed.0, "height": placed.1, "absolute": true, "constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+    );
+    ex(&mut s, "component.create", json!({"ids": [bar]}));
+    let glass_in_main = {
+        let doc = s.doc().unwrap();
+        let light = NodeId(comps[0]);
+        let dark = NodeId(comps[1]);
+        doc.subtree(NodeId(bar))
+            .into_iter()
+            .find(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == light || component == dark)))
+            .unwrap()
+    };
+    ex(&mut s, "variable.bind", json!({"ids": [glass_in_main.0], "field": "componentProperties/Mode", "variable": "Mode"}));
+    let screen = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 300, "width": 300, "height": 80, "name": "Screen"})));
+    let main_bar = {
+        let doc = s.doc().unwrap();
+        doc.nodes().find(|n| n.name == "Bar" && matches!(n.kind, NodeKind::Component { .. })).unwrap().id
+    };
+    let used = id_of(&ex(&mut s, "instance.create", json!({"component": main_bar.0, "x": 10, "y": 10, "parent": screen})));
+    ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Dark"}));
+    let doc = s.doc().unwrap();
+    let pane = doc
+        .subtree(NodeId(used))
+        .into_iter()
+        .find(|i| {
+            doc.node(*i).is_some_and(
+                |n| matches!(n.kind, NodeKind::Instance { component, .. } if doc.node(component).is_some_and(|c| c.name.starts_with("Mode="))),
+            )
+        })
+        .unwrap();
+    (s, pane)
+}
+
+/// A glass pane the bar stretches over itself (a 48 variant placed at 244×62) keeps that size when
+/// its Mode variable switches variant. The variant's own size would leave a small square.
+#[test]
+fn a_stretched_nested_variant_keeps_its_placed_size_when_the_mode_switches() {
+    let (s, pane) = switched_pane(48.0, (244.0, 62.0));
+    let doc = s.doc().unwrap();
+    let n = doc.node(pane).unwrap();
+    assert!(n.width > 200.0 && n.height > 50.0, "the stretched glass stays over the bar, got {}×{}", n.width, n.height);
+    let fill = doc.subtree(pane).into_iter().find(|i| doc.node(*i).is_some_and(|c| c.name == "Fill")).unwrap();
+    let f = doc.node(fill).unwrap();
+    assert!(f.width > 200.0 && f.height > 50.0, "its fill stretches with it, got {}×{}", f.width, f.height);
+}
+
+/// A pane the bar stretches only in height keeps that height, and its width follows the Dark
+/// variant, which is wider than the Light one it was placed from.
+#[test]
+fn a_nested_variant_stretched_on_one_axis_follows_the_new_variant_on_the_other() {
+    let (s, pane) = switched_pane(72.0, (48.0, 62.0));
+    let n = s.doc().unwrap().node(pane).unwrap();
+    assert!(n.height > 50.0, "the stretched height stays, got {}", n.height);
+    assert!(n.width > 60.0, "the width follows the wider Dark variant, got {}", n.width);
+}
+
+/// After the switch kept that height, widening the Dark main still widens the pane: the size kept
+/// for one axis does not hold the other at the variant's old width.
+#[test]
+fn a_kept_height_does_not_stop_the_width_following_a_later_main_edit() {
+    let (mut s, pane) = switched_pane(72.0, (48.0, 62.0));
+    let dark = s.doc().unwrap().nodes().find(|n| n.name == "Mode=Dark" && matches!(n.kind, NodeKind::Component { .. })).unwrap().id;
+    ex(&mut s, "node.set", json!({"id": dark.0, "props": {"width": 96}}));
+    let n = s.doc().unwrap().node(pane).unwrap();
+    assert!(n.width > 80.0, "the width follows the edited Dark main, got {}", n.width);
+    assert!(n.height > 50.0, "the stretched height stays, got {}", n.height);
 }
 
 /// An opened file settles the same way: its layers inherit the main's overrides (as a `.fig`

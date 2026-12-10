@@ -15,11 +15,13 @@ pub struct Desktop {
     /// Where the preferences live ([`config_dir`]).
     dir: Option<PathBuf>,
     pub prefs: Option<Prefs>,
-    /// The project library read at startup (`None`: none yet), what to tell about it, and why it
-    /// must not be saved (its file is there but couldn't be read).
+    /// The project library read at startup (`None`: none yet), what to tell about it, why it
+    /// must not be saved (its file is there but couldn't be read), and its file as last read or
+    /// written ([`crate::projects_store::Baseline`]).
     pub projects: Option<figcraft_engine::projects::Projects>,
     pub projects_notice: Option<figcraft_ui_egui::ProjectsNotice>,
     projects_blocked: Option<String>,
+    projects_baseline: crate::projects_store::Baseline,
     /// The system's reduce-motion setting (read in the background at startup).
     reduce_motion: Arc<AtomicBool>,
     /// The system's colour scheme ([`watch_system_dark`]): 0 unknown, 1 dark, 2 light.
@@ -33,6 +35,8 @@ pub struct Desktop {
     /// Wayland can't bring a hidden pointer back ([`crate::cursor_theme::missing`]); an X11 window
     /// (XWayland included) can.
     no_cursor_theme: bool,
+    /// Why the last save didn't keep the preferences ([`Services::prefs_not_saved`]).
+    prefs_not_saved: Option<String>,
 }
 
 /// The settings folder's name in the platform folder, as it always was (the suite keeps existing
@@ -106,8 +110,7 @@ impl Desktop {
 
     /// With the preferences kept in `dir`.
     pub fn load_from(dir: Option<PathBuf>, recovery: crate::recovery::Shared) -> Self {
-        let state: Value =
-            dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(STATE)).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+        let state = dir.as_deref().map_or_else(|| json!({}), read_state);
         let prefs = state.get("prefs").and_then(|p| serde_json::from_value::<Prefs>(p.clone()).ok()).map(|mut p| {
             // Recent files lived next to the preferences before they moved into them.
             if p.recent_files.is_empty()
@@ -131,13 +134,21 @@ impl Desktop {
             projects: loaded.projects,
             projects_notice: loaded.notice,
             projects_blocked: loaded.blocked,
+            projects_baseline: loaded.baseline,
             reduce_motion,
             dark,
             language: system_language(),
             recovery,
             last_folder: Arc::default(),
             no_cursor_theme: false,
+            prefs_not_saved: None,
         }
+    }
+
+    /// Whether this run has a settings folder to read preferences from and keep them in
+    /// ([`config_dir`]; they may not be there yet, on a first start).
+    pub fn has_settings(&self) -> bool {
+        self.dir.is_some()
     }
 
     /// winit reports no system theme on Linux and the BSDs: there the freedesktop colour scheme
@@ -291,7 +302,13 @@ fn watch_system_dark(dark: &AtomicU8, wake: &dyn Fn()) {
         for msg in zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(8))? {
             let msg = msg?;
             let body = msg.body();
-            let Ok((namespace, key, value)) = body.deserialize::<(String, String, Value<'_>)>() else { continue };
+            let (namespace, key, value) = match body.deserialize::<(String, String, Value<'_>)>() {
+                Ok(signal) => signal,
+                Err(e) => {
+                    log::debug!("colour scheme: ignoring a setting change that doesn't parse: {e}");
+                    continue;
+                }
+            };
             if namespace == APPEARANCE && key == "color-scheme" {
                 store(scheme(&value));
             }
@@ -301,6 +318,46 @@ fn watch_system_dark(dark: &AtomicU8, wake: &dyn Fn()) {
     if let Err(e) = watch() {
         log::info!("colour scheme: can't watch the system setting: {e}");
     }
+}
+
+/// The command that opens `file` in PhotoCraft: the program `CRAFT_PHOTOCRAFT_BIN` names (the
+/// suite's override), else the one its installer registered (Windows), its app bundle (macOS) or
+/// `photocraft` on the `PATH`. `None` when it isn't installed.
+fn photocraft_command(file: &Path) -> Option<std::process::Command> {
+    let program = match std::env::var_os("CRAFT_PHOTOCRAFT_BIN") {
+        Some(bin) => PathBuf::from(bin),
+        #[cfg(windows)]
+        None => {
+            use winsafe::{HKEY, RegistryValue, co};
+            let key = r"Applications\photocraft.exe\shell\open\command";
+            let RegistryValue::Sz(open) = HKEY::CLASSES_ROOT.RegGetValue(Some(key), None, co::RRF::RT_REG_SZ).ok()? else { return None };
+            PathBuf::from(registered_program(&open)?)
+        }
+        #[cfg(target_os = "macos")]
+        None => {
+            let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications"));
+            let app = [Some(PathBuf::from("/Applications")), home].into_iter().flatten().map(|d| d.join("PhotoCraft.app")).find(|a| a.is_dir())?;
+            let mut c = std::process::Command::new("open");
+            c.arg("-a").arg(app).arg(file);
+            return Some(c);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        None => PathBuf::from("photocraft"),
+    };
+    let mut c = std::process::Command::new(program);
+    c.arg(file);
+    Some(c)
+}
+
+/// The program of a registered open command (`"C:\…\photocraft.exe" "%1"`).
+#[cfg(any(test, windows))]
+fn registered_program(command: &str) -> Option<&str> {
+    let command = command.trim_start();
+    let program = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => command.split_whitespace().next()?,
+    };
+    (!program.is_empty()).then_some(program)
 }
 
 /// Show `path` in the file manager, off this thread: the desktop may be slow to answer and the
@@ -369,8 +426,108 @@ fn open_directory(file: &std::fs::File) -> Result<(), String> {
     conn.call_method(Some(PORTAL), PORTAL_PATH, Some(OPEN_URI), "OpenDirectory", &body).map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// The preferences' file in the config folder.
+/// The preferences' file in the config folder, and the most it holds.
 const STATE: &str = "state.json";
+const MAX_STATE: u64 = 64 << 20;
+
+/// What `dir`'s preferences file holds, or an empty object. A file this large isn't one the app
+/// wrote: nothing waits on it.
+fn read_state(dir: &Path) -> Value {
+    let path = dir.join(STATE);
+    let len = match std::fs::metadata(&path) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("preferences: can't stat the file: {:?}", e.kind());
+            }
+            return json!({});
+        }
+    };
+    if len > MAX_STATE {
+        return json!({});
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("preferences: can't read the file: {:?}", e.kind());
+            }
+            return json!({});
+        }
+    };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        log::warn!("preferences: the file isn't valid JSON: {e}");
+        json!({})
+    })
+}
+
+/// This run's recent files, then the ones another app window kept in `on_disk` since this run read
+/// it, except those this run removed (#3029): each window keeps the list it read at start.
+fn merged_recents(prefs: &Prefs, on_disk: &Value) -> Vec<String> {
+    let mut recents = prefs.recent_files.clone();
+    let theirs = on_disk.pointer("/prefs/recent_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    for path in theirs {
+        if !recents.iter().any(|r| r == path) && !prefs.forgotten_recents.iter().any(|r| r == path) {
+            recents.push(path.to_string());
+        }
+    }
+    recents.truncate(figcraft_engine::cmd::file::MAX_RECENT);
+    recents
+}
+
+/// The mark kept in the config folder while the last session is being restored: one left behind
+/// means the run that wrote it never got through restoring (it crashed, or was killed).
+const RESTORING: &str = "restoring";
+
+/// Put up or take down the restoring mark in `dir`.
+pub fn mark_restoring(dir: &Path, on: bool) {
+    let mark = dir.join(RESTORING);
+    let done = if on { std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&mark, b"")) } else { std::fs::remove_file(&mark) };
+    if let Err(e) = done
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("session restore: couldn't update {}: {e}", mark.display());
+    }
+}
+
+/// How this run starts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    /// The windows and tabs from last time open again.
+    Restore,
+    /// Without them: Preferences ▸ Start on the Home screen, `--fresh`, or there were none.
+    Fresh,
+    /// Without them, on the home screen, which offers them: the last run didn't get through
+    /// restoring.
+    Guarded,
+}
+
+/// Decide how to start and get the session ready for it: the last run's windows and tabs open
+/// again (`session.restore`, with the restoring mark up until the interface says it settled),
+/// or stay on offer (`session.restore` later, the home screen's button) when this run starts
+/// without them. A mark left by the last run means it never got through: this run doesn't try
+/// again by itself.
+pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> Start {
+    let crashed = dir.is_some_and(|d| d.join(RESTORING).exists());
+    if let Some(d) = dir.filter(|_| crashed) {
+        mark_restoring(d, false);
+    }
+    let saved = session.prefs.session.clone();
+    if saved.windows.is_empty() {
+        return Start::Fresh;
+    }
+    if crashed || fresh || session.prefs.start_on_home {
+        session.restore.last = Some(saved);
+        return if crashed { Start::Guarded } else { Start::Fresh };
+    }
+    if let Some(d) = dir {
+        mark_restoring(d, true);
+    }
+    if let Err(e) = session.execute("session.restore", &json!({})) {
+        log::error!("session restore: {e}");
+    }
+    Start::Restore
+}
 
 /// Everything quitting keeps, all done when it returns (macOS then ends the process): the
 /// preferences in `dir` with the files open now, which the next start reopens, and where each was
@@ -380,31 +537,111 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     app.session.remember_open_files();
     app.session.remember_views();
     if let Some(dir) = dir {
-        write_prefs(dir, &app.session.prefs);
+        // Quitting: nobody is left to tell, the log has it.
+        let _ = write_prefs(dir, &app.session.prefs);
+        // A normal quit: whatever was being restored, this run got through it.
+        mark_restoring(dir, false);
     }
-    // The library is kept as it changes; whatever is left unsaved is kept now.
-    if std::mem::take(&mut app.session.projects.unsaved)
-        && let Err(e) = app.services.save_projects(&app.session.projects)
-    {
-        log::warn!("projects: {e}");
+    // The library is kept as it changes; whatever is left unsaved is kept now. Closing the last
+    // window asked first when it couldn't be (`FigApp::projects_kept_for_quit`).
+    if app.session.projects.unsaved {
+        match app.services.save_projects(&app.session.projects, false) {
+            Ok(()) => app.session.projects.unsaved = false,
+            Err(e) => log::warn!("projects: not kept when quitting: {e:?}"),
+        }
     }
     // Before the sessions end: a recovered online file's copy waits for its session's outcome.
+    // A quit that didn't ask about unsaved changes because their copies were written
+    // (Preferences ▸ Keep unsaved files when quitting) keeps the copies for the next start.
     if let Some(r) = recovery {
-        r.quit(&app.session, app.ui.quit);
+        r.quit(&app.session, app.ui.quit && !app.ui.kept_unsaved);
     }
     drop(std::mem::take(&mut app.session.live));
 }
 
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
 /// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
-pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
+/// The recent files are merged with the ones on disk ([`merged_recents`]), and the agent consent
+/// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
+/// another app window's older copy never brings back consent the person took back, however often
+/// that window saves. Reading, merging and writing hold a lock on `state.json.lock`, so saves from
+/// several app processes at once take turns and none writes over a change it didn't read. A save
+/// that can't take the lock writes nothing. Either failure is logged and returned.
+pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
+    let lock = lock_state(dir).map_err(|e| {
+        let why = format!("couldn't lock them in {} for saving: {e}", dir.display());
+        log::warn!("preferences: {why}");
+        why
+    })?;
     let tmp = dir.join("state.json.tmp");
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| write_private(&tmp, json!({"prefs": prefs}).to_string().as_bytes()))
-        .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
-    if let Err(e) = written {
-        log::warn!("preferences: couldn't save them in {}: {e}", dir.display());
+    let on_disk = read_state(dir);
+    let mut kept = json!(prefs);
+    kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
+    // The installation's plugin rater id, once kept, stays: a window that read the preferences
+    // before it was made (or made its own meanwhile) never replaces or drops it ([`keep_rater`]).
+    if let Some(id) = kept_rater(&on_disk) {
+        kept["plugin_rater"] = json!(id);
     }
+    let saved_at = on_disk.pointer("/prefs/connectAgentsAt").and_then(Value::as_u64);
+    if prefs.connect_agents_at <= saved_at
+        && let Some(kept) = kept.as_object_mut()
+    {
+        for key in ["connectAgents", "connectAgentsAt"] {
+            match on_disk.pointer(&format!("/prefs/{key}")) {
+                Some(saved) => kept.insert(key.into(), saved.clone()),
+                None => kept.remove(key),
+            };
+        }
+    }
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
+    drop(lock);
+    written.map_err(|e| {
+        let why = format!("couldn't write them in {}: {e}", dir.display());
+        log::warn!("preferences: {why}");
+        why
+    })
+}
+
+/// The plugin rater id kept in the preferences file `on_disk`, if a valid one is.
+fn kept_rater(on_disk: &Value) -> Option<String> {
+    on_disk.pointer("/prefs/plugin_rater").and_then(Value::as_str).filter(|r| figcraft_engine::plugin_directory::valid_rater(r)).map(str::to_string)
+}
+
+/// The installation's one plugin rater id, shared by every app window
+/// ([`figcraft_engine::plugin_directory::RaterStore`]): the one kept in `dir`'s preferences, or
+/// else `mine`, which is kept there now. Holds the same lock as [`write_prefs`], so two windows
+/// rating for the first time at once still end with one id. `None` when it can't be kept.
+pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
+    let lock = lock_state(dir).map_err(|e| log::warn!("preferences: couldn't lock them in {} for the rater id: {e}", dir.display())).ok()?;
+    let mut state = read_state(dir);
+    if let Some(id) = kept_rater(&state) {
+        return Some(id);
+    }
+    if !state.get("prefs").is_some_and(Value::is_object) {
+        state = json!({"prefs": {}});
+    }
+    state["prefs"]["plugin_rater"] = json!(mine);
+    let tmp = dir.join("state.json.tmp");
+    let written = write_private(&tmp, state.to_string().as_bytes()).and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
+    drop(lock);
+    match written {
+        Ok(()) => Some(mine.to_string()),
+        Err(e) => {
+            log::warn!("preferences: couldn't keep the rater id in {}: {e}", dir.display());
+            None
+        }
+    }
+}
+
+/// The lock every preferences save holds while it reads, merges and writes `state.json`
+/// ([`write_prefs`]), across app processes; released when the file is dropped.
+fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("state.json.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// `path` opened empty for writing, owner read/write only on Unix from before the first byte (a
@@ -471,7 +708,13 @@ const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// timeout of its own, so an app that hangs must not hang the window too.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_clipboard<T: Send + 'static>(_: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
-    read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+    match read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT) {
+        Ok(value) => value,
+        Err(e) => {
+            log::warn!("clipboard: no answer from the helper thread: {e}");
+            None
+        }
+    }
 }
 
 /// Read the clipboard on a helper thread with its own handle; `ctx` repaints once it's read.
@@ -638,6 +881,26 @@ impl Services for Desktop {
     fn open_url(&mut self, url: &str) {
         let _ = webbrowser::open(url);
     }
+    fn open_in_photocraft(&mut self, path: &Path) -> bool {
+        let Some(mut command) = photocraft_command(path) else { return false };
+        match command.spawn() {
+            // Waited for off this thread so it leaves no zombie; PhotoCraft keeps running. A failure
+            // after the start (macOS `open` refusing the bundle) can only be logged: the bundle was
+            // found, so it is rare.
+            Ok(mut child) => std::thread::Builder::new()
+                .name("figcraft-photocraft".into())
+                .spawn(move || match child.wait() {
+                    Ok(status) if !status.success() => log::warn!("edit in PhotoCraft: the launcher ended with {status}"),
+                    Err(e) => log::warn!("edit in PhotoCraft: {e}"),
+                    Ok(_) => {}
+                })
+                .is_ok(),
+            Err(e) => {
+                log::info!("edit in PhotoCraft: can't start it: {e}");
+                false
+            }
+        }
+    }
     fn reveal_path(&mut self, path: &Path) {
         if let Err(e) = reveal(path) {
             log::warn!("show in folder: {}: {e}", path.display());
@@ -645,16 +908,33 @@ impl Services for Desktop {
     }
     fn save_prefs(&mut self, prefs: &Prefs) {
         if let Some(dir) = &self.dir {
-            write_prefs(dir, prefs);
+            self.prefs_not_saved = write_prefs(dir, prefs).err();
         }
     }
-    fn save_projects(&mut self, projects: &figcraft_engine::projects::Projects) -> Result<(), String> {
+    fn prefs_not_saved(&mut self) -> Option<String> {
+        self.prefs_not_saved.take()
+    }
+    fn restoring(&mut self, on: bool) {
+        if let Some(dir) = &self.dir {
+            mark_restoring(dir, on);
+        }
+    }
+    fn save_projects(&mut self, projects: &figcraft_engine::projects::Projects, overwrite: bool) -> Result<(), figcraft_ui_egui::ProjectsNotSaved> {
+        if let Some(why) = &self.projects_blocked {
+            return Err(figcraft_ui_egui::ProjectsNotSaved::Failed(why.clone()));
+        }
+        match &self.dir {
+            Some(dir) => crate::projects_store::write(dir, projects, &mut self.projects_baseline, overwrite),
+            None => Ok(()),
+        }
+    }
+    fn reload_projects(&mut self) -> Result<figcraft_engine::projects::Projects, String> {
         if let Some(why) = &self.projects_blocked {
             return Err(why.clone());
         }
         match &self.dir {
-            Some(dir) => crate::projects_store::write(dir, projects),
-            None => Ok(()),
+            Some(dir) => crate::projects_store::reload(dir, &mut self.projects_baseline),
+            None => Err("no settings folder keeps the library".into()),
         }
     }
     fn emergency_save(&mut self, session: &Session) {
@@ -663,6 +943,12 @@ impl Services for Desktop {
             // Earlier runs' copies now covered go, so the next start doesn't open them twice.
             r.settle(session);
         }
+    }
+    fn keeps_unsaved(&self) -> bool {
+        crate::recovery::lock(&self.recovery).is_some()
+    }
+    fn copy_unsaved(&mut self, session: &Session) -> bool {
+        crate::recovery::lock(&self.recovery).as_mut().is_some_and(|r| r.keep_all(session))
     }
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.load(Ordering::Relaxed)
@@ -702,7 +988,19 @@ mod reveal_tests {
     use std::cell::Cell;
     use std::io::Read;
 
-    use super::shown_by_portal;
+    use super::{registered_program, shown_by_portal};
+
+    /// Edit in PhotoCraft starts the program its installer registered to open files.
+    #[test]
+    fn the_registered_open_command_names_its_program() {
+        assert_eq!(
+            registered_program(r#""C:\Program Files\ArtCraft\PhotoCraft\photocraft.exe" "%1""#),
+            Some(r"C:\Program Files\ArtCraft\PhotoCraft\photocraft.exe")
+        );
+        assert_eq!(registered_program(r"C:\Tools\photocraft.exe %1"), Some(r"C:\Tools\photocraft.exe"));
+        assert_eq!(registered_program(r#""" "%1""#), None);
+        assert_eq!(registered_program("  "), None);
+    }
 
     fn folder(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("figcraft-reveal-{name}-{}", std::process::id()));

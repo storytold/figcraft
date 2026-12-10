@@ -37,8 +37,8 @@ fn a_built_in_face_wins_over_an_installed_one_and_a_loaded_one_over_both() {
     assert_eq!(drawn(&db, "Bold").as_deref(), Some("Built-in-Bold"));
     // A colliding named instance also leaves the built-in style authoritative.
     let mut variable = face(bytes, false, "Light", "Installed-Variable");
-    variable.instances.push(NamedInstance { name: "Bold".into(), coords: Vec::new() });
-    variable.instances.push(NamedInstance { name: "Extra Bold".into(), coords: Vec::new() });
+    variable.instances.push(NamedInstance { name: "Bold".into(), coords: Vec::new(), postscript: None });
+    variable.instances.push(NamedInstance { name: "Extra Bold".into(), coords: Vec::new(), postscript: None });
     db.add(variable);
     assert_eq!(drawn(&db, "Bold").as_deref(), Some("Built-in-Bold"));
     assert_eq!(drawn(&db, "Extra Bold").as_deref(), Some("Installed-Variable"), "an installed-only named instance is still available");
@@ -113,4 +113,22 @@ fn installing_another_version_does_not_reflow_fixed_width_text() {
         assert_eq!(loaded.lines.len(), 2, "explicitly chosen wide metrics wrap {word}");
         assert!(loaded.lines[0].char_end < 5);
     }
+}
+
+/// A file records the face a style draws in (#1025) only when the database has that very style:
+/// a near style drawn in its place is no record of the font the file names.
+#[test]
+fn a_style_has_an_identity_only_when_its_own_face_or_named_instance_is_here() {
+    let bytes = stand_in();
+    let mut db = FontDb::default();
+    db.add(face(bytes, false, "Regular", "Brand-Regular"));
+    let regular = db.identity("Brand Sans", "Regular").map(|i| i.postscript);
+    assert_eq!(regular, Some(Some("Brand-Regular".into())));
+    assert!(db.find("Brand Sans", "Black").is_some(), "a near style draws");
+    assert_eq!(db.identity("Brand Sans", "Black"), None, "but isn't the face the file names");
+    let mut variable = face(bytes, false, "Light", "Brand-Variable");
+    variable.instances.push(NamedInstance { name: "Black".into(), coords: Vec::new(), postscript: Some("Brand-Black".into()) });
+    db.add(variable);
+    assert_eq!(db.identity("Brand Sans", "Black").and_then(|i| i.postscript).as_deref(), Some("Brand-Black"));
+    assert_eq!(db.identity("No Such Family", "Regular"), None);
 }

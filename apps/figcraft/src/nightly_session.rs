@@ -50,11 +50,15 @@ fn atomic_write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, path)) {
-        let _ = std::fs::remove_file(&temporary);
+        if let Err(cleanup) = std::fs::remove_file(&temporary) {
+            log::warn!("can't remove the session record's temporary file {}: {cleanup}", temporary.display());
+        }
         return Err(error);
     }
-    if let Ok(folder) = File::open(folder) {
-        let _ = folder.sync_all();
+    if let Ok(folder) = File::open(folder)
+        && let Err(error) = folder.sync_all()
+    {
+        log::warn!("can't sync the session record's folder: {error}");
     }
     Ok(())
 }

@@ -642,6 +642,11 @@ pub struct TextData {
     /// as they were saved, so an edit that could change the wrap drops them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_breaks: Option<Box<SavedBreaks>>,
+    /// The box size the file this auto-size text came from saved (an imported `.fig`'s measure,
+    /// made with its own fonts). The box keeps it while the text is as saved, so a font version
+    /// that sets it slightly wider doesn't move it and the layers around it on the next edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_size: Option<Box<SavedSize>>,
 }
 
 /// Line breaks a file saved with a text: the chars that start a wrapped line (not those after a
@@ -651,6 +656,23 @@ pub struct TextData {
 pub struct SavedBreaks {
     pub starts: Vec<usize>,
     pub width: f64,
+    pub for_text: u64,
+    /// The height of the box the file showed these lines in (0: not saved).
+    #[serde(skip_serializing_if = "crate::node::is_default")]
+    pub height: f64,
+    /// The content `height` was saved for ([`TextData::size_key`]): the vertical settings
+    /// (paragraph and list spacing, trim, line limit) count too, as they move the lines down.
+    #[serde(skip_serializing_if = "crate::node::is_default")]
+    pub height_for: u64,
+}
+
+/// An auto-size text's box size a file saved, for the content ([`TextData::size_key`]) it was
+/// measured with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SavedSize {
+    pub width: f64,
+    pub height: f64,
     pub for_text: u64,
 }
 
@@ -711,31 +733,69 @@ impl TextData {
     }
 
     /// A stable hash of what decides where lines break: everything but paints, links, style links,
-    /// decorations, vertical settings and the saved breaks themselves (FNV-1a over the JSON, so it
+    /// decorations, vertical settings and the saved layout itself (FNV-1a over the JSON, so it
     /// stays the same across builds and can be saved).
     pub fn layout_key(&self) -> u64 {
+        self.key(false)
+    }
+
+    /// [`Self::layout_key`] plus the vertical settings that change an auto-size box's height.
+    pub fn size_key(&self) -> u64 {
+        self.key(true)
+    }
+
+    fn key(&self, vertical: bool) -> u64 {
         let clear = |s: &mut TextStyle| {
             (s.fills, s.link, s.style_id, s.decoration, s.decoration_look) = (None, None, None, TextDecoration::None, None);
         };
-        let mut t = TextData {
-            align_v: TextAlignV::default(),
-            paragraph_spacing: 0.0,
-            list_spacing: 0.0,
-            leading_trim: LeadingTrim::default(),
-            max_lines: 0,
-            saved_breaks: None,
-            ..self.clone()
-        };
+        let mut t = TextData { saved_breaks: None, saved_size: None, ..self.clone() };
+        if !vertical {
+            (t.align_v, t.paragraph_spacing, t.list_spacing, t.leading_trim, t.max_lines) = Default::default();
+        }
         clear(&mut t.style);
         t.runs.iter_mut().for_each(|r| clear(&mut r.style));
         t.normalize();
         serde_json::to_vec(&t).unwrap_or_default().iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
     }
 
+    /// Keep `width` × `height` as this auto-size text's saved box size.
+    pub fn save_size(&mut self, width: f64, height: f64) {
+        self.saved_size = Some(Box::new(SavedSize { width, height, for_text: self.size_key() }));
+    }
+
+    /// The saved box size while it still holds: auto width, or auto height in a box `width` wide as
+    /// saved, with the content as saved and a usable size.
+    pub fn saved_size_for(&self, width: f64) -> Option<(f64, f64)> {
+        let s = self.saved_size.as_deref()?;
+        let same_box = match self.auto_resize {
+            TextAutoResize::WidthAndHeight => true,
+            TextAutoResize::Height => (s.width - width).abs() <= 1e-6 * width.abs().max(1.0),
+            TextAutoResize::None | TextAutoResize::Truncate => false,
+        };
+        let usable = [s.width, s.height].iter().all(|v| v.is_finite() && *v >= 1.0);
+        (same_box && usable && self.path.is_none() && s.for_text == self.size_key()).then_some((s.width, s.height))
+    }
+
     /// Keep `starts` (chars that start a wrapped line) as this text's saved line breaks in a box
     /// `width` wide.
     pub fn save_breaks(&mut self, starts: Vec<usize>, width: f64) {
-        self.saved_breaks = Some(Box::new(SavedBreaks { starts, width, for_text: self.layout_key() }));
+        self.save_breaks_in(starts, width, 0.0);
+    }
+
+    /// [`Self::save_breaks`] for a box `width` × `height` as the file showed the lines in.
+    pub fn save_breaks_in(&mut self, starts: Vec<usize>, width: f64, height: f64) {
+        let height = if height.is_finite() && height > 0.0 { height } else { 0.0 };
+        let height_for = if height > 0.0 { self.size_key() } else { 0 };
+        self.saved_breaks = Some(Box::new(SavedBreaks { starts, width, for_text: self.layout_key(), height, height_for }));
+    }
+
+    /// The height of the box the saved lines were shown in, while they hold for a box `width`
+    /// wide ([`Self::saved_breaks_for`]) and nothing that moves them down (paragraph spacing, say)
+    /// changed since ([`Self::size_key`]); None when no height was saved.
+    pub fn saved_breaks_height(&self, width: f64) -> Option<f64> {
+        self.saved_breaks_for(width)?;
+        let b = self.saved_breaks.as_deref()?;
+        (b.height.is_finite() && b.height > 0.0 && b.height_for == self.size_key()).then_some(b.height)
     }
 
     /// The saved line starts (empty: no wrapped line) while they still hold: the same box width and

@@ -8,6 +8,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use figcraft_collab::Replica;
 use figcraft_collab::message::{Access, Admin, AdminReply, FileRow, LinkInfo, NewLink, PluginEntry, PluginReply, PluginReq, ReportInfo};
 use figcraft_collab_net::hub::Backend;
 use figcraft_collab_net::{Endpoint, Invite, manage};
@@ -29,12 +30,17 @@ Usage:
   figcraft-server check                          check the settings (after editing the --config file)
   figcraft-server healthcheck                    exit 0 if the server on the listen address answers /healthz
   figcraft-server files [list] [--sort size|age|idle]  the files kept (biggest, oldest or longest unopened first)
+  figcraft-server files add PATH [--name TEXT]   publish a .figcraft file (prints its id and an edit and a view link)
   figcraft-server files remove FILE              remove a file and its links for good
   figcraft-server links list FILE                a file's share links
-  figcraft-server links create FILE --access edit|comment|view [--label TEXT]
+  figcraft-server links create FILE --access edit|comment|view [--label TEXT] [--expires DAY|TIME]
+                                                 a new link; with --expires it stops opening after
+                                                 that day (2027-01-31, UTC) or at that time
+                                                 (2027-01-31T18:00:00Z)
   figcraft-server links revoke FILE LINK         revoke a link (whoever joined with it is disconnected)
   figcraft-server plugins [list]                 the plugin directory: every plugin and its versions
   figcraft-server plugins remove ID [--version V]  unpublish a plugin (every version, or one)
+  figcraft-server plugins clear-ratings ID       forget every rating of a plugin
   figcraft-server reports                        what people reported about files
   figcraft-server block-ip IP                    refuse an address (an IPv6 address: its /64) and drop its connections
   figcraft-server unblock-ip IP                  accept an address again
@@ -79,12 +85,14 @@ pub enum Command {
     Serve,
     Key { rotate: bool },
     Files { sort: Sort },
+    AddFile { path: PathBuf, name: Option<String> },
     RemoveFile { file: String },
     Links { file: String },
-    CreateLink { file: String, access: Access, label: String },
+    CreateLink { file: String, access: Access, label: String, expires: Option<u64> },
     Revoke { file: String, link: String },
     Plugins,
     RemovePlugin { id: String, version: Option<String> },
+    ClearRatings { id: String },
     Reports,
     Check,
     Healthcheck,
@@ -119,6 +127,8 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
     let mut words = Vec::new();
     let mut access = None;
     let mut label = String::new();
+    let mut expires = None;
+    let mut name = None;
     let mut rotate = false;
     let mut version = None;
     let mut sort = Sort::Id;
@@ -138,6 +148,8 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
             "--public-url" => config.public_url = Some(value("--public-url")?),
             "--access" => access = Some(Access::parse(&value("--access")?).ok_or("--access must be edit, comment or view")?),
             "--label" => label = value("--label")?,
+            "--expires" => expires = Some(expiry(&value("--expires")?)?),
+            "--name" => name = Some(value("--name")?),
             "--rotate" => rotate = true,
             "--sort" => {
                 sort = match value("--sort")?.as_str() {
@@ -157,14 +169,16 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
         [] | ["serve"] => Command::Serve,
         ["key"] => Command::Key { rotate },
         ["files"] | ["files", "list"] => Command::Files { sort },
+        ["files", "add", path] => Command::AddFile { path: PathBuf::from(path), name },
         ["files", "remove", file] => Command::RemoveFile { file: file.to_string() },
         ["links", "list", file] => Command::Links { file: file.to_string() },
         ["links", "create", file] => {
-            Command::CreateLink { file: file.to_string(), access: access.ok_or("links create needs --access edit, comment or view")?, label }
+            Command::CreateLink { file: file.to_string(), access: access.ok_or("links create needs --access edit, comment or view")?, label, expires }
         }
         ["links", "revoke", file, link] => Command::Revoke { file: file.to_string(), link: link.to_string() },
         ["plugins"] | ["plugins", "list"] => Command::Plugins,
         ["plugins", "remove", id] => Command::RemovePlugin { id: id.to_string(), version },
+        ["plugins", "clear-ratings", id] => Command::ClearRatings { id: id.to_string() },
         ["reports"] => Command::Reports,
         ["check"] => Command::Check,
         ["healthcheck"] => Command::Healthcheck,
@@ -175,6 +189,18 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
     };
     config.check()?;
     Ok(Cli { config, command })
+}
+
+/// `--expires`: a time (`2027-01-31T18:00:00Z`), or a day (`2027-01-31`: the link opens through
+/// that day, UTC, and stops at the midnight after it); seconds since 1970.
+fn expiry(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let day_after = || chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?.succ_opt();
+    let at = match chrono::DateTime::parse_from_rfc3339(s) {
+        Ok(t) => Some(t.timestamp()),
+        Err(_) => day_after().map(|d| d.and_time(chrono::NaiveTime::MIN).and_utc().timestamp()),
+    };
+    at.and_then(|t| u64::try_from(t).ok()).ok_or_else(|| format!("--expires must be a day (2027-01-31) or a time (2027-01-31T18:00:00Z), not `{s}`"))
 }
 
 /// What a running server writes into its data directory.
@@ -243,6 +269,7 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Blocked(list) => Ok(list.iter().map(|ip| format!("{ip}\n")).collect()),
             other => unexpected(other),
         },
+        Command::AddFile { path, name } => add_file(cfg, path, name.as_deref()),
         Command::RemoveFile { file } => match admin(cfg, Admin::Remove { file: file.clone() })? {
             AdminReply::Done => Ok(format!("Removed file {file} and its links.\n")),
             other => unexpected(other),
@@ -251,22 +278,27 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Links(links) => Ok(links_table(&links)),
             other => unexpected(other),
         },
-        Command::CreateLink { file, access, label } => {
-            match admin(cfg, Admin::CreateLink { file: file.clone(), access: *access, label: label.clone() })? {
-                AdminReply::Link(l) => Ok(new_link(cfg, &l)?),
-                other => unexpected(other),
-            }
-        }
+        Command::CreateLink { file, access, label, expires } => match admin(cfg, Admin::create_link(file, *access, label.clone(), *expires))? {
+            AdminReply::Link(l) => Ok(new_link(cfg, &l)?),
+            other => unexpected(other),
+        },
         Command::Revoke { file, link } => match admin(cfg, Admin::Revoke { file: file.clone(), link: link.clone() })? {
             AdminReply::Done => Ok(format!("Revoked link {link}: it no longer joins, and whoever was in the file with it was disconnected.\n")),
             other => unexpected(other),
         },
-        Command::Plugins => match directory(cfg, PluginReq::List { query: String::new() })? {
-            PluginReply::List(entries) => Ok(plugins_table(&entries)),
-            other => unexpected_plugins(other),
-        },
+        Command::Plugins => {
+            let reply = directory(cfg, PluginReq::List { query: String::new() })?;
+            match reply.clone().listing() {
+                Some((entries, _)) => Ok(plugins_table(&entries)),
+                None => unexpected_plugins(reply),
+            }
+        }
         Command::RemovePlugin { id, version } => match directory(cfg, PluginReq::Unpublish { id: id.clone(), version: version.clone() })? {
             PluginReply::Removed(versions) => Ok(format!("Unpublished {id} {}.\n", versions.join(", "))),
+            other => unexpected_plugins(other),
+        },
+        Command::ClearRatings { id } => match directory(cfg, PluginReq::ClearRatings { id: id.clone() })? {
+            PluginReply::RatingsCleared(n) => Ok(format!("Cleared {n} rating{} of {id}.\n", if n == 1 { "" } else { "s" })),
             other => unexpected_plugins(other),
         },
     }
@@ -283,7 +315,7 @@ fn unexpected_plugins(reply: PluginReply) -> Result<String, String> {
 /// data directory.
 fn directory(cfg: &Config, req: PluginReq) -> Result<PluginReply, String> {
     match Store::try_open(&cfg.data, cfg.store())? {
-        Some(mut store) => Ok(store.directory().handle(true, req)),
+        Some(mut store) => Ok(store.directory().handle(true, req).plain()),
         None => {
             let addr = running(&cfg.data)?;
             let key = std::fs::read_to_string(cfg.data.join(KEY)).map_err(|e| format!("can't read the server key: {e}"))?;
@@ -296,18 +328,24 @@ fn plugins_table(entries: &[PluginEntry]) -> String {
     if entries.is_empty() {
         return "No plugins yet (publish one with `figcraft-cli plugin publish FOLDER --server ws://host:port/?key=KEY`).\n".into();
     }
-    let mut out =
-        String::from("ID                                VERSIONS            NAME                  AUTHOR            ACCESS  SIZE       SHA-256\n");
+    let mut out = String::from(
+        "ID                                VERSIONS            NAME                  AUTHOR            ACCESS  SIZE       RATING      SHA-256\n",
+    );
     for e in entries {
+        let rating = match e.rating.and_then(|r| Some((r.average()?, r.count))) {
+            Some((average, count)) => format!("{average:.1} ({count})"),
+            None => "-".into(),
+        };
         let _ = writeln!(
             out,
-            "{:<32}  {:<18}  {:<20}  {:<16}  {:<6}  {:<9}  {}",
+            "{:<32}  {:<18}  {:<20}  {:<16}  {:<6}  {:<9}  {:<10}  {}",
             elide(&e.id, 32),
             elide(&e.versions.join(","), 18),
             elide(&e.name, 20),
             elide(&e.author, 16),
             e.access,
             size(e.bytes),
+            rating,
             e.sha256.get(..16).unwrap_or_default()
         );
     }
@@ -382,6 +420,25 @@ fn key(cfg: &Config, rotate: bool) -> Result<String, String> {
     Ok(out)
 }
 
+/// Publish the file at `path` as the operator: on the data directory, or through the running
+/// server with the key. Named `name`, else the file's name without its extension.
+fn add_file(cfg: &Config, path: &Path, name: Option<&str>) -> Result<String, String> {
+    let (doc, _) = figcraft_format::load_file(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    let name = name.map_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), str::to_string);
+    let snapshot = Replica::new(doc).snapshot().map_err(|e| e.to_string())?;
+    match admin(cfg, Admin::Publish { name, snapshot })? {
+        AdminReply::Published { file, edit, view } => Ok(format!(
+            "Added file {} ({})
+{}{}",
+            file.id,
+            file.name,
+            new_link(cfg, &edit)?,
+            new_link(cfg, &view)?
+        )),
+        other => unexpected(other),
+    }
+}
+
 fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {
     let listen = match running(&cfg.data) {
         Ok(a) if store::lock(&cfg.data)?.is_none() => a,
@@ -392,6 +449,9 @@ fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {
     let _ = writeln!(out, "New {} link {} for file {}:", l.link.access.id(), l.link.id, l.link.file);
     let _ = writeln!(out, "  {}", invite.link());
     let _ = writeln!(out, "  {}", invite.url());
+    if let Some(at) = l.link.expires {
+        let _ = writeln!(out, "It stops opening at {}.", date(at));
+    }
     let _ = writeln!(out, "This is the only time the link is shown (the server keeps only a hash of its token).");
     Ok(out)
 }
@@ -454,9 +514,10 @@ fn links_table(links: &[LinkInfo]) -> String {
     if links.is_empty() {
         return "No links (make one with `figcraft-server links create FILE --access view`).\n".into();
     }
-    let mut out = String::from("LINK              ACCESS  CREATED               LABEL\n");
+    let mut out = String::from("LINK              ACCESS  CREATED               EXPIRES               LABEL\n");
     for l in links {
-        let _ = writeln!(out, "{:<16}  {:<6}  {:<20}  {}", l.id, l.access.id(), date(l.created), l.label);
+        let expires = l.expires.map_or_else(|| "never".to_string(), date);
+        let _ = writeln!(out, "{:<16}  {:<6}  {:<20}  {:<20}  {}", l.id, l.access.id(), date(l.created), expires, l.label);
     }
     out
 }

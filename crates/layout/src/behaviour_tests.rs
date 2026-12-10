@@ -417,17 +417,41 @@ fn padding_and_stroke_rules() {
             rects: &[(4.0, 1.0, 50.0, 20.0)],
         },
         Case {
-            rule: "a fixed frame is never smaller than its padding: it sizes up to fit",
-            // 10 px fixed, 20 px padding each side → 40.
+            rule: "a fixed frame keeps its size when its padding is larger (#3245)",
+            // 10 px fixed, 20 px padding each side: stays 10.
             frame: Frame { size: (10.0, 10.0), pad: [20.0; 4], ..FRAME },
             kids: &[],
-            want: (40.0, 40.0),
+            want: (10.0, 10.0),
             rects: &[],
         },
         Case {
-            rule: "the padding floor wins over a max size",
-            // max width 10 < 20 + 20 padding → 40.
+            rule: "content of a fixed frame smaller than its padding overflows, centred on the padded box (#3245)",
+            // 37 tall, 30 + 30 padding: inner -23, so y = 30 + (-23 - 37) / 2 = 0; x = 15 + (220 - 220) / 2.
+            frame: Frame {
+                mode: V,
+                size: (250.0, 37.0),
+                pad: [30.0, 15.0, 30.0, 15.0],
+                gap: 10.0,
+                main: MainAlign::Center,
+                cross: CrossAlign::Center,
+                ..FRAME
+            },
+            kids: &[kid(220.0, 37.0)],
+            want: (250.0, 37.0),
+            rects: &[(15.0, 0.0, 220.0, 37.0)],
+        },
+        Case {
+            rule: "a fixed frame's max size wins over its padding",
+            // max width 10 < 20 + 20 padding: 10.
             frame: Frame { size: (100.0, 50.0), pad: [0.0, 20.0, 0.0, 20.0], max: (Some(10.0), None), ..FRAME },
+            kids: &[],
+            want: (10.0, 50.0),
+            rects: &[],
+        },
+        Case {
+            rule: "a hugging frame wraps at least its padding, even under a smaller max size",
+            // max width 10 < 20 + 20 padding → 40.
+            frame: Frame { size: (100.0, 50.0), sizing: (Hug, Fixed), pad: [0.0, 20.0, 0.0, 20.0], max: (Some(10.0), None), ..FRAME },
             kids: &[],
             want: (40.0, 50.0),
             rects: &[],
@@ -779,6 +803,14 @@ fn grid_rules() {
             kids: &[Kid { sizing: (Fill, Fixed), ..KID }, Kid { sizing: (Fill, Fixed), ..KID }],
             want: (300.0, 50.0),
             rects: &[(10.0, 0.0, 100.0, 20.0), (120.0, 0.0, 170.0, 20.0)],
+        },
+        Case {
+            rule: "a fixed grid keeps its size when its padding is larger; its fill row gets nothing, never less (#3245)",
+            // 40 tall, 30 + 30 padding: the row is max(0, 40 - 60) = 0 tall at y 30; 100 - 2×10 = 80 wide.
+            frame: Frame { mode: Grid, size: (100.0, 40.0), pad: [30.0, 10.0, 30.0, 10.0], columns: &[fr(1.0)], rows: &[fr(1.0)], ..FRAME },
+            kids: &[Kid { sizing: (Fill, Fill), ..KID }],
+            want: (100.0, 40.0),
+            rects: &[(10.0, 30.0, 80.0, 0.0)],
         },
         Case {
             rule: "hug tracks keep the smallest size around their children",

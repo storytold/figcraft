@@ -98,6 +98,7 @@ static ROWS: &[Row] = &[
     pin(Essential, "file.save", &["Cmd+S"], &[]),
     pin(Essential, "file.saveAs", &["Shift+Cmd+S"], &[]),
     pin(Essential, "file.close", &["Cmd+W"], &[]).reserved(BROWSER_TAB),
+    pin(Essential, "file.reopenClosed", &["Shift+Cmd+T"], &[]).reserved(BROWSER_TAB),
     // Tools
     doc(Tools, "Move tool", &["V"], &[], Bound("tool.move"), ""),
     doc(Tools, "Scale tool", &["K"], &[], Bound("tool.scale"), ""),
@@ -128,7 +129,7 @@ static ROWS: &[Row] = &[
     pin(Tools, "tool.marker", &["M"], &[]),
     pin(Tools, "tool.highlighter", &["U"], &[]),
     pin(Tools, "tool.eraser", &["E"], &[]),
-    pin(Tools, "tool.stamp", &["W"], &[]),
+    pin(Tools, "tool.tape", &["W"], &[]),
     pin(Tools, "tool.codeBlock", &["`"], &[]),
     pin(Tools, "board.nextSticky", &["Shift+Cmd+Enter"], &[]),
     pin(Tools, "board.mindMapAdd", &["Cmd+Enter"], &[]),
@@ -260,6 +261,7 @@ static ROWS: &[Row] = &[
     pin(Edit, "edit.cut", &["Cmd+X"], &[]),
     pin(Edit, "file.import", &["Shift+Cmd+I"], &[]),
     pin(Edit, "edit.copyLink", &["Cmd+L"], &[]),
+    pin(Edit, "edit.copyAsSvg", &["Alt+Shift+Cmd+C"], &[]),
     // Transform
     doc(Transform, "Flip horizontally", &["Shift+H"], &[], Bound("object.flipH"), ""),
     doc(Transform, "Flip vertically", &["Shift+V"], &[], Bound("object.flipV"), ""),
@@ -421,7 +423,7 @@ fn counts_match_the_docs() {
     let reserved = documented.iter().filter(|r| !r.reserved.is_empty()).count();
     let pinned = ROWS.len() - documented.len();
     // docs/ui-parity.md quotes these.
-    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (137, 136, 1, 0, 2, 61));
+    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (137, 136, 1, 0, 2, 63));
 }
 
 #[test]

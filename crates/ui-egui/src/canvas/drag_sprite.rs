@@ -12,10 +12,11 @@
 //! document, for the latest place the drag moved it to, while the sprite keeps up with the pointer
 //! every frame showing the last of those renders (no canvas render either way).
 //!
-//! While it drags, the sprite draws above everything (the layers lose their z-order), blends
-//! against what lies under them are approximated, and a layer that doesn't qualify (see [`plan`])
-//! keeps the old way.
+//! The sprite draws above everything, so it stands aside once the layers would meet one the page
+//! draws above them (#3051): from there the gesture keeps the old way. Blends against what lies
+//! under them are approximated, and a layer that doesn't qualify (see [`plan`]) keeps the old way.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Weak};
 
@@ -47,6 +48,9 @@ pub(super) struct Sprite {
     of: (u64, NodeId),
     /// Page rectangle the layers are clipped to (the clipping frames above them).
     clip: Option<figcraft_geom::Rect>,
+    /// What the layers paint, unshifted (page units), and what the page draws above them.
+    bounds: figcraft_geom::Rect,
+    above: Vec<figcraft_geom::Rect>,
     /// The gesture is over (or the plan stopped holding): the sprite stays until the image of the
     /// document without a skip, asked for at or after `release`, is on screen.
     ending: bool,
@@ -176,10 +180,13 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
     let zoom = ds.view.zoom;
     let view_ok = view_allows(ds);
     if let Some(s) = app.canvas.sprite.as_mut().filter(|s| !s.ending) {
-        if let Some((base, d)) = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base))
+        let same = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base));
+        let covered = same.is_some_and(|(_, d)| covers(s.bounds, s.clip, &s.above, *d));
+        if let Some((base, d)) = same
             && zoom.to_bits() == s.zoom.to_bits()
             && ppp.to_bits() == s.ppp.to_bits()
             && view_ok
+            && !covered
         {
             s.delta = *d;
             s.follow();
@@ -187,13 +194,17 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
         }
         // The gesture ended or the plan stopped holding (then not again in this gesture): freeze
         // where the layers are now.
-        if let Some((b, _)) = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base)) {
+        if let Some((b, _)) = same {
             app.canvas.sprite_declined = Some(Arc::downgrade(b));
         }
         match s.roots.first().filter(|r| ds.doc.contains(**r)) {
             Some(r) => {
-                let t = ds.doc.world_transform(*r).translation();
-                s.delta = (t.x - s.root_at.0, t.y - s.root_at.1);
+                // Moved under a layer drawn above them: they wait at their last place clear of it,
+                // since the sprite would draw over it until the in-order render shows (#3051).
+                if !covered {
+                    let t = ds.doc.world_transform(*r).translation();
+                    s.delta = (t.x - s.root_at.0, t.y - s.root_at.1);
+                }
                 s.ending = true;
                 s.release = None;
             }
@@ -250,10 +261,31 @@ fn shadow_blends_beneath(doc: &Document, n: &Node) -> bool {
         || (n.blend == BlendMode::PassThrough && n.children.iter().filter_map(|c| doc.node(*c)).any(|c| c.visible && shadow_blends_beneath(doc, c)))
 }
 
+/// [`plain_in`] for one layer on its own.
+#[cfg(test)]
+fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> bool {
+    plain_in(doc, id, clip, &mut Masked::default())
+}
+
+/// Per container, its layers above a mask (a mask masks the layers above it in its container),
+/// worked out once for all the dragged layers: going over the siblings once per dragged layer
+/// would hold up the start of a drag of thousands of them (#3414).
+#[derive(Default)]
+struct Masked(HashMap<NodeId, HashSet<NodeId>>);
+
+impl Masked {
+    fn above_a_mask(&mut self, doc: &Document, container: &Node, child: NodeId) -> bool {
+        self.0
+            .entry(container.id)
+            .or_insert_with(|| container.children.iter().skip_while(|c| !doc.node(**c).is_some_and(|c| c.is_mask)).skip(1).copied().collect())
+            .contains(&child)
+    }
+}
+
 /// Whether layer `id` can be drawn apart from the rest: it blends normally and what it sits in is
 /// plain (its own effects are drawn with it, unless a shadow blends with what lies beneath, see
-/// [`shadow_blends_beneath`]).
-fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> bool {
+/// [`shadow_blends_beneath`]). `masked` keeps what is known of the masks for the next layer.
+fn plain_in(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>, masked: &mut Masked) -> bool {
     let Some(n) = doc.node(id) else { return false };
     // Its own effects are drawn into the sprite (backdrop ones read where it is: see [`Live`]).
     if !ordinary(n.blend) || n.is_mask || shadow_blends_beneath(doc, n) {
@@ -267,8 +299,7 @@ fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> 
     while let Some(a) = at.and_then(|a| doc.node(a)) {
         // At every level, the page included: inside a boolean result, or above a mask (a mask
         // masks the layers above it in its container), the layer doesn't draw on its own.
-        let above_a_mask = a.children.iter().take_while(|c| **c != child).any(|c| doc.node(*c).is_some_and(|c| c.is_mask));
-        if matches!(a.kind, NodeKind::BooleanOp { .. }) || above_a_mask {
+        if matches!(a.kind, NodeKind::BooleanOp { .. }) || masked.above_a_mask(doc, a, child) {
             return false;
         }
         if matches!(a.kind, NodeKind::Page { .. }) {
@@ -296,13 +327,58 @@ fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> 
     true
 }
 
+/// Whether layers painting `bounds` (clipped to `clip`), shifted by `d`, would show over one of the
+/// `above` areas, which the page draws above them.
+fn covers(bounds: figcraft_geom::Rect, clip: Option<figcraft_geom::Rect>, above: &[figcraft_geom::Rect], d: (f64, f64)) -> bool {
+    let at = bounds + figcraft_geom::Vec2::new(d.0, d.1);
+    let at = clip.map_or(at, |c| c.intersect(at));
+    above.iter().any(|a| {
+        let i = a.intersect(at);
+        i.width() > 0.0 && i.height() > 0.0
+    })
+}
+
+/// The page areas of what draws above the `roots` (not in `sel`): at every level up to the page, the
+/// visible layers painted after the one holding a root (in its parent's paint order).
+///
+/// Each parent is gone over once, from the lowest of its children that holds a root: with
+/// thousands of layers dragged side by side, going over the siblings once per root would hold up
+/// the start of every drag (#3414).
+fn above(doc: &Document, roots: &[NodeId], sel: &[NodeId]) -> Vec<figcraft_geom::Rect> {
+    let sel: HashSet<NodeId> = sel.iter().copied().collect();
+    // The parents in the order first reached, and the children of each that hold a root.
+    let mut parents: Vec<NodeId> = Vec::new();
+    let mut holding: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
+    for r in roots {
+        let mut child = *r;
+        while let Some(p) = doc.node(child).and_then(|n| n.parent).and_then(|p| doc.node(p)) {
+            let held = holding.entry(p.id).or_insert_with(|| {
+                parents.push(p.id);
+                HashSet::new()
+            });
+            // Reached from here before: the levels above are already gathered.
+            if !held.insert(child) || matches!(p.kind, NodeKind::Page { .. }) {
+                break;
+            }
+            child = p.id;
+        }
+    }
+    let mut out = Vec::new();
+    for p in parents.iter().filter_map(|p| doc.node(*p)) {
+        let Some(held) = holding.get(&p.id) else { continue };
+        let later = p.paint_order().skip_while(|c| !held.contains(c)).skip(1);
+        out.extend(later.filter(|c| !sel.contains(c) && doc.node(*c).is_some_and(|n| n.visible)).filter_map(|c| doc.world_render_bounds(c)));
+    }
+    out
+}
+
 /// The clipping frames above layer `id`, nearest first.
 fn clippers(doc: &Document, id: NodeId) -> Vec<NodeId> {
     doc.ancestors(id).into_iter().filter(|a| doc.node(*a).is_some_and(|n| n.clip && n.kind.is_frame_like())).collect()
 }
 
 /// Render the dragged layers of `base` into a sprite, if they qualify: the roots are plain (see
-/// [`plain`]), none inside another, and the sprite fits a texture and a few canvases of pixels.
+/// [`plain_in`]), none inside another, and the sprite fits a texture and a few canvases of pixels.
 #[allow(clippy::too_many_arguments)]
 fn plan(
     ctx: &egui::Context,
@@ -332,25 +408,33 @@ fn plan(
     let mut clip = None;
     // Layers under different clipping frames would need a clip each; one shared (intersected) clip
     // could hide both, so the sprite stands aside.
-    if let Some((first, rest)) = sel.split_first()
-        && rest.iter().any(|o| clippers(base, *o) != clippers(base, *first))
-    {
-        return None;
+    if let Some((first, rest)) = sel.split_first() {
+        let first = clippers(base, *first);
+        if rest.iter().any(|o| clippers(base, *o) != first) {
+            return None;
+        }
     }
+    // Looked up in a set: thousands of layers can be dragged at once (#3414).
+    let set: HashSet<NodeId> = sel.iter().copied().collect();
+    let mut masked = Masked::default();
     for id in sel {
-        if !plain(base, *id, &mut clip) || sel.iter().any(|o| o != id && base.ancestors(*id).contains(o)) {
+        if !plain_in(base, *id, &mut clip, &mut masked) || base.ancestors(*id).iter().any(|a| set.contains(a)) {
             return None;
         }
     }
     // Bottom to top, as the page draws them.
     let page = base.page_of(sel[0])?;
     let order = base.subtree(page);
-    let roots: Vec<NodeId> = order.iter().copied().filter(|i| sel.contains(i)).collect();
+    let roots: Vec<NodeId> = order.iter().copied().filter(|i| set.contains(i)).collect();
     // Not all on the page of the first (or not in the document): the old way, rather than a guessed order.
     if roots.len() != sel.len() {
         return None;
     }
     let bounds = roots.iter().filter_map(|i| base.world_render_bounds(*i)).reduce(|a, b| a.union(b))?;
+    let above = above(base, &roots, sel);
+    if covers(bounds, clip, &above, (0.0, 0.0)) {
+        return None;
+    }
     let scale = zoom * f64::from(ppp);
     // `render_area` renders at most at this scale; past it the sprite would draw smaller than the layers.
     if scale > RENDER_AREA_MAX_SCALE {
@@ -385,6 +469,8 @@ fn plan(
         base: base.clone(),
         of,
         clip,
+        bounds,
+        above,
         ending: false,
         release: None,
         live,
@@ -501,6 +587,24 @@ mod plain_tests {
     }
 
     #[test]
+    fn what_draws_above_follows_a_reversed_stacking() {
+        // #3051: an auto layout frame whose first child paints on top draws its children in reverse.
+        let mut s = Session::new();
+        let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+        s.execute("node.set", &json!({"ids": [f], "props": {"layoutMode": "HORIZONTAL"}})).unwrap();
+        let first = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": f})).unwrap());
+        let last = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 0, "width": 40, "height": 40, "parent": f})).unwrap());
+        let bounds = |doc: &figcraft_doc::Document, i| doc.world_render_bounds(i).unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(super::above(doc, &[first], &[first]), vec![bounds(doc, last)], "in order: the last child is above the first");
+        assert!(super::above(doc, &[last], &[last]).is_empty());
+        s.execute("node.set", &json!({"ids": [f], "props": {"reverseZ": true}})).unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(super::above(doc, &[last], &[last]), vec![bounds(doc, first)], "reversed: the first child is above the last");
+        assert!(super::above(doc, &[first], &[first]).is_empty());
+    }
+
+    #[test]
     fn layers_under_different_clipping_frames_decline_the_sprite() {
         let ctx = egui::Context::default();
         let mut s = Session::new();
@@ -581,5 +685,39 @@ mod plain_tests {
         crate::theme::apply(&ctx, crate::theme::Tokens::dark());
         assert!(super::plan(&ctx, &plain_base, &[r], of, 1.0, 1.0, 4096, 1e9).is_some(), "dark, no backdrop effect: a sprite");
         assert!(super::plan(&ctx, &base, &[r], of, 1.0, 1.0, 4096, 1e9).is_none(), "dark: the glass shows the section");
+    }
+
+    #[test]
+    fn what_draws_above_many_dragged_layers_is_gathered_once() {
+        // #3414: going over the siblings once per dragged layer made the start of a drag of
+        // thousands of layers hang.
+        let mut s = Session::new();
+        let dragged: Vec<_> = (0..12).map(|i| rect(&mut s, f64::from(i) * 50.0)).collect();
+        let top = rect(&mut s, 0.0);
+        let doc = s.doc().unwrap();
+        assert_eq!(super::above(doc, &dragged, &dragged), vec![doc.world_render_bounds(top).unwrap()], "the one layer above them, once");
+        // Every other one dragged: the undragged ones above the lowest are above too, once each.
+        let every_other: Vec<_> = dragged.iter().step_by(2).copied().collect();
+        let above = super::above(doc, &every_other, &every_other);
+        let undragged = dragged.iter().skip(1).step_by(2).count() + 1;
+        assert_eq!(above.len(), undragged, "each undragged layer above the lowest, the top one too");
+    }
+
+    #[test]
+    fn a_layer_above_a_mask_among_many_declines_the_sprite() {
+        // What the masks mask is worked out once for all the dragged layers: the one above the mask
+        // still counts, however many come before it.
+        let ctx = egui::Context::default();
+        let mut s = Session::new();
+        let below: Vec<_> = (0..4).map(|i| rect(&mut s, f64::from(i) * 50.0)).collect();
+        let m = rect(&mut s, 200.0);
+        let over = rect(&mut s, 250.0);
+        s.execute("object.mask", &json!({"ids": [m]})).unwrap();
+        let base = std::sync::Arc::new(s.doc().unwrap().clone());
+        assert!(base.node(m).is_some_and(|n| n.is_mask), "the mask set in place");
+        let of = (0, base.page_of(m).unwrap());
+        assert!(super::plan(&ctx, &base, &below, of, 1.0, 1.0, 4096, 1e9).is_some(), "below the mask: a sprite");
+        let with_over: Vec<_> = below.iter().copied().chain([over]).collect();
+        assert!(super::plan(&ctx, &base, &with_over, of, 1.0, 1.0, 4096, 1e9).is_none(), "one above the mask: the old way");
     }
 }

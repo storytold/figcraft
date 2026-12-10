@@ -191,8 +191,8 @@ pub fn handle_at(doc: &Document, sel: &[NodeId], p: Point, zoom: f64) -> Option<
     let corners = selection_box(doc, sel)?;
     // Lines (zero height) only get end handles.
     let is_line = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Line));
-    // A code block keeps only its width: no corners, top or bottom to drag.
-    let width_only = crate::board::is_one_code_block(doc, sel);
+    // A code block keeps only its width, tape only its length: no corners, top or bottom to drag.
+    let width_only = crate::board::width_only(doc, sel);
     handles_among(&corners, p, zoom, is_line, &|h| !width_only || matches!(h, Handle::Edge(1 | 3)))
 }
 
@@ -353,6 +353,17 @@ pub(crate) fn resized_box(handle: Handle, q: Point, w0: f64, h0: f64, keep: bool
         (y0, y1) = (pivot.y * (1.0 - k), pivot.y + (h0 - pivot.y) * k);
     }
     (x0, y0, x1, y1)
+}
+
+/// Which sides of the `w0` × `h0` box [`resized_box`] leaves where they are along x and y,
+/// whatever the pointer does: found by resizing it to two different points.
+pub(crate) fn held_sides(handle: Handle, w0: f64, h0: f64, keep: bool, from_center: bool) -> [crate::snap::Held; 2] {
+    let (a0, b0, a1, b1) = resized_box(handle, Point::new(-1.0, -2.0), w0, h0, keep, from_center);
+    let (c0, d0, c1, d1) = resized_box(handle, Point::new(w0 + 3.0, h0 + 5.0), w0, h0, keep, from_center);
+    let same = |p: f64, q: f64| (p - q).abs() < 1e-9;
+    let held =
+        |(p0, p1): (f64, f64), (q0, q1): (f64, f64)| crate::snap::Held { start: same(p0, q0), centre: same(p0 + p1, q0 + q1), end: same(p1, q1) };
+    [held((a0, a1), (c0, c1)), held((b0, b1), (d0, d1))]
 }
 
 /// A handle's point in its box's axes (`w0`×`h0`): a corner or an edge's middle.

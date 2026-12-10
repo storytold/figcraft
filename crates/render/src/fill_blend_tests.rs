@@ -70,6 +70,26 @@ fn a_shapes_fills_blend_among_themselves_with_or_without_effects() {
 }
 
 #[test]
+fn a_new_layers_blended_fill_reaches_the_layers_under_it() {
+    // A cyan Multiply fill on a fresh layer over yellow: pass-through by default, it multiplies to
+    // green; set to Normal, the layer is a group of its own and the cyan stays cyan.
+    for kind in [NodeKind::Rectangle, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, NodeKind::Polygon { count: 6 }] {
+        for (layer, want) in [(None, [0, 255, 0]), (Some(BlendMode::Normal), [0, 255, 255])] {
+            let (mut d, p) = page();
+            rect(&mut d, p, (0.0, 0.0, 200.0, 200.0), vec![Paint::solid(hex("FFFF00"))]);
+            let id = d.create(p, kind.clone(), "L", 40.0, 40.0, 120.0, 120.0).unwrap();
+            let n = d.get_mut(id).unwrap();
+            n.fills = vec![blended("00FFFF", 1.0, BlendMode::Multiply)];
+            if let Some(b) = layer {
+                n.blend = b;
+            }
+            let got = px(&render(&d), 100, 100);
+            assert!(near(got, want, 2), "{kind:?}, layer {layer:?}: {got:?} want {want:?}");
+        }
+    }
+}
+
+#[test]
 fn one_plus_lighter_fill_on_a_shape_is_a_plain_fill() {
     for effects in [vec![], vec![faint()]] {
         let pix = shape(vec![blended("444444", 0.6, BlendMode::PlusLighter)], effects);

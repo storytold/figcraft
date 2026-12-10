@@ -1,6 +1,6 @@
 # Where FigCraft falls short of Figma
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-01 · **Change:** minor (gap 18: saved files refresh across desktop app instances, with bounded retries, local edits kept and conflicting saves refused (#1388, #1392); gap 7: an edit inside a layer whose shadows are cast from its outline redraws the edited layer only, and such a layer needs no layer of its own when the shadows blend normally; gap 7: the browser uploads only what an edit changed of the canvas image; gap 24: code blocks from the toolbar and the `` ` `` key, a language menu and width-only edge handles (#2237); gap 7: drop shadows of opaque shapes are cast from their outline, where they show, at the resolution their blur needs; gap 7: a clipping frame that takes in the whole pixmap costs no layer, mask or copy; gap 7: a patch goes into the kept canvas image row by row; gap 7: the browser build compiles the rasteriser for speed; gap 7: a moved point redraws its vector around it only; gap 24: mind maps from the toolbar and the keyboard (#2226); gap 24: code blocks, first step (`board.codeBlock`, `board.setLanguage`, #2237); gap 10: library analytics count insertions and detachments of styles and variables; gap 6: the browser build uses team libraries and plugin directories on a server; the local variables JSON carries the file's text styles (`textStyles` in `variable.export`, read back by `variable.import` with their variable bindings re-pointed; a file's own export leaves its text styles alone) (#2173); gap 7: a pan past the canvas image shows a coarse image of the area around the view on the desktop, not the bare page colour; gap 7: the strips a pan uncovers render in parallel bands; gap 7: the desktop refines a zoom's preview once the zoom has paused; gap 1: the `.fig` export writes vector region paints (#2302); gap 13: a boolean group's corner radius (#2222); gap 24: mind maps, first step: a first node with three children on curved branches, laid out again after every edit (`board.mindMap`, `board.mindMapAdd`, #2226); gap 10: library analytics list how many layers and files use each style and variable; the Controller menu names each button as PlayStation and Switch controllers do; gap 6: widgets draw lines and SVG pictures (plugin API 6); gap 7: text reads only the fallback fonts it draws with; a board connector's path can be reshaped by dragging its path handles (#1710); gap 10: library analytics count insertions and show insertions and detachments over time; gap 6: a widget opens its plugin's panel (plugin API 5), whose callbacks redraw it; the keyboard's Menu key opens the context menu, as Shift+F10 does; gap 14: a collection of this file extends, following its edits at once; colour picker review fixes for text undo, fitted sidebars, moving controls and gradient variables; gap 6: plugin widgets have hover styles; gap 7: the browser draws a zoom's full render a band at a time; `.fig` import keeps the file's saved line breaks while the text and its box are unedited (#1236); FigJam outer shape outlines and sticky body fallback beside author text (#1341, #1397); Arabic draft catalog; gap 7: the browser refines a zoom's preview once the zoom has paused; gap 17: branches in live sessions, branch history entries, the list-merge rows brought up to date; gap 6: plugin widgets take text input and a property menu (plugin API 4); gap 24: board templates and tables; gap 24: a shared timer and voting sessions; gap 24: the board dot grid, connector ends dragged to re-attach, curved connectors; egui/eframe 0.37 verified for gap 18; known gaps from the #1311 review in gaps 4, 14, 15 and 16; gap 16: measurements kept on the canvas, a read-only layers panel in Dev Mode; gap 24: boards and their tail; Dev Mode tail: import lines in layer trees, compare with versions, an inspect-only canvas; gap 5: reviewed Turkish, Czech and Indonesian drafts, the Japanese draft completed; reviewed Russian catalog and integer plurals; `.fig` export: instance sizes, variables with modes, shared styles, variable-width strokes; sharing with a join code; text box sizes measured against documents re-saved by other software; live sessions per document; .fig export checked by opening written files in other software; experimental .fig export; keyboard shortcut parity suite and bindings; Simplified Chinese draft catalog; Latin American Spanish overlay; prototyping tail: gamepad triggers, widgets in prototypes, mode lookups; plugin directory on figcraft-server; Japanese and Korean draft catalogs and CJK UI fonts; plugin widgets and the plugin panel tail; French, German and Brazilian Portuguese draft catalogs; cursor chat and spotlight in live sessions; layers and assets panels behaviour suite and fixes; vector multi-edit and edit tail; dev resources links; extended collections tail; branch version history and finer list merges; comments and version history behaviour suite and fixes; canvas navigation, guides and grids behaviour suite and fixes; `.fig` import: editable vector networks, more layer kinds, variable prototype actions; `.fig` import, best effort: gap 1 down to its tail; Windows QA pass: everyday workflows on Windows 11, eight fixes incl. unsaved work kept after a crash or a forced quit; Display P3: gamut warning and soft-proof (true P3 blocked upstream); several windows; localization layer with a draft Spanish catalog; hosting figcraft-server: wss in the desktop app, server releases, deployment guide; plugin panels and settings; canvas fixes: boolean hit testing on the result, group drags, frame outlines and slices; code connect; stretch and scatter brushes, pen pressure; text on a path and pattern fills; team libraries on the server and swap library; branches: create, update from main, review and merge; animated GIF fills and TIFF images; Open recent, outlines for the selection and mask outlines: menu breadth 100%; extended collections, variables import/export, gradient stop and variant bindings: gap 14 down to its tail; the 2026-10-17 landings: `.fig` import fidelity, budgets for large files, the import report, a `.fig` copy from Save as and paste from another design app (gap 1); menus, the Actions palette, editor fixes, Selection colors and smart-selection spacing (gap 4); catalog counts re-measured (gap 5); bounded canvas pan overscan) · **Target:** Figma Design (desktop app 126.10.7)
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-07 · **Change:** minor (gap 24: a board shape grows taller to fit its text and shrinks back to the height it was given, or keeps a height made shorter than its text until it is fitted again; gap 15: video triggers and actions, and a video fill's autoplay, loop and mute options; gap 23: a CMYK print PDF can name the profile of its conversion as its output intent (`outputIntent`, `--output-intent`, Embed CMYK profile); gap 24: a mind map node dragged onto another node or between two siblings moves there, with the target outlined (#2226); gap 24: bend points of your own on straight board connectors; gap 10: library analytics count variable modes: setting a library collection's mode on a layer, or pasting or duplicating content that sets it, inserts it, and Show usage (`library.usage` `modes`) lists the layers and files setting each mode with its insertions; gap 18: a save from another process, such as figcraft-cli or an agent, that a tab's unsaved edits keep out is announced once per save (#2280); gap 6: a plugin shows its own icon and tile colour in the Actions palette and Manage plugins (#3091); gap 24: "+" handles on mind map nodes (#2226); gap 24: plugin widgets on boards, as in design files; gap 24: washi tape on boards (W), dragged or clicked, with patterns, pictures and colours, lengthened from its ends, and a Crop image button for images on boards; gap 18: window places restored at the next start (session restore); gap 18: saved files refresh across desktop app instances, with bounded retries, local edits kept and conflicting saves refused (#1388, #1392); gap 7: an edit inside a layer whose shadows are cast from its outline redraws the edited layer only, and such a layer needs no layer of its own when the shadows blend normally; gap 7: the browser uploads only what an edit changed of the canvas image; gap 24: code blocks from the toolbar and the `` ` `` key, a language menu and width-only edge handles (#2237); gap 7: drop shadows of opaque shapes are cast from their outline, where they show, at the resolution their blur needs; gap 7: a clipping frame that takes in the whole pixmap costs no layer, mask or copy; gap 7: a patch goes into the kept canvas image row by row; gap 7: the browser build compiles the rasteriser for speed; gap 7: a moved point redraws its vector around it only; gap 24: mind maps from the toolbar and the keyboard (#2226); gap 24: code blocks, first step (`board.codeBlock`, `board.setLanguage`, #2237); gap 10: library analytics count insertions and detachments of styles and variables; gap 6: the browser build uses team libraries and plugin directories on a server; the local variables JSON carries the file's text styles (`textStyles` in `variable.export`, read back by `variable.import` with their variable bindings re-pointed; a file's own export leaves its text styles alone) (#2173); gap 7: a pan past the canvas image shows a coarse image of the area around the view on the desktop, not the bare page colour; gap 7: the strips a pan uncovers render in parallel bands; gap 7: the desktop refines a zoom's preview once the zoom has paused; gap 1: the `.fig` export writes vector region paints (#2302); gap 13: a boolean group's corner radius (#2222); gap 24: mind maps, first step: a first node with three children on curved branches, laid out again after every edit (`board.mindMap`, `board.mindMapAdd`, #2226); gap 10: library analytics list how many layers and files use each style and variable; the Controller menu names each button as PlayStation and Switch controllers do; gap 6: widgets draw lines and SVG pictures (plugin API 6); gap 7: text reads only the fallback fonts it draws with; a board connector's path can be reshaped by dragging its path handles (#1710); gap 10: library analytics count insertions and show insertions and detachments over time; gap 6: a widget opens its plugin's panel (plugin API 5), whose callbacks redraw it; the keyboard's Menu key opens the context menu, as Shift+F10 does; gap 14: a collection of this file extends, following its edits at once; colour picker review fixes for text undo, fitted sidebars, moving controls and gradient variables; gap 6: plugin widgets have hover styles; gap 7: the browser draws a zoom's full render a band at a time; `.fig` import keeps the file's saved line breaks while the text and its box are unedited (#1236); FigJam outer shape outlines and sticky body fallback beside author text (#1341, #1397); Arabic draft catalog; gap 7: the browser refines a zoom's preview once the zoom has paused; gap 17: branches in live sessions, branch history entries, the list-merge rows brought up to date; gap 6: plugin widgets take text input and a property menu (plugin API 4); gap 24: board templates and tables; gap 24: a shared timer and voting sessions; gap 24: the board dot grid, connector ends dragged to re-attach, curved connectors; egui/eframe 0.37 verified for gap 18; known gaps from the #1311 review in gaps 4, 14, 15 and 16; gap 16: measurements kept on the canvas, a read-only layers panel in Dev Mode; gap 24: boards and their tail; Dev Mode tail: import lines in layer trees, compare with versions, an inspect-only canvas; gap 5: reviewed Turkish, Czech and Indonesian drafts, the Japanese draft completed; reviewed Russian catalog and integer plurals; `.fig` export: instance sizes, variables with modes, shared styles, variable-width strokes; sharing with a join code; text box sizes measured against documents re-saved by other software; live sessions per document; .fig export checked by opening written files in other software; experimental .fig export; keyboard shortcut parity suite and bindings; Simplified Chinese draft catalog; Latin American Spanish overlay; prototyping tail: gamepad triggers, widgets in prototypes, mode lookups; plugin directory on figcraft-server; Japanese and Korean draft catalogs and CJK UI fonts; plugin widgets and the plugin panel tail; French, German and Brazilian Portuguese draft catalogs; cursor chat and spotlight in live sessions; layers and assets panels behaviour suite and fixes; vector multi-edit and edit tail; dev resources links; extended collections tail; branch version history and finer list merges; comments and version history behaviour suite and fixes; canvas navigation, guides and grids behaviour suite and fixes; `.fig` import: editable vector networks, more layer kinds, variable prototype actions; `.fig` import, best effort: gap 1 down to its tail; Windows QA pass: everyday workflows on Windows 11, eight fixes incl. unsaved work kept after a crash or a forced quit; Display P3: gamut warning and soft-proof (true P3 blocked upstream); several windows; localization layer with a draft Spanish catalog; hosting figcraft-server: wss in the desktop app, server releases, deployment guide; plugin panels and settings; canvas fixes: boolean hit testing on the result, group drags, frame outlines and slices; code connect; stretch and scatter brushes, pen pressure; text on a path and pattern fills; team libraries on the server and swap library; branches: create, update from main, review and merge; animated GIF fills and TIFF images; Open recent, outlines for the selection and mask outlines: menu breadth 100%; extended collections, variables import/export, gradient stop and variant bindings: gap 14 down to its tail; the 2026-10-17 landings: `.fig` import fidelity, budgets for large files, the import report, a `.fig` copy from Save as and paste from another design app (gap 1); menus, the Actions palette, editor fixes, Selection colors and smart-selection spacing (gap 4); catalog counts re-measured (gap 5); bounded canvas pan overscan) · **Target:** Figma Design (desktop app 126.10.7)
 
 Every known shortfall against Figma, one entry each, ranked by how much it stops a Figma user from
 doing real work in FigCraft. Agents: pick work from the top unless the owner says otherwise. The
@@ -23,7 +23,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 7 | CPU canvas where Figma uses the GPU | Hardware/performance | 30–60 | [hardware-parity](hardware-parity.md) |
 | 8 | Platform QA: Linux and the browser left (Windows pass done 2026-10-11) | Stability/platforms | 10–20 | [hardware-parity](hardware-parity.md) |
 | 9 | Figma Draw: pen pressure on macOS/Linux tablets (multi-edit, brushes, pressure, text on a path and pattern fills landed) | Feature | 1–3 | [target-app-parity](target-app-parity.md) |
-| 10 | Team libraries: no team-wide lists or accounts; analytics don't count modes | Feature | 4–8 | [components-parity](components-parity.md) |
+| 10 | Team libraries: no team-wide lists or accounts | Feature | 4–8 | [components-parity](components-parity.md) |
 | 11 | Spell check | Feature | 4–8 | [target-app-parity](target-app-parity.md) |
 | 12 | Video fills; HEIC images | File format | 3–6 | [file-format-parity](file-format-parity.md) |
 | 13 | Vector tail: none left (boolean hit testing on the result landed 2026-10-11) | Feature | — | [target-app-parity](target-app-parity.md) |
@@ -36,8 +36,18 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 20 | Mobile apps (view, mirror, comment) | Platforms | 20–40 | [hardware-parity](hardware-parity.md) |
 | 21 | Menu items without a command: none left (landed 2026-10-11) | Feature | — | [parity-checklist](parity-checklist.md) |
 | 22 | Screen readers never run; browser has no accessibility tree | UI/UX | 4–8 | [ui-parity](ui-parity.md) |
-| 23 | CMYK output intent for print PDFs | File format | 2–4 | [file-format-parity](file-format-parity.md) |
+| 23 | CMYK output intent for print PDFs: landed 2026-12-06 with FigCraft's own profile of its conversion; a print shop's press profile stays theirs to apply | File format | — | [file-format-parity](file-format-parity.md) |
 | 24 | Boards: the whiteboard tail (widgets, mind maps…) | Feature | 20–44 | [boards-parity](boards-parity.md) |
+| 25 | Checking designs against the design system: hard-coded values with matching variables (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
+| 26 | Code in UIKit and Android views (M6) | Feature | 3–6 | [dev-mode-parity](dev-mode-parity.md) |
+| 27 | Embedding a file or prototype in another page (M9) | Feature | 4–8 | [collaboration-parity](collaboration-parity.md) |
+| 28 | Passwords and expiry on share links (M9) | Feature | 2–4 | [collaboration-parity](collaboration-parity.md) |
+| 29 | 3D rotation of layers (M4) | Feature | 6–12 | [target-app-parity](target-app-parity.md) |
+| 30 | Shaders written as code, animated and following the pointer (M4) | Feature | 6–12 | [target-app-parity](target-app-parity.md) |
+| 31 | Design-language documents on the canvas (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
+| 32 | Live code on the canvas (M6, **owner decision**) | Feature | 20–40 | [dev-mode-parity](dev-mode-parity.md) |
+| 33 | Timeline audio and text animated by character, word or line (M5) | Feature | 5–10 | [prototyping-parity](prototyping-parity.md) |
+| 34 | Saved animation styles with previews (M5) | Feature | 2–4 | [prototyping-parity](prototyping-parity.md) |
 
 ## Entries
 
@@ -107,7 +117,12 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   of the family, a stand-in) no longer wraps a word early or splits one in a narrow box. The
   breaks hold only while the box width and everything that moves a break (characters, fonts,
   sizes, spacing, case, axes, features, lists, paragraph settings) are as saved, and are given up
-  where a line would come out more than 3% (+1 px) wider than its box. The line breaker itself
+  where a line would come out more than 3% (+1 px) wider than its box in the text's own installed
+  font. Where the font isn't installed and a stand-in draws it, the breaks hold however wide the
+  stand-in sets them, a line wider than its box condensed to fit it (#2030): before, a wider stand-in rewrapped the text into more lines, which a
+  truncating box cut with an ellipsis and which moved the layers around it. Auto-size text with
+  truncation on but no line limit also stays auto-size on import instead of becoming a fixed
+  truncating box. The line breaker itself
   was checked and left as is: trailing spaces and the letter spacing after a line's last glyph
   already stay out of the fit test, box widths aren't rounded and the fit tolerance is 1e-6 px,
   so the differences come from the fonts' advances. Evidence:
@@ -455,16 +470,17 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   as text on a path), pattern fills (`PaintKind::Pattern`, `fill.pattern`, the colour picker's
   Pattern tab; SVG `<pattern>`, PDF tiling patterns), stretch and scatter brushes (`stroke.brush`,
   eight presets drawn in code; canvas, PNG, SVG, PDF and outline stroke) and pen pressure for the
-  Pencil (Windows pens and browser styluses; recorded as the stroke's width profile, which brushes
-  follow).
+  Pencil (Windows pens, and in the browser pens sending pointer events with a pressure and styluses
+  sending touch events with a force; recorded as the stroke's width profile, which brushes follow).
 - **Evidence:** winit reports no pressure on macOS and Linux tablets.
 - **Impact:** illustration-flavoured work moved into Figma Draw in 2025.
 - **Estimate:** 1–3 h once winit (or a platform tablet API behind it) reports pressure there.
 
-### 10. Team libraries: no team-wide lists or accounts; analytics don't count modes
+### 10. Team libraries: no team-wide lists or accounts
 - **Missing:** libraries listed for a whole team or organization (each file enables a library by
-  its link), accounts and per-person library permissions, mode counts (a component's instances and a style's
-  or variable's layers are counted, with their insertions and detachments week by week),
+  its link), accounts and per-person library permissions (a component's instances, a style's or
+  variable's layers and the layers setting a variable mode are counted, with their insertions and
+  detachments week by week),
   update notices pushed by the server (apps ask every 30 seconds while the Assets panel shows).
 - **Evidence:** a file's library is published to `figcraft-server` under the file and enabled in
   other files by a share link, with per-asset versions, updates with overrides kept, usage counts
@@ -490,9 +506,13 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   looping in the presenter and the preview (one frame decoded at a time, on the GIF clock);
   desktop only, the browser version leaves the decoder out to stay under its wasm size gate (#2720).
 - **Landed (2026-12-02):** a shape filled with a video shows a video mark (a frame with a play triangle) in the layers panel.
+- **Landed (2026-12-07):** `.fig` video fills (#856): a video paint comes in as a video fill of the
+  file's video (from `images/` or embedded in the message), keeping its scale mode, so it shows on
+  the canvas and plays in the presenter; a video the file doesn't carry or that can't play here
+  shows the still frame the file keeps with it, with a note.
 - **Missing:** WebM and HEVC/VP9 video; sound; the fill's play, scrub and timestamp controls; the
-  autoplay, loop and mute options and the media triggers and actions (#15); `.fig` video fills
-  (#856).
+  autoplay, loop and mute options (a `.fig` video's playback settings are not read) and the media
+  triggers and actions (#15).
 - **Estimate:** 3–6 h.
 
 ### 13. Vector tail: none left
@@ -547,11 +567,17 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   presented prototype, on the prototype's own copy; `proto.evaluate` computes expressions (mode
   lookups included) where a layer's interaction would run (`crates/engine/src/proto_tail_tests.rs`,
   `crates/ui-egui/src/present/tail_tests.rs`, `crates/format/src/rest/gamepad_tests.rs`).
-- **Missing:** video triggers (on media hit/end) and play/pause/mute/seek actions (the REST
-  importer warns and skips them, `crates/format/src/rest/proto.rs`); controllers on macOS, Linux
-  and FreeBSD (the usual Rust controller library links libudev on Linux; a pure-Rust reader per
-  platform, or an owner decision on that dependency).
-- **Estimate:** 2–5 h, the media part after video fills (gap 12).
+- **Landed (2026-12-06):** video triggers and actions: a video fill's Autoplay, Loop and Mute
+  (saved, on by default; `proto.videoPlayback`, the Prototype tab's Video playback section);
+  After video ends and Video reaches a time triggers; play/pause, play, pause, mute/unmute, mute,
+  unmute, skip forward, skip backward and skip to a time actions, run on the presenter's copy
+  (`crates/engine/src/proto_media_tests.rs`, `crates/ui-egui/src/present/media_tests.rs`).
+- **Missing:** sound (videos play silent; Mute is state only, as the panel and command say); `.fig`
+  and Penpot export leave video triggers and actions out with a warning; one set of options per
+  layer (a layer with several video fills gets them all); controllers on macOS, Linux and FreeBSD
+  (the usual Rust controller library links libudev on Linux; a pure-Rust reader per platform, or an
+  owner decision on that dependency).
+- **Estimate:** 1–3 h (controllers).
 
 ### 16. Dev Mode: the tail after dev resources
 - **Landed (2026-10-11):** code connect: a component or set links to its code component per
@@ -658,6 +684,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Estimate:** 1–2 h.
 
 ### 18. Display P3 on screen (several windows landed)
+- **Follow-up (2026-12-07, #2280):** a file that figcraft-cli or an agent saves while its tab is open and clean reloads in place within about a second; when the tab has unsaved edits, the app says once per such save that the file changed on disk and wasn't reloaded (`file.refresh` lists it in `conflicts`), instead of only refusing the next save.
 - **Review follow-up (2026-10-26, #1392):** failed automatic refreshes retry after 30 s without requiring another metadata change, while explicit refresh retries immediately; a file/replacement warning is shown once until recovery or a new stamp.
 - **Fixed (2026-10-26, #1388):** saved native files refresh in other desktop app instances when their tabs have no local edits or active previews. Conflicting saves refuse on every native save path, path aliases reuse an open tab and Save as cannot overwrite another open tab's file. Independent processes still need a live session to share unsaved edits.
 - **Landed (2026-10-11):** several windows: File ▸ New window, a tab's Open in new window or a tab
@@ -665,9 +692,13 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   needs to; closing one asks about unsaved changes; `window.new`, `window.list`, `window.focus` and
   `window` on any control request.
 - **Missing:** wide-gamut colour on the canvas (egui draws sRGB, so P3 colours outside sRGB clip on
-  screen; exports keep them); a screen-reader tree in windows other than the main one (eframe 0.37
-  gives only the main window one; verified in the fork's viewport setup); window positions restored at
-  the next start.
+  screen; exports keep them).
+- **Landed (2026-12-10):** every window, the presentation's and the popped-out preview's included,
+  publishes its own screen-reader tree (the pinned eframe fork gives each window its own AccessKit
+  adapter), so files, presentations and the preview no longer stay in the main window while a
+  screen reader runs.
+- **Landed (2026-12-04, #173):** window places, sizes, states and screens are restored at the next
+  start with their tabs and panels (session restore).
 - **Estimate:** 4–8 h.
 
 ### 19. AI features
@@ -676,8 +707,19 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   `figcraft://comments`), a bounded in-memory event log, `events.poll` and `wait_for_changes` for
   live feedback. Any MCP client can drive a headless file or an attached app; no in-app model and no
   network dependency.
-- **Missing:** Figma AI (first draft, rename layers, remove background, image generation and
-  editing, visual search, Make).
+- **Landed since:** an in-app agent (the Agent tab, `crates/agent`, [harness.md](harness.md)) that
+  edits the open file through the MCP tools with a model the person connects (OpenAI- or
+  Anthropic-style endpoints), with suggestions for the selection (rewrite, translate, layout).
+- **Missing:** the one-click tools of the reference tool's AI: first draft from a prompt as a
+  dedicated flow, rename layers from their content in one step, image tools (remove background,
+  boost resolution, erase an object, expand an image, generate one), visual search of files and
+  libraries by a sketch or image, and generating a working prototype from a prompt (out of scope
+  as a separate product). From the releases of June to December 2026 also: several image options
+  from one prompt and several image edits running at once, selecting an object in an image to
+  isolate or erase it, plugins and shaders generated from a description, editable vectors and icons
+  generated with strokes, the assistant in the handoff mode (comparing versions, code snippets,
+  downloading assets in bulk), and videos attached to a request (the in-app agent takes images
+  only).
 - **Estimate:** 30–60 h with openly licensed local models. **Owner decision needed.**
 
 ### 20. Mobile apps
@@ -700,9 +742,15 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Estimate:** 4–8 h plus human QA with VoiceOver, NVDA, Narrator and Orca.
 
 ### 23. CMYK output intent for print PDFs
-- **Evidence:** CMYK conversion is a documented naive formula; no CMYK ICC profile can ship in the
-  repository (licensing).
-- **Estimate:** 2–4 h once an openly licensed profile is found.
+- **Landed (2026-12-06):** a CMYK print PDF can name a CMYK profile as its output intent
+  (`outputIntent` on `file.export`, `file.exportLayers`, `file.exportFramesPdf`, `export.add` /
+  `export.update` and MCP `export`; `figcraft-cli export --output-intent`; Embed CMYK profile in
+  the PDF print options). No third-party profile ships: FigCraft generates an ICC v4 output
+  profile of its own naive conversion (`figcraft_color::cmyk::icc_profile`), so viewers and print
+  software know which colours the DeviceCMYK values stand for and can convert them to a press.
+  It describes the arithmetic, not a press or paper. Tests: `cmyk_tests` (read back with an
+  independent colour engine), `pdf_print_tests::output_intent_rides_on_cmyk`.
+- **Left:** none in this gap; colour-managed conversion to a press profile is not planned.
 
 ### 24. Boards: the whiteboard tail
 - **Landed (2026-10-24, M12):** board files (`file.newBoard`) with sticky notes, shapes with text,
@@ -715,18 +763,206 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Landed (2026-10-24, M12):** a dot grid on board pages, under the layers; a selected
   connector's ends drag onto another object or empty canvas (`board.reattach`); curved connectors;
   elbows that go around the objects they join.
-- **Missing:** timer music, board widgets, saving your own templates, table row and column
-  grabbers, the mind maps' "+" handles, drag to re-parent and import, washi tape, the code blocks' line numbers and import, audio and huddles, quick-create handles,
-  the stamp wheel, emotes and stickers, `.jam` files
+- **Landed (2026-12-06, M12):** washi tape (`board.tape`, `board.setTapePattern`, the toolbar's
+  Washi tape flyout on W, end handles, a picture tiled along it)
+  and a Crop image button in the bar over an image on a board.
+- **Landed (2026-12-06, M12):** a shape with text grows taller to fit its text (both ways for
+  round and diamond-like outlines) and shrinks back, never below the height it was last given;
+  one made shorter than its text keeps that height, its text cut off, until it is fitted again.
+- **Landed (2026-12-06, M12):** plugin widgets work on boards as in design files.
+- **Landed (2026-12-06, M12):** a "+" handle beside a selected mind map node, on each side its
+  children grow on, adds a child there and types in it (`board.mindMapAdd {side}`, #2226); a
+  sibling handle under a node other than the first (right of it in an org chart) adds its next
+  sibling and types in it.
+- **Landed (2026-12-06, M12):** bend points of your own on straight connectors (`board.reshape`,
+  `board.removeBend`).
+- **Landed (2026-12-06, M12):** the stamp wheel (hold Y over a board: the stamps, placed through
+  `board.stamp`, and five emotes) and emotes (`board.emote`: a short burst everyone in a live
+  session sees, kept nowhere).
+- **Missing:** timer music, saving your own templates, table row and column
+  grabbers, the mind maps' import, audio and huddles, quick-create handles,
+  stickers, `.jam` mind maps and export
   ([`boards-parity.md`](boards-parity.md)).
 - **User impact:** boards cover a brainstorm, a retrospective, a flow sketch and a timed, voted
   workshop round.
 - **Estimate:** 20–44 h.
 
+### 25. Checking designs against the design system
+- **Missing:** a check that finds hard-coded values (colours, numbers, spacing, radii, type)
+  where the file or an enabled library has a style or variable with that value, and offers to bind
+  it. The reference tool added this as a design check that lists each hard-coded value with the
+  variables that match it.
+- **Build:** a read-only `variable.suggest {scope}` command in `crates/engine/src/assets` that
+  returns, per layer and property, the unbound value and the styles and variables that match it
+  (exact matches first, then the nearest within a tolerance, the collection's mode taken into
+  account); a Check designs panel that lists them with Apply and Apply to all, applying through
+  the existing bind commands; the same list through MCP.
+- **Done when:** on a file with colour and number variables, layers with the same values unbound
+  are listed with the matching variable, Apply binds them in one undo step, bound layers are not
+  listed, and a value with no match is not listed.
+- **Estimate:** 4–8 h. M3; builds on nothing else.
+
+### 26. Code in UIKit and Android views
+- **Missing:** Developer Mode writes CSS, Tailwind, HTML, React, Vue, Leptos, SwiftUI, Compose,
+  ArkUI, Flutter and Uno, but no UIKit (Swift) and no Android view XML, the other two native
+  targets a handoff tool offers.
+- **Build:** two more `CodeLang` values in `crates/engine/src/dev/codegen` beside SwiftUI and
+  Compose: UIKit as Swift that builds `UIView`s with their frames or Auto Layout stacks, colours,
+  corner radii, shadows and text attributes; Android as layout XML with `LinearLayout` or
+  `ConstraintLayout`, dimensions in dp and sp, and colours and text appearances, with a bound
+  variable named by its code syntax for that platform as the other languages do.
+- **Done when:** both languages show in the Inspect panel's language menu and `inspect.code`, an
+  auto layout frame comes out as a stack (UIKit) or a `LinearLayout` (Android) with its gap and
+  padding, and the output parses (Swift by `swiftc -parse` where available, the XML by an XML
+  parser in the tests).
+- **Estimate:** 3–6 h. M6; builds on nothing else.
+
+### 27. Embedding a file or prototype in another page
+- **Missing:** a shared file on `figcraft-server` opens only in the app or its own web page; the
+  reference tool gives an embed code that shows a live, read-only view of a file, a frame or a
+  prototype inside another site or a documentation tool.
+- **Related:** #1975 asks for published files to run as prototypes, with their interactive
+  effects, in the browser. That is the view an embed shows; this gap is what comes on top of it:
+  the embed code, a view without the app's chrome inside another site, and framing allowed only
+  for embed URLs. Build #1975 first, or this as its follow-up.
+- **Build:** an embed view on `figcraft-server` (the browser build in a mode without the editing
+  UI, on a view link), a Copy embed code item next to the share links that writes the `<iframe>`
+  for the file, the selected frame or the prototype's starting point, and the server headers that
+  allow it to be framed for embed URLs only.
+- **Done when:** the copied code pasted into a plain HTML page shows the file read-only, follows
+  edits made in the app, plays a prototype from its starting point, and an edit link can't be
+  framed.
+- **Estimate:** 4–8 h on top of #1975. M9; builds on the share links that landed.
+
+### 28. Passwords and expiry on share links
+- **Missing:** a share link is the whole access to a file. The reference tool can put a password
+  on a link and limit who it opens for; FigCraft has no accounts yet (gap 2), but a password and an
+  expiry need none.
+- **Build:** an optional password (stored as a salted hash) and an optional expiry date per link
+  on `figcraft-server`, set in the Share popover and `collab.*`/server commands; the join and the
+  browser ask for the password, with the per-address limits the server already has for failures.
+- **Done when:** a link with a password refuses a join without it and with a wrong one, opens with
+  the right one, stops opening after its expiry, and the password never shows in a log or reply.
+- **Estimate:** 2–4 h. M9; builds on the share links that landed. Touches authentication, so it
+  needs a security review.
+
+### 29. 3D rotation of layers
+- **Missing:** a layer turns only in the plane of the page. The reference tool (since June 2026,
+  with canvas handles since November) turns a layer around its x and y axes too, in perspective,
+  and the handoff mode gives the CSS for it.
+- **Build:** `rotationX`, `rotationY` and a perspective distance on a layer in `crates/doc`, set
+  through `node.set` and fields under Rotation in the Design panel, with handles on the canvas; the
+  renderer draws the layer's own image through a projective warp (tiny-skia draws affine transforms
+  only, so the warp is a mesh or a per-pixel inverse map in `crates/render`); PNG, PDF and SVG
+  exports embed that render; Inspect writes `transform: perspective(...) rotateX(...) rotateY(...)`;
+  Motion can key the two angles; the `.fig` export leaves them out with a note.
+- **Done when:** a rectangle turned 60° around y looks narrower on its far side than its near
+  side on the canvas and in a PNG export, its hit area follows the drawn shape, 0° draws as before,
+  Inspect shows the CSS, and one undo puts it back.
+- **Estimate:** 6–12 h. M4; builds on nothing else.
+
+### 30. Shaders written as code, animated and following the pointer
+- **Missing:** the Shader effect (#860) draws one of four built-in patterns. The reference tool's
+  shaders (June 2026, extended in September) are programs: their code can be read and changed,
+  they move over time and follow the pointer in a prototype, and they are shared through
+  libraries. Making one from a prompt belongs to the AI tools (gap 19).
+- **Build:** a shader kind whose source is a small per-pixel expression language with named
+  parameters, `time` and `pointer` inputs, parsed and checked in `crates/doc` (the prototype
+  expressions in `proto_expr.rs` are the model) and evaluated in `crates/render` within an
+  operation budget per pixel, so an untrusted file can't stall the canvas; a code field with errors
+  shown under it in the Design panel; the parameters as fields; animation played in the presenter
+  and the Motion preview, the pointer read there; shaders kept in effect styles so libraries carry
+  them.
+- **Done when:** the four built-in patterns can be written in the language and draw the same; an
+  edited source redraws the layer; a syntax error is shown and draws nothing instead of failing;
+  a shader using `time` moves in the presenter, one using `pointer` follows it; a source past the
+  budget is refused with a reason.
+- **Estimate:** 6–12 h. M4; builds on the Shader effect that landed.
+
+### 31. Design-language documents
+- **Missing:** a team's rules for its design (voice, spacing, when to use which component) live
+  outside the file. The reference tool (October 2026) keeps them as Markdown documents on the
+  canvas that point at its layers, components and variables, and its assistant follows them.
+- **Build:** a document layer in `crates/doc` holding Markdown, drawn on the canvas with headings,
+  lists, code and links (reusing the text engine and the boards' code block), whose links can name
+  a layer, a component or a variable and select it when clicked; created from the toolbar and
+  `node.create`; read whole by MCP (a `figcraft://` resource and a tool) and attached to every
+  in-app agent request as the design system already is ([harness](harness.md)).
+- **Done when:** a document written on the canvas saves, reopens and exports as Markdown; a link
+  to a component selects it; an agent request carries the document, and an MCP client reads it.
+- **Estimate:** 4–8 h. M3; builds on nothing else.
+
+### 32. Live code on the canvas
+- **Missing:** the reference tool (beta since October 2026) turns a layer into interactive code
+  that runs on the canvas, is edited beside the design, and turns back into layers; coded screens
+  can also be brought onto the canvas with their variables.
+- **Owner decision needed:** running such code needs a runtime. FigCraft is Rust only with no
+  webview (the repository's `AGENTS.md`); the candidates are the sandboxed WASM plugin runtime
+  (`crates/plugin`) running a Rust UI component compiled to WASM, or leaving it out.
+- **Build, once decided:** a code layer in `crates/doc` holding its source and a compiled module,
+  drawn through the plugin runtime's drawing calls and receiving clicks and keys while the
+  presenter runs; generated from a frame by the existing code generators (Leptos is the nearest);
+  turned back into layers from its last drawing.
+- **Done when:** a frame turned into a code layer looks the same, takes clicks in the presenter,
+  an edit to its source redraws it, and it turns back into layers.
+- **Estimate:** 20–40 h after the decision. M6.
+
+### 33. Timeline audio and text animation
+- **Present:** the Motion timeline keys position, scale, rotation, width, height, opacity and corner radius; a text layer's font size, line height and letter spacing; the first fill's colour and gradient (stops, handles, width); stroke colour and weight; shadow offset, blur and colour; and blur radius (`AnimProperty` in
+  `crates/doc/src/anim/motion/value.rs`), so a text layer's size and spacing already animate as a
+  whole.
+- **Missing:** the reference tool's timeline (30 September 2026) also takes audio tracks, trimmed
+  and moved against the keyframes and exported with the video, and animates a text layer's
+  characters, words or lines one after another while the text stays editable. FigCraft animates a
+  text layer only as one block.
+- **Build:** in `figcraft_doc::anim::motion`, an audio track per page (the file kept as is, with
+  start, trim in and out, and volume) and a text clip whose unit is character, word or line, with
+  a stagger and the existing clip kinds (slide, fade, scale, rotate) applied to each unit; edited
+  through new `motion.*` commands; the units taken from the text engine's laid-out glyph clusters
+  in `crates/text`, so editing the text keeps the animation; audio decoded through craft-libs'
+  `craft-media` and played with the timeline preview where the desktop build has sound.
+- **Done when:** a text clip by word moves each word in turn, by the stagger, in the timeline
+  preview; the text can still be edited and the animation follows the new words; an audio file
+  dropped on the timeline shows as a track, can be trimmed and moved, and plays with the preview
+  on the desktop; a build or platform without sound shows the track and says it is silent there.
+- **Estimate:** 5–10 h. M5; audio export waits on the timeline's export (tracked in
+  [prototyping-parity](prototyping-parity.md)).
+
+### 34. Saved animation styles
+- **Missing:** a clip's kind, duration, easing and spring are set on each clip. The reference
+  tool (30 September and 10 November 2026) saves them as named animation styles, springs with
+  mass, stiffness and damping included, kept in a design system and shown as previews to pick
+  from.
+- **Build:** an animation style in `crates/doc` beside the other styles (clip kind, duration,
+  delay, easing or spring), created from a clip and applied to others through `style.*` and new
+  `motion.*` parameters, published and updated through libraries as styles are; a picker in the
+  Motion inspector that plays each style on a small sample.
+- **Done when:** a style made from a clip applies to another clip, editing the style changes every
+  clip using it, it comes from a library into another file, and the picker's previews play.
+- **Estimate:** 2–4 h. M5; builds on nothing else.
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | Gap 33 names the timeline's existing text, fill, stroke, shadow and blur tracks and keeps only animation by character, word or line and audio as missing; gap 34 (saved animation styles with previews). Numbers unchanged. |
+| 2026-12-10 | minor | Gap 33 (timeline audio and text animation, from the 30 September 2026 release); gap 19 lists the AI releases of June to December 2026. Numbers unchanged. |
+| 2026-12-10 | minor | Gaps 29–32 added from the reference tool's public release notes of 23 June to 4 December 2026: 3D rotation of layers, shaders written as code, design-language documents and live code on the canvas (owner decision). Numbers unchanged. |
+| 2026-12-09 | minor | Gaps 25–28 added from a review of the reference tool's current features against the code: checking designs against the design system, UIKit and Android view code, embeds, and passwords and expiry on share links (replacing a missing font, `font.replace`, and choosing which nested instances expose their properties, `component.exposeInstance`, were checked and already exist). Gap 19 brought up to date with the in-app agent. Numbers unchanged. |
+| 2026-12-07 | minor | Gap 24: straight board connectors take bend points of your own (added by dragging a run's middle, dragged, double-clicked away; `board.reshape`, `board.removeBend`), kept as either end moves. Estimate unchanged. Test: `board_bend_tests` |
+| 2026-12-07 | minor | Gap 18, #2280: a save from another process (figcraft-cli, an agent) that a tab's unsaved edits keep out is announced once per save and listed in `file.refresh`'s `conflicts`; clean tabs already reload in place. No parity or estimate changes. Tests: `save_disk_changes_tests::refresh_tells_once_when_local_edits_keep_another_apps_save_out` |
+| 2026-12-06 | minor | Gap 24: a board shape with text grows taller (downwards, or both ways for the ellipse, diamond, hexagon, octagon, summing junction and or; width kept) to fit its text and shrinks back as text goes to the box it was given, never below the height it was last given (kept in its `fit`); one made shorter than its text keeps that height with its text cut off with an ellipsis until a button on its bottom edge or `board.fitShape` fits it again; in the normalize pass, so typing, commands, text sizes, shape types, paste and live sessions agree. Estimate unchanged. Tests: `board_shape_fit_tests` |
+| 2026-12-06 | minor | Gap 24: the stamp wheel (hold Y on a board; stamps through `board.stamp`, emotes through `board.emote`) and emotes, short bursts at a point that live sessions carry as signals and nothing keeps; stickers stay missing. Estimate unchanged. Tests: `board_emote_tests`, `stamp_wheel_tests` |
+| 2026-12-06 | minor | Gap 15: video triggers (after video ends, video reaches a time) and actions (play/pause, play, pause, mute/unmute, mute, unmute, skip forward, skip backward, skip to a time), a video fill's Autoplay, Loop and Mute options (`proto.videoPlayback`); no sound is played. Gap 15 2–5 h → 1–3 h; totals unchanged here |
+| 2026-12-06 | minor | Gap 24, #1808: a `.jam` file's code blocks (in their language), stamps (stuck to what they sit on) and tables (rows and cells) come in as native board items, a section as a section; what FigCraft can't hold keeps its layers with a note. Mind maps and `.jam` export are what is left of `.jam` files; estimate unchanged. Tests: `fig::tests::board_items`, `board_imported_code_tests` |
+| 2026-12-06 | minor | Gap 10: library analytics count variable modes: setting a library collection's mode on a layer, or pasting or duplicating content that sets it, inserts it, and Show usage (`library.usage` `modes`) lists the layers and files setting each mode with its insertions; modes leave the missing list. Estimate unchanged. Tests: `library_mode_counts_tests`, `library_modes_tests` |
+| 2026-12-06 | minor | Gap 24: a mind map node dragged on the canvas follows the pointer with everything under it; let go on a node of its map it becomes its last child, between two siblings it goes there (a line marks the gap), anywhere else it goes back (`board.mindMapMove`, #2226); drag to re-parent leaves the missing list. Estimate unchanged. Tests: `board_mindmap_drag_tests` |
+| 2026-12-06 | minor | Gap 23 landed: a CMYK print PDF can name the profile of its conversion as its output intent (`outputIntent`, `--output-intent`, Embed CMYK profile); the profile is FigCraft's own, generated from its conversion. Tests: `cmyk_tests`, `pdf_print_tests::output_intent_rides_on_cmyk` |
+| 2026-12-06 | minor | Gap 6, #3091: a plugin shows its own icon: the manifest's optional `icon` (an `.svg` or `.png` of its `assets` folder, 256 KB at most) is drawn in its tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, and `color` (`#RRGGBB`) fills the tile behind the letter or a transparent icon. Plugins without them keep the letter tile; a bundle must ship the icon it names; `plugin.list` reports both. Estimate unchanged. Tests: `plugin_icon_tests`, `bundle_tests::an_icon_must_be_one_of_the_assets` |
+| 2026-12-06 | minor | Gap 24: "+" handles on mind map nodes add a child on the side they show (`board.mindMapAdd {side}`, #2226), and a sibling handle adds the next sibling; estimate unchanged. Tests: `mind_map_handle_tests`, `mind_map_handle_ui_tests` |
+| 2026-12-06 | minor | Gap 24: washi tape on boards (`board.tape`, a toolbar flyout of four patterns on W, a short piece on a click, end handles that lengthen it, its pattern or a picture changed from the bar over it with `board.setTapePattern`, colours from that bar) and a Crop image button for an image on a board (a double-click already cropped there); washi tape leaves the missing list. Estimate unchanged |
+| 2026-12-06 | minor | Gap 24: plugin widgets on boards, as in design files: inserted from the board toolbar's Actions palette, Plugins ▸ Widgets or `widget.insert`, clicked, typed in, saved and synced; estimate unchanged. Tests: `board_widgets_tests` |
+| 2026-12-04 | minor | Gap 18: window places are restored at the next start (session restore, #173); what is left is wide-gamut colour on screen and the screen-reader tree in other windows, both blocked upstream; estimate and ranking unchanged |
 | 2026-12-03 | minor | Gap 6, #2944: plugins can read the images a document holds: `image.data {image}` or `{ids?, target?, index?}` → `{image, format, width, height, bytes, data}` (base64 of the original file), allowed with read access and bounded by the 16 MB message limit; also through MCP `run_command`. Estimate unchanged. Tests: `image_data_tests`, `refusal_tests::read_only_plugin_can_read_image_bytes` |
 | 2026-12-02 | minor | Gap 6, #1883: a plugin can read the web hosts its manifest names: `permissions.network` (plugin API 9) lists exact hosts and `GET`/`HEAD`, and `http_request` asks FigCraft for an `https://` address on one of them (no redirects followed, no credentials sent, 8 requests per run, 4 MB per response). Importing such a plugin needs the user's approval (`plugin.import` `confirm: true`, `check: true` to look first); Manage plugins lists the hosts; plugin directories refuse such plugins until an entry can show them; confined sessions make no requests. Estimate unchanged. Tests: `network_tests`, `plugin_network_tests` |
 | 2026-12-01 | minor | Gap 24: M12, #1736: as the help describes, dragging the border between two rows of the selected board table sizes the row above it (it keeps at least that height, and still grows with its text), in one undo step through `board.tableEdit {action: resizeRow, index, size}`. A click in the selected table picks a cell (it shows an outline), and the bar's colours go on that cell, or on every cell with the table selected; `board.setColor` takes a cell's text id from `board.table`'s `cells`, or the table's id. Every cell is as tall as its row, so a colour reaches the row's line. Not built: the row and column grabbers, picking several cells, Tab between cells. Numbers unchanged. Tests: `board_table_size_tests`. |

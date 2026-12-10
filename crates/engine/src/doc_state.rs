@@ -118,12 +118,24 @@ pub struct DocState {
     pub(crate) on_disk: Option<library::Stamp>,
     /// A failed external refresh and its next automatic retry (transient, never saved).
     pub refresh_failure: Option<cmd::file::RefreshFailure>,
+    /// Another app's save of the file that this tab's unsaved edits kept from loading, once the
+    /// user was told (transient, never saved).
+    pub(crate) disk_conflict: Option<library::Stamp>,
+    /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
+    pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
+    /// The stamp each edited image file had when FigCraft last wrote it (not saved).
+    pub(crate) image_writes: BTreeMap<String, file_access::Stamp>,
     /// Where each page's view was left in this session (its centre and zoom; see
     /// [`Self::open_page`]; not saved).
     pub(crate) page_views: BTreeMap<NodeId, (f64, f64, f64)>,
     /// The canvas fits the page's content when it first gets its size. Off when the view was
     /// restored from where the file was left ([`Session::restore_view`]).
     pub fit_when_sized: bool,
+    /// When it does, the canvas fits the selection rather than the page: a join link named a layer
+    /// to open on (`&node=`), selected before the canvas had its size.
+    pub fit_selection_when_sized: bool,
+    /// Emotes showing on the board or file, yours and others' in its live session (not saved).
+    pub emotes: Vec<crate::board::EmoteBurst>,
 }
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
@@ -189,8 +201,13 @@ impl DocState {
             images_left_in_file: None,
             on_disk: None,
             refresh_failure: None,
+            disk_conflict: None,
+            image_edits: Vec::new(),
+            image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
             fit_when_sized: true,
+            fit_selection_when_sized: false,
+            emotes: Vec::new(),
         };
         st.zoom_to_fit();
         st
@@ -201,10 +218,12 @@ impl DocState {
         self
     }
 
-    /// The tab's file now holds what this tab read or wrote; any failed refresh is obsolete.
+    /// The tab's file now holds what this tab read or wrote; any failed refresh or conflict with
+    /// another app's save is obsolete.
     pub(crate) fn note_on_disk(&mut self) {
         self.on_disk = self.path.as_deref().and_then(|p| library::stat(p).ok());
         self.refresh_failure = None;
+        self.disk_conflict = None;
     }
 
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {
@@ -429,6 +448,14 @@ impl DocState {
             }
             None => self.zoom_to_fit(),
         }
+    }
+
+    /// Zoom to selection: fit the selected layers (at most 25 600%). Whether anything was selected
+    /// to fit; nothing selected leaves the view as it is.
+    pub fn zoom_to_selection(&mut self) -> bool {
+        let Some(b) = self.doc.bounds_of(&self.selection) else { return false };
+        self.view.fit_selection(b, 256.0);
+        true
     }
 
     pub fn zoom_to_fit(&mut self) {

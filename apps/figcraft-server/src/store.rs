@@ -235,6 +235,9 @@ struct Link {
     /// A team link's token: the server made the link for its team list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     team: Option<TeamToken>,
+    /// When it stops opening (seconds since 1970, UTC); `None`: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires: Option<u64>,
 }
 
 /// A team link's token, kept so the team list can hand it out; never shown in debug output.
@@ -250,7 +253,20 @@ impl std::fmt::Debug for TeamToken {
 
 impl Link {
     fn info(&self, file: &str) -> LinkInfo {
-        LinkInfo { id: self.id.clone(), file: file.to_string(), access: self.access, label: self.label.clone(), created: self.created }
+        LinkInfo {
+            id: self.id.clone(),
+            file: file.to_string(),
+            access: self.access,
+            label: self.label.clone(),
+            created: self.created,
+            expires: self.expires,
+        }
+    }
+
+    /// Why it no longer opens at `now` (seconds since 1970), if it expired.
+    fn expired(&self, now: u64) -> Option<String> {
+        let at = self.expires.filter(|&at| at <= now)?;
+        Some(format!("this link expired on {}: ask whoever shared it for a new one", figcraft_collab::message::utc_date(at)))
     }
 }
 
@@ -276,6 +292,9 @@ fn is_branch_journal(j: &figcraft_collab::Journal) -> bool {
             | figcraft_collab::Journal::BranchEdit { .. }
             | figcraft_collab::Journal::BranchUpdateFromMain { .. }
             | figcraft_collab::Journal::BranchState { .. }
+            | figcraft_collab::Journal::BranchVersionSave { .. }
+            | figcraft_collab::Journal::BranchVersionRename { .. }
+            | figcraft_collab::Journal::BranchVersionDelete { .. }
     )
 }
 
@@ -306,7 +325,8 @@ struct Parked {
 const PARK_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 /// Most files kept loaded after everyone left (the one parked longest goes first).
 const MAX_PARKED: usize = 16;
-/// Most bytes (on disk) of the files kept loaded after everyone left.
+/// Most bytes of the files kept loaded after everyone left, counted on disk (their snapshots and
+/// logs): loaded, a file takes several times that in memory.
 const MAX_PARKED_BYTES: u64 = 256 << 20;
 /// How often, at most, a file's `opened` time is written while it keeps being opened (seconds):
 /// expiry counts in days, so it needn't be written at every join and leave.
@@ -399,6 +419,16 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Tests: the time links expire against, by data directory (a server keeps running with it).
+#[cfg(test)]
+static DATES: std::sync::Mutex<BTreeMap<PathBuf, u64>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Tests: links in the data directory `root` expire against `secs` (since 1970) from now on.
+#[cfg(test)]
+pub(crate) fn set_date(root: &Path, secs: u64) {
+    DATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.to_path_buf(), secs);
+}
+
 /// SHA-256 of a token, hex.
 pub fn hash(token: &str) -> String {
     Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
@@ -482,6 +512,16 @@ impl Store {
             return t;
         }
         Instant::now()
+    }
+
+    /// The time links expire against: [`now`], or in tests the time [`set_date`] gave this data
+    /// directory.
+    fn today(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(&t) = DATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&self.root) {
+            return t;
+        }
+        now()
     }
 
     /// Use the data directory `root` (made if missing). Fails when another server or command holds
@@ -695,5 +735,5 @@ fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), Strin
 /// A new link and its token.
 fn new_link(access: Access, label: &str, created: u64) -> Result<(Link, String), String> {
     let token = token::secret()?;
-    Ok((Link { id: token::file_id()?, access, label: label.to_string(), created, hash: hash(&token), code: None, team: None }, token))
+    Ok((Link { id: token::file_id()?, access, label: label.to_string(), created, hash: hash(&token), code: None, team: None, expires: None }, token))
 }

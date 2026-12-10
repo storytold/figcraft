@@ -13,21 +13,29 @@ pub mod board;
 mod board_code;
 mod board_mindmap;
 mod board_route;
+mod board_sticker;
+mod board_tape;
 pub mod colors;
 pub mod comments;
 pub mod design_review;
 pub mod facilitation;
+pub mod font_record;
 pub mod geometry;
 pub mod handoff;
 pub mod ids;
 mod image_data;
 pub mod library;
+mod markdown;
 pub mod node;
+pub mod plugin_store;
 pub mod props;
 pub mod proto;
 mod section_tone;
+pub mod shader_code;
 pub mod shared;
 pub mod styles;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod text;
 pub mod vector;
 pub mod vector_faces;
@@ -39,18 +47,24 @@ pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, 
 pub use board_route::{
     END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, restyled, route_along, route_around, route_points,
 };
+pub use board_sticker::*;
+pub use board_tape::*;
 pub use colors::*;
 pub use comments::*;
 pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAND_COLORS, MAX_DISABLED, MAX_RADII};
 pub use facilitation::*;
 pub use figcraft_color as color;
 pub use figcraft_geom as geom;
+pub use font_record::FontRecord;
 pub use handoff::*;
 pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
+pub use markdown::*;
 pub use node::*;
+pub use plugin_store::PluginStore;
 pub use props::*;
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
+pub use shader_code::*;
 pub use shared::Shared;
 pub use styles::*;
 pub use text::*;
@@ -300,6 +314,13 @@ pub struct Document {
     /// exported, and pages at their defaults are left out of the file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub timelines: BTreeMap<NodeId, crate::anim::motion::TimelineSettings>,
+    /// The fonts the text is set in, as they were when the file was last saved (see
+    /// [`font_record`]); written when the file is saved, by family and style.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fonts: Vec<FontRecord>,
+    /// Data plugins keep on the document, by plugin id (see [`plugin_store`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_data: PluginStore,
 }
 
 impl Default for Document {
@@ -345,6 +366,8 @@ impl Document {
             votes: BTreeMap::new(),
             vote_history: Vec::new(),
             timelines: BTreeMap::new(),
+            fonts: Vec::new(),
+            plugin_data: PluginStore::new(),
         }
     }
 
@@ -894,6 +917,8 @@ impl Document {
             let mask = ids.first().copied().filter(|m| self.node(*m).is_some_and(|c| c.is_mask && c.visible));
             let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, walk)).reduce(|a, b| a.union(b));
             let r = match mask {
+                // A shown mask draws all of itself, and what it masks only within it.
+                Some(m) if self.node(m).is_some_and(|c| c.show_mask) => self.render_bounds_at(m, depth, walk),
                 Some(m) => r.zip(self.render_bounds_at(m, depth, walk)).map(|(a, b)| a.intersect(b)).filter(|x| x.width() > 0.0 && x.height() > 0.0),
                 None => r,
             };
@@ -1271,6 +1296,12 @@ impl Document {
         issues
     }
 
+    /// The layers' code shaders whose code can't be drawn, each with its layer and why (the
+    /// first hundred): they are kept as written, and draw nothing.
+    pub fn shader_issues(&self) -> Vec<String> {
+        self.nodes.values().flat_map(|n| n.shader_problems()).take(100).collect()
+    }
+
     /// Every node reachable from a page through reciprocal parent/child links, each once (cycles
     /// and repeated children are walked once, so this is linear in the node count).
     fn reachable(&self) -> std::collections::BTreeSet<NodeId> {
@@ -1417,7 +1448,7 @@ impl Document {
 fn remap_action(a: &mut proto::Action, map: &BTreeMap<NodeId, NodeId>) {
     use proto::Action::*;
     match a {
-        Navigate { dest, .. } | ScrollTo { dest, .. } | OpenOverlay { dest, .. } | SwapOverlay { dest } | ChangeTo { dest } => {
+        Navigate { dest, .. } | ScrollTo { dest, .. } | OpenOverlay { dest, .. } | SwapOverlay { dest } | ChangeTo { dest } | Video { dest, .. } => {
             if let Some(m) = map.get(dest) {
                 *dest = *m;
             }
@@ -1441,6 +1472,10 @@ mod board_route_tests;
 #[cfg(test)]
 mod board_shape_tests;
 #[cfg(test)]
+mod board_stamp_tests;
+#[cfg(test)]
+mod board_sticker_tests;
+#[cfg(test)]
 mod boolean_hit_tests;
 #[cfg(test)]
 mod client_id_tests;
@@ -1459,6 +1494,8 @@ mod ids_tests;
 #[cfg(test)]
 mod image_data_tests;
 #[cfg(test)]
+mod markdown_tests;
+#[cfg(test)]
 mod print_tests;
 #[cfg(test)]
 mod proto_expr_mode_tests;
@@ -1470,6 +1507,8 @@ mod proto_expr_tests;
 mod proto_overlay_anchor_tests;
 #[cfg(test)]
 mod section_tone_tests;
+#[cfg(test)]
+mod shader_code_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]

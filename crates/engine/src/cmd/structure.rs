@@ -69,6 +69,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("bool.subtract", "Subtract selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.subtract", p, BoolOp::Subtract)),
         spec!("bool.intersect", "Intersect selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.intersect", p, BoolOp::Intersect)),
         spec!("bool.exclude", "Exclude selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.exclude", p, BoolOp::Exclude)),
+        spec!("bool.subtractEach", "Subtract top layer from each", BOOL_EACH_PARAMS, true, |s, p| {
+            crate::booleans::apply_each(s, "bool.subtractEach", p, BoolOp::Subtract)
+        }),
+        spec!("bool.intersectEach", "Intersect each with top layer", BOOL_EACH_PARAMS, true, |s, p| {
+            crate::booleans::apply_each(s, "bool.intersectEach", p, BoolOp::Intersect)
+        }),
         spec!("bool.flatten", "Flatten boolean", "{ids?}", true, flatten),
         spec!("vector.flatten", "Flatten", "{ids?}", true, flatten),
         spec!("vector.outlineStroke", "Outline stroke", "{ids?}", true, outline_stroke),
@@ -181,10 +187,57 @@ const SECTION_PAD: f64 = 40.0;
 
 /// What the boolean commands do with what they're given.
 const BOOL_PARAMS: &str = "{ids?} — layers inside boolean groups: sets their own operation (how each combines with the operands below it); one boolean group: sets its operation (every operand follows it); otherwise wraps the layers in a new boolean group";
+const BOOL_EACH_PARAMS: &str = "{ids?} (two or more layers: the topmost one cuts each of the others in its own new boolean group, which takes that layer's place and keeps its look and opacity; a plain group is cut layer by layer, a frame or anything else as one layer)";
 
 /// Wrap the selection in a new boolean group doing `op`.
 pub(crate) fn wrap_boolean(s: &mut Session, p: &Value, cmd: &str, op: BoolOp) -> Result<Value> {
     wrap(s, p, cmd, Wrap::Bool(op))
+}
+
+/// Boolean group `g` paints like `source`: its fills (the default shape fill when it has none),
+/// strokes and effects.
+pub(crate) fn take_look(g: &mut Node, source: &Node) {
+    g.fills = if source.fills.is_empty() { vec![Paint::solid(Color::DEFAULT_SHAPE)] } else { source.fills.clone() };
+    g.strokes = source.strokes.clone();
+    g.stroke = source.stroke.clone();
+    g.effects = source.effects.clone();
+}
+
+/// Boolean group `g` took its fills from operand `source` ([`take_look`]), but its paints are laid
+/// out in its own box, which covers every operand: each image fill is cropped to that box so its
+/// pixels stay where `source` showed them on the page (#3423). Whole quarter turns of `source`
+/// against the group go into the image's own rotation, so the crop stays upright and editable. A
+/// tiled image keeps its grid: its placement follows `source`'s box into the group's, at any angle,
+/// scale or flip ([`keep_tiles_in_place`]). Call it once the box is fitted.
+pub(crate) fn keep_images_in_place(doc: &mut Document, g: NodeId, source: NodeId) -> Result<()> {
+    use figcraft_color::{ImageScaleMode, PaintKind};
+    let (Some(gn), Some(sn)) = (doc.node(g), doc.node(source)) else { return Ok(()) };
+    if gn.fills != sn.fills || !sn.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_))) {
+        return Ok(());
+    }
+    let (world, gworld) = (doc.world_transform(source), doc.world_transform(g));
+    let mut fills = crate::tools::cropped_image_fills(doc, sn, world, gworld, (gn.width, gn.height));
+    let to_group = gworld.inverse() * world;
+    for paint in &mut fills {
+        let PaintKind::Image(img) = &mut paint.kind else { continue };
+        match img.scale_mode {
+            ImageScaleMode::Tile => keep_tiles_in_place(img, to_group),
+            ImageScaleMode::Crop => img.fold_quarter_turns(),
+            _ => {}
+        }
+    }
+    doc.get_mut(g)?.fills = fills;
+    Ok(())
+}
+
+/// Tiled image `img` of a layer, drawn instead in a box whose axes `to_group` maps the layer's
+/// into: its grid's placement goes along with the layer's box, shifted, turned, scaled or flipped,
+/// so every tile stays where it was.
+fn keep_tiles_in_place(img: &mut figcraft_color::ImagePaint, to_group: Affine) {
+    let placed = (to_group * Affine::new(img.tile_transform)).as_coeffs();
+    if placed.iter().all(|v| v.is_finite()) && Affine::new(placed).determinant().abs() > 1e-12 {
+        img.tile_transform = placed;
+    }
 }
 
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,
@@ -231,16 +284,13 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
         _ => Node::new(gid, kind, name, local.width(), local.height()),
     };
     g.transform = Affine::translate((local.x0, local.y0));
-    if let Wrap::Bool(op) = w {
-        // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
-        let source = if op == BoolOp::Subtract { ids.first() } else { ids.last() };
-        if let Some(first) = source.and_then(|i| doc.node(*i)) {
-            g.fills = if first.fills.is_empty() { vec![Paint::solid(Color::DEFAULT_SHAPE)] } else { first.fills.clone() };
-            g.strokes = first.strokes.clone();
-            g.stroke = first.stroke.clone();
-            g.effects = first.effects.clone();
-        }
-        g.blend = figcraft_color::BlendMode::Normal;
+    // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
+    let look = match w {
+        Wrap::Bool(op) => if op == BoolOp::Subtract { ids.first() } else { ids.last() }.copied(),
+        _ => None,
+    };
+    if let Some(first) = look.and_then(|i| doc.node(i)) {
+        take_look(&mut g, first);
     }
     if let Wrap::Frame = w {
         g.clip = true;
@@ -253,6 +303,9 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     }
     if !matches!(w, Wrap::Frame | Wrap::Section) {
         let _ = doc.fit_to_children(gid);
+    }
+    if let Some(source) = look {
+        keep_images_in_place(doc, gid, source)?;
     }
     s.set_selection(vec![gid]);
     Ok(json!({"id": gid}))
@@ -400,6 +453,14 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         n.is_mask = !n.is_mask;
         return ok();
     }
+    // Every layer a mask already: the toggle takes them all off (the button's Release mask, #3234).
+    if releases_mask(s.doc()?, &ids) {
+        let doc = s.doc_mut()?;
+        for i in ids {
+            doc.get_mut(i)?.is_mask = false;
+        }
+        return ok();
+    }
     // Group, then the bottom-most child is the mask.
     let r = wrap(s, &json!({"ids": ids, "name": "Mask group"}), "object.mask", Wrap::Group)?;
     let gid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("group failed".into()))?;
@@ -408,6 +469,12 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         doc.get_mut(first)?.is_mask = true;
     }
     Ok(r)
+}
+
+/// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask
+/// already, so the button shows as on and takes the masks off instead of masking again.
+pub fn releases_mask(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.is_mask))
 }
 
 /// The outline of a node in its parent's space (shapes, text, booleans, groups).
@@ -456,10 +523,10 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = first {
         v.fills = output_fills;
         v.strokes = f.strokes.clone();
-        v.stroke = StrokeProps { align: StrokeAlign::Center, ..f.stroke.clone() };
+        v.stroke = StrokeProps { align: StrokeAlign::Center, sides: None, ..f.stroke.clone() };
         v.effects = f.effects.clone();
         v.opacity = f.opacity;
-        v.blend = if matches!(f.blend, figcraft_color::BlendMode::PassThrough) { figcraft_color::BlendMode::Normal } else { f.blend };
+        v.blend = f.blend;
     }
     doc.insert(v, parent, index)?;
     for i in &ids {
@@ -1106,7 +1173,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
             let (paint_width, paint_height, paint_transform) = source.regions[0].paint_frame(n.width, n.height);
             for region in &mut part.regions {
                 region.winding = WindingRule::EvenOdd;
-                region.fills = source.regions[0].fills.clone();
+                region.take_fills_of(&source.regions[0]);
                 region.paint_space = Some(RegionPaintSpace { width: paint_width, height: paint_height, transform: paint_transform });
             }
             append_network(&mut net, part);
@@ -1153,7 +1220,7 @@ fn append_region_path(net: &mut VectorNetwork, path: &BezPath, source: &Region, 
     let mut part = VectorNetwork::from_path(path);
     for region in &mut part.regions {
         region.winding = winding;
-        region.fills = source.fills.clone();
+        region.take_fills_of(source);
         region.paint_space = source.paint_space;
     }
     append_network(net, part);
@@ -1182,7 +1249,7 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 let last = network.vertices.len() - 1;
                 network.segments.push(Segment::line(last, 0));
                 let all: Vec<usize> = (0..network.segments.len()).collect();
-                network.regions.push(Region { loops: vec![all], winding: WindingRule::NonZero, fills: None, paint_space: None });
+                network.regions.push(Region { loops: vec![all], winding: WindingRule::NonZero, ..Default::default() });
             }
         }
         return ok();

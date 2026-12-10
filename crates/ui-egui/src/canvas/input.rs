@@ -124,6 +124,8 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
     let mut refused = false;
     // The first image goes to the colour picker that shows an image; the rest to the canvas.
     let mut well = crate::colorpicker::image_drop_target(app, ctx).map(|(_, params)| params);
+    // Else the first picture let go on the selected mind map node goes above its text.
+    let mut node = mind_drop_target(app, hover_pos);
     for f in dropped {
         let path = f.path().to_path_buf();
         if crate::is_document(&path) {
@@ -138,9 +140,17 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
         // comes with no position: the file then lands in the middle of the view, not at 0, 0.
         let pt = app.to_page(hover_pos.unwrap_or_else(|| app.canvas.rect.center()));
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped.png".into());
-        let (command, mut params) = match well.take() {
-            Some(params) => ("image.replace", params),
-            None => ("file.import", json!({"name": name, "x": pt.x, "y": pt.y})),
+        let picture = std::path::Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| crate::colorpicker::IMAGE_FILES.contains(&e.to_ascii_lowercase().as_str()));
+        let (command, mut params) = match (well.take(), node.filter(|_| picture)) {
+            (Some(params), _) => ("image.replace", params),
+            (None, Some(n)) => {
+                node = None;
+                ("board.mindMapImage", json!({"id": n}))
+            }
+            (None, None) => ("file.import", json!({"name": name, "x": pt.x, "y": pt.y})),
         };
         let read = if path.exists() {
             params["path"] = json!(path.to_string_lossy());
@@ -154,8 +164,20 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
         else {
             continue;
         };
-        app.ui.pending_opens.push(crate::pending_open::PendingOpen { label: name, params, command, target: Some(target), read });
+        app.ui.pending_opens.push(crate::pending_open::PendingOpen { label: name, params, command, target: Some(target), read, opened: None });
     }
+}
+
+/// The one selected layer, when it is a mind map node on a board and a drop at `hover` (the screen
+/// point) lands on it.
+pub(crate) fn mind_drop_target(app: &FigApp, hover: Option<Pos2>) -> Option<figcraft_engine::doc::NodeId> {
+    let at = app.to_page(hover?);
+    let ds = app.session.ds().ok()?;
+    let [node] = ds.selection[..] else { return None };
+    if !figcraft_engine::board::is_board(&ds.doc) || !matches!(ds.doc.node(node)?.board, Some(figcraft_engine::doc::BoardItem::MindNode { .. })) {
+        return None;
+    }
+    ds.doc.world_bounds(node)?.contains(at).then_some(node)
 }
 
 /// A press ends the keyboard selection box and pick select.
@@ -213,10 +235,49 @@ pub(crate) fn release_fields_for_press(ctx: &egui::Context) {
     }
 }
 
+/// A vector edit click that added a point at a segment's midpoint waits out the double-click time
+/// (a double-click there selects the island instead, adding nothing): then the point is kept.
+fn settle_click(app: &mut FigApp, ctx: &egui::Context) {
+    if !app.session.click_pending() {
+        app.canvas.click_pending_since = None;
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    let since = *app.canvas.click_pending_since.get_or_insert(now);
+    let window = ctx.memory(|m| m.options.input_options.max_double_click_delay);
+    if now - since < window {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(window - (now - since)));
+        return;
+    }
+    app.canvas.click_pending_since = None;
+    if let Err(e) = app.session.settle_click() {
+        app.toast(e.to_string());
+    }
+}
+
+/// Whether Space was down when the primary button went up this frame (None: it didn't), from the
+/// order of the frame's events: the last Space event before the release says, or else the state
+/// the frame began with.
+fn space_at_release(i: &egui::InputState) -> Option<bool> {
+    let release =
+        i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))?;
+    // Space's event: (down after it, down before it; a key repeat was down already).
+    let space = |e: &egui::Event| match e {
+        egui::Event::Key { key: egui::Key::Space, pressed, repeat, .. } => Some((*pressed, *repeat || !*pressed)),
+        _ => None,
+    };
+    Some(match i.events[..release].iter().rev().find_map(space) {
+        Some((down, _)) => down,
+        // None before the release: as it was before the first one after it, or as it is now.
+        None => i.events[release..].iter().find_map(space).map_or_else(|| i.key_down(egui::Key::Space), |(_, before)| before),
+    })
+}
+
 /// The pointer and keys on the canvas. False when something on it with a cursor of its own has
 /// the pointer (a comment pin, a ruler guide, a gradient or padding handle): the tool's cursor
 /// then doesn't show.
 pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> bool {
+    settle_click(app, ui.ctx());
     if crate::proto_canvas::input(app, ui, resp) {
         // A prototype gesture is a press on the canvas too: the Pages list gives up the keyboard.
         app.ui.pages_focus = None;
@@ -234,7 +295,14 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let scroll = wheel + pan;
     let editing_text = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     let typing_elsewhere = crate::a11y::field_focused(&ctx);
-    app.canvas.space_pan = space && !editing_text && !typing_elsewhere;
+    // A drop takes Space as it was when the button went up, even where Space went down or up later
+    // in the same frame.
+    let space_keep = ctx.input(space_at_release).unwrap_or(space) && !editing_text && !typing_elsewhere;
+    let space = space && !editing_text && !typing_elsewhere;
+    // Space pressed while layers are being moved keeps them in their parent instead of panning.
+    let moving = app.canvas.dragging && app.session.tool.moves_layers();
+    app.canvas.space_pan = space && !moving;
+    app.canvas.space_keep = space_keep && moving;
     if !app.canvas.dragging && crate::selection_spacing::input(app, &ctx, hover_pos, resp.hovered(), app.canvas.space_pan) {
         return false;
     }
@@ -287,7 +355,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
             ds.revision += 1;
         }
     }
-    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) {
+    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
         return true;
     }
     // Middle-button (or side-button) / space panning.
@@ -388,17 +456,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         }
         None
     };
-    // Pen pressure comes with touch events (a pen on Windows, a stylus in a browser); a mouse,
-    // macOS and Linux tablets report none and draw at the stroke weight.
-    let force = ctx.input(|i| {
-        i.events.iter().rev().find_map(|e| match e {
-            egui::Event::Touch { force: Some(f), .. } if f.is_finite() && *f > 0.0 => Some(f.clamp(0.0, 1.0)),
-            _ => None,
-        })
-    });
-    if force.is_some() {
-        app.canvas.pressure = force;
-    }
+    note_pressure(app, &ctx, kind);
     // A drag held near the edge pans before the move goes out, so it lands on the document point
     // now under the pointer (and the pan goes on while the pointer is still: it asks for frames).
     if kind == Some(PointerKind::Move) && super::autopan::wanted(app, &ctx) {
@@ -415,12 +473,43 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
             send(app, PointerKind::Up, release_pos.unwrap_or(pos), &mods);
         }
     }
+    frame_for_ink_hold(app, &ctx);
     // Padding hover changes the cursor without skipping the normal hover and context-menu paths.
     if let Some(cursor) = handle_cursor {
         ctx.set_cursor_icon(cursor);
         false
     } else {
         true
+    }
+}
+
+/// Keep this frame's pen pressure for the press under way. Pen pressure comes with touch events (a
+/// pen on Windows, a stylus in a browser) or, from a browser pen that sends pointer events, from the
+/// shell (`CanvasState::set_pen_pressure`); a touch force wins, so a stylus sending both is counted
+/// once. A mouse, macOS and Linux tablets report none and draw at the stroke weight. A press starts
+/// afresh (a mouse press after a pen that hovered, or pressed something other than the canvas, has
+/// none), its moves update it, and so does its release (a move and the release in one frame end the
+/// stroke at the move's pressure), which then clears it (`send`).
+fn note_pressure(app: &mut FigApp, ctx: &egui::Context, kind: Option<PointerKind>) {
+    let force = ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::Touch { force: Some(f), .. } if f.is_finite() && *f > 0.0 => Some(f.clamp(0.0, 1.0)),
+            _ => None,
+        })
+    });
+    let force = force.or(app.canvas.pen_force.take());
+    match kind {
+        Some(PointerKind::Down) => app.canvas.pressure = force,
+        Some(PointerKind::Move | PointerKind::Up) if force.is_some() => app.canvas.pressure = force,
+        _ => {}
+    }
+}
+
+/// A marker or highlighter stroke resting under the held button turns into a shape after a moment
+/// (#2641): a frame then sends the move that does it, though the pointer is still.
+fn frame_for_ink_hold(app: &FigApp, ctx: &egui::Context) {
+    if let Some(wait) = app.session.ink_hold_wait() {
+        ctx.request_repaint_after(wait);
     }
 }
 
@@ -465,6 +554,10 @@ fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
         && !matches!(e, figcraft_engine::EngineError::NoGesture)
     {
         app.toast(e.to_string());
+    }
+    // The release ends a crop resize of the layer (#3347): it went to the tool with Cmd/Ctrl.
+    if kind == PointerKind::Up {
+        app.canvas.crop_resize = false;
     }
     app.canvas.last_hover = hover.then(|| HoverKey::of(app, ev));
     app.handle_ui_requests();

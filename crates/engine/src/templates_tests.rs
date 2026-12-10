@@ -218,6 +218,9 @@ fn junk_never_panics_or_opens_anything() {
 /// unoptimised build on a busy machine (a release build takes a few milliseconds).
 #[test]
 fn building_stays_within_its_time_budget() {
+    // Coverage instrumentation (cargo llvm-cov sets this) on shared runners slows the build
+    // by an unpredictable factor, so it gets a looser budget that still catches a runaway build.
+    let budget = std::time::Duration::from_secs(if std::env::var_os("LLVM_PROFILE_FILE").is_some() { 30 } else { 3 });
     // Indexing the fonts (in `built`) is not part of the budget.
     built("icon-set");
     for t in TEMPLATES {
@@ -225,6 +228,6 @@ fn building_stays_within_its_time_budget() {
         let doc = built(t.id);
         let took = start.elapsed();
         println!("{}: {} layers in {:.1} ms", t.id, doc.ids().count(), took.as_secs_f64() * 1000.0);
-        assert!(took < std::time::Duration::from_secs(3), "{} took {took:?}", t.id);
+        assert!(took < budget, "{} took {took:?}, over {budget:?}", t.id);
     }
 }

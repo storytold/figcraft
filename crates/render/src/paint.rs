@@ -112,12 +112,14 @@ fn diamond_pixmap(g: &Gradient, opacity: f32) -> Option<Arc<Pixmap>> {
 /// (the resolution pattern tiles are drawn at). Returns `None` when the paint draws nothing
 /// (invisible, fully transparent, missing image or pattern source).
 pub fn prepare(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document) -> Option<Prepared> {
-    prepare_at(paint, w, h, scale, doc, 0.0, false)
+    prepare_at(paint, w, h, scale, doc, (0.0, 0.0), false)
 }
 
-/// [`prepare`] `time` seconds into animated GIFs (0: their first frame); on the canvas (`preview`)
-/// a large image shown smaller than its pixels draws from a smaller copy (see [`still`]).
-pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, time: f64, preview: bool) -> Option<Prepared> {
+/// [`prepare`] `times.0` seconds into animated GIFs (0: their first frame), with a pattern
+/// source's code shaders `times.1` seconds into theirs; on the canvas (`preview`) a large image
+/// shown smaller than its pixels draws from a smaller copy (see [`still`]).
+pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, times: (f64, f64), preview: bool) -> Option<Prepared> {
+    let (time, shader_time) = times;
     if !paint.visible || paint.opacity <= 0.0 {
         return None;
     }
@@ -155,6 +157,9 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
         }
         PaintKind::Image(img) => {
             let data = doc.images.get(&img.image);
+            // Only the presenter moves videos on (at 0 they show their first frame, no decoder needed).
+            let time =
+                if time > 0.0 || img.video.playhead.is_some() { crate::images::video_at(img, data, time).map_or(time, |(at, _)| at) } else { time };
             let moving = crate::images::frame_at(&img.image, data, &img.filters, doc.color_profile, time);
             let pm = match &moving {
                 Some(f) => f.clone(),
@@ -182,7 +187,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
         }
-        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, time, op),
+        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, time, shader_time, op),
     }
 }
 
@@ -262,7 +267,11 @@ pub fn image_transform(img: &ImagePaint, iw: f64, ih: f64, w: f64, h: f64) -> Tr
         }
         ImageScaleMode::Tile => {
             let s = if img.scale.is_finite() && img.scale > 0.0 { img.scale } else { 1.0 };
-            Transform::from_scale(s as f32, s as f32)
+            // The grid's own placement in the node; one that can't be inverted leaves it upright.
+            let [a, b, c, d, e, f] = img.tile_transform;
+            let placed = Transform::from_row(a as f32, b as f32, c as f32, d as f32, e as f32, f as f32);
+            let placed = if img.tile_transform.iter().all(|v| v.is_finite()) && placed.invert().is_some() { placed } else { Transform::identity() };
+            Transform::from_scale(s as f32, s as f32).post_concat(placed)
         }
         ImageScaleMode::Crop => {
             // crop = unit box → image uv (a, b, c, d, e, f). Inverse maps uv → unit box.

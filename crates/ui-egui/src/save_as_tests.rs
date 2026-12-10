@@ -234,6 +234,16 @@ fn fig_save_results_report_the_actual_name_and_plural_warning_count_without_mark
     assert!(app.session.ds().unwrap().is_dirty());
 }
 
+/// #1025: a Save As or download whose font record may be incomplete says so, not just "Saved".
+#[test]
+fn a_native_save_that_warns_says_its_font_record_may_be_incomplete() {
+    let (mut app, _) = app(None);
+    file_saved(&mut app, &json!({"path": "written.figcraft", "bytes": 1}));
+    assert_eq!(toast(&app), "Saved written.figcraft");
+    file_saved(&mut app, &json!({"name": "download.figcraft", "data": "", "warnings": ["the font record may be incomplete"]}));
+    assert!(toast(&app).starts_with("Saved download.figcraft. Some fonts may be missing"), "{}", toast(&app));
+}
+
 #[test]
 fn save_with_a_native_path_keeps_using_it_without_a_dialog() {
     let temp = Temp::new();

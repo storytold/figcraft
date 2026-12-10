@@ -287,6 +287,23 @@ pub fn field_focused(ctx: &Context) -> bool {
     ctx.memory(|m| m.focused()).is_some_and(|f| Some(f) != canvas)
 }
 
+/// The frame number a field last spent its Escape on.
+fn escape_spent_id() -> Id {
+    Id::unique("figcraft_a11y_escape_spent")
+}
+
+/// Marks this frame's Escape as spent by a field ending its edit: the popover the field sits in
+/// leaves it alone, so Escape steps out of the field first and out of the popover next.
+pub fn spend_escape(ui: &Ui) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|d| d.insert_temp(escape_spent_id(), frame));
+}
+
+/// Whether a field spent this frame's Escape (its edit ended, not the popover around it).
+pub fn escape_spent(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<u64>(escape_spent_id())).is_some_and(|f| f == ctx.cumulative_frame_nr())
+}
+
 /// The name of the control with the keyboard (empty when unnamed or nothing has it).
 pub fn focused_name(ctx: &Context) -> String {
     if ctx.memory(|m| m.focused()).is_none() {
@@ -395,7 +412,9 @@ fn keys(app: &mut FigApp, ctx: &Context) {
         focused.is_some_and(|f| widget.is_some_and(|w| app.ui.nav.region_at(w.rect.center()) == Some(region)) && Some(f) != app.ui.nav.last.canvas);
     match region {
         Region::Toolbar if in_region => {
-            for (k, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            // The arrows move on screen: a mirrored toolbar runs from right to left.
+            let ahead = if app.ui.mirrored { -1 } else { 1 };
+            for (k, step) in [(Key::ArrowLeft, -ahead), (Key::ArrowRight, ahead)] {
                 if pressed(k, Modifiers::NONE) {
                     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
                     app.ui.nav.keyboard = true;
@@ -476,7 +495,7 @@ fn tabbed(nav: &mut Nav, ctx: &Context, at_end: Option<Option<Id>>, focused: Opt
 }
 
 /// The first of the commands `ids` a key pressed this frame is bound to (canvas keys), with the key.
-fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
+pub(crate) fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
     ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
@@ -593,7 +612,7 @@ fn tab_mode(app: &FigApp) -> bool {
 
 /// A dialog, the palette, the presenter, a menu or a popup is open, or a closing menu is about to
 /// give the keyboard back to its button.
-fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
+pub(crate) fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
     blocked(app)
         || menus_open(app)
         || app.ui.nav.opener.is_some()
@@ -892,6 +911,18 @@ pub fn named_button(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Button));
 }
 
+/// A column header that sorts its table when clicked, `sorted` = Some(descending) while the
+/// table is sorted by it.
+pub fn column_header(resp: &Response, label: &str, sorted: Option<bool>) {
+    node(resp, label, |n| {
+        n.set_role(Role::ColumnHeader);
+        n.add_action(accesskit::Action::Click);
+        if let Some(descending) = sorted {
+            n.set_sort_direction(if descending { accesskit::SortDirection::Descending } else { accesskit::SortDirection::Ascending });
+        }
+    });
+}
+
 /// A link, named by its text.
 pub fn link(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Link));
@@ -976,10 +1007,18 @@ pub fn number(resp: &Response, label: &str, value: Option<f64>, suffix: &str, em
         match value {
             Some(v) => {
                 n.set_numeric_value(v);
-                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num(v)));
+                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num_local(v)));
             }
             None => n.set_value(empty),
         }
+    });
+}
+
+/// An area drawn in with the pointer (a sketch), named by `label`, `description` saying what's in it.
+pub fn drawing(resp: &Response, label: &str, description: &str) {
+    node(resp, label, |n| {
+        n.set_role(Role::Canvas);
+        n.set_description(description);
     });
 }
 
@@ -996,7 +1035,7 @@ pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f
         n.set_max_numeric_value(max);
         if let Some(v) = value {
             n.set_numeric_value(v);
-            n.set_value(crate::widgets::fmt_num(v));
+            n.set_value(crate::widgets::fmt_num_local(v));
         }
     });
 }

@@ -1,13 +1,14 @@
 //! The home screen's project library ([`figcraft_engine::projects`]): All projects, All folders,
-//! Favorites and each folder's own page (its folders and files as cards or a table, under a
-//! breadcrumb), the sidebar's Favorites, the dialogs that name, rename and delete folders, the
-//! library in the home search, and dragging files onto folders. Everything acts through the
+//! Favorites and each folder's own page (its files as cards or a table), the sidebar's Favorites,
+//! the dialogs that name, rename and delete folders, the library in the home search, and dragging
+//! files onto folders. Folders sit side by side, one level deep. Everything acts through the
 //! `projects.*` commands: a file on disk is never moved, renamed or deleted from here.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use egui::{Align2, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use figcraft_engine::file_access::{Access, allowed};
 use figcraft_engine::projects::{Favorite, Folder, Projects};
 use serde_json::{Value, json};
 
@@ -79,9 +80,8 @@ impl KindFilter {
 /// A dialog of the library open on the home screen.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Dialog {
-    /// A new folder in `parent`; `files` go in it once it's made.
+    /// A new folder; `files` go in it once it's made.
     NewFolder {
-        parent: Option<String>,
         name: String,
         files: Vec<String>,
     },
@@ -111,10 +111,34 @@ pub struct ProjectsUi {
     focus_dialog: bool,
     /// The sidebar's Favorites folded away.
     pub favorites_closed: bool,
-    /// Favourite folders unfolded in the sidebar (their folders show under them).
-    pub expanded: BTreeSet<String>,
     /// When saving the library last failed (input time), so it isn't tried every frame.
     failed: Option<f64>,
+    /// Another app window saved the library since this one read it: which one to keep is asked,
+    /// and nothing is saved meanwhile.
+    pub changed: bool,
+    /// Closing the last window couldn't keep the library's changes: why, while that is asked.
+    pub quit_unsaved: Option<String>,
+    /// The person chose to quit without them.
+    pub quit_anyway: bool,
+}
+
+/// Why the library wasn't kept ([`crate::Services::save_projects`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectsNotSaved {
+    /// It couldn't be written, or mustn't be: why.
+    Failed(String),
+    /// Another app window saved it since this one last read or kept it: nothing was written.
+    Changed,
+}
+
+impl ProjectsNotSaved {
+    /// What to tell the person.
+    pub fn why(&self) -> String {
+        match self {
+            ProjectsNotSaved::Failed(why) => why.clone(),
+            ProjectsNotSaved::Changed => tr("another FigCraft window changed them after this one read them").to_string(),
+        }
+    }
 }
 
 /// What reading the library at startup found (the desktop app tells the user).
@@ -134,8 +158,9 @@ pub enum ProjectsNotice {
 }
 
 impl FigApp {
-    /// Tell the user what reading the library found.
-    pub fn note_projects(&mut self, notice: &ProjectsNotice) {
+    /// Tell the user what reading the library found, if anything.
+    pub fn note_projects(&mut self, notice: Option<&ProjectsNotice>) {
+        let Some(notice) = notice else { return };
         let kept = |k: &Option<String>| k.clone().unwrap_or_default();
         let msg = match notice {
             ProjectsNotice::Repaired { fixes, kept: k } => {
@@ -160,48 +185,75 @@ impl FigApp {
         self.toast(msg);
     }
 
-    /// Keep the library when it changed. A failure is said once and tried again a little later.
+    /// Keep the library when it changed. A failure is said once and tried again a little later;
+    /// a library another window saved meanwhile is asked about ([`changed_question`]).
     pub(crate) fn save_projects(&mut self) {
-        if !self.session.projects.unsaved {
+        let state = &self.ui.home_view.projects;
+        if !self.session.projects.unsaved || state.changed {
             return;
         }
         let now = self.ui_context.as_ref().map_or(0.0, |c| c.input(|i| i.time));
-        let state = &mut self.ui.home_view.projects;
         if state.failed.is_some_and(|at| now - at < RETRY_SECS && now >= at) {
             return;
         }
-        self.session.projects.unsaved = false;
-        match self.services.save_projects(&self.session.projects) {
+        match self.services.save_projects(&self.session.projects, false) {
             Ok(()) => {
+                self.session.projects.unsaved = false;
                 if self.ui.home_view.projects.failed.take().is_some() {
                     self.toast(tr("Your folders and favorites are saved again"));
                 }
             }
+            Err(ProjectsNotSaved::Changed) => self.ui.home_view.projects.changed = true,
             Err(e) => {
-                log::warn!("projects: couldn't save: {e}");
-                self.session.projects.unsaved = true;
+                log::warn!("projects: couldn't save: {e:?}");
                 let first = self.ui.home_view.projects.failed.replace(now).is_none();
                 if first {
-                    self.toast(trf("Couldn't save your folders and favorites: {error}", &[("error", &e)]));
+                    self.toast(trf("Couldn't save your folders and favorites: {error}", &[("error", &e.why())]));
                 }
             }
         }
     }
-}
 
-/// The folders as a tree, depth first, each with its depth (0 at the top), by name.
-pub(crate) fn folder_tree(p: &Projects) -> Vec<(usize, &Folder)> {
-    fn walk<'a>(p: &'a Projects, parent: Option<&str>, depth: usize, out: &mut Vec<(usize, &'a Folder)>, seen: &mut HashSet<&'a str>) {
-        for f in p.children(parent) {
-            if seen.insert(f.id.as_str()) {
-                out.push((depth, f));
-                walk(p, Some(&f.id), depth + 1, out, seen);
+    /// Another window saved the library: keep this window's over it (`keep_mine`), or take that
+    /// one, giving up this window's changes.
+    pub(crate) fn settle_changed(&mut self, keep_mine: bool) {
+        self.ui.home_view.projects.changed = false;
+        if keep_mine {
+            match self.services.save_projects(&self.session.projects, true) {
+                Ok(()) => self.session.projects.unsaved = false,
+                Err(e) => self.toast(trf("Couldn't save your folders and favorites: {error}", &[("error", &e.why())])),
+            }
+            return;
+        }
+        match self.services.reload_projects() {
+            Ok(mut theirs) => {
+                theirs.kept = self.session.projects.kept;
+                theirs.unsaved = false;
+                self.session.projects = theirs;
+                self.ui.home_view.projects.failed = None;
+            }
+            Err(e) => self.toast(trf("Couldn't read the folders and favorites another window saved: {error}", &[("error", &e)])),
+        }
+    }
+
+    /// Before the last window closes: whether the library's changes are kept (saved now when they
+    /// weren't yet). When they can't be, the person is asked first ([`quit_question`]).
+    pub(crate) fn projects_kept_for_quit(&mut self) -> bool {
+        if self.ui.home_view.projects.quit_anyway || !self.session.projects.unsaved {
+            return true;
+        }
+        match self.services.save_projects(&self.session.projects, false) {
+            Ok(()) => {
+                self.session.projects.unsaved = false;
+                true
+            }
+            Err(e) => {
+                self.ui.home_view.projects.changed |= e == ProjectsNotSaved::Changed;
+                self.ui.home_view.projects.quit_unsaved = Some(e.why());
+                false
             }
         }
     }
-    let mut out = Vec::new();
-    walk(p, None, 0, &mut out, &mut HashSet::new());
-    out
 }
 
 /// A file dragged from a card or row.
@@ -255,9 +307,8 @@ pub(crate) fn file_menu(ui: &mut Ui, p: &Projects, path: &str, missing: bool) ->
     let moved = crate::menus::submenu(ui, &format!("home_move_file:{path}"), tr("Move to folder"), &t, |ui| {
         let mut picked = None;
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            for (depth, f) in folder_tree(p) {
-                let label = format!("{}{}", "    ".repeat(depth.min(8)), f.name);
-                if crate::right::menu_check(ui, current.as_deref() == Some(f.id.as_str()), &label, "") {
+            for f in p.sorted_folders() {
+                if crate::right::menu_check(ui, current.as_deref() == Some(f.id.as_str()), &f.name, "") {
                     picked = Some(Action::MoveTo(vec![path.to_string()], Some(f.id.clone())));
                 }
             }
@@ -283,17 +334,15 @@ pub(crate) fn file_menu(ui: &mut Ui, p: &Projects, path: &str, missing: bool) ->
 /// What was asked of a folder.
 enum FolderAction {
     Open(String),
-    NewIn(String),
     Rename(String),
     Favorite(String, bool),
-    Move(String, Option<String>),
     Delete(String),
     /// A file dropped on it.
     Drop(String, String),
 }
 
-/// A folder's menu: Open (in a context menu), New folder, Rename, Favorites, Move to, Delete.
-fn folder_menu(ui: &mut Ui, t: &Tokens, p: &Projects, id: &str, with_open: bool) -> Option<FolderAction> {
+/// A folder's menu: Open (in a context menu), Rename, Favorites, Delete.
+fn folder_menu(ui: &mut Ui, p: &Projects, id: &str, with_open: bool) -> Option<FolderAction> {
     let mut action = None;
     let mut item = |ui: &mut Ui, label: &str, a: FolderAction| {
         if crate::right::menu_item(ui, label, "") {
@@ -305,31 +354,9 @@ fn folder_menu(ui: &mut Ui, t: &Tokens, p: &Projects, id: &str, with_open: bool)
         item(ui, tr("Open"), FolderAction::Open(id.to_string()));
         ui.separator();
     }
-    item(ui, tr("New folder inside…"), FolderAction::NewIn(id.to_string()));
     item(ui, tr("Rename…"), FolderAction::Rename(id.to_string()));
     let favorite = p.is_favorite(&Favorite::Folder(id.to_string()));
     item(ui, if favorite { tr("Remove from favorites") } else { tr("Add to favorites") }, FolderAction::Favorite(id.to_string(), !favorite));
-    let inside: HashSet<String> = p.descendants(id).into_iter().collect();
-    let parent = p.folder(id).and_then(|f| f.parent.clone());
-    let moved = crate::menus::submenu(ui, &format!("home_move_folder:{id}"), tr("Move to"), t, |ui| {
-        let mut picked = None;
-        if crate::right::menu_check(ui, parent.is_none(), tr("Top level"), "") {
-            picked = Some(FolderAction::Move(id.to_string(), None));
-        }
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            for (depth, f) in folder_tree(p).into_iter().filter(|(_, f)| !inside.contains(&f.id)) {
-                let label = format!("{}{}", "    ".repeat(depth.min(8)), f.name);
-                if crate::right::menu_check(ui, parent.as_deref() == Some(f.id.as_str()), &label, "") {
-                    picked = Some(FolderAction::Move(id.to_string(), Some(f.id.clone())));
-                }
-            }
-        });
-        picked
-    });
-    if moved.is_some() {
-        action = moved;
-        ui.close();
-    }
     ui.separator();
     if crate::right::menu_item(ui, tr("Delete folder…"), "") {
         action = Some(FolderAction::Delete(id.to_string()));
@@ -349,18 +376,12 @@ pub(crate) fn open_folder(app: &mut FigApp, id: &str) {
 fn folder_action(app: &mut FigApp, action: FolderAction) {
     match action {
         FolderAction::Open(id) => open_folder(app, &id),
-        FolderAction::NewIn(id) => new_folder_dialog(app, Some(id), Vec::new()),
         FolderAction::Rename(id) => {
             let name = app.session.projects.folder(&id).map(|f| f.name.clone()).unwrap_or_default();
             open_dialog(app, Dialog::Rename { id, name });
         }
         FolderAction::Favorite(id, on) => {
             app.run("projects.favorite", json!({"folder": id, "on": on}));
-        }
-        FolderAction::Move(id, parent) => {
-            if let Err(e) = app.session.execute("projects.moveFolder", &json!({"id": id, "parent": parent})) {
-                app.toast(e.to_string());
-            }
         }
         FolderAction::Delete(id) => open_dialog(app, Dialog::Delete { id }),
         FolderAction::Drop(path, id) => {
@@ -377,9 +398,9 @@ fn open_dialog(app: &mut FigApp, dialog: Dialog) {
     app.ui.home_view.projects.focus_dialog = true;
 }
 
-/// Ask for a new folder's name (in `parent`; `files` go in it).
-pub(crate) fn new_folder_dialog(app: &mut FigApp, parent: Option<String>, files: Vec<String>) {
-    open_dialog(app, Dialog::NewFolder { parent, name: String::new(), files });
+/// Ask for a new folder's name (`files` go in it).
+pub(crate) fn new_folder_dialog(app: &mut FigApp, files: Vec<String>) {
+    open_dialog(app, Dialog::NewFolder { name: String::new(), files });
 }
 
 /// Ask before removing `paths` from the library.
@@ -409,8 +430,8 @@ fn stem(path: &str) -> String {
 
 /// A row of the sidebar's Favorites.
 enum Row<'a> {
-    Folder { folder: &'a Folder, depth: usize, children: bool, open: bool },
-    File { path: &'a str },
+    Folder(&'a Folder),
+    File(&'a str),
 }
 
 /// The sidebar's Favorites heading (folds them away) and its rows in `area` (scrolling when they
@@ -439,7 +460,6 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
     let list = Rect::from_min_max(pos2(area.min.x, head.max.y + 2.0), area.max);
     let mut action = None;
     let mut open_file = None;
-    let mut toggle = None;
     let lib = &app.session.projects;
     if lib.favorites.is_empty() {
         let galley =
@@ -447,29 +467,14 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
         ui.painter().galley(pos2(list.min.x + 14.0, list.min.y + 6.0), galley, t.text_tertiary);
         return;
     }
-    let expanded = &app.ui.home_view.projects.expanded;
-    let mut rows = Vec::new();
-    for fav in &lib.favorites {
-        match fav {
-            Favorite::Folder(id) => {
-                let Some(folder) = lib.folder(id) else { continue };
-                let mut stack = vec![(folder, 0usize)];
-                while let Some((f, depth)) = stack.pop() {
-                    let children = lib.children(Some(&f.id));
-                    let open = expanded.contains(&f.id) && depth < 8;
-                    rows.push(Row::Folder { folder: f, depth, children: !children.is_empty(), open });
-                    if open {
-                        stack.extend(children.into_iter().rev().map(|c| (c, depth + 1)));
-                    }
-                }
-            }
-            Favorite::File(path) => {
-                if figcraft_engine::file_access::allowed(path, figcraft_engine::file_access::Access::Read) {
-                    rows.push(Row::File { path: path.as_str() });
-                }
-            }
-        }
-    }
+    let rows: Vec<Row> = lib
+        .favorites
+        .iter()
+        .filter_map(|fav| match fav {
+            Favorite::Folder(id) => lib.folder(id).map(Row::Folder),
+            Favorite::File(path) => allowed(path, Access::Read).then_some(Row::File(path.as_str())),
+        })
+        .collect();
     let current = (app.ui.home_view.section == Section::Folder && app.ui.home_view.file_query.trim().is_empty())
         .then(|| app.ui.home_view.folder.clone())
         .flatten();
@@ -477,49 +482,40 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
         egui::ScrollArea::vertical().id_salt("home_favorites").auto_shrink([false, false]).show(ui, |ui| {
             for (i, row) in rows.iter().enumerate() {
                 let (r, _) = ui.allocate_exact_size(vec2(list.width(), 30.0), Sense::hover());
-                let (key, name, depth) = match row {
-                    Row::Folder { folder, depth, .. } => (format!("folder:{}:{i}", folder.id), folder.name.clone(), *depth),
-                    Row::File { path } => (format!("file:{path}"), stem(path), 0),
+                let (key, name) = match row {
+                    Row::Folder(folder) => (format!("folder:{}:{i}", folder.id), folder.name.clone()),
+                    Row::File(path) => (format!("file:{path}"), stem(path)),
                 };
                 let resp = ui.interact(r, Id::unique(("home_favorite", key)), Sense::click());
-                let on = matches!(row, Row::Folder { folder, .. } if current.as_deref() == Some(folder.id.as_str()));
+                let on = matches!(row, Row::Folder(folder) if current.as_deref() == Some(folder.id.as_str()));
                 a11y::tab(&resp, &name, on);
                 if on || resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(5), if on { t.selected_row } else { t.hover });
                 }
                 focus_ring(ui, t, r, &resp, 5);
-                let x = r.min.x + 12.0 + depth as f32 * 14.0;
-                if let Row::Folder { children: true, open, folder, .. } = row {
-                    let c = Rect::from_center_size(pos2(x + 4.0, r.center().y), vec2(14.0, 14.0));
-                    let hit = ui.interact(c, Id::unique(("home_favorite_fold", &folder.id, i)), Sense::click());
-                    a11y::button(&hit, if *open { tr("Fold") } else { tr("Unfold") });
-                    icons::paint(ui.painter(), c.shrink(2.0), if *open { Icon::Chevron } else { Icon::ChevronRight }, t.icon_secondary);
-                    if hit.clicked() {
-                        toggle = Some(folder.id.clone());
-                    }
-                }
+                let x = r.min.x + 12.0;
                 let icon = match row {
-                    Row::Folder { .. } => Icon::Folder,
-                    Row::File { .. } => Icon::Page,
+                    Row::Folder(_) => Icon::Folder,
+                    Row::File(_) => Icon::Page,
                 };
                 icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 20.0, r.center().y), vec2(16.0, 16.0)), icon, t.icon);
                 let text = widgets::elide_font(ui, &name, r.max.x - x - 40.0, regular(12.0));
                 ui.painter().text(pos2(x + 34.0, r.center().y), Align2::LEFT_CENTER, text, regular(12.0), t.text);
                 match row {
-                    Row::Folder { folder, .. } => {
+                    Row::Folder(folder) => {
                         if let Some(path) = dropped_on(ui, t, &resp, r, 5) {
                             action = Some(FolderAction::Drop(path, folder.id.clone()));
                         }
-                        if resp.clicked() && toggle.is_none() {
+                        if resp.clicked() {
                             action = Some(FolderAction::Open(folder.id.clone()));
                         }
                         crate::right::context_popup(&resp).show(|ui| {
-                            if let Some(a) = folder_menu(ui, t, lib, &folder.id, true) {
+                            if let Some(a) = folder_menu(ui, lib, &folder.id, true) {
                                 action = Some(a);
                             }
                         });
                     }
-                    Row::File { path } => {
+                    Row::File(path) => {
                         let resp = resp.on_hover_text(*path);
                         if resp.clicked() {
                             open_file = Some(Action::Open(path.to_string()));
@@ -539,12 +535,6 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
             }
         });
     });
-    if let Some(id) = toggle {
-        let set = &mut app.ui.home_view.projects.expanded;
-        if !set.remove(&id) {
-            set.insert(id);
-        }
-    }
     if let Some(a) = action {
         folder_action(app, a);
     }
@@ -581,14 +571,15 @@ impl Page {
 
 /// What a page lists: its folders and the paths of its files, before the filters.
 fn contents(p: &Projects, page: &Page, kind: KindFilter) -> (Vec<String>, Vec<String>) {
-    let readable = |path: &&str| figcraft_engine::file_access::allowed(path, figcraft_engine::file_access::Access::Read);
+    let readable = |path: &&str| allowed(path, Access::Read);
+    let every_folder = || p.sorted_folders().iter().map(|f| f.id.clone()).collect();
     match page {
         Page::All => {
-            // Folders show here only when asked for (Type ▸ Folders): every one of them.
-            let folders = if kind == KindFilter::Folders { folder_tree(p).into_iter().map(|(_, f)| f.id.clone()).collect() } else { Vec::new() };
+            // Folders show here only when asked for (Type ▸ Folders).
+            let folders = if kind == KindFilter::Folders { every_folder() } else { Vec::new() };
             (folders, p.files.iter().map(|f| f.path.as_str()).filter(readable).map(str::to_string).collect())
         }
-        Page::Folders => (p.children(None).iter().map(|f| f.id.clone()).collect(), Vec::new()),
+        Page::Folders => (every_folder(), Vec::new()),
         Page::Favorites => {
             let folders = p.favorites.iter().filter_map(|f| if let Favorite::Folder(id) = f { Some(id.clone()) } else { None }).collect();
             let files = p
@@ -600,10 +591,7 @@ fn contents(p: &Projects, page: &Page, kind: KindFilter) -> (Vec<String>, Vec<St
                 .collect();
             (folders, files)
         }
-        Page::Folder(id) => (
-            p.children(Some(id)).iter().map(|f| f.id.clone()).collect(),
-            p.files_in(Some(id)).map(|f| f.path.as_str()).filter(readable).map(str::to_string).collect(),
-        ),
+        Page::Folder(id) => (Vec::new(), p.files_in(Some(id)).map(|f| f.path.as_str()).filter(readable).map(str::to_string).collect()),
     }
 }
 
@@ -651,15 +639,22 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let (folders, paths) = contents(lib, &page, kind);
     let state = &mut app.ui.home_view.projects.files;
     state.refresh(ui.ctx(), &paths, time);
+    // What each file is, found out whatever the Type filter: a board not known yet would never
+    // be drawn under Boards, so never read as one.
+    let mut learned: Vec<(String, figcraft_doc::FileKind)> = Vec::new();
+    for path in &paths {
+        let known = lib.file(path).and_then(|x| x.kind);
+        match state.known_kind(path) {
+            // The library remembers it, so the next start knows without reading the file.
+            Some(k) if known != Some(k) => learned.push((path.clone(), k)),
+            Some(_) => {}
+            None if known.is_none() => state.discover_kind(path),
+            None => {}
+        }
+    }
     let mut files: Vec<Shown> = crate::home_recents::sorted(state.shown(&paths), sort);
-    // The library remembers what each file turned out to be (a board).
-    let learned: Vec<(String, figcraft_doc::FileKind)> = files
-        .iter()
-        .filter(|f| f.kind == figcraft_doc::FileKind::Board && lib.file(&f.path).is_some_and(|x| x.kind != Some(f.kind)))
-        .map(|f| (f.path.clone(), f.kind))
-        .collect();
     for f in &mut files {
-        if let Some(k) = lib.file(&f.path).and_then(|x| x.kind) {
+        if let Some(k) = lib.file(&f.path).and_then(|x| x.kind).or_else(|| state.known_kind(&f.path)) {
             f.kind = k;
         }
     }
@@ -670,7 +665,7 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
             && kind_matches(kind, f.kind)
             && (query.is_empty()
                 || f.name.to_lowercase().contains(&query)
-                || lib.file(&f.path).and_then(|x| x.folder.as_deref()).is_some_and(|id| lib.folder_path(id).to_lowercase().contains(&query)))
+                || lib.file(&f.path).and_then(|x| x.folder.as_deref()).is_some_and(|id| lib.folder_name(id).to_lowercase().contains(&query)))
     });
     let with_created = files.iter().any(|f| f.stat.is_some_and(|s| s.created.is_some()));
     let count = match (folders.len(), files.len()) {
@@ -702,11 +697,8 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         };
         action = action.or(chosen);
     }
-    if folders.is_empty()
-        && files.is_empty()
-        && let Some(a) = empty(app, ui, t, &page)
-    {
-        folder_act = Some(a);
+    if folders.is_empty() && files.is_empty() {
+        empty(app, ui, t, &page);
     }
     for (path, kind) in learned {
         app.session.projects.touch(&path, Some(kind), now);
@@ -719,24 +711,18 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// The page's title (a breadcrumb and the folder's menu for a folder) and its buttons: New folder
-/// and Add from disk.
+/// The page's title (with a way back to All folders and the folder's menu for a folder) and its
+/// buttons: New folder and Add file.
 fn header(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<FolderAction> {
     let mut action = None;
     let lib = &app.session.projects;
-    if let Page::Folder(id) = page {
-        // All folders › Northwind › Social: each step goes back there.
+    if let Page::Folder(_) = page {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
             if link(ui, t, tr("All folders"), "home_crumb_root") {
                 app.ui.home_view.section = Section::Folders;
             }
-            for f in lib.ancestors(id).iter().rev().skip(1).rev() {
-                ui.label(egui::RichText::new("›").font(regular(12.0)).color(t.text_tertiary));
-                if link(ui, t, &f.name, &format!("home_crumb_{}", f.id)) {
-                    action = Some(FolderAction::Open(f.id.clone()));
-                }
-            }
+            ui.label(egui::RichText::new("›").font(regular(12.0)).color(t.text_tertiary));
         });
         ui.add_space(6.0);
     }
@@ -762,42 +748,28 @@ fn header(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<Fold
             favorite_badge(ui.painter(), t, pos2(menu.max.x + 12.0, row.center().y));
         }
         crate::right::menu_popup(&resp).show(|ui| {
-            if let Some(a) = folder_menu(ui, t, lib, id, false) {
+            if let Some(a) = folder_menu(ui, lib, id, false) {
                 action = Some(a);
             }
         });
     }
-    // At the right: Add from disk and New folder.
-    let parent = if let Page::Folder(id) = page { Some(id.clone()) } else { None };
+    // At the right: Add file, and New folder where folders are listed.
+    let folder = if let Page::Folder(id) = page { Some(id.clone()) } else { None };
     let mut buttons = Rect::from_min_max(pos2(row.max.x - 340.0, row.min.y), row.max);
     buttons.min.x = buttons.min.x.max(end + 48.0);
-    let (mut new, mut add_dir, mut add_file) = (false, false, false);
+    let (mut new, mut add_file) = (false, false);
     ui.scope_builder(egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-        if !matches!(page, Page::Favorites) {
+        if matches!(page, Page::All | Page::Folders) {
             new = widgets::button(ui, tr("New folder"), true, true).clicked();
         }
-        let add_w = ui.painter().layout_no_wrap(tr("Add").to_string(), regular(11.0), t.text).size().x + 40.0;
-        let resp = widgets::dropdown(ui, tr("Add"), add_w.max(72.0), None);
-        crate::right::menu_popup(&resp).show(|ui| {
-            if crate::right::menu_item(ui, tr("Add folder from disk…"), "") {
-                add_dir = true;
-                ui.close();
-            }
-            if crate::right::menu_item(ui, tr("Add file…"), "") {
-                add_file = true;
-                ui.close();
-            }
-        });
+        add_file = widgets::button(ui, tr("Add file…"), false, true).clicked();
     });
     if new {
-        new_folder_dialog(app, parent.clone(), Vec::new());
-    }
-    if add_dir {
-        add_folder(app, parent.clone());
+        new_folder_dialog(app, Vec::new());
     }
     if add_file {
-        add_file_dialog(app, parent);
+        add_file_dialog(app, folder);
     }
     action
 }
@@ -817,30 +789,7 @@ fn link(ui: &mut Ui, t: &Tokens, text: &str, key: &str) -> bool {
     resp.clicked()
 }
 
-/// Pick a folder on disk and mirror it in the library (in `parent`), then show it.
-fn add_folder(app: &mut FigApp, parent: Option<String>) {
-    app.pick_folder(tr("Add folder from disk"), move |app, dir| {
-        match app.session.execute("projects.importFolder", &json!({"path": dir.to_string_lossy(), "folder": parent})) {
-            Ok(r) => {
-                let files = usize::try_from(r["files"].as_u64().unwrap_or(0)).unwrap_or(0);
-                app.toast(trn("Added {n} files: they stay where they are on disk", files, &[]));
-                if r["capped"] == true {
-                    app.toast(tr("Only part of that folder was added: it holds more files or folders than one go reads"));
-                }
-                let skipped = usize::try_from(r["skipped"].as_u64().unwrap_or(0)).unwrap_or(0);
-                if skipped > 0 {
-                    app.toast(trn("{n} items in that folder couldn't be read and weren't added", skipped, &[]));
-                }
-                if let Some(id) = r["folder"].as_str() {
-                    open_folder(app, id);
-                }
-            }
-            Err(e) => app.toast(e.to_string()),
-        }
-    });
-}
-
-/// Pick a design file and put it in `folder` (in no folder at the top level).
+/// Pick a design file and put it in `folder` (`None`: in no folder).
 fn add_file_dialog(app: &mut FigApp, folder: Option<String>) {
     app.pick_open(tr("Add file"), PROJECT_EXTENSIONS, move |app, path| {
         if let Err(e) = app.session.execute("projects.moveFiles", &json!({"paths": [path.to_string_lossy()], "folder": folder})) {
@@ -878,14 +827,9 @@ fn filters(state: &mut ProjectsUi, ui: &mut Ui, t: &Tokens, free: Rect) {
     }
 }
 
-/// "3 files · 2 folders" under a folder's name.
+/// "3 files" under a folder's name.
 fn folder_detail(p: &Projects, id: &str) -> String {
-    let (folders, files) = (p.children(Some(id)).len(), p.count_in(id, false));
-    match (folders, files) {
-        (0, n) => trn("{n} files", n, &[]),
-        (d, 0) => trn("{n} folders", d, &[]),
-        (d, n) => format!("{} · {}", trn("{n} folders", d, &[]), trn("{n} files", n, &[])),
-    }
+    trn("{n} files", p.count_in(id), &[])
 }
 
 /// A folder's card or row: a click opens it, a right-click offers its menu, files drop on it.
@@ -898,7 +842,7 @@ fn folder_interact(ui: &mut Ui, t: &Tokens, p: &Projects, id: &str, resp: &Respo
         action = Some(FolderAction::Open(id.to_string()));
     }
     crate::right::context_popup(resp).show(|ui| {
-        if let Some(a) = folder_menu(ui, t, p, id, true) {
+        if let Some(a) = folder_menu(ui, p, id, true) {
             action = Some(a);
         }
     });
@@ -919,7 +863,6 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String]) -> Opt
             let resp = ui.interact(rect, Id::unique(("home_folder_card", id)), Sense::click());
             let detail = folder_detail(p, id);
             a11y::named_button(&resp, &format!("{}, {detail}", f.name));
-            let resp = resp.on_hover_text(p.folder_path(id));
             if !ui.is_rect_visible(rect) {
                 continue;
             }
@@ -1010,7 +953,7 @@ fn folder_list(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], now: u
 }
 
 /// What a page with nothing to show says, and what it offers.
-fn empty(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<FolderAction> {
+fn empty(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) {
     let filtered = !app.ui.home_view.projects.filter.trim().is_empty() || app.ui.home_view.projects.kind != KindFilter::All;
     ui.add_space(24.0);
     let (title, line) = if filtered {
@@ -1018,7 +961,7 @@ fn empty(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<Folde
     } else {
         match page {
             Page::All => (tr("No projects yet"), tr("Files you open or save show up here, and stay here when they leave Recents.")),
-            Page::Folders => (tr("No folders yet"), tr("Make a folder for each client, or add a folder from disk as it is.")),
+            Page::Folders => (tr("No folders yet"), tr("Make a folder for each client, then drag files onto it.")),
             Page::Favorites => (tr("No favorites yet"), tr("Add folders and files here from their menus.")),
             Page::Folder(_) => (tr("This folder is empty"), tr("Drag files here, or choose Move to folder in a file's menu.")),
         }
@@ -1027,17 +970,11 @@ fn empty(app: &mut FigApp, ui: &mut Ui, t: &Tokens, page: &Page) -> Option<Folde
     ui.add_space(6.0);
     widgets::label(ui, line, t.text_secondary);
     ui.add_space(14.0);
-    if filtered {
-        if widgets::button(ui, tr("Clear filters"), false, true).clicked() {
-            app.ui.home_view.projects.filter.clear();
-            app.ui.home_view.projects.kind = KindFilter::All;
-        }
-    } else if let Page::Folder(id) = page
-        && widgets::button(ui, tr("New folder inside"), false, true).clicked()
-    {
-        return Some(FolderAction::NewIn(id.clone()));
+    // New folder is in the page's heading.
+    if filtered && widgets::button(ui, tr("Clear filters"), false, true).clicked() {
+        app.ui.home_view.projects.filter.clear();
+        app.ui.home_view.projects.kind = KindFilter::All;
     }
-    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1050,14 +987,14 @@ pub(crate) fn search(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> 
         return 0;
     }
     let lib = &app.session.projects;
-    let folders: Vec<&Folder> = folder_tree(lib).into_iter().map(|(_, f)| f).filter(|f| f.name.to_lowercase().contains(query)).collect();
+    let folders: Vec<&Folder> = lib.sorted_folders().into_iter().filter(|f| f.name.to_lowercase().contains(query)).collect();
     let recents: HashSet<&String> = crate::home_recents::listed(&app.session.prefs.recent_files).collect();
     let files: Vec<(&str, String)> = lib
         .files
         .iter()
         .filter(|f| !recents.contains(&f.path) && !app.session.docs.iter().any(|d| d.path.as_deref() == Some(f.path.as_str())))
-        .filter(|f| figcraft_engine::file_access::allowed(&f.path, figcraft_engine::file_access::Access::Read))
-        .map(|f| (f.path.as_str(), f.folder.as_deref().map(|id| lib.folder_path(id)).unwrap_or_default()))
+        .filter(|f| allowed(&f.path, Access::Read))
+        .map(|f| (f.path.as_str(), f.folder.as_deref().map_or("", |id| lib.folder_name(id)).to_string()))
         .filter(|(path, folder)| stem(path).to_lowercase().contains(query) || folder.to_lowercase().contains(query))
         .collect();
     let mut open = None;
@@ -1065,12 +1002,12 @@ pub(crate) fn search(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> 
     if !folders.is_empty() {
         crate::home::subheading(ui, t, tr("Folders"));
         for f in &folders {
-            let parent = f.parent.as_deref().map(|p| lib.folder_path(p)).unwrap_or_default();
+            let detail = folder_detail(lib, &f.id);
             let row = crate::home::FileRow {
                 mark: Some((Icon::Folder, t.icon)),
                 name: &f.name,
                 ink: t.text,
-                detail: &parent,
+                detail: &detail,
                 detail_size: 11.0,
                 detail_ink: t.text_secondary,
             };
@@ -1110,8 +1047,11 @@ pub(crate) fn search(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> 
 // ---------------------------------------------------------------------------------------------
 // Dialogs.
 
-/// The library's dialogs: New folder, Rename folder, Delete folder, Remove from projects.
+/// The library's dialogs: New folder, Rename folder, Delete folder, Remove from projects, and the
+/// questions about a library another window changed and about quitting without the changes.
 pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
+    changed_question(app, ctx);
+    quit_question(app, ctx);
     let Some(mut dialog) = app.ui.home_view.projects.dialog.take() else { return };
     let t = Tokens::get(ctx);
     let focus = std::mem::take(&mut app.ui.home_view.projects.focus_dialog);
@@ -1128,16 +1068,13 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
         ui.set_width(400.0);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         match &mut dialog {
-            Dialog::NewFolder { parent, name, files } => {
-                let place =
-                    parent.as_deref().map_or_else(|| tr("At the top level").to_string(), |p| trf("In {folder}", &[("folder", &lib.folder_path(p))]));
-                widgets::label(ui, &place, t.text_secondary);
+            Dialog::NewFolder { name, files } => {
                 if !files.is_empty() {
                     widgets::label(ui, &trn("{n} files go in it", files.len(), &[]), t.text_secondary);
                 }
                 go = name_field(ui, name, focus);
-                if lib.name_taken(parent.as_deref(), name, None) {
-                    widgets::label(ui, tr("Another folder here has this name: the new one gets a number."), t.text_secondary);
+                if lib.name_taken(name, None) {
+                    widgets::label(ui, tr("Another folder has this name: the new one gets a number."), t.text_secondary);
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1147,11 +1084,10 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
             }
             Dialog::Rename { id, name } => {
                 go = name_field(ui, name, focus);
-                let parent = lib.folder(id).and_then(|f| f.parent.clone());
                 if figcraft_engine::projects::clean_name(name).is_empty() {
                     problem = Some(tr("A folder needs a name.").into());
-                } else if lib.name_taken(parent.as_deref(), name, Some(id)) {
-                    problem = Some(tr("Another folder here has this name.").into());
+                } else if lib.name_taken(name, Some(id)) {
+                    problem = Some(tr("Another folder has this name.").into());
                 }
                 if let Some(why) = &problem {
                     widgets::label(ui, why, t.danger);
@@ -1165,18 +1101,8 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
             }
             Dialog::Delete { id } => {
                 let name = lib.folder(id).map(|f| f.name.clone()).unwrap_or_default();
-                let inside = lib.descendants(id).len().saturating_sub(1);
-                let files = lib.count_in(id, true);
-                let to = lib.folder(id).and_then(|f| f.parent.as_deref()).map(|p| lib.folder_path(p));
                 widgets::label(ui, &trf("Delete the folder {name}?", &[("name", &name)]), t.text);
-                if inside > 0 {
-                    widgets::label(ui, &trn("The {n} folders inside it are deleted too.", inside, &[]), t.text_secondary);
-                }
-                let line = match to {
-                    Some(to) => trn("Its {n} files move to {folder}.", files, &[("folder", &to)]),
-                    None => trn("Its {n} files stay in All projects, in no folder.", files, &[]),
-                };
-                widgets::label(ui, &line, t.text_secondary);
+                widgets::label(ui, &trn("Its {n} files stay in All projects, in no folder.", lib.count_in(id), &[]), t.text_secondary);
                 widgets::label(ui, tr("No file is deleted from your disk."), t.text_secondary);
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1210,6 +1136,66 @@ pub fn dialogs(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
+/// Another window saved the library since this one read it: keep this window's folders and
+/// favorites (written over the other's), or use the other's (this window's changes are given up).
+fn changed_question(app: &mut FigApp, ctx: &egui::Context) {
+    if !app.ui.home_view.projects.changed {
+        return;
+    }
+    let t = Tokens::get(ctx);
+    let mut keep_mine = None;
+    crate::dialogs::window(tr("Folders changed in another window"), ctx).id(Id::unique("home_projects_changed")).show(ctx, |ui| {
+        ui.set_width(400.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        widgets::label(ui, tr("Another FigCraft window saved your folders and favorites after this window read them."), t.text);
+        widgets::label(
+            ui,
+            tr("Keep this window's, replacing the other window's changes, or use the other window's, giving up this window's."),
+            t.text_secondary,
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if widgets::button(ui, tr("Keep this window's"), true, true).clicked() {
+                keep_mine = Some(true);
+            }
+            if widgets::button(ui, tr("Use the other window's"), false, true).clicked() {
+                keep_mine = Some(false);
+            }
+        });
+    });
+    if let Some(mine) = keep_mine {
+        app.settle_changed(mine);
+    }
+}
+
+/// The last window is closing and the library's changes couldn't be kept: stay, or quit without
+/// them.
+fn quit_question(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(why) = app.ui.home_view.projects.quit_unsaved.clone() else { return };
+    let t = Tokens::get(ctx);
+    let (mut open, mut stay, mut quit) = (true, false, false);
+    crate::dialogs::window(tr("Folders not saved"), ctx).id(Id::unique("home_projects_quit")).order(egui::Order::Foreground).open(&mut open).show(
+        ctx,
+        |ui| {
+            ui.set_width(400.0);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            widgets::label(ui, &trf("Your folders and favorites couldn't be saved: {error}", &[("error", &why)]), t.text);
+            widgets::label(ui, tr("Quitting now loses the changes made to them since they were last saved."), t.text_secondary);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                stay = widgets::button(ui, tr("Cancel"), true, true).clicked();
+                quit = widgets::button(ui, tr("Quit anyway"), false, true).clicked();
+            });
+        },
+    );
+    if quit {
+        app.ui.home_view.projects.quit_unsaved = None;
+        crate::windows::quit_now(app, ctx);
+    } else if stay || !open {
+        app.ui.home_view.projects.quit_unsaved = None;
+    }
+}
+
 /// The name field of New folder and Rename; true when Enter was pressed in it.
 fn name_field(ui: &mut Ui, name: &mut String, focus: bool) -> bool {
     let resp = widgets::text_input(ui, Id::unique("home_projects_name"), name, 400.0, tr("Folder name"));
@@ -1223,7 +1209,7 @@ fn name_field(ui: &mut Ui, name: &mut String, focus: bool) -> bool {
 /// Do what the dialog was confirmed for.
 fn finish(app: &mut FigApp, dialog: Dialog) {
     match dialog {
-        Dialog::NewFolder { parent, name, files } => match app.session.execute("projects.createFolder", &json!({"name": name, "parent": parent})) {
+        Dialog::NewFolder { name, files } => match app.session.execute("projects.createFolder", &json!({"name": name})) {
             Ok(r) => {
                 let id = r["id"].as_str().unwrap_or_default().to_string();
                 if !files.is_empty() {
@@ -1244,13 +1230,8 @@ fn finish(app: &mut FigApp, dialog: Dialog) {
                 let files = usize::try_from(r["files"].as_u64().unwrap_or(0)).unwrap_or(0);
                 app.toast(trn("Folder deleted; its {n} files are kept", files, &[]));
                 if app.ui.home_view.folder.as_ref().is_some_and(|f| app.session.projects.folder(f).is_none()) {
-                    match r["to"].as_str() {
-                        Some(to) => open_folder(app, to),
-                        None => {
-                            app.ui.home_view.section = Section::Folders;
-                            app.ui.home_view.folder = None;
-                        }
-                    }
+                    app.ui.home_view.section = Section::Folders;
+                    app.ui.home_view.folder = None;
                 }
             }
             Err(e) => app.toast(e.to_string()),
@@ -1267,11 +1248,13 @@ pub fn inspect(app: &FigApp) -> Value {
     let lib = &app.session.projects;
     let page = Page::of(app);
     let (folders, files) = contents(lib, &page, app.ui.home_view.projects.kind);
+    // Confined to automation roots, no file outside them is named, here as on the pages.
+    let readable = |paths: &[String]| paths.iter().filter(|p| allowed(p, Access::Read)).cloned().collect::<Vec<_>>();
     let dialog = app.ui.home_view.projects.dialog.as_ref().map(|d| match d {
-        Dialog::NewFolder { parent, name, files } => json!({"kind": "newFolder", "parent": parent, "name": name, "files": files}),
+        Dialog::NewFolder { name, files } => json!({"kind": "newFolder", "name": name, "files": readable(files)}),
         Dialog::Rename { id, name } => json!({"kind": "rename", "id": id, "name": name}),
         Dialog::Delete { id } => json!({"kind": "delete", "id": id}),
-        Dialog::Forget { paths } => json!({"kind": "forget", "paths": paths}),
+        Dialog::Forget { paths } => json!({"kind": "forget", "paths": readable(paths)}),
     });
     json!({
         "folder": if let Page::Folder(id) = &page { Some(id.clone()) } else { None },
@@ -1280,12 +1263,14 @@ pub fn inspect(app: &FigApp) -> Value {
         "view": View::of_section(&app.session.prefs, VIEW).id(),
         "folders": folders.iter().filter_map(|id| lib.folder(id)).map(|f| &f.name).collect::<Vec<_>>(),
         "files": files.iter().map(|p| stem(p)).collect::<Vec<_>>(),
-        "favorites": lib.favorites.iter().map(|f| match f {
-            Favorite::Folder(id) => lib.folder(id).map_or_else(String::new, |f| f.name.clone()),
-            Favorite::File(path) => stem(path),
+        "favorites": lib.favorites.iter().filter_map(|f| match f {
+            Favorite::Folder(id) => lib.folder(id).map(|f| f.name.clone()),
+            Favorite::File(path) => allowed(path, Access::Read).then(|| stem(path)),
         }).collect::<Vec<_>>(),
         "favoritesOpen": !app.ui.home_view.projects.favorites_closed,
         "dialog": dialog,
         "unsaved": lib.unsaved,
+        "changedElsewhere": app.ui.home_view.projects.changed,
+        "quitUnsaved": app.ui.home_view.projects.quit_unsaved,
     })
 }

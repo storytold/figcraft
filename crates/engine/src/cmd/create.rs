@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.create",
             "Create layer",
-            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, text? | characters? (for text), path? | points? (vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), closed? (vector), props? {node.set keys}, select? (default true), children? ([node.create params without parent, each with children? of its own]: made inside it in the same undo step; the result mirrors the tree, {id, children: [{id, children?}, …]})}",
+            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice|document, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, text? | characters? (for text), markdown? (for a document: its Markdown source, which its layers are made from: headings, paragraphs, lists, fenced code, links), path? | points? (vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), closed? (vector), props? {node.set keys}, select? (default true), children? ([node.create params without parent, each with children? of its own]: made inside it in the same undo step; the result mirrors the tree, {id, children: [{id, children?}, …]})}",
             true,
             create
         ),
@@ -180,6 +180,7 @@ pub fn kind_for(t: &str) -> Option<(NodeKind, &'static str)> {
         "component" => (NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() }, "Component"),
         "group" => (NodeKind::Group, "Group"),
         "slice" => (NodeKind::Slice, "Slice"),
+        "document" => (NodeKind::Frame, "Document"),
         _ => return None,
     })
 }
@@ -345,6 +346,9 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
         let what = if name.is_empty() { pn.kind.type_name().to_string() } else { format!("{} \"{}\"", pn.kind.type_name(), name) };
         return Err(bad(cmd, format!("{parent} ({what}) can't contain layers")));
     }
+    if pn.markdown.is_some() {
+        return Err(bad(cmd, crate::markdown_doc::NO_LAYERS_IN));
+    }
     if base == "Section" && !doc.takes_sections(parent) {
         return Err(bad(cmd, "sections go on the page or in other sections"));
     }
@@ -357,7 +361,14 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
         "Text" => (num_or(p, "width", 0.0), num_or(p, "height", 0.0)),
         "Frame" | "Component" => (num_or(p, "width", 100.0), num_or(p, "height", 100.0)),
         "Section" => (num_or(p, "width", 400.0), num_or(p, "height", 300.0)),
+        // As tall as its blocks: the layout pass sets the height.
+        "Document" => (num_or(p, "width", figcraft_doc::MD_WIDTH), 2.0 * figcraft_doc::MD_PAD),
         _ => (num_or(p, "width", 100.0), num_or(p, "height", 100.0)),
+    };
+    let markdown = match get(p, "markdown") {
+        None | Some(Value::Null) => None,
+        Some(_) if base != "Document" => return Err(bad(cmd, "`markdown` is for a document")),
+        Some(v) => Some(crate::markdown_doc::source_of(cmd, v)?),
     };
     // Vectors: path data or points define the shape and its box. `width`/`height`, when asked
     // for, scale the geometry: both sides independently, one side proportionally.
@@ -408,7 +419,7 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
                 return first;
             }
         }
-        if matches!(base, "Frame" | "Section" | "Component" | "Group") {
+        if matches!(base, "Frame" | "Section" | "Component" | "Group" | "Document") {
             s.doc().map(|d| d.next_name(base)).unwrap_or_else(|_| base.to_string())
         } else {
             base.to_string()
@@ -428,6 +439,9 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     node.transform = space.inverse() * figcraft_geom::Affine::translate((x + offset.0, y + offset.1));
     if base == "Arrow" {
         node.stroke.cap_end = StrokeCap::LineArrow;
+    }
+    if base == "Document" {
+        crate::markdown_doc::init(&mut node, markdown.unwrap_or_default());
     }
     if let NodeKind::Text(_) = node.kind
         && let Some((tw, th)) = figcraft_text::auto_size(&node)
@@ -459,9 +473,10 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     keep_fixed_text_height(cmd, doc, nid, p)?;
-    // A `fontStyle` the family lacks draws in its nearest face, the same as `node.set` says.
+    // A family that isn't installed, or a `fontStyle` it lacks, draws in another face, the same as
+    // `node.set` says.
     let warnings = match get(p, "props") {
-        Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_style_warnings(doc, &[nid], props),
+        Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_warnings(doc, &[nid], props),
         _ => Vec::new(),
     };
     if boolean(p, "select").unwrap_or(true) {
@@ -517,20 +532,21 @@ fn free_spot(s: &Session, w: f64, h: f64) -> Result<(f64, f64)> {
 
 /// An image file to place: no larger than a document takes an image from outside (#1114).
 #[cfg(not(target_arch = "wasm32"))]
-fn read_path(path: &str) -> Result<Vec<u8>> {
+pub(super) fn read_path(path: &str) -> Result<Vec<u8>> {
     crate::file_access::read_capped(path, figcraft_doc::ImageData::MAX_BYTES)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn read_path(path: &str) -> Result<Vec<u8>> {
+pub(super) fn read_path(path: &str) -> Result<Vec<u8>> {
     Err(crate::EngineError::Other(format!("{path}: files can't be read in the browser")))
 }
 
 /// Register image `bytes` with `doc`, as [`figcraft_format::add_image`] does, once they prove to
 /// decode: their header alone can look fine on a damaged file, which would then show as an empty
 /// box with nothing said (#1474). The decode is the renderer's own, cached, so drawing the image
-/// next doesn't repeat it. Returns the hash and pixel size.
-pub(crate) fn add_readable_image(doc: &mut Document, bytes: Vec<u8>) -> std::result::Result<(String, u32, u32), String> {
+/// next doesn't repeat it. Videos (a WebM's refusal included) and camera raw files go the same
+/// way. Returns the hash and pixel size, or why the file can't be used.
+pub fn add_readable_image(doc: &mut Document, bytes: Vec<u8>) -> std::result::Result<(String, u32, u32), String> {
     let known = doc.images.contains_key(&figcraft_format::image_hash(&bytes));
     let (hash, w, h) = figcraft_format::add_image(doc, bytes).map_err(|e| e.to_string())?;
     let pixels = figcraft_render::images::get(&hash, doc.images.get(&hash), &ImageFilters::default(), doc.color_profile);
@@ -544,7 +560,7 @@ pub(crate) fn add_readable_image(doc: &mut Document, bytes: Vec<u8>) -> std::res
 }
 
 /// The image `cmd` was given: `data` (base64) or a `path`, whose size is capped.
-pub(super) fn image_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
+pub(crate) fn image_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
     if let Some(b64) = string(p, "data") {
         use base64::Engine as _;
         let b64 = b64.split_once(',').map(|(_, d)| d.to_string()).unwrap_or(b64);

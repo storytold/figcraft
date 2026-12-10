@@ -57,11 +57,18 @@ impl PointBox {
 
 /// The box of the selected points (and selected segments' ends); one point makes an empty box.
 pub fn point_box(doc: &Document, ve: &VectorEdit) -> Option<PointBox> {
+    point_box_in_axes(doc, ve, 0.0)
+}
+
+fn point_box_in_axes(doc: &Document, ve: &VectorEdit, angle: f64) -> Option<PointBox> {
     let net = network(doc, ve.id)?;
     let points = selected_points(net, ve);
+    let world = doc.world_transform(ve.id);
+    let frame = figcraft_geom::rotate_about(Affine::IDENTITY, Point::ZERO, angle) * world;
+    let into_box = if angle == 0.0 { Affine::IDENTITY } else { frame.inverse() * world };
     let (x0, y0, x1, y1) = points
         .iter()
-        .filter_map(|i| net.vertices.get(*i))
+        .filter_map(|i| net.vertices.get(*i).map(|v| into_box * v.point()))
         .fold((f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |(a, b, c, d), v| {
             (a.min(v.x), b.min(v.y), c.max(v.x), d.max(v.y))
         });
@@ -69,16 +76,18 @@ pub fn point_box(doc: &Document, ve: &VectorEdit) -> Option<PointBox> {
     if !(x0.is_finite() && y0.is_finite() && width.is_finite() && height.is_finite()) {
         return None;
     }
-    Some(PointBox { frame: doc.world_transform(ve.id) * Affine::translate((x0, y0)), width, height, points, others: vec![] })
+    Some(PointBox { frame: frame * Affine::translate((x0, y0)), width, height, points, others: vec![] })
 }
 
 /// The box of the selected points of every edited layer, in the page's axes (the layers' own may
 /// differ).
-fn layers_box(doc: &Document, ve: &VectorEdit) -> Option<PointBox> {
+fn layers_box(doc: &Document, ve: &VectorEdit, angle: f64) -> Option<PointBox> {
+    let frame = figcraft_geom::rotate_about(Affine::IDENTITY, Point::ZERO, angle);
+    let into_box = frame.inverse();
     let points = selected_points(network(doc, ve.id)?, ve);
     let others = Session::others_moving(doc, ve);
     let page = |id: NodeId, verts: &[usize]| -> Vec<Point> {
-        let w = doc.world_transform(id);
+        let w = into_box * doc.world_transform(id);
         network(doc, id).map(|n| verts.iter().filter_map(|v| n.vertices.get(*v)).map(|v| w * v.point()).collect()).unwrap_or_default()
     };
     let all = page(ve.id, &points).into_iter().chain(others.iter().flat_map(|(id, v)| page(*id, v)));
@@ -89,7 +98,7 @@ fn layers_box(doc: &Document, ve: &VectorEdit) -> Option<PointBox> {
     if !(x0.is_finite() && y0.is_finite() && width.is_finite() && height.is_finite()) {
         return None;
     }
-    Some(PointBox { frame: Affine::translate((x0, y0)), width, height, points, others })
+    Some(PointBox { frame: frame * Affine::translate((x0, y0)), width, height, points, others })
 }
 
 /// The box drawn and dragged on the canvas: the Move tool, no open pen path, and two or more
@@ -98,7 +107,7 @@ pub fn shown_box(doc: &Document, ve: &VectorEdit) -> Option<PointBox> {
     if ve.tool != VTool::Move || ve.anchor.is_some() {
         return None;
     }
-    let b = if ve.others_selected() { layers_box(doc, ve) } else { point_box(doc, ve) };
+    let b = if ve.others_selected() { layers_box(doc, ve, ve.box_angle) } else { point_box_in_axes(doc, ve, ve.box_angle) };
     b.filter(|b| b.point_count() >= 2 && (b.width > EPS || b.height > EPS))
 }
 
@@ -197,7 +206,7 @@ fn page_points(doc: &Document, b: &PointBox, id: NodeId) -> Vec<(NodeId, usize, 
 
 /// The box to align or distribute in: all edited layers' points when several are selected.
 fn edit_box(doc: &Document, ve: &VectorEdit) -> Option<PointBox> {
-    let b = if ve.others_selected() { layers_box(doc, ve) } else { point_box(doc, ve) };
+    let b = if ve.others_selected() { layers_box(doc, ve, 0.0) } else { point_box(doc, ve) };
     b.filter(|b| b.point_count() > 0)
 }
 

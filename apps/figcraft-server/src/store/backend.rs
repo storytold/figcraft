@@ -38,11 +38,14 @@ impl Store {
 
 impl Backend for Store {
     fn admit(&mut self, file: &str, token: &str) -> Result<Admission, String> {
-        let team = self.cfg.hosting.team;
+        let (team, today) = (self.cfg.hosting.team, self.today());
         let entry = self.entry(file)?;
-        let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i)).and_then(|i| entry.links.get(i));
-        link.map(|l| Admission { access: l.access, link: Some(l.id.clone()) })
-            .ok_or_else(|| "this link isn't valid (it may have been revoked)".to_string())
+        let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i, today)).and_then(|i| entry.links.get(i));
+        let l = link.ok_or("this link isn't valid (it may have been revoked)")?;
+        match l.expired(today) {
+            Some(why) => Err(why),
+            None => Ok(Admission { access: l.access, link: Some(l.id.clone()) }),
+        }
     }
 
     fn open(&mut self, file: &str) -> Result<Server, String> {
@@ -116,6 +119,14 @@ impl Backend for Store {
         // Everyone just left: idle time counts from now.
         self.touch(file);
         true
+    }
+
+    fn wake_at(&self) -> Option<std::time::Instant> {
+        self.unpark_at()
+    }
+
+    fn wake(&mut self) {
+        self.unpark_due();
     }
 
     fn stop(&mut self, open: Vec<(&str, &mut Server)>) {
@@ -213,6 +224,7 @@ impl Backend for Store {
             Admin::Team => return self.team(open).into(),
             Admin::Links { file }
             | Admin::CreateLink { file, .. }
+            | Admin::CreateExpiringLink { file, .. }
             | Admin::Revoke { file, .. }
             | Admin::Rename { file, .. }
             | Admin::Code { file, .. }
@@ -242,7 +254,12 @@ impl Backend for Store {
             },
             Admin::Files => AdminReply::Files(self.list(open)).into(),
             Admin::Links { file } => self.links(&file).map_or_else(failed, |l| AdminReply::Links(l).into()),
-            Admin::CreateLink { file, access, label } => self.create_link(&file, access, &label).map_or_else(failed, |l| AdminReply::Link(l).into()),
+            Admin::CreateLink { file, access, label } => {
+                self.create_link(&file, access, &label, None).map_or_else(failed, |l| AdminReply::Link(l).into())
+            }
+            Admin::CreateExpiringLink { file, access, label, expires } => {
+                self.create_link(&file, access, &label, Some(expires)).map_or_else(failed, |l| AdminReply::Link(l).into())
+            }
             Admin::Revoke { file, link } => self.revoke_all(file, link),
             Admin::Rename { file, name } => self.rename(&file, &name).map_or_else(failed, |()| AdminReply::Done.into()),
             Admin::Listing => AdminReply::Listing(self.listing(open)).into(),
@@ -307,6 +324,11 @@ impl Backend for Store {
             && !self.abuse.allow(ip, Action::Download(usize::try_from(size).unwrap_or(usize::MAX)), self.clock())
         {
             return PluginReply::Failed { reason: BUSY_DOWNLOADS.into() };
+        }
+        // A rating changes what the server keeps: it counts as such requests do.
+        if req.needs_ratings() && !self.abuse.allow(ip, Action::Admin, self.clock()) {
+            log::info!("event=refused ip={ip} reason=admin_per_address");
+            return PluginReply::Failed { reason: BUSY_ADMIN.into() };
         }
         self.directory.handle(publisher, req)
     }

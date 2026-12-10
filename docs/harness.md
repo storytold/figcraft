@@ -153,8 +153,12 @@ so their own plan pays for it and FigCraft never holds that login:
 | OpenCode | `opencode` | whatever OpenCode is signed in to (OpenCode Go, Zen, …) |
 
 `cli::status` looks for the program on `PATH` and in the folders installers use (`~/.local/bin`,
-`~/.opencode/bin`, Homebrew, …) and asks it whether it is signed in. A card then shows
-**Connect**, or the install or sign-in command with a Copy button.
+`~/.opencode/bin`, Homebrew, …) and asks it whether it is signed in. On Windows it takes the
+`.exe`, or for Codex and OpenCode also the `.cmd` launcher pnpm and npm install; a batch launcher
+can't pass a line break in an argument, so those two then get the request on standard input
+(Codex: `-` as the prompt). A card then shows **Connect**, or the install or sign-in command with a
+Copy button; the install command is the one for the platform (`CliPreset::install_command`; Codex
+on Windows: its PowerShell installer).
 
 A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,
@@ -171,6 +175,19 @@ there, so the conversation looks the same whichever way the model is reached. Th
 offers the program's own aliases (Claude Code: sonnet, opus, haiku; OpenCode: `opencode models`),
 with **Default model** leaving the choice to the program.
 
+OpenCode takes its agent and the MCP server from `OPENCODE_CONFIG_CONTENT`. OpenCode 2's `run`
+joins a background service when one is running (the OpenCode desktop app keeps one up), and that
+service never sees the variable: the turn would fail with "Agent not found". So the turn runs as
+`run --standalone`, on a server of its own that is started with FigCraft's config. Conversations
+still resume, because OpenCode keeps its sessions in a data folder that all its servers share.
+Before the first turn FigCraft asks `opencode run --help` whether the option exists, because an
+older OpenCode refuses an argument it doesn't know. An answer is kept per program until FigCraft
+quits; a question that fails or is stopped is asked again on the next turn, and Stop pressed while
+it runs ends it and starts no turn.
+
+On Windows every program the Agent tab starts (the turn, the sign-in, model and `--help` questions,
+and the `taskkill` that Stop uses) is created without a console window.
+
 **Use an API key** opens a card with one key field: Anthropic, OpenAI, OpenCode Go, OpenCode Zen,
 OpenRouter, DeepSeek, and the local Ollama and LM Studio (no key). **Connect** lists the
 endpoint's models (`GET {base}/models`) as the check that the key works, then picks a model with
@@ -183,8 +200,27 @@ in the composer.
 
 Connections are stored in `<settings folder>/agents.json`, mode `0600` on Unix because the file
 holds API keys. A connection left with neither a key nor a model (an older, half-finished setup)
-is dropped when the file is read. Env vars are not read; a proxy environment variable is honoured
-by `ureq` as usual.
+is dropped when the file is read. Connections are not read from environment variables; a proxy
+environment variable is honoured by `ureq` as usual.
+
+An `https` endpoint's certificate is always verified, against the authorities live sessions trust
+([server.md](server.md#behind-a-reverse-proxy-tls)): Mozilla's roots, the operating system's
+certificate store (unless `FIGCRAFT_NO_SYSTEM_ROOTS` is set) and the PEM file `FIGCRAFT_CA_FILE`
+names. A model server behind a private or company authority works once that authority is added to
+the computer's trusted certificates or named in the variable. An unknown authority's error names
+both ways; an unreadable `FIGCRAFT_CA_FILE`, or one with no certificate the app can use, fails
+every request rather than trusting less. The authorities (or that error) are read once, the first
+time the agent needs them, and kept until FigCraft quits: after adding an authority to the
+computer or setting or fixing `FIGCRAFT_CA_FILE`, restart FigCraft.
+
+## Step limit
+
+Through an API-key connection, one request may take up to 60 model steps (each step may run
+tools); a turn that reaches the limit ends with *the agent stopped after N steps without
+finishing; ask it to continue*. Set `FIGCRAFT_AGENT_MAX_STEPS` before starting the app to change
+it: a whole number from 1 up, capped at 10,000. Anything else (empty, `0`, not a number) keeps 60.
+The value is read when the panel starts its agent, so restart the app after changing it.
+Command-line agents (Claude Code, Codex, OpenCode) run their own loop and are not affected.
 
 ### API-key dialects
 
@@ -230,9 +266,15 @@ sees or replies. One pass per turn, so the cost is one extra request with one im
 
 ## Reasoning effort
 
-Connections › Advanced has a **Reasoning** choice: Auto (nothing is sent), Low, Medium or High. For
-OpenAI-compatible endpoints it becomes `reasoning_effort`. The Anthropic adapter leaves the
-provider's own default alone in this version.
+Connections › Advanced has a **Reasoning** choice: Auto (nothing is sent), None, Low, Medium or
+High. For OpenAI-compatible endpoints it becomes `reasoning_effort` (`"none"` for None). The
+Anthropic adapter leaves the provider's own default alone in this version.
+
+Some reasoning models (OpenAI's GPT-6 family, for one) take the agent's tools on Chat Completions
+only with `reasoning_effort` set to `"none"`, and answer anything else with a 400 that says so.
+When a request gets that answer, it is sent once more with `"none"`, whatever level was chosen, so
+the turn runs without reasoning. Choose **None** for such a model to skip the rejected request on
+every step.
 
 ## Variants
 

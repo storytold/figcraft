@@ -1,7 +1,7 @@
 use figcraft_doc::geom::CornerStyle;
 
 use super::menu::{blend_menu, context_popup, menu_check, menu_item, menu_popup, preview_blend, row, row_context_menu, row_target};
-use super::stroke::stroke_settings;
+use super::stroke::settings_toggle;
 use super::{
     Align2, BlendMode, CornerRadius, Document, FIELD_H, FieldEdit, FigApp, Icon, Id, Lead, ListDrag, MaskType, Node, NodeId, NodeKind, Paint,
     PaintKind, Rect, Sense, StrokeAlign, StyleSlot, Tip, Tokens, Ui, Value, VariableType, common, icons, json, moved_index, pos2, regular,
@@ -50,6 +50,12 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
                 }
             });
         });
+        let shown = common(doc, sel, |n| n.show_mask);
+        row(ui, 32.0, |ui| {
+            if widgets::checkbox_tri(ui, shown, tr("Show mask")) {
+                app.set_props(&ids, json!({"showMask": shown != Some(true)}));
+            }
+        });
     }
     let op_of = |n: &Node| (f64::from(n.opacity) * 100.0).round();
     let op = common(doc, sel, op_of);
@@ -68,7 +74,9 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
     row(ui, 32.0, |ui| {
         let lead = Lead::Icon(Icon::Opacity, tr("Opacity"));
         let e = crate::variable_ui::number_field_mixed(app, ui, &ids, "opacity", Id::unique("ap_op"), lead, op, "%", col);
-        app.field_of(&ids, "opacity", e, op_of, |v| json!((v / 100.0).clamp(0.0, 1.0)));
+        // Each layer's own opacity, not the rounded one the field shows, is what a Mixed edit
+        // starts from.
+        app.field_of(&ids, "opacity", e, |_, n| f64::from(n.opacity) * 100.0, |v| json!((v / 100.0).clamp(0.0, 1.0)));
         if radius_ok {
             let e = crate::variable_ui::number_field_mixed(
                 app,
@@ -83,7 +91,7 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
             );
             // A relative edit starts from the radius shown; a rectangle with differing corners
             // starts from its largest.
-            let radius_of = |n: &Node| shown(n).unwrap_or_else(|| n.corners.radii.iter().copied().fold(0.0, f64::max));
+            let radius_of = |_: &Document, n: &Node| shown(n).unwrap_or_else(|| n.corners.radii.iter().copied().fold(0.0, f64::max));
             app.field_of(&ids, "cornerRadius", e, radius_of, |v| json!(v.max(0.0)));
             let open = ui.data(|d| d.get_temp::<bool>(Id::unique("indep_corners"))).unwrap_or(false);
             // Polygons, stars and boolean groups have no corners of their own: the button opens only
@@ -348,11 +356,9 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     }
     let t = Tokens::get(ui.ctx());
     let ids = sel.to_vec();
-    // Regions selected in vector edit mode: their own fills (#1875); the fill commands edit those too.
-    let region_list = match sel {
-        [id] if fills => figcraft_engine::vectoredit::selected_region_fills(&app.session, *id),
-        _ => None,
-    };
+    // Regions selected in vector edit mode, in one edited layer or several: their own fills
+    // (#1875); the fill commands edit those too.
+    let region_list = if fills { figcraft_engine::vectoredit::selected_regions_fills(&app.session, sel) } else { None };
     // The fill style, a variable bound to the layer's fill and the image crop are the layer's:
     // they stay off a region's rows.
     let region = region_list.is_some();
@@ -455,14 +461,7 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                 "",
                 field_w,
             );
-            app.field_of(&ids, "strokeWeight", e, |n| n.stroke.weight, |v| json!(v.max(0.0)));
-            let adv_id = Id::unique("stroke_adv");
-            let open = ui.data(|d| d.get_temp::<bool>(adv_id)).unwrap_or(false);
-            let advanced = |ui: &mut Ui| {
-                if icons::button(ui, Icon::Dots, 24.0, open, tr("Advanced stroke")).clicked() {
-                    ui.data_mut(|d| d.insert_temp(adv_id, !open));
-                }
-            };
+            app.field_of(&ids, "strokeWeight", e, |_, n| n.stroke.weight, |v| json!(v.max(0.0)));
             if sided {
                 // The two buttons are one group on the row's right edge: 24 each, 4 between them.
                 widgets::tight_end(ui, |ui| {
@@ -483,15 +482,19 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                             }
                         }
                     });
-                    advanced(ui);
+                    // The advanced stroke settings (style, width profile, join, brush) open in
+                    // their own popover off this button.
+                    settings_toggle(app, ui);
                 });
             } else {
-                advanced(ui);
+                settings_toggle(app, ui);
             }
         });
         // Per-side weights, two to a row (like the corner radii) so a bound variable's name fits:
-        // each side binds to a number variable on its own.
-        if let Some(sides) = common(doc, sel, |n| n.stroke.sides).flatten() {
+        // each side binds to a number variable on its own. Only kinds the canvas draws them on show them.
+        if let Some(sides) = common(doc, sel, |n| n.stroke.sides).flatten()
+            && crate::selection_cache::every(doc, sel, |n| n.kind.has_independent_corners())
+        {
             let col = widgets::col_width(ui.available_width());
             let fields = ["T", "R", "B", "L"].into_iter().zip(figcraft_engine::cmd::props::STROKE_SIDES);
             for first in [0, 2] {
@@ -503,9 +506,6 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                     }
                 });
             }
-        }
-        if ui.data(|d| d.get_temp::<bool>(Id::unique("stroke_adv"))).unwrap_or(false) {
-            stroke_settings(app, ui, doc, sel);
         }
     }
 }
@@ -541,10 +541,22 @@ fn paint_row(
         .and_then(|v| v.color());
     // A tracked colour is edited by the diamond's field: the picker would write the static paint,
     // which the animation overrides.
-    let tracked = node.as_ref().is_some_and(|n| animated && n.motion.track(prop).is_some());
+    // The first gradient fill is animated by the Motion inspector's Gradient rows: its swatch
+    // shows the gradient at the playhead, and once any of it is keyed the picker stays closed too.
+    let gradient = node.as_ref().filter(|n| fills && figcraft_doc::anim::motion::first_gradient(&n.fills) == Some(i));
+    let tracked = node.as_ref().is_some_and(|n| animated && n.motion.track(prop).is_some())
+        || gradient.is_some_and(|n| n.motion.tracks.iter().any(|t| t.property.is_gradient()));
+    let shown_gradient = gradient.filter(|_| tracked).and_then(|n| {
+        let mut out = n.clone();
+        figcraft_doc::anim::motion::evaluate_node(n, app.ui.motion.playhead_ms).apply_to(n, &mut out);
+        out.fills.get(i).map(|g| g.kind.clone())
+    });
     // The swatch and the hex field show the evaluated colour, keeping the paint's own opacity,
     // visibility and blend mode.
-    let display = shown.map_or_else(|| p.clone(), |c| Paint { kind: PaintKind::Solid { color: c }, ..p.clone() });
+    let display = match shown_gradient {
+        Some(kind) => Paint { kind, ..p.clone() },
+        None => shown.map_or_else(|| p.clone(), |c| Paint { kind: PaintKind::Solid { color: c }, ..p.clone() }),
+    };
     let resp = row_target(ui, 32.0, highlight, |ui| {
         let w = ui.available_width() - 60.0 - if animated { 32.0 } else { 0.0 };
         let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), &display, w, |child, text_r| {

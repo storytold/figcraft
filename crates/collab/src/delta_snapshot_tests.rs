@@ -314,6 +314,7 @@ fn full_metadata_and_design_review_roundtrip_matches_legacy_json() {
         x: 10.0,
         y: 20.0,
         anchor: None,
+        area: None,
         first: figcraft_doc::Message::new("Alice", "Check contrast", 1_700_000_000),
         resolved: false,
         replies: Vec::new(),
@@ -321,7 +322,7 @@ fn full_metadata_and_design_review_roundtrip_matches_legacy_json() {
     });
     doc.dev_snapshots.insert(page, Arc::new(DevSnapshot { nodes: vec![Arc::new(doc.node(page).unwrap().clone())] }));
     doc.timer = Some(BoardTimer::Paused { left: 120_000 });
-    let vote = Vote { per_person: 3, scope: Default::default(), ended: false, by: "Alice".into() };
+    let vote = Vote { per_person: 3, scope: Default::default(), ended: false, by: "Alice".into(), prompt: "Which first?".into() };
     doc.vote = Some(vote.clone());
     doc.votes.entry("alice".into()).or_default().push(page);
     doc.vote_history.push(VoteRecord { vote, ballots: doc.votes.clone(), names: BTreeMap::new(), ended: 1_700_000_000 });

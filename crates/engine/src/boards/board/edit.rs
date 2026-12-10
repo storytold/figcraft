@@ -83,15 +83,25 @@ pub(super) fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
                 n.fills = vec![Paint::solid(color)];
                 n.strokes = vec![Paint::solid(line_shade(color))];
             }
+            BoardItem::Tape { .. } => {
+                if !super::tape::paint(doc, id, color)? {
+                    continue;
+                }
+            }
             BoardItem::Connector(_) | BoardItem::Ink => doc.get_mut(id)?.strokes = vec![Paint::solid(line_shade(color))],
-            BoardItem::MindNode => {
+            BoardItem::MindNode { .. } => {
                 let Some(text) = text_of(doc, id) else { continue };
                 let n = doc.get_mut(text)?;
                 // Characters coloured one by one follow the layer's colour.
                 crate::cmd::lists::take_character_fills(n);
                 n.fills = vec![Paint::solid(line_shade(color))];
             }
-            BoardItem::Label { .. } | BoardItem::Stamp { .. } | BoardItem::Table | BoardItem::CodeBlock { .. } | BoardItem::Link { .. } => continue,
+            BoardItem::Label { .. }
+            | BoardItem::Stamp { .. }
+            | BoardItem::Sticker { .. }
+            | BoardItem::Table
+            | BoardItem::CodeBlock { .. }
+            | BoardItem::Link { .. } => continue,
         }
         changed.push(id);
     }
@@ -100,7 +110,7 @@ pub(super) fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
         changed.push(cell);
     }
     if changed.is_empty() {
-        return Err(bad(cmd, "select stickies, shapes, connectors, ink, mind map nodes or table cells"));
+        return Err(bad(cmd, "select stickies, shapes, connectors, ink, tape, mind map nodes or table cells"));
     }
     Ok(json!({"ids": changed}))
 }
@@ -131,7 +141,7 @@ impl Restyle {
     /// Restyle board object `id` (`item`); whether anything about it changed.
     fn apply(&self, doc: &mut Document, id: NodeId, item: BoardItem) -> Result<bool> {
         let changed = match item {
-            BoardItem::Shape { shape } => match self.shape.filter(|n| *n != shape) {
+            BoardItem::Shape { shape, .. } => match self.shape.filter(|n| *n != shape) {
                 Some(new) => {
                     reshape(doc, id, new)?;
                     true
@@ -144,7 +154,7 @@ impl Restyle {
         // Text sizes: the text of stickies, shapes, labels and mind nodes (a sticky's note grows taller
         // when its text no longer fits, by its auto layout).
         let sized = match (self.size, &item) {
-            (Some(size), BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode) => {
+            (Some(size), BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Label { .. } | BoardItem::MindNode { .. }) => {
                 resize_text(doc, id, size)
             }
             _ => false,
@@ -174,7 +184,9 @@ impl Restyle {
 /// Shape with text `id` takes outline `new` (its text room too).
 fn reshape(doc: &mut Document, id: NodeId, new: BoardShape) -> Result<()> {
     let n = doc.get_mut(id)?;
-    n.board = Some(BoardItem::Shape { shape: new });
+    if let Some(BoardItem::Shape { shape, .. }) = n.board.as_mut() {
+        *shape = new;
+    }
     n.name = new.label().into();
     let (w, h) = (n.width, n.height);
     if let Some(l) = n.layout.as_mut() {
@@ -223,6 +235,24 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"ids": changed}))
 }
 
+/// `board.fitShape`: shapes with text made shorter than their text grow to fit it again (the
+/// normalize pass fits them, as when they were typed in).
+pub(super) fn fit_shapes(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "board.fitShape";
+    require(s, cmd)?;
+    let ids = req_targets(cmd, s, p)?;
+    let doc = s.doc_mut()?;
+    if let Some(other) = ids.iter().find(|i| !doc.node(**i).is_some_and(|n| matches!(n.board, Some(BoardItem::Shape { .. })))) {
+        return Err(bad(cmd, format!("{other} isn't a shape with text")));
+    }
+    for &id in &ids {
+        if let Some(BoardItem::Shape { fit, .. }) = doc.get_mut(id)?.board.as_mut() {
+            fit.short = false;
+        }
+    }
+    Ok(json!({"ids": ids}))
+}
+
 pub(super) fn set_font_size(td: &mut TextData, size: f64) {
     td.style.font_size = size;
     for r in &mut td.runs {
@@ -258,6 +288,17 @@ pub(crate) fn copied_items(doc: &Document, map: &BTreeMap<NodeId, NodeId>) -> Ve
 /// connector's end there stays where it is drawn, as a point, and a label without its connector
 /// goes.
 pub(crate) fn rejoin(doc: &mut Document, originals: &[(NodeId, BoardItem)], map: &BTreeMap<NodeId, NodeId>, foreign: bool) {
+    // A copy of a mind map layer hidden only by a fold shows; a fold copied with it hides it again.
+    if !foreign {
+        let away = super::hidden_by_fold(doc);
+        for copy in map.iter().filter(|(o, _)| away.contains(o)).map(|(_, c)| *c) {
+            if doc.node(copy).is_some_and(|n| !n.visible)
+                && let Some(n) = doc.node_mut(copy)
+            {
+                n.visible = true;
+            }
+        }
+    }
     for (copy, item) in originals {
         let mut item = item.clone();
         let copied = |n: NodeId| map.contains_key(&n);
@@ -276,7 +317,9 @@ pub(crate) fn rejoin(doc: &mut Document, originals: &[(NodeId, BoardItem)], map:
                 let _ = doc.remove(*copy);
                 continue;
             }
-            BoardItem::Connector(_) | BoardItem::Label { .. } => {}
+            // A folded mind map node's record of layers hidden by hand names the copies of those
+            // layers, which may have been copied apart from it.
+            BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::MindNode { .. } => {}
             _ => continue,
         }
         item.remap(map);

@@ -28,6 +28,7 @@ impl FigApp {
         self.observe_presentation();
         if let Ok(v) = &r {
             self.note_toggle(id, v);
+            self.note_skipped(id, v);
         }
         r
     }
@@ -44,6 +45,15 @@ impl FigApp {
             _ => return,
         };
         self.toast(msg);
+    }
+
+    /// Replace math with result says how many of the selected text layers weren't math and stayed
+    /// as they were.
+    fn note_skipped(&mut self, id: &str, result: &Value) {
+        let n = result.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+        if id == "text.calculate" && n > 0 {
+            self.toast(crate::i18n::trn("{n} text layers aren't math and stayed as they were", n, &[]));
+        }
     }
 
     /// A programmatic command that changed the engine clipboard never wrote the system clipboard:
@@ -67,11 +77,7 @@ impl FigApp {
     pub fn run_user(&mut self, id: &str, params: Value) -> Option<Value> {
         match self.run_command(id, &params) {
             Ok(result) => {
-                import_report::capture(self, id, &params, &result);
-                missing_fonts::check_later(self, id, Some(&result));
-                if result.get("retryWithHigherFigLimits").and_then(Value::as_bool) == Some(true) {
-                    import_report::offer_retry(self, id, params, true);
-                }
+                self.user_ran(id, params, &result);
                 Some(result)
             }
             Err(error) => {
@@ -80,6 +86,23 @@ impl FigApp {
                 }
                 None
             }
+        }
+    }
+
+    /// [`run_user`](Self::run_user) that hands its error back instead of showing it, for a caller
+    /// that has something else to fall back on.
+    pub(crate) fn try_run_user(&mut self, id: &str, params: Value) -> figcraft_engine::Result<Value> {
+        let result = self.run_command(id, &params)?;
+        self.user_ran(id, params, &result);
+        Ok(result)
+    }
+
+    /// What follows a user's command that worked: the import report, missing fonts, a retry offer.
+    fn user_ran(&mut self, id: &str, params: Value, result: &Value) {
+        import_report::capture(self, id, &params, result);
+        missing_fonts::check_later(self, id, Some(result));
+        if result.get("retryWithHigherFigLimits").and_then(Value::as_bool) == Some(true) {
+            import_report::offer_retry(self, id, params, true);
         }
     }
 
@@ -147,6 +170,21 @@ impl FigApp {
         self.session.tool.dev_mode = dev;
     }
 
+    /// The Design panel's Markdown field shown, with the keyboard in it.
+    fn edit_document_source(&mut self) {
+        self.ui.right_tab = RightTab::Design;
+        // Boards hide the Design panel until asked for: the field is in it.
+        self.ui.board_panel |= self.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        // So does a hidden interface, and a narrow window until its button opens the panel.
+        if self.session.ds().is_ok_and(|d| d.view.ui_hidden) {
+            self.run("view.toggleUi", json!({"on": false}));
+        }
+        if self.ui.narrow {
+            self.ui.mobile_panel = Some(MobilePanel::Right);
+        }
+        self.ui.focus_markdown = true;
+    }
+
     /// Act on UI requests queued by commands (dialogs, panels).
     pub fn handle_ui_requests(&mut self) {
         let reqs = std::mem::take(&mut self.session.ui_requests);
@@ -170,6 +208,7 @@ impl FigApp {
                         self.toast(e.to_string());
                     }
                 }
+                "document.editSource" => self.edit_document_source(),
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
                 "panel.designPrototype" => {
                     self.ui.right_tab = if self.ui.right_tab == RightTab::Prototype { RightTab::Design } else { RightTab::Prototype };
@@ -193,7 +232,7 @@ impl FigApp {
                         left.unwrap_or(if reset { PANEL_DEFAULT } else { self.ui.left_width }),
                         right.unwrap_or(if reset { PANEL_DEFAULT } else { self.ui.right_width }),
                     );
-                    self.services.save_prefs(&self.session.prefs);
+                    self.save_prefs();
                 }
                 "focus.region" => self.ui.nav.step(r.data.get("step").and_then(Value::as_i64).unwrap_or(1).clamp(-4, 4) as i32),
                 "panel.layers" => self.ui.left_tab = LeftTab::File,
@@ -203,6 +242,9 @@ impl FigApp {
                     self.ui.versions = Default::default();
                 }
                 "panel.versionHistory" => versions::open(self),
+                "view.versionCompare" => {
+                    self.ui.version_compare = Some(crate::version_compare::CompareView::requested(&r.data));
+                }
                 "view.devCompare" => {
                     self.ui.dev.compare = dev_compare::CompareView::requested(&r.data);
                 }
@@ -219,13 +261,17 @@ impl FigApp {
                 "home.gettingStarted" => {
                     self.ui.home = true;
                     self.ui.home_view.section = home::Section::Recents;
-                    self.services.save_prefs(&self.session.prefs);
+                    self.save_prefs();
                 }
                 "dialog.saveAs" => self.save_as_dialog(),
                 "dialog.colorProfile" => self.ui.color_profile = self.session.doc().ok().map(|d| d.color_profile),
                 "present" => {
                     if let Some(start) = r.data.get("start").and_then(figcraft_engine::params::id_of) {
-                        tabs::open_present(self, start);
+                        if r.data.get("window").and_then(Value::as_bool) == Some(true) {
+                            present::open_window(self, start);
+                        } else {
+                            tabs::open_present(self, start);
+                        }
                     }
                 }
                 "present.options" => {
@@ -245,7 +291,9 @@ impl FigApp {
                     if let Some(h) = r.data.get("hideUi").and_then(|h| h.as_bool()) {
                         v.hide_ui = h;
                     }
-                    if let Some(p) = self.ui.present.as_mut() {
+                    // The presenter on screen and the one in a window of its own both take them.
+                    let window = self.ui.present_window.as_mut().map(|w| &mut w.pres);
+                    for p in self.ui.present.as_mut().into_iter().chain(window) {
                         p.view.device_frame = v.device_frame;
                         p.view.hotspot_hints = v.hotspot_hints;
                         p.view.inspect = v.inspect;
@@ -272,18 +320,40 @@ impl FigApp {
                         self.services.open_url(url);
                     }
                 }
+                // Edit in PhotoCraft wrote the image to `path`; when PhotoCraft can't start, the file is shown
+                // in its folder, since a save from any editor updates the layer.
+                "open.photocraft" => {
+                    if let Some(path) = r.data["path"].as_str().map(std::path::Path::new)
+                        && !self.services.open_in_photocraft(path)
+                    {
+                        self.services.reveal_path(path);
+                        self.toast(crate::i18n::tr(
+                            "PhotoCraft couldn't be started, so the image is shown in its folder: save it from any image editor to update the layer.",
+                        ));
+                    }
+                }
                 "layers.collapseAll" => layers::collapse_all(self),
                 "contextMenu" => self.ui.key_menu = true,
                 "selectArea" => self.start_key_box(),
                 "image.crop" => {
-                    // Crop mode takes the canvas: an open colour picker would edit the same paint.
-                    self.ui.picker = None;
-                    self.ui.crop = r
+                    let target = r
                         .data
                         .get("id")
                         .and_then(figcraft_engine::params::id_of)
                         .zip(r.data.get("index").and_then(Value::as_u64))
                         .map(|(id, i)| (id, i as usize));
+                    if r.data.get("picker").and_then(Value::as_bool) == Some(true) {
+                        // A double-click on the image: its fill opens in the colour picker, which
+                        // shows the Crop paint's handles on the canvas (crop mode would close it).
+                        self.ui.crop = None;
+                        if let Some((id, index)) = target {
+                            self.open_picker(crate::colorpicker::PickerTarget::Paint { fills: true, index, ids: vec![id] }, None);
+                        }
+                    } else {
+                        // Crop mode takes the canvas: an open colour picker would edit the same paint.
+                        self.ui.picker = None;
+                        self.ui.crop = target;
+                    }
                 }
                 "canvas.renameLabel" => {
                     self.ui.rename_label = r.data.get("id").and_then(figcraft_engine::params::id_of).map(|id| layers::Rename { id, start: true });
@@ -317,7 +387,9 @@ impl FigApp {
                 "comment.new" => {
                     let x = r.data.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let y = r.data.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    comments::start_draft(self, x, y);
+                    // A drag with the Comment tool marked out a region.
+                    let area = r.data.get("width").and_then(Value::as_f64).zip(r.data.get("height").and_then(Value::as_f64)).map(|(w, h)| [w, h]);
+                    comments::start_draft_on(self, x, y, area);
                 }
                 "dialog.unsaved" => {
                     // `file.close` refused a file with unsaved changes: ask about it.
@@ -329,7 +401,7 @@ impl FigApp {
                 "dialog.plugins" => self.ui.plugins_window = true,
                 "dialog.pluginSave" => plugins_ui::save_file(self, &r.data),
                 "dialog.cursorChat" => live::open_chat(self),
-                "window.new" | "window.focus" | "window.fullscreen" => self.window_requests.push(r),
+                "window.new" | "window.focus" | "window.fullscreen" | "session.restore" => self.window_requests.push(r),
                 _ => {}
             }
         }
@@ -346,9 +418,11 @@ impl FigApp {
         // The agents link follows the launcher's switch and the agent settings without a restart.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(agents) = self.agents.as_mut() {
-            agents.sync(&self.session.prefs.agents, &craft_ui::runtime::windows::WindowHost::of(ctx));
+            let consent = figcraft_engine::agents_consent(self.session.prefs.connect_agents);
+            agents.sync(&self.session.prefs.agents, consent, &self.session.prefs.agent_servers, &craft_ui::runtime::windows::WindowHost::of(ctx));
         }
         crate::control::background(self, ctx);
+        self.restore.main_was = self.session.ds().ok().map(|d| d.uid);
         // What happened in a live session (the network woke us for it).
         if self.session.live_poll() {
             if let Some(m) = self.session.message.take() {
@@ -366,6 +440,7 @@ impl FigApp {
         self.autosave_tick(ctx, now);
         self.auto_save_tick(ctx, now);
         updates_ui::tick(self, ctx);
+        crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
         self.logic_ticked = true;
     }

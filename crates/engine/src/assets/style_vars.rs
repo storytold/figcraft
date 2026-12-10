@@ -111,7 +111,7 @@ pub fn from_layer(n: &Node, field: &str, kind: &StyleKind) -> BTreeMap<String, V
 }
 
 /// `st`'s value with its bound fields resolved in `modes`.
-fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
+pub(crate) fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
     let mut kind = st.kind.clone();
     // `bound` is a BTreeMap, so `fontStyle` applies before `fontWeight` and a weight wins when a file carries both
     // (pinned by `font_weight_wins_over_font_style_when_a_file_carries_both`).
@@ -132,7 +132,7 @@ fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
     kind
 }
 
-fn set_text_field(style: &mut TextStyle, key: &str, val: &VariableValue) {
+pub(crate) fn set_text_field(style: &mut TextStyle, key: &str, val: &VariableValue) {
     match (key, val) {
         ("fontSize", VariableValue::Number(x)) if x.is_finite() => style.font_size = x.clamp(1.0, 5000.0),
         ("lineHeight", VariableValue::Number(x)) if x.is_finite() => style.line_height = LineHeight::Pixels(x.clamp(0.0, 100_000.0)),
@@ -206,6 +206,14 @@ pub fn follow_variables(doc: &mut Document, shown: &Document) {
     refresh_in(doc, None, Some(shown), None);
 }
 
+/// Whether layer `n` uses one of `styles`, itself, in a run of its text or in a vector region.
+pub(crate) fn uses_any(n: &Node, styles: &BTreeSet<&str>) -> bool {
+    let r = &n.styles;
+    [&r.fill, &r.stroke, &r.effect, &r.grid, &r.text].into_iter().flatten().any(|s| styles.contains(s.as_str()))
+        || matches!(&n.kind, NodeKind::Text(t) if t.spans().iter().any(|(_, _, s)| s.style_id.as_deref().is_some_and(|i| styles.contains(i))))
+        || n.linked_regions().any(|(_, r)| r.fill_style.as_deref().is_some_and(|s| styles.contains(s)))
+}
+
 /// [`refresh`], what an edit since `before` changed left as edited, and text chars following
 /// their styles from how they showed them in `shown` (their stored values when `None`).
 fn refresh_in(doc: &mut Document, before: Option<&Document>, shown: Option<&Document>, only: Option<&BTreeSet<NodeId>>) {
@@ -213,11 +221,7 @@ fn refresh_in(doc: &mut Document, before: Option<&Document>, shown: Option<&Docu
     if bound.is_empty() {
         return;
     }
-    let uses = |n: &Node| {
-        let r = &n.styles;
-        [&r.fill, &r.stroke, &r.effect, &r.grid, &r.text].into_iter().flatten().any(|s| bound.contains(s.as_str()))
-            || matches!(&n.kind, NodeKind::Text(t) if t.spans().iter().any(|(_, _, s)| s.style_id.as_deref().is_some_and(|i| bound.contains(i))))
-    };
+    let uses = |n: &Node| uses_any(n, &bound);
     let ids: Vec<NodeId> = match only {
         Some(ids) => ids.iter().copied().filter(|i| doc.node(*i).is_some_and(uses)).collect(),
         None => doc.nodes().filter(|n| uses(n)).map(|n| n.id).collect(),
@@ -263,10 +267,15 @@ fn refresh_in(doc: &mut Document, before: Option<&Document>, shown: Option<&Docu
                 }
             }
         }
+        // Vector regions linked to such a style too, unless the edit changed the network.
+        let regions = n.linked_regions().any(|(_, r)| r.fill_style.is_some()) && was.is_none_or(|w| w.kind == n.kind);
         if next != *n
             && let Ok(slot) = doc.get_mut(id)
         {
             *slot = next;
+        }
+        if regions {
+            crate::cmd::styles::follow_region_styles(doc, id, None);
         }
     }
 }

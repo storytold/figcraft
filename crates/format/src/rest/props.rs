@@ -209,6 +209,7 @@ fn image(cx: &mut Ctx, p: &Value) -> ImagePaint {
         scale: num(p, "scalingFactor").filter(|s| *s > 0.0).map_or(1.0, |s| s.min(1e3)),
         rotation: (num(p, "rotation").unwrap_or(0.0).clamp(-1e6, 1e6) / 90.0).round().rem_euclid(4.0) as i32,
         crop,
+        tile_transform: figcraft_doc::color::IDENTITY6,
         filters: ImageFilters {
             exposure: filter("exposure"),
             contrast: filter("contrast"),
@@ -220,6 +221,7 @@ fn image(cx: &mut Ctx, p: &Value) -> ImagePaint {
             highlights: filter("highlights"),
             shadows: filter("shadows"),
         },
+        video: Default::default(),
     }
 }
 
@@ -592,8 +594,9 @@ pub(super) fn child_layout(v: &Value, own: Option<LayoutMode>, parent_mode: Opti
     let mut cl = ChildLayout::default();
     let horizontal_main = |m: LayoutMode| m != LayoutMode::Vertical;
     // Legacy fields first, the explicit per-axis sizing wins.
-    // A text's resize mode is its sizing: auto width hugs both axes, auto height its height.
-    if text(v, "type") == Some("TEXT") && v.get("style").and_then(|s| text(s, "textTruncation")) != Some("ENDING") {
+    // A text's resize mode is its sizing: auto width hugs both axes, auto height its height (with
+    // truncation on too, up to its line limit).
+    if text(v, "type") == Some("TEXT") {
         match v.get("style").and_then(|s| text(s, "textAutoResize")) {
             Some("WIDTH_AND_HEIGHT") => (cl.sizing_h, cl.sizing_v) = (Sizing::Hug, Sizing::Hug),
             Some("HEIGHT") => cl.sizing_v = Sizing::Hug,

@@ -10,7 +10,8 @@
 //! - no TCP control server (browsers can't listen on sockets);
 //! - no native file dialogs yet: the session starts with one new document;
 //! - links open in a new browser tab;
-//! - of the preferences, the page keeps only your name across reloads (`kept.rs`);
+//! - of the preferences, the page keeps only your name and your own keyboard shortcuts across
+//!   reloads (`kept.rs`);
 //! - an internal error (a panic) can't be caught, so it stops the page: the files with unsaved
 //!   changes are kept in the page's storage and open again on the next reload (`recovery.rs`);
 //! - fonts: the built-in ones, and on request (the font menu's "Use fonts installed on this
@@ -39,6 +40,7 @@
 //!
 //! URL fragment: `#join=<invite link or join code>` joins that live session once the page has
 //! loaded, so a bookmark opens a shared file. `join` takes the rest of the fragment: put it last.
+//! `#join=<link>&node=<layer id>` opens the file on that layer (its page, selected and zoomed to).
 //! The link carries the session's secret; a fragment is never sent to the web host, but the address
 //! bar and the browser history keep it, so the URL is as private as the link itself.
 //! `#present=<file>&start=<frame>` (`file` a path or URL on the page's own site, escaped) only
@@ -64,6 +66,10 @@ mod kept;
 mod local_fonts;
 #[cfg(target_arch = "wasm32")]
 mod pasted;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pen;
+#[cfg(test)]
+mod pen_tests;
 #[cfg(test)]
 mod present_entry_tests;
 #[cfg(any(target_arch = "wasm32", test))]

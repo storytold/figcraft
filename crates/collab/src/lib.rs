@@ -21,6 +21,7 @@
 //!   connections and an undo checker (tests).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod address;
 pub mod change;
 pub mod client;
 pub mod code;
@@ -45,11 +46,11 @@ pub use diff::{Diff, diff};
 pub use figcraft_doc::{Document, NodeId};
 pub use history::{BatchKind, Notice};
 pub use message::{
-    Accepted, Access, BranchEvent, BranchReq, BranchStatus, CatchUp, ClientMsg, EditingText, Hello, Peer, Presence, Processed, Resume, ServerMsg,
-    SharedBranch, Signal,
+    Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, EditingText, Hello, Peer,
+    Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal,
 };
 pub use replica::{Applied, Mode, Replica};
-pub use server::{COMMENT_ONLY, Journal, Outgoing, Server, SessionState, VIEW_ONLY};
+pub use server::{BranchHistory, COMMENT_ONLY, Journal, Outgoing, Server, SessionState, VIEW_ONLY};
 
 /// Compare secrets (tokens, keys, their hashes) without stopping at the first difference.
 pub fn same_secret(a: &str, b: &str) -> bool {
@@ -136,6 +137,8 @@ impl Recompute for NoRecompute {
 mod board_sync_tests;
 #[cfg(test)]
 mod branch_tests;
+#[cfg(test)]
+mod branch_version_tests;
 #[cfg(test)]
 mod client_tests;
 #[cfg(test)]

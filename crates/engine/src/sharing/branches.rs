@@ -339,7 +339,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Open branch `id` of the file in the tab with uid `main` in a tab, or switch to its tab.
-fn open_tab(s: &mut Session, main: u64, id: &str) -> Result<usize> {
+pub(crate) fn open_tab(s: &mut Session, main: u64, id: &str) -> Result<usize> {
     if let Some(i) = tab_of(s, main, id) {
         s.active = i;
         return Ok(i);
@@ -598,7 +598,7 @@ fn entry_label(plan: &Plan, entry: &Entry, value: Option<&Value>) -> Option<(&'s
             let name = plan.base().document().node(*page).map(|n| n.name.clone()).unwrap_or_else(|| format!("page {}", page.0));
             return Some(("timeline", figcraft_format::clip(&name, 60)));
         }
-        Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) => return None,
+        Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::PluginData(..) => return None,
     };
     let base = plan.base().value(&Target::Entry(entry.clone())).ok().flatten();
     let named = value.or(base.as_ref().map(|j| &j.0)).and_then(|v| v.get("name").or_else(|| v.get("text"))).and_then(Value::as_str);

@@ -8,7 +8,7 @@ use figcraft_engine::cmd::file::FileSnapshot;
 impl FigApp {
     pub fn save_as_dialog(&mut self) {
         if self.services.downloads() {
-            self.save_download(None);
+            let _ = self.save_download(None);
             return;
         }
         let Ok(name) = self.session.doc().map(|d| d.name.clone()) else { return };
@@ -43,17 +43,60 @@ impl FigApp {
     /// Save by handing the file over as a download. `keep`: the name a Save of a host-opened
     /// document keeps; `None` is a Save As, under the document's own name. A host that confirms
     /// what it stores leaves the file unsaved until it answers ([`Delivery::Pending`]).
-    fn save_download(&mut self, keep: Option<&str>) {
-        let Some(r) = self.run("file.saveAs", json!({"data": true})) else { return };
+    ///
+    /// The result is the save's own (`file.saveAs`'s, without the file's `data`) under the name it
+    /// was handed over as, with `saved` and, while the host has yet to confirm it, `pending`. The
+    /// error says why nothing was handed over; it was shown as the user's Save shows it.
+    pub(crate) fn save_download(&mut self, keep: Option<&str>) -> Result<Value, String> {
+        let mut r = match self.session.execute("file.saveAs", &json!({"data": true})) {
+            Ok(r) => r,
+            Err(e) => {
+                self.failed("file.saveAs", &e);
+                return Err(e.to_string());
+            }
+        };
         let name = keep.unwrap_or_else(|| r["name"].as_str().unwrap_or_default()).to_string();
-        match self.deliver_document(&name, &r) {
+        let delivery = self.deliver_document(&name, &r);
+        if let Some(out) = r.as_object_mut() {
+            out.remove("data");
+            out.insert("name".into(), json!(name));
+            out.insert("saved".into(), json!(delivery == Delivery::Saved));
+        }
+        match delivery {
             Delivery::Saved => {
                 self.run("file.markSaved", json!({}));
                 dialogs::file_saved(self, &r);
             }
-            Delivery::Pending => self.toast(i18n::trf("Saving {name}…", &[("name", &name)])),
-            Delivery::Refused => {}
+            Delivery::Pending => {
+                self.toast(i18n::trf("Saving {name}…", &[("name", &name)]));
+                r["pending"] = json!(true);
+            }
+            Delivery::Refused => return Err(format!("{name} wasn't saved: it couldn't be handed over")),
         }
+        Ok(r)
+    }
+
+    /// The name a Save of the file in front hands it to the host under, instead of writing a file:
+    /// the host opened a document file as that file ([`Services::host_file`]) and the file in
+    /// front has no native path of its own to save to (as for [`save`](Self::save)). Another tab,
+    /// a new file or one opened since, never goes out under the host's file.
+    pub(crate) fn host_save_name(&self) -> Option<String> {
+        if self.has_native_path() {
+            return None;
+        }
+        let uid = self.session.docs.get(figcraft_engine::branches::file_tab(&self.session))?.uid;
+        self.services.host_file(uid).filter(|n| is_document_file(n))
+    }
+
+    /// The file in front (a branch tab: its main file) has a path a Save writes to. A path ending
+    /// in .fig is never saved over silently: a .fig destination is an export copy.
+    fn has_native_path(&self) -> bool {
+        let tab = figcraft_engine::branches::file_tab(&self.session);
+        self.session
+            .docs
+            .get(tab)
+            .and_then(|d| d.path.as_deref())
+            .is_some_and(|path| !Path::new(path).extension().and_then(OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("fig")))
     }
 
     /// [`download`](Self::download) for the document's own file (`file.saveAs {data: true}`'s
@@ -76,8 +119,9 @@ impl FigApp {
     /// ([`Delivery::Pending`]): the document is saved as of then, and edits made since stay
     /// unsaved. Nothing changes for a tab closed, saved or reverted meanwhile.
     pub fn document_stored(&mut self, name: &str, file: FileSnapshot) {
+        let result = file.with_font_warning(json!({"name": name}));
         if file.delivered(&mut self.session) {
-            self.toast(i18n::trf("Saved {name}", &[("name", &name)]));
+            dialogs::file_saved(self, &result);
         }
     }
 
@@ -97,23 +141,26 @@ impl FigApp {
         self.save();
     }
 
+    /// Says a save is done, and that the file's font record may be incomplete when the save warns so.
+    pub(crate) fn toast_saved(&mut self, result: &Value) {
+        if result["warnings"].as_array().is_some_and(|w| !w.is_empty()) {
+            self.toast(i18n::tr(
+                "Saved. Some fonts may be missing from the file's font record: text is bound to font variables in too many mode combinations.",
+            ));
+        } else {
+            self.toast(i18n::tr("Saved"));
+        }
+    }
+
     pub fn save(&mut self) {
         // A branch tab saves its main file.
-        let tab = figcraft_engine::branches::file_tab(&self.session);
-        // A path ending in .fig is never saved over silently: a .fig destination is an export copy.
-        let native_path = self
-            .session
-            .docs
-            .get(tab)
-            .and_then(|d| d.path.as_deref())
-            .is_some_and(|path| !Path::new(path).extension().and_then(OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("fig")));
-        if native_path {
-            if self.run("file.save", json!({})).is_some() {
-                self.toast(i18n::tr("Saved"));
+        if self.has_native_path() {
+            if let Some(r) = self.run("file.save", json!({})) {
+                self.toast_saved(&r);
             }
-        } else if let Some(name) = self.services.host_file().filter(|n| is_document_file(n)) {
+        } else if let Some(name) = self.host_save_name() {
             // A host-opened document is saved as the file the host gave: the host updates that file.
-            self.save_download(Some(&name));
+            let _ = self.save_download(Some(&name));
         } else {
             self.save_as_dialog();
         }
@@ -130,9 +177,9 @@ impl FigApp {
 
     pub fn import_dialog(&mut self, place: bool) {
         let exts: &[&str] = if place {
-            &["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif"]
+            &["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif"]
         } else {
-            &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "figcraft", "fig", "jam", "sketch", "xd"]
+            &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "figcraft", "fig", "jam", "sketch", "xd"]
         };
         // Camera raw files place as the image they develop to; videos as a layer with a video fill.
         let exts: Vec<&str> =
@@ -276,6 +323,12 @@ impl FigApp {
             repaint_in(ctx, self.ui.next_autosave - now);
             return;
         }
+        // A vector edit click whose point may not stay (a double-click's first): checkpoint once
+        // it is settled, a moment later.
+        if self.ui.next_autosave > 0.0 && self.session.click_pending() {
+            repaint_in(ctx, 0.1);
+            return;
+        }
         if self.ui.next_autosave > 0.0 {
             let active = self.session.active;
             for i in 0..self.session.docs.len() {
@@ -350,16 +403,28 @@ impl FigApp {
             return None;
         }
         let mut failed = None;
+        // A written file whose font record may be incomplete says so, as a Save does (#1025).
+        let mut incomplete = None;
         let done: Vec<_> = self.ui.auto_saving.extract_if(.., |(_, h)| h.is_finished()).collect();
         for (_, h) in done {
             let saved = match h.join() {
-                Ok((snapshot, Ok(bytes))) => snapshot.save(&mut self.session, &bytes).map(|_| ()).map_err(|e| e.to_string()),
+                Ok((snapshot, Ok(bytes))) => {
+                    let result = snapshot.with_font_warning(json!({}));
+                    let saved = snapshot.save(&mut self.session, &bytes).map_err(|e| e.to_string());
+                    if saved == Ok(true) && result.get("warnings").is_some() {
+                        incomplete = Some(result);
+                    }
+                    saved.map(|_| ())
+                }
                 Ok((_, Err(e))) => Err(e.to_string()),
                 Err(_) => Err("the file couldn't be encoded".to_string()),
             };
             if let Err(e) = saved {
                 failed.get_or_insert(e);
             }
+        }
+        if let Some(result) = incomplete {
+            self.toast_saved(&result);
         }
         failed
     }

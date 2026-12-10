@@ -30,8 +30,21 @@ pub enum Trigger {
     AfterDelay {
         ms: u32,
     },
+    /// A key or controller button goes down; with a hold time (the interaction's `delay_ms`),
+    /// once it has been held that long instead (letting go sooner cancels it).
     KeyPress {
         key: String,
+    },
+    /// A key or controller button comes back up; with a hold time (the interaction's
+    /// `delay_ms`), only when it was held at least that long.
+    KeyRelease {
+        key: String,
+    },
+    /// The layer's video came to its end (each time round when it loops).
+    AfterVideoEnds,
+    /// The layer's video reached `secs` seconds in (each time round when it loops).
+    VideoTime {
+        secs: f64,
     },
 }
 
@@ -50,6 +63,18 @@ impl Trigger {
             // A controller button names itself ("Gamepad A").
             Trigger::KeyPress { key } if is_gamepad_button(key) => key.clone(),
             Trigger::KeyPress { key } => format!("Key/Gamepad {key}"),
+            Trigger::KeyRelease { key } if is_gamepad_button(key) => format!("{key} release"),
+            Trigger::KeyRelease { key } => format!("Key/Gamepad release {key}"),
+            Trigger::AfterVideoEnds => "After video ends".into(),
+            Trigger::VideoTime { secs } => format!("Video reaches {secs}s"),
+        }
+    }
+
+    /// The key (a combination, or a controller button) of a key/gamepad press or release trigger.
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Trigger::KeyPress { key } | Trigger::KeyRelease { key } => Some(key),
+            _ => None,
         }
     }
 
@@ -58,10 +83,22 @@ impl Trigger {
     /// button is a key named from [`GAMEPAD_BUTTONS`], pressed without modifiers.
     pub fn fires_on_key(&self, key: &str, mods: KeyMods) -> bool {
         let Trigger::KeyPress { key: want } = self else { return false };
-        let (m, k) = KeyMods::split(want);
-        // The window uses Right while saved prototypes use ArrowRight; normalize both sides.
-        m == mods && (k.eq_ignore_ascii_case(key) || key_alias(k).is_some_and(|alias| key_alias(key) == Some(alias)))
+        key_matches(want, key, mods)
     }
+
+    /// A key release trigger fires when the key named `key`, pressed with exactly the modifiers
+    /// `mods` (those held as it went down), comes back up: as [`fires_on_key`](Self::fires_on_key).
+    pub fn fires_on_key_release(&self, key: &str, mods: KeyMods) -> bool {
+        let Trigger::KeyRelease { key: want } = self else { return false };
+        key_matches(want, key, mods)
+    }
+}
+
+/// Whether a trigger's key `want` (a combination such as `Shift+K`) is `key` pressed with `mods`.
+fn key_matches(want: &str, key: &str, mods: KeyMods) -> bool {
+    let (m, k) = KeyMods::split(want);
+    // The window uses Right while saved prototypes use ArrowRight; normalize both sides.
+    m == mods && (k.eq_ignore_ascii_case(key) || key_alias(k).is_some_and(|alias| key_alias(key) == Some(alias)))
 }
 
 /// The modifier keys of a key combination.
@@ -166,7 +203,7 @@ pub fn is_gamepad_button(key: &str) -> bool {
 /// Whether any layer of `doc` has a key/gamepad trigger on a controller button (the player then
 /// polls controllers).
 pub fn uses_gamepad(doc: &crate::Document) -> bool {
-    doc.nodes().any(|n| n.interactions.iter().any(|it| matches!(&it.trigger, Trigger::KeyPress { key } if is_gamepad_button(key))))
+    doc.nodes().any(|n| n.interactions.iter().any(|it| it.trigger.key().is_some_and(is_gamepad_button)))
 }
 
 /// Alternative spellings people type for keys, as the keys' names.
@@ -639,6 +676,69 @@ pub enum Action {
     Conditional {
         blocks: Vec<ConditionalBlock>,
     },
+    /// Play, pause, mute or skip the video of layer `dest` (FigCraft plays no sound: mute is
+    /// state only). `secs`: how far a skip goes, or where Skip to goes.
+    Video {
+        dest: NodeId,
+        op: VideoOp,
+        #[serde(default, skip_serializing_if = "is_zero_secs")]
+        secs: f64,
+    },
+}
+
+/// What a video action does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoOp {
+    PlayPause,
+    Play,
+    Pause,
+    MuteUnmute,
+    Mute,
+    Unmute,
+    SkipForward,
+    SkipBackward,
+    SkipTo,
+}
+
+impl VideoOp {
+    pub const ALL: [VideoOp; 9] = [
+        VideoOp::PlayPause,
+        VideoOp::Play,
+        VideoOp::Pause,
+        VideoOp::MuteUnmute,
+        VideoOp::Mute,
+        VideoOp::Unmute,
+        VideoOp::SkipForward,
+        VideoOp::SkipBackward,
+        VideoOp::SkipTo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoOp::PlayPause => "Play/pause video",
+            VideoOp::Play => "Play video",
+            VideoOp::Pause => "Pause video",
+            VideoOp::MuteUnmute => "Mute/unmute video",
+            VideoOp::Mute => "Mute video",
+            VideoOp::Unmute => "Unmute video",
+            VideoOp::SkipForward => "Skip video forward",
+            VideoOp::SkipBackward => "Skip video backward",
+            VideoOp::SkipTo => "Skip video to time",
+        }
+    }
+
+    /// The op takes a number of seconds.
+    pub fn takes_secs(self) -> bool {
+        matches!(self, VideoOp::SkipForward | VideoOp::SkipBackward | VideoOp::SkipTo)
+    }
+}
+
+/// Most seconds a video trigger or action names (a day).
+pub const MAX_VIDEO_SECS: f64 = 86_400.0;
+
+fn is_zero_secs(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// One branch of a conditional action.
@@ -744,6 +844,7 @@ impl Action {
             Action::SetVariable { .. } => "Set variable",
             Action::SetVariableMode { .. } => "Set variable mode",
             Action::Conditional { .. } => "Conditional",
+            Action::Video { op, .. } => op.label(),
         }
     }
 
@@ -768,7 +869,8 @@ impl Action {
             | Action::ScrollTo { dest, .. }
             | Action::OpenOverlay { dest, .. }
             | Action::SwapOverlay { dest }
-            | Action::ChangeTo { dest } => Some(*dest),
+            | Action::ChangeTo { dest }
+            | Action::Video { dest, .. } => Some(*dest),
             _ => None,
         }
     }
@@ -785,7 +887,8 @@ pub struct Interaction {
     pub duration_ms: u32,
     #[serde(default)]
     pub easing: Easing,
-    /// Mouse enter, leave, down and up: how long after the gesture the actions run (ms).
+    /// Mouse enter, leave, down and up: how long after the gesture the actions run (ms). Key/gamepad
+    /// press and release: how long the key must be held (ms), see [`Interaction::hold_secs`].
     #[serde(default, alias = "delayMs", skip_serializing_if = "is_zero")]
     pub delay_ms: u32,
 }
@@ -796,6 +899,16 @@ impl Interaction {
     pub fn delay_secs(&self) -> f64 {
         match self.trigger {
             Trigger::MouseEnter | Trigger::MouseLeave | Trigger::MouseDown | Trigger::MouseUp => f64::from(self.delay_ms.min(MAX_DELAY_MS)) / 1000.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Seconds a key or controller button must be held: a key/gamepad press fires once it has
+    /// been held that long (none: as it goes down), a release only after a hold at least that long
+    /// (none: whenever it comes up). Other triggers have none.
+    pub fn hold_secs(&self) -> f64 {
+        match self.trigger {
+            Trigger::KeyPress { .. } | Trigger::KeyRelease { .. } => f64::from(self.delay_ms.min(MAX_DELAY_MS)) / 1000.0,
             _ => 0.0,
         }
     }

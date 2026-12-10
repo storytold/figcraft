@@ -263,3 +263,102 @@ fn a_wide_line_ending_on_the_outline_does_not_show_past_it() {
     assert!(!painted(&area, -10.0, 50.0), "past the outline");
     assert!(painted(&area, 20.0, 60.0), "the branch, 40 wide");
 }
+
+/// Rectangles `at` (x, y, width, height), each its own region, as flatten leaves them.
+fn regions(at: &[(f64, f64, f64, f64)]) -> VectorNetwork {
+    apart(rectangles(at))
+}
+
+/// `net` with each loop of its one region a region of its own.
+fn apart(mut net: VectorNetwork) -> VectorNetwork {
+    let loops = std::mem::take(&mut net.regions[0].loops);
+    net.regions = loops.into_iter().map(|lp| Region { loops: vec![lp], ..Default::default() }).collect();
+    net
+}
+
+#[test]
+fn regions_over_one_another_at_a_corner_stroke_their_shared_outline() {
+    // Each square's corner is under the other's: no edge has its middle there, however small the
+    // overlap is beside the squares. (Size, overlap, weight.)
+    for (size, by, weight) in [(100.0, 10.0, 4.0), (1e6, 0.5, 0.1)] {
+        let net = regions(&[(0.0, 0.0, size, size), (size - by, size - by, size, size)]);
+        let props = StrokeProps { weight, align: StrokeAlign::Inside, ..Default::default() };
+        let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+        // Beside the buried edge, further than the weight from where the edges cross.
+        let (near, along) = (weight / 5.0, (by - weight) / 2.0);
+        assert!(!painted(&area, size - near, size - along) && !painted(&area, size - along, size - near), "{size}: an edge under the other square");
+        assert!(painted(&area, size - near, size / 2.0) && painted(&area, size / 2.0, size - near), "{size}: the outline");
+    }
+}
+
+#[test]
+fn regions_apart_with_curves_stroke_each_outline_on_its_own() {
+    let mut path = figcraft_geom::kurbo::Circle::new((0.0, 0.0), 50.0).to_path(0.1);
+    path.extend(figcraft_geom::kurbo::Circle::new((200.0, 0.0), 50.0).to_path(0.1));
+    let net = apart(VectorNetwork::from_path(&path));
+    let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, ..Default::default() };
+    assert!(crate::loose::outline(&net, &props, StrokeAlign::Inside).is_none());
+}
+
+#[test]
+fn regions_over_one_another_keep_a_corners_own_join() {
+    use figcraft_doc::StrokeJoin;
+    let mut net = regions(&[(0.0, 0.0, 100.0, 100.0), (0.0, 30.0, 100.0, 100.0)]);
+    net.vertices[0].join = Some(StrokeJoin::Round);
+    let props = StrokeProps { weight: 10.0, align: StrokeAlign::Outside, join: StrokeJoin::Miter, ..Default::default() };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(painted(&area, -5.0, -5.0) && !painted(&area, -8.0, -8.0), "the corner's round join");
+    assert!(painted(&area, 108.0, -8.0), "the layer's mitre at a corner without a join of its own");
+}
+
+#[test]
+fn a_corner_regions_share_keeps_the_join_one_of_them_gives_it() {
+    use figcraft_doc::StrokeJoin;
+    // The second square's first point is the first's, without a join of its own.
+    let mut net = regions(&[(0.0, 0.0, 100.0, 100.0), (0.0, 0.0, 50.0, 150.0)]);
+    net.vertices[0].join = Some(StrokeJoin::Round);
+    let props = StrokeProps { weight: 10.0, align: StrokeAlign::Outside, join: StrokeJoin::Miter, ..Default::default() };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(painted(&area, -5.0, -5.0) && !painted(&area, -8.0, -8.0), "the shared corner's round join");
+}
+
+#[test]
+fn a_join_of_a_point_under_the_fill_stays_off_a_corner_close_by() {
+    use figcraft_doc::StrokeJoin;
+    // Far out, the second square's corner is half a unit inside the first's.
+    let at = 1e9;
+    let mut net = regions(&[(at, at, 100.0, 100.0), (at + 0.5, at + 0.5, 100.0, 100.0)]);
+    net.vertices[4].join = Some(StrokeJoin::Round);
+    let props = StrokeProps { weight: 10.0, align: StrokeAlign::Outside, join: StrokeJoin::Miter, ..Default::default() };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(painted(&area, at - 8.0, at - 8.0), "the first square's corner keeps the layer's mitre");
+}
+
+#[test]
+fn regions_apart_by_the_thousand_are_not_unioned() {
+    // Squares apart, each its own region: no two boxes meet, so no union of the whole fill.
+    let squares: Vec<(f64, f64, f64, f64)> = (0..4000).map(|i| (f64::from(i % 64) * 20.0, f64::from(i / 64) * 20.0, 10.0, 10.0)).collect();
+    let net = regions(&squares);
+    let boxes = |net: &VectorNetwork| (0..net.regions.len()).map(|r| net.region_path(r).map(|p| (p, false))).collect::<Vec<_>>();
+    assert!(!crate::loose::boxes_meet(&boxes(&net)));
+    let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, ..Default::default() };
+    assert!(crate::loose::outline(&net, &props, StrokeAlign::Inside).is_none());
+    // One more square over the last: two boxes meet.
+    let mut over = squares.clone();
+    over.push((625.0, 1245.0, 10.0, 10.0));
+    assert!(crate::loose::boxes_meet(&boxes(&regions(&over))));
+}
+
+#[test]
+fn boxes_in_a_column_by_the_thousand_are_apart_until_one_meets_another() {
+    let boxes = |at: &[(f64, f64, f64, f64)]| -> Vec<_> {
+        at.iter().map(|&(x, y, w, h)| Some((figcraft_geom::kurbo::Rect::new(x, y, x + w, y + h).to_path(0.1), false))).collect()
+    };
+    // Each box shares the sweep with every other: a sweep that looks at all of them is too slow.
+    let mut column: Vec<(f64, f64, f64, f64)> = (0..100_000).map(|i| (0.0, f64::from(i) * 20.0, 10.0, 10.0)).collect();
+    assert!(!crate::loose::boxes_meet(&boxes(&column)));
+    // One further right reaching a box in the middle, and one only touching another.
+    column.push((5.0, 1_000_005.0, 10.0, 10.0));
+    assert!(crate::loose::boxes_meet(&boxes(&column)));
+    assert!(crate::loose::boxes_meet(&boxes(&[(0.0, 0.0, 10.0, 10.0), (0.0, 50.0, 10.0, 10.0), (10.0, 30.0, 10.0, 10.0), (-20.0, 60.0, 20.0, 5.0)])));
+}

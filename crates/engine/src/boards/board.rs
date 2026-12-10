@@ -25,23 +25,53 @@ mod code;
 mod connectors;
 mod derived;
 mod edit;
+mod emote;
 mod ink;
+mod ink_shape;
 mod items;
 mod link;
 mod mindmap;
 mod pens;
 mod reshape;
+mod sticker;
+mod tape;
 mod tools;
 
-pub use code::{is_code_text, is_one_code_block};
+pub use code::is_code_text;
+pub(crate) use code::{make_code_block, settle_code};
 pub(crate) use connectors::end_handle_at;
 pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
-pub use derived::route;
-pub(crate) use derived::{settle_routes, settle_stamps, settle_text, stamp_target};
+pub use derived::{cuts_text, route};
+pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settle_text, shape_widths};
+pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
+pub(crate) use emote::{record as record_emote, session_emote_cmd};
+pub(crate) use figcraft_doc::stamp_target;
+pub(crate) use ink_shape::{InkHold, preview_points};
 pub use link::web_address;
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
+pub use sticker::specs as sticker_specs;
+pub use tape::{TAPE_OPACITY, specs as tape_specs};
+
+/// Whether the selection `sel` is one code block (only its width is kept) or one strip of washi
+/// tape (only its length changes, along its own axis): its box has only its left and right edges
+/// to drag, the middles of a strip's torn ends.
+pub fn width_only(doc: &Document, sel: &[NodeId]) -> bool {
+    matches!(sel, [id] if doc.node(*id).is_some_and(|n| matches!(n.board, Some(BoardItem::CodeBlock { .. } | BoardItem::Tape { .. }))))
+}
+
+/// A board read from another app's file: what the normalize pass keeps on code blocks (plain code
+/// coloured by its language, and its line numbers) is worked out for every block, and every mind
+/// map is laid out with its branches routed, as none was edited here yet.
+pub(crate) fn settle_imported(doc: &mut Document) {
+    let blocks: BTreeSet<NodeId> = doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::CodeBlock { .. }))).map(|n| n.id).collect();
+    if !blocks.is_empty() {
+        code::settle_code(doc, &blocks);
+    }
+    let nodes: BTreeSet<NodeId> = doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).map(|n| n.id).collect();
+    mindmap::settle_imported_maps(doc, &nodes);
+}
 
 /// The topmost sticky or shape at `p` on `page`, other than `except`, sections and frames looked
 /// into: what a "+" handle dragged onto it joins (#1919).
@@ -74,15 +104,18 @@ pub fn sticky_or_shape_at(doc: &Document, page: NodeId, p: Point, except: Option
 }
 pub use edit::label_of;
 pub(crate) use edit::{copied_items, copy_map, rejoin};
-use edit::{label_cmd, set_color, set_style};
-pub(crate) use items::add_text;
+use edit::{fit_shapes, label_cmd, set_color, set_style};
 pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
-pub(crate) use mindmap::settle_mind_maps;
-pub use mindmap::{MindSides, OutlineRow, OutlineStep, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step};
+pub(crate) use items::{add_text, soft_shadow};
+pub use mindmap::{
+    MIND_IMAGE_MAX, MIND_MAX_PASTED, MindFold, MindSides, OutlineRow, OutlineStep, mind_child_sides, mind_fold, mind_folded_nodes, mind_has_image,
+    mind_image_of, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step, pasted_topics,
+};
+pub(crate) use mindmap::{hidden_by_fold, set_visible, settle_mind_maps};
 pub(crate) use reshape::path_handle_at;
-pub use reshape::selected_connector_handles;
+pub use reshape::{bend_of, selected_connector_handles};
 
 /// Why a board command refuses on a design file.
 pub const NEEDS_BOARD: &str = "this is for boards: make one with File ▸ New board";
@@ -161,6 +194,8 @@ pub struct BoardTool {
     pub sticky_size: f64,
     pub shape: BoardShape,
     pub stamp: Stamp,
+    /// The sticker the Stamp tool places instead of a stamp, when one was picked.
+    pub sticker: Option<figcraft_doc::Sticker>,
     pub routing: Routing,
     pub marker: Color,
     pub highlighter: Color,
@@ -169,6 +204,9 @@ pub struct BoardTool {
     /// What the Eraser takes, and how far the point eraser reaches (screen pixels).
     pub eraser: EraserMode,
     pub eraser_size: f64,
+    /// The pattern and colour the tape tool lays.
+    pub tape: figcraft_doc::TapePattern,
+    pub tape_color: Color,
 }
 
 impl BoardTool {
@@ -197,6 +235,7 @@ impl Default for BoardTool {
             sticky_size: STICKY_TEXT_SIZE,
             shape: BoardShape::Rectangle,
             stamp: Stamp::ThumbsUp,
+            sticker: None,
             routing: Routing::Elbow,
             marker: INK,
             highlighter: Color::from_rgb8_const(0xFF, 0xD2, 0x1F),
@@ -204,6 +243,8 @@ impl Default for BoardTool {
             highlighter_weight: HIGHLIGHTER.0,
             eraser: EraserMode::Stroke,
             eraser_size: ERASER_SIZES[1].1,
+            tape: figcraft_doc::TapePattern::default(),
+            tape_color: board_color("pink").unwrap_or(Color::WHITE),
         }
     }
 }
@@ -227,7 +268,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.addConnected",
             "Add connected shape",
-            "{id? (a sticky or shape; default the selected or edited one), side?: right|below|left|above (default right), at? ([x, y] on the page: the next one's centre, anywhere, instead of its place on that side; the connector then leaves by `side` and arrives by the side facing it), shape? (sticky or a board.shape kind: what the next one is; default the same kind as this one; a shape after a shape keeps its size), edit? (start typing in it; default false)} → {id, text, connector}  the next one of the same kind, size and colour on that side, joined by a connector",
+            "{id? (a sticky or shape; default the selected or edited one), side?: right|below|left|above (default right), at? ([x, y] on the page: the next one's centre, anywhere, instead of its place on that side; the connector then leaves by `side` and arrives by the side facing it), shape? (sticky or a board.shape kind: what the next one is; default the same kind as this one; a shape after a shape keeps its size), style?: straight|elbow|curved (the connector's, as board.setStyle; default the Connector tool's), edit? (start typing in it; default false)} → {id, text, connector}  the next one of the same kind, size and colour on that side, joined by a connector",
             true,
             add_connected
         ),
@@ -255,9 +296,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.reshape",
             "Reshape connector",
-            "{id? (a connector; default the selection), portion (0 is the first run of an elbow, or a curve's middle), x, y (where it moves to on the page; a first or last run gets an extra run to stay on its end)} → {id}",
+            "{id? (a connector; default the selection), portion (0 is the first run of an elbow, or a curve's middle; on a straight line 2k is the middle of run k, which adds a bend there, and 2k+1 is bend k, which moves), x, y (where it moves to on the page; a first or last run gets an extra run to stay on its end)} → {id}",
             true,
             reshape::reshape
+        ),
+        spec!(
+            "board.removeBend",
+            "Remove connector bend",
+            "{id? (a straight connector; default the selection), bend? (0 is its first bend; default every bend)} → {id, bends (how many are left)}  the line runs straight where the bend was",
+            true,
+            reshape::remove_bend
         ),
         spec!(
             "board.mindMap",
@@ -269,7 +317,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.mindMapAdd",
             "Add mind map node",
-            "{id? (a mind map node; default the selected or edited one), relation?: child|sibling (default child), text?, edit? (start typing in it; default false)} → {id, text, connector}  a child below the node's other children, or a sibling right after it; the map lays itself out again",
+            "{id? (a mind map node; default the selected or edited one), relation?: child|sibling (default child), side?: right|left|down (a child's way: its node's own; a first node's right or left unless an org chart, any when it has no children; default the map's side, the shorter on both sides), text?, edit? (start typing in it; default false)} → {id, text, connector}  a child after the node's other children on its side, or a sibling right after it; the map lays itself out again",
             true,
             mindmap::mind_map_add
         ),
@@ -290,9 +338,37 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.mindMapMove",
             "Move in mind map",
-            "{id (a mind map node, not a first one), parent? (a mind map node, default its own), index? (its place among the parent's other children in outline order, default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order",
+            "{id (a mind map node, not a first one), parent? (a node of the same map, not under it; default its own), index? (its place among the parent's other children in outline order, a whole number from 0 to their count; default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order; a node dragged onto another node or between two siblings on the canvas runs it",
             true,
             mindmap::mind_map_move
+        ),
+        spec!(
+            "board.mindMapFold",
+            "Fold mind map branch",
+            "{id? (a mind map node with nodes under it; default the selected or edited one), folded? (default: the other way)} → {id, folded, count (the nodes under it)}  folded, its branches and every node under them are hidden and the map lays itself out without them (the outline still lists them); unfolded, they show again; a child added under a folded node, or a node moved there, opens it",
+            true,
+            mindmap::mind_map_fold
+        ),
+        spec!(
+            "board.mindMapPaste",
+            "Paste topics",
+            "{id? (a mind map node; default the selected or edited one), text (one topic a line: a tab or two spaces more than the line above hangs it under that line; leading -, *, • and 1. markers and blank lines are dropped; at least two topics, at most 200, none deeper than 64 levels below the map's first node, none longer than 500 characters), relation?: child|sibling (default sibling while typing in that node, else child; the first node takes children)} → {ids, more (lines past the 200th were left out)}  the topics in order as the node's last children (on a first node with children on both sides, all on its left after them, last in outline order) or right after it, through board.mindMapAdd, one undo step; selects them",
+            false,
+            mindmap::mind_map_paste
+        ),
+        spec!(
+            "board.mindMapImage",
+            "Add image to mind map node",
+            "{id? (a mind map node; default the selected or edited one), data (base64) | path | image (the hash of an image already in the file)} → {id, image (the picture's layer), hash, width, height}  the node shows the picture above its text, centred, its longest side at most 240 (a smaller one keeps its size), in place of any picture it had; the node grows to hold it and the map lays itself out again",
+            true,
+            mindmap::mind_map_image
+        ),
+        spec!(
+            "board.mindMapRemoveImage",
+            "Remove image from mind map node",
+            "{id? (a mind map node; default the selected or edited one)} → {id, removed (the picture's layer)}  the node is its text alone again and the map lays itself out again",
+            true,
+            mindmap::mind_map_remove_image
         ),
         spec!(
             "board.codeBlock",
@@ -336,6 +412,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "{x, y (its centre on the page), stamp: thumbsUp|heart|plusOne|star|question|check} → {id}  a badge with your name on hover",
             true,
             stamp_cmd
+        ),
+        spec!(
+            "board.fitShape",
+            "Fit to text",
+            "{ids? (shapes with text; default the selection)} → {ids}  a shape made shorter than its text grows to fit it again (downwards, or both ways for round and diamond-like outlines) and goes on growing as it is typed in",
+            true,
+            fit_shapes
+        ),
+        spec!(
+            "board.emote",
+            "Emote",
+            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
+            false,
+            emote::emote_cmd
         ),
         spec!(
             "board.ink",
@@ -426,12 +516,28 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             tool_eraser
         ),
-        spec!("tool.stamp", "Stamp", "{stamp?} (a click places the stamp)", false, |s, p| {
-            if let Some(v) = string(p, "stamp") {
-                s.tool.board.stamp = stamp_of("tool.stamp", &v)?;
+        spec!(
+            "tool.stamp",
+            "Stamp",
+            "{stamp? | sticker? (a sticker id from board.stickers)} (a click places the stamp, or the sticker when one was picked; picking a stamp goes back to stamps)",
+            false,
+            |s, p| {
+                // Everything is checked before the tool keeps a choice, so a refused call changes nothing.
+                let stamp = string(p, "stamp").map(|v| stamp_of("tool.stamp", &v)).transpose()?;
+                let sticker = sticker::tool_sticker(p)?;
+                if stamp.is_some() && sticker.is_some() {
+                    return Err(bad("tool.stamp", "give `stamp` or `sticker`, not both"));
+                }
+                let r = board_tool(s, ToolId::Stamp)?;
+                if let Some(v) = stamp {
+                    (s.tool.board.stamp, s.tool.board.sticker) = (v, None);
+                }
+                if sticker.is_some() {
+                    s.tool.board.sticker = sticker;
+                }
+                Ok(r)
             }
-            board_tool(s, ToolId::Stamp)
-        }),
+        ),
     ]
 }
 

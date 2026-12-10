@@ -51,6 +51,10 @@ const COMMENT_NOTE: &str =
 const LEVELS: [(Access, &str); 3] =
     [(Access::Edit, tr_noop("Can edit")), (Access::Comment, tr_noop("Can comment")), (Access::View, tr_noop("Can view"))];
 
+/// How long the links and codes of an online share open, as the Share popover offers it: days
+/// (0: until sharing stops).
+const EXPIRIES: [(u64, &str); 4] = [(0, tr_noop("Never")), (1, tr_noop("1 day")), (7, tr_noop("7 days")), (30, tr_noop("30 days"))];
+
 /// What a published file's links are.
 const PUBLISHED_NOTE: &str = tr_noop(
     "Anyone with the edit link can change the file; the view link only lets people look. The links carry their secrets: share them like passwords. `figcraft-server links` makes more and revokes them.",
@@ -113,6 +117,9 @@ pub struct LiveUi {
     /// What the code a local network share starts with lets people do: edit, or only look (the
     /// edit code then doesn't show until it is picked).
     pub local_access: Access,
+    /// How many days the links and codes of an online share open ([`EXPIRIES`]; 0: until sharing
+    /// stops).
+    pub expiry_days: u64,
     /// The Share popover's Advanced part shows; what it sets for a local network share: only
     /// this computer can join, and the port (empty: the usual one).
     pub advanced: bool,
@@ -442,22 +449,32 @@ pub fn chat_box(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// While the active document's live session is disconnected: a thin strip across the top of the
-/// canvas that says so, with what can be done about it. Returns how much of the canvas it takes.
+/// canvas that says so, with what can be done about it. The same on the tab of an online file whose
+/// server couldn't be reached when the session was restored: which file, why, and Try again.
+/// Returns how much of the canvas it takes.
 pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) -> f32 {
     const H: f32 = 30.0;
     let live = app.session.live();
-    if !app.session.docs.get(app.session.active).is_some_and(|d| crate::tabs::live_lost(app, d.uid)) {
+    let Some(uid) = app.session.docs.get(app.session.active).map(|d| d.uid).filter(|uid| crate::tabs::live_lost(app, *uid)) else {
         return 0.0;
-    }
-    let (text, retry, gone) = match &live.status {
-        Status::Failed { reason } => {
+    };
+    let unreachable = app.session.restore.unreachable(uid);
+    let (text, retry, gone) = match (unreachable, &live.status) {
+        (Some(u), _) if u.session.is_some() => (trf("Reaching {name}…", &[("name", &u.name)]), None, false),
+        (Some(u), _) => (
+            trf("Couldn't reach {name}: {reason}. Try again once its server is up.", &[("name", &u.name), ("reason", &failure_text(&u.reason))]),
+            Some(tr("Try again")),
+            false,
+        ),
+        (None, Status::Failed { reason }) => {
             (trf("Not connected: {reason}. Your work is still in this tab.", &[("reason", &failure_text(reason))]), Some(tr("Try again")), true)
         }
-        Status::Reconnecting { .. } => {
+        (None, Status::Reconnecting { .. }) => {
             (tr("Disconnected. Your edits stay here and sync when the connection returns. Reconnecting…").to_string(), Some(tr("Retry now")), false)
         }
         _ => (tr("Disconnected. Reconnecting…").to_string(), None, false),
     };
+    let rejoin = unreachable.is_some();
     let t = Tokens::get(ctx);
     let ink = text_on(t.danger);
     let (mut try_now, mut save, mut dismiss) = (false, false, false);
@@ -491,7 +508,7 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
         });
     });
     if try_now {
-        app.run("collab.reconnect", json!({}));
+        app.run(if rejoin { "session.retry" } else { "collab.reconnect" }, json!({}));
     }
     if save {
         app.save_as_dialog();
@@ -606,9 +623,10 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
         ui.painter().circle_filled(c, R, t.pressed);
         ui.painter().text(c, Align2::CENTER_CENTER, format!("+{more}"), semibold(10.0), t.text);
     }
+    let mut follow_agent = false;
     if let Some(name) = &agent {
         x += STEP;
-        agent::avatar(ui, pos2(x, cy), R, name);
+        follow_agent = agent::avatar(ui, pos2(x, cy), R, name, app.session.agent_following());
     }
     let chev = Rect::from_center_size(pos2(x + R + 10.0, cy), vec2(16.0, 24.0));
     let cresp = ui.interact(chev, ui.scope_id().with("live_people"), Sense::click());
@@ -624,6 +642,9 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     }
     if spotlight {
         app.run("collab.spotlight", json!({"on": !spotlighting}));
+    }
+    if follow_agent {
+        app.run("agent.follow", json!({"on": !app.session.agent_following()}));
     }
     // A server is asked without the window waiting for it.
     if let Some(id) = remove {
@@ -985,6 +1006,7 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         local_access_choice(app, ui);
     } else {
         online_note(app, ui, t, &server);
+        expiry_choice(app, ui, t);
     }
     if widgets::button(ui, tr("Start sharing"), true, true).clicked() {
         start_sharing(app, local, &server);
@@ -992,24 +1014,39 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     join_and_advanced(app, ui, t, |app, ui, t| share_advanced(app, ui, t, local, &server));
 }
 
-/// What the code of a local network share lets people do, picked before it starts: edit the file
-/// or only look at it.
+/// What the code of a local network share lets people do, picked before it starts: edit the file,
+/// look at it and comment, or only look at it.
 fn local_access_choice(app: &mut FigApp, ui: &mut Ui) {
-    let levels: Vec<(Access, &str)> = LEVELS.into_iter().filter(|(a, _)| *a != Access::Comment).collect();
-    let labels: Vec<&str> = levels.iter().map(|(_, l)| tr(l)).collect();
-    let at = levels.iter().position(|(a, _)| *a == app.ui.live.local_access).unwrap_or_default();
-    if let Some((a, _)) = widgets::segmented_text(ui, &labels, at).and_then(|i| levels.get(i)) {
+    let labels: Vec<&str> = LEVELS.iter().map(|(_, l)| tr(l)).collect();
+    let at = LEVELS.iter().position(|(a, _)| *a == app.ui.live.local_access).unwrap_or_default();
+    if let Some((a, _)) = widgets::segmented_text(ui, &labels, at).and_then(|i| LEVELS.get(i)) {
         app.ui.live.local_access = *a;
     }
+}
+
+/// How long the links and codes of an online share open, picked before it starts.
+fn expiry_choice(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
+    widgets::label(ui, tr("Links and codes stop working after"), t.text);
+    let labels: Vec<&str> = EXPIRIES.iter().map(|(_, l)| tr(l)).collect();
+    let at = EXPIRIES.iter().position(|(d, _)| *d == app.ui.live.expiry_days).unwrap_or_default();
+    if let Some((days, _)) = widgets::segmented_text(ui, &labels, at).and_then(|i| EXPIRIES.get(i)) {
+        app.ui.live.expiry_days = *days;
+    }
+}
+
+/// `collab.share`'s parameters for an online share: `via`, and when its links stop opening.
+fn online_share_params(app: &FigApp) -> Value {
+    let mut params = json!({"via": "online"});
+    if app.ui.live.expiry_days > 0 {
+        params["expires"] = json!(figcraft_engine::cmd::comment::now_secs() + app.ui.live.expiry_days * 86_400);
+    }
+    params
 }
 
 /// Start sharing the open file on the local network, or online on `server` (the one in
 /// Preferences).
 fn start_sharing(app: &mut FigApp, local: bool, server: &str) {
-    let mut params = json!({"via": if local { "local" } else { "online" }});
-    if local {
-        params["access"] = json!(app.ui.live.local_access.id());
-    }
+    let mut params = if local { json!({"via": "local", "access": app.ui.live.local_access.id()}) } else { online_share_params(app) };
     if local && app.ui.live.this_computer {
         params["bind"] = json!("local");
     }
@@ -1076,7 +1113,7 @@ pub fn name_field(app: &mut FigApp, ui: &mut Ui, id: egui::Id, width: f32) {
     let shown = figcraft_engine::live::display_name(&app.session.prefs);
     if let Some(name) = widgets::text_field(ui, id, &shown, width, tr("Your name")) {
         app.run("pref.userName", json!({"name": name}));
-        app.services.save_prefs(&app.session.prefs);
+        app.save_prefs();
     }
 }
 
@@ -1110,8 +1147,11 @@ fn private_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
     }
     if app.session.waiting_for(SHARE) {
         widgets::label(ui, tr("Starting to share…"), t.text_secondary);
-    } else if widgets::button(ui, tr("Start sharing"), true, true).clicked() {
-        app.run_background(&ui.ctx().clone(), SHARE, json!({"via": "online"}), Box::new(|_, _, _| {}));
+    } else {
+        expiry_choice(app, ui, t);
+        if widgets::button(ui, tr("Start sharing"), true, true).clicked() {
+            app.run_background(&ui.ctx().clone(), SHARE, online_share_params(app), Box::new(|_, _, _| {}));
+        }
     }
     // Whoever published it without the server's key holds its owner token (in this session, or
     // recorded with their online files), and with the key the address carries it goes as the
@@ -1216,9 +1256,16 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         (true, Access::Comment) => tr("Anyone with this code can look at the file and comment on it, not change it."),
         (true, Access::Edit) => tr("Anyone with this code can edit the file."),
         (false, Access::View) => tr("Anyone on your network with this code can look at the file, not change it, while this app stays open."),
-        (false, _) => tr("Anyone on your network with this code can edit the file, while this app stays open."),
+        (false, Access::Comment) => {
+            tr("Anyone on your network with this code can look at the file and comment on it, not change it, while this app stays open.")
+        }
+        (false, Access::Edit) => tr("Anyone on your network with this code can edit the file, while this app stays open."),
     };
     widgets::label(ui, who, t.text_secondary);
+    if let Some(at) = share.links.as_ref().and_then(|l| l.expires) {
+        let date = figcraft_engine::live::utc_date(at);
+        widgets::label(ui, &trf("These codes and links stop working on {date}.", &[("date", &date)]), t.text_secondary);
+    }
     let here = trf("Here: {names}", &[("names", &names.join(", "))]);
     ui.label(egui::RichText::new(widgets::elide(ui, &here, ui.available_width())).font(regular(11.0)).color(t.text_secondary)).on_hover_text(here);
     if let Some(h) = &hosting {
@@ -1229,8 +1276,8 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
 }
 
 /// What the code shown lets people do, to pick from the levels the share has links for: a server
-/// has links (and codes) for looking only and for commenting; a session this app hosts on the
-/// local network has one for looking only.
+/// has links (and codes) for looking only and for commenting, and so does a session this app
+/// hosts on the local network.
 fn access_choice(app: &mut FigApp, ui: &mut Ui, share: &Share) {
     let levels: Vec<(Access, &str)> = LEVELS.into_iter().filter(|(a, _)| share.links.as_ref().is_some_and(|l| l.of(*a).is_some())).collect();
     if levels.len() < 2 {
