@@ -151,6 +151,41 @@ libraries other than those [a plugin may enable](#using-plugins)) stay closed to
 - A session confined to automation roots (`figcraft-cli mcp`) makes no requests, as it reaches no
   server. The browser build runs no plugins.
 
+**Sending data to the web (API 12).** A plugin that saves to a service (a translation memory, a
+ticket tracker, a design token store) can also ask for `POST`, `PUT`, `PATCH` and `DELETE`, and
+give its requests headers and a body of its own:
+
+```json
+"api": 12,
+"permissions": {"access": "write", "network": {"allowedDomains": ["tokens.example.org"], "methods": ["GET", "POST"]}}
+```
+
+```json
+{"url": "https://tokens.example.org/sets", "method": "POST",
+ "headers": {"Content-Type": "application/json", "X-Api-Key": "…"}, "body": "{\"name\": \"Brand\"}"}
+```
+
+- Methods that send data need `"api": 12` and `write` access: a read-only plugin, the kind that
+  also runs from Developer Mode's Inspect tab, stays with `GET` and `HEAD`. An older manifest that
+  names them is refused.
+- `body` is text; `bodyBase64` carries bytes instead. A body goes only with a method that sends
+  data, and is 1 MB at most. FigCraft sets no `Content-Type`: name it in `headers`.
+- `headers` is an object of text values, 16 at most; a name is up to 64 letters, digits and
+  `-` (an HTTP token), a value up to 1024 bytes on one line. FigCraft sets the headers that route,
+  frame or sign the request itself, so a plugin can't set `Host`, `Cookie`, `Cookie2`,
+  `Authorization`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `TE`,
+  `Trailer`, `Upgrade`, `Expect`, `Accept-Encoding`, any `Proxy-*` or any `Sec-*`; a name given
+  twice (in any case) is refused too. An API key goes in a header of the service's own (such as
+  `X-Api-Key`).
+- Everything else is as for reading: HTTPS to the exact hosts only, on the default port, without
+  user info, never to this computer or the local network, 8 requests a run, and a response over
+  4 MB fails. A plugin written for API 9–11 sends neither headers nor a body, whatever its request
+  says.
+- The import confirmation says that the plugin can send data to its hosts and names its methods;
+  Manage plugins lists them under the plugin. A plugin directory's entries list hosts but not
+  methods, so such a plugin is neither published to nor installed from one ("it sends data to the
+  web, which a plugin directory can't show yet"): import it from its manifest.
+
 **Team libraries (API 11).** A plugin that sets up a file with a team's design system (a starter
 kit, a page template, a component checker) can enable that team's library from its
 `figcraft-server`, as Assets ▸ Libraries ▸ Add does with a share link. It names the libraries in
@@ -415,13 +450,13 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
 | `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
 | `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web), `10` (clickable panel images) or `11` (team libraries). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries`, `network` or `teamLibraries` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web), `10` (clickable panel images), `11` (team libraries) or `12` (sending data to the web). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries`, `network` or `teamLibraries` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
 | `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
 | `permissions.commands` | Optional allowlist: exact command ids or prefixes ending in `*` (`node.*`). Empty: any command the access allows. |
 | `permissions.libraries` | API 8, with `write` access: up to 32 `.figcraft` file names in the plugin's `assets` folder (plain names, no folders) that it may enable with `library.add` (see [Libraries a plugin ships](#using-plugins)). |
-| `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Reading the web](#using-plugins)). |
+| `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default; from API 12 with `write` access also `POST`, `PUT`, `PATCH`, `DELETE`, see [Sending data to the web](#using-plugins)). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Reading the web](#using-plugins)). |
 | `permissions.teamLibraries` | API 11: up to 16 team libraries the plugin may enable with `library.add` (with `write` access) and check for updates with `library.check`, each a share link of the library's file on a `figcraft-server` or the server's address alone (`host:port`, `ws://…`, `wss://…`: any library there). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Team libraries](#using-plugins)). |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
@@ -512,7 +547,7 @@ every ABI import, including calls which only query the reply length.
 
 Version 2 adds panels and settings to version 1, version 3 adds widgets, version 4 adds
 `save_file` and widget fields and property menus (new keys in the widget description and new
-widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys), version 11 lets `library.add` take a team library's link (no new imports); a module written for an older version runs unchanged and gets the input it always
+widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys), version 11 lets `library.add` take a team library's link (no new imports), version 12 lets `http_request` send headers and a body (no new imports); a module written for an older version runs unchanged and gets the input it always
 got. A widget description with a field or a menu from a plugin whose manifest says `3` is refused, as
 is one with a line or an SVG from a manifest that says less than `6`,
 and a FigCraft that runs an older API refuses a manifest that asks for `4` when it's imported. Strings are UTF-8 `(ptr, len)` pairs in the plugin's linear memory; all values
@@ -588,7 +623,7 @@ included, is refused when the plugin is imported):
 | `setting_set` | `(key_ptr, key_len, value_ptr, value_len) -> status` | API 2. Stores JSON under the key, for this plugin only, kept with the preferences. `1`: refused (not JSON, a bad key, over 64 KB), the reply says why. |
 | `setting_delete` | `(key_ptr, key_len)` | API 2. Forgets a setting. |
 | `save_file` | `(name_ptr, name_len, mime_ptr, mime_len, data_ptr, data_len) -> status` | API 4, needs `permissions.saveFile`. Offers a file to save; FigCraft asks the user where it goes once the run succeeds. `1`: refused (no permission, a bad file name, over 16 MB, a second file in one run), the reply says why. |
-| `http_request` | `(ptr, len) -> status` | API 9, needs `permissions.network`. Reads a web address: `{"url", "method"?}` as JSON (`GET` by default). `0`: the reply holds `{status, url, contentType, location?, body \| bodyBase64}`; `1`: refused (no permission, another host or method, not HTTPS, a ninth request in one run, a confined session) or failed (unreachable, over 4 MB), the reply says why. |
+| `http_request` | `(ptr, len) -> status` | API 9, needs `permissions.network`. Requests a web address: `{"url", "method"?}` as JSON (`GET` by default), and from API 12 `headers?` (`{name: text}`) and `body?` (text) or `bodyBase64?`. `0`: the reply holds `{status, url, contentType, location?, body \| bodyBase64}`; `1`: refused (no permission, another host or method, not HTTPS, a header it may not set, a body on a read or over 1 MB, a ninth request in one run, a confined session) or failed (unreachable, over 4 MB), the reply says why. |
 | `widget_render` | `(ptr, len) -> status` | API 3. Draws the widget being inserted or clicked, or (API 5) the widget whose panel called back (the widget description below, as JSON). `1`: the description is invalid, the reply says why. A widget call that doesn't draw keeps the widget as it was (inserting one must draw it). |
 
 A pointer or length outside the plugin's memory traps, which fails the run. Host functions can only
@@ -792,5 +827,6 @@ import what you need from `figcraft`.
 - Libraries: a plugin enables library files it ships and the team libraries its manifest names, and
   has those team libraries checked for updates; it can't publish a library
   (`library.publishToServer` stays closed) or check team libraries its manifest doesn't name.
-- The web: only `GET` and `HEAD` without a body or headers of the plugin's own, one request at a
-  time while the app waits.
+- The web: one request at a time while the app waits, with no streaming either way; a plugin
+  can't set credentials headers such as `Authorization` or `Cookie`; and a plugin that sends data
+  (API 12) can't be listed in or installed from a plugin directory.
