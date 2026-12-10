@@ -594,8 +594,17 @@ fn batch(cfg: &Config, requests: Vec<Admin>) -> Result<(Vec<AdminReply>, bool), 
 
 /// [`batch`] for many changes: those turned away because they came faster than an address may
 /// make them ([`store::BUSY_ADMIN`]) are made again once there is room (a server gives an address
-/// one a second; the data directory, opened anew, a fresh budget).
+/// one a second; the data directory, opened anew, a fresh budget). Those still turned away after
+/// three rounds in a row that made none of them fail with it, and those made keep their replies.
 fn changes(cfg: &Config, requests: Vec<Admin>) -> Result<Vec<AdminReply>, String> {
+    retried(requests, |left| batch(cfg, left))
+}
+
+/// [`changes`] with `batch` doing each round of requests.
+pub(crate) fn retried(
+    requests: Vec<Admin>,
+    mut batch: impl FnMut(Vec<Admin>) -> Result<(Vec<AdminReply>, bool), String>,
+) -> Result<Vec<AdminReply>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
@@ -603,7 +612,7 @@ fn changes(cfg: &Config, requests: Vec<Admin>) -> Result<Vec<AdminReply>, String
     let mut left: Vec<usize> = (0..requests.len()).collect();
     let mut stuck = 0;
     while !left.is_empty() {
-        let (answers, remote) = batch(cfg, left.iter().filter_map(|&i| requests.get(i).cloned()).collect())?;
+        let (answers, remote) = batch(left.iter().filter_map(|&i| requests.get(i).cloned()).collect())?;
         let mut busy = Vec::new();
         for (i, answer) in left.iter().zip(answers) {
             match answer {
@@ -613,7 +622,10 @@ fn changes(cfg: &Config, requests: Vec<Admin>) -> Result<Vec<AdminReply>, String
         }
         stuck = if busy.len() == left.len() { stuck + 1 } else { 0 };
         if stuck > 2 {
-            return Err(store::BUSY_ADMIN.into());
+            for i in busy {
+                replies[i] = Some(AdminReply::Failed { reason: store::BUSY_ADMIN.into() });
+            }
+            break;
         }
         if remote && !busy.is_empty() {
             std::thread::sleep(Duration::from_secs(busy.len().clamp(1, 60) as u64));

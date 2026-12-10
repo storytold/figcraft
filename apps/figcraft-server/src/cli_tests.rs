@@ -2,12 +2,12 @@
 //! on its own and through the server running on it.
 
 use figcraft_collab::Replica;
-use figcraft_collab::message::Access;
+use figcraft_collab::message::{Access, Admin, AdminReply};
 use figcraft_doc::Document;
 
 use crate::cli::{self, Cli, Command, Sort, date, parse, parse_env};
 use crate::config::Config;
-use crate::store::Store;
+use crate::store::{BUSY_ADMIN, Store};
 use crate::test_util::{TempDir, config};
 
 fn args(s: &[&str]) -> Vec<String> {
@@ -315,4 +315,19 @@ fn an_invitation_names_the_servers_certificate_as_its_links_do() {
             .unwrap();
     assert!(out.contains(&format!("figcraft://team?server=wss://figcraft.example.com:443/&cert={pin}&invite=")), "{out}");
     assert!(out.contains(&format!("cert%3D{pin}%26invite%3D")), "the browser link carries it too: {out}");
+}
+
+/// Changes the server turns away for good fail, and those it made keep their replies: `projects
+/// from-names` then renames the files it moved and reports the rest, so none is left in its
+/// project under its old name.
+#[test]
+fn changes_still_turned_away_fail_and_those_made_keep_their_replies() {
+    let busy = || AdminReply::Failed { reason: BUSY_ADMIN.into() };
+    let moves: Vec<Admin> = (0..3).map(|i| Admin::MoveFile { file: format!("f{i}"), project: None }).collect();
+    // Room for one change, then none.
+    let mut full = false;
+    let replies = cli::retried(moves, |round| {
+        Ok((round.iter().map(|_| if std::mem::replace(&mut full, true) { busy() } else { AdminReply::Done }).collect(), false))
+    });
+    assert_eq!(replies, Ok(vec![AdminReply::Done, busy(), busy()]));
 }
