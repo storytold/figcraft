@@ -70,7 +70,10 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         figcraft_layout::coherent_sizing(doc, id);
     }
     touched.extend(doc.take_dirty());
-    // 1. Text auto-size (a sticky's note first takes the size its length calls for).
+    // 1. Text auto-size (a document's layers first follow its source, and a sticky's note takes the
+    // size its length calls for).
+    crate::markdown_doc::settle(doc, before, &touched);
+    touched.extend(doc.take_dirty());
     board::settle_text(doc, before, &touched);
     touched.extend(doc.take_dirty());
     for id in live(doc, &touched) {
@@ -147,6 +150,8 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     }
     let mut frames: Vec<NodeId> = frames.into_iter().collect();
     frames.sort_by_key(|id| std::cmp::Reverse(doc.ancestors(*id).len()));
+    // Board shapes fit their text again where the layout changes their width.
+    let shape_widths = if frames.is_empty() { Vec::new() } else { board::shape_widths(doc) };
     for f in frames {
         // Layers the layout leaves where they were stay untouched.
         let kept: Vec<(Arc<Node>, bool)> = doc
@@ -161,6 +166,7 @@ pub fn normalize(doc: &mut Document, before: &Document) {
             doc.keep_if_unchanged(a, was_dirty);
         }
     }
+    board::refit_after_layout(doc, &shape_widths, &m);
     touched.extend(doc.take_dirty());
     // 4b. Table cells are as tall as their rows. Mind maps re-flow from their first nodes; then
     // board connectors follow the layers they join and their labels sit at their middles.
@@ -306,7 +312,8 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
         const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
         let mut resized = BTreeSet::new();
         for n in doc.nodes() {
-            if !n.bound.values().any(|v| revalued.contains(v)) && !style_vars::uses_any(n, &styles) {
+            let regions = n.linked_regions().any(|(_, r)| r.bound.values().any(|v| revalued.contains(v)));
+            if !n.bound.values().any(|v| revalued.contains(v)) && !regions && !style_vars::uses_any(n, &styles) {
                 continue;
             }
             out.insert(n.id);
@@ -321,7 +328,9 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
                 .any(|a| resized.contains(&a))
         };
         for &id in resized.iter().filter(|i| !inside(**i)) {
-            out.extend(doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())));
+            out.extend(
+                doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty() || n.linked_regions().next().is_some())),
+            );
         }
     }
     Some(out)

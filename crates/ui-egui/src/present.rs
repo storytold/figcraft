@@ -58,7 +58,7 @@ mod picture_tests;
 
 #[cfg(test)]
 use chrome::choose_device;
-pub use chrome::{Pane, PresentTab, pane_id, show, show_pane};
+pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, show_pane, show_window};
 #[cfg(test)]
 pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
 pub use layout::Place;
@@ -78,6 +78,35 @@ struct Waiting {
     rect: Option<Rect>,
     root: NodeId,
     due: f64,
+}
+
+/// A key or controller button held down in the player: its name (and the keyboard's key, none for
+/// a controller button), the modifiers held as it went down, since when (the player's clock), and
+/// the key/gamepad presses with a hold time it has fired.
+#[derive(Clone, Debug)]
+struct Held {
+    name: String,
+    key: Option<egui::Key>,
+    mods: KeyMods,
+    since: f64,
+    fired: Vec<(NodeId, usize)>,
+    /// The prototype took it as it went down (it has a press or release on it then; a controller
+    /// button always): only then do its hold times and release play, and its repeats are the
+    /// player's too. One that went down as the editor's stays the editor's until let go of.
+    owned: bool,
+}
+
+/// A key or controller button going down or up in the player: its name, the keyboard's key and
+/// modifiers (none for a controller button), and when (the player's clock).
+#[derive(Clone, Debug)]
+struct KeyEvent {
+    name: String,
+    key: Option<(egui::Key, egui::Modifiers)>,
+    down: bool,
+    at: f64,
+    /// The prototype took it from the editor as it arrived (a controller button always is). One
+    /// left to the editor then is never played by the prototype later, so a key can't act twice.
+    claimed: bool,
 }
 
 /// A page in the player's history (what Back returns to, and how).
@@ -332,6 +361,9 @@ pub struct Presenter {
     /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
     /// which the detail waits out.
     last_view: Option<(figcraft_geom::Rect, f64)>,
+    /// Where the pointer is this frame on the page of each root shown (the screen and its open
+    /// overlays, each placed on its own): what their code shaders read as `pointer`.
+    pointers: Vec<(NodeId, Point)>,
     /// Small current-screen preview in the full-window bar, cached until its content changes.
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
@@ -390,8 +422,14 @@ pub struct Presenter {
     sections: HashMap<NodeId, NodeId>,
     /// The frame shown last, where it was placed and what it could draw into (comment pins go there).
     shown: Option<(NodeId, Place, Rect)>,
-    /// Controller buttons pressed since the last frame (as key trigger names), for the next frame.
-    pub pads: Vec<String>,
+    /// Controller buttons pressed (true) and let go of (false) since the last frame, in order (as
+    /// key trigger names), for the next frame.
+    pub pads: Vec<(String, bool)>,
+    /// Keys and controller buttons going down and up, in order, that the player hasn't played yet
+    /// (one interaction fires a frame: the rest wait for the next).
+    key_queue: Vec<KeyEvent>,
+    /// The keys and controller buttons held down, for key/gamepad hold times and releases.
+    held: Vec<Held>,
     /// The prototype has gamepad triggers: the player polls the controllers.
     uses_pads: bool,
     /// The controller buttons held at the last poll (bit i: standard layout index i).
@@ -436,6 +474,7 @@ impl Presenter {
             detail_asked: None,
             detail_worker: None,
             last_view: None,
+            pointers: Vec::new(),
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
@@ -466,6 +505,8 @@ impl Presenter {
             sections: HashMap::new(),
             shown: None,
             pads: Vec::new(),
+            key_queue: Vec::new(),
+            held: Vec::new(),
             uses_pads: false,
             pads_held: 0,
             widget_clicks: Vec::new(),
@@ -536,6 +577,9 @@ mod tail_tests;
 mod delay_tests;
 #[cfg(test)]
 mod media_tests;
+
+#[cfg(test)]
+mod key_hold_tests;
 
 #[cfg(test)]
 mod afterdelay_chain_tests;

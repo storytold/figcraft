@@ -21,3 +21,6 @@ usvg = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+figcraft-doc = { workspace = true, features = ["test-support"] }

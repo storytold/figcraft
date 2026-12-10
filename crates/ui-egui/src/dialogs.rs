@@ -27,9 +27,10 @@ pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
 pub(crate) use export::{fig_exported, file_saved};
-pub use menu_input::MenuInput;
 use menu_input::menu_input_dialog;
+pub use menu_input::{MenuInput, SIMPLIFY_DEFAULT, simplify_tolerance};
 pub mod branch_ui;
+pub mod check_designs;
 pub mod credits;
 pub mod import_report;
 pub mod missing_fonts;
@@ -37,6 +38,7 @@ pub mod plugins_ui;
 pub mod sampled_color;
 pub mod updates_ui;
 pub mod variables_panel;
+pub mod version_compare;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -252,6 +254,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::import_report::show(app, ctx);
     crate::missing_fonts::show(app, ctx);
     crate::sampled_color::show(app, ctx);
+    crate::check_designs::show(app, ctx);
     let t = Tokens::get(ctx);
     if app.ui.about {
         let mut open = true;
@@ -471,6 +474,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::variables_panel::show(app, ctx);
     crate::dev_compare::show(app, ctx);
     crate::branch_ui::show(app, ctx);
+    crate::version_compare::show(app, ctx);
     if app.ui.export_preview {
         export_dialog(app, ctx);
     }

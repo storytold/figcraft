@@ -52,6 +52,8 @@ impl FigApp {
             window_requests: Vec::new(),
             waiting: Vec::new(),
             monitors: Vec::new(),
+            monitor_scales: Vec::new(),
+            monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
             ui_context: None,
@@ -94,6 +96,8 @@ impl FigApp {
     /// only runs while the root is minimised still gets theme switches, CJK faces for its own
     /// document, and the right `ui.dark` for its tabs and dialogs.
     pub(crate) fn viewport_setup(&mut self, ctx: &egui::Context) {
+        // The screens a scrubbed field's pointer wraps on (desktop).
+        widgets::set_screens(ctx, &self.monitors);
         if self.language.as_ref() != Some(&self.session.prefs.language) {
             i18n::set(&self.session.prefs.language, self.services.system_language().as_deref());
             self.language = Some(self.session.prefs.language.clone());
@@ -184,6 +188,8 @@ impl FigApp {
         }
         windows::begin(self, &ctx);
         let (files, prefs) = (self.session.docs.len(), self.session.prefs.clone());
+        // The Comments panel says again which row the pointer is over, if it shows at all.
+        self.ui.comments.panel_hover = None;
         self.frame(ui);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
@@ -270,6 +276,8 @@ impl FigApp {
         tabs::relink_presents(self);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
+        // A presentation in a window of its own plays on whatever this window shows.
+        present::show_window(self, &ctx);
         if !view_only {
             tabs::tab_bar(self, ui);
         }
@@ -277,6 +285,8 @@ impl FigApp {
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
         if self.ui.present.is_some() || view_only {
+            // Leaving the editor ends the way back from a main component to its instance.
+            self.leave_return_to_instance();
             // A close request can arrive while the presenter fills the window. Let its unsaved
             // changes dialog take Escape and draw above the player just as it does in the editor.
             dialogs::keys(self, &ctx);
@@ -295,16 +305,15 @@ impl FigApp {
             return;
         }
         if !self.has_files() || self.ui.home {
+            self.leave_return_to_instance();
             let docs = &self.session.docs;
             self.canvas.drop_closed(|uid| docs.iter().any(|d| d.uid == uid));
             home::show(self, ui);
             // The shortcuts panel belongs to the canvas; it doesn't hang over the home screen
             // (cleared after the home widgets, which may have just asked for it).
             self.ui.shortcuts_panel = false;
-            // The keymap runs with the canvas; here the one shortcut that still applies is read directly.
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
-                self.run("app.preferences", serde_json::json!({}));
-            }
+            // The keymap runs with the canvas; here only the shortcuts that still apply are read.
+            shortcuts::home_keys(self, &ctx);
             dialogs::keys(self, &ctx);
             dialogs::show(self, &ctx);
             updates_ui::show(self, ui);
@@ -480,6 +489,7 @@ impl FigApp {
         comments::keys(self, &ctx);
         dev_compare::keys(self, &ctx);
         branch_ui::keys(self, &ctx);
+        crate::version_compare::keys(self, &ctx);
         live::dialog_keys(self, &ctx);
         super::shortcuts_panel::keys(self, &ctx);
         dialogs::keys(self, &ctx);
@@ -512,6 +522,7 @@ impl FigApp {
         // changed), from the window with its file.
         let windows = &self.windows;
         self.session.live_sync_in(|uid| uid.map_or(0, |u| windows.of(u)) == windows.current);
+        crate::live::agent::follow_check(self);
         if self.session.live_backlog() {
             ctx.request_repaint();
         }
@@ -562,8 +573,30 @@ impl FigApp {
             self.ui.motion.preview = None;
             return None;
         }
-        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate(doc, page, self.ui.motion.playhead_ms));
+        let measure = figcraft_engine::cmd::animation::LaidOutText;
+        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &measure));
         self.ui.motion.preview = Some((key, evaluated.clone()));
         Some(evaluated)
+    }
+
+    /// What code shaders on the page read while Motion is open: the playhead as their `time`, and
+    /// the pointer over the canvas. Still while it is closed, and for an input no shown shader on
+    /// the page reads, so the canvas redraws for neither. What the page's shaders read is kept per
+    /// document revision.
+    pub(crate) fn motion_live(&mut self, ctx: &egui::Context) -> figcraft_render::Live {
+        let Some(ds) = self.ui.motion_open.then(|| self.session.ds().ok()).flatten() else {
+            return figcraft_render::Live::default();
+        };
+        let key = motion::Preview { uid: ds.uid, revision: ds.revision, page: ds.page, playhead: 0 };
+        let (time, follows) = match self.ui.motion.live_reads {
+            Some((built, reads)) if built == key => reads,
+            _ => {
+                let reads = figcraft_render::shader::reads_live(&ds.doc, ds.page);
+                self.ui.motion.live_reads = Some((key, reads));
+                reads
+            }
+        };
+        let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|q| follows && self.canvas.rect.contains(*q)).map(|q| self.to_page(q));
+        figcraft_render::Live { time: if time { self.ui.motion.playhead_ms / 1000.0 } else { 0.0 }, pointer }
     }
 }

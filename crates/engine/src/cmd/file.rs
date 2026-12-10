@@ -29,7 +29,7 @@ use export::add_member;
 pub(super) use export::export_setting;
 pub use export::{
     ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs, export_scale,
-    exportable_layers, fig_bytes, frames_pdf, jobs_for, penpot_bytes, safe_file_name,
+    exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes, safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use export_html::export_prototype_html;
@@ -43,7 +43,7 @@ pub use open::RefreshFailure;
 #[cfg(test)]
 use open::append_pages;
 pub(crate) use open::open;
-use open::{import, open_recent, refresh, revert};
+use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert};
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::{CompletedNativeSave, PreparedNativeSave};
@@ -51,7 +51,7 @@ pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
-use version::{autosave, restore_version, save_version, version_index, version_json, version_list};
+use version::{autosave, compare_versions, restore_version, save_version, version_index, version_json, version_list};
 
 /// A new file of `kind` in a tab of its own.
 fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
@@ -127,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.export",
             "Export",
-            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
+            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or jam: a board as a FigJam .jam, experimental, its stickies and shapes with text as FigJam's own, other board objects as plain layers, with `warnings` for what was left out or written plainly (a design file is refused); or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
             false,
             export
         ),
@@ -161,9 +161,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportPrototypeHtml",
             "Export prototype as HTML",
-            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click interactions that navigate, go back or open a web link as links; a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, overlays, scrolling, variables, smart animate played as dissolve)} and base64 `data` without a path",
+            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click (mouse down / up), mouse enter and mouse leave interactions that navigate, go back or open a web link, while hovering that shows a frame until the pointer leaves (mouse and pen, not touch), and After delay ones that navigate, go back or open a web link once their screen has shown for the delay (screens change instantly); those of these triggers that set a variable, set a variable mode or have a conditional run all their actions in the page: number, string and boolean variables start at their values in the frame's modes, a conditional runs the first block whose condition holds (the operators of `proto.evaluate`), and the first of its links that acts is followed (mouse down on the press, mouse up on the release, the click only when mouse up did nothing, and from the keyboard all three in that order; while hovering shows the screen its first navigate goes to, and the variables it changed go back when the pointer leaves, but stay when a screen change ends it); a navigate link plays its transition (dissolve, move in/out, push, slide in/out with their direction, duration and easing; smart animate as a dissolve; while hovering shows at once) and going back plays it reversed; returns {frames, warnings (what was left out: other triggers, delays on mouse triggers, overlays, scrolling, colour variables, layers bound to variables keeping their exported look, smart animate played as dissolve)} and base64 `data` without a path",
             false,
             export_prototype_html
+        ),
+        spec!(
+            "file.exportMarkdown",
+            "Export document as Markdown",
+            "{id? (a document, or a layer in one; default the selected one), path?}  its Markdown source exactly as written, as a .md file; returns {path, bytes}, or base64 `data` without a path",
+            false,
+            export::export_markdown
         ),
         spec!(
             "file.import",
@@ -180,6 +187,13 @@ pub fn specs() -> Vec<CommandSpec> {
             super::create::place_image
         ),
         spec!("file.close", "Close tab", "{index?, force? (discard unsaved changes)}", false, close),
+        spec!(
+            "file.reopenClosed",
+            "Reopen closed tab",
+            "{}  open the file of the tab closed last in this session again, on the page and at the view it was left at; again: the one closed before it, and so on. Files open again since are passed over; one that no longer exists is dropped with an error, and one that can't be read now stays on the list to try again. Returns what `file.open` does",
+            false,
+            reopen_closed
+        ),
         spec!(
             "file.refresh",
             "Refresh saved files",
@@ -309,6 +323,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 ds.start_preview(&id, &name, time, doc);
                 Ok(out)
             }
+        ),
+        spec!(
+            "version.compare",
+            "Compare versions",
+            "{from (a version id or index from version.list, or \"current\"), to? (the same; default \"current\": the file as it is now, also while a version is shown), show? (open the compare view in the app)} → {name, from: {id, index, name, description, time, auto?} | null (the current file), to: the same, changed, added, removed, modified, truncated, changes: [{id, name, type, change: added|removed|changed, depth (0: a page), layers, properties?: [{section, property, before, after, text}]}]}  every layer that changed from one version to the other, page by page (read-only: nothing is edited)",
+            false,
+            compare_versions
         ),
         spec!(
             "version.autosave",
@@ -492,10 +513,16 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled("file.close".into(), "the document has unsaved changes (pass force: true to discard)".into()));
     }
     let uid = ds.uid;
+    // A branch tab's file is its main file's, which stays open.
+    let reopenable = ds.path.clone().filter(|_| ds.branch_of.is_none());
     cancel_saves(s, uid);
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
     s.remember_view(i);
     s.remove_tabs(|d| d.uid == uid);
+    s.restore_closed(uid);
+    if let Some(path) = reopenable {
+        remember_closed(s, path);
+    }
     // Removing a tab before the active one shifts its index; keep the same document selected.
     s.active = active_uid.and_then(|a| s.docs.iter().position(|d| d.uid == a)).unwrap_or(i.min(s.docs.len().saturating_sub(1)));
     crate::branches::close_tabs(s, uid, None);
@@ -504,6 +531,9 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tab_order_tests;
+
+#[cfg(test)]
+mod reopen_closed_tests;
 
 /// Ctrl+Tab / Ctrl+Shift+Tab: the next or previous open document, wrapping around.
 fn cycle_doc(s: &mut Session, dir: i64) -> Result<Value> {

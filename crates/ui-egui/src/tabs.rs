@@ -855,16 +855,15 @@ fn show_present(app: &mut FigApp, id: u64) {
 }
 
 /// Closes tab `id`. If it was on screen, its file comes to the front, or Home when it is closed.
-pub fn close_present(app: &mut FigApp, id: u64) {
-    let Some(k) = app.ui.presents.iter().position(|t| t.id == id) else { return };
-    let tab = app.ui.presents.remove(k);
+/// Gives back the tab's presenter (to go on in a window of its own).
+pub fn close_present(app: &mut FigApp, id: u64) -> Option<Presenter> {
+    let k = app.ui.presents.iter().position(|t| t.id == id)?;
+    let mut tab = app.ui.presents.remove(k);
     if app.ui.present_active != Some(id) {
-        return;
+        return tab.pres.take();
     }
     app.ui.present_active = None;
-    if app.ui.present.take().is_none() {
-        return;
-    }
+    let pres = app.ui.present.take()?;
     match owner(app, tab.doc_uid) {
         Some(i) => {
             if i != app.session.active {
@@ -874,6 +873,7 @@ pub fn close_present(app: &mut FigApp, id: u64) {
         }
         None => app.ui.home = true,
     }
+    Some(pres)
 }
 
 /// A file that opens again has a new uid. Find it by its path to give its tabs back.
@@ -901,9 +901,11 @@ pub fn live_mark(app: &FigApp, uid: u64) -> Option<bool> {
 }
 
 /// Document `uid` is a live session's whose connection is gone: what happens in it reaches no one.
+/// Or it is the tab of an online file whose server couldn't be reached when the session was
+/// restored.
 pub fn live_lost(app: &FigApp, uid: u64) -> bool {
     let live = app.session.live_of(uid);
-    live.disconnected() && live.doc_uid == Some(uid)
+    (live.disconnected() && live.doc_uid == Some(uid)) || app.session.restore.unreachable(uid).is_some()
 }
 
 /// The window buttons at the title bar's ends, in the desktop's order and look (`UiState::captions`): square

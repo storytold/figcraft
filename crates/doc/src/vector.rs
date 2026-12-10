@@ -110,9 +110,36 @@ pub struct Region {
     pub fills: Option<Vec<Paint>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paint_space: Option<RegionPaintSpace>,
+    /// The shared paint style `fills` follow: they hold a copy of its paints, kept current as a
+    /// layer's linked fills are. Without the style they are drawn as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_style: Option<crate::StyleId>,
+    /// Variables bound to `fills`, by field as a layer's paint bindings are named
+    /// (`fills/<i>/color`, `fills/<i>/stops/<j>/color`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bound: std::collections::BTreeMap<String, crate::VariableId>,
 }
 
 impl Region {
+    /// Whether the region's fills follow a shared style or variables.
+    pub fn is_linked(&self) -> bool {
+        self.fill_style.is_some() || !self.bound.is_empty()
+    }
+
+    /// Take `source`'s fills with what they follow (its style link and variable bindings): a region
+    /// cut or rebuilt from another keeps its paints live.
+    pub fn take_fills_of(&mut self, source: &Region) {
+        self.fills.clone_from(&source.fills);
+        self.fill_style.clone_from(&source.fill_style);
+        self.bound.clone_from(&source.bound);
+    }
+
+    /// The fills edited by hand: they follow no style or variable any more.
+    pub fn unlink(&mut self) {
+        self.fill_style = None;
+        self.bound.clear();
+    }
+
     /// Paint box and transform, falling back to the current node box for old or invalid metadata.
     pub fn paint_frame(&self, width: f64, height: f64) -> (f64, f64, Affine) {
         let Some(frame) = self.paint_space else { return (width, height, Affine::IDENTITY) };
@@ -183,6 +210,10 @@ pub struct StrokeRun {
     pub start: usize,
     pub end: usize,
     pub closed: bool,
+    /// The points it passes through in order, from `start` to `end` (a closed run's `start` again
+    /// at the end): `points[i]` starts its `i`th segment. Points on top of each other stay apart
+    /// here, as the path alone can't keep them.
+    pub points: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -219,7 +250,7 @@ impl VectorNetwork {
         let mut regions = Vec::new();
         if closed && n > 2 {
             segments.push(Segment::line(n - 1, 0));
-            regions.push(Region { loops: vec![(0..segments.len()).collect()], winding: WindingRule::NonZero, fills: None, paint_space: None });
+            regions.push(Region { loops: vec![(0..segments.len()).collect()], winding: WindingRule::NonZero, ..Default::default() });
         }
         Self { vertices, segments, regions }
     }
@@ -308,7 +339,7 @@ impl VectorNetwork {
         }
         close_open(&mut net, &mut loop_segs, &mut all_loops, first_v, cur_v);
         if !all_loops.is_empty() {
-            net.regions.push(Region { loops: all_loops, winding: WindingRule::NonZero, fills: None, paint_space: None });
+            net.regions.push(Region { loops: all_loops, winding: WindingRule::NonZero, ..Default::default() });
         }
         net
     }
@@ -712,11 +743,8 @@ impl VectorNetwork {
     /// The stroke path: segments chained into maximal open runs (vertices of degree 2 continue a
     /// run); closed loops come out closed.
     pub fn stroke_path(&self) -> BezPath {
-        if let Some(r) = self.rounded() {
-            return r.stroke_path();
-        }
         let mut path = BezPath::new();
-        for run in self.runs(&|_| false) {
+        for run in self.stroke_path_runs() {
             path.extend(run.path.elements().iter().copied());
         }
         path
@@ -730,6 +758,15 @@ impl VectorNetwork {
             return r.stroke_runs();
         }
         self.runs(&|v| self.vertices.get(v).is_some_and(|x| x.join.is_some()))
+    }
+
+    /// The runs of [`Self::stroke_path`], one per subpath in the same order (rounded points drawn
+    /// in), with the points each passes through.
+    pub fn stroke_path_runs(&self) -> Vec<StrokeRun> {
+        if let Some(r) = self.rounded() {
+            return r.stroke_path_runs();
+        }
+        self.runs(&|_| false)
     }
 
     /// Segments chained into runs: a run goes on through points of degree 2 unless `breaks` says
@@ -785,6 +822,7 @@ impl VectorNetwork {
                 let mut path = BezPath::new();
                 path.move_to(start.point());
                 let mut cur = v0;
+                let mut points = vec![v0];
                 let mut closed = false;
                 let mut seg = Some((si, rev));
                 while let Some((i, r)) = seg {
@@ -797,6 +835,7 @@ impl VectorNetwork {
                     let Some(s) = self.segments.get(i) else { break };
                     self.push_seg(&mut path, s, r);
                     cur = if r { s.a } else { s.b };
+                    points.push(cur);
                     if cur == v0 && !breaks(v0) {
                         path.close_path();
                         closed = true;
@@ -804,7 +843,7 @@ impl VectorNetwork {
                     }
                     seg = if stop(cur) { None } else { next_from(cur, &used) };
                 }
-                out.push(StrokeRun { path, start: v0, end: cur, closed });
+                out.push(StrokeRun { path, start: v0, end: cur, closed, points });
             }
         }
         out

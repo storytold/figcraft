@@ -212,7 +212,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some((library, key)) = crate::library::library_source(doc, component) {
                     let name = crate::library::library_name(doc, library).to_string();
                     let library = library.to_string();
-                    return go_to_library_main(s, &library, &name, key);
+                    return go_to_library_main(s, inst, &library, &name, key);
                 }
                 if doc.is_remote(component) {
                     return Err(EngineError::Disabled(
@@ -221,13 +221,22 @@ pub fn specs() -> Vec<CommandSpec> {
                             .into(),
                     ));
                 }
+                let from = s.ds()?.uid;
                 super::edit::select_and_page(s, vec![component])?;
                 let ds = s.ds_mut()?;
                 if let Some(b) = ds.doc.world_bounds(component) {
                     ds.view.fit(b, 2.0);
                 }
+                s.set_return_point(from, inst);
                 Ok(json!({"id": component}))
             }
+        ),
+        spec!(
+            "component.returnToInstance",
+            "Return to instance",
+            "{}  goes back to the instance the last Go to main component came from: its tab and page, the instance selected and zoomed to. Offered while the main it went to is still the only selection, on that page of that tab; refused once anything else is selected or shown → {id, index}",
+            false,
+            return_to_instance
         ),
         spec!("component.pushChanges", "Push changes to main component", "{id?}", true, push_changes),
         spec!(
@@ -304,7 +313,113 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-fn go_to_library_main(s: &mut Session, library: &str, name: &str, key: NodeId) -> Result<Value> {
+/// Where "Return to instance" goes: the instance Go to main component came from (in the tab with
+/// uid `tab`), and the main it went to (selected on `page` of the tab with uid `main_tab`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReturnPoint {
+    tab: u64,
+    instance: NodeId,
+    main_tab: u64,
+    page: NodeId,
+    main: NodeId,
+}
+
+impl Session {
+    /// After Go to main component from `instance` in the tab with uid `from`: the main now
+    /// selected in the active tab is the way back's starting point.
+    fn set_return_point(&mut self, from: u64, instance: NodeId) {
+        self.return_point = self.ds().ok().and_then(|ds| match ds.selection.as_slice() {
+            [main] => Some(ReturnPoint { tab: from, instance, main_tab: ds.uid, page: ds.page, main: *main }),
+            _ => None,
+        });
+    }
+
+    /// Whether "Return to instance" is on offer: the main Go to main component went to is still
+    /// the only selection, on its page of its tab, and the instance is still in its own tab.
+    /// Once the user selects something else or goes elsewhere the way back is gone for good.
+    /// With another tab in front it is only not on offer there: that is a window showing one of
+    /// its own files while it draws ([`Session::active`] is swapped per window), not navigation,
+    /// which the command that switched tabs already ended it for.
+    pub fn can_return_to_instance(&mut self) -> bool {
+        let Some(r) = &self.return_point else { return false };
+        if self.ds().ok().map(|d| d.uid) != Some(r.main_tab) {
+            return false;
+        }
+        let stands = self.return_point_holds(r);
+        if !stands {
+            self.return_point = None;
+        }
+        stands
+    }
+
+    /// The tab (its uid) whose main "Return to instance" is offered on, while there is a way back.
+    pub fn return_to_instance_tab(&self) -> Option<u64> {
+        self.return_point.as_ref().map(|r| r.main_tab)
+    }
+
+    /// After a command that ran with the tab with uid `tab_before` in front: the way back ends
+    /// when the main's tab no longer has the main alone selected on its page, the instance is
+    /// gone, or the command itself brought another tab to the front. A command routed to a
+    /// file in the background ([`Session::bring_forward`]) changes none of these.
+    pub(crate) fn drop_stale_return_point(&mut self, tab_before: Option<u64>) {
+        let shown = self.ds().ok().map(|d| d.uid);
+        let Some(r) = &self.return_point else { return };
+        let went_elsewhere = shown != tab_before && shown != Some(r.main_tab);
+        if went_elsewhere || !self.return_point_holds(r) {
+            self.return_point = None;
+        }
+    }
+
+    /// The active tab's selection just changed ([`Session::set_selection`], as a canvas click
+    /// does without a command): when that tab is the main's and the main is no longer its only
+    /// selection, the way back is gone for good, whether or not the button is drawn now. A failed
+    /// group brings it back with the selection it undoes.
+    pub(crate) fn drop_return_point_on_reselect(&mut self) {
+        let Some(r) = &self.return_point else { return };
+        if self.ds().is_ok_and(|ds| ds.uid == r.main_tab && ds.selection != [r.main]) {
+            self.return_point = None;
+        }
+    }
+
+    /// The main's tab (in front or not) still has the main alone selected on the page Go to main
+    /// component went to, and the instance is still in its own tab.
+    fn return_point_holds(&self, r: &ReturnPoint) -> bool {
+        self.docs.iter().any(|d| d.uid == r.main_tab && d.page == r.page && d.selection == [r.main])
+            && self.docs.iter().any(|d| d.uid == r.tab && d.doc.contains(r.instance))
+    }
+
+    /// The user left the editor (for Home, or to present): the way back is gone for good, even
+    /// though the main is still the selection when they come back.
+    pub fn forget_return_to_instance(&mut self) {
+        self.return_point = None;
+    }
+}
+
+/// `component.returnToInstance`: back to the tab and page of the instance Go to main component
+/// came from, the instance selected and zoomed to.
+fn return_to_instance(s: &mut Session, _: &Value) -> Result<Value> {
+    let cmd = "component.returnToInstance";
+    let r = s.can_return_to_instance().then(|| s.return_point.take()).flatten().ok_or_else(|| {
+        EngineError::Disabled(
+            cmd.into(),
+            "there is no instance to return to: it is offered after Go to main component, while the main is selected".into(),
+        )
+    })?;
+    let index =
+        s.docs.iter().position(|d| d.uid == r.tab).ok_or_else(|| EngineError::Disabled(cmd.into(), "the instance's tab was closed".into()))?;
+    // The canvas shown now is the one the instance's tab opens on, so the fit is for its size.
+    let viewport = s.ds().map(|d| (d.view.vw, d.view.vh))?;
+    s.active = index;
+    super::edit::select_and_page(s, vec![r.instance])?;
+    let ds = s.ds_mut()?;
+    (ds.view.vw, ds.view.vh) = viewport;
+    if let Some(b) = ds.doc.world_bounds(r.instance) {
+        ds.view.fit(b, 2.0);
+    }
+    Ok(json!({"id": r.instance, "index": index}))
+}
+
+fn go_to_library_main(s: &mut Session, instance: NodeId, library: &str, name: &str, key: NodeId) -> Result<Value> {
     let cmd = "component.goToMain";
     let refuse = |why: String| EngineError::Disabled(cmd.into(), why);
     let path = s
@@ -322,7 +437,7 @@ fn go_to_library_main(s: &mut Session, library: &str, name: &str, key: NodeId) -
     if !crate::file_access::exists(&path) {
         return Err(refuse(format!("the library file of \"{name}\" isn't at {path} any more")));
     }
-    let viewport = s.ds().map(|d| (d.view.vw, d.view.vh))?;
+    let (from, viewport) = s.ds().map(|d| (d.uid, (d.view.vw, d.view.vh)))?;
     let opened = super::file::open(s, &json!({"path": path}))?;
     let ds = s.ds_mut()?;
     (ds.view.vw, ds.view.vh) = viewport;
@@ -338,6 +453,7 @@ fn go_to_library_main(s: &mut Session, library: &str, name: &str, key: NodeId) -
     if let Some(b) = ds.doc.world_bounds(key) {
         ds.view.fit(b, 2.0);
     }
+    s.set_return_point(from, instance);
     Ok(json!({"id": key, "index": opened["index"]}))
 }
 

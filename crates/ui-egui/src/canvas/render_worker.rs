@@ -74,6 +74,8 @@ pub struct Job {
     pub uid: u64,
     /// A transient render belongs to this highlighter gesture, never to the page's stable image.
     pub highlighter_generation: Option<u64>,
+    /// What code shaders read (Motion's preview plays them; see [`crate::FigApp::motion_live`]).
+    pub live: figcraft_render::Live,
     /// A coarse preview may come first when the zoom changes (not in pixel preview, whose pixels
     /// are the point).
     pub zoom_preview: bool,
@@ -184,6 +186,7 @@ fn options(job: &Job) -> figcraft_render::Options {
         magnified_image_pixels: true,
         dots: job.dots,
         dark_sections: job.dark_sections,
+        live: job.live,
         ..Default::default()
     }
 }

@@ -170,6 +170,21 @@ impl FigApp {
         self.session.tool.dev_mode = dev;
     }
 
+    /// The Design panel's Markdown field shown, with the keyboard in it.
+    fn edit_document_source(&mut self) {
+        self.ui.right_tab = RightTab::Design;
+        // Boards hide the Design panel until asked for: the field is in it.
+        self.ui.board_panel |= self.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        // So does a hidden interface, and a narrow window until its button opens the panel.
+        if self.session.ds().is_ok_and(|d| d.view.ui_hidden) {
+            self.run("view.toggleUi", json!({"on": false}));
+        }
+        if self.ui.narrow {
+            self.ui.mobile_panel = Some(MobilePanel::Right);
+        }
+        self.ui.focus_markdown = true;
+    }
+
     /// Act on UI requests queued by commands (dialogs, panels).
     pub fn handle_ui_requests(&mut self) {
         let reqs = std::mem::take(&mut self.session.ui_requests);
@@ -193,6 +208,7 @@ impl FigApp {
                         self.toast(e.to_string());
                     }
                 }
+                "document.editSource" => self.edit_document_source(),
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
                 "panel.designPrototype" => {
                     self.ui.right_tab = if self.ui.right_tab == RightTab::Prototype { RightTab::Design } else { RightTab::Prototype };
@@ -226,6 +242,9 @@ impl FigApp {
                     self.ui.versions = Default::default();
                 }
                 "panel.versionHistory" => versions::open(self),
+                "view.versionCompare" => {
+                    self.ui.version_compare = Some(crate::version_compare::CompareView::requested(&r.data));
+                }
                 "view.devCompare" => {
                     self.ui.dev.compare = dev_compare::CompareView::requested(&r.data);
                 }
@@ -248,7 +267,11 @@ impl FigApp {
                 "dialog.colorProfile" => self.ui.color_profile = self.session.doc().ok().map(|d| d.color_profile),
                 "present" => {
                     if let Some(start) = r.data.get("start").and_then(figcraft_engine::params::id_of) {
-                        tabs::open_present(self, start);
+                        if r.data.get("window").and_then(Value::as_bool) == Some(true) {
+                            present::open_window(self, start);
+                        } else {
+                            tabs::open_present(self, start);
+                        }
                     }
                 }
                 "present.options" => {
@@ -268,7 +291,9 @@ impl FigApp {
                     if let Some(h) = r.data.get("hideUi").and_then(|h| h.as_bool()) {
                         v.hide_ui = h;
                     }
-                    if let Some(p) = self.ui.present.as_mut() {
+                    // The presenter on screen and the one in a window of its own both take them.
+                    let window = self.ui.present_window.as_mut().map(|w| &mut w.pres);
+                    for p in self.ui.present.as_mut().into_iter().chain(window) {
                         p.view.device_frame = v.device_frame;
                         p.view.hotspot_hints = v.hotspot_hints;
                         p.view.inspect = v.inspect;
@@ -362,7 +387,9 @@ impl FigApp {
                 "comment.new" => {
                     let x = r.data.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let y = r.data.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    comments::start_draft(self, x, y);
+                    // A drag with the Comment tool marked out a region.
+                    let area = r.data.get("width").and_then(Value::as_f64).zip(r.data.get("height").and_then(Value::as_f64)).map(|(w, h)| [w, h]);
+                    comments::start_draft_on(self, x, y, area);
                 }
                 "dialog.unsaved" => {
                     // `file.close` refused a file with unsaved changes: ask about it.

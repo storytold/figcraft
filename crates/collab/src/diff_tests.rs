@@ -214,6 +214,8 @@ fn document_level_data_round_trips() {
         x: 1.0,
         y: 2.0,
         anchor: None,
+        // An area comment reaches the others with its region.
+        area: Some([30.0, 0.0, 0.0, 40.0]),
         first: Message { author: "Ada".into(), text: "Hi".into(), created: 1, edited: 0, reactions: vec![], agent: false },
         resolved: false,
         // An AI agent's reply reaches the others with its name and marker.

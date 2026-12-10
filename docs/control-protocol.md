@@ -386,13 +386,14 @@ popovers and fields (`ui.pointer` and `ui.key` drive the canvas tools and shortc
 `events` is a list of `{move: [x, y]}`, `{down: [x, y], button?: "secondary"}`,
 `{up: [x, y], button?}`, `{touch: [x, y], phase: "start" | "move" | "end", finger?}` (a finger on
 a touch screen, 0 by default; finger 0 also moves, presses and lifts the pointer, which then goes
-away, as a touch screen does), `{key, shift?, alt?, cmd?, ctrl?}` (pressed and released; egui key names
-such as `ArrowLeft`, `Escape`, `A`), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?, ctrl?}`
+away, as a touch screen does), `{key, shift?, alt?, cmd?, ctrl?, pressed?}` (pressed and released; egui key names
+such as `ArrowLeft`, `Escape`, `A`; `pressed: true` only puts the key down and `pressed: false` only
+lets it go, to hold it for a key/gamepad trigger's hold time), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?, ctrl?}`
 (a mouse wheel at the pointer: the content moves by that many points, so a negative `dy` scrolls down)
 `{leave: true}` (the pointer left the window), `{hold: {alt?, shift?, cmd?, ctrl?}}` (keep those modifier
 keys down for the frames that follow, e.g. Alt while dragging a component from the Assets panel onto
-an instance to swap it; all false releases them) and `{gamepad: "A" | "Gamepad A" | 0}` (a
-controller button pressed in the prototype playing, the presenter's or else the preview pane's: a
+an instance to swap it; all false releases them) and `{gamepad: "A" | "Gamepad A" | 0, pressed?}` (a
+controller button pressed and released in the prototype playing (`pressed` as for keys), the presenter's or else the preview pane's: a
 short name, a key/gamepad trigger's name or a standard layout index 0–16; an error when no prototype
 plays); positions are window points. As for `ui.key`, `cmd` is Cmd on macOS and Ctrl elsewhere, and
 on macOS `ctrl` is the separate Control key. Events of one call
@@ -411,7 +412,7 @@ file; a batch whose file changed before a frame took it is not applied, and its 
 
 Invoke a menu item exactly like clicking it (this may open a dialog). Returns `{ok, lastError}`.
 
-### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, notices?}`
+### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, versionCompare?, versionCompareMode?, notices?}`
 
 Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins`, `theme`,
 `home` (bool), `homeSection` (`recents`, `online` or `templates`: which section the home screen shows, as `ui.inspect` reports it; opening
@@ -433,8 +434,10 @@ open the layers search with that filter; `null` closes it), `collapseLayers` (tr
 layers tree), `exportPreview` (bool: the Design panel Export section's preview), `preview` (true or a
 frame id: open the prototype preview pane like `proto.preview`; false or `null` closes it),
 `previewWindow` (bool: show the open preview pane in an OS window of its own, or back over the
-canvas; a one-window build and a running screen reader keep it over the canvas; `ui.inspect`
-reports it as `previewWindow`), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
+canvas; a one-window build keeps it over the canvas; `ui.inspect`
+reports it as `previewWindow`), `presentWindow` (false or `null`: close the presentation in an OS
+window of its own, which `proto.present {window: true}` opens, ending it; `ui.inspect` reports its
+player as `presentWindow`, `null` without one), `presentScroll` (`[x, y]`: scroll the presented screen, the full window's else the pane's, clamped
 to what it can scroll), `colorProfileDialog` (`srgb|displayP3`: open File ▸ Color profile with that
 profile chosen; `null` closes it), `stylePicker` (`fill|stroke|effect|grid|text`: open the style
 picker for the selection, `text` being the text style browser of the Typography section; `null`
@@ -444,7 +447,7 @@ Prototype panel; `null` closes it), `contextMenu` (`[sx, sy]`: right-click the c
 point, selecting what is under it (with `cmd: true`, the nested layer) and opening the context menu;
 `null` closes it), `contextSelectLayer` (bool: open the context menu's Select layer submenu, which
 lists every layer under the click). Comments: `commentOpen` (a thread id opens its popover, `null`
-closes it), `commentDraft` (`{x, y}`: start a new comment there), `commentFilter`
+closes it), `commentDraft` (`{x, y, width?, height?}`: start a new comment there; with `width` and `height`, both positive, on the page rectangle from `x, y`, its top-left corner, as a drag with the Comment tool does; `ui.inspect` reports the open draft's region as `comments.draftArea`, `[width, height]` or null), `commentFilter`
 (`open|resolved|mine|unread|all`: what the Comments panel and the pins show), `commentSort`
 (`date|page`), `commentSearch` (the panel's search text), `commentReply` (the open thread's reply
 text, focused with the cursor at its end: an `@` there shows the mention picker), `commentEdit` (a
@@ -454,7 +457,7 @@ frame or section id opens the Compare changes view, like `dev.compare {id, show:
 true}`; `null` closes it) with `devCompareVersion` (a version id to compare with; `null`: when it
 was marked ready for dev), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
 overlay slider, 0–1), `annotationFilter` (`all`, `none` for uncategorised, or a category id or name:
-the annotations the canvas shows). `resetFrameStats` (true: start `framesDrawn`,
+the annotations the canvas shows). `versionCompare` (`{from?, to?}`, version ids, left out or `null` for the current file, opens the window comparing two versions, like `version.compare {from, to, show: true}`; `null` closes it) with `versionCompareMode` (`sideBySide|overlay`). `resetFrameStats` (true: start `framesDrawn`,
 `frameTimes` and `repaintCauses` over). `notices` (true opens the tab bar's notifications list,
 refused in a view-only window, which has no tab bar; false closes it and marks every message read,
 `"clear"` empties it). Returns `ui.inspect` (which reports `stylePicker`,
@@ -488,9 +491,9 @@ selection, else the page's top-level layers. Returns the export result: written 
 ### `window.new {path?, index?}`
 
 Open a window: with open file `index` moved into it (from whichever window has it), the file at
-`path`, or a new file. Returns `{window}` (its id); it comes to the front. The browser build and a
-running screen reader keep one window (only the main window has an accessibility tree): the file
-opens as a tab there and the reply is an error saying so. The `window.new` command does the same
+`path`, or a new file. Returns `{window}` (its id); it comes to the front. The browser build keeps
+one window: the file opens as a tab there and the reply is an error saying so. Every window has
+its own accessibility tree, so a running screen reader changes nothing. The `window.new` command does the same
 for menus, the Actions palette and `engine.execute`.
 
 ### `window.list {}`
@@ -538,22 +541,40 @@ on, a copy that can't be written refuses the quit with an error and leaves the f
 ### Session restore
 
 The desktop app keeps its windows and tabs with the preferences as they change and opens them
-again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh` starts without
-them. `ui.inspect` reports it as `session`:
+again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh`, or holding
+Shift as the app starts (Windows, macOS, X11), starts without them. `ui.inspect` reports it as `session`:
 
-- `saved`: the session kept now, `{windows: [{rect, maximized, fullscreen, monitor, tabs: [{path}
+- `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path}
   | {server, file}, page, view: [cx, cy, zoom]], front, leftTab, rightTab, leftCollapsed,
   panelWidths}]}`, the main window first. Tabs are saved files and your online files (their
   server and id, never a token); documents never saved aren't in it.
+  `rect` and `monitor` are in the points of the screen the window was on, and `scale` is that
+  screen's pixels a point, so a window comes back at the same place and size in pixels on a
+  screen of another scale than the main window's. A session kept without `scale` is read in
+  the main window's points.
 - `startOnHome`: the preference that starts on the Home screen instead (`pref.startOnHome {on?}`).
-- `offered`: this run started without the last run's session (that preference, `--fresh`, or the
+- `offered`: this run started without the last run's session (that preference, `--fresh`, Shift held at start, or the
   last run never got through restoring), and `session.restore` brings it back.
 - `joining`: restored online files still on their way from their servers.
-- `monitors`: the screens the app knows, `[[x, y, width, height]]`.
+- `unreachable`: open tabs of restored online files whose server couldn't be reached.
+- `monitors`: the screens the app knows, `[[x, y, width, height]]` in the main window's points,
+  and `monitorScales`: each one's own scale (the system's pixels a point there).
 
 `engine.execute {command: "session.restore", params: {session?}}` restores the session on offer
-(else the one kept), or the saved session given: it returns `{windows, opened, joining, missing}`
-and the windows are placed at the main window's next frame (`window.list` shows them).
+(else the one kept), or the saved session given: it returns `{windows, opened, joining,
+unreachable, missing}` and the windows are placed at the main window's next frame (`window.list`
+shows them). `unreachable` names the online files whose join was refused at once; one whose
+server fails the join later becomes such a tab too.
+
+An online file whose server can't be reached (it is down, or the computer is offline) still comes
+back as a tab in its saved place: an empty document named after the file that can't be edited,
+whose canvas says why, with Try again. `engine.execute {command: "session.retry", params:
+{index?}}` (the tab in front by default) joins it again from its record on this computer, never
+with a token kept anywhere else, and returns `{session, status}`; when the file arrives it takes
+the tab's place, on the page and at the view it was left at. When the server still can't be
+reached, the tab stays and says why. Closing the tab forgets it and calls off a retry on its way.
+Saved files that are gone are different: they are skipped and named in `missing`, as are online
+files no longer recorded on this computer or removed from their server.
 
 ## Example session (shell)
 
@@ -593,6 +614,12 @@ app. It is opt-in: the page installs `window.figcraft` only when its URL has a `
 | `figcraft.openFile(name, bytes)` | runs `file.open` with the bytes as `data` and resolves with its result |
 | `figcraft.captureDownloads(on)` | while on, a save or export is kept in the page instead of downloaded |
 | `figcraft.files()` / `figcraft.readFile(name)` | the kept files (`{path, size}`) / one of them as a `Uint8Array` |
+
+A document a host page opened (`?host=parent` or `data-host="page"`, see `packaging/web/README.md`)
+has no path in the browser: `file.save` with no `path` then saves it as the user's Save does, handing
+it to the page as `figcraft:save` under the page's file name. It resolves with the save's `name` and
+`saved` (`pending: true` while a confirmed save waits for the page), or rejects when it wasn't handed
+over.
 
 Errors reject with an `Error` carrying the method's message. Requests run on the UI's next frame, so a
 hidden tab (whose frames the browser pauses) answers when it is shown again.

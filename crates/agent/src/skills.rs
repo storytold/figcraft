@@ -78,7 +78,13 @@ pub fn load(dir: Option<&Path>) -> Vec<Skill> {
             if path.extension().and_then(|x| x.to_str()) != Some("md") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    log::debug!("can't read a skill file: {}", e.kind());
+                    continue;
+                }
+            };
             if let Some((name, description, body)) = parse(&text) {
                 let body = crate::neutral::clip(&body, MAX_BODY);
                 own.push(Skill { name, description, body, builtin: false, file: Some(path) });
@@ -99,10 +105,10 @@ pub fn save(dir: &Path, name: &str, description: &str, body: &str, old: Option<&
     if name.is_empty() {
         return Err("a skill needs a name".into());
     }
-    std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't create the skills folder: {}", e.kind()))?;
     let path = dir.join(format!("{}.md", slug(name)));
     let text = to_text(name, description, body);
-    let write_err = |e: std::io::Error| format!("can't write {}: {e}", path.display());
+    let write_err = |e: std::io::Error| format!("can't write the skill file: {}", e.kind());
     // Two names can share a file name ("Brand voice", "Brand-voice"): only this skill's own file is
     // replaced; any other file there, unreadable or not a skill included, is left alone.
     let own = old == Some(path.as_path())
@@ -113,7 +119,10 @@ pub fn save(dir: &Path, name: &str, description: &str, body: &str, old: Option<&
         use std::io::Write as _;
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!("another file is saved as {}; give this skill a different name", path.display())
+                format!(
+                    "another file is saved as {}; give this skill a different name",
+                    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                )
             } else {
                 write_err(e)
             }
@@ -122,8 +131,10 @@ pub fn save(dir: &Path, name: &str, description: &str, body: &str, old: Option<&
     }
     if let Some(old) = old
         && old != path
+        && let Err(e) = std::fs::remove_file(old)
+        && e.kind() != std::io::ErrorKind::NotFound
     {
-        let _ = std::fs::remove_file(old);
+        log::warn!("can't remove the old skill file: {}", e.kind());
     }
     Ok(path)
 }

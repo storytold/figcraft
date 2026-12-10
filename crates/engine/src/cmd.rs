@@ -96,6 +96,7 @@ fn registry() -> &'static Registry {
         list.extend(image::specs());
         list.extend(variables::specs());
         list.extend(variables_io::specs());
+        list.extend(crate::assets::variable_suggest::specs());
         list.extend(component::specs());
         list.extend(library::specs());
         list.extend(proto::specs());
@@ -123,9 +124,11 @@ fn registry() -> &'static Registry {
         list.extend(crate::collab::specs());
         list.extend(crate::branches::specs());
         list.extend(crate::plugins::specs());
+        list.extend(crate::plugin_store::specs());
         list.extend(crate::plugin_directory::specs());
         list.extend(crate::widgets::specs());
         list.extend(crate::live::specs());
+        list.extend(crate::agent::specs());
         list.extend(crate::online::specs());
         list.extend(crate::invite_links::specs());
         list.extend(crate::templates::specs());
@@ -134,6 +137,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::textfit::specs());
         list.extend(crate::board::specs());
         list.extend(crate::board::tape_specs());
+        list.extend(crate::board::sticker_specs());
         list.extend(facilitate::specs());
         list.extend(crate::board_grid::specs());
         list.extend(crate::board_table::specs());

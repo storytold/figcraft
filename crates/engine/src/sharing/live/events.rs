@@ -23,6 +23,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.sent = None;
     live.signals = false;
     live.shared_branches = false;
+    live.shared_versions = false;
     live.chats.clear();
     live.chat.clear();
     live.spotlight = None;
@@ -306,7 +307,7 @@ impl Session {
             (Signal::EMOTE, Some(name)) => {
                 let (Some((kind, page, x, y)), Some(uid)) = (sig.emote_of(), live.doc_uid) else { return };
                 let Some(emote) = crate::board::Emote::from_id(kind) else { return };
-                if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid && crate::board::is_board(&d.doc)) {
+                if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
                     crate::board::record_emote(ds, crate::board::EmoteBurst { emote, page, x, y, at: web_time::Instant::now(), by: Some(name) });
                 }
             }
@@ -316,6 +317,10 @@ impl Session {
                 live.spotlighting = false;
                 live.follow = Some(peer);
                 live.followed = None;
+                // Their view takes over from an AI agent's in the same file.
+                if live.tab.is_some_and(|t| crate::agent::follows_in(self.agent_follow.as_ref(), t)) {
+                    self.agent_follow = None;
+                }
                 self.message = Some(format!("{name} is spotlighting: you follow their view (move it to stop)"));
             }
             (Signal::SPOTLIGHT, Some(name)) if live.spotlight == Some(peer) => {
@@ -382,11 +387,25 @@ impl Session {
         Ok(sig.text)
     }
 
+    /// Why an emote can't go to the others in the active document's session now, if it can't.
+    pub fn emote_blocker(&self) -> Option<&'static str> {
+        let live = self.live();
+        if live.status != Status::Live {
+            Some("emotes need a live session")
+        } else if !live.signals {
+            Some("the session's host runs an older version without emotes")
+        } else if !self.live_shared() {
+            Some("the file in front isn't the live session's file")
+        } else {
+            None
+        }
+    }
+
     /// Pass a `kind` emote at `(x, y)` on `page` on to the others in the active document's session.
     /// False when nobody else gets it: no live session, a host without signals, or a tab that isn't
     /// the session's document.
     pub(crate) fn live_emote(&mut self, kind: &str, page: NodeId, x: f64, y: f64) -> bool {
-        if self.signal_blocker().is_some() || !self.live_shared() {
+        if self.emote_blocker().is_some() {
             return false;
         }
         let Some(id) = self.live_mut().map(|l| l.id) else { return false };
@@ -587,8 +606,12 @@ impl Session {
 
     /// Why document `uid` can't be edited now, if it can't: you may only view it (or view and
     /// comment on it: see [`live_comment_edit`](Self::live_comment_edit)) in its session, or it is
-    /// on its way to a server.
+    /// on its way to a server, or it is the empty tab of an online file whose server couldn't be
+    /// reached when the session was restored.
     pub fn live_read_only(&self, uid: u64) -> Option<&'static str> {
+        if self.restore.unreachable(uid).is_some() {
+            return Some(crate::restore::UNREACHABLE);
+        }
         let live = self.live.doc(uid)?;
         match &live.client {
             Some(c) => limited_by(c.access()),

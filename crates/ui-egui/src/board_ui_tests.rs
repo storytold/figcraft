@@ -80,7 +80,8 @@ fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let star = BoardShape::ALL.iter().position(|b| *b == BoardShape::Star).unwrap();
     pick_option(&mut u, 3, star, BoardShape::ALL.len());
     assert_eq!(u.app.session.tool.board.shape, BoardShape::Star);
-    pick_option(&mut u, 7, 1, Stamp::ALL.len());
+    let stamps = Stamp::ALL.len() + figcraft_doc::Sticker::ALL.len();
+    pick_option(&mut u, 7, 1, stamps);
     assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.stamp), (ToolId::Stamp, Stamp::Heart));
     // The connector's button picks it; the ink group's flyout lists the marker's siblings.
     let connector = pos2(group_x(&u, 4) + 16.0, pill(&u).center().y);
@@ -89,6 +90,36 @@ fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let ink_caret = pos2(group_x(&u, 1) + 42.0, pill(&u).center().y);
     click(&mut u, ink_caret);
     assert_eq!(u.app.ui.tool_flyout, Some("ink"));
+}
+
+/// The Stamp flyout offers the stickers after the stamps, each named for screen readers; one
+/// picked, a click on the board places it there, stuck to the sticky under it.
+#[test]
+fn the_stamp_flyout_picks_a_sticker_that_a_click_places() {
+    use figcraft_doc::Sticker;
+    let mut u = board();
+    let sticky = id(&u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap());
+    u.ctx.enable_accesskit();
+    let of = Stamp::ALL.len() + Sticker::ALL.len();
+    let rocket = Stamp::ALL.len() + Sticker::ALL.iter().position(|k| *k == Sticker::Rocket).unwrap();
+    pick_option(&mut u, 7, rocket, of);
+    assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.sticker), (ToolId::Stamp, Some(Sticker::Rocket)));
+    // Opened again, it lists every sticker by name, the picked one on.
+    let caret = pos2(group_x(&u, 7) + 42.0, pill(&u).center().y);
+    click(&mut u, caret);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    for k in Sticker::ALL {
+        assert!(nodes.iter().any(|(_, n)| n.label() == Some(k.label())), "{} in the flyout", k.label());
+    }
+    u.app.ui.tool_flyout = None;
+    u.frame(vec![]);
+    let at = u.app.to_screen(100.0, 100.0);
+    click(&mut u, at);
+    let doc = u.app.session.doc().unwrap();
+    let placed = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticker { .. }))).expect("a sticker placed");
+    assert!(matches!(placed.board, Some(BoardItem::Sticker { sticker: Sticker::Rocket, on: Some(o), .. }) if o == sticky));
+    let c = doc.world_bounds(placed.id).unwrap().center();
+    assert!((c.x - 100.0).abs() < 1.0 && (c.y - 100.0).abs() < 1.0, "at the click: {c:?}");
 }
 
 #[test]
@@ -142,7 +173,7 @@ fn the_selection_bar_recolours_reshapes_and_restyles() {
     }
     let cell = nodes.iter().find(|(_, n)| n.label() == Some("Ellipse")).and_then(|(_, n)| n.bounds()).unwrap();
     click(&mut u, pos2(((cell.x0 + cell.x1) / 2.0) as f32, ((cell.y0 + cell.y1) / 2.0) as f32));
-    assert_eq!(u.app.session.doc().unwrap().node(shape).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Ellipse }));
+    assert_eq!(outline_of(&u.app.session.doc().unwrap().node(shape).unwrap().board), Some(BoardShape::Ellipse));
 }
 
 #[test]
@@ -233,7 +264,7 @@ fn the_next_shape_from_the_keyboard_comes_connected_and_goes_on_typing() {
     let doc = u.app.session.doc().unwrap();
     let te = u.app.session.ds().unwrap().text_edit.clone().expect("typing in the new shape");
     let b = figcraft_engine::board::owner_of_text(doc, te.id).unwrap();
-    assert!(matches!(doc.node(b).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Diamond })));
+    assert!(matches!(doc.node(b).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Diamond, .. })));
     let joined = doc.nodes().any(|n| {
         matches!(&n.board, Some(BoardItem::Connector(k)) if k.from == figcraft_doc::End::Node { node: a, side: figcraft_doc::Side::Right, at: None }
             && k.to == figcraft_doc::End::Node { node: b, side: figcraft_doc::Side::Left, at: None })
@@ -538,7 +569,7 @@ fn parent(u: &Ui, n: NodeId) -> Option<NodeId> {
 }
 
 fn mind_nodes(u: &Ui) -> usize {
-    u.app.session.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count()
+    u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count()
 }
 
 fn middle(u: &Ui, n: NodeId) -> f64 {
@@ -579,7 +610,7 @@ fn the_shapes_flyout_ends_in_a_mind_map_that_a_click_places_and_types_in() {
     u.frame(vec![Event::Text("Plan".into())]);
     assert_eq!(text_of_node(&u, root), "Plan");
     let x1 = u.app.session.doc().unwrap().world_bounds(root).unwrap().x1;
-    for n in u.app.session.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode) && n.id != root) {
+    for n in u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. })) && n.id != root) {
         let k = u.app.session.doc().unwrap().world_bounds(n.id).unwrap();
         assert!((k.x0 - (x1 + 88.0)).abs() < 1e-6, "the map followed the typing");
     }
@@ -809,4 +840,12 @@ fn a_selected_code_block_has_a_language_menu() {
     // Undo puts the language back.
     u.app.run("edit.undo", json!({}));
     assert_eq!(code_language(&u, block), Some(figcraft_doc::CodeLanguage::Typescript));
+}
+
+/// The outline of a board shape item, whatever else it keeps (`fit`).
+fn outline_of(b: &Option<BoardItem>) -> Option<BoardShape> {
+    match b {
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
+        _ => None,
+    }
 }

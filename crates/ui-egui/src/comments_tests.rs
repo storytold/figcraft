@@ -175,6 +175,74 @@ fn your_pins_drag_onto_another_frame() {
 }
 
 #[test]
+fn a_comment_tool_drag_posts_an_area_comment_and_a_click_a_point_one() {
+    let mut s = Session::new();
+    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 400, "height": 300})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 200, "cy": 150}));
+    u.app.run("tool.set", json!({"tool": "comment"}));
+    let (from, to) = (u.app.to_screen(40.0, 30.0), u.app.to_screen(160.0, 110.0));
+    u.button(from, true);
+    for k in 1..=4 {
+        u.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+    }
+    assert!(u.app.session.tool.overlay.comment_area.is_some(), "the region shows while dragging");
+    u.button(to, false);
+    u.frame(vec![]);
+    let area = comments(&u)["draftArea"].clone();
+    assert!(area[0].as_f64().unwrap() > 0.0 && area[1].as_f64().unwrap() > 0.0, "the draft is about a region: {area}");
+    u.frame(vec![Event::Text("Tighten this group".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    let c = doc.comments.last().expect("posted").clone();
+    assert_eq!(c.anchor, Some(f));
+    let b = c.area_bounds(doc).expect("an area comment");
+    assert!(b.x0 < 45.0 && b.y0 < 35.0 && b.x1 > 155.0 && b.y1 > 105.0, "the region dragged: {b:?}");
+    assert_eq!(comments(&u)["open"], c.id, "its thread opens");
+    // A click is a comment on a point, as before.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    let p = u.app.to_screen(300.0, 200.0);
+    click(&mut u, p);
+    assert!(comments(&u)["draft"].is_array() && comments(&u)["draftArea"].is_null());
+}
+
+#[test]
+fn hovering_a_panel_row_shows_its_area_when_its_pin_is_in_a_cluster() {
+    let mut s = Session::new();
+    // Two area comments whose pins sit a few points apart: they draw as one cluster.
+    let area = |s: &mut Session, x: f64, text: &str| {
+        s.execute("comment.add", &json!({"x": x, "y": 100, "width": 120, "height": 80, "text": text})).unwrap()["id"].as_u64().unwrap()
+    };
+    let a = area(&mut s, 100.0, "First");
+    area(&mut s, 104.0, "Second");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 150, "cy": 150}));
+    u.app.run("tool.set", json!({"tool": "comment"}));
+    u.frame(vec![]);
+    assert!(crate::comments::shown_areas(&u.app, None).is_empty(), "no region shows unasked");
+    u.app.ui.comments.panel_hover = Some(a);
+    let shown = crate::comments::shown_areas(&u.app, None);
+    assert_eq!(shown.len(), 1, "the hovered row's region shows: {shown:?}");
+    let first = shown[0][0];
+    assert!(first.distance(u.app.to_screen(100.0, 100.0)) < 0.5 && shown[0][2].distance(u.app.to_screen(220.0, 180.0)) < 0.5, "{shown:?}");
+}
+
+#[test]
+fn a_panel_rows_region_goes_when_the_panel_is_hidden() {
+    let mut s = Session::new();
+    let a = s.execute("comment.add", &json!({"x": 100, "y": 100, "width": 120, "height": 80, "text": "Area"})).unwrap()["id"].as_u64().unwrap();
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 150, "cy": 150}));
+    u.app.run("tool.set", json!({"tool": "comment"}));
+    u.app.ui.comments.panel_hover = Some(a);
+    // The interface hidden (the Comment tool still on), no panel row is under the pointer.
+    u.app.run("view.toggleUi", json!({"on": true}));
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.comments.panel_hover, None);
+    assert!(crate::comments::shown_areas(&u.app, None).is_empty());
+}
+
+#[test]
 fn shift_c_hides_the_pins_and_escape_closes_a_thread() {
     let mut s = Session::new();
     let c = add(&mut s, 100.0, 100.0, "Hello", "Sam");
@@ -305,6 +373,38 @@ fn present_comment_mode() -> (Ui, figcraft_doc::NodeId, figcraft_doc::NodeId, Po
     assert_eq!(u.app.inspect()["presenter"]["comments"], true);
     let screen = egui::Rect::from_min_size(pos2(0.0, 80.0), vec2(1440.0, 820.0));
     (u, f, other, screen.center() - vec2(200.0, 150.0))
+}
+
+/// The area-comment regions a frame painted (closed paths with the region's wash), as points.
+fn painted_areas(out: &egui::FullOutput) -> Vec<Vec<Pos2>> {
+    let wash = crate::theme::ACCENT.gamma_multiply(0.08);
+    out.shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Path(p) if p.closed && p.fill == wash => Some(p.points.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_presenter_shows_an_area_comments_region_on_hover_and_while_open() {
+    let (mut u, _, _, frame_min) = present_comment_mode();
+    // The frame is at (50, 40) on the page: a region from (100, 80), 120 by 60, inside it.
+    u.app.run("comment.add", json!({"x": 100, "y": 80, "width": 120, "height": 60, "text": "This block", "anchor": true}));
+    let corner = frame_min + vec2(50.0, 40.0);
+    let near = |a: &[Pos2], p: Pos2| a.iter().any(|q| q.distance(p) < 1.5);
+    let out = u.frame_output(vec![Event::PointerMoved(frame_min + vec2(300.0, 250.0))]);
+    assert!(painted_areas(&out).is_empty(), "no region shows unasked");
+    // Over its pin, its region shows where it is on the presented frame.
+    let out = u.frame_output(vec![Event::PointerMoved(corner + vec2(14.0, -14.0))]);
+    let shown = painted_areas(&out);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(near(&shown[0], corner) && near(&shown[0], corner + vec2(120.0, 60.0)), "{shown:?}");
+    // Opened, it stays while the pointer is elsewhere.
+    click(&mut u, corner + vec2(14.0, -14.0));
+    let out = u.frame_output(vec![Event::PointerMoved(frame_min + vec2(300.0, 250.0))]);
+    assert_eq!(painted_areas(&out).len(), 1, "the open thread's region shows");
 }
 
 fn comment_count(u: &Ui) -> usize {

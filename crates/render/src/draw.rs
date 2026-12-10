@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{BlendMode, Paint, PaintKind};
-use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
+use figcraft_doc::{Document, Effect, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 use figcraft_pathops::PathOpsError;
 use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, PixmapPaint, Transform};
@@ -39,12 +39,17 @@ pub struct Ctx<'a, 'd> {
     pub under: Option<&'a Under<'a>>,
     /// Seconds into animated GIFs (0: their first frame; only the presenter plays them).
     pub time: f64,
+    /// What code shaders read ([`crate::Live`]).
+    pub live: crate::Live,
     /// Paint bounds already worked out in this render.
     pub bounds: &'a Bounds<'d>,
     /// Drawing only what a pass-through layer casts its shadows from, before it draws again onto
     /// the canvas: layers inside don't draw twice themselves (nested, the draws would double at
     /// each level).
     pub casting: bool,
+    /// Drawing a mask's pixels: a shown mask in it masks without drawing itself too (nested shown
+    /// masks would otherwise draw twice at each level).
+    pub masking: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
 }
@@ -228,7 +233,7 @@ fn paint_each(
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, ctx.time, ctx.preview) else { continue };
+        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
         let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
         let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
@@ -301,11 +306,27 @@ fn ring_stroke(n: &Node, closed: bool) -> bool {
     plain_stroke(n) && closed && props.align != StrokeAlign::Center
         // An outside ring grows square corners as miters; other joins take the generic outline.
         && !(props.align == StrokeAlign::Outside && props.join != StrokeJoin::Miter && n.corners.radii.contains(&0.0))
+        // Inside, the corners moved in by the weight must still fit the box moved in, or the ring
+        // would refit them and its band would narrow round the corner. (Outside they always fit,
+        // and a weight that fits also fits at half.)
+        && (props.align != StrokeAlign::Inside || offset_corners_fit(n, props.weight))
+}
+
+/// Whether `n`'s drawn corner radii, moved `inset` inwards, still fit its box moved in as much, so
+/// [`ring`] offsets them as they are. True for a shape [`ring`] doesn't draw as a rounded box, or
+/// one inset to nothing.
+fn offset_corners_fit(n: &Node, inset: f64) -> bool {
+    let (ww, hh) = (n.width - 2.0 * inset, n.height - 2.0 * inset);
+    if !(ww > 0.0 && hh > 0.0 && n.corners.style.is_round() && n.corners.smoothing == 0.0) {
+        return true;
+    }
+    let moved = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii).map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
+    figcraft_geom::fit_radii(ww, hh, moved).iter().zip(moved).all(|(a, b)| (a - b).abs() <= 1e-9 * b.max(1.0))
 }
 
 /// A rect's or full ellipse's outline moved `inset` inwards (outwards when negative), `None` for
 /// other shapes or one inset to nothing.
-fn ring(n: &Node, inset: f64) -> Option<BezPath> {
+pub(crate) fn ring(n: &Node, inset: f64) -> Option<BezPath> {
     let (x0, y0, ww, hh) = (inset, inset, n.width - 2.0 * inset, n.height - 2.0 * inset);
     if ww <= 0.0 || hh <= 0.0 {
         return None;
@@ -319,7 +340,8 @@ fn ring(n: &Node, inset: f64) -> Option<BezPath> {
         | NodeKind::Section { .. }
             if n.corners.style.is_round() && n.corners.smoothing == 0.0 =>
         {
-            let radii = n.corners.radii.map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
+            // The drawn (fitted) radii, offset: a constant-width band round the corner as drawn.
+            let radii = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii).map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
             let mut p = figcraft_geom::rounded_rect(ww, hh, radii, 0.0);
             p.apply_affine(Affine::translate((x0, y0)));
             Some(p)
@@ -811,7 +833,7 @@ fn shadows_only(n: &Node) -> bool {
         && !n.isolates_children()
         && n.effects
             .iter()
-            .filter(|e| e.visible)
+            .filter(|e| e.shows())
             .all(|e| matches!(&e.kind, EffectKind::DropShadow(s) if s.blend == BlendMode::Normal || s.color.a <= 0.0))
 }
 
@@ -837,7 +859,7 @@ pub(crate) fn outline_cast(doc: &Document, n: &Node, lod: bool) -> Option<Vec<sh
 fn needs_layer(n: &Node) -> bool {
     n.opacity < 0.999
         || !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
-        || n.effects.iter().any(|e| e.visible)
+        || n.effects.iter().any(Effect::shows)
         || n.isolates_children()
 }
 
@@ -924,7 +946,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     }
     let _depth = LayerDepth::enter(depth);
     let outline = ctx.outline_mode || ctx.outlined.contains(&id);
-    if n.is_mask || n.opacity <= 0.0 && n.visible {
+    if n.is_mask && !n.show_mask || n.opacity <= 0.0 && n.visible {
         return;
     }
     if !n.visible {
@@ -1109,8 +1131,10 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     } else {
         // Kept apart, the backdrop isn't in the layer yet: the shadows are cast from the content
         // with the layer effects it will get (a copy only when it gets some).
-        let layer_fx =
-            n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Noise(_) | EffectKind::Texture(_)));
+        let layer_fx = n
+            .effects
+            .iter()
+            .any(|e| e.shows() && matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_)));
         let content = (casts && layer_fx).then(|| {
             let mut c = layer.clone();
             layer_effects(ctx, &mut c, n, id, lxf);
@@ -1169,7 +1193,7 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
     if n.blend != BlendMode::PassThrough || n.opacity < 0.999 || backdrop {
         return false;
     }
-    if !n.effects.iter().filter(|e| e.visible).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
+    if !n.effects.iter().filter(|e| e.shows()).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
         return false;
     }
     if shadow::inner_from_pixels(doc, n) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
@@ -1202,13 +1226,18 @@ fn backdrop_layer(ctx: &Ctx, pix: &Pixmap, n: &Node, sh: &shadow::Outline, at: (
     backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale })
 }
 
-/// Node `n`'s layer blur, noise and texture on its `layer`, in list order.
+/// Node `n`'s layer blur, noise, texture and shader on its `layer`, in list order.
 fn layer_effects(ctx: &Ctx, layer: &mut Pixmap, n: &Node, id: NodeId, lxf: Affine) {
     for e in n.effects.iter().filter(|e| e.visible) {
         match &e.kind {
             EffectKind::LayerBlur(b) => blur::apply(layer, b, (n.width, n.height), lxf, ctx.scale),
             EffectKind::Noise(nz) => grain::noise(layer, nz, lxf, id.0 as u32),
             EffectKind::Texture(t) => grain::texture(layer, t, lxf, ctx.scale, id.0 as u32),
+            EffectKind::Shader(s) => {
+                // The pointer in the layer's own coordinates.
+                let pointer = ctx.live.pointer.map(|p| ctx.doc.world_transform(id).inverse() * p);
+                crate::shader::shader(layer, s, lxf, (n.width, n.height), ctx.live.time, pointer);
+            }
             _ => {}
         }
     }
@@ -1279,7 +1308,7 @@ fn fill_vector_regions(ctx: &Ctx, pix: &mut Pixmap, n: &Node, network: &figcraft
 fn snapping_box(n: &Node) -> Option<Rect> {
     let boxed = matches!(n.kind, NodeKind::Rectangle | NodeKind::Frame) && n.corners.uniform() == Some(0.0);
     let filled = n.fills.iter().any(|p| p.visible && p.opacity > 0.0);
-    let bare = !n.has_visible_stroke() && n.children.is_empty() && !n.effects.iter().any(|e| e.visible);
+    let bare = !n.has_visible_stroke() && n.children.is_empty() && !n.effects.iter().any(Effect::shows);
     if !(boxed && filled && bare && n.visible && !n.is_mask && n.opacity > 0.0 && lod::axis_aligned(n.transform)) {
         return None;
     }
@@ -1575,8 +1604,14 @@ fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize
     for run in Document::paint_runs_of(&nodes, n.layout.as_ref().is_some_and(|l| l.reverse_z)) {
         let (Some(&c), Some(Some(cn))) = (kids.get(run.start), nodes.get(run.start)) else { continue };
         if cn.is_mask && cn.visible {
+            // Inside a mask's own pixels, a shown alpha or luminance mask draws once and masks
+            // through those same pixels: drawn twice, nested ones would double at every level.
+            let once = cn.show_mask && ctx.masking && cn.mask_type != figcraft_doc::MaskType::Vector;
+            if cn.show_mask && !once {
+                draw_layer(ctx, pix, cn, xf, depth + 1);
+            }
             // Everything above the mask (until the next mask) is clipped by its alpha.
-            draw_masked(ctx, pix, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth);
+            draw_masked(ctx, pix, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth, once);
         } else {
             draw_layer(ctx, pix, cn, xf, depth + 1);
         }
@@ -1622,6 +1657,7 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
         return None;
     }
     let mut mask_px = Pixmap::new(w, h)?;
+    let ctx = &Ctx { masking: true, ..*ctx };
     let mut m2 = m.clone();
     m2.is_mask = false;
     let mxf = xf * m2.transform;
@@ -1646,7 +1682,8 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
     Some(mask_px)
 }
 
-fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize) {
+/// With `shown`, the mask also draws under `content`, from the pixels it masks with.
+fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
     // Only over the pixels the group can paint, not the whole pixmap.
     let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return };
     let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
@@ -1655,6 +1692,10 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
     let m = ctx.doc.node(mask_id);
     let mask_px = match m {
+        Some(m) if shown => Pixmap::new(w, h).map(|mut px| {
+            draw_layer(ctx, &mut px, m, axf, depth + 1);
+            px
+        }),
         Some(m) => mask_pixels(ctx, m, (w, h), axf, depth),
         None => Pixmap::new(w, h),
     };
@@ -1671,6 +1712,9 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     }
     // A mask applies to a pixmap of its own size: through it onto a copy of the area, put back.
     let Some(mut onto) = pix.clone_rect(area) else { return };
+    if shown {
+        onto.draw_pixmap(0, 0, mask_px.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
     onto.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&mask));
     backdrop::replace(pix, (ax, ay), &onto, None);
 }
@@ -1772,11 +1816,11 @@ pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
     if !(det.is_finite() && det.abs() > 1e-12 && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
         return false;
     }
-    let max_r = w.min(h) / 2.0;
     // Only a plain round corner is tested as its arc: every other kind cuts off more.
     let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
-    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
-    let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
+    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius, fitted as the
+    // shape fits them (a non-finite one counts as large, erring towards cutting off more).
+    let r = figcraft_geom::fit_radii(w, h, n.corners.radii.map(|r| if r.is_finite() { r } else { w.max(h) }));
     let corners = [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])];
     let inside = |p: figcraft_geom::Point| {
         if !(p.x >= 0.0 && p.y >= 0.0 && p.x <= w && p.y <= h) {
@@ -1801,11 +1845,11 @@ pub(crate) fn in_box(n: &Node, p: figcraft_geom::Point) -> bool {
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= w && p.y <= h) {
         return false;
     }
-    let max_r = w.min(h) / 2.0;
     // Only a plain round corner is tested as its arc: every other kind cuts off more.
     let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
-    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
-    let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
+    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius, fitted as the
+    // shape fits them (a non-finite one counts as large, erring towards cutting off more).
+    let r = figcraft_geom::fit_radii(w, h, n.corners.radii.map(|r| if r.is_finite() { r } else { w.max(h) }));
     [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])].iter().all(|(cx, cy, r)| {
         let (dx, dy) = ((p.x - cx).abs(), (p.y - cy).abs());
         let zone = r * (1.0 + smooth);

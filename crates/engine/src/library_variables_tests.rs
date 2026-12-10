@@ -434,6 +434,56 @@ fn library_components_keep_their_variable_bindings() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The colour of the first paint of region 0 of vector `id`, as hex.
+fn region_fill(s: &Session, id: NodeId) -> String {
+    match &s.doc().unwrap().node(id).unwrap().kind {
+        NodeKind::Vector { network } => network.regions[0].fills.as_ref().and_then(|f| f.first()).and_then(|p| p.solid_color()).map(|c| c.to_hex()),
+        k => panic!("{k:?}"),
+    }
+    .unwrap_or_default()
+}
+
+#[test]
+fn library_components_keep_a_variable_only_a_vector_region_binds() {
+    let d = dir("region-binding");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let v = idv(&ex(&mut lib, "vector.create", json!({"points": [[0, 0], [40, 0], [40, 40]], "closed": true, "name": "Mark"})));
+    let primary = lib.doc().unwrap().variables.get("primary").unwrap().id.clone();
+    if let NodeKind::Vector { network } = &mut lib.doc_mut().unwrap().get_mut(v).unwrap().kind {
+        let region = &mut network.regions[0];
+        region.fills = Some(vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)]);
+        region.bound.insert("fills/0/color".into(), primary);
+    }
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Badge"})));
+    ex(&mut lib, "node.reparent", json!({"ids": [v], "parent": f}));
+    ex(&mut lib, "component.create", json!({"ids": [f]}));
+    assert_eq!(region_fill(&lib, v), "0000FF");
+    let lid = publish_to(&mut lib, &lib_path);
+    let m = lib.doc().unwrap().published.clone().unwrap().manifest.clone();
+    assert!(m.variables.iter().any(|x| x.name == "primary"), "the region's variable is published with the component");
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Badge", "x": 0, "y": 0})));
+    let mark = s.doc().unwrap().node(inst).unwrap().children[0];
+    {
+        let doc = s.doc().unwrap();
+        let NodeKind::Vector { network } = &doc.node(mark).unwrap().kind else { panic!() };
+        let var = network.regions[0].bound.get("fills/0/color").expect("the region stays bound");
+        assert!(is_remote_variable(doc, var), "bound to the library copy");
+    }
+    assert_eq!(region_fill(&s, mark), "0000FF");
+    // The library's new value reaches the region.
+    ex(&mut lib, "variable.set", json!({"variable": "primary", "mode": "Light", "value": "#444444"}));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(region_fill(&s, mark), "444444");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_file_bringing_older_copies_of_the_same_library_variables_shares_them() {
     let d = dir("older-copies");
@@ -499,6 +549,53 @@ fn library_style_bindings_ignore_unrelated_local_variables() {
     republish(&mut lib);
     ex(&mut s, "library.acceptUpdates", json!({}));
     assert_eq!(fill(&s, r), "00FFFF");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_style_binds_a_library_variable_through_a_copy() {
+    let d = dir("style-bind-lib");
+    let path = path_str(&d.join("theme.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let lid = publish_to(&mut lib, &path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": frame})));
+    ex(&mut s, "style.create", json!({"type": "paint", "name": "Brand", "value": "#123456"}));
+    ex(&mut s, "style.apply", json!({"style": "Brand", "ids": [r]}));
+    // Unknown, hidden or mistyped variables, or a missing library, change nothing.
+    for p in [
+        json!({"style": "Brand", "field": "fill", "library": lid, "variable": "base"}),
+        json!({"style": "Brand", "field": "fill", "library": lid, "variable": "nope"}),
+        json!({"style": "Brand", "field": "fill", "library": lid, "variable": "radius"}),
+        json!({"style": "Brand", "field": "fill", "library": "nope", "variable": "primary"}),
+        json!({"style": "Brand", "field": "fill", "library": lid}),
+    ] {
+        assert!(s.execute("style.bind", &p).is_err(), "{p}");
+        assert!(s.doc().unwrap().variables.variables.is_empty(), "{p}: nothing copied in");
+    }
+    ex(&mut s, "style.bind", json!({"style": "Brand", "field": "fill", "library": lid, "variable": "primary"}));
+    let local = copy_of(&s, "primary").id;
+    assert_eq!(s.doc().unwrap().style("Brand").unwrap().bound.get(&crate::style_vars::canonical("fill")), Some(&local));
+    assert_eq!(fill(&s, r), "0000FF");
+    ex(&mut s, "library.setVariableMode", json!({"library": lid, "collection": "Theme", "mode": "Dark", "ids": [frame]}));
+    assert_eq!(fill(&s, r), "FFFFFF", "the layer resolves the style in its mode");
+    // Binding again reuses the copy.
+    ex(&mut s, "style.bind", json!({"style": "Brand", "field": "fill", "library": lid, "variable": "primary"}));
+    assert_eq!(s.doc().unwrap().variables.variables.len(), 1);
+    healthy(&s);
+
+    // The library's update reaches the style's layers; the copy is kept while the style binds it.
+    ex(&mut lib, "variable.set", json!({"variable": "primary", "mode": "Dark", "value": "#222222"}));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+    assert_eq!(copy_of(&s, "primary").id, local);
+    assert_eq!(s.doc().unwrap().style("Brand").unwrap().bound.get(&crate::style_vars::canonical("fill")), Some(&local));
+    assert_eq!(fill(&s, r), "222222");
     healthy(&s);
     let _ = std::fs::remove_dir_all(&d);
 }

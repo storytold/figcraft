@@ -462,10 +462,43 @@ fn exported(app: &mut FigApp, file: &str, r: &Value) {
     });
 }
 
-/// Import a variables JSON picked in an open dialog.
-fn import_dialog(app: &mut FigApp) {
-    app.pick_open(tr("Import variables"), &["json"], |app, p| {
-        let Some(r) = app.run("variable.import", json!({"variables": p.to_string_lossy()})) else { return };
+/// The largest variables file read from picked contents: as large as `variable.import` reads one
+/// by path.
+const MAX_VARIABLES_FILE: u64 = 256 << 20;
+
+/// What `variable.import` takes for a picked file: its path, or, where the platform hands over a
+/// file's contents (the browser), its JSON text. `Err`: why the file isn't read (too large,
+/// checked before its contents are decoded; not text; or not a JSON object, which the command
+/// would take for a path).
+pub(crate) fn import_params(file: &Value) -> Result<Value, String> {
+    use base64::Engine as _;
+    if let Some(path) = file["path"].as_str() {
+        return Ok(json!({"variables": path}));
+    }
+    let name = file["name"].as_str().unwrap_or("variables.json");
+    let data = file["data"].as_str().unwrap_or_default();
+    // Base64 takes 4 characters for every 3 bytes.
+    if data.len() as u64 / 4 * 3 > MAX_VARIABLES_FILE {
+        return Err(trf("{name} is too large to be a variables file (over 256 MB).", &[("name", &name)]));
+    }
+    let text = base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| String::from_utf8(b).ok());
+    let text = text.ok_or_else(|| crate::services::unreadable(name))?;
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if !text.starts_with('{') {
+        return Err(trf("{name} is not a variables JSON or design tokens file.", &[("name", &name)]));
+    }
+    Ok(json!({"variables": text}))
+}
+
+/// Import a variables JSON or design tokens file picked in an open dialog: by its path, or by its
+/// contents where the platform picks contents (the browser).
+pub(crate) fn import_dialog(app: &mut FigApp) {
+    app.pick_file(tr("Import variables"), &["json"], true, |app, file| {
+        let params = match import_params(&file) {
+            Ok(params) => params,
+            Err(why) => return app.show_error(why),
+        };
+        let Some(r) = app.run("variable.import", params) else { return };
         let (added, updated) = (r["variables"].as_u64().unwrap_or(0), r["updated"].as_u64().unwrap_or(0));
         let skipped = r["warnings"].as_array().map_or(0, Vec::len);
         let mut msg = trn("Imported {n} new variables, updated {updated}", added as usize, &[("updated", &updated)]);
