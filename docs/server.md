@@ -9,7 +9,8 @@ headless, native only (no web build), and runs on the same platforms as the desk
 There are no user accounts: a share link is the access to one file, and the **server key**
 manages files (publishing, links, removal). A server can keep a **team** of people instead, each
 with a key of their own and their own access to the team's files (see [Team members](#team-members)), which
-it groups in projects (see [Team projects](#team-projects)). A file
+it groups in projects (see [Team projects](#team-projects)); a team file can be private to one
+member, or archived (see [Private and archived team files](#private-and-archived-team-files)). A file
 can also hold a **team library** that other files use through one of its links (see
 [Team libraries](#team-libraries)), and the server can keep a **plugin directory** for the team (see
 [Plugin directory](#plugin-directory)). A server can also be **open to the public**: anyone
@@ -291,7 +292,8 @@ accounts anywhere else. Each member has an access to the team's files (`edit`, `
   revoke invitations, change a member's access or admin, remove members and remove the team's
   files. Any member may rename themself or leave. The key also joins any file on the team list,
   and uses its team library, with the member's access and under the member's name in the team,
-  whatever name the app sends (a rename from inside the file is ignored). When a file leaves the
+  whatever name the app sends (a rename from inside the file is ignored); a file private to another
+  member is the exception (see [Private and archived team files](#private-and-archived-team-files)). When a file leaves the
   list (its last link with a code is revoked: Stop sharing), the members in it by their keys are
   disconnected; people who joined with one of its links stay while the link does. A team list link
   (`figcraft://join?server=…&file=<id>&team=1`) carries no key: a member's app joins it with its own.
@@ -367,6 +369,47 @@ or in none.
 - **Upgrade note.** An app older than projects groups the team's files by the part of their names
   before ` · `, as before. A server older than projects can't read their requests and refuses the
   connection ("that message couldn't be read").
+
+## Private and archived team files
+
+With [team members](#team-members) on, a file of the team list can be **private** to one member,
+and a team file can be **archived**.
+
+- **Private.** Only its member sees a private file on the team list and opens it, and its team
+  library, with their key. To every other member, admins included, it is as if it weren't on the
+  list: it isn't listed, their key is refused in the words a file off the list gets ("this file
+  isn't on the team list now (it may have been removed, or its sharing stopped)"), and moving,
+  renaming, archiving or removing it is answered "that file isn't one of the team's files", so
+  nobody learns it is there. People who joined with one of the file's own share links still open
+  it: they hold a link. The server key sees and opens every file.
+- **Who makes a file private.** A member who may edit makes a file they see private to themself,
+  and the member a file is private to gives it back to the team, whatever their access. Admins
+  make any file of the team list private to any member, or the team's again, also one private to
+  someone else. The server key may do all of it, on any file it keeps:
+  `figcraft-server files private FILE MEMBER|off`. Making a file private ends the other members'
+  connections into it at once, in the file and on its team library, with "this file was made
+  private"; its member's stay, and so do the share link holders'. An app that puts a new file in
+  the team as private publishes it and then makes it private, so for that moment it is the team's.
+- **Archived.** An archived file is kept and still opens with every key and link that opened it,
+  but the apps list it apart from the team's other files. Members who may edit archive a file they
+  see and bring it back; a private file only its member, whatever their access. The server key:
+  `figcraft-server files archive FILE on|off`. Archiving ends nothing.
+- **A member who leaves**, or is removed, leaves no file hidden: the files private to them become
+  the team's again, archived (by them), so the others find them in the archive.
+- **What the server keeps.** `team-files.json` in the data directory, written atomically: the
+  member each private file is private to, and when and by whom (a member's id, or `operator`) each
+  archived file was archived, by file id. A removed file drops out of it. A `team-files.json` that
+  can't be read is reported at startup and left alone: as nobody can tell which files are private,
+  members get no team list and their keys open no team file until it is restored (the server key
+  still does, and share links still open their files). Should giving a removed member's files
+  back to the team fail to be written, they stay hidden from the members and the server reports
+  it; `figcraft-server files private FILE off` gives one back.
+- **Without members** the server keeps no private or archived files: the requests are answered
+  "private and archived files need team members (members = true)". Turning members off keeps
+  `team-files.json`, and its private files stay off the team list everyone then sees (their team
+  links don't open them).
+- **Upgrade note.** A server older than private files can't read the requests and refuses the
+  connection ("that message couldn't be read"); it lists every file to every member.
 
 ## Joining
 
@@ -514,16 +557,18 @@ port as everything else; no other service is involved.
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
 | `figcraft-server files add PATH [--name TEXT]` | Publish a `.figcraft` file as the operator (named after the file unless `--name` is given) and print its id with a new edit and view link: no key travels and no app is needed, so a script on the server's machine can put designs into its own server |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
+| `figcraft-server files private FILE MEMBER\|off` | Make a file private to a member (by id): only they see it on the team list and open it with their key, and the other members in it are disconnected; `off` makes it the team's again (see [Private and archived team files](#private-and-archived-team-files)) |
+| `figcraft-server files archive FILE on\|off` | Archive a team file (it is kept and still opens, but the apps list it apart) or bring it back |
 | `figcraft-server links list FILE` | A file's links: id, access, created, expiry (`never` when it has none), label |
 | `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT] [--expires DAY\|TIME]` | A new link, printed once; with `--expires` it stops opening after that day (`2027-01-31`, UTC) or at that time (`2027-01-31T18:00:00Z`), and joining with it then says it expired |
 | `figcraft-server links revoke FILE LINK` | Revoke a link: it no longer joins, and whoever joined with it is disconnected |
-| `figcraft-server members [list]` | The [team's members](#team-members): id, name, access, admin, when they joined, whether they are connected now |
+| `figcraft-server members [list]` | The [team's members](#team-members): id, name, access, admin, when they joined, whether they are connected now, and how many files are private to them |
 | `figcraft-server members invite [--access edit\|comment\|view] [--admin] [--uses N] [--days N] [--label TEXT]` | An invitation (one person, to edit, no expiry, unless told otherwise), printed once: its code, its app link and, with `web_url`, its browser link |
 | `figcraft-server members invites` / `members revoke-invite ID` | The invitations that still work / stop one working (whoever joined with it stays a member) |
 | `figcraft-server members set ID [--access edit\|comment\|view] [--admin\|--no-admin]` | Change a member: their open connections end, and they join again with the new access |
 | `figcraft-server members rename ID NAME` / `members remove ID` | Rename a member / take them out of the team: their keys stop working and they are disconnected on every device |
 | `figcraft-server members device-link ID [--days N]` | A [link to one more device](#team-members) of a member (for one who lost theirs; it works once, for 7 days unless told), printed once: its code, its app link (`…&device=1`) and, with `web_url`, its browser link |
-| `figcraft-server projects [list]` | The [team's projects](#team-projects): id, name, how many files are in each and when it was made; then how many files are in none |
+| `figcraft-server projects [list]` | The [team's projects](#team-projects): id, name, how many files are in each (and how many of those are archived) and when it was made; then how many files are in none, and the private files with the member each is private to |
 | `figcraft-server projects create NAME` / `projects rename ID NAME` | A new project (its id is printed) / a project's new name |
 | `figcraft-server projects remove ID` | Remove a project: its files stay on the team list, in no project |
 | `figcraft-server projects move FILE ID\|none` | Put a file of the team list in a project, or in none |
@@ -616,6 +661,8 @@ behaves as before (blocked addresses, report rates and the limits on
 <data>/members.json            the team's members and invitations (SHA-256 of their keys and
                                codes, never the keys or codes)
 <data>/projects.json           the team's projects and the project each file is in
+<data>/team-files.json         the team's private and archived files: the member each private
+                               file is private to, when and by whom each was archived
 ```
 
 A file published without the key also has, in its `meta.json`, the SHA-256 of its owner token,
