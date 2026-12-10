@@ -26,12 +26,18 @@ const CARRIED: [AnimProperty; 6] =
 
 /// The Lottie document of `root`'s animation on a timeline of `settings`, and what was left out.
 pub(super) fn lottie(doc: &Document, root: NodeId, settings: TimelineSettings) -> (Value, Vec<String>) {
+    write(doc, root, settings, MAX_SAMPLES)
+}
+
+/// [`lottie`], sampling at most `budget` keyframes past each sampled property's first frame.
+fn write(doc: &Document, root: NodeId, settings: TimelineSettings, budget: usize) -> (Value, Vec<String>) {
     let fps = settings.fps as f64;
     let op = settings.duration_ms as f64 * fps / 1000.0;
-    let mut w = Writer { doc, fps, op, root, layers: Vec::new(), warnings: Vec::new(), fading: Vec::new(), samples: Cell::new(MAX_SAMPLES) };
+    let mut w = Writer { doc, fps, op, root, layers: Vec::new(), warnings: Vec::new(), fading: Vec::new(), samples: Cell::new(budget) };
     w.layer(root, None);
     if w.samples.get() == 0 {
-        w.warnings.push(format!("the animation has more than {MAX_SAMPLES} sampled keyframes: later springs, clips and fades hold their last value"));
+        w.warnings
+            .push(format!("the animation has more than {budget} sampled keyframes: later springs, clips and fades hold their last sampled value"));
     }
     let (width, height) = doc.node(root).map_or((0.0, 0.0), |n| (n.width, n.height));
     // Lottie lists layers top first; they were collected in paint order.
@@ -170,9 +176,10 @@ impl Writer<'_> {
         if keys.len() > 1 { json!({"a": 1, "k": keys}) } else { json!({"a": 0, "k": keys.first().map_or(json!(0), |k| k["s"][0].clone())}) }
     }
 
-    /// Every frame of the composition, from 0 to the end, while the sampling budget lasts.
+    /// Every frame of the composition, from 0 to the end, while the sampling budget lasts. Frame 0
+    /// always comes, so a property sampled past the budget holds its first value instead of none.
     fn frames(&self) -> impl Iterator<Item = f64> + '_ {
-        (0..=self.op.ceil() as u64).map(|f| f as f64).take_while(|_| self.take_sample())
+        std::iter::once(0.0).chain((1..=self.op.ceil() as u64).map(|f| f as f64).take_while(|_| self.take_sample()))
     }
 
     /// Spends one sampled keyframe of the budget; `false` once it is gone.
@@ -429,6 +436,48 @@ fn paths(path: &BezPath) -> Vec<Value> {
 mod tests {
     use super::paths;
     use figcraft_geom::BezPath;
+
+    #[test]
+    fn layers_past_the_sampling_budget_hold_their_first_frame() {
+        use crate::Session;
+        use serde_json::json;
+        let mut s = Session::new();
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).expect("timeline");
+        let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 200, "name": "Stage"})).expect("frame")["id"].clone();
+        let names = ["A", "B", "C", "D"];
+        let rects: Vec<_> =
+            names
+                .iter()
+                .map(|name| {
+                    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20, "parent": frame, "name": name})).expect("rect")
+                        ["id"]
+                        .clone()
+                })
+                .collect();
+        let group = s.execute("object.group", &json!({"ids": rects, "name": "Fade"})).expect("group")["id"].clone();
+        // Half visible at the start, gone at the end: every layer inside is sampled.
+        for (time, v) in [(0, 0.5), (1000, 0.0)] {
+            s.execute("motion.keyframe", &json!({"ids": [group], "property": "Opacity", "time": time, "value": {"Scalar": v}})).expect("key");
+        }
+        let doc = s.doc().expect("doc");
+        let root = figcraft_doc::NodeId(frame.as_u64().expect("id"));
+        // Enough for one layer's 30 frames and part of a second.
+        let (lottie, warnings) = super::write(doc, root, doc.timelines.values().next().copied().unwrap_or_default(), 40);
+        assert!(warnings.iter().any(|w| w.contains("sampled keyframes")), "{warnings:?}");
+        let layers = lottie["layers"].as_array().expect("layers");
+        let mut held = 0;
+        for name in names {
+            let o = &layers.iter().find(|l| l["nm"] == name).expect("layer")["ks"]["o"];
+            let first = if o["a"] == 1 {
+                o["k"][0]["s"][0].as_f64()
+            } else {
+                held += 1;
+                o["k"].as_f64()
+            };
+            assert_eq!(first, Some(50.0), "{name} starts half visible: {o}");
+        }
+        assert!(held > 0, "past the budget, layers hold their first frame");
+    }
 
     #[test]
     fn a_closed_path_ends_on_its_first_vertex_once() {
