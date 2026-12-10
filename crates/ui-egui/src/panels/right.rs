@@ -140,6 +140,23 @@ impl FigApp {
     }
 }
 
+/// The Share button's width: as wide as its label needs (longer in some languages).
+pub(crate) fn share_width(ui: &Ui) -> f32 {
+    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), Color32::WHITE);
+    (label.size().x + 24.0).max(56.0)
+}
+
+/// The Share button in `at` (the right panel's top bar, or a board's top-right pill while its
+/// panel is hidden), with the share popover under it.
+pub(crate) fn share_button(app: &mut FigApp, ui: &mut Ui, at: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), t.accent_on);
+    let resp = ui.interact(at, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
+    ui.painter().rect_filled(at, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
+    ui.painter().galley(at.center() - label.size() / 2.0, label, t.accent_on);
+    crate::live::share_popover(app, &resp);
+}
+
 /// Draw the right panel: people, present and share controls, Design/Prototype tabs and zoom
 /// menu, then route the scroll area to comments, frame presets, design, prototype or inspect.
 pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
@@ -160,13 +177,9 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     // Top bar: people (you and the others in a live session), present, share.
     let (top, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
     // As wide as its label needs (longer in some languages).
-    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), t.accent_on);
-    let sw = (label.size().x + 24.0).max(56.0);
+    let sw = share_width(ui);
     let share = Rect::from_min_size(pos2(top.max.x - 14.0 - sw, top.center().y - 16.0), vec2(sw, 32.0));
-    let sresp = ui.interact(share, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
-    ui.painter().rect_filled(share, CornerRadius::same(6), if sresp.hovered() { t.accent_hover } else { t.accent });
-    ui.painter().galley(share.center() - label.size() / 2.0, label, t.accent_on);
-    crate::live::share_popover(app, &sresp);
+    share_button(app, ui, share);
     // Play presents; its chevron opens the play menu (present, or preview in a pane).
     let play = Rect::from_min_size(pos2(share.min.x - 50.0, top.center().y - 14.0), vec2(42.0, 28.0));
     let (tri_r, chev_r) =

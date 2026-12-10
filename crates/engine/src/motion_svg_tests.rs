@@ -408,7 +408,7 @@ fn an_export_of_the_area_animates_every_layer_it_draws() {
 }
 
 #[test]
-fn only_svg_is_exported_and_a_page_without_animation_is_its_plain_export() {
+fn an_unknown_format_is_refused_and_a_page_without_animation_is_its_plain_export() {
     let mut s = Session::new();
     let r = rect(&mut s, 0.0, 0.0);
     assert!(s.execute("motion.export", &json!({"node": r.0, "format": "gif"})).is_err());

@@ -291,6 +291,40 @@ so everything an older peer reads is unchanged. A server from before it can't re
 refuses the connection ("that message couldn't be read"): the app then shows the files it has
 recorded as they are, without their state on the server. An older app never sends it.
 
+**The image cache** came later within version 2 the same way (#1313). A file that is mostly
+pictures is mostly image bytes, and every welcome used to carry all of them. A client that keeps the
+images it has seen by content hash (the browser build, in IndexedDB) says so with the word
+`image-cache` in its hello's `client_version`; the desktop app doesn't, and gets whole welcomes as
+before. Such a client's welcome is `CatchUp::Lean {base, images}`: `base` is the document (a delta
+snapshot, packed or plain snapshot as the other words say) without the images whose key is a
+content hash, and `images` lists those by key, size and length. The client takes the bytes from its
+cache and asks for the rest with `Images {keys}` (at most 1,024 keys a request; the browser asks for
+at most 8 MiB at a time and has at most 32 MiB on its way, an image bigger than that going alone
+once nothing else is); the server answers with `Images {images, missing, done}` in as many messages
+as its message size limit takes, raw bytes rather than base64, each key once, `missing` naming keys
+the file no longer holds (a batch after the welcome removed them); a key that isn't a content hash
+gets no answer, so the answer fits the limit whatever is asked for. An image too big for one such
+message stays in `base`. A `Lean` inside a `Lean` is refused while it is read. The document and the
+images left out of it share the limits a whole welcome has: the client refuses a lean welcome whose
+`base` and listed images together exceed its message size limit, and one whose delta snapshot and
+listed images (keys and bytes) together exceed the 512 MiB a delta snapshot's reader may build; the
+server sends `base` as a delta snapshot only within that ceiling and as a snapshot otherwise. The
+client holds at most 65,536 messages behind a lean welcome, and no more bytes of them in all than
+its size limit for one message from the server (1 GiB by default). The
+connection holds the welcome and everything after it until every image is there, checks that each
+image is as long as the welcome said and that its bytes hash to its key before keeping or showing
+it (a server that sends anything else ends the join; bytes from the cache that fail the check are
+asked of the server instead, and the browser copies a cached image out of IndexedDB only if it is
+as long as the welcome says, each key once, so a lookup never holds more than the images listed),
+and only then hands the engine the welcome with the images filled in,
+so the engine and the sync client see a whole document as before. Images in later batches are kept
+too. A cache that doesn't answer within 10 s is given up on (every image is asked for). The
+image-less base is small even for a large file, so the server keeps it cached per sequence number
+(up to 16 MiB, like the whole document's). A file opened a second
+time in the same browser moves only what changed. A reconnecting client's catch-up by batches is
+unchanged. The new variants go at the end of their enums, so nothing an older peer reads changes;
+an older server never sends `Lean`, so a new client never asks it for images.
+
 **Encoding (decided):** a binary message is a 1-byte wire version followed by **postcard** (serde),
 which is compact and needs no schema files. Property values inside are compact JSON text: the
 document types use tagged and flattened serde forms that only self-describing formats can read
@@ -322,6 +356,7 @@ Client → server:
 | `Plugins {list {query} \| fetch {id, version?} \| publish {bundle} \| unpublish {id, version?}}` | A request on a plugin directory connection; each gets one `Plugins` reply, in order. `bundle` is a plugin bundle's bytes (`figcraft_plugin::bundle`). |
 | `Plugins {publishWithHosts {bundle}}` | Newer: publish a bundle whose plugin reads from the web (`permissions.network`). A client sends it only to a server that opened with `readyWithHosts`; against an older one it refuses to publish the plugin itself. |
 | `Resolve {protocol, client_version, code}` | Instead of `Hello`: ask which file a join code opens (the code's nine symbols). Answered with `Resolved`, then the server closes the connection; a code it doesn't know, too many wrong ones from the address, or a session hosted by an app is `Refused` with the reason. |
+| `Images {keys}` | Only to a server that sent a `CatchUp::Lean` welcome: the bytes of these images of the file (content-hash keys, at most 1,024; other keys are ignored). Answered with `Images`. |
 | `Admin {code {file, token}}` | A later managing request (with the server key, or the file's owner token on an open hosting connection): a new join code for the link of `file` whose token this is. A link has one code; asking again replaces it. |
 | `Admin {owned {files: [[file, owner]]}}` | A later request, on any open hosting connection (also one that named no file when it opened): what became of the files these `(file id, owner token)` pairs own, at most 200 a request. Answered with `Admin owned`. |
 
@@ -344,6 +379,7 @@ Server → client:
 | `Plugins {ready {publisher} \| list [entry] \| bundle {entry, bundle} \| published entry \| removed [version] \| failed {reason}}` | A plugin directory connection's answer: opened (with the key or not), the latest version of each plugin with the versions kept, a bundle and its entry (its SHA-256 among them), kept, unpublished, or why not. |
 | `Plugins {readyWithHosts {publisher} \| listWithHosts [entry] \| bundleWithHosts {entry, bundle} \| publishedWithHosts entry}` | Newer, sent only to a client whose `OpenPlugins` `client_version` announces `plugin-hosts`: the same answers, each entry with `hosts`, the hosts its plugin reads from the web (empty when it doesn't). The older answers carry entries without `hosts`, as an older server sends them, so an older client reads them as before (and refuses to install a plugin that reads the web). |
 | `Resolved {file, token}` | The answer to `Resolve`: the file the code opens and its link's token, which the client then joins with in an ordinary `Hello` on a new connection (so reconnects, access and revocation are the link's). |
+| `Images {images: [{key, width, height, bytes}], missing, done}` | The answer to `Images`, in one or more messages within the size limit (the last `done`): the images' raw bytes, and the keys the file no longer holds. |
 | `Admin {code {code}}` | The answer to `Admin code`: the link's new join code, shown this once (the server keeps only what it needs to recognise it). |
 | `Admin {owned [{name, links, expires?} \| null]}` | The answer to `Admin owned`, one entry per pair asked about, in order: the file's name on the server, the ids of its share links (the owner's own and the ones made for others) and its expiry; `null` when that token manages no file of that id (removed, expired, never there, or a wrong token: they read the same). |
 
@@ -1053,7 +1089,8 @@ Decisions, as built:
   up to 16 MiB compressed; breaking `FieldDelta` additions bump the version/capability word),
   `CatchUp::Packed` (`message::pack` / `unpack`: deflate at its fastest level on the hub's thread)
   for older clients that announced `packed`, and uncompressed `CatchUp::Snapshot` for the oldest
-  clients.
+  clients; for clients that announced `image-cache`, any of these without the bytes of its
+  content-addressed images, inside `CatchUp::Lean` (see *The image cache*).
 - **What happened to the batches in flight.** The server remembers per client the last batch id it
   processed and the latest refused ids (at most 1 024). Batches up to that id that the catch-up
   doesn't confirm were refused (the user is told); the others are sent again, in order, keeping
