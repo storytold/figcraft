@@ -93,13 +93,13 @@ fn wanted(base: &Document, head: &Document, main: &Document, client: u32, in_ses
 
 /// The saved `versions` of a branch of `base` made outside the session (`head` as it was), as it
 /// is first updated from `main` in the session and moves into client space `client`. Each version
-/// is updated from `main` too, as the branch is (its own content kept where the two conflict),
-/// and what it adds is renamed as [`added`] renames `head` from `start` up: under the same new id
-/// wherever the head has it too, so a layer keeps one id (and its comments) across the branch and
-/// its history, and above those where only versions have it. A version saved before the update
-/// and restored after it then holds what main has and what the branch added, side by side.
-/// Restored, a version makes its ids above `above` and above every id given. Also the highest id
-/// given (`None`: none). Versions that can't be read stay as they are.
+/// keeps its design as saved; only what it adds is renamed as [`added`] renames `head` from
+/// `start` up: under the same new id wherever the head has it too, so a layer keeps one id (and
+/// its comments) across the branch and its history, and above those where only versions have it.
+/// A version saved before the update and restored after it then never holds an id main gives
+/// another layer, style, variable or comment. Restored, a version makes its ids above `above` and
+/// above every id given. Also the highest id given (`None`: none). Versions that can't be read
+/// stay as they are.
 pub(crate) fn versions(
     base: &Document,
     head: &Document,
@@ -117,21 +117,12 @@ pub(crate) fn versions(
         ids.give(&wanted(base, doc, main, client, false))?;
     }
     let top = ids.last().map_or(NodeId(above.0.saturating_sub(1)), |l| l.max(NodeId(above.0.saturating_sub(1))));
-    let keep = |_: &figcraft_collab::merge::Key| Some(figcraft_collab::merge::Side::Branch);
     let out = versions
         .iter()
         .zip(docs)
         .map(|(v, doc)| {
             let Some(doc) = doc else { return v.clone() };
             let mut doc = ids.applied(&doc);
-            if let Ok((mut updated, touched)) =
-                figcraft_collab::merge::plan(base, &doc, main).and_then(|p| p.merge(&doc, figcraft_collab::merge::Side::Main, &keep))
-            {
-                updated.mark_dirty(touched);
-                crate::normalize(&mut updated, &doc);
-                updated.take_dirty();
-                doc = updated;
-            }
             doc.set_client_id(client);
             doc.reserve_ids(top);
             let mut out = figcraft_format::Version::new(v.id.clone(), &v.name, &v.description, v.time, Arc::new(doc));

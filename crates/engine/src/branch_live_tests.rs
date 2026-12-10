@@ -372,13 +372,14 @@ fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window
             assert!(restored != gone && restored.0 >= floor, "keep {keep}: the restored layer is above the window: {restored}");
             let after = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 850, "width": 10, "height": 10}))["id"].as_u64().unwrap());
             assert!(after.0 > restored.0, "keep {keep}: the restored branch goes on above it: {after}");
-            // The version was updated from main with the branch: review shows main's layer
-            // untouched and the restored layer as one of the branch's own, side by side.
-            assert_eq!(room.s(0).doc().unwrap().contains(gone), keep, "keep {keep}: the restored version has main's layer");
+            // The version keeps its design as saved, from before main's layer: review shows the
+            // branch without that layer (as with anything else the update brought in) and the
+            // restored layer as one of its own, never as an edit of main's.
+            assert!(!room.s(0).doc().unwrap().contains(gone), "keep {keep}: the version is as saved");
             let review = ok(room.s(0), "branch.review", json!({"id": id}));
             let layers = review["branch"]["layers"].as_array().unwrap();
             let change = |n: NodeId| layers.iter().find(|l| l["id"] == json!(n.0)).map(|l| l["change"].as_str().unwrap().to_string());
-            assert_eq!(change(gone), None, "keep {keep}: {layers:?}");
+            assert_eq!(change(gone).as_deref(), keep.then_some("removed"), "keep {keep}: {layers:?}");
             assert_eq!(change(restored).as_deref(), Some("added"), "keep {keep}: {layers:?}");
         }
         let before = room.server.document().clone();
@@ -389,9 +390,10 @@ fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window
         let ellipse = doc.nodes().find(|n| n.name == "Same space").unwrap();
         assert_ne!(ellipse.id, gone);
         assert!(ellipse.id.0 >= floor, "update {update}: {} is above the window", ellipse.id);
-        // Main's own layer under that id stays as it was, apart from the branch's.
+        // Main's own layer under that id is never taken for the branch's: it stays as it was
+        // (unless the restored version, from before it, removed it on the branch).
         let on_main = doc.node(gone);
-        assert_eq!(on_main.is_some(), keep, "update {update} keep {keep}");
+        assert_eq!(on_main.is_some(), keep && !update, "update {update} keep {keep}");
         if let Some(n) = on_main {
             assert_eq!(n, before.node(gone).unwrap(), "update {update}: main's layer stays as it was");
             assert_eq!(n.name, "On main");
@@ -410,6 +412,28 @@ fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window
         let next = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 900, "width": 10, "height": 10}))["id"].as_u64().unwrap());
         assert!(next.0 > ellipse.id.0, "update {update} keep {keep}: {next} is above {}", ellipse.id);
     }
+}
+
+#[test]
+fn updating_an_offline_branch_leaves_its_saved_versions_designs_as_they_were() {
+    let mut room = Room::new(base(), 2, 41);
+    room.settle();
+    let (_, r) = frame_and_rect(&base());
+    let (mut o, uid) = offline_session(&base());
+    ok(&mut o, "shape.ellipse", json!({"x": 900, "y": 0, "width": 20, "height": 20, "name": "Added"}));
+    ok(&mut o, "file.saveVersion", json!({"name": "Before main changed"}));
+    ok(&mut o, "doc.switch", json!({"index": 0}));
+    let id = bring(&mut room, 0, &o, uid);
+    // Main recolours a layer the version has, then the branch is updated from main.
+    ok(room.s(0), "fill.set", json!({"ids": [r], "color": "#FF0000"}));
+    room.settle();
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    ok(room.s(0), "branch.open", json!({"id": id}));
+    assert_ne!(room.s(0).doc().unwrap().node(r), base().node(r), "the branch has main's colour");
+    let versions = ok(room.s(0), "version.list", json!({}));
+    let saved = versions.as_array().unwrap().iter().find(|v| v["name"] == "Before main changed").unwrap()["id"].clone();
+    ok(room.s(0), "version.restore", json!({"id": saved}));
+    assert_eq!(room.s(0).doc().unwrap().node(r), base().node(r), "the version keeps the colour it was saved with");
 }
 
 #[test]

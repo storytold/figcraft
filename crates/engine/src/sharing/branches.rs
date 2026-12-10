@@ -495,8 +495,8 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         {
             doc.reserve_ids(NodeId(start.0 - 1));
         }
-        // Coming from outside the session, its saved versions follow: updated from main as it is,
-        // with what they add under the ids the head gave it ([`super::branch_ids::versions`]).
+        // Coming from outside the session, its saved versions follow, their designs as saved: what
+        // they add under the ids the head gave it ([`super::branch_ids::versions`]).
         if !s.live_branch_in_session(main_uid, &id) {
             let saved = match tab_of(s, main_uid, &id).and_then(|t| s.docs.get(t)) {
                 Some(t) => &t.versions,
