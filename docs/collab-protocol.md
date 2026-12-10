@@ -329,6 +329,22 @@ variants at the end of their enums (`ProjectInfo` and `ProjectFile` are new type
 an older peer reads is unchanged; a server from before them can't read the requests and refuses the
 connection ("that message couldn't be read"), and an older app never sends them.
 
+**More devices for one member** came later within version 2 the same way. On a member connection,
+`linkDevice {member, expires}` is answered `invited` with a link to one more device: an
+invitation for that member (`member`: their id; none for yourself; someone else's for admins
+only; a managing connection names one) which works once, until `expires` (none: 7 days on), with
+the member's access and the label "Another device for <name>". Its app link is the invitation's
+with `&device=1` after the code (`figcraft://team?server=…&invite=<code>&device=1`), wrapped in
+the browser link as usual. `Redeem` with its code gives that member one more key instead of making
+a member: the `name` is ignored and may be empty, and `Joined {key, team}` names that member as
+`me`. It is `Refused` when the member has left the team since ("that link was for someone who is
+no longer in the team") or already has `MAX_DEVICES` (10) keys. Every key opens the member's
+connections and files alike; removing or changing the member ends the connections of every key,
+and removing them takes the links to more devices of theirs out of `invites`. `linkDevice` is a new
+variant at the end of `Admin`, so everything an older peer reads is unchanged; a server from
+before it can't read the request and refuses the connection ("that message couldn't be read"), and
+an older app never sends it but joins with such a link as with any invitation.
+
 **Encoding (decided):** a binary message is a 1-byte wire version followed by **postcard** (serde),
 which is compact and needs no schema files. Property values inside are compact JSON text: the
 document types use tagged and flattened serde forms that only self-describing formats can read
