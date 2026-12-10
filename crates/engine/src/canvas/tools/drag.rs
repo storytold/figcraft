@@ -180,6 +180,10 @@ impl Session {
                     } else if let Some(k) = keep.filter(|k| sel.as_slice() != [*k]) {
                         self.set_selection(vec![k]);
                     }
+                    // A document's link is followed on the press, as no release ends a gesture here.
+                    if !(ev.shift || ev.cmd || ev.alt) {
+                        self.document_link_click(ev.p(), ev.tol() * 2.0)?;
+                    }
                     return Ok(());
                 }
                 // Locked layers selected in the layers panel stay put.
@@ -455,6 +459,8 @@ impl Session {
                         }
                     }
                     drop_target = (flow && !ev.space && target != page).then_some(target);
+                    // Stickies let go here stack (or leave their stack), as the drop will have it.
+                    shifted &= !crate::board::stack_drops(doc, &moving, &moving);
                     Ok(())
                 })?;
                 if let Some(it) = self.ds_mut()?.interaction.as_mut() {
@@ -563,11 +569,16 @@ impl Session {
                     return Ok(());
                 }
                 pencil_add(&mut pts, &mut pressure, ev);
-                if self.tool.tool != ToolId::Highlighter {
+                if self.tool.tool != ToolId::Highlighter && pts.len() < 2 {
                     self.tool.overlay.pen = pts.iter().map(|p| [p.x, p.y]).collect();
                     self.tool.overlay.pen_breaks.clear();
+                } else if self.tool.tool != ToolId::Highlighter {
+                    // The preview is the smoothed stroke that letting go makes (#3224), flattened
+                    // to within a quarter of a screen pixel.
+                    let fitted = super::pen::fitted_ink_path(&pts, ev.zoom);
+                    (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = crate::board::preview_points(&fitted, 0.25 / ev.zoom.max(1e-6));
                 } else if pts.len() >= 2 {
-                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts).to_svg())?;
+                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts, ev.zoom).to_svg())?;
                 }
                 self.tool.gesture = Gesture::Pencil { points: pts, pressure };
                 if let Ok(ds) = self.ds_mut() {
@@ -582,6 +593,10 @@ impl Session {
                 Ok(())
             }
             Gesture::Vector(_) | Gesture::ShapeBuild { .. } | Gesture::Origin => Ok(()),
+            Gesture::CommentArea { start } => {
+                self.tool.overlay.comment_area = super::comment_area(ev, *start);
+                Ok(())
+            }
             Gesture::Connect { from, start } => {
                 let (from, start) = (*from, *start);
                 self.connect_drag(ev, from, start);
@@ -839,7 +854,8 @@ impl Session {
             PaintKind::Image(img) if img.scale_mode != ImageScaleMode::Tile => {
                 let data = snapshot.images.get(&img.image)?;
                 let crop = img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height);
-                let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::crop_rect(crop);
+                // A turned image (a boolean group's) stops the crop at the box around it.
+                let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::image_bounds(crop)?;
                 Some((x0 * n.width, y0 * n.height, x1 * n.width, y1 * n.height))
             }
             _ => None,
@@ -946,7 +962,7 @@ fn only_shifted(doc: &Document, moving: &[NodeId]) -> bool {
 /// `before`'s fills (from the snapshot `doc`) with each image cropped to the box `dragged` (the
 /// layer's new transform, `nw` × `nh`), its pixels left where they were on the page (`world`:
 /// the layer's transform before the drag).
-fn cropped_image_fills(
+pub(crate) fn cropped_image_fills(
     doc: &Document,
     before: &figcraft_doc::Node,
     world: Affine,

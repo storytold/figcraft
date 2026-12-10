@@ -16,7 +16,7 @@
 //!   for the frames that follow (all false: released); `gamepad` presses a controller button in the
 //!   prototype playing (presenter or preview pane)
 //! - `ui.menu.invoke {id}` — a menu item exactly like clicking it (may open a dialog)
-//! - `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
+//! - `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
 //! - `ui.screenshot {path?}` — PNG of the window, written to `path` or returned as base64 `data`;
 //!   a hidden window is asked to paint (`RequestPaintWhileHidden`) and the request expires once at
 //!   its deadline (native; the shared web runner does not implement hidden paint yet)
@@ -1186,6 +1186,17 @@ pub(crate) fn synthetic_mods(platform: figcraft_engine::keymap::Platform, e: &Va
     }
 }
 
+/// What a `{key}` or `{gamepad}` input event does: without `pressed` a tap (down, then up),
+/// `pressed: true` only puts it down and `pressed: false` only lets it go (to hold it a while).
+fn phases(e: &Value) -> Result<&'static [bool], String> {
+    match e.get("pressed") {
+        None | Some(Value::Null) => Ok(&[true, false]),
+        Some(Value::Bool(true)) => Ok(&[true]),
+        Some(Value::Bool(false)) => Ok(&[false]),
+        Some(v) => Err(format!("`pressed` is true or false, not {v}")),
+    }
+}
+
 fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     let list = p.get("events").and_then(Value::as_array).ok_or(
         "`events` required: [{move|down|up: [x, y]} | {touch: [x, y], phase, finger?} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]",
@@ -1209,7 +1220,7 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
             events.push(egui::Event::PointerButton { pos: p, button, pressed, modifiers: mods });
         } else if let Some(k) = e.get("key").and_then(Value::as_str) {
             let key = egui::Key::from_name(k).ok_or_else(|| format!("unknown key `{k}`"))?;
-            for pressed in [true, false] {
+            for &pressed in phases(e)? {
                 events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
             }
         } else if let Some(at) = e.get("touch").and_then(pos) {
@@ -1227,7 +1238,8 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
             });
         } else if let Some(g) = e.get("gamepad") {
             let names = figcraft_doc::proto::GAMEPAD_BUTTONS.join(", ");
-            pads.push(pad_name(g).ok_or_else(|| format!("unknown controller button {g} (an index 0-16 or one of {names})"))?.to_string());
+            let name = pad_name(g).ok_or_else(|| format!("unknown controller button {g} (an index 0-16 or one of {names})"))?;
+            pads.extend(phases(e)?.iter().map(|&pressed| (name.to_string(), pressed)));
         } else if b(e, "leave") {
             events.push(egui::Event::PointerGone);
         } else if let Some(h) = e.get("hold") {
@@ -1280,6 +1292,19 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
     }
     if let Some(query) = p.get("homeSearch").and_then(Value::as_str) {
         app.ui.home_view.file_query = query.chars().take(256).collect();
+    }
+    // A folder of the project library: its page shows.
+    if let Some(id) = p.get("homeFolder").and_then(Value::as_str).filter(|id| app.session.projects.folder(id).is_some()) {
+        crate::home_projects::open_folder(app, id);
+    }
+    if let Some(kind) = p.get("homeProjectsKind").and_then(Value::as_str).and_then(crate::home_projects::KindFilter::parse) {
+        app.ui.home_view.projects.kind = kind;
+    }
+    if let Some(filter) = p.get("homeProjectsFilter").and_then(Value::as_str) {
+        app.ui.home_view.projects.filter = filter.chars().take(256).collect();
+    }
+    if let Some(view) = p.get("homeProjectsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
+        view.store_section(&mut app.session.prefs, "projects");
     }
     if let Some(view) = p.get("homeRecentsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
         view.store(&mut app.session.prefs);
@@ -1370,7 +1395,10 @@ fn ui_set_comments(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Str
     }
     if let Some(v) = p.get("commentDraft") {
         match (v.get("x").and_then(Value::as_f64), v.get("y").and_then(Value::as_f64)) {
-            (Some(x), Some(y)) => crate::comments::start_draft(app, x, y),
+            (Some(x), Some(y)) => {
+                let area = v.get("width").and_then(Value::as_f64).zip(v.get("height").and_then(Value::as_f64)).map(|(w, h)| [w, h]);
+                crate::comments::start_draft_on(app, x, y, area);
+            }
             _ => app.ui.comments.draft = None,
         }
     }

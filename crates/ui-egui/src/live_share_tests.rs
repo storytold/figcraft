@@ -1,7 +1,7 @@
 //! Sharing with a join code in the window: the Share popover not sharing (online or the local
 //! network, one Start button, the rest under Advanced), sharing online (the code large, copying,
 //! what it lets people do, who is here, stop: the file stays on the server, not shared, and can
-//! be shared again or removed), sharing on the local network (to edit, or to look only), a server without
+//! be shared again or removed), sharing on the local network (to edit, to comment, or to look only), a server without
 //! codes, joining with the one join field (the popover, the home screen, the Join dialog), its
 //! errors, the server preference, and an idle popover asking for no frames.
 
@@ -44,7 +44,7 @@ fn links(n: usize, codes: Option<(&str, &str)>) -> SharedLinks {
         link: format!("figcraft://join?server=wss://share.example:443/&file=f1&token=Share{what}Share{what}0{n}"),
         code: code.map(str::to_string),
     };
-    SharedLinks { edit: link("edit", codes.map(|c| c.0)), view: Some(link("view", codes.map(|c| c.1))), comment: None }
+    SharedLinks { edit: link("edit", codes.map(|c| c.0)), view: Some(link("view", codes.map(|c| c.1))), comment: None, expires: None }
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -55,6 +55,8 @@ struct Link(Shared);
 const HOST: Local = Local { ip: std::net::Ipv4Addr::new(192, 168, 1, 20), port: 47_900, secret: 0x123_4567_89AB };
 /// The same session's view-only secret.
 const VIEW: Local = Local { secret: 0xBA9_8765_4321, ..HOST };
+/// The same session's comment secret.
+const COMMENT: Local = Local { secret: 0x0C0_FFEE_0C0C, ..HOST };
 /// A link without a code in it (an address a code can't carry).
 const PLAIN: &str = "figcraft://join?host=[fd00::1]:47900&file=f&token=AbCdEfGhIjKlMnOpQrStUv";
 
@@ -73,19 +75,24 @@ fn info(role: Role, link: &str) -> SessionInfo {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     }
 }
 
 impl LiveLink for Link {
     /// Host as the network link does: port 6 stands for an address a code can't carry, and a
-    /// share for looking only gets a view link too.
+    /// share with codes gets a view link and a comment link too.
     fn host(&mut self, session: u64, opts: HostOptions) -> Result<SessionInfo, String> {
         let mut s = self.0.lock().unwrap();
         s.session = session;
-        let (link, view) = if opts.port == Some(6) { (PLAIN.to_string(), PLAIN.replace("AbCd", "View")) } else { (HOST.link(), VIEW.link()) };
-        let view = opts.view.then(|| WayIn { url: view.replace("figcraft://join?host=", "ws://"), link: view });
+        let (link, view, comment) = match opts.port == Some(6) {
+            true => (PLAIN.to_string(), PLAIN.replace("AbCd", "View"), PLAIN.replace("AbCd", "Note")),
+            false => (HOST.link(), VIEW.link(), COMMENT.link()),
+        };
+        let way_in = |link: String| WayIn { url: link.replace("figcraft://join?host=", "ws://"), link };
+        let (view, comment) = (opts.view.then(|| way_in(view)), opts.comment.then(|| way_in(comment)));
         s.hosted.push(opts);
-        Ok(SessionInfo { view, ..info(Role::Host, &link) })
+        Ok(SessionInfo { view, comment, ..info(Role::Host, &link) })
     }
     fn join(&mut self, session: u64, link: &str, _: &str) -> Result<(), String> {
         let mut s = self.0.lock().unwrap();
@@ -99,12 +106,12 @@ impl LiveLink for Link {
         s.published.push(opts);
         Ok(())
     }
-    fn share(&mut self, _: &str, _: &str, _: &str, revoke: &[String], create: bool) -> Result<Option<SharedLinks>, String> {
+    fn share(&mut self, _: &str, _: &str, _: &str, revoke: &[String], create: bool, expires: Option<u64>) -> Result<Option<SharedLinks>, String> {
         let mut s = self.0.lock().unwrap();
         s.revoked.extend(revoke.iter().cloned());
         s.shares += usize::from(create);
         let n = s.shares;
-        Ok(create.then(|| links(n, Some((&format!("NEWED1T0{n}"), &format!("NEWV1EW0{n}"))))))
+        Ok(create.then(|| SharedLinks { expires, ..links(n, Some((&format!("NEWED1T0{n}"), &format!("NEWV1EW0{n}")))) }))
     }
     fn hosting(
         &mut self,
@@ -114,8 +121,10 @@ impl LiveLink for Link {
         req: Option<figcraft_engine::figcraft_collab::message::Admin>,
     ) -> Result<(figcraft_engine::live::HostInfo, Option<figcraft_engine::figcraft_collab::message::AdminReply>), String> {
         use figcraft_engine::figcraft_collab::message::{Admin, AdminReply};
-        if matches!(req, Some(Admin::Remove { .. })) {
-            self.0.lock().unwrap().removed.push(file.to_string());
+        match req {
+            Some(Admin::Remove { .. }) => self.0.lock().unwrap().removed.push(file.to_string()),
+            Some(Admin::Web) => return Ok((Default::default(), Some(AdminReply::Web { web: "https://share.example/app/".into() }))),
+            _ => {}
         }
         Ok((Default::default(), Some(AdminReply::Done)))
     }
@@ -216,7 +225,7 @@ fn document_arrives(h: &mut Harness, script: &Shared) {
 }
 
 /// Not sharing: one way to start (online or the local network, which also offers Can edit / Can
-/// view) and one to join, with addresses, keys and ports under Advanced.
+/// comment / Can view) and one to join, with addresses, keys and ports under Advanced.
 #[test]
 fn not_sharing_the_popover_offers_one_way_to_start_and_one_to_join() {
     let (mut h, script) = harness();
@@ -236,7 +245,7 @@ fn not_sharing_the_popover_offers_one_way_to_start_and_one_to_join() {
     // The local network: what it means, what the code lets people do, and its own advanced part.
     let shapes = click(&mut h, &shapes, "Local network");
     assert!(has_text(&shapes, "People on your network join with a code. Nothing goes through a server."));
-    assert!(has_text(&shapes, "Can edit") && has_text(&shapes, "Can view") && !has_text(&shapes, "Can comment"));
+    assert!(has_text(&shapes, "Can edit") && has_text(&shapes, "Can comment") && has_text(&shapes, "Can view"));
     assert!(has_text(&shapes, "This computer only") && has_text(&shapes, "Port") && !has_text(&shapes, "Publish to another server…"));
     assert!(!has_text(&shapes, "About this server"));
     assert_eq!(crate::live::inspect(&h.app)["local"], true);
@@ -246,6 +255,29 @@ fn not_sharing_the_popover_offers_one_way_to_start_and_one_to_join() {
     let s = script.lock().unwrap();
     assert!(s.hosted.is_empty() && s.published.is_empty() && s.joined.is_empty());
     assert_eq!(h.app.session.live().status, Status::Off);
+}
+
+/// Online, the links and codes others get can stop working after a time picked before sharing
+/// (never, by default); the share then says when. The local network offers no such choice.
+#[test]
+fn an_online_share_stops_working_after_the_time_picked() {
+    let (mut h, script) = harness();
+    let shapes = open(&mut h);
+    for t in ["Links and codes stop working after", "Never", "1 day", "7 days", "30 days"] {
+        assert!(has_text(&shapes, t), "the popover shows {t:?}");
+    }
+    let shapes = click(&mut h, &shapes, "Local network");
+    assert!(!has_text(&shapes, "Links and codes stop working after"));
+    let shapes = click(&mut h, &shapes, "Online");
+    let shapes = click(&mut h, &shapes, "7 days");
+    click(&mut h, &shapes, "Start sharing");
+    let asked = script.lock().unwrap().published[0].expires.expect("asked with an expiry");
+    let week = figcraft_engine::cmd::comment::now_secs() + 7 * 86_400;
+    assert!(asked <= week && asked + 60 > week, "a week from when it was shared");
+    // The server's links carry it, and the share shows it.
+    let shapes = shared_on_the_server(&mut h, &script, SharedLinks { expires: Some(asked), ..links(0, Some(("K7M2QX9TD", "4FHJ8R2WN"))) });
+    let date = figcraft_engine::live::utc_date(asked);
+    assert!(has_text(&shapes, &format!("These codes and links stop working on {date}.")));
 }
 
 #[test]
@@ -332,6 +364,25 @@ fn sharing_online_shows_the_code_copies_it_and_stops() {
 }
 
 #[test]
+fn copy_embed_code_offers_the_file_a_frame_or_the_prototype_and_copies_an_iframe() {
+    let (mut h, script) = harness();
+    let shapes = open(&mut h);
+    click(&mut h, &shapes, "Start sharing");
+    let shapes = on_the_server(&mut h, &script, Some(("K7M2QX9TD", "4FHJ8R2WN")));
+    let shapes = click(&mut h, &shapes, "Copy embed code");
+    for t in ["Whole file", "Selected frame", "Prototype"] {
+        assert!(has_text(&shapes, t), "it offers {t:?}");
+    }
+    assert!(has_text(&shapes, "K7M-2QX-9TD"), "inside the Share popover");
+    click(&mut h, &shapes, "Whole file");
+    h.frames(3);
+    let copied = script.lock().unwrap().copied.clone();
+    let [code] = copied.as_slice() else { panic!("copied {copied:?}") };
+    assert!(code.starts_with("<iframe ") && code.contains("src=\"https://share.example/app/embed#join="), "{code}");
+    assert!(code.contains("ShareviewShareview00") && !code.contains("Shareedit"), "the view link, never the edit link: {code}");
+}
+
+#[test]
 fn a_server_with_comment_links_offers_a_comment_code() {
     let (mut h, script) = harness();
     let shapes = open(&mut h);
@@ -401,10 +452,16 @@ fn sharing_on_the_local_network_shows_its_longer_code() {
         assert!(has_text(&shapes, t), "sharing shows {t:?}");
     }
     assert!(has_text(&shapes, "Anyone on your network with this code can edit the file, while this app stays open."));
-    assert!(has_text(&shapes, "Can view") && !has_text(&shapes, "Can comment"), "a view-only code too, no comment code");
+    assert!(has_text(&shapes, "Can view") && has_text(&shapes, "Can comment"), "a view-only code and a comment code too");
     {
         let s = script.lock().unwrap();
-        assert!(s.hosted[0].short && s.hosted[0].view && s.hosted[0].bind == figcraft_engine::live::Bind::Lan && s.hosted[0].port.is_none());
+        assert!(
+            s.hosted[0].short
+                && s.hosted[0].view
+                && s.hosted[0].comment
+                && s.hosted[0].bind == figcraft_engine::live::Bind::Lan
+                && s.hosted[0].port.is_none()
+        );
         assert!(s.published.is_empty(), "nothing goes to a server");
     }
     let shapes = click(&mut h, &shapes, "Copy code");
@@ -418,6 +475,17 @@ fn sharing_on_the_local_network_shows_its_longer_code() {
     let shapes = click(&mut h, &shapes, "Copy code");
     let shapes = click(&mut h, &shapes, "Copy link");
     assert_eq!(script.lock().unwrap().copied[2..], [view, VIEW.link()]);
+    // Can comment shows the comment code and link, and says what they let people do.
+    let shapes = click(&mut h, &shapes, "Can comment");
+    let comment = code::grouped(&COMMENT.code());
+    assert!(has_text(&shapes, &comment) && !has_text(&shapes, &shown));
+    assert!(has_text(
+        &shapes,
+        "Anyone on your network with this code can look at the file and comment on it, not change it, while this app stays open."
+    ));
+    let shapes = click(&mut h, &shapes, "Copy code");
+    let shapes = click(&mut h, &shapes, "Copy link");
+    assert_eq!(script.lock().unwrap().copied[4..], [comment, COMMENT.link()]);
     assert_eq!(script.lock().unwrap().hosted.len(), 1, "the same session");
     // Advanced: this computer only, on a port of your choosing.
     let shapes = click(&mut h, &shapes, "Stop sharing");
@@ -448,6 +516,29 @@ fn a_local_share_can_start_for_looking_only() {
     // Can edit shows the edit code.
     let shapes = click(&mut h, &shapes, "Can edit");
     assert!(has_text(&shapes, &edit) && has_text(&shapes, "Anyone on your network with this code can edit the file, while this app stays open."));
+}
+
+/// Can comment picked before a local network share starts: the comment code is the one shown, and
+/// the edit code isn't on the screen until Can edit is picked.
+#[test]
+fn a_local_share_can_start_for_commenting() {
+    let (mut h, script) = harness();
+    let shapes = open(&mut h);
+    let shapes = click(&mut h, &shapes, "Local network");
+    let shapes = click(&mut h, &shapes, "Can comment");
+    assert_eq!(h.app.ui.live.local_access, Access::Comment);
+    assert_eq!(h.app.session.live().status, Status::Off, "picking starts nothing");
+    let shapes = click(&mut h, &shapes, "Start sharing");
+    let (comment, edit) = (code::grouped(&COMMENT.code()), code::grouped(&HOST.code()));
+    assert!(has_text(&shapes, &comment) && !has_text(&shapes, &edit));
+    assert!(has_text(
+        &shapes,
+        "Anyone on your network with this code can look at the file and comment on it, not change it, while this app stays open."
+    ));
+    assert_eq!(crate::live::inspect(&h.app)["share"]["access"], "comment");
+    assert!(script.lock().unwrap().hosted[0].comment);
+    let shapes = click(&mut h, &shapes, "Can edit");
+    assert!(has_text(&shapes, &edit));
 }
 
 #[test]

@@ -224,6 +224,10 @@ fn row(ui: &mut Ui, t: &Tokens, row: &Row, width: f32, rebind: Option<&Rebind>) 
         let keys = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, tab: false };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, keys));
     }
+    // From the pass that starts recording too: the runtime reads the next frame's keys by this pass's declarations.
+    if recording || resp.clicked() {
+        crate::framework::host_recorder(ui.ctx(), resp.id);
+    }
     resp.clicked()
 }
 

@@ -117,3 +117,42 @@ fn spotlight_banner_and_your_avatar_menu() {
     assert!(!h.app.session.live().spotlighting);
     assert!(!has_text(&h.frames(2), "You're spotlighting: everyone follows your view"));
 }
+
+#[test]
+fn holding_the_emote_key_in_a_design_files_session_plays_an_emote_for_everyone() {
+    use figcraft_engine::board::Emote;
+    let (mut h, _) = Harness::new();
+    h.frames(3);
+    let at = pos2(700.0, 500.0);
+    h.frame(vec![Event::PointerMoved(at)]);
+    key(&mut h, crate::stamp_wheel::KEY, None);
+    assert!(!crate::stamp_wheel::open(&h.app), "outside a session the key opens nothing in a design file");
+    h.joined();
+    h.sync();
+    h.send(vec![LiveEvent::Signal(2, Signal::ready())]);
+    h.frames(2);
+    let (doc, undo) = (h.app.session.ds().unwrap().doc.clone(), h.app.session.ds().unwrap().history.undo.len());
+    let press = |h: &mut Harness, pressed: bool| {
+        h.frame(vec![Event::Key { key: crate::stamp_wheel::KEY, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+    };
+    press(&mut h, true);
+    let wheel = h.app.canvas.wheel.expect("the wheel opens at the pointer");
+    assert!(!wheel.board, "the emotes alone, no stamps");
+    // Up onto the first emote, then let go.
+    h.frame(vec![Event::PointerMoved(at - egui::vec2(0.0, 50.0))]);
+    assert_eq!(h.app.canvas.wheel.and_then(|w| w.hi), Some(0));
+    press(&mut h, false);
+    assert!(!crate::stamp_wheel::open(&h.app));
+    let opened = h.app.to_page(at);
+    let ds = h.app.session.ds().unwrap();
+    let mine = ds.emotes.last().expect("it plays here");
+    assert_eq!((mine.emote, mine.by.clone()), (Emote::Heart, None));
+    assert!((mine.x - opened.x).abs() < 1e-6 && (mine.y - opened.y).abs() < 1e-6, "where the wheel opened");
+    assert!(std::sync::Arc::ptr_eq(&ds.doc, &doc) && ds.history.undo.len() == undo, "an emote is no edit");
+    // Hana's shows at her point, drawn with her name until it fades.
+    let page = h.page();
+    h.send(vec![LiveEvent::Signal(1, Signal::emote("fire", page, opened.x, opened.y))]);
+    let shapes = h.frames(2);
+    assert!(h.app.session.ds().unwrap().emotes.iter().any(|b| b.emote == Emote::Fire && b.by.as_deref() == Some("Hana")));
+    assert!(has_text(&shapes, "Hana"));
+}

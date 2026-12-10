@@ -36,6 +36,8 @@
 //! Cursor chat (`collab.cursorChat`) and spotlights (`collab.spotlight`) travel as signals:
 //! short-lived presence the host passes on to everyone, never stored. A spotlight makes everyone
 //! follow the person who started it; moving your own view stops following, as with any follow.
+//! High-fives (`collab.highFive`, or a wave of the pointer next to someone's cursor) travel the
+//! same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -61,12 +63,15 @@ use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, sp
 
 mod branch_versions;
 mod branches;
+mod embed;
 mod events;
+mod high_five;
 mod host;
 mod join;
 mod sync;
 mod types;
 
+pub use high_five::{HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hand, Hands, WAVE_NEAR, Wave};
 use host::unavailable;
 pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
@@ -142,6 +147,11 @@ pub struct Live {
     pub spotlight: Option<u32>,
     /// You spotlight: everyone follows you.
     pub spotlighting: bool,
+    /// The host passes high-fives on (it said so after its `ready`; a host that reads signals but
+    /// is older than high-fives doesn't).
+    pub high_fives: bool,
+    /// The hands raised for high-fives, yours among them (under your client id).
+    pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every
     /// layer of their base was in it (see [`crate::branches`]).
     branch_bases: BTreeSet<String>,

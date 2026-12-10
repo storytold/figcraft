@@ -104,8 +104,12 @@ pub fn specs() -> Vec<CommandSpec> {
             let (dx, dy) = (num_or(p, "dx", 0.0), num_or(p, "dy", 0.0));
             let ids = req_targets("transform.move", s, p)?;
             let doc = s.doc_mut()?;
-            for i in roots(doc, &ids) {
+            let ids = roots(doc, &ids);
+            for &i in &ids {
                 move_world(doc, i, dx, dy)?;
+            }
+            if (dx, dy) != (0.0, 0.0) {
+                crate::board::stack_drops(doc, &ids, &ids);
             }
             ok()
         }),
@@ -527,6 +531,9 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
                 && img.scale_mode == figcraft_color::ImageScaleMode::Tile
             {
                 img.scale *= k;
+                // The grid's start scales too; its axes turn as they did.
+                img.tile_transform[4] *= k;
+                img.tile_transform[5] *= k;
             }
         }
     };

@@ -603,3 +603,31 @@ fn a_mixed_checkbox_paints_a_dash_and_a_checked_one_a_tick() {
     assert!(!checked.iter().any(|r| r.width() >= 5.0 && r.height() <= 2.5), "no dash on a checked box: {checked:?}");
     assert!(box_marks(Some(false)).is_empty(), "an empty box paints no mark");
 }
+
+#[test]
+fn the_mask_button_is_a_toggle_pressed_while_it_releases_masks() {
+    // #3234: the Design panel's mask button reads Use as mask, unpressed; with only masks selected
+    // it reads Release mask, pressed, with the Use as mask key, and that key takes them all off.
+    let (mut u, a, b) = setup();
+    let nodes = tree(&mut u);
+    let off = find(&nodes, Role::Button, "Use as mask");
+    assert_eq!(off.toggled(), Some(Toggled::False));
+    for i in [a, b] {
+        u.app.session.execute("object.mask", &json!({"ids": [i]})).unwrap();
+    }
+    u.app.session.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let nodes = tree(&mut u);
+    let on = find(&nodes, Role::Button, "Release mask");
+    assert_eq!(on.toggled(), Some(Toggled::True));
+    // The key as the tooltip shows it on this platform (modifier glyphs on macOS).
+    let key = crate::shortcuts::shortcut("object.mask").map(|k| figcraft_engine::keymap::display(k, crate::shortcuts::platform()));
+    assert_eq!(on.keyboard_shortcut(), key.as_deref());
+    let page = u.app.session.page().unwrap();
+    let before = u.app.session.doc().unwrap().node(page).unwrap().children.clone();
+    crate::shortcuts::run_binding(&mut u.app, "object.mask");
+    let doc = u.app.session.doc().unwrap();
+    assert!(!doc.node(a).unwrap().is_mask && !doc.node(b).unwrap().is_mask);
+    assert_eq!(doc.node(page).unwrap().children, before, "released in place, not grouped");
+    let nodes = tree(&mut u);
+    assert_eq!(find(&nodes, Role::Button, "Use as mask").toggled(), Some(Toggled::False));
+}

@@ -104,6 +104,9 @@ pub struct CanvasState {
     /// The share of the canvas no render covered last frame: the page background showed there.
     pub uncovered: f32,
     dragging: bool,
+    /// A press on the layer's resize handles while its image fill's crop handles show is held: the
+    /// tool resizes the layer with Cmd/Ctrl, cropping it, and the colour picker stays open (#3347).
+    crop_resize: bool,
     space_pan: bool,
     /// Space held while layers are being moved: they keep their parent (it doesn't pan).
     space_keep: bool,
@@ -126,6 +129,9 @@ pub struct CanvasState {
     /// The pen pressure last reported during the current press (pen and stylus touches; the
     /// winit backends and browsers that report it).
     pressure: Option<f32>,
+    /// The pen pressure the shell read from this frame's pointer events, which egui's events don't
+    /// carry (a browser's `PointerEvent.pressure`, [`CanvasState::set_pen_pressure`]).
+    pen_force: Option<f32>,
     /// The latest scroll came from a mouse wheel rather than a trackpad (Scroll wheel zoom).
     wheel_is_mouse: bool,
     /// Since when (egui time) a vector edit click that added a point waits to be known as a click
@@ -212,6 +218,7 @@ impl Default for CanvasState {
             refine_latency_ms: None,
             uncovered: 0.0,
             dragging: false,
+            crop_resize: false,
             space_pan: false,
             space_keep: false,
             middle_pan: None,
@@ -224,6 +231,7 @@ impl Default for CanvasState {
             last_hover: None,
             preedit: None,
             pressure: None,
+            pen_force: None,
             wheel_is_mouse: false,
             click_pending_since: None,
         }
@@ -265,6 +273,16 @@ fn put_patch(image: &mut egui::ColorImage, at: [usize; 2], part: &egui::ColorIma
 }
 
 impl CanvasState {
+    /// The pressure (0–1) of a pen in the pointer events of the frame about to draw, for a shell
+    /// that reads it where egui's events don't carry it (the browser's pointer events); `None` when
+    /// no pen pressed this frame. Set it every frame: it counts for that frame only. A touch force
+    /// in the same frame wins, so a stylus sending both is counted once. Zero is a pen pressed as
+    /// lightly as it senses (the stroke tapers to a hairline); a negative value, or one that is not
+    /// a number, reports none.
+    pub fn set_pen_pressure(&mut self, force: Option<f32>) {
+        self.pen_force = force.filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.min(1.0));
+    }
+
     /// The render request the texture answers: it changes each time a newer image goes on screen.
     pub(crate) fn tex_seq(&self) -> u64 {
         self.tex_seq
@@ -475,9 +493,11 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         sy: f64::from(pos.y),
         shift: m.shift,
         alt: m.alt,
-        // Crop mode: resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
-        // are being edited, where Cmd/Ctrl bends a segment).
-        cmd: m.command || (app.ui.crop.is_some() && app.session.ds().is_ok_and(|d| d.vector_edit.is_none())),
+        // Crop mode, or a resize of the layer under a Crop image fill open in the colour picker
+        // (#3347): resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
+        // are being edited, where Cmd/Ctrl bends a segment). Other presses with the picker open
+        // keep the modifiers held.
+        cmd: m.command || ((app.ui.crop.is_some() || app.canvas.crop_resize) && app.session.ds().is_ok_and(|d| d.vector_edit.is_none())),
         ctrl: m.ctrl,
         space: app.canvas.space_keep,
         zoom,
@@ -533,7 +553,15 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             ds.view.cy += (dh / 2.0 + f64::from(rect.min.y - old_rect.min.y)) / z;
         }
     }
-    let own_cursor = input(app, ui, &resp);
+    // A label rename the press took the keyboard from commits first, not into a move it begins.
+    crate::frame_labels::commit_released_rename(app, &ctx);
+    // An embed's canvas ([`crate::view_only`]) is only looked around in.
+    let own_cursor = if app.ui.view_only.is_some() {
+        input::navigate(app, ui, &resp);
+        false
+    } else {
+        input(app, ui, &resp)
+    };
     // A browser names no dragged file until the drop, so documents there still say "import", or
     // in Dev Mode show the Dev Mode note, though they open when dropped.
     let documents = ctx.input(|i| i.raw.hovered_files.iter().all(|f| f.path.as_deref().is_some_and(crate::is_document)));
@@ -783,6 +811,9 @@ mod builder_poly_tests;
 mod outline_tests;
 
 #[cfg(test)]
+mod pen_pressure_tests;
+
+#[cfg(test)]
 mod panel_nodes_tests;
 
 #[cfg(test)]
@@ -799,6 +830,9 @@ mod surround_tests;
 
 #[cfg(test)]
 mod sharp_preview_tests;
+
+#[cfg(test)]
+mod region_multi_tests;
 
 #[cfg(test)]
 mod tab_switch_tests;

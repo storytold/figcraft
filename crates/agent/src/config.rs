@@ -55,6 +55,9 @@ impl ApiKind {
 pub enum Reasoning {
     #[default]
     Auto,
+    /// No reasoning (`"none"`): what some reasoning models require to call tools on Chat
+    /// Completions.
+    Off,
     Low,
     Medium,
     High,
@@ -64,6 +67,7 @@ impl Reasoning {
     pub fn label(self) -> &'static str {
         match self {
             Reasoning::Auto => "Auto",
+            Reasoning::Off => "None",
             Reasoning::Low => "Low",
             Reasoning::Medium => "Medium",
             Reasoning::High => "High",
@@ -74,13 +78,14 @@ impl Reasoning {
     pub fn effort(self) -> Option<&'static str> {
         match self {
             Reasoning::Auto => None,
+            Reasoning::Off => Some("none"),
             Reasoning::Low => Some("low"),
             Reasoning::Medium => Some("medium"),
             Reasoning::High => Some("high"),
         }
     }
 
-    pub const CHOICES: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Low, Reasoning::Medium, Reasoning::High];
+    pub const CHOICES: &'static [Reasoning] = &[Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::Medium, Reasoning::High];
 }
 
 /// How much the agent does without asking.

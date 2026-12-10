@@ -41,6 +41,19 @@ offers a few example requests, or the connection choices when nothing is connect
   build with them (`{$var}`, `fillStyle`, `textStyle`, `effectStyle`, `instance.create`) and to
   say when a raw value was needed. It goes once per conversation and again only when it changed
   (a hash of the text), so it does not cost tokens on every turn.
+- **Design-language documents.** The file's Markdown documents (the Document tool's layers, where
+  a team writes its rules: voice, spacing, which component to use when) go with the design system,
+  on the same terms, with an instruction to follow them (`crates/agent/src/documents.rs`). Each is
+  sent whole under its id and name while all of them, names and notes included, fit their room:
+  16,000 characters at most, and never more than what the smallest request a model takes (60,000
+  characters) leaves after the person's words, the attached images a model that reads images is
+  sent, the skills, the design system, the pages and the
+  layers' context. Past that each gets an even share, shortened in the middle, and the agent reads
+  a shortened one with the `design_documents` tool. With more documents than fit at all, the rest
+  are only counted. An edit anywhere in a document, a part left out included, sends them again. A
+  file with documents and no design system still sends them. The in-app agent sees at most
+  60,000 characters of any one tool result, so it reads a longer document as both ends with the
+  middle left out; an MCP client gets every source whole.
 - **Screenshot to layers.** With an image attached and the box empty, *Rebuild as editable
   layers* sends a short request; the model also gets fixed instructions (a new frame beside the
   content, nested auto layout, real text, the file's design system, then a screenshot to compare
@@ -203,6 +216,16 @@ holds API keys. A connection left with neither a key nor a model (an older, half
 is dropped when the file is read. Connections are not read from environment variables; a proxy
 environment variable is honoured by `ureq` as usual.
 
+An `https` endpoint's certificate is always verified, against the authorities live sessions trust
+([server.md](server.md#behind-a-reverse-proxy-tls)): Mozilla's roots, the operating system's
+certificate store (unless `FIGCRAFT_NO_SYSTEM_ROOTS` is set) and the PEM file `FIGCRAFT_CA_FILE`
+names. A model server behind a private or company authority works once that authority is added to
+the computer's trusted certificates or named in the variable. An unknown authority's error names
+both ways; an unreadable `FIGCRAFT_CA_FILE`, or one with no certificate the app can use, fails
+every request rather than trusting less. The authorities (or that error) are read once, the first
+time the agent needs them, and kept until FigCraft quits: after adding an authority to the
+computer or setting or fixing `FIGCRAFT_CA_FILE`, restart FigCraft.
+
 ## Step limit
 
 Through an API-key connection, one request may take up to 60 model steps (each step may run
@@ -280,9 +303,15 @@ sees or replies. One pass per turn, so the cost is one extra request with one im
 
 ## Reasoning effort
 
-Connections › Advanced has a **Reasoning** choice: Auto (nothing is sent), Low, Medium or High. For
-OpenAI-compatible endpoints it becomes `reasoning_effort`. The Anthropic adapter leaves the
-provider's own default alone in this version.
+Connections › Advanced has a **Reasoning** choice: Auto (nothing is sent), None, Low, Medium or
+High. For OpenAI-compatible endpoints it becomes `reasoning_effort` (`"none"` for None). The
+Anthropic adapter leaves the provider's own default alone in this version.
+
+Some reasoning models (OpenAI's GPT-6 family, for one) take the agent's tools on Chat Completions
+only with `reasoning_effort` set to `"none"`, and answer anything else with a 400 that says so.
+When a request gets that answer, it is sent once more with `"none"`, whatever level was chosen, so
+the turn runs without reasoning. Choose **None** for such a model to skip the rejected request on
+every step.
 
 ## Variants
 

@@ -80,6 +80,7 @@ fn a_comment_link_comments_and_the_server_refuses_its_edits() {
         x: 1.0,
         y: 1.0,
         anchor: None,
+        area: None,
         first: Message::new("Raw", "Hi", 0),
         resolved: false,
         replies: vec![],

@@ -115,7 +115,7 @@ impl FigApp {
             && ctx
                 .memory(|m| m.focused())
                 .is_some_and(|id| ctx.read_response(id).is_some_and(|r| card.is_some_and(|c| c.rect.contains_rect(r.rect))));
-        dragging || typing || self.session.tool.pick_only || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx)
+        dragging || typing || self.session.tool.pick_only || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(self, ctx)
     }
 
     /// This window shows Home or a presentation instead of the editor: when it holds the tab the
@@ -200,6 +200,15 @@ impl FigApp {
         let msg = msg.into();
         self.ui.notices.push(&msg, figcraft_engine::cmd::comment::now_secs());
         self.ui.toast = Some((msg, ToastClock::Raised));
+    }
+
+    /// Say which of the shortcuts kept from an earlier run this version left out (`warnings`, as
+    /// `pref.shortcutsImport` answers them): each in the notifications, counted at the bottom, as
+    /// Load… in the Keyboard shortcuts panel says it. Nothing left out: nothing said.
+    pub fn note_shortcuts_left_out(&mut self, warnings: &[String]) {
+        if !warnings.is_empty() {
+            crate::panels::shortcuts_panel::report_load(self, &json!({"warnings": warnings}));
+        }
     }
 
     /// Say that `n` documents left unsaved by a crash, or kept by a quit that doesn't ask

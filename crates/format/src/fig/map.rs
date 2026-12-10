@@ -10,7 +10,11 @@ use serde_json::Value;
 use super::kiwi::Kv;
 
 mod board_items;
+mod empty_stickies;
+mod guides;
 mod mind_maps;
+
+pub(crate) use guides::layer_guides;
 
 /// FigCraft's board routing and text measure, for the mapping.
 struct FigGeometry;
@@ -94,15 +98,17 @@ pub(super) fn to_rest_with(
     let unsnapped = snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
     connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
     library_keys(msg, &mut mapped.json);
+    region_fill_styles(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
     let networks: Vec<Option<VectorNetwork>> =
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
     if board {
         native_board_shapes(msg, &mut mapped.json, &mut mapped.warnings);
+        empty_stickies::native_empty_stickies(msg, &mut mapped.json, &mut mapped.warnings);
         board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings, max_nodes, &unsnapped);
         // Before the connectors: those between a node and its child give way to its branches.
         mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
-        let native = native_board_connectors(msg, &mut mapped.json);
+        let native = native_board_connectors(msg, &mut mapped.json, &mut mapped.warnings);
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
     // A glass effect's light, refraction and bevel live in fields the shared mapper does not copy
@@ -113,7 +119,88 @@ pub(super) fn to_rest_with(
     // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
+    // Superscript and subscript are `fontVariantPosition` per style, which the shared mapper
+    // leaves out: a raised footnote marker came back on the line.
+    text_positions(msg, name, &options, &mut mapped.json);
+    guides::ruler_guides(msg, &mut mapped.json, &mut mapped.warnings);
     (mapped.json, mapped.warnings, networks)
+}
+
+/// The shared paint style each vector region's fills come from, on the mapped region as
+/// [`crate::rest::FIG_REGION_FILL_STYLE`]: the shared mapper shows a linked region with the
+/// style's paints but keeps no link. A region names a row of its layer's `styleOverrideTable` by
+/// `styleID` in the network blob; the row links a style by `styleIdForFill`, by its guid or its
+/// library key. Only styles the mapped file defines (`styleDefinitions`, paint styles) are named;
+/// the importer links a region only where it shows that style's paints. Mapped regions are matched
+/// to the blob's by index and loops.
+fn region_fill_styles(msg: &Kv, json: &mut Value) {
+    let defined: std::collections::HashSet<String> = json
+        .get("styleDefinitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| d.get("styleType").and_then(Value::as_str) == Some("FILL"))
+        .filter_map(|d| Some(d.get("id")?.as_str()?.to_string()))
+        .collect();
+    if defined.is_empty() {
+        return;
+    }
+    let records = msg.get("nodeChanges").map(Kv::list).unwrap_or_default();
+    let by_key: std::collections::HashMap<&str, String> = records
+        .iter()
+        .filter(|n| n.get("styleType").and_then(Kv::str) == Some("FILL"))
+        .filter_map(|n| Some((n.get("key").and_then(Kv::str).filter(|k| !k.is_empty())?, origin(n.get("guid")?)?)))
+        .collect();
+    let linked = |row: &Kv| -> Option<String> {
+        let link = row.get("styleIdForFill")?;
+        let id = match link.get("guid") {
+            Some(g) => origin(g)?,
+            None => by_key.get(link.get("assetRef")?.get("key").and_then(Kv::str)?)?.clone(),
+        };
+        defined.contains(&id).then_some(id)
+    };
+    let blobs = msg.get("blobs").map(Kv::list).unwrap_or_default();
+    // Per vector record: each blob region's loops and the style it links, if any.
+    type Linked = (Vec<Vec<usize>>, Option<String>);
+    let mut by_origin: std::collections::HashMap<String, Vec<Linked>> = std::collections::HashMap::new();
+    for n in records {
+        let Some(data) = n.get("vectorData") else { continue };
+        let rows: Vec<(u32, String)> = data
+            .get("styleOverrideTable")
+            .map(Kv::list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| Some((row.get("styleID").and_then(Kv::f64)? as u32, linked(row)?)))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let Some(bytes) =
+            data.get("vectorNetworkBlob").and_then(Kv::f64).and_then(|i| blobs.get(i as usize)).and_then(|b| b.get("bytes")).and_then(Kv::bytes)
+        else {
+            continue;
+        };
+        let (Some(id), Some(network)) = (n.get("guid").and_then(origin), craft_fig::network::decode(bytes)) else { continue };
+        let regions =
+            network.regions.into_iter().map(|r| (r.loops, rows.iter().find(|(style, _)| *style == r.style && r.style != 0).map(|(_, s)| s.clone())));
+        by_origin.insert(id, regions.collect());
+    }
+    if by_origin.is_empty() {
+        return;
+    }
+    each_mapped_layer(json, &mut |layer| {
+        let Some(regions) = layer_origin(layer).and_then(|o| by_origin.get(o)) else { return };
+        let Some(mapped) = layer.get_mut("vectorNetwork").and_then(|n| n.get_mut("regions")).and_then(Value::as_array_mut) else { return };
+        if mapped.len() != regions.len() {
+            return;
+        }
+        for (region, (loops, style)) in mapped.iter_mut().zip(regions) {
+            let same = region.get("loops").and_then(|l| serde_json::from_value::<Vec<Vec<usize>>>(l.clone()).ok()).as_ref() == Some(loops);
+            if let (true, Some(style), Some(object)) = (same, style, region.as_object_mut()) {
+                object.insert(crate::rest::FIG_REGION_FILL_STYLE.into(), Value::from(style.as_str()));
+            }
+        }
+    });
 }
 
 /// The far padding fields of a node and the REST fields they map to, right then bottom.
@@ -222,6 +309,131 @@ pub(super) fn video_fills(msg: &mut Kv) -> std::collections::BTreeMap<String, St
         }
     }
     posters
+}
+
+/// Where [`video_interactions`] parks a video action for the shared mapper: an open-link action
+/// to this address, a number that makes it one no link of the file starts with, `:` and the
+/// action's number.
+const VIDEO_ACTION: &str = "figcraft-video-action-";
+
+/// The video actions [`video_interactions`] parked, and the address prefix it parked them under.
+pub(super) struct ParkedVideoActions {
+    prefix: String,
+    actions: Vec<Value>,
+}
+
+/// An address prefix for parked video actions that no link in `msg` starts with, so restoring
+/// them can't replace a link of the file.
+fn video_action_prefix(msg: &Kv) -> String {
+    let mut links = std::collections::BTreeSet::new();
+    let mut pending: Vec<&Kv> = vec![msg];
+    while let Some(value) = pending.pop() {
+        match value {
+            Kv::Object(fields) => {
+                for (k, v) in fields.iter().filter(|(k, _)| *k != "blobs") {
+                    match v {
+                        Kv::Str(url) if *k == "connectionURL" && url.starts_with(VIDEO_ACTION) => {
+                            links.insert(url.as_str());
+                        }
+                        _ => pending.push(v),
+                    }
+                }
+            }
+            Kv::Array(items) => pending.extend(items.iter()),
+            _ => {}
+        }
+    }
+    (0u64..).map(|n| format!("{VIDEO_ACTION}{n}:")).find(|prefix| !links.iter().any(|l| l.starts_with(prefix.as_str()))).unwrap_or_default()
+}
+
+/// Seconds a `.fig` file stores as a 32-bit float, to the millisecond (0.2 is read as 0.2).
+fn file_secs(v: &Kv) -> Option<f64> {
+    v.f64().filter(|s| s.is_finite()).map(|s| (s * 1000.0).round() / 1000.0)
+}
+
+/// Prepare the video triggers and actions in `msg` for the shared mapper, before the layers are
+/// mapped: it drops video actions (`UPDATE_MEDIA_RUNTIME`) and a media hit trigger's time. Each
+/// video action, wherever it is (a layer's interactions, an override row, a conditional's block),
+/// becomes an open-link action to an address under a prefix no link of the file uses
+/// ([`video_action_prefix`]), and the action as the REST file JSON writes it (`mediaAction`,
+/// `destinationId`, `amountToSkip`, `newTimestamp`) is returned under its number. A media hit trigger's `mediaHitTime` goes in its `transitionTimeout`, which the
+/// mapper copies as `timeout` (ms). [`restore_video_interactions`] then puts both back. The walk
+/// is iterative and leaves the blobs alone.
+pub(super) fn video_interactions(msg: &mut Kv) -> ParkedVideoActions {
+    fn field<'a, 's>(fields: &'a [(&'s str, Kv<'s>)], k: &str) -> Option<&'a Kv<'s>> {
+        fields.iter().find(|(key, _)| *key == k).map(|(_, v)| v)
+    }
+    let prefix = video_action_prefix(msg);
+    let mut actions = Vec::new();
+    let mut pending: Vec<&mut Kv> = vec![msg];
+    while let Some(value) = pending.pop() {
+        match value {
+            Kv::Object(fields) => {
+                let kind = |k: &str| field(fields, k).and_then(Kv::str);
+                let (video_action, media_hit) =
+                    (kind("connectionType") == Some("UPDATE_MEDIA_RUNTIME"), kind("interactionType") == Some("ON_MEDIA_HIT"));
+                if video_action {
+                    let mut a = serde_json::json!({"type": "UPDATE_MEDIA_RUNTIME"});
+                    if let Some(m) = field(fields, "mediaAction").and_then(Kv::str) {
+                        a["mediaAction"] = m.into();
+                    }
+                    if let Some(d) = field(fields, "transitionNodeID").and_then(origin) {
+                        a["destinationId"] = d.into();
+                    }
+                    if let Some(s) = field(fields, "mediaSkipByAmount").and_then(file_secs) {
+                        a["amountToSkip"] = s.into();
+                    }
+                    if let Some(s) = field(fields, "mediaSkipToTime").and_then(file_secs) {
+                        a["newTimestamp"] = s.into();
+                    }
+                    *fields = vec![("connectionType", Kv::Enum("URL")), ("connectionURL", Kv::Str(format!("{prefix}{}", actions.len())))];
+                    actions.push(a);
+                    continue;
+                }
+                if media_hit {
+                    // Without a time the trigger stays without one (the importer skips it).
+                    let hit = field(fields, "mediaHitTime").and_then(Kv::f64).filter(|t| t.is_finite());
+                    fields.retain(|(k, _)| *k != "transitionTimeout");
+                    if let Some(t) = hit {
+                        fields.push(("transitionTimeout", Kv::Float(t as f32)));
+                    }
+                }
+                pending.extend(fields.iter_mut().filter(|(k, _)| *k != "blobs").map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+    ParkedVideoActions { prefix, actions }
+}
+
+/// Put the video actions and media hit times [`video_interactions`] parked back into the mapped
+/// `json`, as the REST file JSON writes them.
+pub(super) fn restore_video_interactions(json: &mut Value, parked: &ParkedVideoActions) {
+    let ParkedVideoActions { prefix, actions } = parked;
+    let mut pending: Vec<&mut Value> = vec![json];
+    while let Some(value) = pending.pop() {
+        let parked = (value.get("type").and_then(Value::as_str) == Some("URL"))
+            .then(|| value.get("url").and_then(Value::as_str)?.strip_prefix(prefix.as_str())?.parse::<usize>().ok())
+            .flatten()
+            .and_then(|i| actions.get(i));
+        if let Some(a) = parked {
+            *value = a.clone();
+            continue;
+        }
+        match value {
+            Value::Object(fields) => {
+                if fields.get("type").and_then(Value::as_str) == Some("ON_MEDIA_HIT")
+                    && let Some(ms) = fields.remove("timeout").and_then(|t| t.as_f64())
+                {
+                    fields.insert("mediaHitTime".into(), (ms / 1000.0).into());
+                }
+                pending.extend(fields.values_mut());
+            }
+            Value::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
 }
 
 /// The library key of each main the file holds (a component, or a component set's frame), on its
@@ -428,6 +640,154 @@ fn variant_bindings(msg: &Kv, json: &mut Value) {
             slot.insert(name, serde_json::json!({"type": "VARIABLE_ALIAS", "id": var}));
         }
     });
+}
+
+/// One of the format's positions (`fontVariantPosition`), by name.
+fn known_position(name: Option<&str>) -> Option<&'static str> {
+    match name? {
+        "NORMAL" => Some("NORMAL"),
+        "SUPER" => Some("SUPER"),
+        "SUB" => Some("SUB"),
+        _ => None,
+    }
+}
+
+/// Write a style's position as the `SUPS` / `SUBS` toggles the REST import reads it from, over
+/// whatever toggles the style had: `NORMAL` turns both off, so a run of a raised text that is
+/// back on the line stays there.
+fn put_position(style: &mut Value, position: &str) {
+    let (sups, subs) = match position {
+        "SUPER" => (1, 0),
+        "SUB" => (0, 1),
+        _ => (0, 0),
+    };
+    let Some(style) = style.as_object_mut() else { return };
+    let key = if !style.contains_key("opentypeFlags") && style.contains_key("openTypeFlags") { "openTypeFlags" } else { "opentypeFlags" };
+    let flags = style.entry(key).or_insert_with(|| serde_json::json!({}));
+    if !flags.is_object() {
+        *flags = serde_json::json!({});
+    }
+    if let Some(flags) = flags.as_object_mut() {
+        flags.insert("SUPS".into(), serde_json::json!(sups));
+        flags.insert("SUBS".into(), serde_json::json!(subs));
+    }
+}
+
+/// The field that carries each style's position through the second mapping in
+/// [`text_positions`]: one the shared mapper copies as it is, on the text and on each run.
+const POSITION_CARRIER: &str = "textCase";
+
+/// `msg` with every known `fontVariantPosition` in the carrier field, and the carrier's own values
+/// taken out (an unknown position is left out, as if missing). Walked with an explicit stack.
+fn carried_positions<'s>(msg: &Kv<'s>) -> Kv<'s> {
+    let mut out = msg.clone();
+    let mut pending = vec![&mut out];
+    while let Some(v) = pending.pop() {
+        match v {
+            Kv::Object(fields) => {
+                let position = known_position(fields.iter().find(|(k, _)| *k == "fontVariantPosition").and_then(|(_, v)| v.str()));
+                fields.retain(|(k, _)| *k != POSITION_CARRIER);
+                if let Some(p) = position {
+                    fields.push((POSITION_CARRIER, Kv::Enum(p)));
+                }
+                pending.extend(fields.iter_mut().map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether any record of `msg` has a `fontVariantPosition`.
+fn has_positions(msg: &Kv) -> bool {
+    let mut pending = vec![msg];
+    while let Some(v) = pending.pop() {
+        match v {
+            Kv::Object(fields) => {
+                if fields.iter().any(|(k, _)| *k == "fontVariantPosition") {
+                    return true;
+                }
+                pending.extend(fields.iter().map(|(_, v)| v));
+            }
+            Kv::Array(items) => pending.extend(items.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A mapped text's resolved positions: its base style's, and each run style's by `styleID`.
+type TextPositions = (Option<&'static str>, Vec<(String, &'static str)>);
+
+/// Set superscript and subscript on the mapped texts from the file's `fontVariantPosition`, on
+/// the base style and on each style-override row, so the characters each covers are raised or
+/// lowered. Which value a text or an expanded copy of it takes (the layer's, a linked style's, an
+/// instance's override rows, nested and restated levels, derived rows, text property values) is
+/// the shared mapper's own resolution: `msg` is mapped again with each position in a field the
+/// mapper copies as it is, and read back by layer id. Only a file that has positions pays for it.
+fn text_positions(msg: &Kv, name: &str, options: &rest::Options, json: &mut Value) {
+    if !has_positions(msg) {
+        return;
+    }
+    let carried = carried_positions(msg);
+    let mut probe = rest::to_rest(&carried, name, options).json;
+    let carrier = |style: Option<&Value>| known_position(style.and_then(|s| s.get(POSITION_CARRIER)).and_then(Value::as_str));
+    let mut by_id: std::collections::BTreeMap<String, TextPositions> = std::collections::BTreeMap::new();
+    each_mapped_layer(&mut probe, &mut |layer| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
+        let base = carrier(layer.get("style"));
+        let rows: Vec<_> = layer
+            .get("styleOverrideTable")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(sid, st)| Some((sid.clone(), carrier(Some(st))?)))
+            .collect();
+        if base.is_some() || !rows.is_empty() {
+            by_id.insert(id.to_string(), (base, rows));
+        }
+    });
+    // Saved text styles: each definition's sample layer holds the style's values.
+    let styles: std::collections::BTreeMap<String, &'static str> =
+        text_style_samples(&mut probe).filter_map(|(id, sample)| Some((id, carrier(sample.get("style"))?))).collect();
+    for (id, sample) in text_style_samples(json) {
+        if let (Some(position), Some(object)) = (styles.get(&id), sample.as_object_mut()) {
+            put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), position);
+        }
+    }
+    if by_id.is_empty() {
+        return;
+    }
+    each_mapped_layer(json, &mut |layer| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some((base, rows)) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(id)) else { return };
+        let Some(object) = layer.as_object_mut() else { return };
+        if let Some(base) = base {
+            put_position(object.entry("style").or_insert_with(|| serde_json::json!({})), base);
+        }
+        // Only the runs the text has: both mappings give a text the same table.
+        let Some(table) = object.get_mut("styleOverrideTable").and_then(Value::as_object_mut) else { return };
+        for (style_id, position) in rows {
+            if let Some(style) = table.get_mut(style_id) {
+                put_position(style, position);
+            }
+        }
+    });
+}
+
+/// The saved text styles of the mapped file (`styleDefinitions`): each one's id and sample layer.
+fn text_style_samples(json: &mut Value) -> impl Iterator<Item = (String, &mut Value)> {
+    let definitions = json.get_mut("styleDefinitions").and_then(Value::as_array_mut).into_iter().flatten();
+    definitions.filter(|d| d.get("styleType").and_then(Value::as_str) == Some("TEXT")).filter_map(|d| {
+        let id = d.get("id").and_then(Value::as_str)?.to_string();
+        Some((id, d.get_mut("node")?))
+    })
 }
 
 /// Every layer of the mapped REST tree (already bounded by `max_nodes`), parents before their
@@ -766,20 +1126,48 @@ fn native_board_shapes(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
         if node.get("textData").and_then(|t| t.get("characters")).and_then(Kv::str).is_some_and(|s| !s.trim().is_empty()) {
             continue;
         }
-        shapes.insert(origin, (shape, generated_empty_body(node)));
+        let empty_label = generated_blank_body(node).map(|characters| empty_label(node, &characters));
+        shapes.insert(origin, (shape, empty_label));
     }
     apply_native_board_shapes(json, &shapes);
 }
 
+/// A shape's blank label (`characters`: empty, or only spaces and line breaks) as the file styles
+/// it: its font, size and paints, centred and growing taller with its text (the shared mapper
+/// leaves a blank generated text out).
+fn empty_label(node: &Kv, characters: &str) -> Value {
+    let mut style = serde_json::json!({"textAutoResize": "HEIGHT", "textAlignHorizontal": "CENTER"});
+    let mut fills = Vec::new();
+    if let Some(record) = template_record(node, "nodeGenerationData", 1) {
+        if let Some(font) = record.get("fontName") {
+            if let Some(family) = font.get("family").and_then(Kv::str) {
+                style["fontFamily"] = serde_json::json!(family);
+            }
+            if let Some(face) = font.get("style").and_then(Kv::str) {
+                style["fontStyle"] = serde_json::json!(face);
+            }
+        }
+        if let Some(size) = record.get("fontSize").and_then(Kv::f64).filter(|s| s.is_finite() && *s > 0.0) {
+            style["fontSize"] = serde_json::json!(size);
+        }
+        fills = empty_stickies::solid_fills(record);
+    }
+    serde_json::json!({"style": style, "fills": fills, "characters": characters})
+}
+
+/// A native shape to make of a mapped layer: its kind, and its blank label when the file's label
+/// is blank (the mapped layer then has none).
+type NativeShape = (BoardShape, Option<Value>);
+
 /// Traverse only the mapped REST tree (already bounded by `max_nodes`) and adapt each source
 /// origin at most once. The origin index avoids rescanning the tree for every source record.
-fn apply_native_board_shapes(json: &mut Value, shapes: &std::collections::HashMap<String, (BoardShape, bool)>) {
-    fn visit(json: &mut Value, shapes: &std::collections::HashMap<String, (BoardShape, bool)>, visited: &mut std::collections::HashSet<String>) {
+fn apply_native_board_shapes(json: &mut Value, shapes: &std::collections::HashMap<String, NativeShape>) {
+    fn visit(json: &mut Value, shapes: &std::collections::HashMap<String, NativeShape>, visited: &mut std::collections::HashSet<String>) {
         if let Some(origin) = json.get(craft_fig::rest::FIG_SOURCE_FIELD).and_then(|s| s.get("origin")).and_then(Value::as_str).map(str::to_owned)
             && visited.insert(origin.clone())
-            && let Some((shape, empty_body)) = shapes.get(&origin).copied()
+            && let Some((shape, empty_label)) = shapes.get(&origin).cloned()
         {
-            apply_native_board_shape(json, &origin, shape, empty_body);
+            apply_native_board_shape(json, &origin, shape, empty_label);
         }
         match json {
             Value::Object(fields) => fields.values_mut().for_each(|child| visit(child, shapes, visited)),
@@ -790,11 +1178,11 @@ fn apply_native_board_shapes(json: &mut Value, shapes: &std::collections::HashMa
     visit(json, shapes, &mut std::collections::HashSet::new());
 }
 
-fn apply_native_board_shape(rest_node: &mut Value, origin: &str, shape: BoardShape, empty_body: bool) {
+fn apply_native_board_shape(rest_node: &mut Value, origin: &str, shape: BoardShape, empty_label: Option<Value>) {
     let Some(children) = rest_node.get("children").and_then(Value::as_array) else { return };
     let has_generated_outline = !children.is_empty() && children[0]["type"] == "VECTOR";
     let has_generated_label = children.len() == 2 && children[1]["type"] == "TEXT";
-    if !has_generated_outline || !(has_generated_label || (children.len() == 1 && empty_body)) {
+    if !has_generated_outline || !(has_generated_label || (children.len() == 1 && empty_label.is_some())) {
         return;
     }
     let (Some(width), Some(height)) = (
@@ -826,16 +1214,21 @@ fn apply_native_board_shape(rest_node: &mut Value, origin: &str, shape: BoardSha
 
     let Some(children) = rest_node.get_mut("children").and_then(Value::as_array_mut) else { return };
     if children.len() == 1 {
-        children.push(serde_json::json!({
+        let label = empty_label.unwrap_or_default();
+        let mut text = serde_json::json!({
             "id": format!("{origin};generated1"),
             "type": "TEXT",
             "name": "",
-            "characters": "",
+            "characters": label["characters"].as_str().unwrap_or_default(),
             "size": {"x": width, "y": height},
             "relativeTransform": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-            "style": {"textAutoResize": "HEIGHT", "textAlignHorizontal": "CENTER"},
+            "style": label["style"].clone(),
             "layoutSizingHorizontal": "FILL"
-        }));
+        });
+        if label["fills"].as_array().is_some_and(|f| !f.is_empty()) {
+            text["fills"] = label["fills"].clone();
+        }
+        children.push(text);
     }
     let outline = &mut children[0];
     outline["name"] = serde_json::json!("Outline");
@@ -900,11 +1293,13 @@ fn page_transform(records: &std::collections::HashMap<String, &Kv>, id: &str) ->
 /// stays, and the connector is attached to the layers it joins, so FigCraft routes it again when
 /// they move. A free end's point is in the connector's parent's space and becomes a page point;
 /// a labelled connector (a frame holding its line and label) becomes the line and a board label.
-/// Returns how many it attached.
-fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
+/// Its saved control points go along on the page ([`crate::rest::connector_path`]), so a path
+/// reshaped by hand stays. Returns how many it attached.
+fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) -> usize {
     let Some(changes) = msg.get("nodeChanges") else { return 0 };
     let records: std::collections::HashMap<String, &Kv> = changes.list().iter().filter_map(|n| Some((origin(n.get("guid")?)?, n))).collect();
     let mut connectors = std::collections::HashMap::new();
+    let mut bowed = 0;
     for node in changes.list() {
         if node.get("type").and_then(Kv::str) != Some("CONNECTOR") {
             continue;
@@ -912,7 +1307,8 @@ fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
         let Some(id) = node.get("guid").and_then(origin) else { continue };
         let parent = node.get("parentIndex").and_then(|p| p.get("guid")).and_then(origin);
         let Some(to_page) = parent.and_then(|p| page_transform(&records, &p)) else { continue };
-        let end = |key: &str| -> Option<Value> {
+        let kept = kept_by_figcraft(node);
+        let end = |key: &str, side_key: &str| -> Option<Value> {
             let e = node.get(key)?;
             let Some(target) = e.get("endpointNodeID").and_then(origin) else {
                 let p = e.get("position")?;
@@ -934,6 +1330,10 @@ fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
                 && let Some((x, y)) = r.get("x").and_then(Kv::f64).zip(r.get("y").and_then(Kv::f64))
             {
                 out["at"] = serde_json::json!([x, y]);
+                // The side it leaves by, which FigCraft keeps for an end placed by hand.
+                if let Some(side) = kept.get(side_key).and_then(Value::as_str).filter(|s| figcraft_doc::Side::from_id(s).is_some()) {
+                    out["side"] = Value::String(side.to_ascii_lowercase());
+                }
             }
             Some(out)
         };
@@ -942,10 +1342,22 @@ fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
             Some("CURVED") => "curved",
             _ => "straight",
         };
-        if let Some((from, to)) = end("connectorStart").zip(end("connectorEnd")) {
-            connectors.insert(id, serde_json::json!({"type": "connector", "from": from, "to": to, "routing": routing}));
+        if let Some((from, to)) = end("connectorStart", "fromSide").zip(end("connectorEnd", "toSide")) {
+            let mut board = serde_json::json!({"type": "connector", "from": from, "to": to, "routing": routing});
+            if let Some(reversed) = kept.get("reversedCaps").filter(|r| r.as_array().is_some_and(|r| r.len() == 2 && r.iter().all(Value::is_boolean)))
+            {
+                board["reversedCaps"] = reversed.clone();
+            }
+            let points = control_points(node, to_page);
+            if !points.is_empty() {
+                // The shared mapper routes a curve afresh; the board connector keeps its saved middle.
+                bowed += usize::from(routing == "curved" && points.len() == 1);
+                board["controlPoints"] = Value::Array(points);
+            }
+            connectors.insert(id, board);
         }
     }
+    uncount(warnings, "elbowed and curved connectors without a saved path are routed afresh", bowed);
     if connectors.is_empty() {
         return 0;
     }
@@ -989,6 +1401,55 @@ fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
     attached
 }
 
+/// The plugin id and key under which a connector written by FigCraft keeps what the format has no
+/// field for: `reversedCaps` (`[start, end]`, which of its triangle caps are reversed) and
+/// `fromSide` / `toSide` (the side an end placed on its layer by hand leaves by).
+pub(crate) const CONNECTOR_STASH: (&str, &str) = ("figcraft", "connector");
+/// Longest such plugin data read.
+const MAX_CONNECTOR_STASH: usize = 1024;
+
+/// What connector record `node` keeps for FigCraft ([`CONNECTOR_STASH`]); an empty object when
+/// nothing, or nothing readable.
+fn kept_by_figcraft(node: &Kv) -> Value {
+    let entry = node
+        .get("pluginData")
+        .map(Kv::list)
+        .unwrap_or_default()
+        .iter()
+        .find(|p| p.get("pluginID").and_then(Kv::str) == Some(CONNECTOR_STASH.0) && p.get("key").and_then(Kv::str) == Some(CONNECTOR_STASH.1));
+    entry
+        .and_then(|p| p.get("value").and_then(Kv::str))
+        .filter(|v| v.len() <= MAX_CONNECTOR_STASH)
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Connector record `node`'s saved control points (`connectorControlPoints`, in its parent's
+/// space) on the page through `to_page`: each `{x, y}`, with its run's `axis` `{x, y}` when it has
+/// one. A point that isn't finite leaves them all out.
+fn control_points(node: &Kv, to_page: Affine) -> Vec<Value> {
+    let xy = |v: &Kv| Some((v.get("x").and_then(Kv::f64)?, v.get("y").and_then(Kv::f64)?)).filter(|(x, y)| x.is_finite() && y.is_finite());
+    let Some(list) = node.get("connectorControlPoints") else { return Vec::new() };
+    let points: Option<Vec<Value>> = list
+        .list()
+        .iter()
+        .take(figcraft_doc::MAX_RUNS)
+        .map(|c| {
+            let p = to_page * Point::from(xy(c.get("position")?)?);
+            let mut out = serde_json::json!({"x": p.x, "y": p.y});
+            if let Some(a) = c.get("axis").and_then(xy) {
+                let a = to_page * Point::from(a) - to_page * Point::ZERO;
+                out["axis"] = serde_json::json!({"x": a.x, "y": a.y});
+            }
+            Some(out)
+        })
+        .collect();
+    points
+        .filter(|p| p.iter().all(|v| v["x"].as_f64().is_some_and(f64::is_finite) && v["y"].as_f64().is_some_and(f64::is_finite)))
+        .unwrap_or_default()
+}
+
 /// A REST `relativeTransform` (`[[a, c, e], [b, d, f]]`) as an affine; `None` unless finite.
 fn rest_affine(rt: &Value) -> Option<Affine> {
     let cell = |r: usize, c: usize| rt.get(r)?.get(c)?.as_f64().filter(|v| v.is_finite());
@@ -1025,6 +1486,8 @@ fn split_label(frame: &Value) -> Option<[Value; 2]> {
     let opacity = |v: &Value| v.get("opacity").and_then(Value::as_f64).unwrap_or(1.0);
     let size = |v: &Value| Some((v.get("size")?.get("x")?.as_f64()?, v.get("size")?.get("y")?.as_f64()?));
     let mut out_line = line.clone();
+    // The connector's own layer: its id goes with the frame's origin, which it takes below.
+    out_line["id"] = frame["id"].clone();
     out_line["name"] = frame["name"].clone();
     out_line["relativeTransform"] = rest_matrix(frame_t * rest_affine(line.get("relativeTransform")?)?);
     out_line["opacity"] = serde_json::json!(opacity(frame) * opacity(line));
@@ -1087,29 +1550,70 @@ fn uncount(warnings: &mut Vec<String>, what: &str, n: usize) {
     }
 }
 
-/// The shared snapshot mapper omits a generated text child whose characters are empty. FigCraft
-/// still keeps that empty child on a native shape, matching its prior mapper behavior.
-fn generated_empty_body(node: &Kv) -> bool {
-    fn record<'a, 's>(node: &'a Kv<'s>, field: &str) -> Option<&'a Kv<'s>> {
-        node.get(field)?.get("overrides")?.list().iter().find(|record| {
-            let Some(guids) = record.get("guidPath").and_then(|path| path.get("guids")).map(Kv::list) else { return false };
-            if guids.len() != 1 {
-                return false;
-            }
-            let session = guids[0].get("sessionID").and_then(Kv::f64);
-            let local = guids[0].get("localID").and_then(Kv::f64);
-            session == Some(40_000_000.0) && local == Some(1.0)
-        })
-    }
+/// The shared snapshot mapper omits a generated text child whose characters are blank (empty, or
+/// only spaces and line breaks). FigCraft still keeps that child on a native shape or sticky, with
+/// those characters: they are returned when the body is complete and blank.
+fn generated_blank_body(node: &Kv) -> Option<String> {
     let bounds = node.get("derivedImmutableFrameData");
     let version = bounds.and_then(|v| v.get("version")).and_then(Kv::f64);
     if version != Some(1.0) {
-        return false;
+        return None;
     }
-    let Some(style) = record(node, "nodeGenerationData") else { return false };
-    let Some(_) = record(node, "derivedImmutableFrameData") else { return false };
-    style.get("textData").and_then(|v| v.get("characters")).and_then(Kv::str) == Some("")
+    let style = template_record(node, "nodeGenerationData", 1)?;
+    template_record(node, "derivedImmutableFrameData", 1)?;
+    let characters = style.get("textData")?.get("characters").and_then(Kv::str)?;
+    // At most as many characters as a text layer the export writes.
+    characters.trim().is_empty().then(|| characters.chars().take(1 << 20).collect())
 }
+
+/// The generated record of `node`'s `field` (`nodeGenerationData` or `derivedImmutableFrameData`)
+/// whose template GUID is `local` (0 the background, 1 the note or label, 2 a sticky's author).
+fn template_record<'a, 's>(node: &'a Kv<'s>, field: &str, local: u32) -> Option<&'a Kv<'s>> {
+    node.get(field)?.get("overrides")?.list().iter().find(|record| {
+        let Some(guids) = record.get("guidPath").and_then(|path| path.get("guids")).map(Kv::list) else { return false };
+        if guids.len() != 1 {
+            return false;
+        }
+        let session = guids[0].get("sessionID").and_then(Kv::f64);
+        let id = guids[0].get("localID").and_then(Kv::f64);
+        session == Some(40_000_000.0) && id == Some(f64::from(local))
+    })
+}
+
+/// FigJam's 30 `shapeWithTextType` values, each of which [`board_shape`] maps (the `.jam` export
+/// writes them back from it).
+pub(super) const SHAPE_KINDS: [&str; 30] = [
+    "SQUARE",
+    "ROUNDED_RECTANGLE",
+    "ELLIPSE",
+    "DIAMOND",
+    "TRIANGLE_UP",
+    "TRIANGLE_DOWN",
+    "PARALLELOGRAM_RIGHT",
+    "PARALLELOGRAM_LEFT",
+    "TRAPEZOID",
+    "PENTAGON",
+    "HEXAGON",
+    "OCTAGON",
+    "STAR",
+    "PLUS",
+    "ARROW_LEFT",
+    "ARROW_RIGHT",
+    "CHEVRON",
+    "SPEECH_BUBBLE",
+    "ENG_DATABASE",
+    "DOCUMENT_SINGLE",
+    "PREDEFINED_PROCESS",
+    "MANUAL_INPUT",
+    "INTERNAL_STORAGE",
+    "ENG_QUEUE",
+    "ENG_FILE",
+    "ENG_FOLDER",
+    "SHIELD",
+    "DOCUMENT_MULTIPLE",
+    "SUMMING_JUNCTION",
+    "OR",
+];
 
 /// FigJam's `shapeWithTextType` values that have a corresponding FigCraft board outline.
 pub(super) fn board_shape(kind: &str) -> Option<BoardShape> {

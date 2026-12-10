@@ -30,6 +30,9 @@ const CHARS_PER_TOKEN: usize = 3;
 const OUTPUT_CAP: u32 = 32_768;
 /// Tool output longer than this is clipped before the model sees it.
 const TOOL_TEXT_MAX: usize = 60_000;
+/// Characters of request the panel sizes what it attaches to, so a request also fits a model with
+/// a small context window; a request longer than its model's budget is refused.
+pub const MIN_REQUEST: usize = 60_000;
 /// The name every command runs as in the app (its avatar, its comment signature).
 pub const AGENT_NAME: &str = "FigCraft Agent";
 /// What the agent is told when it is handed the canvas to check its own work.
