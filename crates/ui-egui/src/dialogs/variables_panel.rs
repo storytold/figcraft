@@ -1076,15 +1076,17 @@ fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec
     if onto == g || onto.starts_with(&format!("{g}/")) || group_of(g) == onto {
         return None;
     }
-    let path = |n: &str| if onto.is_empty() { n.to_string() } else { format!("{onto}/{n}") };
+    // As the names are kept: ` b ` and `b` are then one place, whose groups the name must not join.
+    let path = |n: &str| tidy_name(&format!("{onto}/{n}"));
     let leaf = tidy_name(g.rsplit('/').next().unwrap_or(g));
-    if leaf.is_empty() {
+    if leaf.is_empty() || path(&leaf) == g {
         return None;
     }
     let leaf = unique(&leaf, |n| {
-        let full = path(n);
-        let inside = format!("{full}/");
-        members.iter().any(|v| v.name == full || v.name.starts_with(&inside))
+        [format!("{onto}/{n}"), path(n)].iter().any(|full| {
+            let inside = format!("{full}/");
+            members.iter().any(|v| v.name == *full || v.name.starts_with(&inside))
+        })
     });
     let to = path(&leaf);
     let prefix = format!("{g}/");
@@ -2308,6 +2310,10 @@ mod tests {
         assert_eq!(to, "brand 2");
         assert_eq!(moves, [("color/brand/primary".to_string(), "brand 2/primary".to_string())]);
         assert_eq!(dropped(&["color/brand/primary"], "color/brand", "color"), None, "already there");
+        // Names are kept trimmed, so a group dropped on ` B ` lands in `B`.
+        let (to, _) = dropped(&["A/g/x", " B /y", "B/g/z"], "A/g", " B ").unwrap();
+        assert_eq!(to, "B/g 2");
+        assert_eq!(dropped(&["B/g/z", " B /y"], "B/g", " B "), None, "it would keep its name");
     }
 
     #[test]
