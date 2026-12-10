@@ -450,8 +450,9 @@ impl NetRequest {
             (NetRequest::Http { url: a, method: x, headers: h, body: d }, NetRequest::Http { url: b, method: y, headers: i, body: e }) => {
                 a == b && x == y && h == i && d == e
             }
-            (NetRequest::Team { server: a, req: x, .. }, NetRequest::Team { server: b, req: y, .. }) => {
-                a == b && x.as_ref().map(discriminant) == y.as_ref().map(discriminant)
+            // As the same member: an answer to a key a device link replaced since is that key's.
+            (NetRequest::Team { server: a, key: k, req: x }, NetRequest::Team { server: b, key: l, req: y }) => {
+                a == b && k == l && x.as_ref().map(discriminant) == y.as_ref().map(discriminant)
             }
             (NetRequest::Redeem { server: a, .. }, NetRequest::Redeem { server: b, .. }) => a == b,
             _ => false,

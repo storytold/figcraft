@@ -18,10 +18,18 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
     if crate::team::parse_invite(&link).is_ok() {
         return Err(bad(CMD, "that is an invitation to a team, not a link to a file: join the team with it (`team.join`, Home ▸ Join a team)"));
     }
-    // A file of a team you are a member of opens with your own key, as `team.open` does.
-    let member = crate::team::team_link_parts(&link).and_then(|(server, file)| s.member_key(&server).map(|(server, key)| (server, file, key)));
+    // A file of a team you are a member of opens with your own key, as `team.open` does: on the
+    // server as your membership trusts it. A link pinning another certificate than that one is
+    // refused, never joined without its pin.
+    let member = crate::team::team_link_parts(&link).and_then(|(named, file)| s.member_key(&named).map(|(server, key)| (named, server, file, key)));
     let id = match member {
-        Some((server, file, key)) => start_member_join(s, CMD, &server, &file, &key)?,
+        Some((named, server, _, _)) if crate::team::pinned(&named).is_some_and(|pin| crate::team::pinned(&server) != Some(pin)) => {
+            return Err(bad(
+                CMD,
+                "that link pins another certificate for the team's server than your membership does: ask for the file's link again, or leave the team and join it again with a new invitation",
+            ));
+        }
+        Some((_, server, file, key)) => start_member_join(s, CMD, &server, &file, &key)?,
         None => start_join(s, CMD, &link, None, None, None)?,
     };
     if let Some(live) = s.live.sessions.get_mut(&id) {
@@ -67,8 +75,9 @@ pub(crate) fn start_join(
 pub(crate) fn start_member_join(s: &mut Session, cmd: &str, server: &str, file: &str, key: &str) -> Result<SessionId> {
     let link = crate::team::member_link(server, file, key);
     let id = start_join(s, cmd, &link, None, None, None)?;
+    let member = s.member_with(key);
     if let Some(live) = s.live.sessions.get_mut(&id) {
-        live.member = Some(super::MemberFile::new(server, file));
+        live.member = Some(super::MemberFile::new(server, file, &member));
     }
     Ok(id)
 }

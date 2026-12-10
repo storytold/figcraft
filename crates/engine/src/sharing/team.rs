@@ -78,6 +78,11 @@ pub(crate) fn kept_server(server: &str) -> String {
     }
 }
 
+/// The certificate a server address pins (`wss://host/?cert=…`), if it pins one.
+pub(crate) fn pinned(server: &str) -> Option<&str> {
+    pin_of(server.trim().split_once('?').map_or("", |(_, q)| q))
+}
+
 /// `server` without its query, and `cert=…&` when it pins a certificate: a link's query starts
 /// with it.
 fn link_parts(server: &str) -> (String, String) {
@@ -192,15 +197,17 @@ pub fn parse_invitation(link: &str) -> std::result::Result<Invitation, String> {
     if !scheme.eq_ignore_ascii_case("figcraft") || !path.trim_end_matches('/').eq_ignore_ascii_case("team") || link.len() > 2048 {
         return Err(NOT_INVITE.into());
     }
-    let value = |key: &str| query.split('&').find_map(|pair| pair.strip_prefix(key)?.strip_prefix('=')).and_then(unescaped);
+    let raw = |key: &str| query.split('&').find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='));
+    let value = |key: &str| raw(key).and_then(unescaped);
     let server = value("server").map(|s| plain_server(&s)).ok_or("the invitation has no server")?;
     if !(server.starts_with("ws://") || server.starts_with("wss://")) || figcraft_collab::address::Address::split(&server).is_err() {
         return Err("the invitation's server isn't a ws:// or wss:// address".into());
     }
-    // A server with a certificate of its own: its links name it, and only it is trusted.
-    let server = match value("cert") {
+    // A server with a certificate of its own: its links name it, and only it is trusted. A pin
+    // that is there but doesn't read is refused, never dropped.
+    let server = match raw("cert").map(unescaped) {
         None => server,
-        Some(pin) if server.starts_with("wss://") && pin_of(&format!("cert={pin}")).is_some() => format!("{server}?cert={pin}"),
+        Some(Some(pin)) if server.starts_with("wss://") && pin_of(&format!("cert={pin}")).is_some() => format!("{server}?cert={pin}"),
         Some(_) => return Err("the invitation's certificate (cert=) isn't a SHA-256 for a wss:// server".into()),
     };
     let code = value("invite").filter(|c| valid_secret(c)).ok_or("the invitation has no valid code")?;

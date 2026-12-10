@@ -129,11 +129,18 @@ impl Session {
         store.forget(handle).err()
     }
 
-    /// The server said team `server`'s key isn't a member's any more: the store forgets it. The
-    /// team stays listed, taken out, until `team.leave`; the next start finds no key for it.
+    /// The server said team `server`'s key isn't a member's any more: the store forgets it, and one
+    /// kept with the preferences is no longer written there. The team stays listed, taken out,
+    /// until `team.leave`; the next start finds no key for it.
     pub(super) fn key_refused(&mut self, server: &str) {
-        let kept = self.prefs.teams.iter().find(|t| same_server(&t.server, server)).map(|t| t.kept.clone());
-        if let Some(why) = kept.and_then(|k| self.forget_key(&k)) {
+        let Some(team) = self.prefs.teams.iter_mut().find(|t| same_server(&t.server, server)) else { return };
+        if team.kept == KeyKept::WithPrefs {
+            team.kept = KeyKept::ThisRun;
+            self.live.unsaved = true;
+            return;
+        }
+        let kept = team.kept.clone();
+        if let Some(why) = self.forget_key(&kept) {
             log::warn!("team keys: a key its server no longer takes couldn't be taken out of the keychain: {why}");
         }
     }

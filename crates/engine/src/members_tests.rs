@@ -75,6 +75,8 @@ struct Script {
     answers: Vec<Event>,
     /// Requests about team libraries sent in the background (the library's link and the request).
     libraries: Vec<(String, LibraryReq)>,
+    /// An earlier library check is still out: library requests wait.
+    library_busy: bool,
 }
 
 struct Link(Arc<Mutex<Script>>);
@@ -245,6 +247,8 @@ impl Script {
                 let Some((m, _)) = self.members.iter().find(|(m, _)| m.id == whose).cloned() else {
                     return AdminReply::Failed { reason: "no such member".into() };
                 };
+                // It takes the place of the one made for them before.
+                self.invites.retain(|i| i.label != format!("Another device for {}", m.name));
                 let made = InviteInfo {
                     id: format!("d{}", self.invites.len() + 1),
                     code: DEVICE_CODE.into(),
@@ -290,6 +294,9 @@ fn new_link(token: &str) -> figcraft_collab::message::NewLink {
 }
 
 impl LiveLink for Link {
+    fn automation_server_allowed(&self, server: &str, allowed: &[String]) -> bool {
+        allowed.iter().any(|a| crate::online::same_server(a, server))
+    }
     fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
         Err("not in this test".into())
     }
@@ -351,7 +358,11 @@ impl LiveLink for Link {
         Ok(Membership { key, team: info(&me) })
     }
     fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) -> bool {
-        self.0.lock().unwrap().libraries.extend(jobs);
+        let mut s = self.0.lock().unwrap();
+        if s.library_busy {
+            return false;
+        }
+        s.libraries.extend(jobs);
         true
     }
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
@@ -580,6 +591,13 @@ fn opening_a_team_file_joins_with_the_members_key_and_hands_out_only_its_team_li
     assert_eq!(script.lock().unwrap().joined.last(), Some(&member_link(SERVER, "f2", KEY)));
     ex(&mut s, "collab.join", json!({"link": team_link(ELSEWHERE, "f3")}));
     assert_eq!(script.lock().unwrap().joined.last(), Some(&team_link(ELSEWHERE, "f3")));
+    // A link pinning a certificate your membership doesn't: refused, never joined without its pin.
+    let joined = script.lock().unwrap().joined.len();
+    let pinned = format!("{SERVER}?cert=PinPinPinPinPinPinPinPinPinPinPinPinPinPin0");
+    let e = err(&mut s, "collab.join", json!({"link": team_link(&pinned, "f2")}));
+    assert!(e.contains("certificate"), "{e}");
+    no_secrets("the refusal", &e, &[]);
+    assert_eq!(script.lock().unwrap().joined.len(), joined, "nothing joined");
     // Taken out of the team: the file closes saying so, and the team shows it.
     let refused = crate::live::Status::Failed { reason: "The host refused: you were removed from the team".into() };
     let mut sc = script.lock().unwrap();
@@ -666,12 +684,16 @@ fn leaving_takes_you_out_on_the_server_then_forgets_the_key() {
     let files = ex(&mut s, "team.files", json!({"team": SERVER}));
     assert_eq!((&files["state"], &files["removed"]), (&json!("offline"), &json!(true)));
     assert_eq!(ex(&mut s, "team.list", json!({}))["teams"][0]["removed"], true);
+    // A key kept with the preferences that the server refuses isn't written there again.
+    assert!(s.live.unsaved && !serde_json::to_string(&s.prefs).unwrap().contains(KEY), "the refused key stays out of the preferences");
     let left = ex(&mut s, "team.leave", json!({"team": SERVER}));
     assert_eq!(left["onServer"], false);
     assert!(s.prefs.teams.is_empty());
 
     // A server that can't be reached: leaving needs `forget`, and says it may still count you.
     let (mut s, script) = member_of(false);
+    ex(&mut s, "team.new", json!({"team": SERVER}));
+    let (session, docs) = (s.live().id, s.docs.len());
     script.lock().unwrap().offline = true;
     let e = err(&mut s, "team.leave", json!({"team": SERVER}));
     assert!(e.contains("forget"), "{e}");
@@ -679,6 +701,9 @@ fn leaving_takes_you_out_on_the_server_then_forgets_the_key() {
     let left = ex(&mut s, "team.leave", json!({"team": SERVER, "forget": true}));
     assert_eq!(left["onServer"], true);
     assert!(s.prefs.teams.is_empty());
+    // The team's file open here no longer syncs with the key; its copy stays open.
+    assert!(s.live.get(session).is_none(), "its session ended");
+    assert_eq!(s.docs.len(), docs);
 }
 
 #[test]
@@ -760,6 +785,50 @@ fn team_requests_run_in_the_background_and_answer_later() {
     assert_eq!(asked, [true, false], "with projects first, then as before them");
 }
 
+/// A request out under one key answers nothing for the membership a device link put in its place
+/// meanwhile: the command asks again with the new key.
+#[test]
+fn an_answer_to_a_key_a_device_link_replaced_stands_for_nothing() {
+    let (mut s, script) = member_of(false);
+    script.lock().unwrap().background = true;
+    assert_eq!(s.start_background("team.files", json!({"team": SERVER})).unwrap(), None);
+    let (job, asked) = script.lock().unwrap().out.pop().unwrap();
+    // Meanwhile the operator's device link for Grace takes this device's place in the team.
+    script.lock().unwrap().devices.insert(DEVICE_CODE.into(), "m2".into());
+    ex(&mut s, "team.join", json!({"link": device_link(SERVER, DEVICE_CODE)}));
+    let key = s.prefs.teams[0].key.clone();
+    assert_ne!(key, KEY);
+    // The old key is refused by the time it is answered.
+    script.lock().unwrap().members.retain(|(_, k)| k != KEY);
+    let reply = Link(script.clone()).request(asked);
+    script.lock().unwrap().answers.push(Event::Net { job, reply: Box::new(reply) });
+    s.live_poll();
+    assert!(!s.team_now(SERVER).is_some_and(|n| n.removed), "the new membership isn't taken out");
+    let again = script.lock().unwrap().out.pop();
+    assert!(matches!(&again, Some((_, NetRequest::Team { key: k, .. })) if k.0 == key), "asked again with the new key: {again:?}");
+}
+
+/// A device link's membership starts fresh: what the server said to the one it replaced, and a
+/// file of that one closing on its removal, take nothing from it.
+#[test]
+fn a_device_links_membership_starts_fresh_and_the_old_ones_removal_leaves_it_alone() {
+    let (mut s, script) = member_of(false);
+    let opened = ex(&mut s, "team.open", json!({"team": SERVER, "file": "f1"}));
+    script.lock().unwrap().members.retain(|(_, k)| k != KEY);
+    assert_eq!(ex(&mut s, "team.files", json!({"team": SERVER}))["removed"], true, "taken out");
+    // The operator's device link for Grace takes this device's place.
+    script.lock().unwrap().devices.insert(DEVICE_CODE.into(), "m2".into());
+    let joined = ex(&mut s, "team.join", json!({"link": device_link(SERVER, DEVICE_CODE)}));
+    assert_eq!((&joined["removed"], &joined["problem"]), (&json!(false), &Value::Null), "{joined}");
+    // The old membership's file closes on its removal now.
+    let mut sc = script.lock().unwrap();
+    sc.session = opened["session"].as_u64().unwrap();
+    sc.events.push(Event::Status(crate::live::Status::Failed { reason: "The host refused: you were removed from the team".into() }));
+    drop(sc);
+    s.live_poll();
+    assert_eq!(ex(&mut s, "team.list", json!({}))["teams"][0]["removed"], false, "the new membership stays in");
+}
+
 #[test]
 fn invitation_links_read_back_in_both_forms_and_anything_else_is_refused() {
     let app = invite_link(SERVER, CODE);
@@ -795,6 +864,8 @@ fn invitation_links_read_back_in_both_forms_and_anything_else_is_refused() {
     }
     assert!(parse_invite(&format!("figcraft://team?server=ws://team.example:9/&cert={pin}&invite={CODE}")).is_err());
     assert!(parse_invite(&format!("figcraft://team?server={SERVER}&cert=short&invite={CODE}")).is_err());
+    // A pin that is there but whose escapes don't read is refused, never dropped.
+    assert!(parse_invite(&format!("figcraft://team?server={SERVER}&cert=%ZZ{}&invite={CODE}", &pin[3..])).is_err());
     let kept: Prefs = serde_json::from_value(json!({"teams": [{"server": pinned, "key": KEY, "member": "m1"}]})).unwrap();
     assert_eq!(kept.teams[0].server, pinned, "a record keeps its pin");
     // Team links name a server and a file; other links aren't team links.
@@ -907,6 +978,40 @@ fn a_new_file_opens_at_once_and_goes_in_the_team_in_its_project_or_in_none() {
     assert_eq!((s.docs.len(), script.lock().unwrap().published.len()), (docs, sent));
 }
 
+/// Confined to automation roots, a new team file goes to a server they allow, and a new file that
+/// can't go anywhere leaves no tab behind.
+#[test]
+fn confined_a_new_team_file_goes_only_to_an_allowed_server_and_leaves_no_tab_when_it_cant() {
+    let dir = std::env::temp_dir().join(format!("figcraft-team-new-allow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = |server: &str| {
+        Arc::new(crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()]).unwrap().with_allowed_servers(vec![server.into()]))
+    };
+    let (allowed, other) = (roots(SERVER), roots(ELSEWHERE));
+    let (mut s, script) = member_of(false);
+    let docs = s.docs.len();
+    for (cmd, p) in [("team.new", json!({"team": SERVER})), ("team.publish", json!({"team": SERVER, "board": true}))] {
+        crate::file_access::confined(Some(&other), || assert!(s.execute(cmd, &p).is_err(), "{cmd}"));
+        assert_eq!(s.docs.len(), docs, "{cmd} left no tab behind");
+    }
+    assert!(script.lock().unwrap().published.is_empty());
+    crate::file_access::confined(Some(&allowed), || ex(&mut s, "team.new", json!({"team": SERVER})));
+    assert_eq!(script.lock().unwrap().published.len(), 1, "an allowed server gets it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A project the last listing here doesn't have (made before the team's files were listed, or by
+/// another member since) is asked for before it is refused.
+#[test]
+fn a_project_not_listed_here_yet_is_asked_for_before_it_is_refused() {
+    let (mut s, script) = member_of(false);
+    script.lock().unwrap().files = vec![file("f1", "Trail map", 20, 0)];
+    let made = ex(&mut s, "team.createProject", json!({"team": SERVER, "name": "Hike"}));
+    let moved = ex(&mut s, "team.moveFile", json!({"team": SERVER, "file": "f1", "project": made["id"]}));
+    assert_eq!(moved["projectName"], "Hike");
+    assert_eq!(script.lock().unwrap().placed.get("f1").map(String::as_str), made["id"].as_str());
+}
+
 #[test]
 fn renaming_a_team_file_renames_it_on_the_server_and_in_the_list() {
     let (mut s, script) = with_projects(false);
@@ -917,6 +1022,11 @@ fn renaming_a_team_file_renames_it_on_the_server_and_in_the_list() {
     let listed = s.team_now(SERVER).and_then(|n| n.files.clone()).unwrap();
     assert!(listed.iter().any(|f| f.file == "f2" && f.name == "Meeting notes"), "the list follows");
     assert!(err(&mut s, "team.renameFile", json!({"team": SERVER, "file": "f2", "name": "  "})).contains("`name`"));
+    // Bidirectional format characters go, as the server takes them out: the name kept is its own.
+    let renamed = ex(&mut s, "team.renameFile", json!({"team": SERVER, "file": "f2", "name": "Notes\u{202E}txt"}));
+    assert_eq!(renamed["name"], "Notestxt");
+    let made = ex(&mut s, "team.createProject", json!({"team": SERVER, "name": "\u{2067}Brand"}));
+    assert_eq!(made["name"], "Brand");
     assert!(err(&mut s, "team.renameFile", json!({"team": SERVER, "file": "../f2", "name": "x"})).contains("`file`"));
 }
 
@@ -1019,6 +1129,11 @@ fn a_device_link_is_only_for_yourself_and_says_for_how_long() {
         assert!(e.contains("`days`") || e.contains("unknown parameter `member`"), "{e}");
     }
     assert_eq!(script.lock().unwrap().asked.len(), asked);
+    // A new one takes the place of the one before: the invitations kept here show only it.
+    ex(&mut s, "team.invites", json!({"team": SERVER}));
+    let again = ex(&mut s, "team.linkDevice", json!({"team": SERVER}));
+    let kept: Vec<String> = s.team_now(SERVER).and_then(|n| n.invites.clone()).unwrap().into_iter().map(|i| i.id).collect();
+    assert_eq!(kept, [again["id"].as_str().unwrap().to_string()]);
 
     // A server older than device links: it says so, and the team is fine.
     let (mut o, script) = member_of(false);
@@ -1261,6 +1376,50 @@ fn a_private_team_file_tells_its_team_libraries_nothing() {
     assert_eq!(usage.collect::<Vec<_>>(), [name.as_str(), name.as_str()]);
     assert!(told.iter().any(|r| matches!(r, LibraryReq::ReportInserted(d) if d.file == name)), "{told:?}");
     assert!(told.iter().any(|r| matches!(r, LibraryReq::ReportDetached(d) if d.file == name)), "{told:?}");
+    // Private again, then left: the copy that stays open here still tells them nothing.
+    ex(&mut s, "team.setPrivate", json!({"team": SERVER, "file": "n1", "private": true}));
+    ex(&mut s, "collab.leave", json!({}));
+    assert!(s.live().member.is_none(), "no session now");
+    script.lock().unwrap().libraries.clear();
+    s.refresh_server_libraries();
+    let left: Vec<LibraryReq> = script.lock().unwrap().libraries.drain(..).map(|(_, r)| r).collect();
+    assert!(!left.is_empty() && tells_nothing(&left), "{left:?}");
+}
+
+/// A fetch a library's notice asked for that waits for an earlier check goes without the file's
+/// usage once the file became private meanwhile.
+#[test]
+fn a_waiting_library_notice_tells_nothing_once_its_file_is_private() {
+    const KIT: &str = "figcraft://join?host=team.example:443&file=kit&token=KitViewTokenKitView01";
+    let (mut s, script) = with_projects(false);
+    ex(&mut s, "team.new", json!({"team": SERVER}));
+    let libraries = s.doc_mut().unwrap().libraries_mut();
+    libraries.enabled.push(LibraryLink { id: "kit".into(), name: "Kit".into(), path: KIT.into(), version: 1, ..Default::default() });
+    s.allow_library(KIT);
+    let name = s.doc().unwrap().name.clone();
+    let published = Published {
+        server: SERVER.into(),
+        file: "n1".into(),
+        name: name.clone(),
+        edit: team_link(SERVER, "n1"),
+        view: String::new(),
+        owner: None,
+        expires: None,
+    };
+    script.lock().unwrap().events.push(Event::Published(published));
+    s.live_poll();
+    script.lock().unwrap().files.push(file("n1", &name, 30, 1));
+    assert_eq!(listed(&mut s, "n1").map(|f| f["privateTo"].clone()), Some(Value::Null), "the whole team's");
+    // A notice of a new version waits for an earlier check still out, while the file is made
+    // private.
+    script.lock().unwrap().library_busy = true;
+    let session = s.live().id;
+    s.library_published(session, "kit", 9);
+    ex(&mut s, "team.setPrivate", json!({"team": SERVER, "file": "n1", "private": true}));
+    script.lock().unwrap().library_busy = false;
+    s.library_notices_due();
+    let sent: Vec<LibraryReq> = script.lock().unwrap().libraries.drain(..).map(|(_, r)| r).collect();
+    assert!(matches!(sent.as_slice(), [LibraryReq::Fetch { usage: None, .. }]), "{sent:?}");
 }
 
 #[test]

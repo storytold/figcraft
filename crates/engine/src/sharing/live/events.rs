@@ -196,7 +196,7 @@ impl Session {
                 // One made private to someone else is no longer on the team's list here.
                 if let Some(m) = live.member.clone() {
                     if crate::members::removed_by(&reason) {
-                        self.team_removed(&m.server);
+                        self.team_removed(&m.server, &m.member);
                     } else if reason.contains(crate::members::MADE_PRIVATE) && !m.file.is_empty() {
                         self.team_file_gone(&m.server, &m.file);
                     }

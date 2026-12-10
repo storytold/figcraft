@@ -298,10 +298,11 @@ impl Session {
     /// opens a library's usage sees them. A file of a team you are a member of tells them only
     /// while the team's list, as last heard ([`TeamNow`](crate::members::TeamNow)), has it as the
     /// whole team's: not one private to someone, or about to be made private, and not one the list
-    /// doesn't have (not heard yet, or no longer listed), as it can't tell. Any other document
-    /// tells them.
+    /// doesn't have (not heard yet, or no longer listed), as it can't tell. The same holds for a
+    /// team file's copy that stays open after its session ended. Any other document tells them.
     pub(crate) fn reports_usage(&self, uid: u64) -> bool {
-        self.live.iter().filter(|l| l.doc_uid == Some(uid)).filter_map(|l| l.member.as_ref()).all(|m| {
+        let sessions = self.live.iter().filter(|l| l.doc_uid == Some(uid)).filter_map(|l| l.member.as_ref());
+        sessions.chain(self.live.team_copies.get(&uid)).all(|m| {
             let listed = self.team_now(&m.server).filter(|n| n.files.iter().flatten().any(|f| f.file == m.file));
             !m.private && listed.is_some_and(|n| n.private_to(&m.file).is_none())
         })
@@ -386,7 +387,7 @@ impl Session {
             Some(Ok(lib)) => lib.manifest.version < version,
             _ => true,
         };
-        let jobs: Vec<(String, LibraryReq)> = doc
+        let jobs: Vec<(u64, String, LibraryReq)> = doc
             .libraries
             .enabled
             .iter()
@@ -396,7 +397,7 @@ impl Session {
                     Some(Ok(lib)) => Some(lib.manifest.version),
                     _ => None,
                 };
-                (l.path.clone(), LibraryReq::Fetch { have, usage: reports.then(|| usage(&doc, &l.id)) })
+                (uid, l.path.clone(), LibraryReq::Fetch { have, usage: reports.then(|| usage(&doc, &l.id)) })
             })
             .collect();
         // Confined to automation roots, nothing reaches a server (#1095).
@@ -404,18 +405,30 @@ impl Session {
             return;
         }
         let waiting = &mut self.live.library_notices;
-        waiting.retain(|(link, _)| !jobs.iter().any(|(l, _)| l == link));
+        waiting.retain(|(_, link, _)| !jobs.iter().any(|(_, l, _)| l == link));
         waiting.extend(jobs);
         self.library_notices_due();
     }
 
     /// Send the fetches notices asked for, unless an earlier check is still out (then they wait
-    /// for the next call: [`live_poll`](Self::live_poll) makes one every frame).
+    /// for the next call: [`live_poll`](Self::live_poll) makes one every frame). A document that
+    /// may no longer tell its libraries how it uses them (it became private while its fetch
+    /// waited) sends it without.
     pub(crate) fn library_notices_due(&mut self) {
         if self.live.library_notices.is_empty() {
             return;
         }
-        let jobs = self.live.library_notices.clone();
+        let jobs: Vec<(String, LibraryReq)> = self
+            .live
+            .library_notices
+            .iter()
+            .map(|(uid, link, req)| match req {
+                LibraryReq::Fetch { have, usage: Some(_) } if !self.reports_usage(*uid) => {
+                    (link.clone(), LibraryReq::Fetch { have: *have, usage: None })
+                }
+                _ => (link.clone(), req.clone()),
+            })
+            .collect();
         let sent = self.live.link().is_none_or(|net| net.library_background(jobs));
         if sent {
             self.live.library_notices.clear();

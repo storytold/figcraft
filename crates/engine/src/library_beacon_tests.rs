@@ -128,7 +128,7 @@ fn checking_one_team_library_by_name() {
 fn a_notices_fetch_waits_for_the_check_before_it() {
     let (mut s, wire, path) = opened(Prefs::default(), "notice");
     wire.lock().unwrap().busy = true;
-    s.live.library_notices.push((LINK.into(), LibraryReq::Fetch { have: Some(3), usage: None }));
+    s.live.library_notices.push((s.ds().unwrap().uid, LINK.into(), LibraryReq::Fetch { have: Some(3), usage: None }));
     s.live_poll();
     assert!(sent(&wire).is_empty());
     wire.lock().unwrap().busy = false;

@@ -179,9 +179,22 @@ impl MemberRole {
     }
 }
 
-/// Text as shown: no control characters, trimmed, at most `max` characters.
+/// Text as shown: no control or bidirectional format characters (as team servers keep names),
+/// trimmed, at most `max` characters.
 fn clean_text(s: &str, max: usize) -> String {
-    s.trim().chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
+    s.trim().chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).take(max).collect::<String>().trim().to_string()
+}
+
+/// A bidirectional format character, which could reorder how a name reads (team servers take
+/// them out of names).
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A team file's name as its server keeps it: no control or bidirectional format characters,
+/// trimmed, at most 256 characters (empty: no name). The window renames an open team file to it.
+pub fn team_file_name(name: &str) -> String {
+    clean_text(name, 256)
 }
 
 impl JoinedTeam {
@@ -477,12 +490,20 @@ impl Session {
         self.live.teams.entry(key).or_default()
     }
 
-    /// The team on `server` took this member out (a file of it closed saying so): its key is
-    /// forgotten.
-    pub(crate) fn team_removed(&mut self, server: &str) {
-        if self.prefs.teams.iter().any(|t| same_server(&t.server, server)) && !std::mem::replace(&mut self.team_now_mut(server).removed, true) {
+    /// The team on `server` took member `member` out (a file of it closed saying so): when that is
+    /// still the membership this computer has there, its key is forgotten. One a device link put in
+    /// its place since is another's, and stays.
+    pub(crate) fn team_removed(&mut self, server: &str, member: &str) {
+        if self.prefs.teams.iter().any(|t| same_server(&t.server, server) && t.member == member)
+            && !std::mem::replace(&mut self.team_now_mut(server).removed, true)
+        {
             self.key_refused(server);
         }
+    }
+
+    /// The member whose key is `key` (their id in the team; empty: none here has it).
+    pub(crate) fn member_with(&self, key: &str) -> String {
+        self.prefs.teams.iter().find(|t| t.key == key).map(|t| t.member.clone()).unwrap_or_default()
     }
 
     /// The team on `server` this computer is a member of: its server as recorded and the member's
@@ -650,20 +671,21 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
         log::warn!("team keys: the key a device link replaced couldn't be taken out of the keychain: {why}");
     }
     let not_kept = s.keep_key(&mut record);
-    let mut result = s.joined_json(&record);
-    result["device"] = json!(device);
-    result["notKept"] = json!(not_kept);
     let joined = if device { format!("This device is in {} now, as {}", record.team, record.name) } else { format!("You joined {}", record.team) };
     s.message = Some(match &not_kept {
         None => joined,
         Some(why) => format!("{joined}. This computer can't keep your key ({why}): you'll need to join again after a restart"),
     });
+    // What the team said to the membership this one replaces is that one's: gone before it shows.
+    s.live.teams.retain(|k, _| !same_server(k, &server));
+    let mut result = s.joined_json(&record);
+    result["device"] = json!(device);
+    result["notKept"] = json!(not_kept);
     match had {
         Some(i) => s.prefs.teams[i] = record,
         None => s.prefs.teams.push(record),
     }
     s.teams_changed();
-    s.live.teams.retain(|k, _| !same_server(k, &server));
     Ok(result)
 }
 
@@ -843,14 +865,26 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
     may_add(CMD, &t)?;
     let project = projects::project_param(s, CMD, &t, p)?;
     let name = string(p, "name").map(|n| clean_text(&n, 256)).filter(|n| !n.is_empty());
-    match get(p, "board").map(|b| b.as_bool().ok_or_else(|| bad(CMD, "`board` must be true (a new board) or false (a new design file)"))) {
-        None => {}
+    let before = s.active;
+    let made = match get(p, "board").map(|b| b.as_bool().ok_or_else(|| bad(CMD, "`board` must be true (a new board) or false (a new design file)"))) {
+        None => None,
         Some(board) => {
             let new = if board? { "file.newBoard" } else { "file.new" };
             s.execute(new, &json!({"name": name.clone().unwrap_or_else(|| "Untitled".into())}))?;
+            Some(s.ds()?.uid)
         }
-    }
-    let id = start_member_publish(s, CMD, &t.server, &t.key, name, project, false)?;
+    };
+    let id = match start_member_publish(s, CMD, &t.server, &t.key, name, project, false) {
+        Ok(id) => id,
+        // Nothing was put in the team: a tab this made goes again.
+        Err(e) => {
+            if let Some(i) = made.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)) {
+                s.docs.remove(i);
+                s.active = before.min(s.docs.len().saturating_sub(1));
+            }
+            return Err(e);
+        }
+    };
     Ok(s.live.get(id).map_or(Value::Null, |l| s.summary(l)))
 }
 
@@ -1037,8 +1071,15 @@ fn link_device(s: &mut Session, p: &Value) -> Result<Value> {
         "you": true,
         "expires": made.expires,
     });
-    if let Some(list) = s.team_now_mut(&t.server).invites.as_mut() {
-        list.extend(clean_invites(vec![made]));
+    // The link made for you before stops working: invitations kept here are asked for anew (not
+    // known now: asked for when next shown).
+    if s.team_now(&t.server).is_some_and(|n| n.invites.is_some()) {
+        let now = match s.team_request(&t, Admin::Invites) {
+            Err(e @ EngineError::Waiting) => return Err(e),
+            Ok(Ok(AdminReply::Invites(list))) => Some(clean_invites(list)),
+            _ => None,
+        };
+        s.team_now_mut(&t.server).invites = now;
     }
     Ok(result)
 }
@@ -1096,6 +1137,11 @@ fn leave(s: &mut Session, p: &Value) -> Result<Value> {
     let remains = s.forget_key(&t.kept);
     s.teams_changed();
     s.live.teams.retain(|k, _| !same_server(k, &t.server));
+    // The team's files open here stop syncing with its key; their copies stay open.
+    let open: Vec<u64> = s.live.iter().filter(|l| l.member.as_ref().is_some_and(|m| same_server(&m.server, &t.server))).map(|l| l.id).collect();
+    for id in open {
+        s.live.end(id);
+    }
     s.message = Some(match &remains {
         None => format!("You left {}", t.team),
         Some(why) => format!("You left {}, but its key couldn't be taken out of the keychain ({why})", t.team),
@@ -1211,7 +1257,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.leave",
             "Leave team",
-            "{team, forget? (true: drop the team from this computer even when its server can't be reached or refuses)} → {left, team, onServer (you may still be a member on the server: it couldn't be told), keyRemains (why the key couldn't be taken out of the keychain, or null)}: you are taken out of the team on its server, then this computer forgets it and your key (a key the server no longer knows, after you were removed, is forgotten without `forget`). Joining again needs a new invitation; the team's last admin can't leave",
+            "{team, forget? (true: drop the team from this computer even when its server can't be reached or refuses)} → {left, team, onServer (you may still be a member on the server: it couldn't be told), keyRemains (why the key couldn't be taken out of the keychain, or null)}: you are taken out of the team on its server, then this computer forgets it and your key (a key the server no longer knows, after you were removed, is forgotten without `forget`); the team's files open here stop syncing with it, and their copies stay open. Joining again needs a new invitation; the team's last admin can't leave",
             false,
             leave
         ),

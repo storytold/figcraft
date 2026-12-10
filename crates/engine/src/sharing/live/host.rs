@@ -145,7 +145,7 @@ pub(crate) fn start_member_publish(
         project,
     };
     let (id, ()) = s.live.start(cmd, Some(server), |l, id| l.publish(id, opts).map_err(|e| bad(cmd, e)))?;
-    let member = Some(super::MemberFile { private, ..super::MemberFile::new(server, "") });
+    let member = Some(super::MemberFile { private, ..super::MemberFile::new(server, "", &s.member_with(key)) });
     s.live.open(Live { id, status: Status::Connecting, doc_uid: Some(uid), tab: Some(uid), server: server.to_string(), member, ..Live::default() });
     Ok(id)
 }

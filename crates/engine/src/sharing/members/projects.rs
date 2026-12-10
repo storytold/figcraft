@@ -23,19 +23,24 @@ fn now(s: &Session, t: &JoinedTeam) -> TeamNow {
     s.team_now(&t.server).cloned().unwrap_or_default()
 }
 
-/// The `project` parameter of `cmd`: a project of team `t` that the app knows from its last listing
-/// (`None`: omitted or null, no project).
-pub(super) fn project_param(s: &Session, cmd: &str, t: &JoinedTeam, p: &Value) -> Result<Option<String>> {
+/// The `project` parameter of `cmd`: a project of team `t` that the app knows from its last listing,
+/// or from a new one when that doesn't have it (`None`: omitted or null, no project).
+pub(super) fn project_param(s: &mut Session, cmd: &str, t: &JoinedTeam, p: &Value) -> Result<Option<String>> {
     let id = match p.get("project") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(id)) => id.trim().to_string(),
         Some(_) => return Err(bad(cmd, "`project` must be the id of one of the team's projects (`team.projects` lists them), or null for none")),
     };
-    let now = now(s, t);
-    if now.no_projects {
+    let mut known = now(s, t);
+    // Not listed here (yet): one made since, here or by another member, is on the server's list.
+    if !known.no_projects && known.project(&id).is_none() && valid_id(&id) {
+        s.ask_files(t)?.map_err(EngineError::Other)?;
+        known = now(s, t);
+    }
+    if known.no_projects {
         return Err(bad(cmd, format!("{} {NO_PROJECTS} (it is older than this app): leave `project` out", server_host(&t.server))));
     }
-    if now.project(&id).is_none() {
+    if known.project(&id).is_none() {
         return Err(bad(cmd, "`project` must be the id of one of the team's projects (`team.projects` lists them), or null for none"));
     }
     Ok(Some(id))
@@ -238,7 +243,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.removeProject",
             "Remove team project",
-            "{team, id (the project's, from `team.projects`)} → {removed, files (how many were in it)}: the project goes; its files stay in the team, in no project. Team admins only",
+            "{team, id (the project's, from `team.projects`)} → {removed, files (how many of its files the last listing here had in it: one put in it since isn't counted)}: the project goes; its files stay in the team, in no project. Team admins only",
             false,
             remove
         ),
