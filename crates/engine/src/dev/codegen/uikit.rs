@@ -31,7 +31,8 @@ pub(crate) fn uikit(doc: &Document, id: NodeId) -> String {
     let mut body = String::new();
     let name = doc.node(id).map_or_else(|| "View".into(), |n| type_name(&n.name));
     let root = view(&ctx, id, 0, Place::At(0.0, 0.0), &mut used, &mut body).unwrap_or_else(|| "UIView()".into());
-    format!("import UIKit\n\nfunc make{name}() -> UIView {{\n{body}{PAD}return {root}\n}}\n")
+    // UIKit views are built on the main actor.
+    format!("import UIKit\n\n@MainActor\nfunc make{name}() -> UIView {{\n{body}{PAD}return {root}\n}}\n")
 }
 
 /// Writes the statements building `id` and its children into `out` and returns the view's
@@ -88,45 +89,95 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, used: &mut Vec<String
     for line in lines {
         out.push_str(&format!("{PAD}{line}\n"));
     }
-    let arranged: Vec<&Node> = kids.iter().filter_map(|c| doc.node(*c)).filter(|cn| stack.is_some() && !cn.child_layout.absolute).collect();
-    let packed = stack.filter(|_| !arranged.is_empty()).and_then(|l| packed_spacers(n, l, &arranged));
-    let lead = packed.and_then(|(lead, _, axis)| lead.then(|| spacer(&v, label, axis, used, out)));
-    let mut last = None;
-    for c in kids {
-        let Some(cn) = doc.node(c) else { continue };
-        let [_, _, _, _, x, y] = cn.transform.as_coeffs();
-        let (sizing_h, sizing_v) = (cn.child_layout.sizing_h, cn.child_layout.sizing_v);
-        // A child filling the stack across is as wide (or tall) as the stack inside its margins.
-        // shortcut: filling along the stack is left to `.fill` distribution; add priorities if several fill.
-        let (place, add, cross_fill) = match stack {
-            Some(l) if !cn.child_layout.absolute => {
-                let anchor = if l.mode == LayoutMode::Vertical { "widthAnchor" } else { "heightAnchor" };
-                let across = if l.mode == LayoutMode::Vertical { sizing_h } else { sizing_v };
-                let guide = if l.padding.iter().any(|p| *p > 0.0) { format!("{v}.layoutMarginsGuide") } else { v.clone() };
-                let fill = (across == Sizing::Fill).then(|| format!("{anchor}.constraint(equalTo: {guide}.{anchor}).isActive = true"));
-                (Place::Arranged { width: sizing_h == Sizing::Fixed, height: sizing_v == Sizing::Fixed }, "addArrangedSubview", fill)
-            }
-            _ => (Place::At(x, y), "addSubview", None),
-        };
-        out.push('\n');
-        if let Some(child) = view(ctx, c, depth + 1, place, used, out) {
-            out.push_str(&format!("{PAD}{v}.{add}({child})\n"));
-            // The constraint ties the child to the stack, so it is activated once the child is in it.
-            if let Some(fill) = cross_fill {
-                out.push_str(&format!("{PAD}{child}.{fill}\n"));
-            }
-            if add == "addArrangedSubview" {
-                last = Some(child);
-            }
-        }
-    }
-    if let Some((_, trail, axis)) = packed {
-        end_packing(&v, label, (lead.as_deref(), trail.then_some(last).flatten().as_deref()), axis, used, out);
-    }
+    children(ctx, &Parent { n, v: &v, label, stack }, &kids, depth, used, out);
     if depth == 0 {
         out.push('\n');
     }
     Some(v)
+}
+
+/// The view children are added to: its layer, variable, name and stack layout (`None` when it
+/// places its children by frame).
+struct Parent<'a> {
+    n: &'a Node,
+    v: &'a str,
+    label: &'a str,
+    stack: Option<&'a AutoLayout>,
+}
+
+/// Writes `kids` and adds them to `p`: arranged in its stack (sized as the design sizes them), or
+/// at their frames.
+fn children(ctx: &Ctx, p: &Parent, kids: &[NodeId], depth: usize, used: &mut Vec<String>, out: &mut String) {
+    let (doc, v) = (ctx.doc, p.v);
+    let arranged: Vec<&Node> = kids.iter().filter_map(|c| doc.node(*c)).filter(|cn| p.stack.is_some() && !cn.child_layout.absolute).collect();
+    let packed = p.stack.filter(|_| !arranged.is_empty()).and_then(|l| packed_spacers(p.n, l, &arranged));
+    // Even spreading: an empty view at each end, so `.equalSpacing` gives the ends the same room as
+    // the gaps between children.
+    let evenly = p.stack.filter(|l| l.main_align == MainAlign::SpaceEvenly && !arranged.is_empty()).map(|l| main_dim(l).0);
+    let lead = match (packed, evenly) {
+        (Some((true, _, axis)), _) => Some(spacer(v, p.label, axis, used, out)),
+        (_, Some(dim)) => Some(edge(v, p.label, dim, used, out)),
+        _ => None,
+    };
+    let (mut last, mut first_fill) = (None, None::<String>);
+    for c in kids {
+        let Some(cn) = doc.node(*c) else { continue };
+        let [_, _, _, _, x, y] = cn.transform.as_coeffs();
+        let (sizing_h, sizing_v) = (cn.child_layout.sizing_h, cn.child_layout.sizing_v);
+        // A grid or wrapping frame is a plain view with no size of its own, so hugging keeps its size too.
+        let framed = cn.layout.as_ref().is_some_and(|l| l.mode == LayoutMode::Grid || l.wrap);
+        let sized = |s: Sizing| s == Sizing::Fixed || (s == Sizing::Hug && framed);
+        // A child filling the stack across is as wide (or tall) as the stack inside its margins.
+        let (place, add, cross_fill, main_fill) = match p.stack {
+            Some(l) if !cn.child_layout.absolute => {
+                let vertical = l.mode == LayoutMode::Vertical;
+                let anchor = if vertical { "widthAnchor" } else { "heightAnchor" };
+                let (across, along) = if vertical { (sizing_h, sizing_v) } else { (sizing_v, sizing_h) };
+                let guide = if l.padding.iter().any(|p| *p > 0.0) { format!("{v}.layoutMarginsGuide") } else { v.to_string() };
+                let fill = (across == Sizing::Fill).then(|| format!("{anchor}.constraint(equalTo: {guide}.{anchor}).isActive = true"));
+                let place = Place::Arranged { width: sized(sizing_h), height: sized(sizing_v) };
+                (place, "addArrangedSubview", fill, (along == Sizing::Fill).then(|| main_dim(l)))
+            }
+            _ => (Place::At(x, y), "addSubview", None, None),
+        };
+        out.push('\n');
+        let Some(child) = view(ctx, *c, depth + 1, place, used, out) else { continue };
+        out.push_str(&format!("{PAD}{v}.{add}({child})\n"));
+        // The constraints tie the child to the stack or a sibling, so they are activated once it is in.
+        if let Some(fill) = cross_fill {
+            out.push_str(&format!("{PAD}{child}.{fill}\n"));
+        }
+        if let Some((dim, axis)) = main_fill {
+            // Filling children take the room left over before any hugging one grows, in equal shares.
+            out.push_str(&format!("{PAD}{child}.setContentHuggingPriority(UILayoutPriority(1), for: {axis})\n"));
+            match &first_fill {
+                Some(first) => out.push_str(&format!("{PAD}{child}.{dim}.constraint(equalTo: {first}.{dim}).isActive = true\n")),
+                None => first_fill = Some(child.clone()),
+            }
+        }
+        if add == "addArrangedSubview" {
+            last = Some(child);
+        }
+    }
+    if let Some((_, trail, axis)) = packed {
+        end_packing(v, p.label, (lead.as_deref(), trail.then_some(last).flatten().as_deref()), axis, used, out);
+    } else if let Some(dim) = evenly {
+        edge(v, p.label, dim, used, out);
+    }
+}
+
+/// A stack's length anchor and axis.
+fn main_dim(l: &AutoLayout) -> (&'static str, &'static str) {
+    if l.mode == LayoutMode::Vertical { ("heightAnchor", ".vertical") } else { ("widthAnchor", ".horizontal") }
+}
+
+/// Adds an empty view of no length to stack `v` and returns its name.
+fn edge(v: &str, label: &str, dim: &str, used: &mut Vec<String>, out: &mut String) -> String {
+    let s = ident(&format!("{label} edge"), used);
+    out.push_str(&format!("\n{PAD}let {s} = UIView()\n"));
+    out.push_str(&format!("{PAD}{s}.{dim}.constraint(equalToConstant: 0).isActive = true\n"));
+    out.push_str(&format!("{PAD}{v}.addArrangedSubview({s})\n"));
+    s
 }
 
 /// Whether a stack needs a spacer before and after its `arranged` children, and its axis: a stack
@@ -246,9 +297,13 @@ fn stack_lines(doc: &Document, n: &Node, l: &AutoLayout, v: &str) -> Vec<String>
         format!("{v}.spacing = {}", bound(doc, n, &["gap"], num(l.gap))),
         format!("{v}.alignment = {align}"),
     ];
-    // shortcut: centred and end-aligned main axes stay `.fill`; spacer views would place them.
+    // Packed stacks keep `.fill` and get spacer views (see `children`).
     if matches!(l.main_align, MainAlign::SpaceBetween | MainAlign::SpaceAround | MainAlign::SpaceEvenly) {
         lines.push(format!("{v}.distribution = .equalSpacing"));
+    }
+    // shortcut: no UIKit distribution gives the ends half a gap; spacers sized against the gaps would.
+    if l.main_align == MainAlign::SpaceAround {
+        lines.push("// spread with space around: the design leaves half a gap at each end, this leaves none".into());
     }
     let [t, r, b, lft] = l.padding;
     if [t, r, b, lft].iter().any(|p| *p > 0.0) {
@@ -347,7 +402,7 @@ mod tests {
         let f = card(&mut s);
         let code = code_for(s.doc().unwrap(), f, CodeLang::UiKit);
         for want in [
-            "func makeCard() -> UIView {",
+            "@MainActor\nfunc makeCard() -> UIView {",
             "let card = UIStackView()",
             "card.axis = .vertical",
             "card.spacing = 8",
@@ -462,6 +517,70 @@ mod tests {
         assert!(!code_for(s.doc().unwrap(), f, CodeLang::UiKit).contains("Spacer"));
     }
 
+    /// A fixed 300 wide row of a hugging label between two boxes that fill along it.
+    fn mixed_row(s: &mut Session) -> String {
+        let f = make(s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 60, "name": "Mixed"}));
+        let a = make(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": f, "name": "Left"}));
+        make(s, "text.create", json!({"text": "Hi", "x": 0, "y": 0, "parent": f, "name": "Label"}));
+        let b = make(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": f, "name": "Right"}));
+        s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+        s.execute("node.set", &json!({"id": f, "props": {"layout": "horizontal", "padding": 0, "sizingH": "fixed", "sizingV": "fixed"}})).unwrap();
+        s.execute("node.set", &json!({"id": f, "props": {"width": 300, "height": 60}})).unwrap();
+        for id in [a, b] {
+            s.execute("node.set", &json!({"id": id, "props": {"sizingH": "fill"}})).unwrap();
+        }
+        code_for(s.doc().unwrap(), f, CodeLang::UiKit)
+    }
+
+    #[test]
+    fn filling_children_take_the_room_in_equal_shares_and_hugging_ones_keep_theirs() {
+        let mut s = Session::new();
+        let code = mixed_row(&mut s);
+        for want in [
+            "left.setContentHuggingPriority(UILayoutPriority(1), for: .horizontal)",
+            "right.setContentHuggingPriority(UILayoutPriority(1), for: .horizontal)",
+            "right.widthAnchor.constraint(equalTo: left.widthAnchor).isActive = true",
+        ] {
+            assert!(code.contains(want), "{want}:\n{code}");
+        }
+        assert!(!code.contains("label.setContentHuggingPriority") && !code.contains("label.widthAnchor"), "the label hugs: {code}");
+        assert!(!code.contains("left.widthAnchor.constraint(equalToConstant") && !code.contains("Spacer"), "{code}");
+    }
+
+    #[test]
+    fn a_hugging_grid_in_a_stack_keeps_its_size() {
+        let mut s = Session::new();
+        let col = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Column"}));
+        let g = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 60, "parent": col, "name": "Tags"}));
+        for _ in 0..3 {
+            make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 20, "parent": g}));
+        }
+        s.execute("layout.add", &json!({"ids": [col]})).unwrap();
+        s.execute("node.set", &json!({"id": col, "props": {"layout": "vertical"}})).unwrap();
+        s.execute("layout.add", &json!({"ids": [g]})).unwrap();
+        s.execute("node.set", &json!({"id": g, "props": {"layout": "horizontal", "wrap": true, "sizingH": "hug", "sizingV": "hug"}})).unwrap();
+        let code = code_for(s.doc().unwrap(), col, CodeLang::UiKit);
+        assert!(code.contains("let tags = UIView()") && code.contains("column.addArrangedSubview(tags)"), "{code}");
+        assert!(
+            code.contains("tags.widthAnchor.constraint(equalToConstant: ") && code.contains("tags.heightAnchor.constraint(equalToConstant: "),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn spreading_evenly_leaves_room_at_the_ends_and_around_says_what_it_leaves_out() {
+        let mut s = Session::new();
+        let code = row(&mut s, "spaceEvenly");
+        assert!(code.contains("row.distribution = .equalSpacing"), "{code}");
+        assert!(code.contains("rowEdge.widthAnchor.constraint(equalToConstant: 0)"), "{code}");
+        assert!(code.find("row.addArrangedSubview(rowEdge)").unwrap() < code.find("row.addArrangedSubview(ok)").unwrap(), "{code}");
+        assert!(code.find("row.addArrangedSubview(cancel)").unwrap() < code.find("row.addArrangedSubview(rowEdge2)").unwrap(), "{code}");
+        let code = row(&mut s, "spaceBetween");
+        assert!(!code.contains("rowEdge"), "{code}");
+        let code = row(&mut s, "spaceAround");
+        assert!(code.contains("// spread with space around"), "{code}");
+    }
+
     #[test]
     fn a_row_filling_its_parent_packs_its_children_with_spacers() {
         let mut s = Session::new();
@@ -514,17 +633,32 @@ mod tests {
         assert_eq!(out["language"], "uikit");
         let code = out["code"].as_str().unwrap().to_string();
         assert!(code.contains(".paragraphStyle: titleParagraph") && code.contains("CAShapeLayer()"), "{code}");
-        // A centred fixed row's spacers too, as a second function in the file.
-        let code = format!("{code}\n{}", row(&mut s, "center"));
+        // Spacers, end views and filling children too, as more functions in the file.
+        let code = format!("{code}\n{}\n{}\n{}", row(&mut s, "center"), row(&mut s, "spaceEvenly"), mixed_row(&mut s));
         let path = std::env::temp_dir().join(format!("figcraft-uikit-{}.swift", std::process::id()));
         std::fs::write(&path, &code).unwrap();
-        let run = std::process::Command::new("swiftc").arg("-parse").arg(&path).output();
+        let parse = std::process::Command::new("swiftc").arg("-parse").arg(&path).output();
+        // Type-checked against UIKit in Swift 6 mode where an iOS SDK is installed (Xcode).
+        let sdk = std::process::Command::new("xcrun").args(["--sdk", "iphonesimulator", "--show-sdk-path"]).output();
+        let typecheck = sdk.ok().filter(|o| o.status.success()).map(|_| {
+            std::process::Command::new("xcrun")
+                .args(["--sdk", "iphonesimulator", "swiftc", "-typecheck", "-swift-version", "6", "-target", "arm64-apple-ios17.0-simulator"])
+                .arg(&path)
+                .output()
+        });
         let _ = std::fs::remove_file(&path);
-        match run {
+        match parse {
             // Without a Swift toolchain there is nothing to parse with; the checks above still hold.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("swiftc not found: the UIKit code was not parsed"),
             Err(e) => panic!("{e}"),
             Ok(o) => assert!(o.status.success(), "{}\n{code}", String::from_utf8_lossy(&o.stderr)),
+        }
+        match typecheck {
+            None => eprintln!("no iOS SDK: the UIKit code was not type-checked"),
+            Some(o) => {
+                let o = o.unwrap();
+                assert!(o.status.success(), "{}\n{code}", String::from_utf8_lossy(&o.stderr));
+            }
         }
     }
 }
