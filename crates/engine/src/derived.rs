@@ -132,6 +132,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         }
     }
     touched.extend(doc.take_dirty());
+    // Layers stop coming and going here: documents' links to them show whether they still lead.
+    crate::markdown_doc::refresh_links(doc, before, &touched, revalued);
+    touched.extend(doc.take_dirty());
     // 4. Auto layout for frames where something that sizes or places layers changed.
     let mut frames: BTreeSet<NodeId> = BTreeSet::new();
     let moved = live(doc, &touched).into_iter().filter(|id| affects_layout(before, doc, *id));

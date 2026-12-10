@@ -209,6 +209,12 @@ impl FigApp {
                     }
                 }
                 "document.editSource" => self.edit_document_source(),
+                // A document's variable link (`document.followLink`): the engine found the variable.
+                "variable.open" => {
+                    if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {
+                        self.ui.variables = Some(crate::variables_panel::Editor::at_variable(c.into(), id.into()));
+                    }
+                }
                 "panel.prototype" => self.ui.right_tab = RightTab::Prototype,
                 "panel.designPrototype" => {
                     self.ui.right_tab = if self.ui.right_tab == RightTab::Prototype { RightTab::Design } else { RightTab::Prototype };

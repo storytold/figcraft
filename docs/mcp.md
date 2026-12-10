@@ -1179,6 +1179,12 @@ as its content. Its layers are built from the source and follow every change to 
   ```` ``` ```` and `~~~` fences are code blocks highlighted by their language (`js`, `py`, `rust`…).
 - In a line, `**strong**`, `*emphasis*`, `` `code` `` and `[links](https://…)` are styled.
   Quotes, tables and rules are shown as written.
+- A link can point into the file: `[Button](figcraft://node/12)` names a layer or a component by its
+  id (the link Copy link to selection gives), `[Spacing](figcraft://variable/VariableID:3)` names a
+  variable of this file by its id. Ids match exactly. A click on such a link on the canvas selects the
+  layer on its page and zooms to it, or opens the variable in the Variables window; a web or mail link
+  opens in the browser. A link whose layer or variable was deleted is drawn struck through in red and
+  only says so when clicked; it is whole again when the layer or variable comes back.
 - Its layers are rebuilt from the source, so they are changed only through it: a layer moved,
   created or pasted into a document is refused (a plain paste with a layer of it selected goes on the
   page instead). A generated layer that is deleted comes back. The document is picked and moved whole.
@@ -1192,6 +1198,9 @@ Commands:
 - `node.set {id, props: {markdown}}`: replaces the source. One undo step.
 - `file.exportMarkdown {id?, path?}` → `{id, path, bytes}`, or `{id, format: "md", data}` (base64) without
   a path: the document's source, byte for byte. `id` (or the one selected layer) may be the document or a layer in it.
+- `document.followLink {url}` → `{layer}`, `{variable}` or `{url}`: follows a document's link as a click
+  does. Without a window a variable's link only reports the variable. A broken link is refused and
+  changes nothing.
 
 Documents are where a team writes the rules for its design (voice, spacing, which component to use
 when), so agents read them whole: the `design_documents` tool, and a `figcraft://markdown/{id}`
