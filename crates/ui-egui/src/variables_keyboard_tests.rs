@@ -190,6 +190,17 @@ fn alt_arrows_move_the_variable_whose_row_has_the_keyboard() {
 }
 
 #[test]
+fn one_variable_moves_to_a_new_group_of_its_own_and_keeps_the_keyboard() {
+    let mut u = window();
+    tab_to(&mut u, "green");
+    menu(&mut u);
+    down_to(&mut u, "Move to new group");
+    keys(&mut u, &[Key::Enter]);
+    assert!(variables(&u).contains(&"color/New group/green".to_string()), "{:?}", variables(&u));
+    assert_eq!(focused(&u), "green");
+}
+
+#[test]
 fn a_rename_or_a_delete_from_the_keyboard_leaves_it_on_a_row() {
     let mut u = window();
     tab_to(&mut u, "brand");
