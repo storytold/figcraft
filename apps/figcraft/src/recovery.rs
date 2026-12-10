@@ -894,6 +894,9 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
                 // A copy whose images can't be put back stays as it is, for the next start.
                 if let Some(left_out) = join_images(f, &path.join(IMAGES)) {
                     lost += left_out;
+                    // A copy that lost images isn't the whole document: it comes back with no
+                    // path, so a save can't replace the file, which still has them.
+                    let of = if left_out > 0 { (None, None) } else { of };
                     // Its note follows it, now that it holds its images, should it stay for a
                     // later start; failing that, it comes back then with no path.
                     if let (Some(file), stamp) = &of {

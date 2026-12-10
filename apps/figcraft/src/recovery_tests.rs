@@ -643,6 +643,31 @@ fn a_copy_whose_image_is_missing_or_damaged_comes_back_without_it() {
     }
 }
 
+/// A copy of a saved file that lost an image isn't the whole document: it comes back with no path,
+/// so a save can't replace the file, which still has the image (#3470).
+#[test]
+fn a_copy_that_lost_an_image_doesnt_come_back_as_its_file() {
+    let root = root("image-of-file");
+    let files = self::root("image-of-file-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    let (hash, _) = place_image(&mut s, &root);
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    std::fs::remove_file(root.join(std::process::id().to_string()).join("images").join(&hash)).unwrap();
+    let mut next = crash_and_recover(r, &root);
+    let ds = next.ds().unwrap();
+    assert!(ds.is_dirty() && ds.path.is_none() && !ds.doc.images.contains_key(&hash));
+    assert!(next.execute("file.save", &json!({})).is_err(), "saving asks where");
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "the file keeps its image");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
 /// `s` with a second unsaved document holding the same image as the first.
 fn two_documents_sharing_an_image(root: &std::path::Path) -> (Session, String) {
     let mut s = edited();

@@ -497,7 +497,7 @@ fn vd_compat_param(cmd: &str, p: &Value) -> Result<Option<VdCompat>> {
 /// `file.recover`: a recovery copy as a document with unsaved changes, of the file `file` when
 /// given, so saving writes back there and a restored tab of that file is this one (#3470).
 fn recover(s: &mut Session, p: &Value) -> Result<Value> {
-    let mut ds = match string(p, "data") {
+    let (mut ds, left_out) = match string(p, "data") {
         Some(d) => {
             recovered_from(&base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.recover", format!("`data`: {e}")))?)?
         }
@@ -511,13 +511,16 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
         let open = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &file)));
         // Two tabs never write one file: a tab with unsaved changes of its own keeps it.
         if open.is_none_or(|i| !s.docs[i].is_dirty()) {
-            ds.path = Some(file);
+            ds.path = Some(file.clone());
             ds.note_on_disk();
             // The file the copy's changes were made on: a save then refuses to replace what
             // another app wrote to it since, as it would have in the run that made the copy.
             if stamp.is_some() {
                 ds.on_disk = stamp;
             }
+            // Images past what is read from one file aren't in the document: saving over the
+            // file would delete them there, so it is refused, as for the file opened itself.
+            ds = ds.with_images_left_in_file(&file, left_out);
         }
         // A tab showing the file as saved (opened from the command line, say) takes the copy.
         if let Some(i) = open.filter(|_| ds.path.is_some()) {
