@@ -1,20 +1,171 @@
-//! One member on several devices against a real server: a `members.json` from before several
-//! devices still opens.
+//! One member on several devices (`Admin::LinkDevice`) against a real server: a link to one more
+//! device gives its member one more key, under their name and with their access, and works once;
+//! only admins make one for someone else; removing the member ends every device and the links made
+//! for them; a member has at most `MAX_DEVICES` keys; a `members.json` from before several devices
+//! still opens.
 
 use std::path::Path;
 
-use figcraft_collab::message::{Admin, AdminReply};
+use figcraft_collab::message::{Access, Admin, AdminReply, InviteInfo, MAX_DEVICES};
 use serde_json::json;
 
-use crate::members_tests::{crew, open_team, request};
-use crate::store::hash;
-use crate::store::members::MEMBERS;
-use crate::test_util::TempDir;
+use crate::members_tests::{crew, failed, hello, member, open_team, operator, publish, redeem, refusal, request};
+use crate::store::members::{ADMINS_ONLY, GONE, MEMBERS, NAME_THE_MEMBER, NOT_MEMBER, REMOVED};
+use crate::store::{hash, now, set_date};
+use crate::test_util::{Raw, TempDir};
+
+/// A new link to one more device, asked for on member connection `raw`.
+fn device_link(raw: &mut Raw, member: Option<&str>, expires: Option<u64>) -> InviteInfo {
+    match request(raw, Admin::LinkDevice { member: member.map(str::to_string), expires }) {
+        AdminReply::Invited(i) => i,
+        other => panic!("no device link: {other:?}"),
+    }
+}
+
+/// The open invitations, as an admin's connection `raw` lists them.
+fn invites(raw: &mut Raw) -> Vec<InviteInfo> {
+    match request(raw, Admin::Invites) {
+        AdminReply::Invites(list) => list,
+        other => panic!("no invitations: {other:?}"),
+    }
+}
 
 /// A `members.json` with `members` (as the server writes them, or wrote them before) and no
 /// invitations.
 fn seed(dir: &Path, members: serde_json::Value) {
     std::fs::write(dir.join(MEMBERS), json!({ "members": members, "invites": [] }).to_string()).unwrap();
+}
+
+#[test]
+fn a_device_link_gives_the_member_one_more_key_with_their_name_and_access() {
+    let dir = TempDir::new("devices-link");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (ada_key, _) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (mut ada, _) = open_team(addr, &ada_key).unwrap();
+    let file = publish(&mut ada, "Homepage");
+    let (bob_key, bob) = member(dir.path(), addr, "Bob", Access::Comment, false);
+    let (mut team, _) = open_team(addr, &bob_key).unwrap();
+    // Bob asks for a link for his other computer: it is for one use, and it ends.
+    let link = device_link(&mut team, None, None);
+    assert!(link.max_uses == 1 && link.expires.is_some_and(|at| at > now()), "{link:?}");
+    // Joining with it needs no name: it is Bob, with his access.
+    let joined = redeem(addr, &link.code, "").unwrap();
+    assert_ne!(joined.key, bob_key, "a key of the new device's own");
+    let me = &joined.team.me;
+    assert_eq!((me.id.as_str(), me.name.as_str(), me.access, me.admin), (bob.id.as_str(), "Bob", Access::Comment, false));
+    // Both keys open the team's files as Bob, and the team has no one new.
+    for key in [&bob_key, &joined.key] {
+        let (_, access, shown) = hello(addr, &file, key, "Someone").unwrap();
+        assert_eq!((access, shown.as_str()), (Access::Comment, "Bob"));
+    }
+    let AdminReply::Members(people) = request(&mut ada, Admin::Members) else { panic!("no members") };
+    assert_eq!(people.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Ada", "Bob"]);
+    // Admins see the links that still work, with whose they are; a used one is gone.
+    assert!(invites(&mut ada).is_empty(), "used once, it no longer works");
+    let pending = device_link(&mut ada, Some(&bob.id), None);
+    let listed = invites(&mut ada);
+    assert_eq!(
+        listed.iter().map(|i| (i.id.as_str(), i.label.as_str(), i.access)).collect::<Vec<_>>(),
+        [(pending.id.as_str(), "Another device for Bob", Access::Comment)]
+    );
+}
+
+#[test]
+fn only_admins_make_a_device_link_for_someone_else() {
+    let dir = TempDir::new("devices-rights");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (_, ada) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (bob_key, bob) = member(dir.path(), addr, "Bob", Access::Edit, false);
+    let (mut team, _) = open_team(addr, &bob_key).unwrap();
+    let ask = |raw: &mut Raw, whose: Option<&str>| request(raw, Admin::LinkDevice { member: whose.map(str::to_string), expires: None });
+    assert!(failed(&ask(&mut team, Some(&ada.id)), ADMINS_ONLY), "Bob can't become Ada on a device");
+    assert!(matches!(ask(&mut team, Some(&bob.id)), AdminReply::Invited(_)), "naming himself");
+    // The server key names the member: it is nobody itself.
+    let by_operator = |whose: Option<&str>| operator(dir.path(), addr, Admin::LinkDevice { member: whose.map(str::to_string), expires: None });
+    assert!(failed(&by_operator(None), NAME_THE_MEMBER));
+    assert!(failed(&by_operator(Some("000000000000")), "no member"));
+    let AdminReply::Invited(link) = by_operator(Some(&ada.id)) else { panic!("no device link") };
+    assert_eq!(redeem(addr, &link.code, "").unwrap().team.me.id, ada.id);
+}
+
+#[test]
+fn removing_the_member_ends_every_device_and_the_links_made_for_them() {
+    let dir = TempDir::new("devices-removed");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (ada_key, _) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (mut ada, _) = open_team(addr, &ada_key).unwrap();
+    let file = publish(&mut ada, "Homepage");
+    let (bob_key, bob) = member(dir.path(), addr, "Bob", Access::Edit, false);
+    let (mut team, _) = open_team(addr, &bob_key).unwrap();
+    let laptop = redeem(addr, &device_link(&mut team, None, None).code, "").unwrap().key;
+    // One link Bob made for himself and one Ada made for him are still waiting.
+    let his = device_link(&mut team, None, None);
+    let hers = device_link(&mut ada, Some(&bob.id), None);
+    let (mut in_file, ..) = hello(addr, &file, &laptop, "Bob").unwrap();
+    // Removed, Bob's connections on both devices end, and neither key opens anything.
+    assert_eq!(request(&mut ada, Admin::RemoveMember { id: bob.id.clone() }), AdminReply::Done);
+    assert_eq!(refusal(&mut team), REMOVED);
+    assert_eq!(refusal(&mut in_file), REMOVED);
+    for key in [&bob_key, &laptop] {
+        assert_eq!(open_team(addr, key).err().as_deref(), Some(NOT_MEMBER));
+        assert!(hello(addr, &file, key, "Bob").is_err());
+    }
+    // The links for him leave the list and say why they no longer work.
+    assert!(invites(&mut ada).is_empty());
+    for link in [his, hers] {
+        assert_eq!(redeem(addr, &link.code, "").err().as_deref(), Some(GONE));
+    }
+}
+
+#[test]
+fn expired_and_used_device_links_are_refused() {
+    let dir = TempDir::new("devices-dead");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (ada_key, _) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (mut ada, _) = open_team(addr, &ada_key).unwrap();
+    let once = device_link(&mut ada, None, None);
+    assert!(redeem(addr, &once.code, "").is_ok());
+    assert!(redeem(addr, &once.code, "").is_err_and(|e| e.contains("used up")));
+    assert!(failed(&request(&mut ada, Admin::LinkDevice { member: None, expires: Some(now() - 60) }), "in the past"));
+    let soon = now() + 3600;
+    let expiring = device_link(&mut ada, None, Some(soon));
+    set_date(dir.path(), soon);
+    assert!(redeem(addr, &expiring.code, "").is_err_and(|e| e.contains("expired")));
+    // Unless told, a link works for a week.
+    set_date(dir.path(), now());
+    let week = device_link(&mut ada, None, None);
+    set_date(dir.path(), now() + 8 * 86_400);
+    assert!(redeem(addr, &week.code, "").is_err_and(|e| e.contains("expired")));
+}
+
+#[test]
+fn a_member_uses_the_team_on_at_most_ten_devices() {
+    let dir = TempDir::new("devices-cap");
+    // Ada already has every device but one.
+    let keys: Vec<String> = (1..MAX_DEVICES).map(|n| format!("AdaDeviceKey{n:010}")).collect();
+    let ada = json!({ "id": "0a0a0a0a0a0a", "name": "Ada", "access": "edit", "admin": false, "joined": 1,
+        "keys": keys.iter().map(|k| hash(k)).collect::<Vec<_>>(), "via": "operator" });
+    seed(dir.path(), json!([ada]));
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let link = || match operator(dir.path(), addr, Admin::LinkDevice { member: Some("0a0a0a0a0a0a".into()), expires: None }) {
+        AdminReply::Invited(i) => i.code,
+        other => panic!("no device link: {other:?}"),
+    };
+    let (last, one_too_many) = (link(), link());
+    let tenth = redeem(addr, &last, "").unwrap().key;
+    let refused = redeem(addr, &one_too_many, "").unwrap_err();
+    assert!(refused.contains(&format!("{MAX_DEVICES} devices")), "{refused}");
+    // Every key still opens the team, and no more links are made for her.
+    let (mut team, _) = open_team(addr, &tenth).unwrap();
+    assert!(open_team(addr, &keys[0]).is_ok());
+    assert!(failed(&request(&mut team, Admin::LinkDevice { member: None, expires: None }), "you already use the team"));
+    let by_operator = operator(dir.path(), addr, Admin::LinkDevice { member: Some("0a0a0a0a0a0a".into()), expires: None });
+    assert!(failed(&by_operator, "Ada already uses the team"), "{by_operator:?}");
 }
 
 #[test]

@@ -4,19 +4,24 @@
 //! and for admins inviting people and changing or removing members) and joins any file on the
 //! team list with the member's access and under their name. The server key may do everything an
 //! admin may, and also demote or remove the last admin. An admin who is removed or stops being one
-//! takes back the invitations they made; two members never go by the same name.
+//! takes back the invitations they made for others; two members never go by the same name.
+//!
+//! One person uses the team on several devices (computers, browsers) as one member: a link to one
+//! more device ([`Admin::LinkDevice`]) is an invitation for that member, which works once and
+//! gives them one more key instead of making a member, up to [`MAX_DEVICES`] keys. Removing the
+//! member ends every key.
 //!
 //! Kept in `<data>/members.json`, written atomically: the members (id, name, access, admin, when
 //! they joined, the SHA-256 of each of their keys and the invitation they came with) and the
 //! invitations (id, the SHA-256 of their code, what they give, a label, uses and the most, expiry,
-//! when and by whom they were made). Keys and codes are 128 random bits, shown once and never kept;
-//! a presented one is hashed and compared with every key's or invitation's hash in constant time. A
-//! file that can't be read is reported and left alone: nobody joins or changes the team until it
-//! is restored, and nothing is written over it. A file from before several devices, with one
-//! `key_sha256` per member, is read as one key each and written in the new form with the next
-//! change.
+//! when and by whom they were made, and the member a link to one more device is for). Keys and
+//! codes are 128 random bits, shown once and never kept; a presented one is hashed and compared
+//! with every key's or invitation's hash in constant time. A file that can't be read is reported
+//! and left alone: nobody joins or changes the team until it is restored, and nothing is written
+//! over it. A file from before several devices, with one `key_sha256` per member, is read as one
+//! key each and written in the new form with the next change.
 
-use figcraft_collab::message::{InviteInfo, MAX_INVITES, MAX_MEMBERS, MemberInfo, Membership, Signal, TeamInfo};
+use figcraft_collab::message::{InviteInfo, MAX_DEVICES, MAX_INVITES, MAX_MEMBERS, MemberInfo, Membership, Signal, TeamInfo};
 
 use super::projects::{NO_PROJECTS, about_projects};
 use super::team::shared;
@@ -64,6 +69,33 @@ pub const CHANGED: &str = "your access changed: join again";
 /// Why a file that isn't on the team list can't be managed on a member connection.
 pub const NOT_TEAM_FILE: &str = "that file isn't one of the team's files";
 
+/// Why a link to one more device of a member who has left the team since is refused.
+pub const GONE: &str = "that link was for someone who is no longer in the team";
+
+/// Why the server key, which is no member, names the member a link to one more device is for.
+pub const NAME_THE_MEMBER: &str = "the server key isn't a team member: say which member the link to another device is for";
+
+/// How long a link to one more device works unless told (days).
+const DEVICE_LINK_DAYS: u64 = 7;
+
+/// Why a member who uses the team on the most devices gets no more: told to them (`you`), or about
+/// them, `name`, to whoever asked for the link.
+fn too_many_devices(you: bool, name: &str) -> String {
+    match you {
+        true => format!(
+            "you already use the team on {MAX_DEVICES} devices, the most one member may: to start over, ask an admin to remove you and invite you again"
+        ),
+        false => format!(
+            "{name} already uses the team on {MAX_DEVICES} devices, the most one member may: to start over, remove them and invite them again"
+        ),
+    }
+}
+
+/// The label of a link to one more device of member `name`.
+fn device_label(name: &str) -> String {
+    format!("Another device for {name}")
+}
+
 /// Who made an invitation when it wasn't a member.
 pub(super) const OPERATOR: &str = "operator";
 
@@ -85,8 +117,8 @@ struct Member {
     admin: bool,
     /// When they joined (seconds since 1970, UTC).
     joined: u64,
-    /// SHA-256 of each of their keys, hex: one per device they use the team on. A file from before
-    /// several devices kept one, as `key_sha256`.
+    /// SHA-256 of each of their keys, hex: one per device they use the team on, at most
+    /// [`MAX_DEVICES`]. A file from before several devices kept one, as `key_sha256`.
     #[serde(alias = "key_sha256", deserialize_with = "one_or_more")]
     keys: Vec<String>,
     /// The invitation they joined with.
@@ -132,6 +164,9 @@ struct Invitation {
     created: u64,
     /// The member who made it, or `operator`.
     by: String,
+    /// A link to one more device: the member (an id) whom joining with it gives one more key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    for_member: Option<String>,
 }
 
 impl Invitation {
@@ -141,6 +176,12 @@ impl Invitation {
             return Some(format!("that invitation expired on {}: ask for a new one", figcraft_collab::message::utc_date(at)));
         }
         (self.max_uses > 0 && self.uses >= self.max_uses).then(|| "that invitation was used up: ask for a new one".to_string())
+    }
+
+    /// Made by member `id` for someone else (not a link to one more device of their own): such
+    /// invitations stop working when their maker stops being an admin.
+    fn made_for_others(&self, id: &str) -> bool {
+        self.by == id && self.for_member.as_deref() != Some(id)
     }
 
     /// As a reply shows it, with its `code` only when it was just made.
@@ -191,14 +232,27 @@ fn refused(reason: &str) -> Handled {
 }
 
 impl Roster {
-    /// A new id (12 hex digits), not a member's or an invitation's yet.
+    /// A new id (12 hex digits), not a member's or an invitation's yet (nor that of a member a
+    /// link to one more device is for, who may have left).
     fn new_id(&self) -> Result<String, String> {
         loop {
             let id = format!("{:012x}", token::random()? >> 16);
-            if !self.members.iter().any(|m| m.id == id) && !self.invites.iter().any(|i| i.id == id) {
+            let taken = |i: &Invitation| i.id == id || i.for_member.as_deref() == Some(id.as_str());
+            if !self.members.iter().any(|m| m.id == id) && !self.invites.iter().any(taken) {
                 return Ok(id);
             }
         }
+    }
+
+    /// Why invitation `inv` no longer works at `today`, if it doesn't: it expired or was used up,
+    /// or it is a link to one more device of a member who has left the team since.
+    fn why_dead(&self, inv: &Invitation, today: u64) -> Option<String> {
+        inv.dead(today).or_else(|| inv.for_member.as_ref().filter(|id| self.at(id).is_err()).map(|_| GONE.to_string()))
+    }
+
+    /// Forget the invitations that no longer work at `today`.
+    fn forget_dead(&mut self, today: u64) {
+        self.invites = self.invites.iter().filter(|i| self.why_dead(i, today).is_none()).cloned().collect();
     }
 
     fn admins(&self) -> usize {
@@ -272,8 +326,9 @@ impl Store {
     }
 
     /// Join the team with an invitation's `code` typed at `ip`, as `name`: the new member's key
-    /// (shown this once) and the team. Wrong codes count against the address as wrong join codes
-    /// do (see `abuse`), and nothing is looked up for an address that is locked out.
+    /// (shown this once) and the team. A link to one more device of a member gives that member one
+    /// more key instead, whatever `name` is. Wrong codes count against the address as wrong join
+    /// codes do (see `abuse`), and nothing is looked up for an address that is locked out.
     pub fn redeem(&mut self, ip: IpAddr, code: &str, name: &str) -> Result<Membership, String> {
         self.roster()?;
         let at = self.clock();
@@ -286,7 +341,6 @@ impl Store {
         if !self.abuse.codes_open(at) {
             return Err(INVITES_PAUSED.into());
         }
-        let name = member_name(name)?;
         let presented = hash(code);
         let mut found = None;
         for (i, inv) in self.roster()?.invites.iter().enumerate() {
@@ -298,9 +352,14 @@ impl Store {
         let found = found.ok_or(WRONG_INVITE)?;
         let today = self.today();
         let mut next = self.roster()?.clone();
-        if let Some(why) = next.invites.get(found).ok_or(WRONG_INVITE)?.dead(today) {
+        let inv = next.invites.get(found).ok_or(WRONG_INVITE)?;
+        if let Some(why) = next.why_dead(inv, today) {
             return Err(why);
         }
+        if let Some(id) = inv.for_member.clone() {
+            return self.add_device(ip, next, found, &id);
+        }
+        let name = member_name(name)?;
         // Only for a code that works: nobody else learns who is in the team.
         next.name_free(&name, None)?;
         let inv = next.invites.get_mut(found).ok_or(WRONG_INVITE)?;
@@ -315,6 +374,25 @@ impl Store {
         self.keep_roster(next)?;
         log::info!("event=member_joined member={} invite={} ip={ip}", member.id, member.via);
         Ok(Membership { key, team: self.team_info(member.info(false)) })
+    }
+
+    /// Join from `ip` with invitation `found` of `next` (the team as it will be kept), a link to
+    /// one more device of member `id`: one more key of theirs (shown this once) and their team.
+    fn add_device(&mut self, ip: IpAddr, mut next: Roster, found: usize, id: &str) -> Result<Membership, String> {
+        let at = next.at(id).map_err(|_| GONE)?;
+        let inv = next.invites.get_mut(found).ok_or(WRONG_INVITE)?;
+        inv.uses = inv.uses.saturating_add(1);
+        let via = inv.id.clone();
+        let m = next.members.get_mut(at).ok_or(GONE)?;
+        if m.keys.len() >= MAX_DEVICES {
+            return Err(too_many_devices(true, &m.name));
+        }
+        let key = token::secret()?;
+        m.keys.push(hash(&key));
+        let (me, devices) = (m.info(false), m.keys.len());
+        self.keep_roster(next)?;
+        log::info!("event=device_linked member={id} invite={via} devices={devices} ip={ip}");
+        Ok(Membership { key, team: self.team_info(me) })
     }
 
     /// A member connection with `key` from `ip`: the member's id and their team.
@@ -368,6 +446,13 @@ impl Store {
                 self.invite(by, access, admin, &label, max_uses, expires).map_or_else(|reason| refused(&reason), |i| AdminReply::Invited(i).into())
             }
             Admin::Invites => AdminReply::Invites(self.invites()).into(),
+            Admin::LinkDevice { member: Some(whose), .. } if !admin && !me(&whose) => refused(ADMINS_ONLY),
+            Admin::LinkDevice { member: whose, expires } => {
+                // Yourself, unless told; the server key is no member, so it names one.
+                let Some(whose) = whose.or_else(|| member.clone()) else { return refused(NAME_THE_MEMBER) };
+                let by = member.as_deref().unwrap_or(OPERATOR);
+                self.link_device(by, &whose, expires).map_or_else(|reason| refused(&reason), |i| AdminReply::Invited(i).into())
+            }
             Admin::RevokeInvite { id } => done(self.revoke_invite(&id)),
             Admin::SetMember { id, access, admin } => self.set_member(&id, access, admin, by.is_none()),
             Admin::RemoveMember { id } | Admin::RenameMember { id, .. } if !admin && !me(&id) => refused(ADMINS_ONLY),
@@ -405,29 +490,54 @@ impl Store {
         list
     }
 
-    /// The invitations that still work, without their codes, oldest first.
+    /// The invitations that still work, without their codes, oldest first. A link to one more
+    /// device shows its member's access and name as they are now.
     fn invites(&self) -> Vec<InviteInfo> {
         let today = self.today();
-        self.roster().map(|r| r.invites.iter().filter(|i| i.dead(today).is_none()).map(|i| i.info(String::new())).collect()).unwrap_or_default()
+        let Ok(r) = self.roster() else { return Vec::new() };
+        let info = |i: &Invitation| {
+            let mut info = i.info(String::new());
+            if let Some(m) = i.for_member.as_ref().and_then(|id| r.members.iter().find(|m| m.id == *id)) {
+                (info.access, info.admin, info.label) = (m.access, m.admin, device_label(&m.name));
+            }
+            info
+        };
+        r.invites.iter().filter(|i| r.why_dead(i, today).is_none()).map(info).collect()
     }
 
-    /// A new invitation made `by` a member (an id) or the operator: it, with its code (shown this
-    /// once). Invitations that no longer work are forgotten first.
-    fn invite(&mut self, by: &str, access: Access, admin: bool, label: &str, max_uses: u32, expires: Option<u64>) -> Result<InviteInfo, String> {
+    /// The team as a new invitation that stops working at `expires` is added to it: with the
+    /// invitations that no longer work forgotten, or why there is no room for one.
+    fn before_invitation(&self, expires: Option<u64>) -> Result<Roster, String> {
         let today = self.today();
         if expires.is_some_and(|at| at <= today) {
             return Err("that expiry is in the past: an invitation must stop working later than now".into());
         }
         let mut next = self.roster()?.clone();
-        next.invites.retain(|i| i.dead(today).is_none());
+        next.forget_dead(today);
         if next.invites.len() >= MAX_INVITES {
             return Err(format!("a team has at most {MAX_INVITES} invitations that work at once: revoke one first"));
         }
+        Ok(next)
+    }
+
+    /// Keep invitation `inv` in `next` (from [`before_invitation`](Self::before_invitation)) with a
+    /// new id and code: it, with its code (shown this once).
+    fn add_invitation(&mut self, mut next: Roster, inv: Invitation) -> Result<InviteInfo, String> {
         let code = token::secret()?;
+        let inv = Invitation { id: next.new_id()?, code_sha256: hash(&code), ..inv };
+        next.invites.push(inv.clone());
+        self.keep_roster(next)?;
+        Ok(inv.info(code))
+    }
+
+    /// A new invitation made `by` a member (an id) or the operator: it, with its code (shown this
+    /// once). Invitations that no longer work are forgotten first.
+    fn invite(&mut self, by: &str, access: Access, admin: bool, label: &str, max_uses: u32, expires: Option<u64>) -> Result<InviteInfo, String> {
+        let next = self.before_invitation(expires)?;
         let label: String = clean_name(label).chars().take(100).collect();
         let inv = Invitation {
-            id: next.new_id()?,
-            code_sha256: hash(&code),
+            id: String::new(),
+            code_sha256: String::new(),
             access,
             admin,
             label,
@@ -436,11 +546,40 @@ impl Store {
             expires,
             created: now(),
             by: by.to_string(),
+            for_member: None,
         };
-        next.invites.push(inv.clone());
-        self.keep_roster(next)?;
+        let inv = self.add_invitation(next, inv)?;
         log::info!("event=invited invite={} by={by} access={} admin={admin}", inv.id, access.id());
-        Ok(inv.info(code))
+        Ok(inv)
+    }
+
+    /// A link to one more device of member `id`, made `by` a member (an id) or the operator: it,
+    /// with its code (shown this once). It works once, until `expires` (`None`: for
+    /// [`DEVICE_LINK_DAYS`]), and shows the member's access and name. Invitations that no longer
+    /// work are forgotten first.
+    fn link_device(&mut self, by: &str, id: &str, expires: Option<u64>) -> Result<InviteInfo, String> {
+        let expires = expires.unwrap_or_else(|| self.today().saturating_add(DEVICE_LINK_DAYS * 86_400));
+        let next = self.before_invitation(Some(expires))?;
+        let m = next.members.get(next.at(id)?).ok_or("the team has no member with that id")?;
+        if m.keys.len() >= MAX_DEVICES {
+            return Err(too_many_devices(by == id, &m.name));
+        }
+        let inv = Invitation {
+            id: String::new(),
+            code_sha256: String::new(),
+            access: m.access,
+            admin: m.admin,
+            label: device_label(&m.name),
+            uses: 0,
+            max_uses: 1,
+            expires: Some(expires),
+            created: now(),
+            by: by.to_string(),
+            for_member: Some(id.to_string()),
+        };
+        let inv = self.add_invitation(next, inv)?;
+        log::info!("event=device_link invite={} by={by} member={id}", inv.id);
+        Ok(inv)
     }
 
     /// Stop invitation `id` working (whoever joined with it stays a member).
@@ -455,8 +594,8 @@ impl Store {
 
     /// Change member `id`'s access and whether they are an admin: their open connections end (they
     /// join again with what they may do now), and an admin who stops being one takes back the
-    /// invitations they made. The last admin stays one, unless the `operator` says otherwise (the
-    /// server key always manages the team).
+    /// invitations they made for others. The last admin stays one, unless the `operator` says
+    /// otherwise (the server key always manages the team).
     fn set_member(&mut self, id: &str, access: Access, admin: bool, operator: bool) -> Handled {
         let changed = self.roster().and_then(|r| {
             let at = r.at(id)?;
@@ -469,7 +608,7 @@ impl Store {
             }
             let mut next = r.clone();
             if m.admin && !admin {
-                next.invites.retain(|i| i.by != id);
+                next.invites.retain(|i| !i.made_for_others(id));
             }
             if let Some(m) = next.members.get_mut(at) {
                 (m.access, m.admin) = (access, admin);
@@ -489,8 +628,10 @@ impl Store {
         }
     }
 
-    /// Take member `id` out of the team: their key stops working, their open connections end, told
-    /// `why`, and the invitations they made stop working. The last admin stays, unless the
+    /// Take member `id` out of the team: their keys stop working, their open connections (on every
+    /// device) end, told `why`, and the invitations they made stop working. The links to more
+    /// devices of theirs stop working too: they leave the list at once, and are kept until the
+    /// next invitation so that whoever follows one is told why. The last admin stays, unless the
     /// `operator` says otherwise.
     fn remove_member(&mut self, id: &str, why: &str, operator: bool) -> Handled {
         let next = self.roster().and_then(|r| {
@@ -500,7 +641,7 @@ impl Store {
             }
             let mut next = r.clone();
             next.members.remove(at);
-            next.invites.retain(|i| i.by != id);
+            next.invites.retain(|i| !i.made_for_others(id));
             Ok(next)
         });
         match next.and_then(|n| self.keep_roster(n)) {

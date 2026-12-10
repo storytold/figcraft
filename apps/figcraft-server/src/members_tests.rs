@@ -106,13 +106,13 @@ fn until<T>(raw: &mut Raw, f: impl Fn(ServerMsg) -> Option<T>) -> T {
 }
 
 /// The reason a connection was refused with, skipping what came before it.
-fn refusal(raw: &mut Raw) -> String {
+pub(crate) fn refusal(raw: &mut Raw) -> String {
     until(raw, |m| if let ServerMsg::Refused { reason } = m { Some(reason) } else { None })
 }
 
 /// A hello into `file` with `token` as `name`: the access it was welcomed with and the name the
 /// file shows for it.
-fn hello(addr: SocketAddr, file: &str, token: &str, name: &str) -> Result<(Raw, Access, String), String> {
+pub(crate) fn hello(addr: SocketAddr, file: &str, token: &str, name: &str) -> Result<(Raw, Access, String), String> {
     let mut raw = Raw::connect(addr);
     raw.send(&Client::hello(file, token, name, "#112233"));
     let (access, id) = until(&mut raw, |m| match m {
