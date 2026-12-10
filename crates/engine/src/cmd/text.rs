@@ -338,7 +338,12 @@ fn on_path(s: &mut Session, p: &Value) -> Result<Value> {
     let (transform, w, h) = (pn.transform, pn.width, pn.height);
     // As the Text on a path tool: a fill the text could not be seen in where it goes stays behind.
     let start = num(p, "start").filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
-    let behind = crate::tools::colours_along(doc, pn, start);
+    let flip = boolean(p, "flip").unwrap_or(false);
+    let size = match doc.node(text).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => t.style.font_size,
+        _ => 0.0,
+    };
+    let behind = crate::tools::colours_along(doc, pn, start, flip, size);
     let fills = crate::tools::fills_show_on(pn, &behind).then(|| (pn.fills.clone(), pn.styles.fill.clone()));
     let effects = (!pn.effects.is_empty()).then(|| (pn.effects.clone(), pn.styles.effect.clone()));
     let moved = |k: &str| match super::lists::list_binding(k) {
@@ -349,7 +354,7 @@ fn on_path(s: &mut Session, p: &Value) -> Result<Value> {
     let bound: Vec<(String, VariableId)> = pn.bound.iter().filter(|(k, _)| moved(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut tp = TextPath::new(&geom);
     tp.start = start;
-    tp.flip = boolean(p, "flip").unwrap_or(false);
+    tp.flip = flip;
     let doc = s.doc_mut()?;
     doc.reparent(text, parent, index)?;
     doc.remove(path)?;

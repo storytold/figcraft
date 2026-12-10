@@ -314,6 +314,25 @@ fn text_on_a_path_partly_over_another_layer_judges_the_whole_path() {
     };
     assert!(!typed_at(560.0, 400.0).is_dark(), "typing starts over the black: light text");
     assert!(typed_at(850.0, 450.0).is_dark(), "typing starts over the page: dark text");
+    // Just before the black ends: the first glyphs go over the black, the page comes a word later.
+    assert!(!typed_at(755.0, 400.0).is_dark(), "the first glyphs go over the black: light text");
+}
+
+#[test]
+fn text_on_a_flipped_path_judges_the_part_it_runs_along() {
+    // A black line whose last stretch lies over a black rectangle. From 0.9 the text runs over that
+    // stretch; flipped, it runs from the other end, over the page.
+    let on_path = |flip: bool| {
+        let mut s = Session::new();
+        s.execute("shape.rectangle", &json!({"x": 200, "y": 550, "width": 100, "height": 100, "props": {"fill": "#000000"}})).unwrap();
+        let v = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 40, "y": 600, "props": {"fill": "#000000"}})).unwrap());
+        let t = id(s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 0, "props": {"fill": "#0000FF"}})).unwrap());
+        s.execute("text.onPath", &json!({"text": t, "path": v, "start": 0.9, "flip": flip})).unwrap();
+        fill_color(&s, t).unwrap()
+    };
+    let blue = figcraft_color::Color::from_rgba8(0, 0, 255, 255);
+    assert_eq!(on_path(false), blue, "over the black, the line's black stays behind");
+    assert_eq!(on_path(true), figcraft_color::Color::BLACK, "flipped, over the page, the line's black goes to the text");
 }
 
 #[test]

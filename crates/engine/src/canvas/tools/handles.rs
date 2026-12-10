@@ -85,31 +85,35 @@ const ALONG_SAMPLES: usize = 32;
 /// The share of [`colours_along`] a fill must stand out from for text in it to count as shown.
 const SHOWN_SHARE: f64 = 0.9;
 
-/// How many of the first samples of [`colours_along`] lie where the first words go: they decide
-/// the fallback colour, and a fill must show on every one of them.
+/// How many samples [`colours_along`] puts where the first glyphs go, half a font size apart from
+/// where the text starts: they decide the fallback colour, and a fill must show on every one.
 const NEAR_SAMPLES: usize = 4;
 
 /// The colours drawn behind `path` (the layer text goes onto) along its first subpath, where the
-/// text runs: the page drawn without `path`, sampled at [`ALONG_SAMPLES`] points in the order the
-/// text runs from `start` (0..1 by length; a closed path goes round, an open one ends). What is
-/// behind is what the canvas draws there, whatever its shape (an ellipse, a turned layer, one that
-/// covers part of the path). Empty when it can't be drawn. Sample once and pass the colours to
-/// [`fills_show_on`] and [`readable_text_fills_over`].
-pub(crate) fn colours_along(doc: &Document, path: &figcraft_doc::Node, start: f64) -> Vec<figcraft_color::Color> {
+/// text runs: the page drawn without `path`, sampled first at [`NEAR_SAMPLES`] points where the
+/// first glyphs of text `size` go, then at [`ALONG_SAMPLES`] points along the rest of the way the
+/// text runs from `start` (0..1 by length; a closed path goes round, an open one ends; `flip` runs
+/// it the other way, as `figcraft_text::onpath` lays it out). What is behind is what the canvas
+/// draws there, whatever its shape (an ellipse, a turned layer, one that covers part of the path).
+/// Empty when it can't be drawn. Sample once and pass the colours to [`fills_show_on`] and
+/// [`readable_text_fills_over`].
+pub(crate) fn colours_along(doc: &Document, path: &figcraft_doc::Node, start: f64, flip: bool, size: f64) -> Vec<figcraft_color::Color> {
     let (Some(page), Some(geom)) = (doc.page_of(path.id), figcraft_doc::geometry::stroke_geometry(path)) else { return Vec::new() };
     let Some(line) = figcraft_geom::measure::polylines(&geom).and_then(|l| l.into_iter().next()) else { return Vec::new() };
     let start = if start.is_finite() { start.clamp(0.0, 1.0) } else { 0.0 };
-    // As the text lays out (`figcraft_text::onpath`): a subpath ending where it starts goes round.
+    // As the text lays out: a subpath ending where it starts goes round.
     let closed = line.closed || matches!((line.points.first(), line.points.last()), (Some(a), Some(b)) if (*a - *b).hypot() < 1e-6);
     let span = if closed { 1.0 } else { 1.0 - start };
     let world = doc.world_transform(path.id);
-    let points: Vec<Point> = (0..ALONG_SAMPLES)
-        .filter_map(|i| line.at((start + span * (i as f64 + 0.5) / ALONG_SAMPLES as f64).rem_euclid(1.0)))
-        .map(|(p, _)| world * p)
-        .collect();
-    if points.is_empty() || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-        return Vec::new();
-    }
+    // Page units to the layer's own length (a layer shown scaled runs its glyphs over less of it).
+    let page_per_layer = world.determinant().abs().sqrt().max(1e-9);
+    let em = if size.is_finite() && size > 0.0 { size } else { 12.0 } / page_per_layer / line.length().max(1e-9);
+    let near = (1..=NEAR_SAMPLES).map(|k| em * k as f64 / 2.0);
+    let rest = (0..ALONG_SAMPLES).map(|i| span * (i as f64 + 0.5) / ALONG_SAMPLES as f64);
+    // Past an open path's end glyphs are hidden: its end stands in for them.
+    let at = |d: f64| if closed { (start + d).rem_euclid(1.0) } else { (start + d).min(1.0) };
+    let points: Option<Vec<Point>> = near.chain(rest).map(|d| line.at(if flip { 1.0 - at(d) } else { at(d) }).map(|(p, _)| world * p)).collect();
+    let Some(points) = points.filter(|p| p.iter().all(|p| p.x.is_finite() && p.y.is_finite())) else { return Vec::new() };
     let (x0, y0) = points.iter().fold((f64::MAX, f64::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)));
     let (x1, y1) = points.iter().fold((f64::MIN, f64::MIN), |(x, y), p| (x.max(p.x), y.max(p.y)));
     let (x0, y0) = (x0 - 2.0, y0 - 2.0);
@@ -141,8 +145,8 @@ pub(crate) fn colours_along(doc: &Document, path: &figcraft_doc::Node, start: f6
 /// Whether text painted with the fills of `path` (the layer text goes onto) shows where it runs:
 /// the fills that are drawn ([`drawn`]), laid bottom to top over each colour `behind` the path
 /// ([`colours_along`]), come out [`SEEN_DIFFERENCE`] or more away from it at each of the first
-/// [`NEAR_SAMPLES`] points and at [`SHOWN_SHARE`] of all of them. A gradient or image shows unless an opaque solid above it covers it. Not when
-/// nothing is drawn, nor with a fill in a blend mode other than normal (its colour depends on what
+/// [`NEAR_SAMPLES`] points and at [`SHOWN_SHARE`] of all of them. A gradient or image shows unless
+/// an opaque solid above it covers it. Not when nothing is drawn, nor with a fill in a blend mode other than normal (its colour depends on what
 /// is behind, which this doesn't model). When nothing behind can be drawn, drawn fills are taken
 /// to show. Text on a path takes the fills of the shape it goes onto by this test: a shape's fill
 /// is often about the colour of the page behind it (a new shape's grey on a light page), and text
