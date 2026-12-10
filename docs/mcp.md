@@ -2559,7 +2559,9 @@ Every command that asks the server opens a member connection of its own; a serve
 reached, or that no longer knows the key (the member was taken out), says so in the error or in
 `team.files`' `state` and `reason`. Over plain `ws://` the desktop app opens a member connection
 (and redeems an invitation, whose answer is a key) only to a server on this computer or the local
-network, by the address it connected to: a server on the internet needs `wss://`.
+network, by the address it connected to: a server on the internet needs `wss://`. This covers the
+member connections of the `team.*` commands and invitations only: opening a team file joins its
+live session the way `collab.join` does, at the team's address, without that check.
 
 - `team.join {link, name?}` joins the team an invitation link names
   (`figcraft://team?server=…&invite=<code>`, with `&cert=…` for a server with a certificate of its
