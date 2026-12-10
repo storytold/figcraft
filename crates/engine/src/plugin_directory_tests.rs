@@ -429,6 +429,20 @@ fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
     assert!(s.prefs.plugins.is_empty(), "nothing was installed");
 }
 
+/// A plugin that sends data (API 12) isn't published: an entry lists hosts, not methods.
+#[test]
+fn a_plugin_that_sends_data_isnt_published() {
+    let (mut s, d) = session();
+    let dir = folder_with(
+        "send",
+        &json!({"id": ID, "name": "Tiny", "version": "1.0.0", "main": "tiny.wasm", "api": 12,
+                "permissions": {"access": "write", "network": {"allowedDomains": ["api.example.org"], "methods": ["GET", "POST"]}}}),
+    );
+    let e = publish_folder(&mut s, dir).unwrap_err().to_string();
+    assert!(e.contains("sends data"), "{e}");
+    assert!(d.lock().unwrap().requests.is_empty(), "nothing was sent");
+}
+
 /// A plugin folder whose plugin reads from `hosts`.
 fn web_folder(tag: &str, version: &str, hosts: &[&str]) -> PathBuf {
     folder_with(

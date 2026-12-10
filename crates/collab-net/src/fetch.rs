@@ -168,4 +168,16 @@ mod tests {
             assert!(super::public(public.parse().unwrap()), "{public}");
         }
     }
+
+    /// A request that sends data, with or without a body, still reaches no address on this
+    /// computer, and an unknown method is refused before anything is sent.
+    #[test]
+    fn requests_that_send_data_reach_no_local_address() {
+        let headers = [("Content-Type".to_string(), "application/json".to_string())];
+        for (method, body) in [("POST", &b"{}"[..]), ("PUT", b"{}"), ("PATCH", b"{}"), ("DELETE", b""), ("DELETE", b"{}"), ("GET", b"")] {
+            let e = super::http("https://127.0.0.1/items", method, &headers, body).unwrap_err();
+            assert!(e.contains("local network"), "{method}: {e}");
+        }
+        assert!(super::http("https://127.0.0.1/", "TRACE", &[], b"").unwrap_err().contains("TRACE"));
+    }
 }

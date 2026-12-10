@@ -143,11 +143,22 @@ fn a_plugin_on_api_12_posts_json_with_its_headers() {
     assert_eq!(out["body"], r#"{"name":"cat"}"#, "the reply to what it sent");
     assert_eq!(*asked.lock().unwrap(), vec![(url.clone(), "POST".to_string())]);
     assert_eq!(*sent.lock().unwrap(), (vec![("Content-Type".to_string(), "application/json".to_string())], br#"{"name":"cat"}"#.to_vec()));
-    // A header it may not set, or a body on a read, is refused before the link is asked.
+    // Bytes go as `bodyBase64` and arrive as they were.
+    m["id"] = json!("org.test.bytes");
+    import(&mut s, &m, &[json!({"url": url, "method": "POST", "bodyBase64": b64(&[0xff, 0x00])})], json!({"confirm": true})).unwrap();
+    s.execute("plugin.run", &json!({"id": "org.test.bytes"})).unwrap();
+    assert_eq!(sent.lock().unwrap().1, [0xff, 0x00]);
+    // A header it may not set, a body on a read, or headers and a body it can't be read as, is
+    // refused before the link is asked.
     for (i, bad) in [
         json!({"url": url, "method": "POST", "headers": {"Cookie": "a=b"}, "body": "x"}),
         json!({"url": url, "method": "GET", "body": "x"}),
         json!({"url": url, "method": "PUT", "body": "x"}),
+        json!({"url": url, "method": "POST", "headers": ["X-Key", "k"]}),
+        json!({"url": url, "method": "POST", "headers": {"X-Key": 1}}),
+        json!({"url": url, "method": "POST", "body": "x", "bodyBase64": "eA=="}),
+        json!({"url": url, "method": "POST", "bodyBase64": "not base64!"}),
+        json!({"url": url, "method": "POST", "body": {"name": "cat"}}),
     ]
     .into_iter()
     .enumerate()
@@ -158,7 +169,7 @@ fn a_plugin_on_api_12_posts_json_with_its_headers() {
         let out = s.execute("plugin.run", &json!({"id": id})).unwrap()["output"].clone();
         assert!(out.as_str().is_some_and(|t| serde_json::from_str::<Value>(t).is_err()), "{bad}: {out}");
     }
-    assert_eq!(asked.lock().unwrap().len(), 1, "no refused request reached the network");
+    assert_eq!(asked.lock().unwrap().len(), 2, "no refused request reached the network");
 }
 
 #[test]
