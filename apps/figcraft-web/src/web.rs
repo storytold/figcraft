@@ -49,12 +49,15 @@ pub fn start() {
         // The server the page names for itself: the default for sharing, and the only one a host's
         // `figcraft:publish` goes to.
         let page_server = page_meta("figcraft-server").as_deref().and_then(crate::query::page_server);
-        let bridge = crate::host::Bridge::connect(&canvas, confirms_saves, page_server.clone());
+        // `<web>embed`: the one page other sites may frame is only ever an embed (no host, no
+        // workspace, no editor), whatever its query or fragment says.
+        let embed_page = crate::query::embed_page(&web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default());
+        let bridge = (!embed_page).then(|| crate::host::Bridge::connect(&canvas, confirms_saves, page_server.clone())).flatten();
         // Workspace mode (`crate::workspace`): every file the page makes or opens is kept on its
         // server. Not in host mode, where the host keeps the files.
         let workspace = page_server
             .clone()
-            .filter(|_| bridge.is_none() && page_meta("figcraft-workspace").is_some_and(|c| c.trim().eq_ignore_ascii_case("on")))
+            .filter(|_| !embed_page && bridge.is_none() && page_meta("figcraft-workspace").is_some_and(|c| c.trim().eq_ignore_ascii_case("on")))
             .map(crate::workspace::Workspace::new);
         let app_bridge = bridge.clone();
         HOST_MODE.with(|h| h.set(bridge.is_some()));
@@ -84,11 +87,9 @@ pub fn start() {
                     let present =
                         crate::query::present_entry(&hash).filter(|_| app_bridge.is_none()).map(|(file, start)| (decoded(file), start.map(decoded)));
                     // `<web>embed#join=<view link>`: the page shows that file read-only, framed by
-                    // another page (not in host mode either).
-                    let path = web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default();
-                    let embed = crate::query::embed(&path, &hash)
-                        .filter(|_| app_bridge.is_none())
-                        .map(|(link, play)| (decoded(link), play.is_some(), play.flatten().map(decoded)));
+                    // another page; without a link it only says so.
+                    let embed = embed_page
+                        .then(|| crate::query::embed(&hash).map(|(link, play)| (decoded(link), play.is_some(), play.flatten().map(decoded))));
                     let present = present.filter(|_| embed.is_none());
                     // A page that only presents or embeds keeps its file off the workspace.
                     let workspace = workspace.filter(|_| present.is_none() && embed.is_none());
@@ -139,8 +140,9 @@ pub fn start() {
                     }
                     // An embed joins its view link at once; `#present=`: open the file and present it;
                     // `#join=<link>`: join that session, as opening an invite link does on the desktop.
-                    if let Some((link, play, start)) = embed {
-                        figcraft_ui_egui::view_only::embed(&mut fig, &link, play, start);
+                    if let Some(embed) = embed {
+                        let (link, play, start) = embed.map_or((None, false, None), |(link, play, start)| (Some(link), play, start));
+                        figcraft_ui_egui::view_only::embed(&mut fig, link.as_deref(), play, start);
                     } else if let Some((file, start)) = present {
                         let (name, read) = fetch_prototype(&file);
                         figcraft_ui_egui::view_only::open(&mut fig, &name, read, start);

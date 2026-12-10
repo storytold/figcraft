@@ -144,8 +144,10 @@ codes of a `figcraft-server` point at, so serve the editor at that path too, and
 frame that path only: send `Content-Security-Policy: frame-ancestors 'self'` (and
 `X-Frame-Options: SAMEORIGIN`) for every other page. See
 [`docs/server.md`](../../docs/server.md#embedding-a-file-in-another-page) and the Caddy example in
-`packaging/server/Caddyfile`. In host mode the entry is ignored, and an embed never reopens the
-files a page of this site kept in the browser.
+`packaging/server/Caddyfile`. The path alone makes the page an embed: it never connects to a host
+page, opens the workspace or the editor, or reopens the files a page of this site kept in the
+browser, and without a valid `#join=` it only says that the address names no file. The canvas
+only pans and zooms: no context menu, shortcuts or menus.
 
 ## Embedding in a page (iframe)
 

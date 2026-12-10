@@ -70,23 +70,31 @@ pub fn open(app: &mut FigApp, name: &str, read: ReadFuture, start: Option<String
 /// Make the window an embed of the file behind the view link `link`: its canvas, or with `play`
 /// its prototype from frame `start` (a layer id; `None`: where Present starts). The link is joined
 /// at once, without the Join dialog: the page that framed this one chose it, and only a view link
-/// is kept (see [`begin`]).
-pub fn embed(app: &mut FigApp, link: &str, play: bool, start: Option<String>) {
+/// is kept (see [`begin`]). Without a link the window only says so: an embed never becomes the
+/// editor.
+pub fn embed(app: &mut FigApp, link: Option<&str>, play: bool, start: Option<String>) {
     app.ui.home = false;
     app.ui.present_view = crate::present::PresentView::default();
-    let session = app.run("collab.join", json!({ "link": link.trim() })).and_then(|j| j["session"].as_u64());
+    let link = link.map(str::trim).filter(|l| !l.is_empty());
+    let session = link.and_then(|link| app.run("collab.join", json!({ "link": link }))).and_then(|j| j["session"].as_u64());
+    let note = match (link, session) {
+        (None, _) => Some(tr("This address names no file to show.").to_string()),
+        // `collab.join` said why it can't (shown as an error too).
+        (Some(_), None) => Some(tr("Couldn't open the embedded file.").to_string()),
+        _ => None,
+    };
     app.ui.view_only = Some(ViewOnly {
         start: start.filter(|s| !s.trim().is_empty()),
-        // `collab.join` said why it can't (shown as an error too).
-        note: session.is_none().then(|| tr("Couldn't open the embedded file.").to_string()),
+        note,
         embed: session.map(|session| Embed { session, canvas: !play, settled: false }),
         ..ViewOnly::default()
     });
 }
 
 /// An embed showing its file's canvas: once the file is in front, the editor draws it with its
-/// interface hidden (it can't be shown again) and no tabs. Lets go of the layer the link selected
-/// once the canvas was fitted to it.
+/// interface hidden (it can't be shown again), no tabs, and only looking around on the canvas
+/// ([`crate::canvas`]). Lets go of the layer the link selected once the canvas, sized, was fitted
+/// to it.
 pub fn canvas(app: &mut FigApp) -> bool {
     begin(app);
     let Some(ViewOnly { presented: true, note: None, embed: Some(e), .. }) = app.ui.view_only.as_ref() else { return false };
@@ -99,7 +107,8 @@ pub fn canvas(app: &mut FigApp) -> bool {
     app.ui.present = None;
     if let Ok(ds) = app.session.ds_mut() {
         ds.view.ui_hidden = true;
-        if settled {
+        // The canvas's first sizing zooms to the selection the link made (and clears this flag).
+        if settled || ds.fit_selection_when_sized {
             return true;
         }
         ds.selection.clear();
@@ -131,6 +140,10 @@ fn joined(app: &mut FigApp, session: SessionId) -> Result<bool, String> {
 /// The view-only window's frame: the presenter once the file is open, else why there is none.
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
     begin(app);
+    // Why there is nothing to show comes first: a session that ended stops what it played.
+    if app.ui.view_only.as_ref().is_some_and(|v| v.note.is_some()) {
+        app.ui.present = None;
+    }
     if app.ui.present.is_some() {
         crate::present::show(app, ui);
         return;

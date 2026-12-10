@@ -487,21 +487,26 @@ impl FigApp {
         }
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
-        present::show_pane(self, &ctx);
-        comments::keys(self, &ctx);
-        dev_compare::keys(self, &ctx);
-        branch_ui::keys(self, &ctx);
-        crate::version_compare::keys(self, &ctx);
-        live::dialog_keys(self, &ctx);
-        super::shortcuts_panel::keys(self, &ctx);
-        dialogs::keys(self, &ctx);
-        shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
-        menus::popups(self, &ctx);
-        variable_ui::picker(self, &ctx);
-        style_picker::show(self, &ctx);
-        crate::component_panel::prop_edit_window(self, &ctx);
-        crate::layout_panel::show(self, &ctx);
-        crate::right::show_stroke_settings(self, &ctx);
+        // An embed's canvas has no shortcuts, menus or editing windows: it is only looked at.
+        if embed_canvas {
+            shortcuts::clear_field_save_marker(&ctx);
+        } else {
+            present::show_pane(self, &ctx);
+            comments::keys(self, &ctx);
+            dev_compare::keys(self, &ctx);
+            branch_ui::keys(self, &ctx);
+            crate::version_compare::keys(self, &ctx);
+            live::dialog_keys(self, &ctx);
+            super::shortcuts_panel::keys(self, &ctx);
+            dialogs::keys(self, &ctx);
+            shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
+            menus::popups(self, &ctx);
+            variable_ui::picker(self, &ctx);
+            style_picker::show(self, &ctx);
+            crate::component_panel::prop_edit_window(self, &ctx);
+            crate::layout_panel::show(self, &ctx);
+            crate::right::show_stroke_settings(self, &ctx);
+        }
         self.end_unwanted_text_preview(&ctx);
         self.end_pen_outside_design();
         dialogs::show(self, &ctx);

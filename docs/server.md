@@ -255,8 +255,11 @@ get the same code from `collab.embedCode {target: "file" | "frame" | "prototype"
 - **What it shows.** The iframe opens `<web_url>embed#join=<the file's view link, escaped>` (with
   `#play&join=…` for the prototype). The browser build there joins with the link at once and
   shows the canvas with no tabs, toolbar or panels (they can't be brought back), or the presenter
-  for a prototype. Pan and zoom work; nothing changes the file. The link rides in the address's
-  fragment, which the browser never sends to the web host or the framing page's server.
+  for a prototype. A frame's embed opens zoomed to that frame, with nothing selected. Pan and
+  zoom work; the canvas has no context menu, shortcuts or menus, and nothing changes the file.
+  `/app/embed` is never the editor: without a view link it only says that the address names no
+  file. The link rides in the address's fragment, which the browser never sends to the web host
+  or the framing page's server.
 - **Only view links.** An embed that is opened with a link that could edit or comment leaves the
   file at once and says why, so a page that frames it never gets a way to change the file.
 - **Who can frame what.** The site's headers let other sites frame `/app/embed` only. Every other
@@ -265,7 +268,7 @@ get the same code from `collab.embedCode {target: "file" | "frame" | "prototype"
   The Caddy example in `packaging/server/Caddyfile` sets both and serves the editor at
   `/app/embed`; behind another web server, do the same.
 - **Stopping.** Stop sharing revokes the view link, and every embed of the file stops with it
-  (it says it isn't connected). Sharing again makes a new view link: copy the embed code again.
+  (a playing prototype ends too, and it says why). Sharing again makes a new view link: copy the embed code again.
 - **Who is shown.** Each open embed is in the file as a viewer, under the name its browser has in
   Preferences, as anyone who joins with the view link is.
 

@@ -28,14 +28,17 @@ pub fn present_entry(fragment: &str) -> Option<(&str, Option<&str>)> {
     Some((file, value("start").filter(|s| !s.is_empty() && s.len() <= 64)))
 }
 
-/// An embed (`<web>embed#join=<view link>`, or `#play[=<frame>]&join=…` for the prototype): the
-/// page's path (`location.pathname`) ends in `/embed`, the one address a server's site lets other
-/// pages frame. The view link (still escaped), and with `play` the frame to start at, if given
-/// (`Some(None)`: where Present starts). `None` on any other path, or without a link.
-pub fn embed<'a>(pathname: &str, fragment: &'a str) -> Option<(&'a str, Option<Option<&'a str>>)> {
-    if !pathname.trim_end_matches('/').ends_with("/embed") {
-        return None;
-    }
+/// Whether the page is an embed: its path (`location.pathname`) ends in `/embed`, the one address
+/// a server's site lets other pages frame. Such a page is only ever an embed, whatever its query
+/// or fragment says: never the editor, a host's page or a workspace.
+pub fn embed_page(pathname: &str) -> bool {
+    pathname.trim_end_matches('/').ends_with("/embed")
+}
+
+/// What an embed page shows (`#join=<view link>`, or `#play[=<frame>]&join=…` for the
+/// prototype): the view link (still escaped), and with `play` the frame to start at, if given
+/// (`Some(None)`: where Present starts). `None` without a link.
+pub fn embed(fragment: &str) -> Option<(&str, Option<Option<&str>>)> {
     let link = join_link(fragment)?;
     let fragment = fragment.strip_prefix('#').unwrap_or(fragment);
     // What comes before the link (the link takes the rest of the fragment).
