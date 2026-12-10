@@ -385,12 +385,15 @@ fn make_invite(app: &mut FigApp, ctx: &egui::Context, team: &JoinedTeam, form: &
         "maxUses": USES.get(form.uses).map_or(1, |u| u.0),
         "days": DAYS.get(form.days).map_or(7, |d| d.0),
     });
-    let server = team.server.clone();
+    let (server, name) = (team.server.clone(), team.team.clone());
     let asked = (form.role, form.uses, form.days);
     let done: crate::Done = Box::new(move |app, ctx, v| {
         let Some(link) = v["link"].as_str().filter(|l| !l.is_empty()) else { return };
         let now = &app.ui.teams.members.invite;
-        if (now.role, now.uses, now.days) == asked {
+        if !app.ui.teams.team.as_deref().is_some_and(|s| same_server(s, &server)) {
+            // Another team's page shows now: its link isn't copied in place of what you expect.
+            app.toast(trf("The invitation for {team} was made after you left its page: it is under its Open invitations", &[("team", &name)]));
+        } else if (now.role, now.uses, now.days) == asked {
             let id = v["id"].as_str().unwrap_or_default().to_string();
             let made = Made { team: server.clone(), id, app: link.to_string(), web: v["web"].as_str().map(str::to_string), app_shown: false };
             app.clipboard_set_text(made.shown());

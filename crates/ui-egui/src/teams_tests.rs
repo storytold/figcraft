@@ -539,6 +539,25 @@ fn an_invitation_made_with_other_settings_or_revoked_isnt_shown_as_the_forms() {
     assert!(!has_text(&shapes, "✓ Copied") && !has_text(&shapes, "Copy again"), "{:?}", names(&shapes));
 }
 
+/// A link made after you went to another team's page isn't copied there or shown as its own: the
+/// toast says which team it is for, and it is among that team's open invitations.
+#[test]
+fn an_invitation_made_after_you_left_its_team_isnt_copied_for_the_next() {
+    let (mut h, script) = harness(&[(STUDIO, KEY), (LAB, LAB_KEY)]);
+    let shapes = h.frames(1);
+    let shapes = click(&mut h, &shapes, "Studio");
+    let shapes = click(&mut h, &shapes, "Members");
+    script.lock().unwrap().hold = true;
+    let shapes = click(&mut h, &shapes, "Copy invite link");
+    click(&mut h, &shapes, "Lab");
+    assert_eq!(h.app.ui.teams.team.as_deref(), Some(LAB));
+    release(&script);
+    h.frames(4);
+    assert!(script.lock().unwrap().copied.is_empty(), "nothing copied");
+    assert!(toast(&h).contains("Studio"), "{}", toast(&h));
+    assert!(invited(&script).is_some(), "made on Studio's server");
+}
+
 #[test]
 fn a_role_dropdown_changes_a_member_removing_asks_first_and_the_last_admin_is_locked() {
     let (mut h, script) = members_page(true, vec![person("m3", "Zoe", Access::Edit, false), person("m2", "Grace", Access::View, false), me(true)]);
