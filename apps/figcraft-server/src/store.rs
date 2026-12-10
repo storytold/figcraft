@@ -21,6 +21,7 @@
 //! <data>/members.json            the team's members and invitations (see `members`)
 //! <data>/projects.json           the team's projects and the project each file is in (see
 //!                                `projects`)
+//! <data>/team-files.json         the team's private and archived files (see `privacy`)
 //! ```
 //!
 //! A server open to the public ([`HostingConfig::open`]) also keeps files anyone published
@@ -63,6 +64,7 @@ mod journal;
 mod library;
 mod links;
 pub(crate) mod members;
+pub(crate) mod privacy;
 pub(crate) mod projects;
 pub(crate) mod team;
 
@@ -434,6 +436,9 @@ pub struct Store {
     /// The team's projects, or why `projects.json` couldn't be read (then nobody changes them,
     /// and nothing is written over it).
     projects: Result<projects::Projects, String>,
+    /// The team's private and archived files, or why `team-files.json` couldn't be read (then
+    /// members open no team file with their keys, and nothing is written over it).
+    team_files: Result<privacy::TeamFiles, String>,
     _lock: File,
 }
 
@@ -560,7 +565,7 @@ impl Store {
     /// `None` when someone else holds the directory.
     pub fn try_open(root: &Path, cfg: StoreConfig) -> Result<Option<Store>, String> {
         let Some(lock) = lock(root)? else { return Ok(None) };
-        for name in [KEY, BLOCKED, REPORTS, members::MEMBERS, projects::PROJECTS] {
+        for name in [KEY, BLOCKED, REPORTS, members::MEMBERS, projects::PROJECTS, privacy::TEAM_FILES] {
             let _ = fs::remove_file(disk::temp_of(&root.join(name)));
         }
         let key = load_key(root)?;
@@ -590,6 +595,7 @@ impl Store {
             free: None,
             roster: members::load(root),
             projects: projects::load(root),
+            team_files: privacy::load(root),
             _lock: lock,
         };
         for problem in startup_problems {
@@ -601,6 +607,12 @@ impl Store {
         }
         if let Err(e) = &store.projects {
             let why = format!("{e}: the team's projects can't be changed until it is restored (nothing is written over it)");
+            store.note(why);
+        }
+        if let Err(e) = &store.team_files {
+            let why = format!(
+                "{e}: members get no team list and open no team file with their keys until it is restored, as nobody can tell which files are private (nothing is written over it)"
+            );
             store.note(why);
         }
         store.scan(&dir);

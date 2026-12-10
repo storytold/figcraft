@@ -130,6 +130,8 @@ mod owned_tests;
 #[cfg(test)]
 mod plugin_team_library_tests;
 #[cfg(test)]
+mod privacy_tests;
+#[cfg(test)]
 mod projects_tests;
 #[cfg(test)]
 mod public_tests;

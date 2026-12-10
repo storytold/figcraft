@@ -9,11 +9,13 @@
 //!
 //! With `members`, the list is for the team's members (see `members`): each opens its files with a
 //! key of their own and their own access, and the list, its team links and publishing without the
-//! key are closed to everyone else.
+//! key are closed to everyone else. A file private to a member (see `privacy`) is on the list only
+//! for them (and the server key): to everyone else it is as if it weren't.
 
 use figcraft_collab::message::{MAX_TEAM, TeamFile};
 
 use super::members::MEMBERS_ONLY;
+use super::privacy::Viewer;
 use super::{Access, AdminReply, Entry, LINKS, NewLink, OpenFile, Store, TeamToken, new_link, now, write_json};
 
 /// What a server without a team list answers.
@@ -21,6 +23,10 @@ pub const NO_TEAM: &str = "this server keeps no team list (its operator can turn
 
 /// What asking for the link of a file that isn't shared now answers.
 pub const NOT_SHARED: &str = "this file isn't shared now (its owner stopped sharing it, or removed it)";
+
+/// Why a member's key doesn't open a file: it isn't on the team list now, or it is private to
+/// someone else (the same words, so nobody learns a private file is there).
+pub const NOT_LISTED: &str = "this file isn't on the team list now (it may have been removed, or its sharing stopped)";
 
 /// The label of a team link (as `figcraft-server links list` shows it).
 fn label(access: Access) -> String {
@@ -34,20 +40,33 @@ pub(super) fn shared(entry: &Entry, today: u64) -> bool {
 }
 
 impl Store {
-    /// The files shared now, most recently changed first (at most [`MAX_TEAM`]).
-    pub(super) fn team(&self, open: &dyn Fn(&str) -> Option<OpenFile>) -> AdminReply {
+    /// The files shared now as `viewer` sees them, most recently changed first (at most
+    /// [`MAX_TEAM`]).
+    pub(super) fn team(&self, viewer: Viewer, open: &dyn Fn(&str) -> Option<OpenFile>) -> AdminReply {
         let Some(access) = self.cfg.hosting.team else { return AdminReply::Failed { reason: NO_TEAM.into() } };
-        self.team_with(access, open)
+        self.team_with(access, viewer, open)
     }
 
-    /// [`team`](Self::team) for someone who opens its files with `access` (a team member).
-    pub(super) fn team_with(&self, access: Access, open: &dyn Fn(&str) -> Option<OpenFile>) -> AdminReply {
+    /// [`team`](Self::team) for someone who opens its files with `access` (a team member). The
+    /// files private to someone else are left out; when that can't be told, only the server key
+    /// gets a list.
+    pub(super) fn team_with(&self, access: Access, viewer: Viewer, open: &dyn Fn(&str) -> Option<OpenFile>) -> AdminReply {
         if self.cfg.hosting.team.is_none() {
             return AdminReply::Failed { reason: NO_TEAM.into() };
         }
+        if viewer != Viewer::Operator
+            && let Err(reason) = self.team_files()
+        {
+            return AdminReply::Failed { reason };
+        }
         let today = self.today();
-        let mut files: Vec<TeamFile> =
-            self.files.iter().filter(|(_, e)| shared(e, today)).map(|(id, e)| TeamFile { file: self.info(id, e, open(id)), access }).collect();
+        let seen = |id: &str| self.hidden(id, viewer).is_ok_and(|hidden| !hidden);
+        let mut files: Vec<TeamFile> = self
+            .files
+            .iter()
+            .filter(|(id, e)| shared(e, today) && seen(id))
+            .map(|(id, e)| TeamFile { file: self.info(id, e, open(id)), access })
+            .collect();
         files.sort_by(|a, b| b.file.updated.cmp(&a.file.updated).then_with(|| a.file.name.cmp(&b.file.name)));
         files.truncate(MAX_TEAM);
         AdminReply::Team { web: self.cfg.hosting.web.clone(), files }
@@ -61,6 +80,11 @@ impl Store {
             return Err(MEMBERS_ONLY.into());
         }
         let access = self.cfg.hosting.team.ok_or(NO_TEAM)?;
+        // A private file is on nobody's list without a member's key (nor is any while that can't
+        // be told).
+        if self.hidden(file, Viewer::Anyone).unwrap_or(true) {
+            return Err(NOT_SHARED.into());
+        }
         let max = self.cfg.max_links;
         let path = self.dir(file).join(LINKS);
         let today = self.today();
@@ -136,8 +160,8 @@ impl Store {
 
 /// Whether link `at` of `entry` lets people in, on a server whose team list gives `team` (`None`
 /// too when the list is for the team's members): a team link only while the list is on with its
-/// access and the file is shared at `today`; any other link always (its own expiry is checked
-/// apart).
-pub(super) fn team_admits(team: Option<Access>, entry: &Entry, at: usize, today: u64) -> bool {
-    entry.links.get(at).is_some_and(|l| l.team.is_none() || (team == Some(l.access) && shared(entry, today)))
+/// access and the file is shared at `today` and not `hidden` (private, or whether it is can't be
+/// told); any other link always (its own expiry is checked apart).
+pub(super) fn team_admits(team: Option<Access>, entry: &Entry, at: usize, today: u64, hidden: bool) -> bool {
+    entry.links.get(at).is_some_and(|l| l.team.is_none() || (team == Some(l.access) && shared(entry, today) && !hidden))
 }

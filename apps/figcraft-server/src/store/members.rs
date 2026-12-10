@@ -23,6 +23,7 @@
 
 use figcraft_collab::message::{InviteInfo, MAX_DEVICES, MAX_INVITES, MAX_MEMBERS, MemberInfo, Membership, Signal, TeamInfo};
 
+use super::privacy::{NO_PRIVACY, Viewer, about_privacy};
 use super::projects::{NO_PROJECTS, about_projects};
 use super::team::shared;
 use super::{
@@ -414,9 +415,12 @@ impl Store {
         open: &dyn Fn(&str) -> Option<OpenFile>,
         online: &dyn Fn(&str) -> bool,
     ) -> Handled {
-        // Projects are the members': a server without them has none.
+        // Projects, private and archived files are the members': a server without them has none.
         if about_projects(&req) && !self.cfg.hosting.members {
             return refused(NO_PROJECTS);
+        }
+        if about_privacy(&req) && !self.cfg.hosting.members {
+            return refused(NO_PRIVACY);
         }
         let roster = match self.roster() {
             Ok(r) => r,
@@ -436,9 +440,16 @@ impl Store {
             return refused(BUSY_ADMIN);
         }
         let done = |r: Result<(), String>| r.map_or_else(|reason| refused(&reason), |()| AdminReply::Done.into());
+        let viewer = Viewer::of(member.as_deref());
+        // Another member's private file is answered as one that isn't the team's.
+        let unseen = match &req {
+            Admin::Rename { file, .. } | Admin::Remove { file } => self.sees(file, viewer).err(),
+            _ => None,
+        };
         match req {
             req if about_projects(&req) => self.project_request(member.as_deref(), access, admin, req, open),
-            Admin::Team => self.team_with(access, open).into(),
+            req if about_privacy(&req) => self.privacy_request(member.as_deref(), access, admin, req),
+            Admin::Team => self.team_with(access, viewer, open).into(),
             Admin::Members => AdminReply::Members(self.members(online)).into(),
             Admin::Invite { .. } | Admin::Invites | Admin::RevokeInvite { .. } | Admin::SetMember { .. } if !admin => refused(ADMINS_ONLY),
             Admin::Invite { access, admin, label, max_uses, expires } => {
@@ -466,7 +477,7 @@ impl Store {
                 Some(id) => self.publish_member(id, &name, &snapshot).map_or_else(|reason| refused(&reason), |f| AdminReply::Files(vec![f]).into()),
                 None => refused(NEEDS_KEY),
             },
-            Admin::Rename { file, .. } | Admin::Remove { file } if !self.team_file(&file) => refused(NOT_TEAM_FILE),
+            Admin::Rename { .. } | Admin::Remove { .. } if unseen.is_some() => refused(unseen.as_deref().unwrap_or(NOT_TEAM_FILE)),
             Admin::Rename { file, name } => done(self.rename(&file, &name)),
             Admin::Remove { .. } if !admin => refused(ADMINS_ONLY),
             Admin::Remove { file } => {
@@ -475,6 +486,11 @@ impl Store {
             }
             _ => refused(NEEDS_KEY),
         }
+    }
+
+    /// Whether member `id` is in the team.
+    pub(super) fn has_member(&self, id: &str) -> Result<(), String> {
+        self.roster()?.at(id).map(|_| ())
     }
 
     /// `file` is on the team list now.
@@ -631,8 +647,8 @@ impl Store {
     /// Take member `id` out of the team: their keys stop working, their open connections (on every
     /// device) end, told `why`, and the invitations they made stop working. The links to more
     /// devices of theirs stop working too: they leave the list at once, and are kept until the
-    /// next invitation so that whoever follows one is told why. The last admin stays, unless the
-    /// `operator` says otherwise.
+    /// next invitation so that whoever follows one is told why. The files private to them are the
+    /// team's again, archived. The last admin stays, unless the `operator` says otherwise.
     fn remove_member(&mut self, id: &str, why: &str, operator: bool) -> Handled {
         let next = self.roster().and_then(|r| {
             let at = r.at(id)?;
@@ -648,6 +664,8 @@ impl Store {
             Err(reason) => refused(&reason),
             Ok(()) => {
                 log::info!("event=member_removed member={id}");
+                // Nothing of the team's is lost: their private files are the team's again, archived.
+                self.release_private(id);
                 Handled { ended: vec![(id.to_string(), why.into())], ..Handled::from(AdminReply::Done) }
             }
         }
