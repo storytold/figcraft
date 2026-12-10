@@ -134,12 +134,22 @@ impl WebSound {
 
     pub fn stop(&mut self) {
         let Some((source, gain)) = self.playing.take() else { return };
-        // Faded out, then stopped a moment later.
-        let at = self.ctx.borrow().as_ref().map_or(0.0, AudioContext::current_time);
-        let _ = gain.gain().set_target_at_time(0.0, at, RAMP);
         let node: &AudioScheduledSourceNode = &source;
-        if node.stop_with_when(at + RAMP * 8.0).is_err() {
+        let ctx = self.ctx.borrow();
+        if let Some(ctx) = ctx.as_ref().filter(|c| c.state() == AudioContextState::Running) {
+            // Heard now: faded out, then stopped a moment later.
+            let at = ctx.current_time();
+            let _ = gain.gain().set_target_at_time(0.0, at, RAMP);
+            if node.stop_with_when(at + RAMP * 8.0).is_err() {
+                let _ = node.stop();
+            }
+        } else {
+            // Still held by the browser: its clock stands still, so a fade would only play out
+            // once the next interaction lets the audio through. Gone at once instead.
+            gain.gain().set_value(0.0);
             let _ = node.stop();
+            let _ = source.disconnect();
+            let _ = gain.disconnect();
         }
     }
 }
