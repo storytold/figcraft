@@ -111,7 +111,7 @@ pub struct Opened {
     /// account it is kept under.
     pub kept: Vec<(String, String)>,
     /// The records of teams whose key the keychain couldn't give back this run, as the preferences
-    /// have them: every save writes them back unchanged.
+    /// have them: saves leave them in the file as they are.
     pub away: Vec<Value>,
     /// How many keys moved from the preferences into the keychain: the preferences are written
     /// again at once, without them.
@@ -292,14 +292,6 @@ pub fn mark(prefs: &mut Prefs, opened: &Opened) {
             t.kept = KeyKept::Keychain(handle.clone());
         }
     }
-}
-
-/// The records in `away` ([`Opened::away`]) for servers `prefs` doesn't write a team for itself.
-pub fn still_away<'a>(away: &'a [Value], prefs: &'a Prefs) -> impl Iterator<Item = &'a Value> {
-    away.iter().filter(|r| {
-        let server = r.get("server").and_then(Value::as_str).unwrap_or_default();
-        !prefs.teams.iter().any(|t| t.kept != KeyKept::ThisRun && same_server(&t.server, server))
-    })
 }
 
 impl<S: TokenStore + Clone + Send> KeyStore for TeamKeys<S> {

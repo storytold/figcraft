@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use craft_suite_account::TokenStore;
 use figcraft_engine::members::KeyStore;
+use figcraft_engine::online::same_server;
 use figcraft_engine::{Prefs, Session};
 use figcraft_ui_egui::{DialogFuture, FigApp, Services};
 use serde_json::{Value, json};
@@ -40,10 +41,11 @@ pub struct Desktop {
     no_cursor_theme: bool,
     /// Why the last save didn't keep the preferences ([`Services::prefs_not_saved`]).
     prefs_not_saved: Option<String>,
-    /// The records of teams whose key the keychain couldn't give back at start, as the preferences
-    /// had them: every save keeps them ([`crate::team_keys::Opened::away`]), until one saved with a
-    /// team of this run's on the same server in its place drops it.
-    teams_away: Vec<Value>,
+    /// The team records this process last read from the preferences file or wrote to it: a save
+    /// writes only what changed since, team by team ([`merged_teams`]). Those whose key the keychain
+    /// couldn't give back at start ([`crate::team_keys::Opened::away`]) aren't among them, so they
+    /// stay in the file as they are.
+    teams_last: Vec<Value>,
     /// The keychain the window's session keeps and forgets team keys with, until it is handed over
     /// ([`Desktop::take_team_keys`]).
     team_keys: Option<Box<dyn KeyStore>>,
@@ -139,6 +141,7 @@ impl Desktop {
         keys: crate::team_keys::TeamKeys<S>,
     ) -> Self {
         let mut state = dir.as_deref().map_or_else(|| json!({}), read_state);
+        let read = records(state.pointer("/prefs/teams"));
         let opened = state.pointer_mut("/prefs/teams").map(|teams| keys.open(teams, chrono::Utc::now().timestamp())).unwrap_or_default();
         let prefs = state.get("prefs").and_then(|p| serde_json::from_value::<Prefs>(p.clone()).ok()).map(|mut p| {
             // Recent files lived next to the preferences before they moved into them.
@@ -151,11 +154,15 @@ impl Desktop {
             crate::team_keys::mark(&mut p, &opened);
             p
         });
+        // What this run read, but for those set aside: dropped ones go at the first save.
+        let mut teams_last: Vec<Value> = read.into_iter().filter(|r| !opened.away.contains(r)).collect();
         if opened.moved > 0
             && let (Some(dir), Some(prefs)) = (dir.as_deref(), prefs.as_ref())
-            && let Err(why) = write_prefs_keeping(dir, prefs, &opened.away)
         {
-            log::warn!("team keys: moved into the keychain, but the preferences hold them until they are saved: {why}");
+            match write_prefs_keeping(dir, prefs, &teams_last) {
+                Ok(written) => teams_last = written,
+                Err(why) => log::warn!("team keys: moved into the keychain, but the preferences hold them until they are saved: {why}"),
+            }
         }
         let loaded = dir.as_deref().map(crate::projects_store::read).unwrap_or_default();
         let reduce_motion = Arc::new(AtomicBool::new(false));
@@ -178,7 +185,7 @@ impl Desktop {
             last_folder: Arc::default(),
             no_cursor_theme: false,
             prefs_not_saved: None,
-            teams_away: opened.away,
+            teams_last,
             team_keys: Some(Box::new(keys)),
             team_notice: opened.notice,
             sound: Default::default(),
@@ -612,10 +619,10 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     drop(std::mem::take(&mut app.session.live));
 }
 
-/// [`write_prefs_keeping`] with no teams set aside (tests).
+/// [`write_prefs_keeping`] from a process that read no teams (tests).
 #[cfg(test)]
 pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
-    write_prefs_keeping(dir, prefs, &[])
+    write_prefs_keeping(dir, prefs, &[]).map(drop)
 }
 
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
@@ -628,9 +635,10 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
 /// several app processes at once take turns and none writes over a change it didn't read. A save
 /// that can't take the lock writes nothing. Either failure is logged and returned.
 ///
-/// `away` are the records of teams whose key the keychain couldn't give back this run, written back
-/// as they were (unless `prefs` writes a team on that server again).
-fn write_prefs_keeping(dir: &Path, prefs: &Prefs, away: &[Value]) -> Result<(), String> {
+/// The teams go into the file's list team by team ([`merged_teams`]), against `last`, the records
+/// this process last read or wrote: what it returns, the records `prefs` writes, is `last` for the
+/// next save.
+fn write_prefs_keeping(dir: &Path, prefs: &Prefs, last: &[Value]) -> Result<Vec<Value>, String> {
     let lock = lock_state(dir).map_err(|e| {
         let why = format!("couldn't lock them in {} for saving: {e}", dir.display());
         log::warn!("preferences: {why}");
@@ -640,13 +648,8 @@ fn write_prefs_keeping(dir: &Path, prefs: &Prefs, away: &[Value]) -> Result<(), 
     let on_disk = read_state(dir);
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
-    let away: Vec<Value> = crate::team_keys::still_away(away, prefs).cloned().collect();
-    if !away.is_empty() {
-        match kept.get_mut("teams").and_then(Value::as_array_mut) {
-            Some(teams) => teams.extend(away),
-            None => kept["teams"] = Value::Array(away),
-        }
-    }
+    let mine = records(kept.get("teams"));
+    kept["teams"] = Value::Array(merged_teams(records(on_disk.pointer("/prefs/teams")), last, &mine));
     // The installation's plugin rater id, once kept, stays: a window that read the preferences
     // before it was made (or made its own meanwhile) never replaces or drops it ([`keep_rater`]).
     if let Some(id) = kept_rater(&on_disk) {
@@ -667,11 +670,33 @@ fn write_prefs_keeping(dir: &Path, prefs: &Prefs, away: &[Value]) -> Result<(), 
         .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
         .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
     drop(lock);
-    written.map_err(|e| {
+    written.map(|()| mine).map_err(|e| {
         let why = format!("couldn't write them in {}: {e}", dir.display());
         log::warn!("preferences: {why}");
         why
     })
+}
+
+/// The records of a list of teams (none for anything else).
+fn records(list: Option<&Value>) -> Vec<Value> {
+    list.and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+/// The teams the file keeps once this process's changes go into `on_disk`, what it holds now
+/// (another app process may have changed it): a team joined or changed here since `last` takes the
+/// place of the one on its server, one left here goes, and the rest stay as the file has them.
+fn merged_teams(mut on_disk: Vec<Value>, last: &[Value], mine: &[Value]) -> Vec<Value> {
+    let server = |r: &Value| r.get("server").and_then(Value::as_str).unwrap_or_default().to_string();
+    for gone in last.iter().filter(|l| !mine.iter().any(|m| same_server(&server(m), &server(l)))) {
+        on_disk.retain(|d| !same_server(&server(d), &server(gone)));
+    }
+    for team in mine.iter().filter(|m| !last.contains(m)) {
+        match on_disk.iter_mut().find(|d| same_server(&server(d), &server(team))) {
+            Some(d) => d.clone_from(team),
+            None => on_disk.push(team.clone()),
+        }
+    }
+    on_disk
 }
 
 /// The plugin rater id kept in the preferences file `on_disk`, if a valid one is.
@@ -978,13 +1003,13 @@ impl Services for Desktop {
     }
     fn save_prefs(&mut self, prefs: &Prefs) {
         if let Some(dir) = &self.dir {
-            let saved = write_prefs_keeping(dir, prefs, &self.teams_away);
-            // A team set aside at start that a team joined since took the place of is gone once
-            // that one is saved: leaving the new one later doesn't bring the old one back.
-            if saved.is_ok() {
-                self.teams_away = crate::team_keys::still_away(&self.teams_away, prefs).cloned().collect();
+            match write_prefs_keeping(dir, prefs, &self.teams_last) {
+                Ok(written) => {
+                    self.teams_last = written;
+                    self.prefs_not_saved = None;
+                }
+                Err(why) => self.prefs_not_saved = Some(why),
             }
-            self.prefs_not_saved = saved.err();
         }
     }
     fn prefs_not_saved(&mut self) -> Option<String> {

@@ -414,6 +414,32 @@ fn a_team_set_aside_and_replaced_since_doesnt_come_back_when_the_new_one_is_left
     assert!(start(&folders, &keychain, &server).s.prefs.teams.is_empty(), "Ada's team doesn't come back");
 }
 
+/// Two app processes on the same preferences: each save writes only its own changes, team by team,
+/// so neither loses a team the other joined, and a team one of them left stays gone.
+#[test]
+fn two_app_processes_keep_each_others_teams_and_leaving_stays_left() {
+    let folders = Folders::new("two-processes");
+    let (keychain, server) = (Memory::new(), Arc::<Mutex<Server>>::default());
+    let mut a = start(&folders, &keychain, &server);
+    let mut b = start(&folders, &keychain, &server);
+    a.join(SERVER, "Ada");
+    b.join(OTHER, "Bo");
+    let servers = || folders.teams_on_disk().iter().map(|t| t["server"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+    assert_eq!(servers().len(), 2, "b's save kept a's team: {:?}", servers());
+
+    // Saving something else from a, which never heard of b's team, keeps it.
+    a.s.prefs.theme = "light".into();
+    a.svc.save_prefs(&a.s.prefs);
+    assert!(servers().contains(&OTHER.to_string()), "{:?}", servers());
+
+    // b leaves its team: a's next save doesn't bring it back, and a's team stays.
+    b.ok("team.leave", json!({"team": OTHER}));
+    a.svc.save_prefs(&a.s.prefs);
+    assert_eq!(servers(), [SERVER.to_string()]);
+    let again = start(&folders, &keychain, &server);
+    assert_eq!(again.s.prefs.teams.iter().map(|t| t.server.as_str()).collect::<Vec<_>>(), [SERVER]);
+}
+
 /// The address forms a team server's account takes: only `https` and this computer's own `http`
 /// are ones the suite keeps keys for.
 #[test]
