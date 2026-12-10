@@ -63,6 +63,11 @@ pub(crate) fn added(
     in_session: bool,
     start: Option<NodeId>,
 ) -> Result<Option<Rekeyed>, String> {
+    wanted(base, head, main, client, in_session).rename(head, main, client, start)
+}
+
+/// What [`added`] renames.
+fn wanted(base: &Document, head: &Document, main: &Document, client: u32, in_session: bool) -> Wanted {
     // Every number main may have handed out in the space lies below `handed`; a branch made in the
     // session makes its own from the window above it, so anything under that came from elsewhere.
     let next = main.next_id().0;
@@ -74,7 +79,7 @@ pub(crate) fn added(
     let vars = head.variables.variables.iter().filter(|v| base.variables.get_by_id(&v.id).is_none());
     let colls = head.variables.collections.iter().filter(|c| base.variables.collection_by_id(&c.id).is_none());
     let has_comment = |d: &Document, id: u64| d.comments.iter().any(|c| c.id == id);
-    let want = Wanted {
+    Wanted {
         nodes: head.ids().filter(|n| !base.contains(*n) && renamed(n.0, main.contains(*n))).collect(),
         styles: styles.filter(|st| numbered(&st.id, STYLE_ID_PREFIX, main.style(&st.id).is_some())).map(|st| st.id.clone()).collect(),
         variables: vars.filter(|v| numbered(&v.id, VARIABLE_ID_PREFIX, main.variables.get_by_id(&v.id).is_some())).map(|v| v.id.clone()).collect(),
@@ -83,56 +88,58 @@ pub(crate) fn added(
             .map(|c| c.id.clone())
             .collect(),
         comments: head.comments.iter().map(|c| c.id).filter(|id| !has_comment(base, *id) && renamed(*id, has_comment(main, *id))).collect(),
-    };
-    want.rename(head, main, client, start)
+    }
 }
 
-/// The saved `versions` of a branch of `base`, as it is updated from `main` and moves into client
-/// space `client`: what each version adds renamed as [`added`] renames it (from `start` up), and
-/// each version making its ids in `client`. A version saved before the update and restored after it
-/// then brings back what it added as additions of its own, never under an id the new base (`main`)
-/// gives another layer, style, variable or comment. Also the highest id given (`None`: none).
-/// Versions that can't be read stay as they are.
+/// The saved `versions` of a branch of `base` made outside the session (`head` as it was), as it
+/// is first updated from `main` in the session and moves into client space `client`. Each version
+/// is updated from `main` too, as the branch is (its own content kept where the two conflict),
+/// and what it adds is renamed as [`added`] renames `head` from `start` up: under the same new id
+/// wherever the head has it too, so a layer keeps one id (and its comments) across the branch and
+/// its history, and above those where only versions have it. A version saved before the update
+/// and restored after it then holds what main has and what the branch added, side by side.
+/// Restored, a version makes its ids above `above` and above every id given. Also the highest id
+/// given (`None`: none). Versions that can't be read stay as they are.
 pub(crate) fn versions(
     base: &Document,
+    head: &Document,
     main: &Document,
     client: u32,
-    in_session: bool,
+    start: Option<NodeId>,
+    above: NodeId,
     versions: &[figcraft_format::Version],
-    start: NodeId,
 ) -> Result<(Vec<figcraft_format::Version>, Option<NodeId>), String> {
-    let mut last: Option<NodeId> = None;
-    let mut docs = Vec::with_capacity(versions.len());
-    for v in versions {
-        let Ok(doc) = v.document() else {
-            docs.push(None);
-            continue;
-        };
-        let from = last.map_or(Some(start), |l| l.0.checked_add(1).map(NodeId));
-        let renamed = added(base, &doc, main, client, in_session, from)?;
-        if let Some(r) = &renamed {
-            last = Some(r.last);
-        }
-        let moves = renamed.is_some() || doc.client_id() != client;
-        docs.push(moves.then(|| renamed.map_or_else(|| (*doc).clone(), |r| r.doc)));
+    let docs: Vec<Option<Arc<Document>>> = versions.iter().map(|v| v.document().ok()).collect();
+    let mut ids = Ids::new(main, client, start);
+    // The head first, as [`added`] numbers it.
+    ids.give(&wanted(base, head, main, client, false))?;
+    for doc in docs.iter().flatten() {
+        ids.give(&wanted(base, doc, main, client, false))?;
     }
-    // Restored, a version makes ids above everything given here.
-    let top = last.unwrap_or(NodeId(start.0.saturating_sub(1)));
+    let top = ids.last().map_or(NodeId(above.0.saturating_sub(1)), |l| l.max(NodeId(above.0.saturating_sub(1))));
+    let keep = |_: &figcraft_collab::merge::Key| Some(figcraft_collab::merge::Side::Branch);
     let out = versions
         .iter()
         .zip(docs)
-        .map(|(v, doc)| match doc {
-            Some(mut doc) => {
-                doc.set_client_id(client);
-                doc.reserve_ids(top);
-                let mut out = figcraft_format::Version::new(v.id.clone(), &v.name, &v.description, v.time, Arc::new(doc));
-                out.auto = v.auto;
-                out
+        .map(|(v, doc)| {
+            let Some(doc) = doc else { return v.clone() };
+            let mut doc = ids.applied(&doc);
+            if let Ok((mut updated, touched)) =
+                figcraft_collab::merge::plan(base, &doc, main).and_then(|p| p.merge(&doc, figcraft_collab::merge::Side::Main, &keep))
+            {
+                updated.mark_dirty(touched);
+                crate::normalize(&mut updated, &doc);
+                updated.take_dirty();
+                doc = updated;
             }
-            None => v.clone(),
+            doc.set_client_id(client);
+            doc.reserve_ids(top);
+            let mut out = figcraft_format::Version::new(v.id.clone(), &v.name, &v.description, v.time, Arc::new(doc));
+            out.auto = v.auto;
+            out
         })
         .collect();
-    Ok((out, last))
+    Ok((out, ids.last()))
 }
 
 /// `merged` (the main file `main` with a branch made outside the session merged into it) with
@@ -155,55 +162,104 @@ struct Wanted {
 }
 
 impl Wanted {
-    fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.styles.is_empty() && self.variables.is_empty() && self.collections.is_empty() && self.comments.is_empty()
-    }
-
     /// `doc` with everything wanted under new numbers in client space `client`, from `start` up
     /// and above every number `main` uses there.
     fn rename(self, doc: &Document, main: &Document, client: u32, start: Option<NodeId>) -> Result<Option<Rekeyed>, String> {
-        if self.is_empty() {
-            return Ok(None);
+        let mut ids = Ids::new(main, client, start);
+        ids.give(&self)?;
+        Ok(ids.last().map(|last| Rekeyed { doc: ids.applied(doc), last }))
+    }
+}
+
+/// New ids handed out in one client space, and what each replaces.
+struct Ids {
+    client: u32,
+    /// The next number to give (`None`: the space has no room).
+    next: Option<u64>,
+    last: Option<u64>,
+    nodes: BTreeMap<NodeId, NodeId>,
+    styles: BTreeMap<String, String>,
+    variables: BTreeMap<String, String>,
+    collections: BTreeMap<String, String>,
+    comments: BTreeMap<u64, u64>,
+}
+
+impl Ids {
+    /// Giving numbers in `client` from `start` up, above every number `main` uses there (what an
+    /// earlier merge brought in).
+    fn new(main: &Document, client: u32, start: Option<NodeId>) -> Self {
+        let next = start.map(|s| highest_in(main, client).map_or(s.0, |h| s.0.max(h.saturating_add(1))));
+        Self {
+            client,
+            next,
+            last: None,
+            nodes: BTreeMap::new(),
+            styles: BTreeMap::new(),
+            variables: BTreeMap::new(),
+            collections: BTreeMap::new(),
+            comments: BTreeMap::new(),
         }
-        let start = start.ok_or(FULL)?;
-        // Above what main already has in the space too: what an earlier merge brought in.
-        let mut next = highest_in(main, client).map_or(start.0, |h| start.0.max(h.saturating_add(1)));
-        let mut last = next;
-        let mut fresh = || -> Result<u64, String> {
-            let n = next;
-            if space_of(n) != client {
-                return Err(FULL.into());
+    }
+
+    fn fresh(&mut self) -> Result<u64, String> {
+        let n = self.next.filter(|n| space_of(*n) == self.client).ok_or(FULL)?;
+        self.next = Some(n.checked_add(1).ok_or(FULL)?);
+        self.last = Some(n);
+        Ok(n)
+    }
+
+    /// A new id for everything in `want` that has none yet.
+    fn give(&mut self, want: &Wanted) -> Result<(), String> {
+        for n in &want.nodes {
+            if !self.nodes.contains_key(n) {
+                let m = NodeId(self.fresh()?);
+                self.nodes.insert(*n, m);
             }
-            next = n.checked_add(1).ok_or(FULL)?;
-            last = n;
-            Ok(n)
-        };
-        let mut nodes = BTreeMap::new();
-        for n in &self.nodes {
-            nodes.insert(*n, NodeId(fresh()?));
         }
-        let mut entries = |list: &[String], prefix: &str| -> Result<BTreeMap<String, String>, String> {
-            list.iter().map(|id| Ok((id.clone(), format!("{prefix}{}", fresh()?)))).collect()
-        };
-        let styles = entries(&self.styles, STYLE_ID_PREFIX)?;
-        let variables = entries(&self.variables, VARIABLE_ID_PREFIX)?;
-        let collections = entries(&self.collections, COLLECTION_ID_PREFIX)?;
-        let mut comments = BTreeMap::new();
-        for c in &self.comments {
-            comments.insert(*c, fresh()?);
+        for (list, prefix) in [(&want.styles, STYLE_ID_PREFIX), (&want.variables, VARIABLE_ID_PREFIX), (&want.collections, COLLECTION_ID_PREFIX)] {
+            for id in list {
+                if !self.entries(prefix).contains_key(id) {
+                    let m = format!("{prefix}{}", self.fresh()?);
+                    self.entries(prefix).insert(id.clone(), m);
+                }
+            }
         }
-        let mut out = if styles.is_empty() && variables.is_empty() && collections.is_empty() {
+        for c in &want.comments {
+            if !self.comments.contains_key(c) {
+                let m = self.fresh()?;
+                self.comments.insert(*c, m);
+            }
+        }
+        Ok(())
+    }
+
+    fn entries(&mut self, prefix: &str) -> &mut BTreeMap<String, String> {
+        match prefix {
+            STYLE_ID_PREFIX => &mut self.styles,
+            VARIABLE_ID_PREFIX => &mut self.variables,
+            _ => &mut self.collections,
+        }
+    }
+
+    /// The highest id given.
+    fn last(&self) -> Option<NodeId> {
+        self.last.map(NodeId)
+    }
+
+    /// `doc` with everything given renamed, and every reference to it.
+    fn applied(&self, doc: &Document) -> Document {
+        let mut out = if self.styles.is_empty() && self.variables.is_empty() && self.collections.is_empty() {
             doc.clone()
         } else {
-            Renames::from_maps(styles, variables, collections).applied(doc)
+            Renames::from_maps(self.styles.clone(), self.variables.clone(), self.collections.clone()).applied(doc)
         };
         for c in &mut out.comments {
-            if let Some(m) = comments.get(&c.id) {
+            if let Some(m) = self.comments.get(&c.id) {
                 c.id = *m;
             }
         }
-        rename_layers(&mut out, &nodes);
-        Ok(Some(Rekeyed { doc: out, last: NodeId(last) }))
+        rename_layers(&mut out, &self.nodes);
+        out
     }
 }
 

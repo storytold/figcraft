@@ -486,26 +486,29 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     // now on it makes its ids in your own space above the window, as a branch made here does, so
     // nothing it makes (or made outside the session, renamed above) can take an id main used.
     let adopted = own.filter(|_| from == Side::Main);
-    // Its saved versions follow, so one saved before this update and restored after it brings
-    // back what it added as additions, never as edits of what main has under the same ids.
     let mut versions = None;
     if let Some(client) = adopted {
+        let window = live_window(s, main_uid, client);
         doc.set_client_id(client);
         if doc.next_id().0 < main.next_id().0.saturating_add(WINDOW)
-            && let Some(start) = live_window(s, main_uid, client)
+            && let Some(start) = window
         {
             doc.reserve_ids(NodeId(start.0 - 1));
         }
-        let saved = match tab_of(s, main_uid, &id).and_then(|t| s.docs.get(t)) {
-            Some(t) => &t.versions,
-            None => s.docs.get(mi).and_then(|m| m.branches.get(bi)).map(|b| &b.versions).ok_or(EngineError::NoDocument)?,
-        };
-        let in_session = s.live_branch_in_session(main_uid, &id);
-        let (renamed, last) = super::branch_ids::versions(&base, &main, client, in_session, saved, doc.next_id()).map_err(no_ids)?;
-        if let Some(last) = last {
-            doc.reserve_ids(last);
+        // Coming from outside the session, its saved versions follow: updated from main as it is,
+        // with what they add under the ids the head gave it ([`super::branch_ids::versions`]).
+        if !s.live_branch_in_session(main_uid, &id) {
+            let saved = match tab_of(s, main_uid, &id).and_then(|t| s.docs.get(t)) {
+                Some(t) => &t.versions,
+                None => s.docs.get(mi).and_then(|m| m.branches.get(bi)).map(|b| &b.versions).ok_or(EngineError::NoDocument)?,
+            };
+            let (_, made, _) = documents(s, mi, bi).ok_or(EngineError::NoDocument)?;
+            let (renamed, last) = super::branch_ids::versions(&base, &made, &main, client, window, doc.next_id(), saved).map_err(no_ids)?;
+            if let Some(last) = last {
+                doc.reserve_ids(last);
+            }
+            versions = Some(renamed);
         }
-        versions = Some(renamed);
     }
     let doc = Arc::new(doc);
     let mut out = json!({"changes": plan.changes(from).len(), "conflicts": plan.conflicts.len()});
