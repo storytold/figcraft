@@ -96,6 +96,53 @@ fn animation_styles_are_refused_where_they_do_not_fit() {
     assert!(s.execute("motion.clip", &json!({"ids": [a.0], "style": "Shadow"})).is_err());
 }
 
+/// A library file at `path` publishing the animation style "Pop" with `duration` and `ease`;
+/// returns its id.
+fn pop_library(path: &str, duration: u32, ease: Ease) -> String {
+    let mut lib = Session::new();
+    let (a, ca) = animated(&mut lib, 0, "Scale");
+    tune(&mut lib, a, ca, duration, ease);
+    ex(&mut lib, "style.create", json!({"type": "animation", "name": "Pop", "from": a.0}));
+    let id = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    id
+}
+
+#[test]
+fn swapping_libraries_moves_clips_to_the_other_style_already_in_the_file() {
+    let dir = std::env::temp_dir().join(format!("figcraft-animstyle-swap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let from = pop_library(&path("a.figcraft"), 300, Ease::EaseIn);
+    let to = pop_library(&path("b.figcraft"), 900, Ease::Linear);
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path("a.figcraft")}));
+    ex(&mut s, "library.add", json!({"path": path("b.figcraft")}));
+    let (a, ca) = animated(&mut s, 0, "Opacity");
+    let (b, cb) = animated(&mut s, 100, "Opacity");
+    ex(&mut s, "library.applyStyle", json!({"library": from, "style": "Pop", "ids": [a.0], "clip": ca}));
+    // B's style is already in the file, so the swap imports nothing new.
+    let theirs = ex(&mut s, "library.applyStyle", json!({"library": to, "style": "Pop", "ids": [b.0], "clip": cb}))["style"].clone();
+    ex(&mut s, "library.swap", json!({"from": from, "to": to}));
+    let got = clip(&s, a);
+    assert_eq!(got.style.as_deref(), theirs.as_str(), "linked to B's style");
+    assert_eq!((got.duration_ms, got.easing), (900, Ease::Linear), "and showing its values");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redefining_an_animation_style_from_a_missing_clip_is_refused() {
+    let mut s = Session::new();
+    let (a, _) = animated(&mut s, 0, "Scale");
+    let still = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 10, "height": 10}))["id"]).unwrap();
+    ex(&mut s, "style.create", json!({"type": "animation", "name": "Pop", "from": a.0}));
+    let before = s.doc().unwrap().style("Pop").cloned();
+    for p in [json!({"style": "Pop", "from": a.0, "clip": 9}), json!({"style": "Pop", "from": still.0}), json!({"style": "Pop", "from": 999_999})] {
+        assert!(s.execute("style.update", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.doc().unwrap().style("Pop").cloned(), before, "the style stays as it was");
+}
+
 #[test]
 fn a_library_animation_style_comes_into_another_file_and_follows_updates() {
     let dir = std::env::temp_dir().join(format!("figcraft-animstyle-{}", std::process::id()));

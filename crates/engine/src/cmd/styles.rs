@@ -732,7 +732,12 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     } else if let Some(f) = from {
         let t = doc.styles.get(idx).map(|x| x.kind.type_name()).unwrap_or("paint");
         let clip = clip_param(cmd, p)?;
-        doc.node(f).and_then(|n| kind_from_node(t, n, clip))
+        let kind = doc.node(f).and_then(|n| kind_from_node(t, n, clip));
+        // An animation style named a clip to take: one that isn't there is an error, not a no-op.
+        if kind.is_none() && t == "animation" {
+            return Err(bad(cmd, format!("layer {} has no clip {}", f.0, clip.map_or_else(|| "to take".into(), |c| c.to_string()))));
+        }
+        kind
     } else {
         None
     };
