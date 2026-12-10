@@ -146,7 +146,8 @@ pub struct Permissions {
     /// API 11: team libraries on a `figcraft-server` the plugin may enable with `library.add`, each
     /// a share link of the library's file or a server's address alone (any library there). The
     /// engine reads what they name ([`Manifest::parse`] only checks their form); the user approves
-    /// them when the plugin is imported. Needs `write` access.
+    /// them when the plugin is imported. Enabling them needs `write` access; checking them for
+    /// updates doesn't.
     #[serde(default, rename = "teamLibraries", skip_serializing_if = "Vec::is_empty")]
     pub team_libraries: Vec<String>,
 }
@@ -531,7 +532,7 @@ impl Manifest {
         }
     }
 
-    /// `permissions.teamLibraries`: API 11, write access, a few links or server addresses (trimmed),
+    /// `permissions.teamLibraries`: API 11, a few links or server addresses (trimmed),
     /// each printable ASCII without spaces. What they name is the engine's to read.
     fn check_team_libraries(&mut self) -> Result<(), String> {
         let api = self.api;
@@ -541,9 +542,6 @@ impl Manifest {
         }
         if api < 11 {
             return Err("team libraries need plugin API 11 (`\"api\": 11`)".into());
-        }
-        if p.access != Access::Write {
-            return Err("enabling libraries edits the file: `permissions.teamLibraries` needs `\"access\": \"write\"`".into());
         }
         if p.team_libraries.len() > MAX_TEAM_LIBRARIES {
             return Err(format!("more than {MAX_TEAM_LIBRARIES} entries in `permissions.teamLibraries`"));

@@ -812,9 +812,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `library.check`: the user lets this file's team libraries (or one) be checked; they are asked now.
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
+    let links = check_targets(s.doc()?, p)?;
+    check_links(s, &links, false)
+}
+
+/// The share links `library.check {library?}` checks in `doc`: that enabled team library, or all of them.
+pub(crate) fn check_targets(doc: &Document, p: &Value) -> Result<Vec<String>> {
     let cmd = "library.check";
-    let doc = s.doc()?;
-    let links: Vec<String> = match string(p, "library") {
+    Ok(match string(p, "library") {
         Some(key) => {
             let l = find_link(doc, &key).ok_or_else(|| bad(cmd, format!("no enabled library `{key}` (library.list shows them)")))?;
             if !is_server_link(&l.path) {
@@ -823,16 +828,22 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             vec![l.path.clone()]
         }
         None => doc.libraries.enabled.iter().filter(|l| is_server_link(&l.path)).map(|l| l.path.clone()).collect(),
-    };
+    })
+}
+
+/// Lets team libraries `links` be checked from now on and asks their servers now (with `only`,
+/// those alone; else every library checked before too) → `{checking}`.
+pub(crate) fn check_links(s: &mut Session, links: &[String], only: bool) -> Result<Value> {
+    let cmd = "library.check";
     // Confined to automation roots, nothing is checked (#1095): say so, and don't remember the
     // libraries as yours either.
     if let (false, Some(why)) = (links.is_empty(), crate::file_access::network_refused()) {
         return Err(EngineError::Disabled(cmd.to_string(), why));
     }
-    for l in &links {
+    for l in links {
         s.allow_library(l);
     }
-    s.refresh_server_libraries();
+    s.refresh_libraries(only.then_some(links));
     Ok(json!({"checking": links.len()}))
 }
 

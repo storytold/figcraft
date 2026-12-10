@@ -1,8 +1,8 @@
 use super::swift::one_line;
 use super::{
-    CodeLang, Color, Ctx, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, drop_shadow, first_fill,
-    gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, paints_a_box, pattern_notes, radius, stroke_color,
-    text_paints, visible_fills,
+    CodeLang, Color, Ctx, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, crop_frame, drop_shadow,
+    first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, num6, paints_a_box, pattern_notes,
+    radius, stroke_color, text_paints, tile_scale, visible_fills,
 };
 use figcraft_doc::Document;
 
@@ -75,12 +75,23 @@ fn compose_paint(doc: &Document, n: &Node, i: usize, p: &Paint, shape: &str) -> 
         PaintKind::Image(img) => {
             let drawable = format!("R.drawable.image_{}", image_asset(doc, img).0);
             let alpha = if p.opacity < 1.0 { format!(", alpha = {}f", num(f64::from(p.opacity))) } else { String::new() };
-            return Some(match img.scale_mode {
-                ImageScaleMode::Tile => format!(
-                    ".background(ShaderBrush(ImageShader(ImageBitmap.imageResource({drawable}), TileMode.Repeated, TileMode.Repeated)), {shape}{alpha})"
+            let tiles = format!("ImageShader(ImageBitmap.imageResource({drawable}), TileMode.Repeated, TileMode.Repeated)");
+            return Some(match (img.scale_mode, tile_scale(img), crop_frame(img, n.width, n.height)) {
+                (ImageScaleMode::Tile, Some(s), _) => format!(
+                    ".background(ShaderBrush({tiles}.apply {{ setLocalMatrix(android.graphics.Matrix().apply {{ setScale({0}f, {0}f) }}) }}), {shape}{alpha})",
+                    num6(s)
+                ),
+                (ImageScaleMode::Tile, ..) => format!(".background(ShaderBrush({tiles}), {shape}{alpha})"),
+                // The cropped picture drawn at its own place and size; the shape clips it to the box.
+                (ImageScaleMode::Crop, _, Some([x, y, w, h])) => format!(
+                    ".clip({shape}).then(painterResource({drawable}).let {{ p -> Modifier.drawBehind {{ translate({}.dp.toPx(), {}.dp.toPx()) {{ with(p) {{ draw(Size({}.dp.toPx(), {}.dp.toPx()){alpha}) }} }} }} }})",
+                    num(x),
+                    num(y),
+                    num(w),
+                    num(h)
                 ),
                 // `paint` draws past the bounds when it crops, so the shape clips it.
-                mode => format!(
+                (mode, ..) => format!(
                     ".clip({shape}).paint(painterResource({drawable}), contentScale = ContentScale.{}{alpha})",
                     if mode == ImageScaleMode::Fit { "Fit" } else { "Crop" }
                 ),

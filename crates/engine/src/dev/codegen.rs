@@ -393,6 +393,20 @@ fn image_asset(doc: &Document, image: &ImagePaint) -> (String, &'static str) {
         .map_or_else(|_| ("image".to_string(), "png"), |h| (crate::asset_handoff::file_stem(&h.hash).to_string(), h.ext))
 }
 
+/// A tiled image's tile scale (image pixels to points) when it isn't the image's own size.
+fn tile_scale(image: &ImagePaint) -> Option<f64> {
+    (image.scale_mode == ImageScaleMode::Tile && image.scale.is_finite() && image.scale > 0.0 && image.scale != 1.0).then_some(image.scale)
+}
+
+/// Where a Crop-mode image lies in a `w` x `h` layer, as `[x, y, width, height]`: its stored crop
+/// rectangle, which the layer's box shows part of. `None` without one (the image then covers the
+/// box, as Fill does) or for one that turns or mirrors the image, which stays out like rotation.
+fn crop_frame(image: &ImagePaint, w: f64, h: f64) -> Option<[f64; 4]> {
+    let crop = image.crop.filter(|c| image.scale_mode == ImageScaleMode::Crop && c.iter().all(|v| v.is_finite()) && ImagePaint::is_upright(*c))?;
+    let (x0, y0, x1, y1) = ImagePaint::crop_rect(crop);
+    Some([x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h])
+}
+
 /// A `//` line at `pad` for each visible pattern fill: a pattern's cells are layers, which no native
 /// paint can repeat, so the code leaves it out and says so.
 fn pattern_notes(n: &Node, pad: &str) -> String {
@@ -1451,6 +1465,84 @@ mod tests {
         assert!(kt.contains("TileMode.Repeated") && kt.contains("alpha = 0.25f"), "{kt}");
         let dart = code_for(doc, tile, CodeLang::Flutter);
         assert!(dart.contains("repeat: ImageRepeat.repeat, opacity: 0.25"), "{dart}");
+    }
+
+    #[test]
+    fn native_tiled_image_fills_keep_their_tile_scale() {
+        use figcraft_color::{ImageScaleMode, PaintKind};
+        let mut s = Session::new();
+        let (tile, stem) = photo_under_overlay(&mut s, "frame", ImageScaleMode::Tile);
+        // 121 high, which the 2 x 1.5 tiles don't divide, so a tiling from the centre would be shifted.
+        let n = s.doc_mut().unwrap().get_mut(tile).unwrap();
+        n.height = 121.0;
+        if let PaintKind::Image(img) = &mut n.fills[1].kind {
+            img.scale = 0.5;
+        }
+        let doc = s.doc().unwrap();
+        // Tiles twice the 200 x 121 box at their own size, then shrinks the tiling into it.
+        let sw = code_for(doc, tile, CodeLang::SwiftUi);
+        let tiled = format!(
+            "Image(\"{stem}\").resizable(resizingMode: .tile).frame(width: 400, height: 242).scaleEffect(0.5, anchor: .topLeading).frame(width: 200, height: 121, alignment: .topLeading)"
+        );
+        assert!(sw.contains(&tiled), "{sw}");
+        let kt = code_for(doc, tile, CodeLang::Compose);
+        assert!(kt.contains("TileMode.Repeated).apply { setLocalMatrix(android.graphics.Matrix().apply { setScale(0.5f, 0.5f) }) })"), "{kt}");
+        let dart = code_for(doc, tile, CodeLang::Flutter);
+        assert!(dart.contains("fit: BoxFit.none, alignment: Alignment.topLeft, repeat: ImageRepeat.repeat, scale: 2)"), "{dart}");
+    }
+
+    #[test]
+    fn native_cropped_image_fills_show_the_cropped_part() {
+        use figcraft_color::{ImagePaint, ImageScaleMode, PaintKind};
+        let mut s = Session::new();
+        let (id, stem) = photo_under_overlay(&mut s, "frame", ImageScaleMode::Crop);
+        let set_crop = |s: &mut Session, crop| {
+            if let PaintKind::Image(img) = &mut s.doc_mut().unwrap().get_mut(id).unwrap().fills[1].kind {
+                img.crop = crop;
+            }
+        };
+        // Without a crop rectangle the image covers the box, as before.
+        let doc = s.doc().unwrap();
+        assert!(code_for(doc, id, CodeLang::SwiftUi).contains(".resizable().scaledToFill()"));
+        assert!(code_for(doc, id, CodeLang::Compose).contains("contentScale = ContentScale.Crop"));
+        assert!(code_for(doc, id, CodeLang::Flutter).contains("fit: BoxFit.cover)"));
+        // The 4 x 3 picture at 400 x 300, 100 left of and 60 above the 200 x 120 box.
+        set_crop(&mut s, Some(ImagePaint::crop_from_rect(-0.5, -0.5, 1.5, 2.0)));
+        let doc = s.doc().unwrap();
+        let sw = code_for(doc, id, CodeLang::SwiftUi);
+        let cropped = format!(
+            "Image(\"{stem}\").resizable().frame(width: 400, height: 300).offset(x: -100, y: -60).frame(width: 200, height: 120, alignment: .topLeading)"
+        );
+        assert!(sw.contains(&cropped) && sw.contains(".clipped()"), "{sw}");
+        let kt = code_for(doc, id, CodeLang::Compose);
+        let drawn = format!(
+            ".clip(RectangleShape).then(painterResource(R.drawable.image_{stem}).let {{ p -> Modifier.drawBehind {{ translate(-100.dp.toPx(), -60.dp.toPx()) {{ with(p) {{ draw(Size(400.dp.toPx(), 300.dp.toPx())) }} }} }} }})"
+        );
+        assert!(kt.contains(&drawn), "{kt}");
+        let dart = code_for(doc, id, CodeLang::Flutter);
+        let placed =
+            format!("image: DecorationImage(image: AssetImage(\"{stem}.png\"), fit: BoxFit.none, alignment: Alignment(0, -0.333333), scale: 0.01)");
+        assert!(dart.contains(&placed) && !dart.contains("crop left out"), "{dart}");
+        // A crop that stretches the picture is beyond a DecorationImage: Flutter says it covers instead.
+        set_crop(&mut s, Some(ImagePaint::crop_from_rect(0.0, 0.0, 1.0, 1.0)));
+        let dart = code_for(s.doc().unwrap(), id, CodeLang::Flutter);
+        assert!(dart.contains("// image crop left out") && dart.contains("fit: BoxFit.cover)"), "{dart}");
+        // A smaller picture inside the box, the rest of the box left empty: 100 x 75 at (50, 0).
+        set_crop(&mut s, Some(ImagePaint::crop_from_rect(0.25, 0.0, 0.75, 0.625)));
+        let dart = code_for(s.doc().unwrap(), id, CodeLang::Flutter);
+        assert!(dart.contains("fit: BoxFit.none, alignment: Alignment(0, -1), scale: 0.04)") && !dart.contains("crop left out"), "{dart}");
+        // Moved half out of the box, 100 x 75 at (150, 0): an alignment past 1 would paint it past
+        // the layer's edge, unclipped, so Flutter says it covers instead.
+        set_crop(&mut s, Some(ImagePaint::crop_from_rect(0.75, 0.0, 1.25, 0.625)));
+        let dart = code_for(s.doc().unwrap(), id, CodeLang::Flutter);
+        assert!(dart.contains("// image crop left out") && dart.contains("fit: BoxFit.cover)") && !dart.contains("Alignment(2"), "{dart}");
+        // As wide as the box but moved 50 right: every alignment puts it at the left edge, so Flutter
+        // says it covers instead.
+        set_crop(&mut s, Some(ImagePaint::crop_from_rect(0.25, 0.0, 1.25, 1.25)));
+        let doc = s.doc().unwrap();
+        let dart = code_for(doc, id, CodeLang::Flutter);
+        assert!(dart.contains("// image crop left out") && dart.contains("fit: BoxFit.cover)"), "{dart}");
+        assert!(code_for(doc, id, CodeLang::SwiftUi).contains(".frame(width: 200, height: 150).offset(x: 50, y: 0)"));
     }
 
     /// A text layer "Hi" with exactly `fills`.
