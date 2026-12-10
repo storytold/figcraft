@@ -479,7 +479,7 @@ fn enum_ident(prop: &str, used: &mut Vec<String>) -> String {
 }
 
 /// A parameter name: "Show icon" → `showIcon`, unique in `used`.
-fn ident(name: &str, used: &mut Vec<String>) -> String {
+pub(crate) fn ident(name: &str, used: &mut Vec<String>) -> String {
     let mut base = String::new();
     for (i, w) in words(name).into_iter().enumerate() {
         base.push_str(&if i == 0 { w.to_ascii_lowercase() } else { capitalized(w) });

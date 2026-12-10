@@ -1,0 +1,362 @@
+use figcraft_doc::{AutoLayout, TextData};
+
+use super::swift::{one_line, swift_weight};
+use super::{
+    Color, CrossAlign, Ctx, Document, LayoutMode, LineHeight, MainAlign, Node, NodeId, NodeKind, PADDING, PaintKind, Sizing, TextAlignH,
+    TextDecoration, drop_shadow, first_fill, image_asset, literal, named, num, paints_a_box, pattern_notes, radius, stroke_color, visible_fills,
+};
+use crate::component_codegen::{ident, type_name};
+
+// ------------------------------------------------------------------ UIKit
+
+/// Statements sit one level into the generated function.
+const PAD: &str = "    ";
+
+fn ui_color(c: Color) -> String {
+    format!("UIColor(red: {}, green: {}, blue: {}, alpha: {})", num(f64::from(c.r)), num(f64::from(c.g)), num(f64::from(c.b)), num(f64::from(c.a)))
+}
+
+/// Where a view goes in its parent: at a frame, or arranged by a stack (with a size constraint on
+/// each fixed axis).
+enum Place {
+    At(f64, f64),
+    Arranged { width: bool, height: bool },
+}
+
+/// UIKit for a layer and its subtree: a Swift function building the views, `UIStackView`s for
+/// auto layout and frames for everything else. Instances are built as the layers they show.
+pub(crate) fn uikit(doc: &Document, id: NodeId) -> String {
+    let ctx = Ctx::new(doc, id);
+    let mut used = Vec::new();
+    let mut body = String::new();
+    let name = doc.node(id).map_or_else(|| "View".into(), |n| type_name(&n.name));
+    let root = view(&ctx, id, 0, Place::At(0.0, 0.0), &mut used, &mut body).unwrap_or_else(|| "UIView()".into());
+    format!("import UIKit\n\nfunc make{name}() -> UIView {{\n{body}{PAD}return {root}\n}}\n")
+}
+
+/// Writes the statements building `id` and its children into `out` and returns the view's
+/// variable (`None` for a missing layer or one past the depth cap).
+fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, used: &mut Vec<String>, out: &mut String) -> Option<String> {
+    let doc = ctx.doc;
+    let n = doc.node(id)?;
+    if ctx.too_deep(depth) {
+        out.push_str(&format!("{PAD}// {} …\n", one_line(&n.name)));
+        return None;
+    }
+    let label = if n.name.chars().any(|c| c.is_ascii_alphanumeric()) { n.name.as_str() } else { n.kind.label() };
+    let v = ident(label, used);
+    let (w, h) = (bound(doc, n, &["width"], num(n.width)), bound(doc, n, &["height"], num(n.height)));
+    // Wrapping and grid layouts have no stack: their children keep the frames laid out for them.
+    let stack = n.layout.as_ref().filter(|l| l.mode != LayoutMode::Grid && !l.wrap);
+    let mut lines = match &n.kind {
+        NodeKind::Text(t) => {
+            out.push_str(&format!("{PAD}let {v} = UILabel()\n"));
+            label_lines(doc, n, t, &v, label, used, out)
+        }
+        k if k.is_frame_like() || matches!(k, NodeKind::Group | NodeKind::Rectangle | NodeKind::Ellipse { .. }) => match stack {
+            Some(l) => {
+                out.push_str(&format!("{PAD}let {v} = UIStackView()\n"));
+                stack_lines(doc, n, l, &v)
+            }
+            None => {
+                if n.layout.is_some() {
+                    out.push_str(&format!("{PAD}// grid or wrapping auto layout: the children keep the frames it gives them\n"));
+                }
+                out.push_str(&format!("{PAD}let {v} = UIView()\n"));
+                Vec::new()
+            }
+        },
+        _ => {
+            out.push_str(&format!("{PAD}// {}: export as an image asset\n", n.kind.label()));
+            out.push_str(&format!("{PAD}let {v} = UIImageView(image: UIImage(named: {}))\n", literal(&n.name, false)));
+            Vec::new()
+        }
+    };
+    match place {
+        Place::At(x, y) => lines.push(format!("{v}.frame = CGRect(x: {}, y: {}, width: {w}, height: {h})", num(x), num(y))),
+        Place::Arranged { width, height } => {
+            if width {
+                lines.push(format!("{v}.widthAnchor.constraint(equalToConstant: {w}).isActive = true"));
+            }
+            if height {
+                lines.push(format!("{v}.heightAnchor.constraint(equalToConstant: {h}).isActive = true"));
+            }
+        }
+    }
+    let kids = if n.kind.is_frame_like() || matches!(n.kind, NodeKind::Group) { ctx.kids(n) } else { Vec::new() };
+    lines.extend(look_lines(doc, n, &v, (&w, &h), !kids.is_empty(), out));
+    for line in lines {
+        out.push_str(&format!("{PAD}{line}\n"));
+    }
+    for c in kids {
+        let Some(cn) = doc.node(c) else { continue };
+        let [_, _, _, _, x, y] = cn.transform.as_coeffs();
+        // shortcut: a child filling the stack gets no constraint; add one to the stack's edges if needed.
+        let (place, add) = match stack {
+            Some(_) if !cn.child_layout.absolute => (
+                Place::Arranged { width: cn.child_layout.sizing_h == Sizing::Fixed, height: cn.child_layout.sizing_v == Sizing::Fixed },
+                "addArrangedSubview",
+            ),
+            _ => (Place::At(x, y), "addSubview"),
+        };
+        out.push('\n');
+        if let Some(child) = view(ctx, c, depth + 1, place, used, out) {
+            out.push_str(&format!("{PAD}{v}.{add}({child})\n"));
+        }
+    }
+    if depth == 0 {
+        out.push('\n');
+    }
+    Some(v)
+}
+
+/// A bound variable's iOS code syntax in place of the value.
+fn bound(doc: &Document, n: &Node, fields: &[&str], value: String) -> String {
+    named(doc, n, "iOS", fields, value)
+}
+
+/// A label's text, font, colour and alignment; letter spacing, line height and decoration make it
+/// an attributed string (its paragraph style is declared into `out` first).
+fn label_lines(doc: &Document, n: &Node, t: &TextData, v: &str, label: &str, used: &mut Vec<String>, out: &mut String) -> Vec<String> {
+    let mut lines = vec![format!("{v}.numberOfLines = 0")];
+    let text = bound(doc, n, &["characters"], literal(&t.characters, false));
+    let size = t.style.font_size;
+    let font = format!(
+        "UIFont(descriptor: UIFontDescriptor(fontAttributes: [.family: {}, .traits: [UIFontDescriptor.TraitKey.weight: UIFont.Weight{}]]), size: {})",
+        bound(doc, n, &["fontFamily"], literal(&t.style.font_family, false)),
+        swift_weight(t.style.weight()),
+        bound(doc, n, &["fontSize"], num(size))
+    );
+    let color = first_fill(n).map(|c| bound(doc, n, &["fill"], ui_color(c)));
+    let kern = t.style.letter_spacing.resolve(size);
+    let line_height = (t.style.line_height != LineHeight::Auto).then(|| t.style.line_height.resolve(size, 1.2));
+    let decoration = match t.style.decoration {
+        TextDecoration::None => None,
+        TextDecoration::Underline => Some(".underlineStyle"),
+        TextDecoration::Strikethrough => Some(".strikethroughStyle"),
+    };
+    if kern != 0.0 || line_height.is_some() || decoration.is_some() {
+        let mut attrs = vec![format!(".font: {font}")];
+        attrs.extend(color.map(|c| format!(".foregroundColor: {c}")));
+        if kern != 0.0 {
+            attrs.push(format!(".kern: {}", num(kern)));
+        }
+        if let Some(lh) = line_height {
+            let p = ident(&format!("{label} paragraph"), used);
+            out.push_str(&format!("{PAD}let {p} = NSMutableParagraphStyle()\n"));
+            out.push_str(&format!("{PAD}{p}.minimumLineHeight = {0}\n{PAD}{p}.maximumLineHeight = {0}\n", num(lh)));
+            attrs.push(format!(".paragraphStyle: {p}"));
+        }
+        attrs.extend(decoration.map(|d| format!("{d}: NSUnderlineStyle.single.rawValue")));
+        lines.push(format!("{v}.attributedText = NSAttributedString(string: {text}, attributes: [{}])", attrs.join(", ")));
+    } else {
+        lines.push(format!("{v}.text = {text}"));
+        lines.push(format!("{v}.font = {font}"));
+        lines.extend(color.map(|c| format!("{v}.textColor = {c}")));
+    }
+    let align = match t.align_h {
+        TextAlignH::Left => None,
+        TextAlignH::Center => Some(".center"),
+        TextAlignH::Right => Some(".right"),
+        TextAlignH::Justified => Some(".justified"),
+    };
+    lines.extend(align.map(|a| format!("{v}.textAlignment = {a}")));
+    lines
+}
+
+/// A stack's axis, spacing (the gap), alignment and layout margins (the padding).
+fn stack_lines(doc: &Document, n: &Node, l: &AutoLayout, v: &str) -> Vec<String> {
+    let vertical = l.mode == LayoutMode::Vertical;
+    let align = match (l.cross_align, vertical) {
+        (CrossAlign::Center, _) => ".center",
+        (CrossAlign::Max, true) => ".trailing",
+        (CrossAlign::Max, false) => ".bottom",
+        (CrossAlign::Baseline, false) => ".firstBaseline",
+        (_, true) => ".leading",
+        (_, false) => ".top",
+    };
+    let mut lines = vec![
+        format!("{v}.axis = {}", if vertical { ".vertical" } else { ".horizontal" }),
+        format!("{v}.spacing = {}", bound(doc, n, &["gap"], num(l.gap))),
+        format!("{v}.alignment = {align}"),
+    ];
+    // shortcut: centred and end-aligned main axes stay `.fill`; spacer views would place them.
+    if matches!(l.main_align, MainAlign::SpaceBetween | MainAlign::SpaceAround | MainAlign::SpaceEvenly) {
+        lines.push(format!("{v}.distribution = .equalSpacing"));
+    }
+    let [t, r, b, lft] = l.padding;
+    if [t, r, b, lft].iter().any(|p| *p > 0.0) {
+        let side = |at: usize, p: f64| bound(doc, n, &PADDING[at], num(p));
+        lines.push(format!("{v}.isLayoutMarginsRelativeArrangement = true"));
+        lines.push(format!(
+            "{v}.directionalLayoutMargins = NSDirectionalEdgeInsets(top: {}, leading: {}, bottom: {}, trailing: {})",
+            side(0, t),
+            side(3, lft),
+            side(2, b),
+            side(1, r)
+        ));
+    }
+    lines
+}
+
+/// A view's background, corners, clipping, border, shadow and opacity; notes on the fills UIKit
+/// can't set as one colour go into `out`.
+fn look_lines(doc: &Document, n: &Node, v: &str, (w, h): (&str, &str), has_kids: bool, out: &mut String) -> Vec<String> {
+    let mut lines = Vec::new();
+    if paints_a_box(n) {
+        out.push_str(&pattern_notes(n, PAD));
+        for (_, p) in visible_fills(n) {
+            match &p.kind {
+                PaintKind::Gradient(_) => out.push_str(&format!("{PAD}// gradient fill: its first colour here; a CAGradientLayer draws all of it\n")),
+                PaintKind::Image(img) => out.push_str(&format!(
+                    "{PAD}// image fill: UIImage(named: {}) in a UIImageView behind the content\n",
+                    literal(&image_asset(doc, img).0, false)
+                )),
+                _ => {}
+            }
+        }
+        lines.extend(first_fill(n).map(|c| format!("{v}.backgroundColor = {}", bound(doc, n, &["fill"], ui_color(c)))));
+    }
+    match &n.kind {
+        // A circle is rounded by half its size; any other ellipse is masked to its oval.
+        NodeKind::Ellipse { .. } if n.width == n.height => lines.push(format!("{v}.layer.cornerRadius = {}", num(n.width / 2.0))),
+        NodeKind::Ellipse { .. } => lines.push(format!(
+            "{v}.layer.mask = {{ let oval = CAShapeLayer(); oval.path = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: {w}, height: {h})).cgPath; return oval }}()"
+        )),
+        _ if radius(n) > 0.0 && paints_a_box(n) => lines.push(format!("{v}.layer.cornerRadius = {}", bound(doc, n, &["cornerRadius"], num(radius(n))))),
+        _ => {}
+    }
+    let shadow = drop_shadow(n);
+    if n.clip && has_kids {
+        lines.push(match shadow {
+            Some(_) => "// clipping would hide the shadow: clip a subview that holds the content instead".into(),
+            None => format!("{v}.clipsToBounds = true"),
+        });
+    }
+    if !matches!(n.kind, NodeKind::Vector { .. })
+        && let Some(c) = stroke_color(n)
+    {
+        lines.push(format!("{v}.layer.borderColor = {}.cgColor", bound(doc, n, &["stroke"], ui_color(c))));
+        lines.push(format!("{v}.layer.borderWidth = {}", bound(doc, n, &["strokeWeight"], num(n.stroke.weight))));
+    }
+    if let Some(s) = shadow {
+        lines.push(format!("{v}.layer.shadowColor = {}.cgColor", ui_color(s.color)));
+        lines.push(format!("{v}.layer.shadowOpacity = 1"));
+        lines.push(format!("{v}.layer.shadowRadius = {}", num(s.radius / 2.0)));
+        lines.push(format!("{v}.layer.shadowOffset = CGSize(width: {}, height: {})", num(s.offset.0), num(s.offset.1)));
+    }
+    if n.opacity < 1.0 {
+        lines.push(format!("{v}.alpha = {}", bound(doc, n, &["opacity"], num(f64::from(n.opacity)))));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Session;
+    use crate::codegen::{CodeLang, code_for};
+    use crate::params::id_of;
+    use serde_json::json;
+
+    fn make(s: &mut Session, cmd: &str, params: serde_json::Value) -> NodeId {
+        id_of(&s.execute(cmd, &params).unwrap()["id"]).unwrap()
+    }
+
+    /// A vertical auto layout card (gap 8, padding 16 12) with a title and a fixed-size box.
+    fn card(s: &mut Session) -> NodeId {
+        let f = make(s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 120, "name": "Card"}));
+        s.execute("node.set", &json!({"id": f, "props": {"fills": ["#FFFFFF"], "cornerRadius": 12}})).unwrap();
+        make(s, "text.create", json!({"text": "Say \"hi\"\nnow", "x": 0, "y": 0, "parent": f, "name": "Title"}));
+        make(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 30, "parent": f, "name": "Box"}));
+        s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+        let props = json!({"layout": "vertical", "gap": 8, "paddingTop": 16, "paddingBottom": 16, "paddingLeft": 12, "paddingRight": 12});
+        s.execute("node.set", &json!({"id": f, "props": props})).unwrap();
+        f
+    }
+
+    #[test]
+    fn auto_layout_frame_is_a_stack_with_its_gap_and_padding() {
+        let mut s = Session::new();
+        let f = card(&mut s);
+        let code = code_for(s.doc().unwrap(), f, CodeLang::UiKit);
+        for want in [
+            "func makeCard() -> UIView {",
+            "let card = UIStackView()",
+            "card.axis = .vertical",
+            "card.spacing = 8",
+            "card.isLayoutMarginsRelativeArrangement = true",
+            "card.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 16, leading: 12, bottom: 16, trailing: 12)",
+            "card.addArrangedSubview(title)",
+            "card.addArrangedSubview(box)",
+            "box.widthAnchor.constraint(equalToConstant: 40).isActive = true",
+            "card.layer.cornerRadius = 12",
+            "card.backgroundColor = UIColor(red: 1, green: 1, blue: 1, alpha: 1)",
+            "title.text = \"Say \\\"hi\\\"\\nnow\"",
+            "return card",
+        ] {
+            assert!(code.contains(want), "{want}:\n{code}");
+        }
+        assert!(code.find("let title").unwrap() < code.find("card.addArrangedSubview(title)").unwrap(), "{code}");
+    }
+
+    #[test]
+    fn free_children_keep_their_frames() {
+        let mut s = Session::new();
+        let f = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100, "name": "Free"}));
+        let e = make(&mut s, "shape.ellipse", json!({"x": 10, "y": 20, "width": 24, "height": 24, "parent": f, "name": "Dot"}));
+        s.execute("node.set", &json!({"id": e, "props": {"fills": ["#FF0000"]}})).unwrap();
+        let code = code_for(s.doc().unwrap(), f, CodeLang::UiKit);
+        assert!(code.contains("let free = UIView()"), "{code}");
+        assert!(!code.contains("UIStackView"), "{code}");
+        assert!(code.contains("dot.frame = CGRect(x: 10, y: 20, width: 24, height: 24)"), "{code}");
+        assert!(code.contains("dot.layer.cornerRadius = 12"), "a circle: {code}");
+        assert!(code.contains("free.addSubview(dot)"), "{code}");
+    }
+
+    #[test]
+    fn text_attributes_shadows_and_variables() {
+        let mut s = Session::new();
+        let f = card(&mut s);
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Tokens", "name": "space", "type": "number", "value": 8})).unwrap();
+        s.execute("variable.update", &json!({"variable": "space", "codeSyntax": {"iOS": "Spacing.sm"}})).unwrap();
+        s.execute("variable.bind", &json!({"ids": [f], "field": "gap", "variable": "space"})).unwrap();
+        let t = s.doc().unwrap().node(f).unwrap().children[0];
+        s.execute("node.set", &json!({"id": t, "props": {"letterSpacing": 2, "textDecoration": "underline"}})).unwrap();
+        s.execute("effect.add", &json!({"ids": [f], "type": "dropShadow"})).unwrap();
+        let code = code_for(s.doc().unwrap(), f, CodeLang::UiKit);
+        assert!(code.contains("card.spacing = Spacing.sm"), "{code}");
+        assert!(code.contains("title.attributedText = NSAttributedString(string: "), "{code}");
+        assert!(code.contains(".kern: 2") && code.contains(".underlineStyle: NSUnderlineStyle.single.rawValue"), "{code}");
+        assert!(code.contains("card.layer.shadowOffset = CGSize("), "{code}");
+        assert!(!code.contains("card.clipsToBounds"), "clipping would hide the shadow: {code}");
+    }
+
+    #[test]
+    fn uikit_is_offered_and_parses() {
+        assert!(CodeLang::ALL.contains(&CodeLang::UiKit));
+        assert_eq!(CodeLang::from_id("UIKit"), Some(CodeLang::UiKit));
+        let mut s = Session::new();
+        let f = card(&mut s);
+        // An oval, a line height and a shadow reach the rest of the statements.
+        make(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 40, "height": 20, "parent": f}));
+        let t = s.doc().unwrap().node(f).unwrap().children[0];
+        s.execute("node.set", &json!({"id": t, "props": {"lineHeight": 20}})).unwrap();
+        s.execute("effect.add", &json!({"ids": [f], "type": "dropShadow"})).unwrap();
+        let out = s.execute("inspect.code", &json!({"id": f, "language": "uikit"})).unwrap();
+        assert_eq!(out["language"], "uikit");
+        let code = out["code"].as_str().unwrap().to_string();
+        assert!(code.contains(".paragraphStyle: titleParagraph") && code.contains("CAShapeLayer()"), "{code}");
+        let path = std::env::temp_dir().join(format!("figcraft-uikit-{}.swift", std::process::id()));
+        std::fs::write(&path, &code).unwrap();
+        let run = std::process::Command::new("swiftc").arg("-parse").arg(&path).output();
+        let _ = std::fs::remove_file(&path);
+        match run {
+            // Without a Swift toolchain there is nothing to parse with; the checks above still hold.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("swiftc not found: the UIKit code was not parsed"),
+            Err(e) => panic!("{e}"),
+            Ok(o) => assert!(o.status.success(), "{}\n{code}", String::from_utf8_lossy(&o.stderr)),
+        }
+    }
+}

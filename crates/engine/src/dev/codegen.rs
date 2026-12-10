@@ -1,9 +1,9 @@
 //! Code for a layer, as shown by the Inspect panel and returned by `inspect.code`: CSS for the
-//! layer itself, HTML or React for its subtree, and SwiftUI, Jetpack Compose, ArkUI (HarmonyOS),
+//! layer itself, HTML or React for its subtree, and SwiftUI, UIKit, Jetpack Compose, ArkUI (HarmonyOS),
 //! Flutter (stacks for auto layout, absolute offsets otherwise) or Uno Platform C# Markup.
 //! Components become components whose properties are parameters and instances become calls passing their values (see
 //! [`crate::component_codegen`]); variables bound to a layer become CSS custom properties, and
-//! their iOS and Android code syntax in SwiftUI and Compose. The output is a starting point, not a
+//! their iOS and Android code syntax in SwiftUI, UIKit and Compose. The output is a starting point, not a
 //! pixel-exact translation.
 
 use figcraft_color::{Color, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind};
@@ -24,6 +24,7 @@ mod css;
 mod flutter;
 pub(crate) mod html;
 mod swift;
+mod uikit;
 mod uno;
 
 pub(crate) use arkui::arkui;
@@ -37,6 +38,7 @@ pub(crate) use flutter::{FLUTTER_IMPORT, Place, flutter, flutter_indent};
 use html::html;
 pub(crate) use html::{Markup, Names, class_name};
 pub(crate) use swift::swift;
+use uikit::uikit;
 pub(crate) use uno::{
     MAX_LITERAL, UnoAsset, UnoAssetSource, comment_name, cs_color, cs_ident, cs_literal, cs_param, cs_qualified, cs_unique, uno, uno_class, uno_slot,
     with_assets,
@@ -48,14 +50,14 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.code",
         "Code for layer",
-        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno|raw (default css; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
+        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|uikit|compose|arkui|flutter|uno|raw (default css; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
         false,
         |s, p| {
             let cmd = "inspect.code";
             let id = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
             let lang = match string(p, "language") {
                 Some(l) => CodeLang::from_id(&l)
-                    .ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno|raw"))?,
+                    .ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|uikit|compose|arkui|flutter|uno|raw"))?,
                 None => CodeLang::Css,
             };
             let rem = match string(p, "unit").map(|u| u.to_ascii_lowercase()).as_deref() {
@@ -104,6 +106,8 @@ pub enum CodeLang {
     /// A React function component styled with Tailwind CSS v4 utilities (no stylesheet).
     Tailwind,
     SwiftUi,
+    /// Swift that builds UIKit views: `UIStackView`s for auto layout, frames otherwise.
+    UiKit,
     Compose,
     /// HarmonyOS ArkUI: an ArkTS struct (`@Component`, `build`).
     ArkUi,
@@ -117,7 +121,7 @@ pub enum CodeLang {
 }
 
 impl CodeLang {
-    pub const ALL: [CodeLang; 12] = [
+    pub const ALL: [CodeLang; 13] = [
         CodeLang::Css,
         CodeLang::Html,
         CodeLang::React,
@@ -125,6 +129,7 @@ impl CodeLang {
         CodeLang::Vue,
         CodeLang::Tailwind,
         CodeLang::SwiftUi,
+        CodeLang::UiKit,
         CodeLang::Compose,
         CodeLang::ArkUi,
         CodeLang::Flutter,
@@ -140,6 +145,7 @@ impl CodeLang {
             CodeLang::Vue => "vue",
             CodeLang::Tailwind => "tailwind",
             CodeLang::SwiftUi => "swiftui",
+            CodeLang::UiKit => "uikit",
             CodeLang::Compose => "compose",
             CodeLang::ArkUi => "arkui",
             CodeLang::Flutter => "flutter",
@@ -156,6 +162,7 @@ impl CodeLang {
             CodeLang::Vue => "Vue",
             CodeLang::Tailwind => "React + Tailwind",
             CodeLang::SwiftUi => "SwiftUI",
+            CodeLang::UiKit => "UIKit",
             CodeLang::Compose => "Compose",
             CodeLang::ArkUi => "ArkUI",
             CodeLang::Flutter => "Flutter",
@@ -307,6 +314,7 @@ pub fn code_for(doc: &Document, id: NodeId, lang: CodeLang) -> String {
             .and_then(|l| crate::code_connect::connected_code(doc, id, lang, l))
             .unwrap_or_else(|| html(doc, id)),
         CodeLang::Tailwind => crate::tailwind::code(doc, id, None),
+        CodeLang::UiKit => uikit(doc, id),
         CodeLang::React
         | CodeLang::Leptos
         | CodeLang::Vue

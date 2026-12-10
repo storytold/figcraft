@@ -105,7 +105,7 @@ fn swift_text_fills(doc: &Document, n: &Node, fill: Option<&str>, same: &str) ->
     }
 }
 
-fn swift_weight(w: u16) -> &'static str {
+pub(super) fn swift_weight(w: u16) -> &'static str {
     match w {
         0..=150 => ".thin",
         151..=250 => ".ultraLight",
