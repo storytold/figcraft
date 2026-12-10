@@ -513,6 +513,13 @@ fn case_colliding_variant_properties_get_distinct_data_attributes() {
     }
 }
 
+/// The lines of a SwiftUI stack in `code` up to its end, without modifiers, colours and sizes.
+fn stack_lines(code: &str) -> Vec<&str> {
+    let mut lines = code.lines().skip_while(|l| !l.contains("HStack("));
+    let end = lines.next().map(|l| format!("{}}}", &l[..l.len() - l.trim_start().len()])).unwrap_or_default();
+    lines.take_while(|l| *l != end).map(str::trim).filter(|l| !l.starts_with('.')).map(|l| l.split('(').next().unwrap_or(l)).collect()
+}
+
 #[test]
 fn a_hidden_layer_takes_its_auto_gap_away_in_swiftui() {
     let mut s = Session::new();
@@ -522,19 +529,21 @@ fn a_hidden_layer_takes_its_auto_gap_away_in_swiftui() {
         .collect();
     ex(&mut s, "layout.add", json!({"ids": [f]}));
     let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let code_with = |s: &mut Session, main: &str| {
+        ex(s, "node.set", json!({"id": c, "props": {"layout": "horizontal", "mainAlign": main}}));
+        code(s, c, "swiftui")
+    };
+    let (a, sp) = ("RoundedRectangle", "Spacer");
     // The first child: the gap after it has to go with it, or the second one would leave the start.
-    ex(&mut s, "component.addProperty", json!({"id": kids[0], "name": "Show icon", "type": "boolean", "default": true}));
-    for (main, want) in [
-        ("spaceBetween", ["if showIcon {", "RoundedRectangle", "Spacer", "}", "RoundedRectangle", "Spacer", "RoundedRectangle"].as_slice()),
-        (
-            "spaceEvenly",
-            ["if showIcon {", "Spacer", "RoundedRectangle", "}", "Spacer", "RoundedRectangle", "Spacer", "RoundedRectangle", "Spacer"].as_slice(),
-        ),
-    ] {
-        ex(&mut s, "node.set", json!({"id": c, "props": {"layout": "horizontal", "mainAlign": main}}));
-        let swift = code(&mut s, c, "swiftui");
-        let stack = swift.lines().skip_while(|l| !l.contains("HStack(")).skip(1).map(str::trim);
-        let lines: Vec<&str> = stack.filter(|l| !l.starts_with('.')).map(|l| l.split('(').next().unwrap_or(l)).take(want.len()).collect();
-        assert_eq!(lines, want, "{main}:\n{swift}");
-    }
+    ex(&mut s, "component.addProperty", json!({"id": kids[0], "name": "Show a", "type": "boolean", "default": true}));
+    let swift = code_with(&mut s, "spaceBetween");
+    assert_eq!(stack_lines(&swift), ["if showA {", a, sp, "}", a, sp, a], "{swift}");
+    let swift = code_with(&mut s, "spaceEvenly");
+    assert_eq!(stack_lines(&swift), [sp, "if showA {", a, sp, "}", a, sp, a, sp], "{swift}");
+    // Every child can be hidden: a gap shows between two that do.
+    ex(&mut s, "component.addProperty", json!({"id": kids[1], "name": "Show b", "type": "boolean", "default": true}));
+    ex(&mut s, "component.addProperty", json!({"id": kids[2], "name": "Show c", "type": "boolean", "default": true}));
+    let swift = code_with(&mut s, "spaceBetween");
+    let want = ["if showA {", a, "}", "if showB {", "if showA { Spacer", a, "}", "if showC {", "if showA || showB { Spacer", a, "}"];
+    assert_eq!(stack_lines(&swift), want, "{swift}");
 }

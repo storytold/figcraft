@@ -123,41 +123,54 @@ pub(super) fn swift_weight(w: u16) -> &'static str {
 /// SwiftUI for a layer and its subtree at `depth`; `extra` modifiers go last (a free child's
 /// offset). A layer a boolean parameter shows sits in an `if`.
 pub(crate) fn swift(ctx: &Ctx, id: NodeId, depth: usize, out: &mut String, extra: &[String]) {
-    swift_spaced(ctx, id, depth, out, extra, (0, 0));
+    swift_spaced(ctx, id, depth, out, extra, &Default::default());
 }
 
-/// [`swift`] with `spacers` before and after the layer, inside its `if`: hiding a layer takes its
-/// share of an auto gap away too.
-fn swift_spaced(ctx: &Ctx, id: NodeId, depth: usize, out: &mut String, extra: &[String], spacers: (usize, usize)) {
+/// Takes an equal share of a stack's free space.
+const SPACER: &str = "Spacer(minLength: 0)";
+
+/// [`swift`] with a line of code before and after the layer (empty for none), inside its `if`:
+/// hiding a layer takes its share of an auto gap away too.
+fn swift_spaced(ctx: &Ctx, id: NodeId, depth: usize, out: &mut String, extra: &[String], (before, after): &(String, String)) {
     let Some(n) = ctx.doc.node(id) else { return };
     let shown = ctx.param(n, "visible").filter(|_| id != ctx.root);
     let at = depth + usize::from(shown.is_some());
-    let spacer = format!("{}Spacer(minLength: 0)\n", indent(at));
+    let line = |code: &str| if code.is_empty() { String::new() } else { format!("{}{code}\n", indent(at)) };
     if let Some(p) = shown {
         out.push_str(&format!("{}if {} {{\n", indent(depth), p.ident));
     }
-    out.push_str(&spacer.repeat(spacers.0));
+    out.push_str(&line(before));
     swift_layer(ctx, n, at, out, extra);
-    out.push_str(&spacer.repeat(spacers.1));
+    out.push_str(&line(after));
     if shown.is_some() {
         out.push_str(&format!("{}}}\n", indent(depth)));
     }
 }
 
-/// The spacers before and after each child of a stack with an auto gap (none for the other
-/// alignments, whose stack hugs its children): equal spacers share the free space, so one between
-/// the children only, one at the edges as well, or two between them for one at each edge.
-fn auto_gap_spacers(ctx: &Ctx, align: MainAlign, children: &[NodeId]) -> Vec<(usize, usize)> {
+/// The spacers before and after each child of a stack (none but for an auto gap): one between the
+/// children, two between them for one at each edge, or one after each child, where the stack itself
+/// starts with one more.
+fn auto_gap_spacers(ctx: &Ctx, align: MainAlign, children: &[NodeId]) -> Vec<(String, String)> {
+    let shown: Vec<Option<&str>> =
+        children.iter().map(|c| ctx.doc.node(*c).and_then(|n| ctx.param(n, "visible")).map(|p| p.ident.as_str())).collect();
     // Counting from a child that is always there keeps the spacers between the ones that show.
-    let anchor = children.iter().position(|c| ctx.doc.node(*c).is_some_and(|n| ctx.param(n, "visible").is_none())).unwrap_or(0);
-    (0..children.len())
-        .map(|i| match align {
-            MainAlign::Min | MainAlign::Center | MainAlign::Max => (0, 0),
-            MainAlign::SpaceBetween => (usize::from(i > anchor), usize::from(i < anchor)),
-            MainAlign::SpaceAround => (1, 1),
-            MainAlign::SpaceEvenly => (usize::from(i <= anchor), usize::from(i >= anchor)),
-        })
-        .collect()
+    let anchor = shown.iter().position(Option::is_none);
+    let spacer = |there: bool| if there { SPACER.to_string() } else { String::new() };
+    let mut earlier: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for (i, own) in shown.iter().enumerate() {
+        out.push(match (align, anchor) {
+            (MainAlign::Min | MainAlign::Center | MainAlign::Max, _) => Default::default(),
+            (MainAlign::SpaceAround, _) => (spacer(true), spacer(true)),
+            (MainAlign::SpaceEvenly, _) => (String::new(), spacer(true)),
+            (MainAlign::SpaceBetween, Some(a)) => (spacer(i > a), spacer(i < a)),
+            (MainAlign::SpaceBetween, None) if i == 0 => Default::default(),
+            // Every child can be hidden: there is a gap before this one if an earlier one shows.
+            (MainAlign::SpaceBetween, None) => (format!("if {} {{ {SPACER} }}", earlier.join(" || ")), String::new()),
+        });
+        earlier.extend(own.filter(|p| !earlier.contains(p)));
+    }
+    out
 }
 
 /// Where a stack sits in its frame: the main alignment on its axis, the cross alignment on the
@@ -271,8 +284,11 @@ fn swift_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, extra: &[Str
                 }
                 None => depth + 1,
             };
-            let spacers = auto_gap_spacers(ctx, n.layout.as_ref().map_or(MainAlign::Min, |l| l.main_align), &children);
-            for (c, spacers) in children.iter().zip(spacers) {
+            let main = n.layout.as_ref().map_or(MainAlign::Min, |l| l.main_align);
+            if main == MainAlign::SpaceEvenly {
+                out.push_str(&format!("{}{SPACER}\n", indent(inner)));
+            }
+            for (c, spacers) in children.iter().zip(auto_gap_spacers(ctx, main, &children)) {
                 // Free children sit at their offset inside a ZStack.
                 let offset: Vec<String> = match doc.node(*c).filter(|_| n.layout.is_none()) {
                     Some(cn) => {
@@ -281,7 +297,7 @@ fn swift_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, extra: &[Str
                     }
                     None => Vec::new(),
                 };
-                swift_spaced(ctx, *c, inner, out, &offset, spacers);
+                swift_spaced(ctx, *c, inner, out, &offset, &spacers);
             }
             if slot.is_some() {
                 out.push_str(&format!("{pad}    }}\n"));
