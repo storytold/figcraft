@@ -140,13 +140,31 @@ pub fn relink(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, No
     }
     let wanted: Vec<NodeId> = found.iter().map(|(_, c)| *c).collect::<BTreeSet<_>>().into_iter().collect();
     let map = import(doc, lib, &wanted, false)?;
+    let pairs = found.into_iter().filter_map(|(frame, c)| Some((frame, *map.get(&c)?))).collect();
+    Ok(link_local(doc, pairs))
+}
+
+/// Resolve frames and previously unlinked instances against genuine definitions in this document.
+pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>) -> usize {
     let mut linked = BTreeSet::new();
-    for (frame, c) in found {
-        let Some(&main) = map.get(&c) else { continue };
-        let props = props_for(doc, frame, main);
+    for (frame, main) in pairs {
+        if crate::components::would_contain_itself(doc, main, frame) {
+            continue;
+        }
+        let props = match doc.node(frame).map(|n| &n.kind) {
+            Some(NodeKind::Instance { props, .. }) => props.clone(),
+            _ => props_for(doc, frame, main),
+        };
+        let published_key = doc.node(main).and_then(|n| n.plugin_data.get("fig.key")).cloned();
         let Some(n) = doc.node_mut(frame) else { continue };
         n.kind = NodeKind::Instance { component: main, props };
-        n.plugin_data.remove(FIGMA_MAIN_KEY);
+        if n.plugin_data.contains_key("fig.main")
+            && let Some(key) = published_key
+        {
+            n.plugin_data.insert(FIGMA_MAIN_KEY.into(), key);
+        } else {
+            n.plugin_data.remove(FIGMA_MAIN_KEY);
+        }
         n.plugin_data.remove(FIGMA_MAIN_PROPS);
         linked.insert(frame);
     }
@@ -171,5 +189,5 @@ pub fn relink(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, No
     for i in outer.iter().copied().chain(followers.into_iter().map(|(_, i)| i)) {
         sync_instance(doc, i);
     }
-    Ok(linked.len())
+    linked.len()
 }

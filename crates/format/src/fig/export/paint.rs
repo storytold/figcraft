@@ -87,7 +87,7 @@ impl<'d> Exporter<'d> {
                         "paintFilter",
                         o(vec![
                             ("exposure", fl(f64::from(x.exposure))),
-                            ("contrast", fl(f64::from(x.contrast))),
+                            ("contrast", fl(f64::from(x.archive_contrast()))),
                             ("vibrance", fl(f64::from(x.saturation))),
                             ("temperature", fl(f64::from(x.temperature))),
                             ("tint", fl(0.0 - f64::from(x.tint))),

@@ -28,8 +28,8 @@ pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 use export::add_member;
 pub(super) use export::export_setting;
 pub use export::{
-    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs, export_scale,
-    exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes, safe_file_name,
+    ExportJob, backdrop_layers, clipboard_selection_name, copy_png, copy_svg, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids,
+    export_jobs, export_scale, exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes, safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use export_html::export_prototype_html;
@@ -409,6 +409,7 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
         ExportFormat::Svg => {
             let opts = figcraft_svg::SvgOptions {
                 include_ids: setting.svg_id_attribute,
+                clipboard_name: None,
                 outline_text: setting.svg_outline_text,
                 simplify_stroke: setting.svg_simplify_stroke,
                 bounds: Some(area),

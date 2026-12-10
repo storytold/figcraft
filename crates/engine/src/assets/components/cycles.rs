@@ -160,6 +160,7 @@ fn detach_all(doc: &mut Document, top: NodeId) {
         let Some(n) = doc.node_mut(d) else { continue };
         if let Some(modes) = modes {
             n.kind = NodeKind::Frame;
+            super::forget_pasted_main(n);
             n.bound.retain(|k, _| !k.starts_with(PROP_BINDING));
             for (c, m) in modes {
                 n.var_modes.entry(c).or_insert(m);

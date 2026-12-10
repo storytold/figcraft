@@ -105,6 +105,14 @@ pub(crate) fn holds_content(n: &Node) -> bool {
     n.overrides.contains(SLOT)
 }
 
+/// Detaching an instance is an explicit choice. Its frame must not be relinked by a later
+/// design paste or an enabled component library.
+pub(crate) fn forget_pasted_main(n: &mut Node) {
+    for key in ["fig.main", "fig.mainFile", figcraft_doc::FIGMA_MAIN_KEY, figcraft_doc::FIGMA_MAIN_PROPS] {
+        n.plugin_data.remove(key);
+    }
+}
+
 /// `id` and its ancestors, up to the nearest slot above it that holds an instance's own content:
 /// content belongs to no instance (it edits freely, and instances placed in it stand alone).
 fn scope(doc: &Document, id: NodeId) -> Vec<NodeId> {

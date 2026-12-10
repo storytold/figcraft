@@ -36,6 +36,8 @@ impl FigApp {
             session,
             canvas: canvas::CanvasState::default(),
             services,
+            #[cfg(not(target_arch = "wasm32"))]
+            design_paste: Default::default(),
             worker: None,
             fonts_installed: false,
             script_fonts: None,
@@ -321,6 +323,8 @@ impl FigApp {
         let paste = shortcuts::paste_events(self, &ctx);
         // A dialog that closed acts first, in the window it was opened from.
         self.poll_dialog(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::design_paste::poll(self);
         // Control requests run first so their results reflect this frame.
         crate::control::drain(self, &ctx);
         windows::requests(self, &ctx);

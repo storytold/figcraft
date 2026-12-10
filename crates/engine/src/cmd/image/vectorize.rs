@@ -91,10 +91,12 @@ fn traced(doc: &Document, id: NodeId, colors: usize, detail: f64) -> Result<Vec<
     copy.corners = n.corners;
     copy.fills = n.fills.iter().filter(|f| f.visible && matches!(f.kind, PaintKind::Image(_))).cloned().collect();
     for f in &copy.fills {
-        if let PaintKind::Image(img) = &f.kind
-            && let Some(data) = doc.images.get(&img.image)
-        {
-            scratch.images.insert(img.image.clone(), data.clone());
+        if let PaintKind::Image(img) = &f.kind {
+            for hash in img.assets() {
+                if let Some(data) = doc.images.get(hash) {
+                    scratch.images.insert(hash.to_owned(), data.clone());
+                }
+            }
         }
     }
     // The image's own pixels, at most: past them the trace would follow each enlarged pixel's steps.

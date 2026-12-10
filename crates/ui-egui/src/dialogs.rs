@@ -367,6 +367,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     }
                 });
                 ui.add_space(8.0);
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::design_paste::preferences(app, ui);
                 interface_size(app, ui, prefs.ui_scale);
                 ui.add_space(8.0);
                 crate::board_bar::grid_settings(app, ui);

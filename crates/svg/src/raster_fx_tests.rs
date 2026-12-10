@@ -66,6 +66,22 @@ fn texture_and_progressive_layer_blur_embed_the_layer_whole() {
 }
 
 #[test]
+fn clipboard_svg_keeps_a_hidden_raster_layer_named_with_its_pixels() {
+    let (mut doc, id) = layer(vec![EffectKind::Texture(Texture { radius: 3.0, ..Default::default() })]);
+    let node = doc.get_mut(id).unwrap();
+    node.name = "Texture / 雪".into();
+    let opts = SvgOptions { bounds: Some(Rect::new(0.0, 0.0, 130.0, 100.0)), clipboard_name: Some(node.name.clone()), ..Default::default() };
+    let visible = export_svg(&doc, &[id], &opts).unwrap();
+    doc.get_mut(id).unwrap().visible = false;
+    let hidden = export_svg(&doc, &[id], &opts).unwrap();
+    assert!(hidden.contains("data-name=\"Texture / 雪\" display=\"none\""));
+    assert!(hidden.contains("data:image/png;base64,"));
+    assert_eq!(hidden.replace(" display=\"none\"", ""), visible, "showing the hidden group restores the same rendered image");
+    let file = export_svg(&doc, &[id], &SvgOptions { bounds: opts.bounds, ..Default::default() }).unwrap();
+    assert!(!file.contains("<image") && !file.contains("data-name"));
+}
+
+#[test]
 fn a_shader_embeds_the_layer_whole_as_the_renderer_draws_it() {
     let red_to_blue = Shader { color: Color::from_hex("FF0000").unwrap(), secondary: Color::from_hex("0000FF").unwrap(), ..Shader::default() };
     let (mut d, n) = layer(vec![EffectKind::Shader(red_to_blue.clone())]);

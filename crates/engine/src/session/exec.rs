@@ -3,10 +3,38 @@ use super::{
     components, events, find_command, guard, library, normalize, params, textpreview,
 };
 
+/// Repeat retains the copied design buffer and source identity. Never retain signed image
+/// locations from clipboard metadata, including in a recorded batch of commands.
+fn remove_clipboard_urls(id: &str, saved: &mut Value) {
+    if id == "edit.pasteDesignLayers" {
+        if let Some(html) = saved.as_object_mut().and_then(|o| o.remove("html"))
+            && let Some(html) = html.as_str()
+            && let Some((_, tail)) = html.split_once(cmd::edit::CLIP_OPEN)
+            && let Some((data, _)) = tail.split_once(cmd::edit::CLIP_CLOSE)
+        {
+            saved["data"] = Value::String(data.to_owned());
+            if let Some(key) = cmd::edit::design_clipboard_file(html) {
+                saved["fileKey"] = Value::String(key);
+            }
+        }
+    } else if id == "command.batch"
+        && let Some(steps) = saved.get_mut("commands").and_then(Value::as_array_mut)
+    {
+        for step in steps {
+            if let Some(id) = step.get("command").and_then(Value::as_str).map(str::to_owned)
+                && let Some(p) = step.get_mut("params")
+            {
+                remove_clipboard_urls(&id, p);
+            }
+        }
+    }
+}
+
 /// Whether a command, or a batch wrapping one, passes a file as Base64 `data`: an import, or a
 /// capture to compare with the design.
 fn command_carries_import_bytes(id: &str, params: &Value) -> bool {
     match id {
+        "edit.pasteDesignLayers" | "edit.pasteCss" | "image.matchSourceRenditions" | "image.applySourceRenditions" => true,
         "file.import" | "image.replace" | "inspect.compare" => params::get(params, "data").is_some(),
         "command.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|commands| {
             commands.iter().any(|c| {
@@ -147,7 +175,9 @@ impl Session {
                 self.drop_stale_return_point(tab_before);
                 // A save brought in from another app (`image.syncEdits`) is no command of the user's to repeat.
                 if spec.history && id != "edit.repeat" && id != "image.syncEdits" {
-                    self.last_command = Some((id.to_string(), params.clone()));
+                    let mut saved = params.clone();
+                    remove_clipboard_urls(id, &mut saved);
+                    self.last_command = Some((id.to_string(), saved));
                 }
                 // Imported bytes already live in the document, and a capture is only read: a
                 // Base64 copy in the log would stay for the whole session.

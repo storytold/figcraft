@@ -100,15 +100,16 @@ const GHOST_MAX_SIDE: usize = 2048;
 /// adjustments and colour profile are cropped.
 fn ghost_texture(ctx: &egui::Context, doc: &figcraft_doc::Document, img: &ImagePaint) -> Option<(egui::TextureId, f64, f64)> {
     type Entry = std::sync::Arc<(String, figcraft_color::ImageFilters, figcraft_color::ColorProfile, egui::TextureHandle, f64, f64)>;
+    let (hash, filters) = doc.rendered_image(img);
     let id = Id::unique("figcraft_crop_ghost");
     if let Some(e) = ctx.data(|d| d.get_temp::<Entry>(id))
-        && e.0 == img.image
-        && e.1 == img.filters
+        && e.0 == hash
+        && e.1 == *filters
         && e.2 == doc.color_profile
     {
         return Some((e.3.id(), e.4, e.5));
     }
-    let pm = figcraft_render::images::get(&img.image, doc.images.get(&img.image), &img.filters, doc.color_profile)?;
+    let pm = figcraft_render::images::get(hash, doc.images.get(hash), filters, doc.color_profile)?;
     let (w, h) = (pm.width() as usize, pm.height() as usize);
     let step = w.max(h).div_ceil(GHOST_MAX_SIDE).max(1);
     let (tw, th) = (w.div_ceil(step), h.div_ceil(step));
@@ -122,7 +123,7 @@ fn ghost_texture(ctx: &egui::Context, doc: &figcraft_doc::Document, img: &ImageP
     }
     let tex = ctx.load_texture("crop-ghost", egui::ColorImage::from_rgba_premultiplied([tw, th], &px), egui::TextureOptions::LINEAR);
     let tid = tex.id();
-    let e: Entry = std::sync::Arc::new((img.image.clone(), img.filters, doc.color_profile, tex, w as f64, h as f64));
+    let e: Entry = std::sync::Arc::new((hash.to_owned(), *filters, doc.color_profile, tex, w as f64, h as f64));
     ctx.data_mut(|d| d.insert_temp(id, e));
     Some((tid, w as f64, h as f64))
 }

@@ -65,6 +65,30 @@ fn opening_a_file_lists_its_missing_fonts_and_not_the_installed_ones() {
 }
 
 #[test]
+fn a_queued_missing_font_is_only_offered_on_the_tab_that_uses_it() {
+    assert!(fonts_indexed());
+    let path = saved("inactive-tab", &["FigCraft Missing Background"]);
+    let mut u = Ui::new(Session::new());
+    u.app.run_user("file.open", json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    let owner = u.app.session.active;
+    u.app.run_user("file.new", json!({"name": "Another document"}));
+    let other = u.app.session.active;
+    u.frame(vec![]);
+    assert_eq!(listed(&u), Value::Null);
+
+    u.app.session.active = owner;
+    u.frame(vec![]);
+    assert_eq!(listed(&u)["families"][0]["layers"], 2);
+    u.app.session.active = other;
+    u.frame(vec![]);
+    assert_eq!(listed(&u), Value::Null);
+    u.app.session.active = owner;
+    u.frame(vec![]);
+    assert_eq!(listed(&u)["families"][0]["family"], "FigCraft Missing Background");
+}
+
+#[test]
 fn a_missing_family_names_the_family_its_text_is_shown_in() {
     if !fonts_indexed() {
         eprintln!("skipped: system fonts opted out");

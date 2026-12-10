@@ -110,6 +110,7 @@ fn with_values(cmd: &str, base: ImageFilters, v: &Value) -> Result<ImageFilters>
     let mut f = base;
     for (k, val) in m {
         let x = f64_of(val).ok_or_else(|| bad(cmd, format!("filters.{k}: a number")))? as f32;
+        let x = if k == "contrast" { f.model.from_panel_contrast(x.clamp(-1., 1.)) } else { x };
         let slot = match k.as_str() {
             "exposure" => &mut f.exposure,
             "contrast" => &mut f.contrast,
@@ -168,7 +169,7 @@ fn adjust(s: &mut Session, p: &Value) -> Result<Value> {
             if index.is_some_and(|k| k != i) {
                 continue;
             }
-            let base = preset.unwrap_or(img.filters);
+            let base = preset.map(|v| v.in_model(img.filters.model)).unwrap_or(img.filters);
             img.filters = match values {
                 Some(v) => with_values(cmd, base, v)?,
                 None => base,
@@ -272,7 +273,12 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
 /// isn't an image becomes one, filling its layer.
 fn set_image(paint: &mut Paint, image: &str) {
     match &mut paint.kind {
-        PaintKind::Image(img) => img.image = image.to_string(),
+        PaintKind::Image(img) => {
+            if img.image != image {
+                img.image = image.to_string();
+                img.rendition = None;
+            }
+        }
         kind => *kind = Paint::image(image.to_string(), ImageScaleMode::Fill).kind,
     }
 }

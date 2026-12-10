@@ -27,6 +27,22 @@ pub(super) fn sync_instance_depth(
         return;
     }
     let eff_props = effective_props(&comp, root_props);
+    if (root.plugin_data.contains_key("fig.file")
+        || root.plugin_data.contains_key("fig.main")
+        || root.plugin_data.contains_key(figcraft_doc::FIGMA_MAIN_KEY))
+        && before.and_then(|d| d.node(inst)).is_some_and(|n| matches!(n.kind, NodeKind::Instance { component: old,.. } if old != component))
+    {
+        // Swaps and variant changes replace the target identity. fig.file scopes this layer's
+        // own guid, including a nested instance authored inside another main, so keep it intact.
+        super::forget_pasted_main(&mut root);
+        if let (Some(file), Some(guid)) = (comp.plugin_data.get("fig.file"), comp.plugin_data.get("fig.guid")) {
+            root.plugin_data.insert("fig.mainFile".into(), file.clone());
+            root.plugin_data.insert("fig.main".into(), guid.clone());
+        }
+        if let Some(key) = comp.plugin_data.get("fig.key") {
+            root.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key.clone());
+        }
+    }
     // Old layers (kept alive for their overrides), by (parent, source), by source alone (when only
     // one layer mirrors it) and, only when those don't match, by name path.
     let (mut old, by_source, by_src) = index_old_layers(doc, inst, spare);

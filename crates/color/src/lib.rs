@@ -471,10 +471,32 @@ pub enum ImageScaleMode {
     Tile,
 }
 
+/// Colour model and storage units of an image adjustment. Older native documents lack this field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageFilterModel {
+    #[default]
+    Native,
+    DesignArchive,
+    DesignApi,
+}
+
+impl ImageFilterModel {
+    pub fn is_native(&self) -> bool {
+        *self == Self::Native
+    }
+    /// The binary format stores 30 percent of the public contrast slider.
+    pub fn from_panel_contrast(self, value: f32) -> f32 {
+        if self == Self::DesignArchive { 0.3 * value } else { value }
+    }
+}
+
 /// Image adjustments (all `-1..=1`, 0 = unchanged).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ImageFilters {
+    #[serde(default, skip_serializing_if = "ImageFilterModel::is_native")]
+    pub model: ImageFilterModel,
     pub exposure: f32,
     pub contrast: f32,
     pub saturation: f32,
@@ -486,7 +508,46 @@ pub struct ImageFilters {
 
 impl ImageFilters {
     pub fn is_identity(&self) -> bool {
-        *self == ImageFilters::default()
+        self.key() == [0; 7]
+    }
+
+    /// Convert contrast units when a preset is applied to a paint of another provenance.
+    pub fn in_model(self, target: ImageFilterModel) -> Self {
+        if target == self.model {
+            return self;
+        }
+        Self { contrast: target.from_panel_contrast(self.panel_contrast()), model: target, ..self }
+    }
+    pub fn panel_contrast(self) -> f32 {
+        if self.model == ImageFilterModel::DesignArchive { (self.contrast / 0.3).clamp(-1.0, 1.0) } else { self.contrast }
+    }
+    pub fn archive_contrast(self) -> f32 {
+        if self.model == ImageFilterModel::DesignArchive { self.contrast } else { self.contrast * 0.3 }
+    }
+    /// Clipboard appearance caches use the binary paint's original numeric setting and the source's tint direction.
+    pub fn rendition_settings(self) -> Self {
+        Self {
+            model: ImageFilterModel::Native,
+            contrast: if self.model == ImageFilterModel::DesignApi { self.archive_contrast() } else { self.contrast },
+            ..self.with_inverted_tint()
+        }
+    }
+
+    /// Figma and FigCraft use opposite tint directions. Applying this twice restores the settings.
+    pub fn with_inverted_tint(self) -> Self {
+        Self { tint: 0.0 - self.tint, ..self }
+    }
+
+    /// Exact settings key. Positive and negative zero both mean the neutral setting.
+    pub fn key(self) -> [u32; 7] {
+        [self.exposure, self.contrast, self.saturation, self.temperature, self.tint, self.highlights, self.shadows]
+            .map(|v| if v == 0. { 0 } else { v.to_bits() })
+    }
+
+    /// Different adjustment models can paint different colours for the same numeric settings.
+    pub fn render_key(self) -> [u32; 8] {
+        let [e, c, s, t, i, h, b] = self.key();
+        [e, c, s, t, i, h, b, self.model as u32]
     }
 
     /// The built-in adjustment presets: `(id, label, adjustments)`. "Reset" is the identity.
@@ -501,8 +562,16 @@ impl ImageFilters {
     ];
 
     /// No adjustment (a `const` [`Default`]).
-    pub const NONE: ImageFilters =
-        ImageFilters { exposure: 0.0, contrast: 0.0, saturation: 0.0, temperature: 0.0, tint: 0.0, highlights: 0.0, shadows: 0.0 };
+    pub const NONE: ImageFilters = ImageFilters {
+        model: ImageFilterModel::Native,
+        exposure: 0.0,
+        contrast: 0.0,
+        saturation: 0.0,
+        temperature: 0.0,
+        tint: 0.0,
+        highlights: 0.0,
+        shadows: 0.0,
+    };
 
     /// The built-in preset `name` (its id or label, ignoring case, spaces, `-`, `_` and `&`).
     pub fn preset(name: &str) -> Option<ImageFilters> {
@@ -515,6 +584,7 @@ impl ImageFilters {
     pub fn sanitized(self) -> Self {
         let c = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
         Self {
+            model: self.model,
             exposure: c(self.exposure),
             contrast: c(self.contrast),
             saturation: c(self.saturation),
@@ -524,6 +594,14 @@ impl ImageFilters {
             shadows: c(self.shadows),
         }
     }
+}
+
+/// An authored raster of an original image with these exact adjustments already applied.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImageRendition {
+    pub original: String,
+    pub filters: ImageFilters,
+    pub image: String,
 }
 
 /// An image paint: the image is referenced by its content hash in the document's image store.
@@ -548,6 +626,9 @@ pub struct ImagePaint {
     pub tile_transform: [f64; 6],
     #[serde(default)]
     pub filters: ImageFilters,
+    /// Optional source-rendered pixels. An edit to a filter uses the original until these settings are restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendition: Option<Box<ImageRendition>>,
     /// How a video fill plays in a presented prototype (still images ignore it).
     #[serde(default, skip_serializing_if = "VideoPlayback::is_default")]
     pub video: VideoPlayback,
@@ -598,6 +679,11 @@ impl Playhead {
 }
 
 impl ImagePaint {
+    /// Source and derived assets travel together, including after an edit to the sliders.
+    pub fn assets(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.image.as_str()).chain(self.rendition.iter().map(|r| r.image.as_str()))
+    }
+
     /// Size of the image after its 90° rotation.
     pub fn rotated_size(&self, iw: f64, ih: f64) -> (f64, f64) {
         if self.rotation.rem_euclid(2) == 1 { (ih, iw) } else { (iw, ih) }
@@ -866,6 +952,7 @@ impl Paint {
                 crop: None,
                 tile_transform: IDENTITY6,
                 filters: ImageFilters::default(),
+                rendition: None,
                 video: VideoPlayback::default(),
             }),
             opacity: 1.0,

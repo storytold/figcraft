@@ -956,7 +956,7 @@ impl<'a> Exporter<'a> {
                 if matches!(img.scale_mode, ImageScaleMode::Fit | ImageScaleMode::Tile) {
                     self.warn("Fit and tiled image fills have no Penpot equivalent; exported as fill images");
                 }
-                let Some(image) = self.image_fill(&img.image, keep_aspect) else {
+                let Some(image) = self.image_fill(self.doc.rendered_image(img).0, keep_aspect) else {
                     self.warn("An image fill whose image is missing from the document was left out");
                     return None;
                 };
