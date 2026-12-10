@@ -12,6 +12,11 @@
 //! a server you are a member of does the same. A file put in the team (`team.publish`) is uploaded
 //! on a member connection, then its tab syncs through the server as a file of the team.
 //!
+//! One person may use the team on several devices as one member: `team.linkDevice` asks the server
+//! for a device link ([`crate::team::device_link`]), and `team.join` with it gives that member one
+//! more key, on the other computer or in the browser, with no name asked. A member's role
+//! ([`MemberRole`]) is what `team.setRole` sets.
+//!
 //! A server that keeps projects groups the team's files in them ([`projects`]): `team.files` lists
 //! each file with its project, `team.new` makes a new design file or board in the team (in a project,
 //! or in none) and opens it at once, and the team's members make, rename, remove and fill projects.
@@ -37,7 +42,8 @@ use crate::live::{NetReply, NetRequest, Secret, display_name, start_member_join,
 use crate::online::{plain_server, same_server, server_host};
 use crate::params::{boolean, get, req_string, string};
 use crate::team::{
-    TeamFile, clean_files, invite_link, invite_web_link, kept_server, parse_invite, team_link, valid_id, valid_secret, valid_web, web_link,
+    Invitation, TeamFile, clean_files, device_link, device_web_link, invite_link, invite_web_link, kept_server, parse_invitation, team_link,
+    valid_id, valid_secret, valid_web, web_link,
 };
 use crate::{EngineError, Result, Session, bad, spec};
 
@@ -104,6 +110,54 @@ impl std::fmt::Debug for JoinedTeam {
             .field("access", &self.access)
             .field("admin", &self.admin)
             .finish_non_exhaustive()
+    }
+}
+
+/// What a member may do in a team, as one choice: an admin (who edits, invites people and changes
+/// members), or someone who edits, comments or views. `team.setRole` sets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemberRole {
+    View,
+    Comment,
+    Edit,
+    Admin,
+}
+
+impl MemberRole {
+    /// Every role, the most a member may do first.
+    pub const ALL: [MemberRole; 4] = [MemberRole::Admin, MemberRole::Edit, MemberRole::Comment, MemberRole::View];
+
+    /// The role of a member with `access` who is (or isn't) an admin.
+    pub fn of(access: Access, admin: bool) -> MemberRole {
+        match access {
+            _ if admin => MemberRole::Admin,
+            Access::Edit => MemberRole::Edit,
+            Access::Comment => MemberRole::Comment,
+            Access::View => MemberRole::View,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            MemberRole::Admin => "admin",
+            MemberRole::Edit => "edit",
+            MemberRole::Comment => "comment",
+            MemberRole::View => "view",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<MemberRole> {
+        MemberRole::ALL.into_iter().find(|r| r.id().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// What the role may do with the team's files (an admin edits) and whether it is an admin.
+    pub fn access(self) -> (Access, bool) {
+        match self {
+            MemberRole::Admin => (Access::Edit, true),
+            MemberRole::Edit => (Access::Edit, false),
+            MemberRole::Comment => (Access::Comment, false),
+            MemberRole::View => (Access::View, false),
+        }
     }
 }
 
@@ -311,7 +365,16 @@ fn clean_invites(invites: Vec<InviteInfo>) -> Vec<InviteInfo> {
 }
 
 fn member_json(m: &MemberInfo, me: &str) -> Value {
-    json!({"id": m.id, "name": m.name, "access": m.access.id(), "admin": m.admin, "joined": m.joined, "online": m.online, "me": m.id == me})
+    json!({
+        "id": m.id,
+        "name": m.name,
+        "role": MemberRole::of(m.access, m.admin).id(),
+        "access": m.access.id(),
+        "admin": m.admin,
+        "joined": m.joined,
+        "online": m.online,
+        "me": m.id == me,
+    })
 }
 
 fn invite_json(i: &InviteInfo) -> Value {
@@ -383,6 +446,7 @@ impl Session {
     /// is there is taken over into the record.
     fn team_request(&mut self, t: &JoinedTeam, req: Admin) -> Result<std::result::Result<AdminReply, String>> {
         let projects = about_projects(&req);
+        let device = matches!(req, Admin::LinkDevice { .. });
         let ask = NetRequest::Team { server: t.server.clone(), key: Secret(t.key.clone()), req: Some(req) };
         let (reply, _) = self.net(ask)?;
         let answer = match reply {
@@ -398,6 +462,10 @@ impl Session {
             // projects from a server that keeps members but is older than projects.
             NetReply::Team(Err(why)) if projects && why.contains("couldn't be read") => {
                 return Ok(Err(self.no_projects(&t.server, None)));
+            }
+            // Likewise a server older than linking devices: the team itself is fine.
+            NetReply::Team(Err(why)) if device && why.contains("couldn't be read") => {
+                return Ok(Err(format!("{} can't link another device to a member yet (it is older than this app)", server_host(&t.server))));
             }
             NetReply::Team(Err(why)) => {
                 let why = if why.contains("couldn't be read") {
@@ -454,23 +522,26 @@ impl Session {
     }
 }
 
-/// `team.join {link, name?}`: join a team with an invitation.
+/// `team.join {link, name?}`: join a team with an invitation. A device link (`&device=1`) adds this
+/// device to the member it was made for: it asks no name, and the member keeps theirs.
 fn join(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "team.join";
     let link = req_string(CMD, p, "link").map_err(|_| bad(CMD, "`link` must be the invitation link you were given"))?;
-    let (server, code) = parse_invite(&link).map_err(|e| bad(CMD, e))?;
+    let Invitation { server, code, device } = parse_invitation(&link).map_err(|e| bad(CMD, e))?;
     if let Some(t) = s.prefs.teams.iter().find(|t| same_server(&t.server, &server)) {
-        return Err(bad(
-            CMD,
-            format!("this computer is a member of the team on that server already, as {}: `team.leave` first to join again", t.name),
-        ));
+        let why = if device {
+            format!("this device is in {} already, as {}: open the link on your other computer or in your browser", t.team, t.name)
+        } else {
+            format!("this computer is a member of the team on that server already, as {}: `team.leave` first to join again", t.name)
+        };
+        return Err(bad(CMD, why));
     }
     if s.prefs.teams.len() >= MAX_TEAMS {
         return Err(bad(CMD, format!("this computer is a member of {MAX_TEAMS} teams already: leave one first")));
     }
-    let name = string(p, "name").unwrap_or_else(|| display_name(&s.prefs));
-    let name = clean_text(&name, MAX_MEMBER_NAME);
-    if name.is_empty() {
+    // A device joins as the member it was made for: the server keeps their name.
+    let name = if device { String::new() } else { clean_text(&string(p, "name").unwrap_or_else(|| display_name(&s.prefs)), MAX_MEMBER_NAME) };
+    if name.is_empty() && !device {
         return Err(bad(CMD, "`name` must be the name you go by in the team (1 to 64 characters)"));
     }
     let (reply, _) = s.net(NetRequest::Redeem { server: server.clone(), code: Secret(code), name: name.clone() })?;
@@ -486,11 +557,13 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
     record.take(&team);
     let record =
         record.clean().ok_or_else(|| EngineError::Other("the server answered the invitation with something that isn't a membership".into()))?;
-    let result = s.joined_json(&record);
+    let mut result = s.joined_json(&record);
+    result["device"] = json!(device);
+    s.message =
+        Some(if device { format!("This device is in {} now, as {}", record.team, record.name) } else { format!("You joined {}", record.team) });
     s.prefs.teams.push(record);
     s.teams_changed();
     s.live.teams.retain(|k, _| !same_server(k, &server));
-    s.message = Some(format!("You joined {}", result["name"].as_str().unwrap_or_default()));
     Ok(result)
 }
 
@@ -759,7 +832,14 @@ fn set_member(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|m| m.admin)
             .ok_or_else(|| bad(CMD, "`admin` must be true or false (or list the members first with `team.members`, so it can stay as it is)"))?,
     };
-    done(s, &t, Admin::SetMember { id: id.clone(), access, admin })?;
+    change_member(s, &t, &id, access, admin)?;
+    Ok(json!({"id": id, "access": access.id(), "admin": admin}))
+}
+
+/// Ask the server to give member `id` of team `t` `access` (and make them an admin or not), then
+/// keep what changed here: their row, and your own record when it is you.
+fn change_member(s: &mut Session, t: &JoinedTeam, id: &str, access: Access, admin: bool) -> Result<()> {
+    done(s, t, Admin::SetMember { id: id.to_string(), access, admin })?;
     if let Some(m) = s.team_now_mut(&t.server).members.as_mut().and_then(|l| l.iter_mut().find(|m| m.id == id)) {
         m.access = access;
         m.admin = admin;
@@ -771,7 +851,72 @@ fn set_member(s: &mut Session, p: &Value) -> Result<Value> {
         r.admin = admin;
         s.teams_changed();
     }
-    Ok(json!({"id": id, "access": access.id(), "admin": admin}))
+    Ok(())
+}
+
+/// `team.setRole {team, id, role}`: [`set_member`] by one choice.
+fn set_role(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "team.setRole";
+    const ROLES: &str = "`role` must be \"admin\", \"edit\", \"comment\" or \"view\"";
+    let t = s.team_param(CMD, p)?;
+    let id = id_param(CMD, p)?;
+    let role = req_string(CMD, p, "role").ok().and_then(|r| MemberRole::parse(&r)).ok_or_else(|| bad(CMD, ROLES))?;
+    let (access, admin) = role.access();
+    change_member(s, &t, &id, access, admin)?;
+    Ok(json!({"id": id, "role": role.id(), "access": access.id(), "admin": admin}))
+}
+
+/// The longest a device link may work for (days).
+pub const MAX_DEVICE_DAYS: u64 = 30;
+
+/// `team.linkDevice {team, member?, days?}`: a link that signs one more device in as yourself (or,
+/// for a team admin, as `member`).
+fn link_device(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "team.linkDevice";
+    let t = s.team_param(CMD, p)?;
+    let member = match get(p, "member") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if valid_id(id.trim()) => Some(id.trim().to_string()),
+        Some(_) => return Err(bad(CMD, "`member` must be a member's id, as `team.members` gives it (omitted: yourself)")),
+    };
+    // Yourself, however named.
+    let member = member.filter(|m| *m != t.member);
+    let days = match count_param(CMD, p, "days", MAX_DEVICE_DAYS)? {
+        Some(0) => return Err(bad(CMD, format!("`days` must be a whole number from 1 to {MAX_DEVICE_DAYS}"))),
+        d => d,
+    };
+    let expires = days.map(|d| now() + d * 86_400);
+    let AdminReply::Invited(made) = s.team_answer(&t, Admin::LinkDevice { member: member.clone(), expires })? else {
+        return Err(EngineError::Other("the server answered something else".into()));
+    };
+    if !valid_secret(&made.code) || !valid_id(&made.id) {
+        return Err(EngineError::Other("the server answered with something that isn't a device link".into()));
+    }
+    let t = s.prefs.teams.iter().find(|r| same_server(&r.server, &t.server)).cloned().unwrap_or(t);
+    let whose = member.clone().unwrap_or_else(|| t.member.clone());
+    let name = match &member {
+        None => t.name.clone(),
+        Some(id) => s
+            .team_now(&t.server)
+            .and_then(|n| n.members.as_ref())
+            .and_then(|l| l.iter().find(|m| &m.id == id))
+            .map_or_else(|| id.clone(), |m| m.name.clone()),
+    };
+    let link = device_link(&t.server, &made.code);
+    let web = Some(t.web.as_str()).filter(|w| !w.is_empty()).map(|w| device_web_link(w, &t.server, &made.code));
+    let result = json!({
+        "id": made.id,
+        "link": link,
+        "web": web,
+        "member": whose,
+        "name": name,
+        "you": member.is_none(),
+        "expires": made.expires,
+    });
+    if let Some(list) = s.team_now_mut(&t.server).invites.as_mut() {
+        list.extend(clean_invites(vec![made]));
+    }
+    Ok(result)
 }
 
 fn remove_member(s: &mut Session, p: &Value) -> Result<Value> {
@@ -840,7 +985,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.join",
             "Join a team",
-            "{link (the invitation link: figcraft://team?server=…&invite=…, or the browser's …#team=…), name? (the name you go by in the team, 1 to 64 characters; default: your name in Preferences)} → the team as `team.list` gives it: you are a member now, and this computer keeps your key with the preferences (never shown, in no result). One membership per server",
+            "{link (the invitation link: figcraft://team?server=…&invite=…, or the browser's …#team=…), name? (the name you go by in the team, 1 to 64 characters; default: your name in Preferences)} → the team as `team.list` gives it, with device: you are a member now, and this computer keeps your key with the preferences (never shown, in no result). One membership per server. A device link (…&device=1, from `team.linkDevice`) adds this device to the member it was made for: no name is asked, and they keep their name and access (device: true)",
             false,
             join
         ),
@@ -875,7 +1020,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.members",
             "Team members",
-            "{team} → {team, me (your id), admin (you are one of its admins), members: [{id, name, access: edit | comment | view, admin, joined (seconds since 1970), online (in a file of the team, or connected to it, now), me}], max}: everyone in the team, admins first",
+            "{team} → {team, me (your id), admin (you are one of its admins), members: [{id, name, role: admin | edit | comment | view (admin: edits too, invites people and changes members), access: edit | comment | view, admin, joined (seconds since 1970), online (in a file of the team, or connected to it, now, on any of their devices), me}], max}: everyone in the team, admins first",
             false,
             members
         ),
@@ -903,9 +1048,23 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.setMember",
             "Change team member",
-            "{team, id (the member's, from `team.members`), access: edit | comment | view, admin? (default: as they are)} → {id, access, admin}: their open files close and they join again with the new access; the last admin stays one. Team admins only",
+            "{team, id (the member's, from `team.members`), access: edit | comment | view, admin? (default: as they are)} → {id, access, admin}: their open files close and they join again with the new access; the last admin stays one. Team admins only (`team.setRole` does the same by one choice)",
             false,
             set_member
+        ),
+        spec!(
+            "team.setRole",
+            "Change team member's role",
+            "{team, id (the member's, from `team.members`), role: admin (edits too, invites people and changes members) | edit | comment | view} → {id, role, access, admin}: `team.setMember` by one choice; their open files close and they join again as they may now. The team keeps at least one admin (its server refuses to make the last one anything else). Team admins only",
+            false,
+            set_role
+        ),
+        spec!(
+            "team.linkDevice",
+            "Use team on another device",
+            "{team, member? (a member's id, from `team.members`: a link for them, team admins only; omitted: yourself), days? (it stops working after this many days, 1 to 30; default 7)} → {id, link (figcraft://team?…&invite=…&device=1: it carries a code, shown this once), web (the same for the browser, when the team has a browser build, else null), member, name, you, expires}: a link that signs one more computer or browser in as that member (their name and access; `team.join` with it asks no name). It works once; it shows with the team's open invitations until then, and removing the member ends every device's key",
+            false,
+            link_device
         ),
         spec!(
             "team.removeMember",

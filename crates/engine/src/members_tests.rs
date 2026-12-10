@@ -19,7 +19,9 @@ use figcraft_collab::message::{
 use serde_json::{Value, json};
 
 use crate::live::{Event, HostOptions, LiveLink, NetRequest, Presence, PublishOptions, Published, Role, Secret, SessionInfo};
-use crate::team::{invite_link, invite_web_link, member_link, parse_invite, team_link, team_link_parts};
+use crate::team::{
+    device_link, device_web_link, invite_link, invite_web_link, member_link, parse_invitation, parse_invite, team_link, team_link_parts,
+};
 use crate::{Prefs, Session};
 
 const SERVER: &str = "wss://team.example/";
@@ -27,6 +29,7 @@ const ELSEWHERE: &str = "wss://other.example/";
 const WEB: &str = "https://team.example/app/";
 const KEY: &str = "MemberKeyMemberKey0001";
 const CODE: &str = "InviteCodeInviteCode01";
+const DEVICE_CODE: &str = "DeviceCodeDeviceCode01";
 
 /// What the scripted team server keeps and was asked.
 #[derive(Default)]
@@ -39,8 +42,10 @@ struct Script {
     /// The team's projects, and the project of each file that is in one.
     projects: Vec<ProjectInfo>,
     placed: BTreeMap<String, String>,
-    /// A server that keeps team members but is older than projects: it can't read a request about
-    /// them.
+    /// Device links (their codes) and the member each was made for.
+    devices: BTreeMap<String, String>,
+    /// A server that keeps team members but is older than projects (and linking devices): it can't
+    /// read a request about them.
     older: bool,
     offline: bool,
     /// Requests on member connections (the server and what was asked), and invitations redeemed.
@@ -69,6 +74,15 @@ fn info(me: &MemberInfo) -> TeamInfo {
 impl Script {
     fn me(&self, key: &str) -> Option<MemberInfo> {
         self.members.iter().find(|(_, k)| k == key).map(|(m, _)| m.clone())
+    }
+
+    fn me_by_id(&self, id: &str) -> Option<MemberInfo> {
+        self.members.iter().find(|(m, _)| m.id == id).map(|(m, _)| m.clone())
+    }
+
+    /// The keys of member `id` (one per device).
+    fn keys(&self, id: &str) -> usize {
+        self.members.iter().filter(|(m, _)| m.id == id).count()
     }
 
     fn answer(&mut self, me: &MemberInfo, req: Admin) -> AdminReply {
@@ -117,7 +131,16 @@ impl Script {
                 self.files.iter_mut().filter(|f| f.file.id == file).for_each(|f| f.file.name.clone_from(&name));
                 AdminReply::Done
             }
-            Admin::Members => AdminReply::Members(self.members.iter().map(|(m, _)| m.clone()).collect()),
+            // Each member once, whatever devices they have.
+            Admin::Members => {
+                let mut list: Vec<MemberInfo> = Vec::new();
+                for (m, _) in &self.members {
+                    if !list.iter().any(|l| l.id == m.id) {
+                        list.push(m.clone());
+                    }
+                }
+                AdminReply::Members(list)
+            }
             Admin::Invite { .. } | Admin::Invites | Admin::RevokeInvite { .. } | Admin::SetMember { .. } if !me.admin => admins_only(),
             Admin::Invite { access, admin, label, max_uses, expires } => {
                 let made = InviteInfo {
@@ -154,6 +177,28 @@ impl Script {
                     m.name.clone_from(&name);
                 }
                 AdminReply::Done
+            }
+            // Someone else's device: admins only, as the server says it.
+            Admin::LinkDevice { member: Some(id), .. } if !me.admin && id != me.id => admins_only(),
+            Admin::LinkDevice { member, expires } => {
+                let whose = member.unwrap_or_else(|| me.id.clone());
+                let Some((m, _)) = self.members.iter().find(|(m, _)| m.id == whose).cloned() else {
+                    return AdminReply::Failed { reason: "no such member".into() };
+                };
+                let made = InviteInfo {
+                    id: format!("d{}", self.invites.len() + 1),
+                    code: DEVICE_CODE.into(),
+                    access: m.access,
+                    admin: m.admin,
+                    label: format!("Another device for {}", m.name),
+                    uses: 0,
+                    max_uses: 1,
+                    expires: expires.or(Some(1_790_000_000 + 7 * 86_400)),
+                    created: 1_790_000_000,
+                };
+                self.invites.push(made.clone());
+                self.devices.insert(DEVICE_CODE.into(), whose);
+                AdminReply::Invited(made)
             }
             Admin::Publish { name, .. } => AdminReply::Published {
                 file: FileInfo { id: "n1".into(), name, created: 1, updated: 1, seq: 0, bytes: 1, people: 0 },
@@ -215,6 +260,7 @@ impl LiveLink for Link {
                     | Admin::RenameProject { .. }
                     | Admin::RemoveProject { .. }
                     | Admin::MoveFile { .. }
+                    | Admin::LinkDevice { .. }
             )
         };
         if s.older && req.as_ref().is_some_and(about_projects) {
@@ -228,6 +274,14 @@ impl LiveLink for Link {
     fn redeem(&mut self, server: &str, code: &str, name: &str) -> Result<Membership, String> {
         let mut s = self.0.lock().unwrap();
         s.redeemed.push((server.into(), code.into(), name.into()));
+        // A device link: one more key for its member, whose name stays; it works once.
+        if let Some(whose) = s.devices.remove(code) {
+            s.invites.retain(|i| i.code != code);
+            let me = s.me_by_id(&whose).ok_or("the server refused: that link was for someone who is no longer in the team")?;
+            let key = format!("{KEY}d{}", s.members.len());
+            s.members.push((me.clone(), key.clone()));
+            return Ok(Membership { key, team: info(&me) });
+        }
         let invite = s.invites.iter().find(|i| i.code == code).cloned().ok_or("the server refused: that invitation doesn't work")?;
         let me = member(&format!("m{}", s.members.len() + 1), name, invite.access, invite.admin);
         let key = format!("{KEY}{}", s.members.len());
@@ -254,9 +308,14 @@ impl LiveLink for Link {
 
 fn session() -> (Session, Arc<Mutex<Script>>) {
     let script = Arc::new(Mutex::new(Script::default()));
+    (session_on(&script), script)
+}
+
+/// Another computer, on the same scripted server.
+fn session_on(script: &Arc<Mutex<Script>>) -> Session {
     let mut s = Session::new();
     s.live.install(Box::new(Link(script.clone())));
-    (s, script)
+    s
 }
 
 /// A session that is member `m1` of the team on [`SERVER`] with [`KEY`] (`admin`: one of its
@@ -825,4 +884,94 @@ fn a_server_older_than_projects_lists_files_by_name_and_new_files_still_go_in() 
     // New files still go in the team, in no project.
     ex(&mut s, "team.new", json!({"team": SERVER, "board": true}));
     assert_eq!(script.lock().unwrap().published.last().map(|o| o.project.clone()), Some(None));
+}
+
+#[test]
+fn a_device_link_signs_another_device_in_as_the_same_member_with_no_name_asked() {
+    let (mut s, script) = member_of(false);
+    let made = ex(&mut s, "team.linkDevice", json!({"team": SERVER}));
+    let asked = script.lock().unwrap().asked.last().cloned().unwrap();
+    assert!(matches!(asked.1, Some(Admin::LinkDevice { member: None, expires: None })), "yourself, for the server's 7 days: {asked:?}");
+    assert_eq!((&made["member"], &made["name"], &made["you"]), (&json!("m1"), &json!("Ada"), &json!(true)));
+    assert!(made["expires"].as_u64().is_some());
+    let link = made["link"].as_str().unwrap();
+    assert_eq!(link, device_link(SERVER, DEVICE_CODE));
+    let read = parse_invitation(link).unwrap();
+    assert!(read.device && read.server == SERVER && read.code == DEVICE_CODE);
+    let web = made["web"].as_str().unwrap();
+    assert!(web.starts_with(WEB) && parse_invitation(web).is_ok_and(|i| i.device), "the browser's link is a device link too: {web}");
+    // A plain invitation isn't one.
+    assert!(!parse_invitation(&invite_link(SERVER, CODE)).unwrap().device);
+    assert!(!format!("{read:?}").contains(DEVICE_CODE), "the code stays out of debug output");
+
+    // The other computer: no name asked or sent; the same member, with one more key.
+    let mut other = session_on(&script);
+    let joined = ex(&mut other, "team.join", json!({"link": device_web_link(WEB, SERVER, DEVICE_CODE)}));
+    assert_eq!(script.lock().unwrap().redeemed.last().map(|r| r.2.as_str()), Some(""), "no name sent");
+    assert_eq!((&joined["member"], &joined["me"], &joined["access"], &joined["device"]), (&json!("m1"), &json!("Ada"), &json!("edit"), &json!(true)));
+    assert_eq!(other.message.as_deref(), Some("This device is in Studio now, as Ada"));
+    let sc = script.lock().unwrap();
+    assert_eq!(sc.keys("m1"), 2, "one member, two keys");
+    drop(sc);
+    let listed = ex(&mut other, "team.members", json!({"team": SERVER}));
+    let named: Vec<&str> = listed["members"].as_array().unwrap().iter().filter_map(|m| m["name"].as_str()).collect();
+    assert_eq!(named, ["Ada", "Grace"], "the team shows Ada once");
+    no_secrets("team.join", &joined.to_string(), &[&other.prefs.teams[0].key]);
+    // Opened again on a device that is in the team already: refused, saying where to open it.
+    let e = err(&mut other, "team.join", json!({"link": device_link(SERVER, DEVICE_CODE)}));
+    assert!(e.contains("already") && e.contains("other computer"), "{e}");
+}
+
+#[test]
+fn device_links_for_others_are_for_admins_and_say_whose_and_for_how_long() {
+    let (mut s, script) = member_of(true);
+    ex(&mut s, "team.members", json!({"team": SERVER}));
+    let before = crate::cmd::comment::now_secs();
+    let made = ex(&mut s, "team.linkDevice", json!({"team": SERVER, "member": "m2", "days": 3}));
+    let asked = script.lock().unwrap().asked.last().cloned().unwrap();
+    let Some(Admin::LinkDevice { member, expires: Some(expires) }) = asked.1 else { panic!("asked {asked:?}") };
+    assert_eq!(member.as_deref(), Some("m2"));
+    assert!(expires > before + 2 * 86_400 && expires <= crate::cmd::comment::now_secs() + 3 * 86_400, "three days from now");
+    assert_eq!((&made["member"], &made["name"], &made["you"]), (&json!("m2"), &json!("Grace"), &json!(false)));
+    // Your own id is yourself.
+    ex(&mut s, "team.linkDevice", json!({"team": SERVER, "member": "m1"}));
+    assert!(matches!(script.lock().unwrap().asked.last(), Some((_, Some(Admin::LinkDevice { member: None, .. })))));
+    for bad in [json!({"days": 0}), json!({"days": 31}), json!({"member": "../m2"}), json!({"member": 7})] {
+        let mut p = json!({"team": SERVER});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        let e = err(&mut s, "team.linkDevice", p);
+        assert!(e.contains("`days`") || e.contains("`member`"), "{e}");
+    }
+
+    // Not an admin: the server's refusal, for someone else; your own works.
+    let (mut m, _) = member_of(false);
+    assert!(err(&mut m, "team.linkDevice", json!({"team": SERVER, "member": "m2"})).contains("admins only"));
+    // A server older than device links: it says so, and the team is fine.
+    let (mut o, script) = member_of(false);
+    script.lock().unwrap().older = true;
+    let e = err(&mut o, "team.linkDevice", json!({"team": SERVER}));
+    assert!(e.contains("can't link another device"), "{e}");
+    assert_eq!(ex(&mut o, "team.list", json!({}))["teams"][0]["problem"], Value::Null);
+}
+
+#[test]
+fn a_role_is_one_choice_that_sets_access_and_admin_together() {
+    let (mut s, script) = member_of(true);
+    let listed = ex(&mut s, "team.members", json!({"team": SERVER}));
+    let roles: Vec<&str> = listed["members"].as_array().unwrap().iter().filter_map(|m| m["role"].as_str()).collect();
+    assert_eq!(roles, ["admin", "view"]);
+    let grace = |script: &Arc<Mutex<Script>>| script.lock().unwrap().me_by_id("m2").map(|m| (m.access, m.admin)).unwrap();
+    let set = ex(&mut s, "team.setRole", json!({"team": SERVER, "id": "m2", "role": "admin"}));
+    assert_eq!((&set["access"], &set["admin"]), (&json!("edit"), &json!(true)), "an admin edits");
+    assert_eq!(grace(&script), (Access::Edit, true));
+    ex(&mut s, "team.setRole", json!({"team": SERVER, "id": "m2", "role": "comment"}));
+    assert_eq!(grace(&script), (Access::Comment, false), "no longer an admin");
+    let kept = s.team_now(SERVER).and_then(|n| n.members.as_ref()).and_then(|l| l.iter().find(|m| m.id == "m2")).map(|m| (m.access, m.admin));
+    assert_eq!(kept, Some((Access::Comment, false)), "the list follows");
+    let e = err(&mut s, "team.setRole", json!({"team": SERVER, "id": "m2", "role": "owner"}));
+    assert!(e.contains("`role`"), "{e}");
+    // Your own: kept with the preferences too.
+    s.live.unsaved = false;
+    ex(&mut s, "team.setRole", json!({"team": SERVER, "id": "m1", "role": "edit"}));
+    assert!(!s.prefs.teams[0].admin && s.live.unsaved);
 }

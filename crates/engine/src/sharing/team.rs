@@ -10,7 +10,8 @@
 //! On a server whose operator keeps team members ([`crate::members`]), the same link opens the
 //! file for a member with their own key ([`member_link`]), and an invitation to the team is
 //! `figcraft://team?server=…&invite=<code>` ([`invite_link`]), in a browser
-//! `<web>#team=<that link>` ([`invite_web_link`]).
+//! `<web>#team=<that link>` ([`invite_web_link`]). The same link with `&device=1` ([`device_link`])
+//! adds one more device to an existing member.
 
 use figcraft_collab::message::{Access, Admin, AdminReply, MAX_TEAM};
 use serde_json::{Value, json};
@@ -131,15 +132,49 @@ pub fn invite_web_link(web: &str, server: &str, code: &str) -> String {
     format!("{web}#team={}", escaped(&invite_link(server, code)))
 }
 
+/// The link that adds one more device to a member of the team on `server`: the invitation the
+/// server made for that member (`Admin::LinkDevice`) with its `code`, marked `&device=1`. Joining
+/// with it gives the same member one more key of their own and asks no name. A secret until it is
+/// used or expires: it signs a device in as that member.
+pub fn device_link(server: &str, code: &str) -> String {
+    format!("{}&device=1", invite_link(server, code))
+}
+
+/// The same device link in the server's browser build at `web`, in the address's fragment.
+pub fn device_web_link(web: &str, server: &str, code: &str) -> String {
+    format!("{web}#team={}", escaped(&device_link(server, code)))
+}
+
+/// What an invitation link names: the team's server, the invitation's code, and whether it adds a
+/// device to an existing member ([`device_link`]) rather than a new member.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Invitation {
+    pub server: String,
+    /// A secret: never logged or shown.
+    pub code: String,
+    pub device: bool,
+}
+
+impl std::fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invitation").field("server", &self.server).field("device", &self.device).finish_non_exhaustive()
+    }
+}
+
 /// What isn't an invitation link says.
 const NOT_INVITE: &str = "that's not an invitation to a team: expected figcraft://team?server=…&invite=… (or a browser link with #team=…)";
 
-/// The team's server and the invitation's code an invitation link names: the app's link
-/// ([`invite_link`]) or the browser's ([`invite_web_link`]), with spaces, quotes or angle brackets
+/// The team's server and the invitation's code an invitation link names ([`parse_invitation`]).
+pub fn parse_invite(link: &str) -> std::result::Result<(String, String), String> {
+    parse_invitation(link).map(|i| (i.server, i.code))
+}
+
+/// What an invitation link names: the app's link ([`invite_link`], [`device_link`]) or the
+/// browser's ([`invite_web_link`], [`device_web_link`]), with spaces, quotes or angle brackets
 /// around it. A server whose links pin its certificate (`&cert=…`) comes with the pin
 /// (`wss://host/?cert=…`, as [`kept_server`] keeps it). Errors never echo the link (it carries the
 /// code).
-pub fn parse_invite(link: &str) -> std::result::Result<(String, String), String> {
+pub fn parse_invitation(link: &str) -> std::result::Result<Invitation, String> {
     let link = figcraft_collab::address::clean(link);
     if link.len() > 3 * figcraft_collab::address::MAX_LINK {
         return Err(NOT_INVITE.into());
@@ -169,7 +204,8 @@ pub fn parse_invite(link: &str) -> std::result::Result<(String, String), String>
         Some(_) => return Err("the invitation's certificate (cert=) isn't a SHA-256 for a wss:// server".into()),
     };
     let code = value("invite").filter(|c| valid_secret(c)).ok_or("the invitation has no valid code")?;
-    Ok((server, code))
+    let device = value("device").is_some_and(|d| d == "1" || d.eq_ignore_ascii_case("true"));
+    Ok(Invitation { server, code, device })
 }
 
 /// A key or code as servers make them (URL-safe base64 or hex: 16 to 128 characters).
