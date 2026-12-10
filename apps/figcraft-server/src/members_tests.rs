@@ -345,6 +345,34 @@ fn the_last_admin_stays_one() {
 }
 
 #[test]
+fn a_removed_or_demoted_admin_loses_the_invitations_they_made() {
+    let dir = TempDir::new("members-invites-back");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let open = invitation(dir.path(), addr, Access::Edit, true, 0, None);
+    let (_boss, _) = member(dir.path(), addr, "Boss", Access::Edit, true);
+    let stash = |key: &str| {
+        let (mut team, _) = open_team(addr, key).unwrap();
+        match request(&mut team, Admin::Invite { access: Access::Edit, admin: true, label: String::new(), max_uses: 0, expires: None }) {
+            AdminReply::Invited(i) => i.code,
+            other => panic!("not invited: {other:?}"),
+        }
+    };
+    // Mallory, an admin, keeps an invitation for later, then is removed: it no longer joins.
+    let mallory = redeem(addr, &open, "Mallory").unwrap();
+    let kept = stash(&mallory.key);
+    assert_eq!(operator(dir.path(), addr, Admin::RemoveMember { id: mallory.team.me.id.clone() }), AdminReply::Done);
+    assert!(redeem(addr, &kept, "Mallory").is_err_and(|e| e.contains("isn't valid")));
+    // Demoted, the same.
+    let (eve_key, eve) = member(dir.path(), addr, "Eve", Access::Edit, true);
+    let kept = stash(&eve_key);
+    assert_eq!(operator(dir.path(), addr, Admin::SetMember { id: eve.id.clone(), access: Access::Edit, admin: false }), AdminReply::Done);
+    assert!(redeem(addr, &kept, "Eve again").is_err_and(|e| e.contains("isn't valid")));
+    // The invitation Mallory joined with is the operator's: it works until it is revoked.
+    assert!(redeem(addr, &open, "Mallory").is_ok());
+}
+
+#[test]
 fn a_library_connection_opened_with_a_members_key_ends_with_them() {
     let dir = TempDir::new("members-library");
     let server = crate::start(&crew(dir.path())).unwrap();

@@ -408,7 +408,8 @@ impl Store {
     }
 
     /// Change member `id`'s access and whether they are an admin: their open connections end (they
-    /// join again with what they may do now). The last admin stays one.
+    /// join again with what they may do now), and an admin who stops being one takes back the
+    /// invitations they made. The last admin stays one.
     fn set_member(&mut self, id: &str, access: Access, admin: bool) -> Handled {
         let changed = self.roster().and_then(|r| {
             let at = r.at(id)?;
@@ -420,6 +421,9 @@ impl Store {
                 return Ok(None);
             }
             let mut next = r.clone();
+            if m.admin && !admin {
+                next.invites.retain(|i| i.by != id);
+            }
             if let Some(m) = next.members.get_mut(at) {
                 (m.access, m.admin) = (access, admin);
             }
@@ -438,8 +442,8 @@ impl Store {
         }
     }
 
-    /// Take member `id` out of the team: their key stops working and their open connections end,
-    /// told `why`. The last admin stays.
+    /// Take member `id` out of the team: their key stops working, their open connections end, told
+    /// `why`, and the invitations they made stop working. The last admin stays.
     fn remove_member(&mut self, id: &str, why: &str) -> Handled {
         let next = self.roster().and_then(|r| {
             let at = r.at(id)?;
@@ -448,6 +452,7 @@ impl Store {
             }
             let mut next = r.clone();
             next.members.remove(at);
+            next.invites.retain(|i| i.by != id);
             Ok(next)
         });
         match next.and_then(|n| self.keep_roster(n)) {
