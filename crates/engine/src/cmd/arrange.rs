@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 move_world(doc, i, dx, dy)?;
             }
             if (dx, dy) != (0.0, 0.0) {
-                crate::board::stack_drops(doc, &ids);
+                crate::board::stack_drops(doc, &ids, &ids);
             }
             ok()
         }),

@@ -339,17 +339,18 @@ pub(crate) fn settle_stacks(doc: &mut Document, before: &Document, touched: &BTr
     }
 }
 
-/// Layers `moved` were let go after a drag, a nudge or `transform.move`: each sticky among them
+/// Layers `dropped` were let go after a drag, a nudge or `transform.move`: each sticky among them
 /// stays in its stack while its middle is on it, else leaves it, and joins the sticky or stack it
-/// lands on. Whether a stack was laid out.
-pub fn stack_drops(doc: &mut Document, moved: &[NodeId]) -> bool {
+/// lands on. Nothing in `moving` (the whole moved selection, `dropped` included) is a target.
+/// Whether a stack was laid out.
+pub fn stack_drops(doc: &mut Document, dropped: &[NodeId], moving: &[NodeId]) -> bool {
     if !is_board(doc) {
         return false;
     }
-    let stickies: Vec<NodeId> = moved.iter().copied().filter(|s| is_sticky(doc, *s) && !in_instance(doc, *s)).collect();
+    let stickies: Vec<NodeId> = dropped.iter().copied().filter(|s| is_sticky(doc, *s) && !in_instance(doc, *s)).collect();
     let mut changed = false;
     for s in stickies {
-        for k in drop_sticky(doc, s, moved) {
+        for k in drop_sticky(doc, s, moving) {
             changed = true;
             let _ = lay_out(doc, k);
         }

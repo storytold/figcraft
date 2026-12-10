@@ -480,6 +480,22 @@ fn an_arrow_reorders_overlapping_stickies_in_an_auto_layout_flow_without_stackin
     assert!(stacks(&s).is_empty(), "a reorder stacks nothing");
 }
 
+#[test]
+fn nudging_a_loose_sticky_with_one_in_a_flow_keeps_both_where_they_are() {
+    let mut s = board();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 600, "height": 300})).unwrap(), "id");
+    s.execute("node.set", &json!({"id": f, "props": {"layout": "horizontal", "padding": 0}})).unwrap();
+    let b = sticky_in(&mut s, f);
+    let a = sticky(&mut s, 40.0, 40.0);
+    let a_parent = node(&s, a).parent;
+    assert_ne!(a_parent, Some(f), "a is loose");
+    assert!(bx(&s, b).contains(bx(&s, a).center()), "a's middle is on b");
+    // Both selected: a moves freely, b steps in its flow; neither is the other's drop target.
+    s.execute("transform.nudge", &json!({"ids": [a, b], "dx": 1, "dy": 0})).unwrap();
+    assert_eq!((node(&s, a).parent, node(&s, b).parent), (a_parent, Some(f)), "the hierarchy is kept");
+    assert!(stacks(&s).is_empty(), "nothing stacks");
+}
+
 fn sticky_in(s: &mut Session, parent: NodeId) -> NodeId {
     id(&s.execute("board.sticky", &json!({"x": 0, "y": 0, "parent": parent})).unwrap(), "id")
 }
