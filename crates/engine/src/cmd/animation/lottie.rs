@@ -208,10 +208,11 @@ impl Writer<'_> {
             _ => outline.clone(),
         };
         if let NodeKind::Vector { network } = &n.kind
-            && network.regions.iter().any(|r| r.fills.is_some())
+            && network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some())
         {
-            // Regions with paints of their own: each region in a group with its paints (or the
-            // layer's) and its own fill rule, later regions on top, as they are drawn.
+            // Regions with paints or a paint frame of their own, as the renderer draws them: each
+            // region in a group with its paints (or the layer's) and its own fill rule, later
+            // regions on top.
             let net = geometry::drawn_network(network, n.corners.smoothing);
             let mut out = Vec::new();
             if !stroked.is_empty() && !strokes.is_empty() {
@@ -565,6 +566,35 @@ mod tests {
         // Top first: the inner square, drawn last, then the outer one.
         assert_eq!((colour(&groups[0]), colour(&groups[1])), (vec![json!([0.0, 1.0, 0.0])], vec![json!([0.0, 0.0, 1.0])]));
         assert!(warnings.iter().any(|w| w.contains("Squares") && w.contains("gradient")), "{warnings:?}");
+    }
+
+    #[test]
+    fn regions_with_their_own_paint_frame_fill_each_on_their_own() {
+        let (mut s, frame) = stage();
+        let v = nested_squares(&mut s, &frame);
+        if let figcraft_doc::NodeKind::Vector { network } = &mut s.doc_mut().expect("doc").node_mut(v).expect("vector").kind {
+            // The squares as two even-odd regions taking the layer's fill, each in its own paint
+            // frame: the canvas fills both, the inner one is no hole.
+            let space = figcraft_doc::RegionPaintSpace { width: 40.0, height: 40.0, transform: figcraft_geom::Affine::IDENTITY };
+            let loops: Vec<_> = network.regions.iter().flat_map(|r| r.loops.clone()).collect();
+            network.regions = loops
+                .into_iter()
+                .map(|lp| figcraft_doc::Region {
+                    loops: vec![lp],
+                    winding: figcraft_doc::WindingRule::EvenOdd,
+                    paint_space: Some(space),
+                    ..Default::default()
+                })
+                .collect();
+        }
+        let (lottie, _) = export(&s, &frame, 1000);
+        let groups = layer(&lottie, "Squares")["shapes"].as_array().expect("shapes").clone();
+        assert_eq!(groups.len(), 2, "a group per region: {groups:?}");
+        for g in &groups {
+            let mut fills = Vec::new();
+            items(&g["it"], "fl", &mut fills);
+            assert_eq!(fills.len(), 1, "each region filled with the layer's fill: {g}");
+        }
     }
 
     #[test]
