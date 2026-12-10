@@ -138,14 +138,19 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.saveVersion" => crate::versions::start_save(app),
         "branch.create" => crate::versions::start_branch(app),
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,
-        "file.exportFramesPdf" => export_page_file(app, id, "pdf", json!({})),
-        "file.exportPrototypeHtml" => export_page_file(app, id, "html", json!({})),
-        "motion.export" => export_page_file(app, id, "mp4", json!({"format": "mp4"})),
+        "file.exportFramesPdf" => export_page_file(app, id, "pdf"),
+        "file.exportPrototypeHtml" => export_page_file(app, id, "html"),
+        // Rendered and encoded off the UI thread: a long animation would freeze the window.
+        #[cfg(not(target_arch = "wasm32"))]
+        "motion.export" => {
+            let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
+            app.pick_save(tr("Export"), &format!("{name}.mp4"), &["mp4"], crate::control_async::spawn_video_export);
+        }
         "file.exportMarkdown" => {
             let sel = app.session.selection();
             let doc = app.session.doc().ok();
             if matches!((doc, &sel[..]), (Some(d), [i]) if figcraft_engine::markdown_doc::document_of(d, *i).is_some()) {
-                export_page_file(app, id, "md", json!({}));
+                export_page_file(app, id, "md");
             } else {
                 app.toast(tr("Select a document to export it as Markdown"));
             }
@@ -283,14 +288,14 @@ pub fn invoke(app: &mut FigApp, id: &str) {
     }
 }
 
-/// Every visible top-level frame of the page in one file (`id` with `params` writes it, `ext` names
-/// it), through a save dialog or a browser download: a PDF page each, the prototype as HTML, or the
-/// page's animation as MP4; or the selected document's Markdown. The toast counts what was left out.
-fn export_page_file(app: &mut FigApp, id: &str, ext: &str, params: serde_json::Value) {
+/// Every visible top-level frame of the page in one file (`id` writes it, `ext` names it), through
+/// a save dialog or a browser download: a PDF page each, or the prototype as HTML; or the selected
+/// document's Markdown. The toast counts what was left out.
+fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
     let file = format!("{name}.{ext}");
     if app.services.downloads() {
-        if let Some(mut r) = app.run(id, params)
+        if let Some(mut r) = app.run(id, json!({}))
             && app.download(&file, &r)
         {
             r["name"] = json!(file);
@@ -300,9 +305,7 @@ fn export_page_file(app: &mut FigApp, id: &str, ext: &str, params: serde_json::V
     }
     let id = id.to_string();
     app.pick_save(tr("Export"), &file, &[ext], move |app, p| {
-        let mut params = params;
-        params["path"] = json!(p.to_string_lossy());
-        if let Some(r) = app.run(&id, params) {
+        if let Some(r) = app.run(&id, json!({"path": p.to_string_lossy()})) {
             crate::dialogs::fig_exported(app, &r);
         }
     });

@@ -684,7 +684,7 @@ whatever FigCraft's settings say, as above.
   without `path`. Refused with the reason, before anything is drawn: when nothing there is
   animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
   and in the browser version, which has no video encoder. File ▸ Export animation as MP4… exports
-  the current page through it, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
+  the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

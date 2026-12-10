@@ -192,7 +192,8 @@ are identical.
 - `--format mp4` (or an `<out>` ending in `.mp4`) writes the page's Motion timeline as an H.264
   video, e.g. `figcraft-cli export promo.figcraft --page Intro -o intro.mp4 --scale 2`: one frame
   per frame of the timeline at its frame rate, for its duration, drawn as a PNG export draws the
-  page's top-level layers (or `--node`) over an area that holds every frame, on white. A page with
+  page's top-level layers (or `--node`) over an area that holds every frame, on white. `--node`
+  plays its own page's timeline (with `--page`, it must be on that page). A page with
   nothing animated, more than 3600 frames, more than 2 billion pixels in all or a side past 8192
   pixels is refused with the reason. It is `motion.export {format: "mp4"}` (see `docs/mcp.md`).
 - `--strict` (with `fig`, `jam`, `penpot` or `xml`, the formats that report what they can't hold) turns

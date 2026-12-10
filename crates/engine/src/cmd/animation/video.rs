@@ -34,7 +34,7 @@ pub struct Video {
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let (page, ids) = exported(s, p)?;
-    let v = mp4(s.doc()?, page, &ids, num(p, "scale").unwrap_or(1.0))?;
+    let v = mp4(s.doc()?, page, &ids, num(p, "scale").unwrap_or(1.0), &|_, _| {})?;
     let mut r = json!({"format": "mp4", "frames": v.frames, "fps": v.fps, "duration": v.duration_ms, "width": v.width, "height": v.height});
     match string(p, "path") {
         Some(path) => {
@@ -52,7 +52,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `ids` (on `page`: its top-level layers, or one layer) as an MP4 of the page's timeline at
 /// `scale`; refused with the reason when nothing they show is animated or past the budgets.
-pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64) -> Result<Video> {
+/// `progress` hears (frames drawn, frames in all) after each frame.
+pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
     if !(scale.is_finite() && scale > 0.0 && scale <= ExportSize::MAX_SCALE) {
         return Err(bad(CMD, format!("`scale` must be above 0 and at most {}", ExportSize::MAX_SCALE)));
     }
@@ -92,6 +93,7 @@ pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64) -> Result<V
     let mut video = Mp4Encoder::new(w, h, timeline.fps).map_err(EngineError::Other)?;
     for i in 0..frames {
         video.push(&frame(&at(i), ids, area, scale)?).map_err(EngineError::Other)?;
+        progress(i + 1, frames);
     }
     let (width, height) = video.size();
     let bytes = video.finish(u64::from(timeline.duration_ms)).map_err(EngineError::Other)?;

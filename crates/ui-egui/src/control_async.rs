@@ -6,8 +6,10 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use base64::Engine as _;
 use egui::Context;
@@ -18,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::control::{ControlReply, ControlRequest, in_document};
+use crate::i18n::{tr, trf};
 
 enum DoneSave {
     Control { id: Value, reply: Sender<ControlReply>, result: Result<CompletedNativeSave, String> },
@@ -34,12 +37,22 @@ pub(crate) struct AsyncControl {
     /// that one is committed, whichever tab is in front by then, under the file access roots the
     /// choice was made in (an agent's shortcut keeps its own).
     save_again: Vec<(u64, Option<Arc<Roots>>)>,
+    /// The video File ▸ Export animation as MP4… is writing, one at a time.
+    video: Option<VideoExport>,
+}
+
+/// A video export running on its worker: the frames it has drawn and has in all, the last count
+/// shown, and its outcome (the file's name, or why it failed).
+struct VideoExport {
+    progress: Arc<[AtomicU32; 2]>,
+    shown: u32,
+    done: Receiver<Result<String, String>>,
 }
 
 impl Default for AsyncControl {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx, in_flight: 0, save_again: Vec::new() }
+        Self { tx, rx, in_flight: 0, save_again: Vec::new(), video: None }
     }
 }
 
@@ -52,6 +65,7 @@ impl AsyncControl {
 /// Poll completed background saves on the UI thread, committing their saved state and delivering
 /// control replies without blocking.
 pub(crate) fn poll(app: &mut FigApp, ctx: &Context) {
+    poll_video(app);
     let completed: Vec<DoneSave> = app.async_control.rx.try_iter().collect();
     if completed.is_empty() {
         return;
@@ -91,6 +105,93 @@ fn finish(app: &mut FigApp, done: DoneSave) {
         if front < app.session.docs.len() {
             app.session.active = front;
         }
+    }
+}
+
+/// Export the current page's Motion timeline as an MP4 to `path` on a worker thread, from a
+/// snapshot of the document: the window stays responsive, the toast counts the frames drawn, and
+/// says where the file went or why it failed.
+pub(crate) fn spawn_video_export(app: &mut FigApp, path: PathBuf) {
+    if app.async_control.video.is_some() {
+        app.toast(tr("A video is already being exported"));
+        return;
+    }
+    let snapshot = app.session.page().and_then(|page| {
+        let doc = Arc::clone(&app.session.ds()?.doc);
+        let ids = doc.node(page).map(|p| p.children.clone()).unwrap_or_default();
+        Ok((doc, page, ids))
+    });
+    let (doc, page, ids) = match snapshot {
+        Ok(v) => v,
+        Err(e) => return app.show_error(e.to_string()),
+    };
+    let roots = figcraft_engine::file_access::current().or_else(|| app.automation_roots.clone());
+    let progress: Arc<[AtomicU32; 2]> = Arc::default();
+    let (tx, done) = std::sync::mpsc::channel();
+    let (counts, repaint) = (Arc::clone(&progress), app.ui_context.clone());
+    let spawned = std::thread::Builder::new().name("figcraft-video".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
+        let tick = |drawn: u32, all: u32| {
+            counts[1].store(all, Ordering::Relaxed);
+            counts[0].store(drawn, Ordering::Relaxed);
+            if let Some(ctx) = &repaint {
+                ctx.request_repaint();
+            }
+        };
+        // A panic is an error, so the export always ends.
+        let result = figcraft_engine::file_access::confined(roots.as_ref(), || {
+            figcraft_engine::guard::run("motion.export", || {
+                let video = figcraft_engine::cmd::animation::video::mp4(&doc, page, &ids, 1.0, &tick)?;
+                figcraft_engine::file_access::write(&path, &video.bytes)?;
+                Ok(path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()))
+            })
+        });
+        let _ = tx.send(result.map_err(|e| e.to_string()));
+        if let Some(ctx) = &repaint {
+            ctx.request_repaint();
+        }
+    });
+    match spawned {
+        Ok(_) => {
+            app.async_control.video = Some(VideoExport { progress, shown: 0, done });
+            app.toast(tr("Exporting video…"));
+        }
+        Err(e) => app.show_error(e.to_string()),
+    }
+}
+
+/// Show the video export's progress, and its outcome once it ends.
+fn poll_video(app: &mut FigApp) {
+    let Some(v) = app.async_control.video.as_mut() else { return };
+    match v.done.try_recv() {
+        Ok(result) => {
+            app.async_control.video = None;
+            match result {
+                Ok(name) => app.toast(trf("Exported {name}", &[("name", &name)])),
+                Err(e) => app.show_error(e),
+            }
+        }
+        Err(TryRecvError::Disconnected) => {
+            app.async_control.video = None;
+            app.show_error(tr("The video export stopped before it finished").to_string());
+        }
+        Err(TryRecvError::Empty) => {
+            let (drawn, all) = (v.progress[0].load(Ordering::Relaxed), v.progress[1].load(Ordering::Relaxed));
+            if drawn != v.shown && all > 0 {
+                v.shown = drawn;
+                // Replaces the toast in place: the notifications keep only the start and the end.
+                let msg = trf("Exporting video: frame {drawn} of {all}", &[("drawn", &drawn.to_string()), ("all", &all.to_string())]);
+                app.ui.toast = Some((msg, crate::clock::ToastClock::Raised));
+            }
+        }
+    }
+}
+
+/// Test hook: wait for the video export in flight to end and show its outcome.
+#[cfg(test)]
+pub(crate) fn finish_video(app: &mut FigApp) {
+    while app.async_control.video.is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        poll_video(app);
     }
 }
 
@@ -246,5 +347,54 @@ fn dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<C
             let _ = r.reply.send(ControlReply { id: r.id, result: Err(err) });
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod video_tests {
+    use std::path::PathBuf;
+
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    use crate::{DialogFuture, FigApp, Services};
+
+    /// The save dialog answers `self.0`.
+    struct SaveTo(PathBuf);
+
+    impl Services for SaveTo {
+        fn pick_save(&mut self, _title: &str, _name: &str, _exts: &[&str]) -> DialogFuture {
+            Box::pin(std::future::ready(Some(self.0.clone())))
+        }
+    }
+
+    fn toast(app: &FigApp) -> String {
+        app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+    }
+
+    /// File ▸ Export animation as MP4… writes the video on a worker: the menu returns before the
+    /// file is there, and the toast says when it is.
+    #[test]
+    fn the_menu_exports_the_video_off_the_ui_thread() {
+        let dir = std::env::temp_dir().join(format!("figcraft-video-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("slide.mp4");
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        for (time, x) in [(0, 0), (500, 80)] {
+            s.execute("motion.keyframe", &json!({"ids": [r], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}})).unwrap();
+        }
+        let mut app = FigApp::new(s, Box::new(SaveTo(out.clone())));
+        crate::menus::invoke(&mut app, "motion.export");
+        app.poll_dialog(&egui::Context::default());
+        assert!(app.async_control.video.is_some(), "running on its worker");
+        assert!(toast(&app).starts_with("Exporting video"), "{}", toast(&app));
+        // A second export waits for the first.
+        super::spawn_video_export(&mut app, dir.join("other.mp4"));
+        assert_eq!(toast(&app), "A video is already being exported");
+        super::finish_video(&mut app);
+        assert_eq!(toast(&app), "Exported slide.mp4");
+        assert!(figcraft_format::video::size(&std::fs::read(&out).unwrap()).is_some(), "a video the reader plays");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
