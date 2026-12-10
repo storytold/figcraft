@@ -313,7 +313,9 @@ client holds at most 65,536 messages (and that many bytes) behind a lean welcome
 connection holds the welcome and everything after it until every image is there, checks that each
 image is as long as the welcome said and that its bytes hash to its key before keeping or showing
 it (a server that sends anything else ends the join; bytes from the cache that fail the check are
-asked of the server instead), and only then hands the engine the welcome with the images filled in,
+asked of the server instead, and the browser copies a cached image out of IndexedDB only if it is
+as long as the welcome says, each key once, so a lookup never holds more than the images listed),
+and only then hands the engine the welcome with the images filled in,
 so the engine and the sync client see a whole document as before. Images in later batches are kept
 too. A cache that doesn't answer within 10 s is given up on (every image is asked for). The
 image-less base is small even for a large file, so the server keeps it cached per sequence number

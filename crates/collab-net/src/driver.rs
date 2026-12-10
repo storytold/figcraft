@@ -48,11 +48,47 @@ pub(crate) trait Socket {
 /// Where a client keeps the images it has seen, by content hash (the browser's IndexedDB), so a
 /// file it opens again comes without them ([`message::IMAGE_CACHE`]).
 pub(crate) trait ImageStore {
-    /// Look up `keys`; what is found comes back through [`Driver::found`] with `lookup` (later,
-    /// never from inside this call), which takes only bytes that still hash to their key.
-    fn find(&mut self, lookup: u64, keys: Vec<String>);
+    /// Look up `wanted`, each key with the length the welcome gives its image, copying out only
+    /// what a [`Lookup`] of them takes; what is found comes back through [`Driver::found`] with
+    /// `lookup` (later, never from inside this call), which takes only bytes that still hash to
+    /// their key.
+    fn find(&mut self, lookup: u64, wanted: Vec<(String, u64)>);
     /// Keep these images (their bytes hash to their keys).
     fn keep(&mut self, images: Vec<(String, Arc<Vec<u8>>)>);
+}
+
+/// What a cache lookup copies out of the cache as its values come: a value is copied only if it is
+/// as long as the welcome says its key's image is, each key once, and no more bytes in all than
+/// the welcome's images declare. So whatever the cache holds, a lookup holds no more than the
+/// images the welcome's limits were checked with; a value of another length is passed over, and
+/// the server is asked for that image (and what it sends is kept in its place).
+pub(crate) struct Lookup {
+    lens: HashMap<String, u64>,
+    left: u64,
+    found: Vec<(String, Arc<Vec<u8>>)>,
+}
+
+impl Lookup {
+    pub(crate) fn new(wanted: Vec<(String, u64)>) -> Self {
+        let left = wanted.iter().fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
+        Self { lens: wanted.into_iter().collect(), left, found: Vec::new() }
+    }
+
+    /// A kept value of `len` bytes under `key`: `copy` makes its bytes, and runs only if the
+    /// lookup takes it.
+    pub(crate) fn offer(&mut self, key: &str, len: u64, copy: impl FnOnce() -> Vec<u8>) {
+        if self.lens.get(key) != Some(&len) || len > self.left {
+            return;
+        }
+        self.lens.remove(key);
+        self.left -= len;
+        self.found.push((key.to_string(), Arc::new(copy())));
+    }
+
+    /// What was taken, for [`Driver::found`].
+    pub(crate) fn found(self) -> Vec<(String, Arc<Vec<u8>>)> {
+        self.found
+    }
 }
 
 /// How long the cache may take to answer before the server is asked for every image.
@@ -416,7 +452,9 @@ impl<S: Socket> Driver<S> {
             return self.end(crate::join::too_large(&self.cfg.limits), now);
         }
         let wanted: HashMap<String, usize> = images.iter().enumerate().map(|(i, img)| (img.key.clone(), i)).collect();
-        let keys: Vec<String> = images.iter().map(|img| img.key.clone()).collect();
+        // Each key once, with the length its bytes are filled in with (`Filling::fill`).
+        let keys: Vec<(String, u64)> =
+            images.iter().enumerate().filter(|(i, img)| wanted.get(&img.key) == Some(i)).map(|(_, img)| (img.key.clone(), img.len)).collect();
         self.lookups = self.lookups.wrapping_add(1);
         let f = Filling {
             welcome,

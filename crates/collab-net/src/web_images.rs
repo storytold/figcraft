@@ -5,9 +5,9 @@
 //!
 //! Everything is best effort: a browser without IndexedDB (or one that refuses it, as some private
 //! windows do) finds nothing and keeps nothing, and the server sends every image as before. Only
-//! bytes that hash to their key are kept (the connection checks them first), and what is read back
-//! is checked again by the connection: an entry that is no longer what its key names is asked of
-//! the server and kept anew.
+//! bytes that hash to their key are kept (the connection checks them first). What is read back is
+//! copied out only if it is as long as the welcome says ([`Lookup`]), and checked again by the
+//! connection: an entry that is no longer what its key names is asked of the server and kept anew.
 //!
 //! [`message::IMAGE_CACHE`]: figcraft_collab::message::IMAGE_CACHE
 //! [`Driver`]: crate::driver::Driver
@@ -21,7 +21,7 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use web_sys::{IdbDatabase, IdbOpenDbRequest, IdbRequest, IdbTransactionMode};
 
-use crate::driver::ImageStore;
+use crate::driver::{ImageStore, Lookup};
 
 const DB_NAME: &str = "figcraft-images";
 const DB_VERSION: u32 = 1;
@@ -141,7 +141,7 @@ pub(crate) struct IdbImages {
 }
 
 impl ImageStore for IdbImages {
-    fn find(&mut self, lookup: u64, keys: Vec<String>) {
+    fn find(&mut self, lookup: u64, wanted: Vec<(String, u64)>) {
         let conn = self.conn;
         let answer = move |found: Images| {
             later(move || crate::web::with_driver(conn, move |d, now| d.found(lookup, found, now)));
@@ -150,22 +150,25 @@ impl ImageStore for IdbImages {
             let Some(db) = db else { return answer(Vec::new()) };
             let store = db.transaction_with_str_and_mode(STORE, IdbTransactionMode::Readonly).and_then(|tx| Ok((tx.object_store(STORE)?, tx)));
             let Ok((store, tx)) = store else { return answer(Vec::new()) };
-            let found: Rc<RefCell<Option<Images>>> = Rc::new(RefCell::new(Some(Vec::new())));
+            let keys: Vec<String> = wanted.iter().map(|(key, _)| key.clone()).collect();
+            let taken: Rc<RefCell<Option<Lookup>>> = Rc::new(RefCell::new(Some(Lookup::new(wanted))));
             for key in keys {
                 let Ok(req) = store.get(&JsValue::from_str(&key)) else { continue };
-                let (found, r) = (found.clone(), req.clone());
+                let (taken, r) = (taken.clone(), req.clone());
                 let got = Closure::once_into_js(move || {
-                    let bytes = result(&r).and_then(|v| v.dyn_into::<js_sys::Uint8Array>().ok()).map(|a| a.to_vec());
-                    if let (Some(bytes), Some(list)) = (bytes, found.borrow_mut().as_mut()) {
-                        list.push((key, Arc::new(bytes)));
+                    let Some(array) = result(&r).and_then(|v| v.dyn_into::<js_sys::Uint8Array>().ok()) else { return };
+                    // Measured where it is, and copied into this program's memory only if the
+                    // lookup takes it.
+                    if let Some(lookup) = taken.borrow_mut().as_mut() {
+                        lookup.offer(&key, u64::from(array.length()), || array.to_vec());
                     }
                 });
                 req.set_onsuccess(Some(got.unchecked_ref()));
             }
             // Once every lookup is done (or the transaction failed: with what was found by then).
             let finish = Rc::new(RefCell::new(Some(move || {
-                if let Some(list) = found.borrow_mut().take() {
-                    answer(list);
+                if let Some(lookup) = taken.borrow_mut().take() {
+                    answer(lookup.found());
                 }
             })));
             // `error` can come once per failed lookup before the `abort`: these may run more than

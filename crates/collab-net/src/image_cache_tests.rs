@@ -3,7 +3,7 @@
 //! first and then from the server, keeps what the server sends, and checks it. Driven against a
 //! real session server ([`Server`]) through a scripted socket.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use figcraft_collab::{Client, Limits, Outgoing, Server};
 use figcraft_doc::{Document, ImageData};
 use figcraft_engine::live::Event;
 
-use crate::driver::{Driver, IMAGE_BATCH, IMAGES_IN_FLIGHT, ImageStore, LOOKUP_TIMEOUT, MAX_HELD, Socket};
+use crate::driver::{Driver, IMAGE_BATCH, IMAGES_IN_FLIGHT, ImageStore, LOOKUP_TIMEOUT, Lookup, MAX_HELD, Socket};
 use crate::inbox::Inbox;
 use crate::invite::Invite;
 use crate::join::GuestConfig;
@@ -48,15 +48,15 @@ impl Socket for Wire {
 #[derive(Default)]
 struct Kept {
     images: HashMap<String, Arc<Vec<u8>>>,
-    lookups: Vec<(u64, Vec<String>)>,
+    lookups: Vec<(u64, Vec<(String, u64)>)>,
 }
 
 #[derive(Clone, Default)]
 struct Memory(Rc<RefCell<Kept>>);
 
 impl ImageStore for Memory {
-    fn find(&mut self, lookup: u64, keys: Vec<String>) {
-        self.0.borrow_mut().lookups.push((lookup, keys));
+    fn find(&mut self, lookup: u64, wanted: Vec<(String, u64)>) {
+        self.0.borrow_mut().lookups.push((lookup, wanted));
     }
     fn keep(&mut self, images: Vec<(String, Arc<Vec<u8>>)>) {
         self.0.borrow_mut().images.extend(images);
@@ -64,11 +64,18 @@ impl ImageStore for Memory {
 }
 
 impl Memory {
-    /// Answer the last lookup with what is kept (as the browser's cache does, later).
+    /// Answer the last lookup with what is kept (as the browser's cache does, later, and through a
+    /// [`Lookup`] as it does).
     fn answer(&self, d: &mut Driver<Wire>, now: Instant) {
-        let (lookup, keys) = self.0.borrow_mut().lookups.pop().expect("a lookup");
-        let found = keys.iter().filter_map(|k| self.0.borrow().images.get(k).map(|b| (k.clone(), b.clone()))).collect();
-        d.found(lookup, found, now);
+        let (lookup, wanted) = self.0.borrow_mut().lookups.pop().expect("a lookup");
+        let keys: Vec<String> = wanted.iter().map(|(k, _)| k.clone()).collect();
+        let mut taken = Lookup::new(wanted);
+        for k in keys {
+            if let Some(b) = self.0.borrow().images.get(&k) {
+                taken.offer(&k, b.len() as u64, || b.to_vec());
+            }
+        }
+        d.found(lookup, taken.found(), now);
     }
 }
 
@@ -500,4 +507,33 @@ fn pictures_beyond_what_a_delta_snapshot_may_build_are_not_fetched() {
     assert!(d.done(), "the join ends before anything is asked for");
     assert!(store.0.borrow().lookups.is_empty());
     assert!(inbox.drain().iter().all(|e| !matches!(e, Event::Sync(_))));
+}
+
+#[test]
+fn a_cache_lookup_copies_only_what_the_welcome_declared() {
+    let wanted = vec![("a".to_string(), 4096), ("b".to_string(), 8192)];
+    let declared: u64 = wanted.iter().map(|(_, n)| n).sum();
+    let mut lookup = Lookup::new(wanted);
+    let copied = Cell::new(0u64);
+    let copy = |n: u64| {
+        let copied = &copied;
+        move || {
+            copied.set(copied.get() + n);
+            vec![0; usize::try_from(n).unwrap()]
+        }
+    };
+    // A kept value longer than the welcome says (a damaged entry, or a server that lists the image
+    // shorter than it is) is measured where it is and not copied.
+    lookup.offer("a", 4096 * 64, copy(4096 * 64));
+    assert_eq!(copied.get(), 0, "a value of another length isn't copied");
+    lookup.offer("c", 4096, copy(4096));
+    assert_eq!(copied.get(), 0, "nor one the welcome doesn't list");
+    lookup.offer("a", 4096, copy(4096));
+    lookup.offer("a", 4096, copy(4096));
+    lookup.offer("b", 8192, copy(8192));
+    lookup.offer("b", 8192, copy(8192));
+    assert!(copied.get() <= declared, "never more than the welcome's images");
+    let found = lookup.found();
+    assert_eq!(found.len(), 2, "each key once");
+    assert!(found.iter().all(|(k, b)| (k == "a" && b.len() == 4096) || (k == "b" && b.len() == 8192)));
 }
