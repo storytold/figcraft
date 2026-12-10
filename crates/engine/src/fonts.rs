@@ -530,6 +530,8 @@ fn set_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `text.standIns`: the user's stand-ins and why entries of the environment variable were ignored.
 fn stand_ins(_: &mut Session, _: &Value) -> Result<Value> {
+    // Indexed first, so the notes say which entries name no installed family.
+    figcraft_text::scan_system_fonts();
     let (set, notes) = figcraft_text::user_stand_ins();
     Ok(json!({"standIns": set.iter().map(stand_in_json).collect::<Vec<_>>(), "notes": notes}))
 }

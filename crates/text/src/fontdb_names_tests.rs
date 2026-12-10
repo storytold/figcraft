@@ -346,3 +346,16 @@ fn a_stand_in_is_put_back_as_it_was() {
     assert_eq!(db.user_stand_in("Menlo"), None, "none set before: none again");
     assert_eq!(db.user_stand_ins().len(), 1, "the others are left alone");
 }
+
+#[test]
+fn an_environment_stand_in_naming_no_installed_family_is_noted_and_kept() {
+    let bytes: &'static [u8] = Box::leak(super::fallback_tests::synthetic_font_with_advance("Synthetic Stand-in", 500).into_boxed_slice());
+    let mut db = FontDb::default();
+    db.add(Face::from_bytes(FontBytes::Static(bytes), 0, Some("Inter"), Some("Regular")).unwrap());
+    db.load_stand_ins("SF Pro=Not Installed;Menlo=Inter");
+    assert!(db.stand_in_notes().is_empty(), "both are well formed");
+    let notes = db.unavailable_stand_in_notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("SF Pro") && notes[0].contains("Not Installed"));
+    assert_eq!(db.user_stand_ins().len(), 2, "kept, for a family installed later");
+}

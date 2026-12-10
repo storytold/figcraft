@@ -96,7 +96,8 @@ text draws in the first of them that is installed; when none is, the built-in st
 the default face apply. Only what draws changes: the family is still reported as missing (`info`
 prints its `missing font` line, naming the stand-in) and the layers keep its name. Entries that
 aren't `Family=A,B`, name an empty or overlong family, or name the family for itself are ignored;
-`text.standIns` lists why under `notes`. In a script, `text.standIn`, `text.standIns` and
+`text.standIns` lists why under `notes`, and also notes an entry none of whose families is
+installed (it is kept, so a family installed later draws). In a script, `text.standIn`, `text.standIns` and
 `text.clearStandIn` set, list and clear them for the rest of the run
 ([mcp.md](mcp.md) describes them, beside `text.missingFonts`).
 

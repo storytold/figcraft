@@ -547,7 +547,8 @@ whatever FigCraft's settings say, as above.
   none of `use` is, for an empty or overlong name, or when `family` is among `use`.
   `text.standIns` lists what is set (`{standIns: [{family, use, drawsWith, from: environment|command}],
   notes}`: `drawsWith` is null when none of `use` is installed, so the built-in stand-in or the
-  default face draws, and `notes` says why entries of the environment variable were ignored).
+  default face draws, and `notes` says why entries of the environment variable were ignored, and
+  which of them name no installed family). The Missing fonts window follows a stand-in change.
   `text.clearStandIn {family}` or `{all: true}` drops them again (`{cleared, refitted}`).
   `FIGCRAFT_FONT_STAND_INS="SF Pro=Pretendard,Inter;Menlo=JetBrains Mono"` sets stand-ins when
   fonts are first indexed ([cli.md](cli.md) has its format); `text.clearStandIn` clears those too.

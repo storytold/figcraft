@@ -1318,6 +1318,22 @@ impl FontDb {
         &self.stand_in_notes
     }
 
+    /// For each entry of [`STAND_INS_ENV`] none of whose families is installed (yet: the entry is
+    /// kept, so one installed later draws), a note that the built-in stand-in or default draws it.
+    /// Ask once the installed fonts are indexed.
+    pub fn unavailable_stand_in_notes(&self) -> Vec<String> {
+        self.user_stand_ins
+            .values()
+            .filter(|s| s.from_env && !s.uses.iter().any(|u| self.has_family(u)))
+            .map(|s| {
+                format!(
+                    "{STAND_INS_ENV}: none of {:?} for {:?} is installed, so the built-in stand-in or the default face draws it",
+                    s.uses, s.family
+                )
+            })
+            .collect()
+    }
+
     /// The family of the face that draws `family` + `style` when the family isn't installed
     /// ([`stand_in`](Self::stand_in)), so the user can be told what they see; `None` with no face
     /// at all. Styles of one family can come from different families: a weight installed as a
@@ -1897,10 +1913,16 @@ pub fn clear_stand_ins(family: Option<&str>) -> Vec<StandIn> {
 }
 
 /// The global db's user stand-ins ([`FontDb::user_stand_ins`]) and why entries of
-/// [`STAND_INS_ENV`] were ignored.
+/// [`STAND_INS_ENV`] were ignored, or (once the installed fonts are indexed) name no installed
+/// family.
 pub fn user_stand_ins() -> (Vec<StandIn>, Vec<String>) {
+    let known = installed_fonts_known();
     let db = db().read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    (db.user_stand_ins(), db.stand_in_notes().to_vec())
+    let mut notes = db.stand_in_notes().to_vec();
+    if known {
+        notes.extend(db.unavailable_stand_in_notes());
+    }
+    (db.user_stand_ins(), notes)
 }
 
 /// [`FontDb::user_stand_in`] with the global db.
