@@ -100,6 +100,8 @@ mod codes_tests;
 #[cfg(test)]
 mod comment_link_tests;
 #[cfg(test)]
+mod devices_tests;
+#[cfg(test)]
 mod directory_tests;
 #[cfg(test)]
 mod download_burst_tests;

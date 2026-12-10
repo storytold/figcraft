@@ -7,12 +7,14 @@
 //! takes back the invitations they made; two members never go by the same name.
 //!
 //! Kept in `<data>/members.json`, written atomically: the members (id, name, access, admin, when
-//! they joined, the SHA-256 of their key and the invitation they came with) and the invitations
-//! (id, the SHA-256 of their code, what they give, a label, uses and the most, expiry, when and by
-//! whom they were made). Keys and codes are 128 random bits, shown once and never kept; a presented
-//! one is hashed and compared with every member's or invitation's hash in constant time. A file
-//! that can't be read is reported and left alone: nobody joins or changes the team until it is
-//! restored, and nothing is written over it.
+//! they joined, the SHA-256 of each of their keys and the invitation they came with) and the
+//! invitations (id, the SHA-256 of their code, what they give, a label, uses and the most, expiry,
+//! when and by whom they were made). Keys and codes are 128 random bits, shown once and never kept;
+//! a presented one is hashed and compared with every key's or invitation's hash in constant time. A
+//! file that can't be read is reported and left alone: nobody joins or changes the team until it
+//! is restored, and nothing is written over it. A file from before several devices, with one
+//! `key_sha256` per member, is read as one key each and written in the new form with the next
+//! change.
 
 use figcraft_collab::message::{InviteInfo, MAX_INVITES, MAX_MEMBERS, MemberInfo, Membership, Signal, TeamInfo};
 
@@ -83,10 +85,27 @@ struct Member {
     admin: bool,
     /// When they joined (seconds since 1970, UTC).
     joined: u64,
-    /// SHA-256 of their key, hex.
-    key_sha256: String,
+    /// SHA-256 of each of their keys, hex: one per device they use the team on. A file from before
+    /// several devices kept one, as `key_sha256`.
+    #[serde(alias = "key_sha256", deserialize_with = "one_or_more")]
+    keys: Vec<String>,
     /// The invitation they joined with.
     via: String,
+}
+
+/// A member's `keys` as they are written (a list), or as a file from before several devices kept
+/// them (one hash).
+fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Keys {
+        One(String),
+        More(Vec<String>),
+    }
+    Ok(match Keys::deserialize(d)? {
+        Keys::One(key) => vec![key],
+        Keys::More(keys) => keys,
+    })
 }
 
 impl Member {
@@ -217,15 +236,17 @@ impl Store {
         Ok(())
     }
 
-    /// The member whose key `key` is: every member's hash is compared, in constant time, so timing
-    /// doesn't tell which one matched.
+    /// The member one of whose keys `key` is: every key's hash is compared, in constant time, so
+    /// timing doesn't tell which one matched.
     fn member_of(&self, key: &str) -> Option<&Member> {
         let roster = self.roster().ok()?;
         let presented = hash(key);
         let mut found = None;
         for m in &roster.members {
-            if same_secret(&presented, &m.key_sha256) {
-                found = Some(m);
+            for k in &m.keys {
+                if same_secret(&presented, k) {
+                    found = Some(m);
+                }
             }
         }
         found
@@ -289,7 +310,7 @@ impl Store {
             return Err(format!("this team is full: it has {MAX_MEMBERS} members, the most it may"));
         }
         let key = token::secret()?;
-        let member = Member { id: next.new_id()?, name, access, admin, joined: now(), key_sha256: hash(&key), via };
+        let member = Member { id: next.new_id()?, name, access, admin, joined: now(), keys: vec![hash(&key)], via };
         next.members.push(member.clone());
         self.keep_roster(next)?;
         log::info!("event=member_joined member={} invite={} ip={ip}", member.id, member.via);

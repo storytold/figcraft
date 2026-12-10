@@ -512,7 +512,7 @@ fn the_team_survives_a_restart() {
     assert!(matches!(request(&mut ada, Admin::Team), AdminReply::Team { files, .. } if files.iter().any(|f| f.file.id == file)));
     // Only hashes are kept: no key in the data directory.
     let kept = std::fs::read_to_string(dir.path().join(MEMBERS)).unwrap();
-    assert!(!kept.contains(&ada_key) && kept.contains("key_sha256"));
+    assert!(!kept.contains(&ada_key) && kept.contains(&crate::store::hash(&ada_key)));
     // Turned off, the keys open nothing (and the team is still there when it is turned on again).
     drop(server);
     let off = crate::start(&Config { members: false, ..crew(dir.path()) }).unwrap();
