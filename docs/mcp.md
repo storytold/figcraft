@@ -1909,11 +1909,13 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   The text also takes the path layer's effects when it has any, and its fills when text in them
   shows where it goes: the fills it draws (a fill at no opacity, or a gradient whose stops are all
   clear, draws nothing), laid bottom to top over what the canvas draws behind the path layer at 32
-  points along the way the text runs from `start` (the other way with `flip`; centred or
-  right-aligned text from half or all of its width before it), come out at least
-  0.15 away from it in OKLab at each of four points within the first two font sizes and at nine in
+  places along the way the text runs from `start` (the other way with `flip`; centred or
+  right-aligned text from half or all of its width before it), each sampled a quarter and half a
+  font size above the path on the side the glyphs stand, come out at least
+  0.15 away from it in OKLab at each of four places within the first two font sizes and at nine in
   ten of them all. A
-  gradient or image counts as showing unless an opaque solid fill above it covers it; a fill in a
+  gradient is judged at 17 colours along it, with its stops' alpha and its opacity, and must show at
+  every one; an image counts as showing unless an opaque fill above it covers it; a fill in a
   blend mode other than normal never does. The fills go with their style and variable bindings; otherwise the text keeps its own.
   The baseline follows the path from `start` (0..1 of its length); the text's horizontal alignment
   places it there (left starts, centre centres, right ends at it); `flip` runs it on the other side

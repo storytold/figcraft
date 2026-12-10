@@ -256,6 +256,15 @@ fn text_on_a_path_judges_the_fills_as_they_draw() {
     let (paints, text) = on_rect(&mut s, 900.0, clear);
     assert!(matches!(paints.as_slice(), [g] if g.solid_color().is_none()), "a clear gradient: {paints:?}");
     assert_ne!(text, paints, "a gradient with clear stops doesn't go to the text");
+    // A gradient as light as the page, or one drawn at a trace of opacity, can't be seen either.
+    for (y, fills) in [
+        (1300.0, json!([{"type": "linearGradient", "stops": ["#FFFFFF", "#FAFAFA"]}])),
+        (1500.0, json!([{"type": "linearGradient", "stops": ["#FF0000", "#0000FF"], "opacity": 0.02}])),
+    ] {
+        let (paints, text) = on_rect(&mut s, y, fills);
+        assert!(matches!(paints.as_slice(), [g] if g.solid_color().is_none()), "a gradient: {paints:?}");
+        assert_ne!(text, paints, "a gradient that hardly shows on the page doesn't go to the text");
+    }
     // Black lightening a white page draws white: a blended fill isn't taken on trust.
     let (paints, text) = on_rect(&mut s, 1100.0, json!([{"type": "solid", "color": "#000000", "blend": "lighten"}]));
     assert_eq!(paints.first().map(|p| p.blend), Some(figcraft_color::BlendMode::Lighten));
@@ -281,6 +290,21 @@ fn text_on_a_path_judges_its_fills_against_the_layers_below_it() {
     click(&mut s, 150.0, 250.0);
     let t = editing(&s).expect("typing starts on the dark shape's path");
     assert_eq!(fill_color(&s, t), Some(figcraft_color::Color::WHITE), "readable on the black below the path");
+}
+
+#[test]
+fn text_on_the_top_edge_of_a_dark_layer_judges_the_page_its_glyphs_stand_on() {
+    // A white shape over a black one of the same box: its top edge is the black's, and the glyphs
+    // stand above it, on the light page, where white could not be seen.
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100, "props": {"fill": "#000000"}})).unwrap();
+    let white = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100, "props": {"fill": "#FFFFFF"}})).unwrap());
+    let paints = s.doc().unwrap().node(white).unwrap().fills.clone();
+    s.set_tool(crate::tools::ToolId::TextOnPath);
+    click(&mut s, 150.0, 100.0);
+    let t = editing(&s).expect("typing starts on the white shape's top edge");
+    assert_ne!(s.doc().unwrap().node(t).unwrap().fills, paints, "white on the light page stays behind");
+    assert!(fill_color(&s, t).is_some_and(|c| c.is_dark()), "dark text on the light page above the edge");
 }
 
 #[test]
