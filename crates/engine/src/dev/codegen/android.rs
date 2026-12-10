@@ -16,8 +16,15 @@ enum Place<'a> {
     Root,
     /// In a `LinearLayout`: after the first child, the gap is the margin before the view.
     Linear { vertical: bool, gap: Option<&'a str> },
-    /// In a `ConstraintLayout`: pinned to the parent's top start corner at an offset.
-    Free { x: f64, y: f64 },
+    /// In a `ConstraintLayout`, at an offset inside the parent's padding: pinned to its top start
+    /// corner, or with `after` (the flow sibling before it, whether the flow is vertical, and the
+    /// gap) chained after that sibling along the flow and pinned across it.
+    Free { x: f64, y: f64, after: Option<(NodeId, bool, Option<&'a str>)> },
+}
+
+/// The id a view in a `ConstraintLayout` has, so a sibling can be chained after it.
+fn view_id(id: NodeId) -> String {
+    format!("layer_{}", id.0)
 }
 
 /// Android layout XML for a layer and its subtree: auto layout frames are `LinearLayout`s (their
@@ -153,6 +160,45 @@ fn gravity(l: &AutoLayout) -> Option<String> {
     (!g.is_empty()).then(|| g.join("|"))
 }
 
+/// The attributes that place view `id` in its parent (the namespaces on the root, an id in a
+/// `ConstraintLayout`), first.
+fn placement(place: Place, id: NodeId, a: &mut Vec<(&str, String)>) {
+    match place {
+        Place::Root => {
+            a.insert(0, ("xmlns:app", APP_NS.into()));
+            a.insert(0, ("xmlns:android", ANDROID_NS.into()));
+        }
+        Place::Free { .. } => a.insert(0, ("android:id", format!("@+id/{}", view_id(id)))),
+        Place::Linear { .. } => {}
+    }
+    match place {
+        Place::Root | Place::Linear { gap: None, .. } => {}
+        Place::Linear { vertical, gap: Some(g) } => {
+            a.push((if vertical { "android:layout_marginTop" } else { "android:layout_marginStart" }, g.into()))
+        }
+        Place::Free { x, y, after: None } => {
+            a.push(("app:layout_constraintStart_toStartOf", "parent".into()));
+            a.push(("app:layout_constraintTop_toTopOf", "parent".into()));
+            a.push(("android:layout_marginStart", format!("{}dp", num(x))));
+            a.push(("android:layout_marginTop", format!("{}dp", num(y))));
+        }
+        Place::Free { x, y, after: Some((prev, vertical, gap)) } => {
+            let prev = format!("@id/{}", view_id(prev));
+            if vertical {
+                a.push(("app:layout_constraintStart_toStartOf", "parent".into()));
+                a.push(("app:layout_constraintTop_toBottomOf", prev));
+                a.push(("android:layout_marginStart", format!("{}dp", num(x))));
+                a.extend(gap.map(|g| ("android:layout_marginTop", g.to_string())));
+            } else {
+                a.push(("app:layout_constraintStart_toEndOf", prev));
+                a.push(("app:layout_constraintTop_toTopOf", "parent".into()));
+                a.extend(gap.map(|g| ("android:layout_marginStart", g.to_string())));
+                a.push(("android:layout_marginTop", format!("{}dp", num(y))));
+            }
+        }
+    }
+}
+
 fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, out: &mut String) {
     let Some(n) = ctx.doc.node(id) else { return };
     let doc = ctx.doc;
@@ -161,25 +207,9 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, out: &mut String) {
         out.push_str(&format!("{pad}<!-- deeper layers left out -->\n"));
         return;
     }
-    let mut a: Vec<(&str, String)> = Vec::new();
-    if matches!(place, Place::Root) {
-        a.push(("xmlns:android", ANDROID_NS.into()));
-        a.push(("xmlns:app", APP_NS.into()));
-    }
-    a.push(("android:layout_width", bound_dp(doc, n, &["width"], n.width)));
-    a.push(("android:layout_height", bound_dp(doc, n, &["height"], n.height)));
-    match place {
-        Place::Root | Place::Linear { gap: None, .. } => {}
-        Place::Linear { vertical, gap: Some(g) } => {
-            a.push((if vertical { "android:layout_marginTop" } else { "android:layout_marginStart" }, g.into()))
-        }
-        Place::Free { x, y } => {
-            a.push(("app:layout_constraintStart_toStartOf", "parent".into()));
-            a.push(("app:layout_constraintTop_toTopOf", "parent".into()));
-            a.push(("android:layout_marginStart", format!("{}dp", num(x))));
-            a.push(("android:layout_marginTop", format!("{}dp", num(y))));
-        }
-    }
+    let mut a: Vec<(&str, String)> =
+        vec![("android:layout_width", bound_dp(doc, n, &["width"], n.width)), ("android:layout_height", bound_dp(doc, n, &["height"], n.height))];
+    placement(place, id, &mut a);
     let opacity = num(f64::from(n.opacity));
     let alpha = bound(doc, n, &["opacity"], opacity.clone());
     if n.opacity < 1.0 || alpha != opacity {
@@ -236,29 +266,32 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, out: &mut String) {
         k if k.is_frame_like() || matches!(k, NodeKind::Group) => {
             a.extend(fill.map(|c| ("android:background", c)));
             let children = ctx.kids(n);
-            // A wrapping or grid layout, auto gaps (space between, around, evenly) and children
-            // that ignore the auto layout can't be a `LinearLayout`: the children are pinned at the
-            // offsets the layout gave them, as in a free frame.
-            let linear = n.layout.as_ref().filter(|l| {
-                l.mode != LayoutMode::Grid
-                    && !l.wrap
-                    && matches!(l.main_align, MainAlign::Min | MainAlign::Center | MainAlign::Max)
-                    && !children.iter().any(|c| doc.node(*c).is_some_and(|cn| cn.child_layout.absolute))
-            });
-            let gap = linear.and_then(|l| bound_len(doc, n, &["gap"], l.gap));
+            let is_absolute = |c: &NodeId| doc.node(*c).is_some_and(|cn| cn.child_layout.absolute);
+            // One row or column whose gap is its own (not space between, around or evenly).
+            let flow = n
+                .layout
+                .as_ref()
+                .filter(|l| l.mode != LayoutMode::Grid && !l.wrap && matches!(l.main_align, MainAlign::Min | MainAlign::Center | MainAlign::Max));
+            // Other layouts, and a flow with children that ignore it, are a `ConstraintLayout` with
+            // the children at the offsets the layout gave them: a flow's children chained one after
+            // another by its gap, the others pinned.
+            let linear = flow.filter(|_| !children.iter().any(is_absolute));
+            let gap = flow.and_then(|l| bound_len(doc, n, &["gap"], l.gap));
+            // Any auto layout keeps its padding (and the names bound to it); pinned offsets are
+            // measured inside it.
+            let [pt, _, _, pl] = n.layout.as_ref().map_or([0.0; 4], |l| l.padding);
+            if let Some(l) = &n.layout {
+                let [t, r, b, lft] = l.padding;
+                for (attr, at, v) in
+                    [("android:paddingStart", 3, lft), ("android:paddingTop", 0, t), ("android:paddingEnd", 1, r), ("android:paddingBottom", 2, b)]
+                {
+                    a.extend(bound_len(doc, n, &PADDING[at], v).map(|v| (attr, v)));
+                }
+            }
             let tag = match linear {
                 Some(l) => {
                     let vertical = l.mode == LayoutMode::Vertical;
                     a.push(("android:orientation", if vertical { "vertical" } else { "horizontal" }.into()));
-                    let [t, r, b, lft] = l.padding;
-                    for (attr, at, v) in [
-                        ("android:paddingStart", 3, lft),
-                        ("android:paddingTop", 0, t),
-                        ("android:paddingEnd", 1, r),
-                        ("android:paddingBottom", 2, b),
-                    ] {
-                        a.extend(bound_len(doc, n, &PADDING[at], v).map(|v| (attr, v)));
-                    }
                     a.extend(gravity(l).map(|g| ("android:gravity", g)));
                     "LinearLayout"
                 }
@@ -269,12 +302,17 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, out: &mut String) {
                 return;
             }
             open(out, depth, tag, &a, false);
+            let mut prev = None;
             for (i, c) in children.iter().enumerate() {
                 let place = match linear {
                     Some(l) => Place::Linear { vertical: l.mode == LayoutMode::Vertical, gap: gap.as_deref().filter(|_| i > 0) },
                     None => {
                         let [_, _, _, _, x, y] = doc.node(*c).map_or([0.0; 6], |cn| cn.transform.as_coeffs());
-                        Place::Free { x, y }
+                        let after = match flow.filter(|_| !is_absolute(c)) {
+                            Some(l) => prev.replace(*c).map(|p| (p, l.mode == LayoutMode::Vertical, gap.as_deref())),
+                            None => None,
+                        };
+                        Place::Free { x: x - pl, y: y - pt, after }
                     }
                 };
                 view(ctx, *c, depth + 1, place, out);

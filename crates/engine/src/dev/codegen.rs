@@ -878,21 +878,46 @@ mod tests {
     fn android_xml_pins_children_a_linear_layout_cant_place() {
         let mut s = Session::new();
         let row = card(&mut s);
-        let linear = |s: &Session| {
-            roxmltree::Document::parse(&code_for(s.doc().unwrap(), row, CodeLang::AndroidXml)).unwrap().root_element().tag_name().name()
-                == "LinearLayout"
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": row})).unwrap();
+        s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Tokens", "name": "space", "type": "number", "value": 8})).unwrap();
+        s.execute("variable.update", &json!({"variable": "space", "codeSyntax": {"ANDROID": "@dimen/space_md"}})).unwrap();
+        for field in ["gap", "padding"] {
+            s.execute("variable.bind", &json!({"ids": [row], "field": field, "variable": "space"})).unwrap();
+        }
+        let kids = s.doc().unwrap().node(row).unwrap().children.clone();
+        // The margins that put a child where the auto layout did, inside the 8 padding.
+        let placed = |s: &Session, kid: NodeId| {
+            let [_, _, _, _, x, y] = s.doc().unwrap().node(kid).unwrap().transform.as_coeffs();
+            (format!("{}dp", num(x - 8.0)), format!("{}dp", num(y - 8.0)))
         };
-        assert!(linear(&s));
+        let check = |s: &Session, chained: &[usize]| {
+            let xml = code_for(s.doc().unwrap(), row, CodeLang::AndroidXml);
+            let parsed = roxmltree::Document::parse(&xml).unwrap_or_else(|e| panic!("{e}: {xml}"));
+            let root = parsed.root_element();
+            assert_ne!(root.tag_name().name(), "LinearLayout", "{xml}");
+            assert_eq!(android_attr(root, "paddingStart"), Some("@dimen/space_md"), "padding keeps its name: {xml}");
+            let views: Vec<_> = root.children().filter(|c| c.is_element()).collect();
+            assert_eq!(views.len(), kids.len(), "{xml}");
+            for (i, (v, kid)) in views.iter().zip(&kids).enumerate() {
+                let (x, y) = placed(s, *kid);
+                assert_eq!(android_attr(*v, "layout_marginTop"), Some(y.as_str()), "child {i}: {xml}");
+                if chained.contains(&i) {
+                    let prev = format!("@id/layer_{}", kids[i - 1].0);
+                    assert_eq!(v.attribute((APP, "layout_constraintStart_toEndOf")), Some(prev.as_str()), "child {i}: {xml}");
+                    assert_eq!(android_attr(*v, "layout_marginStart"), Some("@dimen/space_md"), "the gap keeps its name: {xml}");
+                } else {
+                    assert_eq!(v.attribute((APP, "layout_constraintStart_toStartOf")), Some("parent"), "child {i}: {xml}");
+                    assert_eq!(android_attr(*v, "layout_marginStart"), Some(x.as_str()), "child {i}: {xml}");
+                }
+            }
+        };
         s.execute("node.set", &json!({"id": row, "props": {"mainAlign": "spaceBetween"}})).unwrap();
-        assert!(!linear(&s), "auto gaps come from the free space, not the gap");
+        check(&s, &[]);
         s.execute("node.set", &json!({"id": row, "props": {"mainAlign": "min"}})).unwrap();
-        let kid = s.doc().unwrap().node(row).unwrap().children[1];
-        s.execute("node.set", &json!({"id": kid, "props": {"absolute": true}})).unwrap();
-        let xml = code_for(s.doc().unwrap(), row, CodeLang::AndroidXml);
-        let parsed = roxmltree::Document::parse(&xml).unwrap_or_else(|e| panic!("{e}: {xml}"));
-        let root = parsed.root_element();
-        assert_ne!(root.tag_name().name(), "LinearLayout", "a child that ignores the auto layout: {xml}");
-        assert!(root.children().filter(|c| c.is_element()).all(|c| c.attribute((APP, "layout_constraintTop_toTopOf")) == Some("parent")), "{xml}");
+        s.execute("node.set", &json!({"id": kids[0], "props": {"absolute": true}})).unwrap();
+        // The text ignores the auto layout: the ellipse starts the row, the rectangle follows it by the gap.
+        check(&s, &[2]);
     }
 
     #[test]
