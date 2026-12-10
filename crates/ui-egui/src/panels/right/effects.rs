@@ -362,6 +362,27 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
                     }
                 });
             });
+            if sh.pattern == ShaderPattern::Code {
+                if let Some(s2) = shader_code(ui, i, sh) {
+                    set(app, tweaked(e, |k| *k = EffectKind::Shader(s2)), None);
+                }
+                // One field per parameter the code reads, two to a row; each edit is one undo step.
+                for (row_k, pair) in sh.params.chunks(2).enumerate() {
+                    row(ui, 32.0, |ui| {
+                        for (j, p) in pair.iter().enumerate() {
+                            let k = row_k * 2 + j;
+                            let ed = widgets::number_field(ui, Id::unique(("fx_sp", i, k)), Lead::Text(&p.name), Some(p.value), "", half, 0.1);
+                            edit(app, ed, &|v| {
+                                with(&|s| {
+                                    if let Some(q) = s.params.get_mut(k) {
+                                        q.value = v;
+                                    }
+                                })
+                            });
+                        }
+                    });
+                }
+            }
             row(ui, 32.0, |ui| {
                 let (lo, hi) = Shader::SCALE_RANGE;
                 let ed = widgets::number_field(ui, Id::unique(("fx_ss", i)), Lead::Text(tr("Scale")), Some(sh.scale), "", half, 1.0);
@@ -373,6 +394,18 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
             row(ui, 32.0, |ui| fx_color(app, ui, ids, i, e, true, &edit_color));
         }
     }
+}
+
+/// A code shader's source field, with why the code can't be drawn under it (the field stays
+/// editable); returns the shader with the committed code and the parameters it reads.
+fn shader_code(ui: &mut Ui, i: usize, sh: &Shader) -> Option<Shader> {
+    widgets::sublabels(ui, tr("Code"), None);
+    let out = widgets::code_field(ui, Id::unique(("fx_code", i)), &sh.source, "0.5 + 0.5 * sin(tau * x)", 5).map(|src| sh.with_source(src));
+    if let Some(Err(err)) = sh.code() {
+        let line = sh.source.chars().take(err.at).filter(|c| *c == '\n').count() + 1;
+        widgets::note(ui, &trf("Line {line}: {message}", &[("line", &line), ("message", &err.message)]), crate::theme::Tokens::get(ui.ctx()).danger);
+    }
+    out
 }
 
 /// Applies a new colour to an effect: (app, secondary colour, colour, scrubbing: `Some(done)`).

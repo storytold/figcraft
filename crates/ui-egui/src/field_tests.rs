@@ -1509,6 +1509,48 @@ fn escape_in_the_scale_field_closes_it_and_changes_nothing() {
     assert_eq!(undo_steps(&u), steps);
 }
 
+/// A code shader in the Design panel: broken code keeps its field and says why under it; new code
+/// is one undo step and brings a field for each parameter it reads, each edit of which is one too.
+#[test]
+fn shader_code_and_its_parameters_are_edited_in_the_design_panel() {
+    let mut s = Session::new();
+    let r = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("effect.add", &json!({"type": "shader"})).unwrap();
+    s.execute("effect.set", &json!({"index": 0, "effect": {"type": "shader", "pattern": "code", "source": "x +"}})).unwrap();
+    let shader = |u: &Ui| match &u.app.session.doc().unwrap().node(r).unwrap().effects[0].kind {
+        figcraft_doc::EffectKind::Shader(sh) => sh.clone(),
+        k => panic!("{k:?}"),
+    };
+    let error_shown = |u: &mut Ui| painted_texts(&u.frame_output(vec![]).shapes).iter().any(|(t, ..)| t.starts_with("Line 1: "));
+    let mut u = Ui::new(s);
+    u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", 0usize)), true));
+    u.frame(vec![]);
+    assert!(error_shown(&mut u), "why the code can't be drawn shows under it");
+    // Retype the code and leave the field with Tab.
+    let code = u.ctx.read_response(Id::unique(("fx_code", 0usize)).with("te")).expect("the code field").rect;
+    click(&mut u, code.center());
+    key(&mut u, Key::A, Modifiers::COMMAND);
+    u.frame(vec![Event::Text("fract(k * x)".into())]);
+    let steps = undo_steps(&u);
+    key(&mut u, Key::Tab, Modifiers::NONE);
+    let sh = shader(&u);
+    assert_eq!((sh.source.as_str(), sh.params.len()), ("fract(k * x)", 1), "{sh:?}");
+    assert!(matches!(sh.code(), Some(Ok(_))));
+    assert_eq!(undo_steps(&u), steps + 1);
+    assert!(!error_shown(&mut u));
+    // The parameter's own field.
+    let k = u.ctx.read_response(Id::unique(("fx_sp", 0usize, 0usize)).with("field")).expect("a field for `k`").rect;
+    click(&mut u, k.center());
+    u.frame(vec![Event::Text("3".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(shader(&u).params[0].value, 3.0);
+    assert_eq!(undo_steps(&u), steps + 2);
+    u.app.run("edit.undo", json!({}));
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(shader(&u).source, "x +", "each edit undoes alone");
+}
+
 /// The texts painted in the last frame: what they say, whether they end in an ellipsis, and where
 /// they show (within their clip).
 fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, bool, egui::Rect)> {

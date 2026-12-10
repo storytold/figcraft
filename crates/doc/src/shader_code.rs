@@ -178,6 +178,52 @@ impl ShaderProgram {
     }
 }
 
+/// The names `source` reads that the language doesn't give: its parameters, in the order they
+/// first appear (not its `let` names, inputs, constants or functions).
+pub fn shader_param_names(source: &str) -> Vec<String> {
+    let s: Vec<char> = source.chars().collect();
+    let word = |from: usize| -> String { s.iter().skip(from).take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect() };
+    // (name, follows `let`, is called).
+    let mut words: Vec<(String, bool, bool)> = Vec::new();
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        if c == '/' && s.get(i + 1) == Some(&'/') {
+            while s.get(i).is_some_and(|c| *c != '\n') {
+                i += 1;
+            }
+        } else if c.is_ascii_digit() || c == '.' {
+            // A number, with any exponent (`1e-3`), isn't a name.
+            i += 1;
+            while let Some(&d) = s.get(i) {
+                let sign = matches!(d, '+' | '-') && matches!(s.get(i - 1), Some('e' | 'E')) && s.get(i - 2).is_some_and(char::is_ascii_digit);
+                if !(d.is_ascii_alphanumeric() || d == '.' || sign) {
+                    break;
+                }
+                i += 1;
+            }
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let w = word(i);
+            i += w.chars().count();
+            if w == "pointer" && s.get(i) == Some(&'.') {
+                i += 1 + word(i + 1).chars().count();
+            }
+            let called = s.iter().skip(i).find(|c| !c.is_whitespace()) == Some(&'(');
+            let after_let = words.last().is_some_and(|(prev, ..)| prev == "let");
+            words.push((w, after_let, called));
+        } else {
+            i += 1;
+        }
+    }
+    let lets: Vec<&str> = words.iter().filter(|w| w.1).map(|w| w.0.as_str()).collect();
+    let mut names: Vec<String> = Vec::new();
+    for (w, after_let, called) in &words {
+        if !after_let && !called && !reserved(w) && !lets.contains(&w.as_str()) && !names.contains(w) {
+            names.push(w.clone());
+        }
+    }
+    names
+}
+
 /// Letters, digits and `_`, not starting with a digit.
 fn is_name(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')

@@ -985,11 +985,20 @@ pub fn secret_field_named(ui: &mut Ui, id: Id, value: &str, width: f32, name: &s
 /// A multi-line text field across the panel (descriptions, notes) that commits when it loses
 /// focus: returns the new text then, when it changed. The draft lives only while it has focus.
 pub fn multiline_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize) -> Option<String> {
+    multiline_in(ui, id, value, hint, rows, regular(11.0))
+}
+
+/// [`multiline_field`] for code, in a monospace font.
+pub fn code_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize) -> Option<String> {
+    multiline_in(ui, id, value, hint, rows, egui::FontId::monospace(11.0))
+}
+
+fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font: egui::FontId) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let te = id.with("te");
-    let focused = ui.memory(|m| m.has_focus(te));
-    let mut text: String = if focused { ui.data(|d| d.get_temp(id)).unwrap_or_else(|| value.to_string()) } else { value.to_string() };
+    // The draft outlives the focus by the frame that reports it lost (Tab, a click elsewhere).
+    let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| value.to_string());
     let mut done = false;
     ui.horizontal(|ui| {
         ui.add_space(PAD);
@@ -999,7 +1008,7 @@ pub fn multiline_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize
                 egui::TextEdit::multiline(&mut text)
                     .id(te)
                     .frame(egui::Frame::NONE)
-                    .font(regular(11.0))
+                    .font(font)
                     .hint_text(hint)
                     .desired_rows(rows)
                     .desired_width(w - 12.0),
@@ -1014,6 +1023,8 @@ pub fn multiline_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize
     }
     if ui.memory(|m| m.has_focus(te)) {
         ui.data_mut(|d| d.insert_temp(id, text));
+    } else {
+        ui.data_mut(|d| d.remove::<String>(id));
     }
     None
 }

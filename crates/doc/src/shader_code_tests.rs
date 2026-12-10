@@ -85,3 +85,18 @@ fn only_a_code_shader_has_code_and_old_files_read_unchanged() {
     let crate::EffectKind::Shader(s) = e.kind else { panic!("{e:?}") };
     assert!(matches!(s.code(), Some(Ok(_))), "{s:?}");
 }
+
+#[test]
+fn new_code_takes_the_names_it_reads_as_parameters() {
+    let src = "// speed of the rings\nlet r = length(x, y) * k;\n0.5 + 0.5 * sin(tau * (r - speed * time + pointer.x)) + 1e-3 + k";
+    assert_eq!(crate::shader_param_names(src), ["k", "speed"]);
+    // A kept name keeps its value, a new one starts at 1, a name no longer read goes.
+    let old = Shader { pattern: ShaderPattern::Code, params: vec![param("speed", 4.0), param("gone", 2.0)], ..Shader::default() };
+    let s = old.with_source(src.into());
+    assert_eq!(s.params, [param("k", 1.0), param("speed", 4.0)]);
+    assert!(matches!(s.code(), Some(Ok(_))), "{s:?}");
+    // Broken code is kept as typed, with the names it reads so far.
+    let s = old.with_source("speed * (x +".into());
+    assert_eq!(s.params, [param("speed", 4.0)]);
+    assert!(matches!(s.code(), Some(Err(_))));
+}
