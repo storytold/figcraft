@@ -263,28 +263,36 @@ accounts anywhere else. Each member has an access to the team's files (`edit`, `
   browser link `<web_url>#team=<the app link, escaped>`. An invitation is for one person, to edit,
   and works until it is used unless told otherwise: `--access edit|comment|view`, `--admin`,
   `--uses N` (0: any number of people), `--days N`, `--label TEXT`. Admins invite from their apps
-  too. Joining asks for a name (1 to 64 characters); the server answers with the new member's key,
-  shown once. A wrong, used-up, expired or revoked code is refused, and wrong codes count against
-  the address as wrong [join codes](#sharing-with-a-join-code) do.
+  too. Joining asks for a name (1 to 64 characters, not one another member goes by, case aside);
+  the server answers with the new member's key, shown once. A wrong, used-up, expired or revoked
+  code is refused, and wrong codes count against the address and everyone as wrong
+  [join codes](#sharing-with-a-join-code) do (too many from everyone pause invitations for a
+  while). An invitation for several people keeps working until it is used up, expires or is
+  revoked, even for someone who joined with it and was removed since: revoke it when that matters.
+  The invitations an admin made stop working when they are removed or stop being an admin.
 - **What a key opens.** A member's app opens a member connection with it: the team list, each file
   with the member's own access, and the members, with who is connected now. Members who may edit
   put new files in the team (on the list at once, never expiring, with no share links; `meta.json`
   keeps the member as the file's owner) and rename the team's files. Admins also make, list and
   revoke invitations, change a member's access or admin, remove members and remove the team's
   files. Any member may rename themself or leave. The key also joins any file on the team list,
-  with the member's access and under the member's name in the team, whatever name the app sends
-  (a rename from inside the file is ignored). A team list link
+  and uses its team library, with the member's access and under the member's name in the team,
+  whatever name the app sends (a rename from inside the file is ignored). When a file leaves the
+  list (its last link with a code is revoked: Stop sharing), the members in it by their keys are
+  disconnected; people who joined with one of its links stay while the link does. A team list link
   (`figcraft://join?server=…&file=<id>&team=1`) carries no key: a member's app joins it with its own.
 - **Closed to everyone else.** Without a member's key, the team list, its team links and
   publishing without the key are refused ("this team's files are for its members: join with an
   invitation"), and `team_publish` has no effect (the server warns at startup). Share links the
   operator makes with the server key still open their files as before.
 - **Changing and removing.** Changing a member's access or admin, or removing them, ends their open
-  connections at once with the reason ("your access changed: join again", "you were removed from the
-  team"); a removed member's key opens nothing. Revoking an invitation ends nothing: whoever joined
-  with it stays a member. The team's last admin can't leave or stop being an admin: make another
-  one first. A new name shows from the member's next join.
-- **The server key** may do everything an admin may: `figcraft-server members` lists the members,
+  connections at once (in files, on team libraries and on member connections) with the reason
+  ("your access changed: join again", "you were removed from the team"); a removed member's key
+  opens nothing. Revoking an invitation ends nothing: whoever joined with it stays a member. The
+  team's last admin can't leave or stop being an admin: make another one first (the server key
+  may still demote or remove them). A new name shows from the member's next join.
+- **The server key** may do everything an admin may, and demote or remove the last admin too:
+  `figcraft-server members` lists the members,
   and `members invites`, `members revoke-invite`, `members set`, `members rename` and
   `members remove` do the rest (see [Managing files and links](#managing-files-and-links)).
 - **The team's name**, as the apps show it, is `team_name`, or the server's address when unset.
@@ -689,7 +697,7 @@ What someone can do, by what they hold (the server is reached through TLS at the
 | Someone with a file's **comment link** | What a view link gives, and add, reply to, react to, resolve, move and remove that file's comment threads (anyone's: comments are signed with the name in Preferences, there are no accounts) | Change anything else in it (the server refuses a batch that touches more than comment threads); reach any other file; manage links |
 | Someone with a file's **edit link** | Change that file, within its size cap; publish its team library (on a public server only for files published with the key); report it | Reach any other file; grow it past `max_file_mb` or its publisher's share; list, make or revoke links; rename or remove it |
 | Whoever holds a file's **owner token** (published without the key) | List, make and revoke that file's links (disconnecting whoever joined with a revoked one, which is how the app stops sharing), ask for join codes for links whose token they hold, rename it on the server, remove it; ask whether it is still there, its name, link ids and expiry (asking doesn't count as opening it) | Touch any other file, even with its id; tell a file that doesn't exist from one they don't own; list files; read reports; block; anything of the plugin directory |
-| A **team member** (their key, with `members`) | Open the team list and join its files with their own access, under their name in the team; see the members and who is connected; with edit access, put new files in the team and rename its files; as an admin, invite people (as admins too), change and remove members and remove the team's files; rename themself or leave | Reach a file that isn't on the list (without one of its links); list, make or revoke links; read reports; block; change their own access unless they are an admin; remove or demote the last admin; learn anyone's key or an invitation's code (only hashes are kept) |
+| A **team member** (their key, with `members`) | Open the team list and join its files and use their team libraries with their own access, under their name in the team; see the members and who is connected; with edit access, put new files in the team and rename its files; as an admin, invite people (as admins too), change and remove members and remove the team's files; rename themself or leave | Reach a file that isn't on the list, or stay in one that leaves it (without one of its links); keep a connection open after they are changed or removed, or keep their invitations working after they stop being an admin; list, make or revoke links; read reports; block; change their own access unless they are an admin; remove or demote the last admin; take another member's name; learn anyone's key or an invitation's code (only hashes are kept) |
 | The **operator** (server key, or the machine) | Everything above for every file, reports, blocks, the plugin directory, the team's members and invitations; read every file on disk | Recover a lost link, owner token or member's key (only hashes are kept) |
 
 Limits that hold against everyone: message sizes by what a connection is for, file sizes as they

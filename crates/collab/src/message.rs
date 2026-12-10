@@ -600,10 +600,12 @@ pub enum Admin {
     /// Stop an invitation working ([`AdminReply::Done`]). Team admins only.
     RevokeInvite { id: String },
     /// Change what a member may do ([`AdminReply::Done`]); their open connections end, and they
-    /// join again with the new access. Team admins only; the last admin can't stop being one.
+    /// join again with the new access. Team admins only; the last admin can't stop being one
+    /// (except by the server key). An admin who stops being one takes back their invitations.
     SetMember { id: String, access: Access, admin: bool },
-    /// Take a member out of the team ([`AdminReply::Done`]): their key stops working and their open
-    /// connections end. Team admins, or a member about themself (leaving); the last admin can't.
+    /// Take a member out of the team ([`AdminReply::Done`]): their key stops working, their open
+    /// connections end and their invitations stop working. Team admins, or a member about themself
+    /// (leaving); the last admin can't (except by the server key).
     RemoveMember { id: String },
     /// A member's name, as everyone sees it ([`AdminReply::Done`]). Team admins, or a member about
     /// themself.

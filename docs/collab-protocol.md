@@ -303,8 +303,10 @@ admins `invite` (`invited`, with the code shown once), `invites`, `revokeInvite`
 member requests about anyone and `remove` of a team file; anything else `Failed`. A managing
 connection (the server key) may make every member request. A `Hello` whose token is a member's key
 joins any file on the team list with the member's access, under the member's name (a `name` signal
-from them is dropped). `setMember` and `removeMember` end that member's connections with `Refused`
-and the reason. With members on, `ResolveTeam` and `Admin team` on an `OpenHosting` connection are
+from them is dropped), and so does an `OpenLibrary` with it. `setMember` and `removeMember` end that
+member's connections (sessions, libraries, member connections) with `Refused` and the reason, and a
+file that leaves the team list ends the connections members opened into it with their keys. With
+members on, `ResolveTeam` and `Admin team` on an `OpenHosting` connection are
 refused, and publishing without the key goes through a member connection. All are new variants at
 the end of their enums (`MemberInfo`, `TeamInfo`, `InviteInfo` and `Membership` are new types), so
 everything an older peer reads is unchanged; a server from before them can't read `OpenTeam` or
