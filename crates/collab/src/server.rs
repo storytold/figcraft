@@ -574,7 +574,7 @@ impl Server {
         }
         if branches {
             self.branches_capable.insert(id);
-            outs.push(Outgoing::To(id, ServerMsg::Branches(self.wire_branches_within_limit())));
+            outs.push(Outgoing::To(id, readable(ServerMsg::Branches(self.wire_branches_within_limit()), reads)));
         } else {
             self.branches_capable.remove(&id);
         }
@@ -582,7 +582,7 @@ impl Server {
             self.branch_versions_capable.insert(id);
             outs.push(Outgoing::To(id, ServerMsg::BranchVersion(Box::new(BranchVersionEvent::Ready))));
             for b in &self.branches {
-                outs.extend(self.history_messages(b).into_iter().map(|h| Outgoing::To(id, ServerMsg::BranchVersion(Box::new(h)))));
+                outs.extend(self.history_messages(b).into_iter().map(|h| Outgoing::To(id, readable(ServerMsg::BranchVersion(Box::new(h)), reads))));
             }
         } else {
             self.branch_versions_capable.remove(&id);
@@ -995,7 +995,7 @@ impl Server {
             .iter()
             .copied()
             .filter(|id| Some(*id) != skip)
-            .map(|id| Outgoing::To(id, ServerMsg::Branch(Box::new(ev.clone()))))
+            .map(|id| Outgoing::To(id, readable(ServerMsg::Branch(Box::new(ev.clone())), self.reads(id))))
             .collect()
     }
 
@@ -1347,7 +1347,10 @@ impl Server {
     }
 
     fn broadcast_version(&self, ev: BranchVersionEvent) -> Vec<Outgoing> {
-        self.branch_versions_capable.iter().map(|id| Outgoing::To(*id, ServerMsg::BranchVersion(Box::new(ev.clone())))).collect()
+        self.branch_versions_capable
+            .iter()
+            .map(|id| Outgoing::To(*id, readable(ServerMsg::BranchVersion(Box::new(ev.clone())), self.reads(*id))))
+            .collect()
     }
 
     fn branch_version_request(&mut self, from: u32, req: BranchVersionReq) -> Vec<Outgoing> {
@@ -1611,6 +1614,38 @@ pub fn weight(changes: &[Change]) -> usize {
             Change::Remove { .. } => 64,
         })
         .fold(0, usize::saturating_add)
+}
+
+/// `msg` as a peer that reads only `reads` of the newer document properties can decode: the
+/// changes a shared branch or branch version message carries leave out the others' edits.
+fn readable(mut msg: ServerMsg, reads: Reads) -> ServerMsg {
+    if reads == Reads::ALL {
+        return msg;
+    }
+    let keep = |v: &mut Vec<Change>| *v = reads.keep(std::mem::take(v));
+    let shared = |b: &mut SharedBranch| {
+        keep(&mut b.base_diff);
+        keep(&mut b.head_diff);
+    };
+    match &mut msg {
+        ServerMsg::Branches(list) => list.iter_mut().for_each(shared),
+        ServerMsg::Branch(ev) => match ev.as_mut() {
+            BranchEvent::Created { branch, .. } => shared(branch),
+            BranchEvent::Edited { changes, .. } => keep(changes),
+            BranchEvent::UpdatedFromMain { base_changes, head_changes, .. } => {
+                keep(base_changes);
+                keep(head_changes);
+            }
+            BranchEvent::State { .. } | BranchEvent::Rejected { .. } => {}
+        },
+        ServerMsg::BranchVersion(ev) => match ev.as_mut() {
+            BranchVersionEvent::History { versions, .. } => versions.iter_mut().for_each(|v| keep(&mut v.diff)),
+            BranchVersionEvent::Saved { version, .. } => keep(&mut version.diff),
+            _ => {}
+        },
+        _ => {}
+    }
+    msg
 }
 
 /// A catch-up a peer that reads only `reads` of the newer document properties can decode: the

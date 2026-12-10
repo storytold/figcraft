@@ -432,8 +432,17 @@ pub(crate) fn diff(a: &Document, b: &Document, out: &mut Vec<Change>) -> Result<
     let empty = BTreeMap::new();
     for id in a.plugin_data.keys().chain(b.plugin_data.keys().filter(|k| !a.plugin_data.contains_key(*k))) {
         let (da, db) = (a.plugin_data.get(id).unwrap_or(&empty), b.plugin_data.get(id).unwrap_or(&empty));
-        if da != db {
-            diff_map(da, db, |x, y| x == y, |k| Entry::PluginData(id.clone(), k.clone()), Json::of, out)?;
+        if da == db {
+            continue;
+        }
+        let entry = |k: &String| Entry::PluginData(id.clone(), k.clone());
+        out.extend(da.keys().filter(|k| !db.contains_key(*k)).map(|k| Change::Remove { entry: entry(k) }));
+        // Writes that shrink the plugin's data go first: each step of the batch then stays within
+        // the limit the end state keeps, which a peer checks change by change.
+        let mut puts: Vec<(&String, &String)> = db.iter().filter(|(k, v)| da.get(*k) != Some(*v)).collect();
+        puts.sort_by_key(|(k, v)| v.len() as i64 - da.get(*k).map_or(-(k.len() as i64), |o| o.len() as i64));
+        for (k, v) in puts {
+            out.push(Change::Put { entry: entry(k), value: Json::of(v)? });
         }
     }
     Ok(())

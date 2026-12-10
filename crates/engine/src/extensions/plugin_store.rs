@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
 use crate::{Result, Session, bad, spec};
-use figcraft_doc::plugin_store::{MAX_PLUGIN_STORES, plugin_store_refusal};
+use figcraft_doc::plugin_store::{MAX_PLUGIN_STORES, entry_refusal, plugin_store_refusal};
 
 pub(crate) const READ: &str = "document.pluginData";
 pub(crate) const WRITE: &str = "document.setPluginData";
@@ -36,6 +36,9 @@ fn write(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Null) => None,
         _ => return Err(bad(WRITE, "`value` required (a string, or null to remove the key)")),
     };
+    if let Some(why) = entry_refusal(plugin, key, value.unwrap_or_default()) {
+        return Err(bad(WRITE, why));
+    }
     let store = &s.doc()?.plugin_data;
     let mut data = store.get(plugin).cloned().unwrap_or_default();
     let changed = match value {

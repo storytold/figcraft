@@ -66,6 +66,11 @@ fn junk_and_data_past_the_limits_are_refused() {
         json!({"plugin": A, "key": 7, "value": "v"}),
         json!({"key": "k", "value": "v"}),
         json!({"plugin": A, "key": "k", "value": format!("{big}x")}),
+        // Removing a key that isn't there is still checked.
+        json!({"plugin": A, "key": "", "value": null}),
+        json!({"plugin": A, "key": "k".repeat(129), "value": null}),
+        json!({"plugin": A, "key": "a\u{7}", "value": null}),
+        json!({"plugin": "", "key": "k", "value": null}),
         // A fourth full value passes what one plugin may keep.
         json!({"plugin": A, "key": "k3", "value": big}),
     ];
@@ -135,6 +140,24 @@ fn the_data_syncs_in_a_live_session_and_undo_takes_back_only_your_own() {
     room.settle();
     room.check();
     assert_eq!((data(room.s(1), A), data(room.s(1), "org.test.b")), (json!({}), json!({"k": "w"})));
+}
+
+#[test]
+fn replacing_keys_near_the_limit_in_one_step_syncs() {
+    let mut room = Room::new(base(), 2, 9);
+    let big = "x".repeat(figcraft_doc::plugin_store::MAX_PLUGIN_VALUE);
+    for k in ["k0", "k1", "k2"] {
+        set(room.s(0), A, k, json!(big)).unwrap();
+    }
+    room.settle();
+    // One step frees a key and fills another: the end fits, though adding first wouldn't.
+    let w = |k: &str, v: Value| json!({"command": "document.setPluginData", "params": {"plugin": A, "key": k, "value": v}});
+    let batch = json!({"commands": [w("k0", Value::Null), w("k1", json!("small")), w("k3", json!(big)), w("k4", json!(big))]});
+    ex(room.s(0), "command.batch", batch);
+    room.settle();
+    room.check();
+    let keys = |s: &mut Session| data(s, A).as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(room.s(1)), ["k1", "k2", "k3", "k4"], "the other person has the whole step");
 }
 
 #[test]
