@@ -78,6 +78,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("bool.flatten", "Flatten boolean", "{ids?}", true, flatten),
         spec!("vector.flatten", "Flatten", "{ids?}", true, flatten),
         spec!("vector.outlineStroke", "Outline stroke", "{ids?}", true, outline_stroke),
+        spec!(
+            "vector.split",
+            "Split vector",
+            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. In an auto layout frame the pieces are grouped in the vector's place, keeping its sizing, limits and grid cell, so the frame doesn't move them apart (a vector that fills gets a frame without fill or clipping, its pieces scaling with it). Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
+            true,
+            split_vector
+        ),
         spec!("layout.add", "Add auto layout", "{ids?, direction? (horizontal|vertical|grid)}", true, layout_add),
         spec!("layout.remove", "Remove auto layout", "{ids?}", true, |s, p| {
             for i in req_targets("layout.remove", s, p)? {
@@ -642,6 +649,92 @@ fn append_flatten_part(
             ..region
         }),
     );
+}
+
+/// Split each targeted vector into one vector layer per island (see `VectorNetwork::islands`). Every
+/// piece is a copy of the layer (fills, strokes, effects, name, place in the stack) holding its part
+/// of the network, its box fitted to that part, so nothing moves on screen.
+fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = req_targets("vector.split", s, p)?;
+    let doc = s.doc_mut()?;
+    let mut out = Vec::new();
+    let mut split_any = false;
+    for id in ids {
+        let n = doc.get(id)?.clone();
+        let pieces = match &n.kind {
+            NodeKind::Vector { network } if !crate::assets::components::inside_instance(doc, id) => {
+                in_layer_paint_frame(network, n.width, n.height).islands()
+            }
+            _ => Vec::new(),
+        };
+        let Some(parent) = n.parent.filter(|_| pieces.len() > 1) else {
+            out.push(id);
+            continue;
+        };
+        let index = doc.index_in_parent(id).map(|i| i + 1);
+        // In an auto layout flow each piece would take a slot of its own and move. A container
+        // stands in for the vector instead: its transform, box and layout settings (sizing, limits,
+        // grid cell), the pieces inside in the vector's own coordinates, so the box and every
+        // place stay as they were. A vector that fills is rescaled by the layout; a group's box
+        // follows its pieces and can't be, so a frame without fill or clipping holds them, the
+        // pieces scaling with it along the vector's own axes.
+        let in_flow = doc.node(parent).is_some_and(|p| p.layout.is_some()) && !n.child_layout.absolute;
+        let fills = n.child_layout.sizing_h == Sizing::Fill || n.child_layout.sizing_v == Sizing::Fill;
+        let (holder, at) = if in_flow {
+            let hid = doc.alloc_id();
+            let mut h = Node::new(hid, if fills { NodeKind::Frame } else { NodeKind::Group }, n.name.clone(), n.width, n.height);
+            (h.transform, h.child_layout, h.clip) = (n.transform, n.child_layout.clone(), false);
+            // Hidden layers and locked proportions change how the flow sizes and places the slot.
+            (h.visible, h.constrain_proportions) = (n.visible, n.constrain_proportions);
+            h.fills.clear();
+            doc.insert(h, parent, index)?;
+            (hid, None)
+        } else {
+            (parent, index)
+        };
+        for (k, piece) in pieces.into_iter().enumerate() {
+            let pid = doc.alloc_id();
+            let mut v = n.clone();
+            v.id = pid;
+            v.children.clear();
+            v.kind = NodeKind::Vector { network: piece.into() };
+            if in_flow {
+                (v.transform, v.child_layout) = (Affine::IDENTITY, Default::default());
+                if fills {
+                    v.constraints =
+                        figcraft_doc::Constraints { horizontal: figcraft_doc::HConstraint::Scale, vertical: figcraft_doc::VConstraint::Scale };
+                }
+            }
+            doc.insert(v, holder, at.map(|i| i + k))?;
+            crate::vectoredit::refit(doc, pid)?;
+            out.push(pid);
+        }
+        doc.remove(id)?;
+        split_any = true;
+    }
+    if !split_any {
+        return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces".into()));
+    }
+    s.set_selection(out.clone());
+    Ok(json!({"ids": out}))
+}
+
+/// `network` drawn the same, with every region painted in the frame of its layer's box
+/// (`width` × `height`), so a gradient or image fill stays where it was when a piece's box is fitted
+/// to it. Regions without paints or a frame of their own fill as one, with one rule (even-odd when
+/// any asks for it); they become that one region first, as a region with a frame fills on its own.
+fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> VectorNetwork {
+    let mut net = network.clone();
+    if !net.regions.is_empty() && net.regions.iter().all(|r| r.fills.is_none() && r.paint_space.is_none()) {
+        let winding = if net.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) { WindingRule::EvenOdd } else { WindingRule::NonZero };
+        let loops = std::mem::take(&mut net.regions).into_iter().flat_map(|r| r.loops).collect();
+        net.regions = vec![Region { loops, winding, ..Default::default() }];
+    }
+    for region in &mut net.regions {
+        let (width, height, transform) = region.paint_frame(width, height);
+        region.paint_space = Some(RegionPaintSpace { width, height, transform });
+    }
+    net
 }
 
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {

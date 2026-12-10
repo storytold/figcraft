@@ -582,6 +582,8 @@ mod live_layer_link_tests;
 #[cfg(test)]
 mod live_library_tests;
 #[cfg(test)]
+mod live_opening_page_tests;
+#[cfg(test)]
 mod live_peer_cap_tests;
 #[cfg(test)]
 mod live_share_tests;
@@ -917,6 +919,8 @@ mod vote_history_tests;
 mod vue_codegen_tests;
 #[cfg(test)]
 mod webm_import_tests;
+#[cfg(test)]
+mod widget_field_settings_tests;
 #[cfg(test)]
 mod widget_hover_tests;
 #[cfg(test)]
