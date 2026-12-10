@@ -3,12 +3,13 @@
 //! next shape on that side joined by a connector and starts typing in it; one undo takes both away.
 
 use egui::{Event, Id, Key, LayerId, Modifiers, Order, PointerButton, Pos2, Rect, pos2};
-use figcraft_doc::{BoardItem, BoardShape, NodeId};
+use figcraft_doc::{BoardItem, BoardShape, NodeId, Routing};
 use figcraft_engine::Session;
 use figcraft_engine::tools::ToolId;
 use serde_json::{Value, json};
 
-use crate::board_connect::{REACH, kinds, pick_cell, pick_id};
+use crate::board_bar::routings;
+use crate::board_connect::{REACH, kinds, line_cell, pick_cell, pick_id};
 use crate::layers_drag_tests::Ui;
 
 fn id(v: &Value) -> NodeId {
@@ -426,6 +427,99 @@ fn the_arrows_move_through_the_kinds() {
     let doc = u.app.session.doc().unwrap();
     let next = doc.ids().find(|i| *i != a && matches!(doc.node(*i).unwrap().board, Some(BoardItem::Shape { .. }))).expect("a new shape");
     assert_eq!(outline(&doc.node(next).unwrap().board), Some(want), "one right, one more, a row down, one back");
+}
+
+/// The style of the connector leaving `from`.
+fn routing_from(u: &Ui, from: NodeId) -> Option<Routing> {
+    let doc = u.app.session.doc().unwrap();
+    doc.ids().find_map(|i| match &doc.node(i).unwrap().board {
+        Some(BoardItem::Connector(c)) if c.from.node() == Some(from) => Some(c.routing),
+        _ => None,
+    })
+}
+
+/// Drag `a`'s right "+" out and let it go on empty board, the picker opening there.
+fn drop_right(u: &mut Ui, a: NodeId) -> Rect {
+    u.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let from = handle(u, "right").expect("a handle right").center();
+    let to = from + egui::vec2(220.0, -60.0);
+    u.drag_to(from, to);
+    let_go(u, to);
+    picker(u).expect("the picker opens")
+}
+
+/// The connector type picked in the picker is the new connector's; Enter alone keeps the Connector
+/// tool's, as before the row was there; the choice is remembered for the next drop.
+#[test]
+fn the_connector_type_picked_is_the_one_made() {
+    let (mut u, a) = board_with_shape();
+    let default = u.app.session.tool.board.routing;
+    drop_right(&mut u, a);
+    key(&mut u, Key::Enter);
+    assert_eq!(routing_from(&u, a), Some(default), "Enter alone: the Connector tool's type");
+    figcraft_engine::textedit::end(&mut u.app.session).unwrap();
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    let r = drop_right(&mut u, a);
+    let curved = routings().iter().position(|r| r.2 == Routing::Curved).expect("curved is offered");
+    click(&mut u, line_cell(r, curved).center());
+    assert!(picker(&u).is_some(), "picking a type keeps the picker open");
+    key(&mut u, Key::Enter);
+    assert_eq!(routing_from(&u, a), Some(Routing::Curved), "the type picked");
+    figcraft_engine::textedit::end(&mut u.app.session).unwrap();
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    drop_right(&mut u, a);
+    key(&mut u, Key::Enter);
+    assert_eq!(routing_from(&u, a), Some(Routing::Curved), "remembered for the next drop");
+}
+
+/// The row of connector types is reachable by keyboard: down from the last row of kinds, where left
+/// and right choose a type, and Enter makes the kind the keyboard was on with it.
+#[test]
+fn the_arrows_reach_the_connector_types() {
+    let (mut u, a) = board_with_shape();
+    let r = drop_right(&mut u, a);
+    let rows = kinds(Some(BoardShape::RoundedRectangle)).len().div_ceil(6);
+    for _ in 0..rows {
+        key(&mut u, Key::ArrowDown);
+    }
+    for _ in 0..routings().len() {
+        key(&mut u, Key::ArrowLeft);
+    }
+    let focused = u.ctx.memory(|m| m.focused()).and_then(|f| u.ctx.read_response(f)).expect("a focused control");
+    assert_eq!(focused.rect, line_cell(r, 0), "the keyboard's focus is on the first type");
+    key(&mut u, Key::Enter);
+    assert_eq!(routing_from(&u, a), Some(routings()[0].2), "the first type, chosen by the arrows");
+}
+
+/// A type picked is remembered even when it was already the Connector tool's: changing the tool's
+/// type afterwards doesn't change what the next drop offers.
+#[test]
+fn picking_the_default_type_is_remembered_too() {
+    let (mut u, a) = board_with_shape();
+    let default = u.app.session.tool.board.routing;
+    let at = routings().iter().position(|r| r.2 == default).expect("the default is offered");
+    let r = drop_right(&mut u, a);
+    click(&mut u, line_cell(r, at).center());
+    key(&mut u, Key::Escape);
+    let other = routings().into_iter().map(|r| r.2).find(|r| *r != default).expect("another type");
+    u.app.session.tool.board.routing = other;
+    drop_right(&mut u, a);
+    key(&mut u, Key::Enter);
+    assert_eq!(routing_from(&u, a), Some(default), "the type picked, not the tool's new one");
+}
+
+/// Escape after picking a type still makes nothing.
+#[test]
+fn escape_after_picking_a_type_makes_nothing() {
+    let (mut u, a) = board_with_shape();
+    let before = u.app.session.doc().unwrap().ids().count();
+    let r = drop_right(&mut u, a);
+    click(&mut u, line_cell(r, 2).center());
+    key(&mut u, Key::Escape);
+    assert!(picker(&u).is_none(), "Escape closes it");
+    assert_eq!(u.app.session.doc().unwrap().ids().count(), before, "nothing made");
 }
 
 /// The outline of a board shape item, whatever else it keeps (`fit`).

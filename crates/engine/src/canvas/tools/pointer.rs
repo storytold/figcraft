@@ -236,6 +236,7 @@ impl Session {
                 }
                 ToolId::Text => self.text_down(ev),
                 ToolId::TextOnPath => self.text_on_path_down(ev),
+                ToolId::Document => self.document_down(ev),
                 ToolId::Pen => self.pen_down(ev),
                 ToolId::Pencil => {
                     // The preview draws in the colour the stroke will have (#1741).

@@ -644,6 +644,21 @@ whatever FigCraft's settings say, as above.
   props; use `variable.bind` for other fields. `style.move {styles, before?, folder?}`
   reorders (and with `folder`, renames into it), `style.duplicate {style}` adds "<name> copy" right
   below, `style.renameFolder {folder, name}`.
+- **Animation styles** save a Motion clip's kind, duration, delay and easing (springs with their
+  mass) under a name: `style.create {type: "animation", name, from, clip?}` makes one from a
+  layer's clip (its first without `clip`) and links that clip, or takes a `value` such as
+  `{"kind": "Scale", "duration_ms": 400, "delay_ms": 0, "easing": "EaseOut"}`.
+  `style.apply {style, ids?, clip?}` puts it on that clip or on every clip of the layers,
+  `motion.clip {style}` starts a clip from it, and `motion.clipUpdate {node, id, style}` links an
+  existing clip (`style: null` unlinks and keeps the values). A clip that changes kind this way
+  starts from the new kind's own direction and amount. Linked clips (`style` on the clip) follow
+  `style.update`; editing a linked clip's kind, timing or easing unlinks it, and
+  `style.detach {which: "animation", clip?}` unlinks without changing it. Libraries publish
+  animation styles like other styles: `library.applyStyle {library, style, ids?, clip?}` copies
+  one in, and accepting the library's updates moves the clips using it. A `.fig` file has no
+  animation styles: saving to one leaves them out and says so. In the app, the clip window's
+  Style menu lists this file's and the enabled libraries' animation styles, each playing on a
+  small sample, and picks one through the same commands.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -686,7 +701,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | Tool | What it does |
 |---|---|
 | `list_commands {filter?, brief?}` | Every command: id, label, menu, shortcut, undoable, params doc. `brief: true` leaves the params docs out (a fraction of the size, for scanning all commands) and matches `filter` against the id, label and menu only; one command's params come from `figcraft://command/{id}` (#2534). |
-| `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
+| `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, Android layout XML (`android`), ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
 | `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
 | `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
@@ -1153,6 +1168,30 @@ design file they refuse.
 {"command": "board.voteResults", "params": {}}
 ```
 
+### Markdown documents
+
+A document is a white frame holding Markdown source (`markdown` in `get_node`), 640 wide, as tall
+as its content. Its layers are built from the source and follow every change to it:
+
+- `#` to `######` headings (and underlined `===`/`---` headings) are bold text, largest first;
+  paragraphs are text; `-`, `*`, `+` and `1.` lists are text lists, nested by indent;
+  ```` ``` ```` and `~~~` fences are code blocks highlighted by their language (`js`, `py`, `rust`…).
+- In a line, `**strong**`, `*emphasis*`, `` `code` `` and `[links](https://…)` are styled.
+  Quotes, tables and rules are shown as written.
+- Its layers are rebuilt from the source, so they are changed only through it: a layer moved,
+  created or pasted into a document is refused (a plain paste with a layer of it selected goes on the
+  page instead). A generated layer that is deleted comes back. The document is picked and moved whole.
+  Asking for its source shows the Design panel, a hidden interface and a narrow window's included.
+
+Commands:
+
+- `node.create {type: "document", x?, y?, width?, markdown?}`: a document (`markdown` up to 200,000
+  characters; only a document takes it). `tool.document` is the toolbar's Document tool: a click places one
+  and opens its source in the Design panel's Markdown field; a double-click on a document opens it again.
+- `node.set {id, props: {markdown}}`: replaces the source. One undo step.
+- `file.exportMarkdown {id?, path?}` → `{id, path, bytes}`, or `{id, format: "md", data}` (base64) without
+  a path: the document's source, byte for byte. `id` (or the one selected layer) may be the document or a layer in it.
+
 ### Sections, handoff and arrow keys
 
 `run_command` with `object.wrapInSection {ids?, name?}` (Wrap in new section: layers on the page or
@@ -1526,7 +1565,7 @@ past the frame's own edges scrolls only as its `overflow` allows (else it's clip
 layers stay on screen (pinned to the edges their constraints name). With `responsive: true` (saved
 in the file) the presented frame is instead resized to the device's screen, or without a device to
 the presenter's window at 100%, and its constraints and auto layout respond as when it is resized
-in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?, link?, window?}` plays the prototype full-window (`link`: a prototype link, `figcraft://present/<frame id>`, as `proto.link {start?}` gives it and Cmd/Ctrl+L in the presenter, or over the preview pane or in its own window, copies it for the frame on screen; `window: true`, or Options ▸ Open in new window in a presentation tab, plays it in an OS window of its own beside the editor, which stays usable: the window keeps the presenter's bar, navigation, device and input, follows edits to its file and `proto.presentOptions`, saves a device or size picked in it to its own file whichever file is in front, and comments on its own file with a thread and draft of its own, apart from the editor's; controller buttons go to whichever window has the focus; closing it, Close, Escape or closing its file ends the presentation; `ui.inspect` reports its player as `presentWindow`; the browser build, and the desktop app while a screen reader runs, present in a tab instead and say so) and `proto.preview
+in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?, link?, window?}` plays the prototype full-window (`link`: a prototype link, `figcraft://present/<frame id>`, as `proto.link {start?}` gives it and Cmd/Ctrl+L in the presenter, or over the preview pane or in its own window, copies it for the frame on screen; `window: true`, or Options ▸ Open in new window in a presentation tab, plays it in an OS window of its own beside the editor, which stays usable: the window keeps the presenter's bar, navigation, device and input, follows edits to its file and `proto.presentOptions`, saves a device or size picked in it to its own file whichever file is in front, and comments on its own file with a thread and draft of its own, apart from the editor's; controller buttons go to whichever window has the focus; closing it, Close, Escape or closing its file ends the presentation; `ui.inspect` reports its player as `presentWindow`; the browser build presents in a tab instead and says so) and `proto.preview
 {start?, window?}` in a resizable pane over the canvas that follows edits live (`window: true`, or
 the pane's pop-out button, shows it in an OS window of its own that can go on another screen;
 closing that window puts it back over the canvas; the browser build keeps it in the page); `proto.closePreview` closes
@@ -2195,15 +2234,17 @@ and `collab.peers` are about the **active document's** session (`doc.switch {ind
 one that is), and `sessions` in `collab.peers` lists them all. Closing a document ends its session
 only: a host stops hosting it, a guest leaves it.
 
-- `collab.share {via?, access?, server?, name?, port?, bind?}` shares the active document with a
+- `collab.share {via?, access?, server?, name?, expires?, port?, bind?}` shares the active document with a
   **join code**, the short way to do what `collab.publish` and `collab.host` do. `via: "online"`
   (the default) publishes it to the server in Preferences (`pref.publishServer {url?}`: the
   FigCraft server unless changed; `{url: ""}` turns online sharing off, `{}` goes back to the
   built-in one; `server` names another for this call, with `?key=…` when it needs its key) and
   returns `status: "connecting"`; once `collab.peers` says `"live"`, `code` is the code to give
   others (`K7M-2QX-9TD`) and `share` is `{via, access, shared, editCode, viewCode, commentCode, editLink,
-  viewLink, commentLink}`: links and codes made for others (`published.edit` / `published.view` and `link` are
-  your own way in; keep them). `access: "view"` (or calling again with it while shared) makes
+  viewLink, commentLink, expires}`: links and codes made for others (`published.edit` / `published.view` and `link` are
+  your own way in; keep them). `expires` (online, seconds since 1970, later than now) makes those
+  links and codes stop opening then: joining with them afterwards is refused with the date they
+  expired; without it they open until sharing stops, and links already given keep theirs. `access: "view"` (or calling again with it while shared) makes
   `code` the view-only one, and `access: "comment"` the one for viewing and commenting (whoever
   joins with it adds, replies to, reacts to and resolves comments but can't change the design;
   `commentCode` is null from a server older than comment links, and asking for it then fails). A server older than join codes leaves `code` null: give
@@ -2314,10 +2355,10 @@ only: a host stops hosting it, a guest leaves it.
 - `collab.manageFile {file, action, server?, owner?, …}` manages a file published without the key,
   with its owner token. `server` and `owner` default to what is recorded for one of your online
   files (`collab.files`); give both for a file that isn't recorded here. `links` → `{links: [{id,
-  access, label, created}]}`; `createLink {access?: view|edit, label?}` → `{id, access, link}` (a
-  new share link, shown once); `revoke {link}` (whoever joined with it is disconnected); `share`
-  → `{shared: true, code, viewCode, editLink, viewLink}` (new links and join codes for others; the
-  same ones when it is shared already) and `unshare` → `{shared: false, …}` (the recorded links
+  access, label, created, expires}]}`; `createLink {access?: view|edit, label?, expires?}` → `{id,
+  access, link, expires}` (a new share link, shown once); `revoke {link}` (whoever joined with it
+  is disconnected); `share {expires?}` → `{shared: true, code, viewCode, editLink, viewLink,
+  expires}` (new links and join codes for others; the same ones when it is shared already) and `unshare` → `{shared: false, …}` (the recorded links
   and codes are revoked and whoever joined with them is disconnected; the file stays yours on the
   server); `rename {name}` (its name on the server and in your list) and `remove` (the file is
   deleted from the server, whoever is in it is disconnected, it leaves your list and a session
@@ -2758,6 +2799,36 @@ through the outlines of its layers.
   "secondary": "#FF5A9980"}`. Over a background blur or glass in the same layer it recolours them
   too; PDF and SVG then embed the layer with them in it, as one image. Generated CSS and `.fig`
   export leave it out with a note.
+  - **Shader code:** `pattern` `code` draws the value its `source` works out at every point, from
+    0 (`color`) to 1 (`secondary`), clamped; `params` are named numbers the source reads
+    (`[{"name": "speed", "value": 2}]`). The source is one expression, after any number of
+    `let name = value;` lines; `//` starts a comment. Inputs: `x` and `y` (the point about the
+    layer's centre, turned by `angle`, in periods of `scale`), `time` (seconds) and `pointer.x`,
+    `pointer.y` (in the same units as `x` and `y`). In the prototype player `time` counts the
+    seconds since the screen or overlay showed and `pointer` follows the pointer over it, and with
+    the Motion timeline open `time` is the playhead and `pointer` the pointer over the canvas: the
+    layer redraws each frame they change, through Smart Animate transitions too. A pattern fill's
+    cells play their source's `time` and read `pointer` at its centre. The editing canvas, a still drawing and every export use
+    `time` 0 and the pointer at the centre. Constants `pi` and `tau`; operators `+ - * / %` and unary `-`,
+    with brackets; functions `sin cos tan asin acos atan atan2(y, x) sqrt exp ln pow(a, b) abs
+    sign floor ceil round fract min(a, b) max(a, b) clamp(v, lo, hi) mix(a, b, t) step(edge, v)
+    smoothstep(lo, hi, v) length(x, y)`. There are no loops: a source is refused when it would
+    take more than 256 steps a pixel or nest more than 32 values deep, when it is longer than
+    4,000 characters, or when the shader has more than 32 `params`. A source with an error, or
+    one refused, is kept but draws nothing (the layer looks and exports as without the effect);
+    `effect.add`, `effect.set` and `node.set` with `effects` still succeed and say why in
+    `warnings`, with the character where it went wrong; opening a file that holds one says so too
+    (the layer and the reason, among the open's `repairs`), and keeps the code as written. The four built-in patterns written this
+    way draw the same pixels, for example rings: `0.5 + 0.5 * sin(tau * length(x, y))`, and
+    swirl: `0.5 + 0.5 * sin(tau * (length(x, y) + 3 * atan2(y, x) / tau))`.
+  - **In the Design panel:** a code shader's settings show its source in a code field, saved
+    when the field loses focus (Tab, or a click elsewhere) as one undo step; code left unfinished
+    when another layer is selected is dropped. Why the code can't be drawn shows under the field,
+    with its line, and the field stays editable. Each name the code reads that the language
+    doesn't define (not an input, constant, function or `let` name) becomes a parameter with a
+    number field of its own: a new one starts at 1, one still read keeps its value, and one no
+    longer read goes. Each parameter edit is one undo step. Through `effect.set`, `source` and
+    `params` are set as given, without this.
 - **Exports:** PNG, PDF and SVG draw the same pixels as the canvas. PDF and SVG keep layers vector
   and embed images for what vectors can't show: background blur and glass (from what lies under
   the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise, texture and shader

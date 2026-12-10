@@ -74,7 +74,7 @@ fn links(file: &str, n: usize) -> SharedLinks {
         link: format!("figcraft://join?server={SERVER}&file={file}&token=Shared{what}Shared{what}0{n}"),
         code: Some(code),
     };
-    SharedLinks { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None }
+    SharedLinks { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None, expires: None }
 }
 
 impl LiveLink for Link {
@@ -136,7 +136,7 @@ impl LiveLink for Link {
         };
         Ok((HostInfo::default(), Some(reply)))
     }
-    fn share(&mut self, _: &str, file: &str, owner: &str, revoke: &[String], create: bool) -> Result<Option<SharedLinks>, String> {
+    fn share(&mut self, _: &str, file: &str, owner: &str, revoke: &[String], create: bool, _: Option<u64>) -> Result<Option<SharedLinks>, String> {
         let mut s = self.0.lock().unwrap();
         s.shares.push((file.into(), owner.into(), revoke.to_vec(), create));
         let n = s.shares.iter().filter(|a| a.3).count();

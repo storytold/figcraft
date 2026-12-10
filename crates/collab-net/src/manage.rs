@@ -17,7 +17,9 @@ use crate::invite::{Endpoint, Invite, Lookup};
 use crate::join::ask;
 use crate::net::{Duplex, NetLimits, config, open};
 pub(crate) use crate::requests::REFUSED;
-use crate::requests::{code_requests, comment_request, directory_error, hosting_error, link_requests, made_comment, made_links, shared};
+use crate::requests::{
+    code_requests, comment_request, directory_error, expiry_error, hosting_error, link_requests, made_comment, made_links, shared,
+};
 
 type Ws = WebSocket<Duplex>;
 
@@ -26,7 +28,7 @@ type Ws = WebSocket<Duplex>;
 /// [`AdminReply::Failed`] reply, not an error). Never echoes the key.
 pub fn request(server: &Endpoint, key: &str, requests: Vec<Admin>, limits: &NetLimits, timeout: Duration) -> Result<Vec<AdminReply>, String> {
     let admin = |m: ServerMsg| match m {
-        ServerMsg::Admin(r) => Some(*r),
+        ServerMsg::Admin(r) => Some(r.read()),
         _ => None,
     };
     let manage = Manage { protocol: PROTOCOL, key: key.to_string(), client_version: message::client_version() };
@@ -59,7 +61,7 @@ pub fn hosting(
     timeout: Duration,
 ) -> Result<(HostInfo, Vec<AdminReply>), String> {
     let admin = |m: ServerMsg| match m {
-        ServerMsg::Admin(r) => Some(*r),
+        ServerMsg::Admin(r) => Some(r.read()),
         _ => None,
     };
     let open = OpenHosting { protocol: PROTOCOL, client_version: message::client_version(), file: file.to_string(), owner: owner.to_string() };
@@ -101,7 +103,8 @@ pub fn resolve(invite: &Invite, lookup: &Lookup, limits: &NetLimits, timeout: Du
 /// disconnected, and their join codes stop working; one already gone is fine), then, to `create`,
 /// make a new edit link, a new view link and a new comment link and ask for their join codes: what
 /// others join with. A server older than join codes makes the links without codes, and one older
-/// than comment links makes no comment link.
+/// than comment links makes no comment link. The new links stop opening at `expires` (`None`:
+/// never), which a server older than link expiry refuses.
 pub fn share(
     server: &Endpoint,
     key: Option<&str>,
@@ -109,6 +112,7 @@ pub fn share(
     owner: &str,
     revoke: &[String],
     create: bool,
+    expires: Option<u64>,
     limits: &NetLimits,
     timeout: Duration,
 ) -> Result<Option<Shared>, String> {
@@ -116,10 +120,11 @@ pub fn share(
         Some(key) => request(server, key, requests, limits, timeout),
         None => hosting(server, file, owner, requests, limits, timeout).map(|(_, replies)| replies),
     };
-    let Some(mut links) = made_links(ask(link_requests(file, revoke, create))?, create)? else { return Ok(None) };
+    let made = ask(link_requests(file, revoke, create, expires)).map_err(|e| expiry_error(expires, e))?;
+    let Some(mut links) = made_links(made, create)? else { return Ok(None) };
     // The comment link on a connection of its own: a server from before comment links can't read
     // the request and closes it (the file is shared without one then).
-    let comment = ask(comment_request(file)).map_err(|e| log::info!("live session: no comment link from {}: {e}", server.display()));
+    let comment = ask(comment_request(file, expires)).map_err(|e| log::info!("live session: no comment link from {}: {e}", server.display()));
     links.comment = made_comment(comment.unwrap_or_default());
     // Their codes, on a connection of its own: a server from before join codes can't read the
     // request and closes it (the links are shared without codes then).

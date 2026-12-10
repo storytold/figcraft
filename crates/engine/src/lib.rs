@@ -63,6 +63,7 @@ pub use canvas::textpreview;
 pub use canvas::tools;
 pub use canvas::vectoredit;
 pub use content::datafill;
+pub use content::markdown_doc;
 pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
@@ -83,6 +84,7 @@ pub use dev::tailwind;
 pub use dev::uno_export;
 pub use dev::visual_compare;
 pub use extensions::plugin_directory;
+pub(crate) use extensions::plugin_store;
 pub(crate) use extensions::plugin_team;
 pub use extensions::plugins;
 pub use extensions::widgets;
@@ -223,6 +225,8 @@ mod al_grid_tests;
 mod al_keys_tests;
 #[cfg(test)]
 mod al_nesting_tests;
+#[cfg(test)]
+mod animation_style_tests;
 #[cfg(test)]
 mod annotation_categories_tests;
 #[cfg(test)]
@@ -408,6 +412,8 @@ mod doc_list_paths_tests;
 #[cfg(test)]
 mod doc_urls_tests;
 #[cfg(test)]
+mod document_plugin_data_tests;
+#[cfg(test)]
 mod double_click_tests;
 #[cfg(test)]
 mod draw_tools_tests;
@@ -581,6 +587,8 @@ mod live_upload_tests;
 mod lock_behaviour_tests;
 #[cfg(test)]
 mod locked_ratio_layout_tests;
+#[cfg(test)]
+mod markdown_doc_tests;
 #[cfg(test)]
 mod marquee_behaviour_tests;
 #[cfg(test)]

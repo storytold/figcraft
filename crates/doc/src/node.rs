@@ -590,6 +590,10 @@ pub struct Node {
     /// On a board: what this object is (a sticky note, a connector, a stamp…).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<crate::BoardItem>,
+    /// A document (a frame): its Markdown source, which its layers are built from
+    /// ([`crate::md_blocks`]). Shared so undo snapshots don't copy a long source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<Shared<String>>,
 }
 
 pub(crate) fn yes() -> bool {
@@ -810,6 +814,7 @@ impl Node {
             dev_resources: Vec::new(),
             measurements: Vec::new(),
             board: None,
+            markdown: None,
         }
     }
 
@@ -835,9 +840,10 @@ impl Node {
         matches!(self.kind, NodeKind::Page { .. })
     }
 
-    /// A board object selected and moved as a whole (a sticky, a shape with text, a stamp…).
+    /// A layer selected and moved as a whole that takes no other layers in: a board object (a
+    /// sticky, a shape with text, a stamp…) or a document, whose layers its source makes.
     pub fn is_board_atom(&self) -> bool {
-        self.board.as_ref().is_some_and(crate::BoardItem::is_atom)
+        self.board.as_ref().is_some_and(crate::BoardItem::is_atom) || self.markdown.is_some()
     }
 
     /// The regions of a vector whose own fills follow a shared style or variables (none for other
@@ -883,7 +889,12 @@ impl Node {
             && !self.fills.iter().any(|f| f.visible)
             && !region_fill
             && !self.has_visible_stroke()
-            && !self.effects.iter().any(|e| e.visible)
+            && !self.effects.iter().any(crate::Effect::shows)
+    }
+
+    /// Why each of the layer's code shaders that can't be drawn draws nothing, naming the layer.
+    pub fn shader_problems(&self) -> impl Iterator<Item = String> + '_ {
+        self.effects.iter().filter_map(|e| e.code_problem().map(|p| format!("{} “{}”: {p}", self.id, self.name)))
     }
 
     /// A section whose contents are hidden: only its name and outline show; its children are

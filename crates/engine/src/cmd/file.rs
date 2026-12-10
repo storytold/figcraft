@@ -166,6 +166,13 @@ pub fn specs() -> Vec<CommandSpec> {
             export_prototype_html
         ),
         spec!(
+            "file.exportMarkdown",
+            "Export document as Markdown",
+            "{id? (a document, or a layer in one; default the selected one), path?}  its Markdown source exactly as written, as a .md file; returns {path, bytes}, or base64 `data` without a path",
+            false,
+            export::export_markdown
+        ),
+        spec!(
             "file.import",
             "Import",
             "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path)}  SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",

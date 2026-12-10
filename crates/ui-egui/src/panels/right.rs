@@ -332,6 +332,9 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
     if crate::mind_outline::section(app, ui, &shown, &sel) {
         widgets::separator(ui);
     }
+    if crate::markdown_panel::section(app, ui, &shown, &sel) {
+        widgets::separator(ui);
+    }
     // Editing a vector with points selected, the points' fields stand in for the layer's position
     // and dimensions.
     let points_selected = vector_edit.as_ref().is_some_and(|ve| !ve.vertices.is_empty() || !ve.segments.is_empty());
@@ -473,6 +476,13 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     widgets::separator(ui);
     widgets::section_header(ui, tr("Local styles"), &[], figcraft_engine::library::local_styles(doc).next().is_none());
     crate::style_picker::local_styles(app, ui, doc);
+    widgets::separator(ui);
+    widgets::section_header(ui, tr("Check designs"), &[], false);
+    row(ui, 32.0, |ui| {
+        if widgets::button(ui, tr("Find hard-coded values"), false, true).clicked() {
+            crate::check_designs::open(app);
+        }
+    });
     widgets::separator(ui);
     crate::export_panel::page_section(app, ui, doc, page);
 }

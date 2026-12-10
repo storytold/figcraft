@@ -162,6 +162,7 @@ impl Renames {
             if let NodeKind::Text(t) = &mut n.kind {
                 t.map_text_styles(|s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())));
             }
+            n.motion.map_clip_styles(|s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())));
             n.bound.values_mut().for_each(|v| rename(vars, v));
             n.map_region_links(
                 |s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())),

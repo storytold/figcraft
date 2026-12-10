@@ -86,6 +86,13 @@ Someone else types it under **Share ▸ Join with a code** (or on the home scree
 `collab.join {code}`) with the same server in their Preferences, and is in the file. The popover
 switches between the code that lets people edit and the one that only lets them view.
 
+Before **Start sharing**, **Links and codes stop working after** picks how long they open: never
+(the default), a day, a week or 30 days (`collab.share {expires}` takes any time, in seconds since
+1970). The popover then says the date. After it, joining with the code or a link refuses with
+"this link expired on …", as a revoked link refuses; the file and its owner's own links are
+unaffected, and **Stop sharing** then **Start sharing** gives new codes with a new choice. People
+already in the file when the time passes stay until they leave or their connection drops.
+
 The file is its owner's: the app keeps the file's first links and its owner token for itself and
 makes two more links ("Shared (edit)", "Shared (view)" in `figcraft-server links list`) for
 everyone else, with their codes. **Stop sharing** revokes those two: their codes and links stop
@@ -183,7 +190,8 @@ shared from it now for everyone who reaches it: set `team_files = "edit"` (or `"
 someone in, so keep it off on a server open to anyone.
 
 - **What is listed.** A file is on the list while a link of its own has a join code: **Share ▸
-  Start sharing** puts it there (the app makes such links), **Stop sharing** takes it off. Files
+  Start sharing** puts it there (the app makes such links), **Stop sharing** takes it off, and so
+  does the time those links expire (its team link stops opening then too). Files
   only published, or shared with links that have no code, aren't listed. The list names each file,
   when it last changed and how many people are in it, most recently changed first (at most 500).
 - **In the app.** Home ▸ Online asks the server in **Preferences ▸ Server for online sharing** for
@@ -418,8 +426,8 @@ port as everything else; no other service is involved.
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
 | `figcraft-server files add PATH [--name TEXT]` | Publish a `.figcraft` file as the operator (named after the file unless `--name` is given) and print its id with a new edit and view link: no key travels and no app is needed, so a script on the server's machine can put designs into its own server |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
-| `figcraft-server links list FILE` | A file's links: id, access, created, label |
-| `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT]` | A new link, printed once |
+| `figcraft-server links list FILE` | A file's links: id, access, created, expiry (`never` when it has none), label |
+| `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT] [--expires DAY\|TIME]` | A new link, printed once; with `--expires` it stops opening after that day (`2027-01-31`, UTC) or at that time (`2027-01-31T18:00:00Z`), and joining with it then says it expired |
 | `figcraft-server links revoke FILE LINK` | Revoke a link: it no longer joins, and whoever joined with it is disconnected |
 | `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size, rating (average and count) and SHA-256 |
 | `figcraft-server plugins remove ID [--version V]` | Unpublish a version of a plugin, or every version |
