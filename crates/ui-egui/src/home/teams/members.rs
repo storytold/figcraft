@@ -108,12 +108,11 @@ impl Made {
     }
 }
 
-/// The dialog with a link for another device: for you (`member` `None`) or someone else.
+/// The dialog with a link for another device of yours (only the server's operator makes one for
+/// someone else).
 #[derive(Clone, Debug)]
 struct DeviceLink {
     team: String,
-    member: Option<String>,
-    name: String,
     /// Asked and the answer not read yet; the link made (and when it stops working), or why not.
     asked: bool,
     made: Option<(Made, Option<u64>)>,
@@ -165,7 +164,7 @@ impl MembersUi {
             "inviteRole": self.invite.role.id(),
             "inviteChoices": self.invite.open,
             "invitationMade": self.made.is_some(),
-            "deviceLink": self.device.as_ref().map(|d| json!({"member": d.member, "name": d.name, "made": d.made.is_some(), "error": d.error})),
+            "deviceLink": self.device.as_ref().map(|d| json!({"made": d.made.is_some(), "error": d.error})),
             "confirmRole": self.own_role.as_ref().map(|r| r.role.id()),
             "confirmLeave": self.leave.as_ref().map(|l| &l.1),
             "confirmRemove": self.remove.as_ref().map(|r| &r.2),
@@ -579,8 +578,8 @@ fn member_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, m: &
         focus_ring(ui, t, more, &mresp, 5);
         icons::paint(ui.painter(), widgets::icon_glyph_rect(more), Icon::Dots, if mresp.hovered() { t.icon } else { t.icon_secondary });
         crate::right::menu_popup(&mresp).width(220.0).show(|ui| {
-            let device = if me { tr("Use on another device…").to_string() } else { trf("Link a device for {name}…", &[("name", &m.name)]) };
-            if crate::right::menu_item(ui, &device, "") {
+            // Your own devices only: a link for someone else signs whoever opens it in as them.
+            if me && crate::right::menu_item(ui, tr("Use on another device…"), "") {
                 choice = Some(Choice::Device);
                 ui.close();
             }
@@ -606,7 +605,7 @@ fn member_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, m: &
             s.rename = Some((team.server.clone(), m.id.clone(), m.name.clone()));
             s.focus_rename = true;
         }
-        Some(Choice::Device) => link_device(app, ui.ctx(), &team.server, (!me).then_some(m.id.as_str()), &m.name),
+        Some(Choice::Device) => link_device(app, ui.ctx(), &team.server),
         None => {}
     }
 }
@@ -642,20 +641,12 @@ fn set_role(app: &mut FigApp, ctx: &egui::Context, server: &str, id: &str, name:
     app.run_background(ctx, SET_ROLE, json!({"team": server, "id": id, "role": role.id()}), done);
 }
 
-/// Ask for a link that signs another device in as member `member` of the team on `server`
-/// (`None`: you), and show it in a dialog.
-fn link_device(app: &mut FigApp, ctx: &egui::Context, server: &str, member: Option<&str>, name: &str) {
+/// Ask for a link that signs another device in as you in the team on `server`, and show it in a
+/// dialog.
+fn link_device(app: &mut FigApp, ctx: &egui::Context, server: &str) {
     app.ui.last_error = None;
-    app.ui.teams.members.device = Some(DeviceLink {
-        team: server.to_string(),
-        member: member.map(str::to_string),
-        name: name.to_string(),
-        asked: true,
-        made: None,
-        error: None,
-        copied: false,
-    });
-    let mut params = json!({"team": server});
+    app.ui.teams.members.device = Some(DeviceLink { team: server.to_string(), asked: true, made: None, error: None, copied: false });
+    let params = json!({"team": server});
     let server = server.to_string();
     let done: crate::Done = Box::new(move |app, _, v| {
         let Some(d) = app.ui.teams.members.device.as_mut().filter(|d| same_server(&d.team, &server)) else { return };
@@ -663,9 +654,6 @@ fn link_device(app: &mut FigApp, ctx: &egui::Context, server: &str, member: Opti
         let made = Made { team: server.clone(), app: link.to_string(), web: v["web"].as_str().map(str::to_string), app_shown: false };
         (d.made, d.asked) = (Some((made, v["expires"].as_u64())), false);
     });
-    if let Some(id) = member {
-        params["member"] = json!(id);
-    }
     app.run_background(ctx, LINK_DEVICE, params, done);
 }
 
@@ -689,12 +677,8 @@ fn device_dialog(app: &mut FigApp, ctx: &egui::Context) {
         d.asked = false;
         d.error = d.error.take().or_else(|| app.ui.last_error.clone()).or_else(|| Some(tr("The server didn't make a link.").to_string()));
     }
-    let title = match &d.member {
-        None => tr("Use on another device").to_string(),
-        Some(_) => trf("Link a device for {name}", &[("name", &d.name)]),
-    };
     let (mut open, mut done, mut copy) = (true, false, None);
-    crate::dialogs::window(&title, ctx).id(Id::unique("team_device_link")).open(&mut open).show(ctx, |ui| {
+    crate::dialogs::window(tr("Use on another device"), ctx).id(Id::unique("team_device_link")).open(&mut open).show(ctx, |ui| {
         ui.set_width(400.0);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui.spacing_mut().item_spacing.y = 10.0;
@@ -702,16 +686,10 @@ fn device_dialog(app: &mut FigApp, ctx: &egui::Context) {
             (Some((made, expires)), _) => {
                 // The server says until when (7 days unless asked otherwise).
                 let by = expires.map_or_else(|| tr("within 7 days").to_string(), |at| trf("by {date}", &[("date", &short_date(at))]));
-                let about = match &d.member {
-                    None => trf(
-                        "Open this link on your other computer or in your browser {by}. It works once and signs that device in as you.",
-                        &[("by", &by)],
-                    ),
-                    Some(_) => trf(
-                        "Send this link to {name}. Opened on their other computer or in a browser {by}, it works once and signs that device in as {name}.",
-                        &[("name", &d.name), ("by", &by)],
-                    ),
-                };
+                let about = trf(
+                    "Open this link on your other computer or in your browser {by}. It works once and signs that device in as you.",
+                    &[("by", &by)],
+                );
                 widgets::label(ui, &about, t.text);
                 link_field(ui, &t, Id::unique("team_device_link_field"), made.shown(), 400.0, tr("Device link"));
                 ui.horizontal(|ui| {
@@ -728,11 +706,7 @@ fn device_dialog(app: &mut FigApp, ctx: &egui::Context) {
                         copy = Some(!made.app_shown);
                     }
                 }
-                let warn = match &d.member {
-                    None => tr("Keep it to yourself: whoever opens it first is signed in as you.").to_string(),
-                    Some(_) => trf("Whoever opens it first is signed in as {name}: send it only to them.", &[("name", &d.name)]),
-                };
-                widgets::label(ui, &warn, t.text_secondary);
+                widgets::label(ui, tr("Keep it to yourself: whoever opens it first is signed in as you."), t.text_secondary);
             }
             (None, Some(why)) => widgets::label(ui, &trf("No link was made: {why}", &[("why", why)]), t.danger),
             (None, None) => widgets::label(ui, tr("Making the link…"), t.text_secondary),

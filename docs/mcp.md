@@ -2552,12 +2552,15 @@ reached, or that no longer knows the key (the member was taken out), says so in 
 - `team.setRole {team, id, role}` (`admin`, `edit`, `comment` or `view`) → `{id, role, access,
   admin}` is `team.setMember` by one choice, for the team's admins; its server keeps at least one
   admin.
-- `team.linkDevice {team, member?, days?}` → `{id, link, web, member, name, you, expires}`: a link
-  that signs one more computer or browser in as yourself (or, for a team admin, as `member`), with
-  that member's name and access. It works once, for `days` (1 to 30; default 7, as the server
-  decides); `link` ends in `&device=1` and carries a code shown this once, `web` is the same for the
-  browser. Until it is used it shows among the team's invitations (as "Another device for <name>");
-  removing the member ends every device's key.
+- `team.linkDevice {team, days?}` → `{id, link, web, member, name, you, expires}`: a link that
+  signs one more computer or browser in as yourself, with your name and access (`member`, `name`
+  and `you` say so). It works once, for `days` (1 to 30; default 7, as the server decides), and
+  takes the place of the device link made for you before; `link` ends in `&device=1` and carries a
+  code shown this once, `web` is the same for the browser. Until it is used it shows among the
+  team's invitations (as "Another device for <name>"); removing you from the team ends every
+  device's key. It is only ever for yourself, admins included: whoever opens a device link is
+  signed in as its member, so a link for someone who lost their device is made by the server's
+  operator (`figcraft-server members device-link`).
 - `team.rename {team, id?, name}` renames yourself (no `id`), or anyone for a team admin.
 - `team.leave {team, forget?}` → `{left, team, onServer, keyRemains}` takes you out of the team on
   its server, then forgets the team and its key here (out of the keychain too; `keyRemains` says why

@@ -998,24 +998,18 @@ fn set_role(s: &mut Session, p: &Value) -> Result<Value> {
 /// The longest a device link may work for (days).
 pub const MAX_DEVICE_DAYS: u64 = 30;
 
-/// `team.linkDevice {team, member?, days?}`: a link that signs one more device in as yourself (or,
-/// for a team admin, as `member`).
+/// `team.linkDevice {team, days?}`: a link that signs one more device in as yourself. Only the
+/// server's operator makes one for someone else (`figcraft-server members device-link`): whoever
+/// opens it is signed in as its member.
 fn link_device(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "team.linkDevice";
     let t = s.team_param(CMD, p)?;
-    let member = match get(p, "member") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(id)) if valid_id(id.trim()) => Some(id.trim().to_string()),
-        Some(_) => return Err(bad(CMD, "`member` must be a member's id, as `team.members` gives it (omitted: yourself)")),
-    };
-    // Yourself, however named.
-    let member = member.filter(|m| *m != t.member);
     let days = match count_param(CMD, p, "days", MAX_DEVICE_DAYS)? {
         Some(0) => return Err(bad(CMD, format!("`days` must be a whole number from 1 to {MAX_DEVICE_DAYS}"))),
         d => d,
     };
     let expires = days.map(|d| now() + d * 86_400);
-    let reply = match s.team_answer(&t, Admin::LinkDevice { member: member.clone(), expires }) {
+    let reply = match s.team_answer(&t, Admin::LinkDevice { member: None, expires }) {
         // A server that keeps members but not their devices yet takes it for an operator's request.
         Err(EngineError::Other(why)) if why.contains("needs the server key") => {
             return Err(EngineError::Other(format!(
@@ -1032,24 +1026,15 @@ fn link_device(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("the server answered with something that isn't a device link".into()));
     }
     let t = s.prefs.teams.iter().find(|r| same_server(&r.server, &t.server)).cloned().unwrap_or(t);
-    let whose = member.clone().unwrap_or_else(|| t.member.clone());
-    let name = match &member {
-        None => t.name.clone(),
-        Some(id) => s
-            .team_now(&t.server)
-            .and_then(|n| n.members.as_ref())
-            .and_then(|l| l.iter().find(|m| &m.id == id))
-            .map_or_else(|| id.clone(), |m| m.name.clone()),
-    };
     let link = device_link(&t.server, &made.code);
     let web = Some(t.web.as_str()).filter(|w| !w.is_empty()).map(|w| device_web_link(w, &t.server, &made.code));
     let result = json!({
         "id": made.id,
         "link": link,
         "web": web,
-        "member": whose,
-        "name": name,
-        "you": member.is_none(),
+        "member": t.member,
+        "name": t.name,
+        "you": true,
         "expires": made.expires,
     });
     if let Some(list) = s.team_now_mut(&t.server).invites.as_mut() {
@@ -1205,7 +1190,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.linkDevice",
             "Use team on another device",
-            "{team, member? (a member's id, from `team.members`: a link for them, team admins only; omitted: yourself), days? (it stops working after this many days, 1 to 30; default 7)} → {id, link (figcraft://team?…&invite=…&device=1: it carries a code, shown this once), web (the same for the browser, when the team has a browser build, else null), member, name, you, expires}: a link that signs one more computer or browser in as that member (their name and access; `team.join` with it asks no name). It works once; it shows with the team's open invitations until then, and removing the member ends every device's key",
+            "{team, days? (it stops working after this many days, 1 to 30; default 7)} → {id, link (figcraft://team?…&invite=…&device=1: it carries a code, shown this once), web (the same for the browser, when the team has a browser build, else null), member (your id), name (yours), you (true), expires}: a link that signs one more computer or browser in as you (your name and access; `team.join` with it asks no name). It works once, and takes the place of the device link made for you before; it shows with the team's open invitations until then, and removing you from the team ends every device's key. Only for yourself: a link for someone else is made by the server's operator (`figcraft-server members device-link`)",
             false,
             link_device
         ),

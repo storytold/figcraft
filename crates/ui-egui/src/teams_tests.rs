@@ -182,8 +182,12 @@ impl Script {
                 self.members.retain(|m| m.id != id);
                 AdminReply::Done
             }
-            Admin::LinkDevice { member, expires } => {
-                let whose = member.unwrap_or_else(|| "m1".into());
+            // Only for yourself, as the server says it.
+            Admin::LinkDevice { member: Some(_), .. } => {
+                AdminReply::Failed { reason: "only the server's operator may make a device link for someone else".into() }
+            }
+            Admin::LinkDevice { member: None, expires } => {
+                let whose = "m1".to_string();
                 let Some(m) = self.members.iter().find(|m| m.id == whose).cloned() else {
                     return AdminReply::Failed { reason: "the team has no member with that id".into() };
                 };
@@ -604,18 +608,18 @@ fn use_on_another_device_shows_a_link_to_copy_and_a_device_link_joins_with_no_na
 }
 
 #[test]
-fn an_admin_links_a_device_for_someone_else_and_anyone_leaves() {
+fn an_admin_makes_no_device_link_for_someone_else_and_anyone_leaves() {
     let (mut h, script) = members_page(true, vec![me(true), person("m2", "Grace", Access::View, false)]);
     let more = center_of(&mut h, "More for Grace");
     h.click(more);
     let shapes = h.frames(2);
-    let shapes = click(&mut h, &shapes, "Link a device for Grace…");
-    let shapes = h.frames(2).into_iter().chain(shapes).collect::<Vec<_>>();
-    assert!(matches!(script.lock().unwrap().asked.last(), Some((_, Some(Admin::LinkDevice { member: Some(m), .. }))) if m == "m2"));
-    assert!(has_text(&shapes, "Whoever opens it first is signed in as Grace: send it only to them."), "{:?}", names(&shapes));
-    let shapes = click(&mut h, &shapes, "Done");
-    // It waits with the open invitations, said in the UI's words.
-    assert!(has_text(&shapes, "Another device for Grace"), "{:?}", names(&shapes));
+    // An admin renames Grace, but has no link that would sign a device in as her: only the
+    // server's operator makes one for someone else.
+    assert!(has_text(&shapes, "Rename…"), "{:?}", names(&shapes));
+    assert!(!has_text(&shapes, "Link a device for Grace…") && !has_text(&shapes, "Use on another device…"), "{:?}", names(&shapes));
+    key(&mut h, Key::Escape, 1);
+    let shapes = h.frames(2);
+    assert!(script.lock().unwrap().asked.iter().all(|(_, r)| !matches!(r, Some(Admin::LinkDevice { .. }))));
 
     // Leaving asks first, then takes the team out of the sidebar.
     let shapes = click(&mut h, &shapes, "Leave team…");

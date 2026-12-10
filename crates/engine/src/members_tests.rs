@@ -231,8 +231,10 @@ impl Script {
                 AdminReply::Done
             }
             Admin::LinkDevice { .. } if self.no_devices => AdminReply::Failed { reason: "that needs the server key".into() },
-            // Someone else's device: admins only, as the server says it.
-            Admin::LinkDevice { member: Some(id), .. } if !me.admin && id != me.id => admins_only(),
+            // Someone else's device: the server key's alone, as the server says it.
+            Admin::LinkDevice { member: Some(id), .. } if id != me.id => {
+                AdminReply::Failed { reason: "only the server's operator may make a device link for someone else".into() }
+            }
             Admin::LinkDevice { member, expires } => {
                 let whose = member.unwrap_or_else(|| me.id.clone());
                 let Some((m, _)) = self.members.iter().find(|(m, _)| m.id == whose).cloned() else {
@@ -987,30 +989,28 @@ fn a_device_link_signs_another_device_in_as_the_same_member_with_no_name_asked()
     assert!(e.contains("already") && e.contains("team.leave"), "{e}");
 }
 
+/// A device link signs whoever opens it in as its member: the app asks only for your own, an
+/// admin's too (the server's operator makes one for someone else).
 #[test]
-fn device_links_for_others_are_for_admins_and_say_whose_and_for_how_long() {
+fn a_device_link_is_only_for_yourself_and_says_for_how_long() {
     let (mut s, script) = member_of(true);
     ex(&mut s, "team.members", json!({"team": SERVER}));
     let before = crate::cmd::comment::now_secs();
-    let made = ex(&mut s, "team.linkDevice", json!({"team": SERVER, "member": "m2", "days": 3}));
+    let made = ex(&mut s, "team.linkDevice", json!({"team": SERVER, "days": 3}));
     let asked = script.lock().unwrap().asked.last().cloned().unwrap();
-    let Some(Admin::LinkDevice { member, expires: Some(expires) }) = asked.1 else { panic!("asked {asked:?}") };
-    assert_eq!(member.as_deref(), Some("m2"));
+    let Some(Admin::LinkDevice { member: None, expires: Some(expires) }) = asked.1 else { panic!("asked {asked:?}") };
     assert!(expires > before + 2 * 86_400 && expires <= crate::cmd::comment::now_secs() + 3 * 86_400, "three days from now");
-    assert_eq!((&made["member"], &made["name"], &made["you"]), (&json!("m2"), &json!("Grace"), &json!(false)));
-    // Your own id is yourself.
-    ex(&mut s, "team.linkDevice", json!({"team": SERVER, "member": "m1"}));
-    assert!(matches!(script.lock().unwrap().asked.last(), Some((_, Some(Admin::LinkDevice { member: None, .. })))));
-    for bad in [json!({"days": 0}), json!({"days": 31}), json!({"member": "../m2"}), json!({"member": 7})] {
+    assert_eq!((&made["member"], &made["name"], &made["you"]), (&json!("m1"), &json!("Ada"), &json!(true)));
+    // Naming a member, even yourself, is refused before anything is asked.
+    let asked = script.lock().unwrap().asked.len();
+    for bad in [json!({"days": 0}), json!({"days": 31}), json!({"member": "m2"}), json!({"member": "m1"})] {
         let mut p = json!({"team": SERVER});
         p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
         let e = err(&mut s, "team.linkDevice", p);
-        assert!(e.contains("`days`") || e.contains("`member`"), "{e}");
+        assert!(e.contains("`days`") || e.contains("unknown parameter `member`"), "{e}");
     }
+    assert_eq!(script.lock().unwrap().asked.len(), asked);
 
-    // Not an admin: the server's refusal, for someone else; your own works.
-    let (mut m, _) = member_of(false);
-    assert!(err(&mut m, "team.linkDevice", json!({"team": SERVER, "member": "m2"})).contains("admins only"));
     // A server older than device links: it says so, and the team is fine.
     let (mut o, script) = member_of(false);
     script.lock().unwrap().older = true;
