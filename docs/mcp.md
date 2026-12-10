@@ -1363,9 +1363,10 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   starts in a new file, so control callers have a document). The Home screen then offers Restore
   last session.
 - `pref.keepUnsaved {on?}`: quitting the desktop app doesn't ask about unsaved changes: the files
-  that have them are kept as recovery copies and open again, still unsaved and without a path, at
-  the next start (off by default; a file that has a path comes back as an unsaved copy beside the
-  saved file). The copies are written first: when one can't be (a full disk, a folder it can't
+  that have them are kept as recovery copies and open again, still unsaved, at the next start (off
+  by default; a file that has a path comes back as that file, in its own tab, and saving writes
+  there; when another app wrote to the file since the document last read or saved it, the save
+  refuses to replace that until asked, as it would have before the quit). The copies are written first: when one can't be (a full disk, a folder it can't
   write to) the quit asks as usual, so nothing is lost without an answer. Closing a window that
   isn't the last still asks, and so does a quit when the app can't keep recovery copies
   (Preferences then says so). The message at the next start says the files are from the app's
