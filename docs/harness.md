@@ -228,7 +228,8 @@ agent reads the selected model's entry from `GET {base}/models`: its context win
 limit (`max_output_tokens`, `max_completion_tokens`, `top_provider.max_completion_tokens` or
 `max_tokens`). Where the endpoint lists neither, or the lookup fails, the connection's stored
 `contextWindow` / `maxTokens` (128,000 / 8,192 by default) apply; a failed lookup is tried again
-after a minute, and at once when the connection changes. The answer may use the reported output
+after a minute, and at once when the connection changes. A lookup that takes longer than ten
+seconds counts as failed, and Stop ends the request at once while it waits. The answer may use the reported output
 limit up to 32,768 tokens (or a higher `maxTokens` saved on the connection), never more than half
 the context window; an OpenAI-compatible request sends it as `max_tokens` only when the endpoint
 reported one. The conversation is sized at about three characters a token: the window less the
@@ -240,7 +241,9 @@ the last eight messages stay whole, and a conversation that still does not fit i
 it is sent. The check runs on a shortened copy, so a refused request leaves the conversation as it
 was. The conversation itself is shortened only once the model's limits are known: a
 reopened one is not trimmed when it is loaded, and while a lookup has failed each request sends a
-shortened copy, so the conversation keeps every step for when the lookup succeeds. A failed lookup
+shortened copy, so the conversation keeps every step for when the lookup succeeds. For a model that
+reads no images, the images are left out before the conversation is sized, and its requests are
+shortened on a copy only, so images it never gets cost the conversation no text. A failed lookup
 is logged without the endpoint's answer.
 
 ## Tools and permissions

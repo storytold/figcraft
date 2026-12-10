@@ -210,7 +210,10 @@ impl Agent {
         self.messages.push(message);
         self.did_edit = false;
         self.reviewed = false;
-        self.look_up_limits();
+        if !self.look_up_limits(cancel) {
+            out(ChatEvent::Done { stopped: true });
+            return Ok(());
+        }
         if self.budget() == 0 {
             self.messages.pop();
             return Err(format!(
@@ -564,7 +567,9 @@ impl Agent {
     /// the conversation keeps its steps and each request sends a shortened copy instead
     /// ([`sendable`](Self::sendable)), so a later lookup can still use all of it.
     fn trim(&mut self) {
-        if self.limits_confirmed() {
+        // A text-only model's requests leave the images out: they must not cost the saved
+        // conversation its text, so its requests are shortened on a copy only.
+        if self.limits_confirmed() && self.provider.vision {
             let budget = self.budget();
             trim_messages(&mut self.messages, budget);
         }
@@ -575,14 +580,16 @@ impl Agent {
     /// when even the shortened conversation does not fit (the last steps are kept whole).
     fn sendable(&self) -> Result<std::borrow::Cow<'_, [Message]>, String> {
         let budget = self.budget();
-        let mut messages = std::borrow::Cow::Borrowed(self.messages.as_slice());
+        // A model that reads no images gets none, also from earlier in the conversation (a chat
+        // begun on another connection); the saved conversation keeps them. Left out before
+        // sizing, so images never sent cost no text.
+        let mut messages = if self.provider.vision {
+            std::borrow::Cow::Borrowed(self.messages.as_slice())
+        } else {
+            std::borrow::Cow::Owned(without_images(&self.messages))
+        };
         if messages.iter().map(message_chars).sum::<usize>() > budget {
             trim_messages(messages.to_mut(), budget);
-        }
-        // A model that reads no images gets none, also from earlier in the conversation (a chat
-        // begun on another connection); the saved conversation keeps them.
-        if !self.provider.vision {
-            messages = std::borrow::Cow::Owned(without_images(&messages));
         }
         if messages.iter().map(message_chars).sum::<usize>() > budget {
             return Err("the conversation is too large for the model's context window, even with older tool output left out; start a new chat or ask for less at once".into());
@@ -608,21 +615,52 @@ impl Agent {
     }
 
     /// Ask the endpoint for the selected model's limits, once per connection (dialect, endpoint,
-    /// key and model). A failed lookup leaves the stored connection's values in use and is tried
-    /// again after [`LIMITS_RETRY`].
-    fn look_up_limits(&mut self) {
-        self.look_up_limits_with(std::time::Instant::now(), crate::model_limits);
+    /// key and model). A failed lookup, or one that takes longer than [`LIMITS_DEADLINE`], leaves
+    /// the stored connection's values in use and is tried again after [`LIMITS_RETRY`]. Returns
+    /// false when Stop was pressed while waiting (nothing is recorded then).
+    fn look_up_limits(&mut self, cancel: &AtomicBool) -> bool {
+        let now = std::time::Instant::now();
+        if !self.needs_lookup(now) {
+            return true;
+        }
+        // On its own thread so Stop is not held up by a slow endpoint; a late answer is dropped.
+        let provider = self.provider.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::model_limits(&Http::with_deadline(LIMITS_DEADLINE), &provider));
+        });
+        let result = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) => break result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if now.elapsed() < LIMITS_DEADLINE => {}
+                Err(_) => break Err("no answer in time".to_string()),
+            }
+        };
+        self.record_limits(now, result);
+        true
     }
 
+    /// [`look_up_limits`](Self::look_up_limits) with the clock and the endpoint given.
+    #[cfg(test)]
     fn look_up_limits_with(&mut self, now: std::time::Instant, fetch: impl FnOnce(&Http, &Provider) -> Result<ModelLimits, String>) {
-        let connection = connection_id(&self.provider);
-        if let Some(known) = &self.limits
-            && known.connection == connection
-            && known.failed_at.is_none_or(|at| now.saturating_duration_since(at) < LIMITS_RETRY)
-        {
-            return;
+        if self.needs_lookup(now) {
+            let result = fetch(&self.http, &self.provider);
+            self.record_limits(now, result);
         }
-        self.limits = Some(match fetch(&self.http, &self.provider) {
+    }
+
+    /// Whether the current connection's limits are unknown, or a failed lookup is due again.
+    fn needs_lookup(&self, now: std::time::Instant) -> bool {
+        !matches!(&self.limits, Some(known) if known.connection == connection_id(&self.provider)
+            && known.failed_at.is_none_or(|at| now.saturating_duration_since(at) < LIMITS_RETRY))
+    }
+
+    fn record_limits(&mut self, now: std::time::Instant, result: Result<ModelLimits, String>) {
+        let connection = connection_id(&self.provider);
+        self.limits = Some(match result {
             Ok(limits) => LimitsLookup { connection, limits, failed_at: None },
             // The error may quote the endpoint's answer: it is not logged.
             Err(_) => {
@@ -668,6 +706,8 @@ impl Agent {
 
 /// How long a failed lookup of the model's limits stands before the next request tries again.
 const LIMITS_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a request waits for the model's limits before going on with the connection's.
+const LIMITS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the endpoint reported for one connection, or when asking it failed.
 struct LimitsLookup {
@@ -1256,6 +1296,79 @@ mod tests {
         let err = agent.run_turn("hi", None, &|_| {}, &cancel).err().unwrap_or_default();
         assert!(err.contains("even with older tool output left out"), "{err}");
         assert_eq!(serde_json::to_value(&agent.messages).ok(), serde_json::to_value(&before).ok(), "the conversation is unchanged");
+    }
+
+    #[test]
+    fn images_a_text_only_model_never_gets_cost_the_conversation_no_text() {
+        // Begun on a model that reads images: large screenshots beside tool output that fits.
+        let mut agent = agent_for("https://example.test/v1", "m");
+        report(&mut agent, ModelLimits::default());
+        let budget = agent.budget();
+        let image = crate::neutral::Image { mime: "image/png".into(), data: "A".repeat(budget / 4) };
+        agent.messages = (0..12)
+            .map(|_| Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "t".into(),
+                    name: "screenshot".into(),
+                    ok: true,
+                    text: "x".repeat(budget / 20),
+                    images: vec![image.clone()],
+                }],
+            })
+            .collect();
+        assert!(agent.messages.iter().map(message_chars).sum::<usize>() > budget, "over the budget with the images");
+        let before = agent.messages.clone();
+        // Switched to a model that reads none.
+        agent.provider.vision = false;
+        let sent = agent.sendable().expect("fits without the images");
+        assert!(
+            sent.iter().all(|m| m.blocks.iter().all(|b| match b {
+                Block::ToolResult { text, images, .. } => text.starts_with(&"x".repeat(budget / 20)) && images.is_empty(),
+                _ => true,
+            })),
+            "all the text is sent, no image"
+        );
+        drop(sent);
+        agent.trim();
+        assert_eq!(serde_json::to_value(&agent.messages).ok(), serde_json::to_value(&before).ok(), "the saved conversation keeps all of it");
+    }
+
+    #[test]
+    fn stop_during_the_limits_lookup_ends_the_turn_at_once() {
+        // An endpoint that takes the connection and never answers.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(4).collect();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(held);
+        });
+        let mut agent = agent_for(&format!("http://{addr}/v1"), "m");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopper = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            stopper.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let stopped = std::sync::Mutex::new(false);
+        let result = agent.run_turn(
+            "hi",
+            None,
+            &|e| {
+                if let ChatEvent::Done { stopped: true } = e
+                    && let Ok(mut s) = stopped.lock()
+                {
+                    *s = true;
+                }
+            },
+            &cancel,
+        );
+        assert!(result.is_ok());
+        assert!(started.elapsed() < LIMITS_DEADLINE, "Stop does not wait for the endpoint");
+        assert!(stopped.lock().map(|s| *s).unwrap_or(false), "the turn ends as stopped");
+        assert!(agent.limits.is_none(), "nothing recorded: the next request asks again");
     }
 
     #[test]
