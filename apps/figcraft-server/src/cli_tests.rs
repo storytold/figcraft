@@ -200,3 +200,64 @@ fn healthcheck_needs_a_server_answering() {
     server.stop();
     assert!(check().is_err());
 }
+
+#[test]
+fn parsing_the_members_commands() {
+    let team = |name: &str| (name == "FIGCRAFT_SERVER_TEAM_FILES").then(|| "edit".to_string());
+    let parsed = |a: &[&str]| parse_env(&args(a), team).map(|c| c.command);
+    assert_eq!(
+        parsed(&["members", "invite", "--access", "view", "--admin", "--uses", "0", "--days", "7", "--label", "Agency", "--members"]),
+        Ok(Command::Invite { access: Access::View, admin: true, uses: 0, days: Some(7), label: "Agency".into() })
+    );
+    assert_eq!(
+        parsed(&["members", "invite", "--members"]),
+        Ok(Command::Invite { access: Access::Edit, admin: false, uses: 1, days: None, label: String::new() }),
+        "one person, to edit, unless told"
+    );
+    assert_eq!(
+        parsed(&["members", "set", "a1", "--no-admin", "--members"]),
+        Ok(Command::SetMember { id: "a1".into(), access: None, admin: Some(false) })
+    );
+    for bad in
+        [&["members", "set", "a1", "--members"][..], &["members", "invite", "--days", "0", "--members"], &["members", "invite", "--uses", "-1"]]
+    {
+        assert!(parsed(bad).is_err(), "{bad:?}");
+    }
+    let c = parse_env(&args(&["--members", "--team-name", "Studio"]), team).unwrap().config;
+    assert!(c.members && c.team_name == "Studio");
+    assert!(parse(&args(&["--members"])).unwrap_err().contains("team_files"), "members need a team list");
+}
+
+#[test]
+fn managing_the_team_from_the_command_line() {
+    let dir = TempDir::new("cli-members");
+    let cfg = crate::members_tests::crew(dir.path());
+    let run = |command: Command| cli::run(&Cli { config: cfg.clone(), command });
+    let code_of = |out: &str| out.lines().find_map(|l| l.trim().strip_prefix("Code:")).map(|c| c.trim().to_string()).unwrap();
+    // On the directory: an invitation for the first admin, its code and both links.
+    let first = run(Command::Invite { access: Access::Edit, admin: true, uses: 1, days: Some(7), label: "Ada".into() }).unwrap();
+    let code = code_of(&first);
+    assert!(
+        first.contains(&format!("&invite={code}")) && first.contains("https://figcraft.example.com/app/#team=figcraft%3A%2F%2Fteam%3Fserver%3D"),
+        "{first}"
+    );
+    // Through the running server: she joins with it, and the commands ask the server.
+    let mut server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let ada = crate::members_tests::redeem(addr, &code, "Ada").unwrap().team.me;
+    let list = run(Command::Members).unwrap();
+    assert!(list.contains(&ada.id) && list.contains("Ada"), "{list}");
+    let second = run(Command::Invite { access: Access::View, admin: false, uses: 1, days: None, label: "Bob".into() }).unwrap();
+    let code = code_of(&second);
+    assert!(second.contains(&format!("figcraft://team?server=ws://{addr}/&invite={code}")), "links name the running server: {second}");
+    assert!(run(Command::Invites).unwrap().contains("Bob"));
+    let bob = crate::members_tests::redeem(addr, &code, "Bob").unwrap().team.me;
+    assert!(run(Command::Invites).unwrap().contains("No invitations"), "used up");
+    assert!(run(Command::SetMember { id: ada.id.clone(), access: None, admin: Some(false) }).unwrap_err().contains("last admin"));
+    assert!(run(Command::SetMember { id: bob.id.clone(), access: Some(Access::Comment), admin: None }).unwrap().contains("comment access"));
+    run(Command::RenameMember { id: bob.id.clone(), name: "Robert".into() }).unwrap();
+    assert!(run(Command::Members).unwrap().contains("Robert"));
+    assert!(run(Command::RemoveMember { id: bob.id.clone() }).unwrap().contains("Removed"));
+    assert!(!run(Command::Members).unwrap().contains(&bob.id));
+    server.stop();
+}

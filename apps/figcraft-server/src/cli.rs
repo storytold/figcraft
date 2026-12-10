@@ -1,6 +1,7 @@
-//! The command line: `figcraft-server` serves; `key`, `files`, `links` and `plugins` manage the
-//! data directory. When a server is running on the directory they ask it (so revoking a link
-//! disconnects whoever joined with it at once); otherwise they change the directory themselves.
+//! The command line: `figcraft-server` serves; `key`, `files`, `links`, `members` and `plugins`
+//! manage the data directory. When a server is running on the directory they ask it (so revoking a
+//! link or removing a member disconnects them at once); otherwise they change the directory
+//! themselves.
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
@@ -9,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use figcraft_collab::Replica;
-use figcraft_collab::message::{Access, Admin, AdminReply, FileRow, LinkInfo, NewLink, PluginEntry, PluginReply, PluginReq, ReportInfo};
+use figcraft_collab::message::{
+    Access, Admin, AdminReply, FileRow, InviteInfo, LinkInfo, MemberInfo, NewLink, PluginEntry, PluginReply, PluginReq, ReportInfo,
+};
 use figcraft_collab_net::hub::Backend;
 use figcraft_collab_net::{Endpoint, Invite, manage};
 use serde::{Deserialize, Serialize};
@@ -38,6 +41,16 @@ Usage:
                                                  that day (2027-01-31, UTC) or at that time
                                                  (2027-01-31T18:00:00Z)
   figcraft-server links revoke FILE LINK         revoke a link (whoever joined with it is disconnected)
+  figcraft-server members [list]                 the team's members (with members = true)
+  figcraft-server members invite [--access edit|comment|view] [--admin] [--uses N] [--days N] [--label TEXT]
+                                                 an invitation to the team (edit, one person, no
+                                                 expiry unless told): prints its code and links
+  figcraft-server members invites                the invitations that still work
+  figcraft-server members revoke-invite ID       stop an invitation working
+  figcraft-server members set ID [--access edit|comment|view] [--admin|--no-admin]
+                                                 change a member (their open connections end)
+  figcraft-server members rename ID NAME         rename a member
+  figcraft-server members remove ID              take a member out of the team (their key stops working)
   figcraft-server plugins [list]                 the plugin directory: every plugin and its versions
   figcraft-server plugins remove ID [--version V]  unpublish a plugin (every version, or one)
   figcraft-server plugins clear-ratings ID       forget every rating of a plugin
@@ -53,7 +66,7 @@ Options (also keys of the --config TOML file):
   --config FILE       settings: listen, data, public_url, max_files, max_file_mb, max_links,
                       max_connections, max_people, compact_after, compact_mb, max_log_mb,
                       max_plugins, max_plugin_mb, max_plugins_mb, team_files, team_publish,
-                      web_url;
+                      web_url, members (--members), team_name (--team-name);
                       for a public server: open_publish,
                       operator_contact, terms_url, trusted_proxy, idle_days, max_total_mb,
                       max_files_per_ip, max_mb_per_ip, max_connections_per_ip,
@@ -90,6 +103,13 @@ pub enum Command {
     Links { file: String },
     CreateLink { file: String, access: Access, label: String, expires: Option<u64> },
     Revoke { file: String, link: String },
+    Members,
+    Invite { access: Access, admin: bool, uses: u32, days: Option<u64>, label: String },
+    Invites,
+    RevokeInvite { id: String },
+    SetMember { id: String, access: Option<Access>, admin: Option<bool> },
+    RenameMember { id: String, name: String },
+    RemoveMember { id: String },
     Plugins,
     RemovePlugin { id: String, version: Option<String> },
     ClearRatings { id: String },
@@ -132,6 +152,9 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
     let mut rotate = false;
     let mut version = None;
     let mut sort = Sort::Id;
+    let mut admin = None;
+    let mut uses = 1;
+    let mut days = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -151,6 +174,12 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
             "--expires" => expires = Some(expiry(&value("--expires")?)?),
             "--name" => name = Some(value("--name")?),
             "--rotate" => rotate = true,
+            "--members" => config.members = true,
+            "--team-name" => config.team_name = value("--team-name")?,
+            "--admin" => admin = Some(true),
+            "--no-admin" => admin = Some(false),
+            "--uses" => uses = value("--uses")?.parse().map_err(|_| "--uses must be a whole number (0: any number of people)")?,
+            "--days" => days = Some(value("--days")?.parse().ok().filter(|d| (1..=3650).contains(d)).ok_or("--days must be from 1 to 3650")?),
             "--sort" => {
                 sort = match value("--sort")?.as_str() {
                     "size" => Sort::Size,
@@ -176,6 +205,16 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
             Command::CreateLink { file: file.to_string(), access: access.ok_or("links create needs --access edit, comment or view")?, label, expires }
         }
         ["links", "revoke", file, link] => Command::Revoke { file: file.to_string(), link: link.to_string() },
+        ["members"] | ["members", "list"] => Command::Members,
+        ["members", "invite"] => {
+            Command::Invite { access: access.unwrap_or(Access::Edit), admin: admin.unwrap_or(false), uses, days, label: label.clone() }
+        }
+        ["members", "invites"] => Command::Invites,
+        ["members", "revoke-invite", id] => Command::RevokeInvite { id: id.to_string() },
+        ["members", "set", id] if access.is_some() || admin.is_some() => Command::SetMember { id: id.to_string(), access, admin },
+        ["members", "set", _] => return Err("members set needs --access edit, comment or view, or --admin or --no-admin".into()),
+        ["members", "rename", id, name] => Command::RenameMember { id: id.to_string(), name: name.to_string() },
+        ["members", "remove", id] => Command::RemoveMember { id: id.to_string() },
         ["plugins"] | ["plugins", "list"] => Command::Plugins,
         ["plugins", "remove", id] => Command::RemovePlugin { id: id.to_string(), version },
         ["plugins", "clear-ratings", id] => Command::ClearRatings { id: id.to_string() },
@@ -284,6 +323,43 @@ pub fn run(cli: &Cli) -> Result<String, String> {
         },
         Command::Revoke { file, link } => match admin(cfg, Admin::Revoke { file: file.clone(), link: link.clone() })? {
             AdminReply::Done => Ok(format!("Revoked link {link}: it no longer joins, and whoever was in the file with it was disconnected.\n")),
+            other => unexpected(other),
+        },
+        Command::Members => Ok(members_table(&members(cfg)?)),
+        Command::Invite { access, admin, uses, days, label } => {
+            let expires = days.map(|d| store::now().saturating_add(d.saturating_mul(86_400)));
+            let req = Admin::Invite { access: *access, admin: *admin, label: label.clone(), max_uses: *uses, expires };
+            match self::admin(cfg, req)? {
+                AdminReply::Invited(i) => invited(cfg, &i),
+                other => unexpected(other),
+            }
+        }
+        Command::Invites => match admin(cfg, Admin::Invites)? {
+            AdminReply::Invites(list) => Ok(invites_table(&list)),
+            other => unexpected(other),
+        },
+        Command::RevokeInvite { id } => match admin(cfg, Admin::RevokeInvite { id: id.clone() })? {
+            AdminReply::Done => Ok(format!("Revoked invitation {id}: nobody joins with it any more (whoever did stays a member).\n")),
+            other => unexpected(other),
+        },
+        Command::SetMember { id, access, admin: is_admin } => {
+            let m = members(cfg)?.into_iter().find(|m| m.id == *id).ok_or_else(|| format!("the team has no member {id}"))?;
+            let (access, is_admin) = (access.unwrap_or(m.access), is_admin.unwrap_or(m.admin));
+            match admin(cfg, Admin::SetMember { id: id.clone(), access, admin: is_admin })? {
+                AdminReply::Done => Ok(format!(
+                    "Member {id} now has {} access{}; if they were connected, they join again with it.\n",
+                    access.id(),
+                    if is_admin { " and is an admin" } else { "" }
+                )),
+                other => unexpected(other),
+            }
+        }
+        Command::RenameMember { id, name } => match admin(cfg, Admin::RenameMember { id: id.clone(), name: name.clone() })? {
+            AdminReply::Done => Ok(format!("Renamed member {id} (the new name shows from their next join).\n")),
+            other => unexpected(other),
+        },
+        Command::RemoveMember { id } => match admin(cfg, Admin::RemoveMember { id: id.clone() })? {
+            AdminReply::Done => Ok(format!("Removed member {id} from the team: their key no longer works, and they were disconnected.\n")),
             other => unexpected(other),
         },
         Command::Plugins => {
@@ -439,12 +515,17 @@ fn add_file(cfg: &Config, path: &Path, name: Option<&str>) -> Result<String, Str
     }
 }
 
-fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {
+/// How links name the server: the running server's address, else the configured one.
+fn link_endpoint(cfg: &Config) -> Result<Endpoint, String> {
     let listen = match running(&cfg.data) {
         Ok(a) if store::lock(&cfg.data)?.is_none() => a,
         _ => cfg.addr()?,
     };
-    let invite = Invite { server: public_endpoint(cfg, listen)?, file: l.link.file.clone(), token: l.token.clone() };
+    public_endpoint(cfg, listen)
+}
+
+fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {
+    let invite = Invite { server: link_endpoint(cfg)?, file: l.link.file.clone(), token: l.token.clone() };
     let mut out = String::new();
     let _ = writeln!(out, "New {} link {} for file {}:", l.link.access.id(), l.link.id, l.link.file);
     let _ = writeln!(out, "  {}", invite.link());
@@ -454,6 +535,96 @@ fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {
     }
     let _ = writeln!(out, "This is the only time the link is shown (the server keeps only a hash of its token).");
     Ok(out)
+}
+
+/// The team's members, through the running server or on the data directory.
+fn members(cfg: &Config) -> Result<Vec<MemberInfo>, String> {
+    match admin(cfg, Admin::Members)? {
+        AdminReply::Members(list) => Ok(list),
+        other => Err(unexpected(other).err().unwrap_or_default()),
+    }
+}
+
+/// The app link of an invitation to the team on `server`, `figcraft://team?server=…&invite=<code>`,
+/// and the browser link to it in the browser build at `web` (`<web>#team=<the app link, escaped>`;
+/// none without one). The browser never sends an address's fragment to the web server.
+pub fn invitation_links(server: &Endpoint, web: &str, code: &str) -> (String, Option<String>) {
+    let link = format!("figcraft://team?server={}&invite={code}", server.url());
+    let escaped: String = link
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let browser = (!web.is_empty()).then(|| format!("{web}#team={escaped}"));
+    (link, browser)
+}
+
+/// A new invitation, with its code and links: shown this once.
+fn invited(cfg: &Config, i: &InviteInfo) -> Result<String, String> {
+    let (link, browser) = invitation_links(&link_endpoint(cfg)?, &cfg.web()?, &i.code);
+    let uses = match i.max_uses {
+        0 => "any number of people".to_string(),
+        1 => "one person".to_string(),
+        n => format!("{n} people"),
+    };
+    let until = i.expires.map_or_else(|| "it doesn't expire".to_string(), |at| format!("it works until {}", date(at)));
+    let mut out = String::new();
+    let _ = writeln!(out, "New invitation {} for {uses} ({} access{}); {until}.", i.id, i.access.id(), if i.admin { ", admin" } else { "" });
+    let _ = writeln!(out, "  Code:    {}", i.code);
+    let _ = writeln!(out, "  App:     {link}");
+    match browser {
+        Some(b) => {
+            let _ = writeln!(out, "  Browser: {b}");
+        }
+        None => out.push_str("  (set web_url for a link that opens in the browser)\n"),
+    }
+    let _ = writeln!(out, "Send the link to whoever you invite: this is the only time the code is shown (the server keeps only a hash).");
+    Ok(out)
+}
+
+fn members_table(members: &[MemberInfo]) -> String {
+    if members.is_empty() {
+        return "No members yet (invite someone with `figcraft-server members invite --admin`).\n".into();
+    }
+    let mut out = String::from("ID            NAME                            ACCESS   ADMIN  JOINED      ONLINE\n");
+    for m in members {
+        let _ = writeln!(
+            out,
+            "{:<12}  {:<30}  {:<7}  {:<5}  {:<10}  {}",
+            m.id,
+            elide(&m.name, 30),
+            m.access.id(),
+            if m.admin { "yes" } else { "" },
+            day(m.joined),
+            if m.online { "yes" } else { "" }
+        );
+    }
+    out
+}
+
+fn invites_table(invites: &[InviteInfo]) -> String {
+    if invites.is_empty() {
+        return "No invitations work now (make one with `figcraft-server members invite`).\n".into();
+    }
+    let mut out = String::from("ID            ACCESS   ADMIN  USES     EXPIRES               CREATED     LABEL\n");
+    for i in invites {
+        let uses = if i.max_uses == 0 { format!("{}/any", i.uses) } else { format!("{}/{}", i.uses, i.max_uses) };
+        let expires = i.expires.map_or_else(|| "never".to_string(), date);
+        let _ = writeln!(
+            out,
+            "{:<12}  {:<7}  {:<5}  {:<7}  {:<20}  {:<10}  {}",
+            i.id,
+            i.access.id(),
+            if i.admin { "yes" } else { "" },
+            uses,
+            expires,
+            day(i.created),
+            i.label
+        );
+    }
+    out
 }
 
 /// When a listed file was last used (made, changed or opened).
