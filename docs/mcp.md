@@ -2456,18 +2456,39 @@ key (the member was taken out), says so in the error or in `team.files`' `state`
 - `team.list {}` → `{teams: [{team, host, name, member, me, access, admin, web, joined, files,
   problem, removed}], max}`: the teams this session is a member of, as last heard (no network).
 - `team.files {team}` → `{team, name, access, admin, web, state: listed | offline, reason, removed,
-  files: [{file, name, project, title, updated, people, access, link, webLink}]}`: the team's files,
-  most recently changed first. `project` is the part of the name before " · " (null without one);
-  `link` is the file's team link (`figcraft://join?…&team=1`, no secret: every member opens it with
-  their own key) and `webLink` the same in the server's browser build.
+  files: [{file, name, project, projectName, title, updated, people, access, link, webLink}],
+  projects: [{id, name, created, files}]}`: the team's files, most recently changed first, each
+  with the id and name of the project it is in (null: in no project), and the team's projects by
+  name. `link` is the file's team link (`figcraft://join?…&team=1`, no secret: every member opens
+  it with their own key) and `webLink` the same in the server's browser build. A server older than
+  projects can't read the request: the session then lists the team as before (once a run, it
+  remembers), with `projects: null`, `project` null and `projectName` the part of the file's name
+  before " · " (`title` the rest).
 - `team.open {team, file}` → `{session, status: "connecting", document, alreadyOpen, file, team}`:
   joins the file with the member's key (poll `collab.peers` until `"live"`; its `link` is the team
   link). `collab.join {link}` with a team link of a server this session is a member of does the
   same.
-- `team.publish {team, name?, board?}` puts the open file in the team (`board: true` / `false`: a
-  new empty board / design file first, named `name`): uploaded on a member connection, on the team
-  list for every member at once, and this tab syncs through the server as the team's file. Needs
-  edit access. Returns the session as `collab.peers` does.
+- `team.new {team, board?, project?}` → `{session, status: "connecting", document, alreadyOpen:
+  false, file, team, name, board, project, projectName}`: a new empty design file (`board: true`: a
+  board) named "Untitled" ("Untitled board"), opened in front at once and put in the team, in the
+  project `project` (an id from `team.projects`; omitted or null: in no project). Nothing to fill
+  in first; `file` is null until the file is on the server (then `collab.peers` gives its link).
+  Needs edit access.
+- `team.publish {team, name?, board?, project?}` puts the open file in the team (`board: true` /
+  `false`: a new empty board / design file first, named `name`), in `project` (or in none):
+  uploaded on a member connection, on the team list for every member at once, and this tab syncs
+  through the server as the team's file. Needs edit access. Returns the session as `collab.peers`
+  does.
+- `team.renameFile {team, file, name}` renames a file of the team on its server (its name on the
+  team's page; edit access). The window sends it when you rename a team file you have open (the
+  name in the left panel's header); without the window, `file.rename` renames the document only.
+- Projects, on a server that keeps them: `team.projects {team}` → `{team, projects: [{id, name,
+  created, files}], noProject, max}` (asked anew; `noProject` counts the files in none),
+  `team.createProject {team, name}` (1 to 64 characters, unique in the team ignoring case) →
+  `{team, id, name, created, files}`, `team.renameProject {team, id, name}`, `team.moveFile {team,
+  file, project}` (`project` an id, or null for none; it must be given) and, for the team's admins,
+  `team.removeProject {team, id}` → `{removed, files}` (its files stay in the team, in no
+  project). A server older than projects answers them with an error that says so.
 - `team.members {team}` → `{team, me, admin, members: [{id, name, access, admin, joined, online,
   me}], max}`.
 - `team.invite {team, access, admin?, label?, maxUses?, days?}` → `{id, link, web, access, admin,
