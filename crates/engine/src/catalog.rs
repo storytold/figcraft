@@ -49,6 +49,8 @@ pub static MENU: &[MenuItem] = &[
     m!("File", "Export frames to PDF…", "file.exportFramesPdf"),
     // FigCraft's own (in `OWN`): the prototype as one HTML file to open offline.
     m!("File", "Export prototype as HTML…", "file.exportPrototypeHtml"),
+    // In `OWN`: the page's Motion timeline as a video (the UI asks where to save it).
+    m!("File", "Export animation as MP4…", "motion.export"),
     // In `OWN`: where the reference menu has it isn't recorded here.
     m!("File", "Export document as Markdown…", "file.exportMarkdown"),
     m!("File", "Export selection as SVG…", "file.exportSvg"),
@@ -328,7 +330,7 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide and the document tool and export, whose places in the reference menu
 /// aren't recorded here.
-const OWN: [&str; 18] = [
+const OWN: [&str; 19] = [
     "edit.duplicateAsInstances",
     "bool.subtractEach",
     "bool.intersectEach",
@@ -347,6 +349,7 @@ const OWN: [&str; 18] = [
     "pref.liveDrag",
     "tool.document",
     "file.exportMarkdown",
+    "motion.export",
 ];
 
 /// Coverage: (implemented, total, missing ids). `extra` lists ids implemented by the UI layer.

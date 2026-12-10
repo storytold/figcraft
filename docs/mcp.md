@@ -674,6 +674,17 @@ whatever FigCraft's settings say, as above.
   and a segment whose properties ease differently is sampled into linear stops. Gradient and
   stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
   0 and nothing is written. Without `path` the CSS comes back as `text`.
+- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?}` renders the
+  page's timeline as an H.264 MP4: one frame per frame of the timeline at its frame rate, for its
+  duration (a looping timeline plays once), every track and clip evaluated at that frame's time.
+  Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
+  layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
+  every frame, so a layer that moves stays in the picture. It answers
+  `{format, frames, fps, duration (ms), width, height}` with `path` and `bytes`, or base64 `data`
+  without `path`. Refused with the reason, before anything is drawn: when nothing there is
+  animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
+  and in the browser version, which has no video encoder. File ▸ Export animation as MP4… exports
+  the current page through it, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

@@ -12,6 +12,9 @@ workspace = true
 # For other crates' tests: `video::test_clip` writes a small H.264 MP4, `video::test_webm` an AV1 WebM,
 # `video::test_vp9_webm` a VP9 one.
 test-support = ["craft-video/h264-encode", "craft-video/av1-encode", "craft-video/vp9-encode"]
+# `video::Mp4Encoder`: H.264 MP4 writing (the Motion timeline's video export). Desktop only: the
+# browser build has no `video` codecs.
+mp4-encode = ["craft-video/h264-encode"]
 
 [dependencies]
 figcraft-doc = { workspace = true }

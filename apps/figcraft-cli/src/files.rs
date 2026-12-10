@@ -350,6 +350,16 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         return Ok(0);
     }
     let page = page_named(&doc, t.page.as_deref())?;
+    // `.mp4`: the page's Motion timeline (or the layer's part of it) as a video.
+    if t.format.as_deref().map_or(ext(out) == "mp4", |f| f.eq_ignore_ascii_case("mp4")) {
+        let mut p = json!({"format": "mp4", "page": page.0, "path": out, "scale": t.scale});
+        if let Some(q) = t.node.as_deref() {
+            p["node"] = json!(find_node(&doc, page, q)?.0);
+        }
+        Session::with_document(doc).execute("motion.export", &p).map_err(|e| CliError::Failed(e.to_string()))?;
+        outln!(io, "{out}");
+        return Ok(0);
+    }
     let (scale, node, print) = (t.scale, t.node.as_deref(), &t.print);
     let fmt = match t.format.as_deref() {
         Some(f) => image_format(&f.to_ascii_lowercase())
