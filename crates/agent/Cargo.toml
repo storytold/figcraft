@@ -19,6 +19,13 @@ getrandom = "0.4"
 log = { workspace = true }
 # Blocking HTTP with rustls (the same TLS provider collab-net uses), no async runtime.
 ureq = { workspace = true }
+# The authorities a provider's certificate is checked against, as live sessions check theirs: Mozilla's roots (as
+# certificates, the form ureq takes), the computer's store and FIGCRAFT_CA_FILE. Both already in the lock.
+webpki-root-certs = "1"
+rustls-native-certs = "0.8"
+# The rustls under ureq: which FIGCRAFT_CA_FILE certificates it can use is checked with its own root store, as collab-net
+# checks them; the trust test also runs a private authority's TLS server with it (collab-net's test certificates).
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 
 [dev-dependencies]
 figcraft-engine = { workspace = true }
