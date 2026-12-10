@@ -51,11 +51,15 @@ struct Conn {
     /// else is sent, since presence gets no answer and only what the host sends counts as heard.
     last_ping: Instant,
     last_heard: Instant,
+    /// When a managing connection's last request went out: its answer is due within the
+    /// request-reply timeout from then, however much else the server sends meanwhile (pongs don't
+    /// renew it), as on the native connections.
+    asked: Instant,
 }
 
 impl Conn {
     fn new(now: Instant) -> Self {
-        Self { started: now, opened: false, welcomed: false, seen: Seen::default(), last_ping: now, last_heard: now }
+        Self { started: now, opened: false, welcomed: false, seen: Seen::default(), last_ping: now, last_heard: now, asked: now }
     }
 
     /// How long the host may stay silent. Until the welcome is whole, the document is arriving as
@@ -205,6 +209,7 @@ impl<S: Socket> Driver<S> {
         let Some(c) = self.conn.as_mut() else { return };
         c.opened = true;
         c.last_heard = now;
+        c.asked = now;
         let hello = match (&self.asking, &self.cfg.lookup) {
             (Some((ex, _)), _) => ex.opening().clone(),
             (None, Some(lookup)) => ask(&self.cfg.invite, lookup),
@@ -227,7 +232,12 @@ impl<S: Socket> Driver<S> {
             Err(e) => self.answered(Err(e), now),
             Ok(Some(req)) if !self.write(&req) => self.answered(Err("the connection to the server dropped".into()), now),
             Ok(_) if done => self.answered(Ok(()), now),
-            Ok(_) => {}
+            Ok(Some(_)) => {
+                if let Some(c) = self.conn.as_mut() {
+                    c.asked = now;
+                }
+            }
+            Ok(None) => {}
         }
     }
 
@@ -360,8 +370,8 @@ impl<S: Socket> Driver<S> {
         let l = &self.cfg.limits;
         let conn = self.conn.as_ref().map(|c| match (c.opened, self.asking.is_some()) {
             (false, _) => [Some(c.started + self.cfg.connect_timeout), None, None],
-            // A managing connection waits for each answer.
-            (true, true) => [Some(c.last_heard + l.request_reply_timeout), None, None],
+            // A managing connection waits for each answer, from when it was asked.
+            (true, true) => [Some(c.asked + l.request_reply_timeout), None, None],
             (true, false) => {
                 [Some(c.last_ping + l.keepalive), Some(c.last_heard + c.silence_limit(l)), if c.welcomed { self.throttle.due() } else { None }]
             }
@@ -380,7 +390,7 @@ impl<S: Socket> Driver<S> {
         }
         let l = self.cfg.limits;
         let Some(c) = self.conn.as_ref() else { return };
-        let (opened, started, last_heard, last_ping, silence) = (c.opened, c.started, c.last_heard, c.last_ping, c.silence_limit(&l));
+        let (opened, started, last_heard, last_ping, asked, silence) = (c.opened, c.started, c.last_heard, c.last_ping, c.asked, c.silence_limit(&l));
         if !opened {
             if now >= started + self.cfg.connect_timeout {
                 self.dropped(format!("no answer from {}", self.server().display()), now);
@@ -388,7 +398,7 @@ impl<S: Socket> Driver<S> {
             return;
         }
         if self.asking.is_some() {
-            if now >= last_heard + l.request_reply_timeout {
+            if now >= asked + l.request_reply_timeout {
                 self.answered(Err("no answer from the server".into()), now);
             }
             return;

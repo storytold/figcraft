@@ -655,3 +655,19 @@ fn the_browser_puts_a_file_in_the_team_then_joins_it_with_the_key() {
     let into = matches!(last(&d), ClientMsg::Admin(Admin::PublishInto { name, project, .. }) if name == "Poster" && project.as_deref() == Some("p1"));
     assert!(into, "{:?}", last(&d));
 }
+
+/// A server that keeps sending pongs without answering doesn't keep a browser's team request
+/// waiting: each answer is due within the reply timeout from when it was asked.
+#[test]
+fn a_pinging_server_doesnt_keep_a_team_request_waiting() {
+    let t0 = Instant::now();
+    let ask = NetRequest::Team { server: SERVER.into(), key: Secret(KEY.into()), req: Some(Admin::Members) };
+    let (mut d, inbox) = run(exchange::background(7, ask).unwrap(), t0);
+    d.opened(t0);
+    let wait = crate::limits::NetLimits::default().request_reply_timeout;
+    say(&mut d, &ServerMsg::Pong, t0 + wait - Duration::from_secs(1));
+    d.tick(t0 + wait);
+    assert!(d.done(), "given up at the reply timeout");
+    let events = inbox.drain();
+    assert!(matches!(events.as_slice(), [Event::Net { reply, .. }] if matches!(**reply, NetReply::Team(Err(_)))), "{events:#?}");
+}
