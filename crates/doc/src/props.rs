@@ -764,6 +764,21 @@ impl Shader {
     pub fn code(&self) -> Option<Result<crate::ShaderProgram, crate::proto::ExprError>> {
         (self.pattern == ShaderPattern::Code).then(|| crate::ShaderProgram::compile(&self.source, &self.params))
     }
+
+    /// The shader with new code whose parameters are the names it reads
+    /// ([`crate::shader_param_names`], at most [`crate::MAX_SHADER_PARAMS`]): a kept name keeps its
+    /// value, a new one starts at 1.
+    pub fn with_source(&self, source: String) -> Shader {
+        let params = crate::shader_param_names(&source)
+            .into_iter()
+            .take(crate::MAX_SHADER_PARAMS)
+            .map(|name| {
+                let value = self.params.iter().find(|p| p.name == name).map_or(1.0, |p| p.value);
+                ShaderParam { name, value }
+            })
+            .collect();
+        Shader { source, params, ..self.clone() }
+    }
 }
 
 /// Glass: the backdrop seen through a pane whose curved edges bend it, split its colours and catch
