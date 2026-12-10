@@ -675,14 +675,16 @@ whatever FigCraft's settings say, as above.
   stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
   0 and nothing is written. Without `path` the CSS comes back as `text`.
 - **Motion as video**: `motion.export {format: "webm", page?, node?, scale?, contentsOnly?,
-  includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"`, or File ▸ Export
-  animation as WebM…) renders every frame of the page's timeline at its frame rate, with every
-  track played, and writes them as a VP9 video in a WebM file. A frame is the layer's export (the
+  includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a `path` ending in
+  `.webm`, or File ▸ Export animation as WebM…) renders every frame of the page's timeline at its
+  frame rate, with every track played, and writes them as a VP9 video in a WebM file, BT.709,
+  each frame lasting 1/fps so the file's duration counts the last one. A frame is the layer's export (the
   whole page's without `node`) as a PNG export draws it at `scale` (default 1), in sRGB, with what
   isn't opaque shown over white; all frames show one area, which holds the layers all through the
   timeline. A video holds at most 3600 frames of up to 8192 pixels a side, and 2 billion pixels in
   all: a longer, faster or larger one is refused with what to lower. The browser version has no
-  video encoder and refuses it. Returns `{format, frames, fps, width, height}`, with `path` and
+  video encoder and refuses it. Returns `{format, frames, fps, width, height}` (the size encoded:
+  an odd side is one pixel larger than the render, its edge repeated), with `path` and
   `bytes`, or the file as base64 `data` without `path`.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the

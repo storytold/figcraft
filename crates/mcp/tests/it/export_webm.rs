@@ -16,4 +16,14 @@ fn webm_exports_one_layers_timeline_as_a_video() {
     assert_eq!((r["format"].as_str(), r["frames"].as_u64()), (Some("webm"), Some(3)), "{r}");
     assert!(r["data"].as_str().is_some_and(|d| !d.is_empty()), "the file comes back as base64 without a path");
     assert!(c.err("export", json!({"ids": [id, other], "format": "webm"})).contains("one layer"));
+
+    // Without `format`, a .webm path asks for the video, not a PNG under that name.
+    let dir = std::env::temp_dir().join(format!("figcraft-mcp-webm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("motion.webm");
+    let r = c.ok("export", json!({"ids": [id], "path": path.to_string_lossy()}));
+    assert_eq!(r["format"].as_str(), Some("webm"), "{r}");
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]), "a Matroska container, not {:?}", &bytes[..bytes.len().min(8)]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

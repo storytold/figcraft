@@ -416,11 +416,10 @@ pub struct WebmWriter {
     mux: matroska::MkvWriter<std::io::Cursor<Vec<u8>>>,
     /// The frames' size as drawn, and as encoded (each side rounded up to even, for 4:2:0 chroma).
     drawn: (usize, usize),
-    coded: (usize, usize),
-    fps: u32,
+    coded: (u32, u32),
+    /// Nanoseconds one frame shows.
+    frame_ns: u64,
     frames: u64,
-    /// BT.709 from 720 lines, BT.601 below, as [`rgba`] reads an untagged picture back.
-    hd: bool,
 }
 
 impl WebmWriter {
@@ -434,13 +433,21 @@ impl WebmWriter {
         }
         let even = |n: u32| n + n % 2;
         let (w, h) = (even(width), even(height));
-        let encoder = craft_video::vp9::Vp9Encoder::new(craft_video::vp9::EncoderConfig { width: w, height: h, ..Default::default() });
+        let config = craft_video::vp9::EncoderConfig { width: w, height: h, frame_rate: f64::from(fps), ..Default::default() };
+        let encoder = craft_video::vp9::Vp9Encoder::new(config);
+        let frame_ns = (1e9 / f64::from(fps)).round() as u64;
         let mut spec = matroska::TrackSpec::new(matroska::TrackKind::Video, "V_VP9");
         spec.video_size = Some((w, h));
+        // Every frame shows this long, the last one included, so the file's duration counts it.
+        spec.default_duration_ns = Some(frame_ns);
         let opts = matroska::MuxOptions { doc_type: "webm".into(), ..matroska::MuxOptions::default() };
         let mux = matroska::MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![spec], opts).map_err(|e| e.to_string())?;
-        let size = |w: u32, h: u32| (w as usize, h as usize);
-        Ok(WebmWriter { encoder, mux, drawn: size(width, height), coded: size(w, h), fps, frames: 0, hd: h >= 720 })
+        Ok(WebmWriter { encoder, mux, drawn: (width as usize, height as usize), coded: (w, h), frame_ns, frames: 0 })
+    }
+
+    /// The picture size encoded: the size asked for, each odd side one pixel larger.
+    pub fn size(&self) -> (u32, u32) {
+        self.coded
     }
 
     /// The next frame: `width` × `height` premultiplied RGBA rows, as the renderer draws them;
@@ -450,38 +457,23 @@ impl WebmWriter {
         if rgba.len() != dw * dh * 4 {
             return Err(format!("a frame of {} bytes isn't a {dw} × {dh} picture", rgba.len()));
         }
-        // Luma and chroma weights of red and blue; green takes the rest.
-        let (kr, kb) = if self.hd { (0.2126, 0.0722) } else { (0.299, 0.114) };
-        // Over white, in 0..=1; the odd last row and column repeat to fill the coded size.
-        let px = |x: usize, y: usize| {
-            let i = (y.min(dh - 1) * dw + x.min(dw - 1)) * 4;
-            let under = 255.0 - f64::from(rgba[i + 3]);
-            [0, 1, 2].map(|c| ((f64::from(rgba[i + c]) + under) / 255.0).min(1.0))
-        };
-        // Studio range: luma 16–235, chroma 16–240 around 128.
-        let to8 = |v: f64| v.round().clamp(0.0, 255.0) as u8;
-        let mut luma = vec![0u8; w * h];
-        let (mut cb, mut cr) = (vec![0u8; w * h / 4], vec![0u8; w * h / 4]);
-        for y in (0..h).step_by(2) {
-            for x in (0..w).step_by(2) {
-                let (mut sb, mut sr) = (0.0, 0.0);
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let [r, g, b] = px(x + dx, y + dy);
-                    let l = kr * r + (1.0 - kr - kb) * g + kb * b;
-                    luma[(y + dy) * w + x + dx] = to8(16.0 + 219.0 * l);
-                    sb += (b - l) / (2.0 * (1.0 - kb));
-                    sr += (r - l) / (2.0 * (1.0 - kr));
-                }
-                let c = y / 2 * (w / 2) + x / 2;
-                cb[c] = to8(128.0 + 224.0 * sb / 4.0);
-                cr[c] = to8(128.0 + 224.0 * sr / 4.0);
+        // Opaque over white at the coded size, an odd last row and column repeated.
+        let mut opaque = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h as usize {
+            let row = &rgba[y.min(dh - 1) * dw * 4..][..dw * 4];
+            for x in 0..w as usize {
+                let p = &row[x.min(dw - 1) * 4..][..4];
+                let under = 255 - p[3];
+                opaque.extend_from_slice(&[p[0].saturating_add(under), p[1].saturating_add(under), p[2].saturating_add(under), 255]);
             }
         }
+        // BT.709, the matrix the encoder signals in the stream, at limited range.
+        let (luma, cb, cr) = craft_video::vp9::rgba_to_yuv420(&opaque, w, h, false);
         let data = self.encoder.encode_yuv420(&luma, &cb, &cr);
         // A profile 0 frame header: frame marker, profile, show_existing_frame, then frame_type (0: key).
         let key = data.first().is_some_and(|b| b & 0b0000_1100 == 0);
-        let nanos = (self.frames as f64 * 1e9 / f64::from(self.fps)).round();
-        self.mux.write_frame(0, nanos as _, key, &data, None).map_err(|e| e.to_string())?;
+        let pts = i64::try_from(self.frames.saturating_mul(self.frame_ns)).map_err(|e| e.to_string())?;
+        self.mux.write_frame(0, pts, key, &data, Some(self.frame_ns)).map_err(|e| e.to_string())?;
         self.frames += 1;
         Ok(())
     }

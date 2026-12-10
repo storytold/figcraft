@@ -203,6 +203,7 @@ fn a_written_webm_plays_back_its_frames_in_order_at_their_rate() {
     // Odd sides: the picture is encoded a pixel larger, its edge repeated.
     let (w, h) = (33, 17);
     let mut out = WebmWriter::new(w, h, 10).unwrap();
+    assert_eq!(out.size(), (w + 1, h + 1));
     // Opaque dark, light and mid greys, then a transparent frame, which shows over white.
     for (grey, alpha) in [(40, 255), (200, 255), (120, 255), (0, 0)] {
         out.push(&[grey, grey, grey, alpha].repeat((w * h) as usize)).unwrap();
@@ -216,4 +217,41 @@ fn a_written_webm_plays_back_its_frames_in_order_at_their_rate() {
     let shown: Vec<u8> = [0.0, 0.1, 0.2, 0.3].iter().map(|t| grey(&p.frame_at(*t).unwrap())).collect();
     assert!(shown[0] < shown[2] && shown[2] < shown[1] && shown[1] < shown[3], "{shown:?}");
     assert!(WebmWriter::new(0, 4, 10).is_err() && WebmWriter::new(4, 4, 0).is_err());
+}
+
+/// A WebM of `frames` grey 16 × 16 frames at `fps`.
+fn written(frames: usize, fps: u32) -> Vec<u8> {
+    let mut out = crate::video::WebmWriter::new(16, 16, fps).unwrap();
+    for _ in 0..frames {
+        out.push(&[90, 90, 90, 255].repeat(16 * 16)).unwrap();
+    }
+    out.finish().unwrap()
+}
+
+#[test]
+fn a_written_webm_lasts_as_long_as_all_its_frames() {
+    // One frame, a few at 10 a second, and a second at 60: the last frame's time counts too.
+    for (frames, fps) in [(1, 10), (5, 10), (60, 60)] {
+        let file = craft_media::matroska::open(written(frames, fps)).unwrap();
+        let ticks = file.info.duration.expect("a duration");
+        let secs = ticks * file.info.timestamp_scale as f64 / 1e9;
+        let want = frames as f64 / f64::from(fps);
+        assert!((secs - want).abs() < 0.002, "{frames} frames at {fps}: {secs} s, not {want} s");
+    }
+}
+
+#[test]
+fn a_written_webm_keeps_saturated_colours_in_a_small_picture() {
+    // Below 720 lines, where a matrix the stream doesn't signal would shift these colours.
+    let colours: [[u8; 3]; 4] = [[220, 30, 30], [30, 200, 40], [30, 50, 220], [240, 200, 20]];
+    let mut out = crate::video::WebmWriter::new(32, 32, 10).unwrap();
+    for [r, g, b] in colours {
+        out.push(&[r, g, b, 255].repeat(32 * 32)).unwrap();
+    }
+    let mut p = Player::new(Clip::open(Arc::new(out.finish().unwrap())).unwrap()).unwrap();
+    for (i, want) in colours.iter().enumerate() {
+        let shown = p.frame_at(i as f64 * 0.1 + 0.01).unwrap();
+        let got = &shown.rgba[16 * 32 * 4 + 16 * 4..][..3];
+        assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(*w) <= 12), "frame {i}: {got:?}, not {want:?}");
+    }
 }

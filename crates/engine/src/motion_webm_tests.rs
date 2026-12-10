@@ -55,6 +55,18 @@ fn a_moving_rectangle_exports_as_a_webm_of_every_frame() {
 }
 
 #[test]
+fn an_odd_sized_export_reports_the_size_it_encoded() {
+    let mut s = Session::new();
+    let id = ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 21, "height": 13}))["id"].as_u64().expect("id");
+    ex(&mut s, "motion.timeline", json!({"duration": 100, "fps": 10}));
+    let out = ex(&mut s, "motion.export", json!({"node": id, "format": "webm"}));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+    let reported = (out["width"].as_u64().expect("width") as u32, out["height"].as_u64().expect("height") as u32);
+    assert_eq!(figcraft_format::video::size(&bytes), Some(reported), "the result names the video's own size");
+    assert!(reported.0 > 21 && reported.1 > 13, "odd sides are encoded a pixel larger: {reported:?}");
+}
+
+#[test]
 fn a_webm_export_beyond_the_frame_budget_is_refused() {
     let (mut s, id) = moving_rectangle();
     // Ten minutes at 240 frames a second.

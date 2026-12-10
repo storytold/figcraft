@@ -88,6 +88,10 @@ impl WebmWriter {
         Err(NO_ENCODER.into())
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
     pub fn push(&mut self, _rgba: &[u8]) -> Result<(), String> {
         Err(NO_ENCODER.into())
     }
@@ -139,6 +143,7 @@ mod tests {
         assert_eq!(super::no_encoder(), Some(super::NO_ENCODER));
         assert_eq!(super::WebmWriter::new(16, 16, 30).err().as_deref(), Some(super::NO_ENCODER), "no video is written");
         let mut writer = super::WebmWriter::for_tests();
+        assert_eq!(writer.size(), (0, 0));
         assert!(writer.push(&[0; 4]).is_err() && writer.finish().is_err());
         assert!(Player::new(Clip::for_tests()).is_none());
         let clip = Clip::for_tests();

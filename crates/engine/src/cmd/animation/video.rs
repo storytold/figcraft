@@ -110,8 +110,10 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     for i in 0..frames.count {
         out.push(frames.render(i)?.data()).map_err(encode_err)?;
     }
+    // The size encoded: an odd side is a pixel larger than the render.
+    let (width, height) = out.size();
     let bytes = out.finish().map_err(encode_err)?;
-    let mut r = json!({"format": "webm", "frames": frames.count, "fps": timeline.fps.max(1), "width": frames.width, "height": frames.height});
+    let mut r = json!({"format": "webm", "frames": frames.count, "fps": timeline.fps.max(1), "width": width, "height": height});
     match string(p, "path") {
         Some(path) => {
             crate::file_access::write(&path, &bytes)?;

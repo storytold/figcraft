@@ -1264,7 +1264,9 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
     let mut params = Map::new();
     let ids = ids_arg(a, "ids")?;
     let format = s_arg(a, "format")?.map(str::to_ascii_lowercase);
-    if format.as_deref() == Some("webm") {
+    // Without `format`, a path ending in .webm asks for the video, as other formats follow the path.
+    let webm_path = s_arg(a, "path")?.and_then(|p| std::path::Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("webm"));
+    if format.as_deref().map_or(webm_path, |f| f == "webm") {
         return export_video(b, a, ids);
     }
     if let Some(ids) = ids {
