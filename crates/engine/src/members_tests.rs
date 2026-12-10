@@ -554,6 +554,19 @@ fn invitation_links_read_back_in_both_forms_and_anything_else_is_refused() {
         let e = parse_invite(&bad).unwrap_err();
         assert!(!e.contains(CODE), "the error echoes the code: {e}");
     }
+    // A server whose links pin its own certificate: the pin comes along, into every link made for
+    // it, and only on wss://.
+    let pin = "PinPinPinPinPinPinPinPinPinPinPinPinPinPin0";
+    let (pinned, code) = parse_invite(&format!("figcraft://team?server=wss://team.example:443/&cert={pin}&invite={CODE}")).unwrap();
+    assert_eq!((pinned.as_str(), code.as_str()), ("wss://team.example:443/?cert=PinPinPinPinPinPinPinPinPinPinPinPinPinPin0", CODE));
+    assert_eq!(parse_invite(&invite_link(&pinned, CODE)), Ok((pinned.clone(), CODE.into())));
+    for link in [team_link(&pinned, "f1"), member_link(&pinned, "f1", KEY)] {
+        assert!(link.contains(&format!("&cert={pin}&")) && !link.contains("/?cert"), "{link}");
+    }
+    assert!(parse_invite(&format!("figcraft://team?server=ws://team.example:9/&cert={pin}&invite={CODE}")).is_err());
+    assert!(parse_invite(&format!("figcraft://team?server={SERVER}&cert=short&invite={CODE}")).is_err());
+    let kept: Prefs = serde_json::from_value(json!({"teams": [{"server": pinned, "key": KEY, "member": "m1"}]})).unwrap();
+    assert_eq!(kept.teams[0].server, pinned, "a record keeps its pin");
     // Team links name a server and a file; other links aren't team links.
     assert_eq!(team_link_parts(&team_link(SERVER, "f1")).map(|(_, f)| f), Some("f1".into()));
     assert!(team_link_parts(&team_link(SERVER, "f1")).is_some_and(|(s, _)| crate::online::same_server(&s, SERVER)));

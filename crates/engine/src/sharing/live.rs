@@ -108,7 +108,7 @@ pub struct MemberFile {
 
 impl MemberFile {
     pub(crate) fn new(server: &str, file: &str) -> Self {
-        let mut m = MemberFile { server: crate::online::plain_server(server), ..MemberFile::default() };
+        let mut m = MemberFile { server: crate::team::kept_server(server), ..MemberFile::default() };
         m.set_file(file);
         m
     }

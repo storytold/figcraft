@@ -27,7 +27,9 @@ use crate::cmd::CommandSpec;
 use crate::live::{NetReply, NetRequest, Secret, display_name, start_member_join, start_member_publish};
 use crate::online::{plain_server, same_server, server_host};
 use crate::params::{boolean, get, req_string, string};
-use crate::team::{TeamFile, clean_files, invite_link, invite_web_link, parse_invite, team_link, valid_id, valid_secret, valid_web, web_link};
+use crate::team::{
+    TeamFile, clean_files, invite_link, invite_web_link, kept_server, parse_invite, team_link, valid_id, valid_secret, valid_web, web_link,
+};
 use crate::{EngineError, Result, Session, bad, spec};
 
 /// The most teams this computer is a member of.
@@ -43,7 +45,8 @@ pub const MAX_INVITE_DAYS: u64 = 365;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JoinedTeam {
-    /// The team's server (`wss://host/`, never with a key or query).
+    /// The team's server (`wss://host/`, with the certificate its links pin when they do:
+    /// `wss://host/?cert=…`; never a key).
     pub server: String,
     /// The member's key: a password. Never logged or put in a command's result.
     pub key: String,
@@ -100,7 +103,7 @@ impl JoinedTeam {
     /// The record made safe to use, or `None` when it can't be one (anything may be in a
     /// preferences file or the page's storage).
     fn clean(mut self) -> Option<JoinedTeam> {
-        self.server = plain_server(&self.server);
+        self.server = kept_server(&self.server);
         let server = (self.server.starts_with("ws://") || self.server.starts_with("wss://"))
             && self.server.len() <= 512
             && figcraft_collab::address::Address::split(&self.server).is_ok();

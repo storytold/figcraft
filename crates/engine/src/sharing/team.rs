@@ -53,7 +53,35 @@ pub struct Team {
 
 /// The link that opens `file` of the team list on `server` (no secret in it).
 pub fn team_link(server: &str, file: &str) -> String {
-    format!("figcraft://join?server={}&file={file}&team=1", plain_server(server))
+    let (plain, cert) = link_parts(server);
+    format!("figcraft://join?server={plain}&{cert}file={file}&team=1")
+}
+
+/// The certificate pin in a server address's query (`cert=<SHA-256, URL-safe base64>`), when it
+/// is one.
+fn pin_of(query: &str) -> Option<&str> {
+    query
+        .split('&')
+        .find_map(|p| p.strip_prefix("cert="))
+        .filter(|c| c.len() == 43 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+/// A server address as a team's is kept: without its query, but with the one certificate a
+/// `wss://` server's links pin, when they do (`wss://host/?cert=…`). Never a key.
+pub(crate) fn kept_server(server: &str) -> String {
+    let plain = plain_server(server);
+    let query = server.trim().split_once('?').map_or("", |(_, q)| q);
+    match pin_of(query) {
+        Some(pin) if plain.starts_with("wss://") => format!("{plain}?cert={pin}"),
+        _ => plain,
+    }
+}
+
+/// `server` without its query, and `cert=…&` when it pins a certificate: a link's query starts
+/// with it.
+fn link_parts(server: &str) -> (String, String) {
+    let query = server.trim().split_once('?').map_or("", |(_, q)| q);
+    (plain_server(server), pin_of(query).map(|c| format!("cert={c}&")).unwrap_or_default())
 }
 
 /// `s` with every byte but the unreserved ones `%XX`-escaped.
@@ -93,7 +121,8 @@ pub fn web_link(web: &str, server: &str, file: &str) -> String {
 /// The link that joins the team on `server` with an invitation's `code` (a secret until it is used
 /// up or expires: hand it only to the people invited).
 pub fn invite_link(server: &str, code: &str) -> String {
-    format!("figcraft://team?server={}&invite={code}", plain_server(server))
+    let (plain, cert) = link_parts(server);
+    format!("figcraft://team?server={plain}&{cert}invite={code}")
 }
 
 /// The same invitation in the server's browser build at `web`, in the address's fragment (never
@@ -107,7 +136,9 @@ const NOT_INVITE: &str = "that's not an invitation to a team: expected figcraft:
 
 /// The team's server and the invitation's code an invitation link names: the app's link
 /// ([`invite_link`]) or the browser's ([`invite_web_link`]), with spaces, quotes or angle brackets
-/// around it. Errors never echo the link (it carries the code).
+/// around it. A server whose links pin its certificate (`&cert=…`) comes with the pin
+/// (`wss://host/?cert=…`, as [`kept_server`] keeps it). Errors never echo the link (it carries the
+/// code).
 pub fn parse_invite(link: &str) -> std::result::Result<(String, String), String> {
     let link = figcraft_collab::address::clean(link);
     if link.len() > 3 * figcraft_collab::address::MAX_LINK {
@@ -131,6 +162,12 @@ pub fn parse_invite(link: &str) -> std::result::Result<(String, String), String>
     if !(server.starts_with("ws://") || server.starts_with("wss://")) || figcraft_collab::address::Address::split(&server).is_err() {
         return Err("the invitation's server isn't a ws:// or wss:// address".into());
     }
+    // A server with a certificate of its own: its links name it, and only it is trusted.
+    let server = match value("cert") {
+        None => server,
+        Some(pin) if server.starts_with("wss://") && pin_of(&format!("cert={pin}")).is_some() => format!("{server}?cert={pin}"),
+        Some(_) => return Err("the invitation's certificate (cert=) isn't a SHA-256 for a wss:// server".into()),
+    };
     let code = value("invite").filter(|c| valid_secret(c)).ok_or("the invitation has no valid code")?;
     Ok((server, code))
 }
@@ -141,7 +178,8 @@ pub(crate) fn valid_secret(s: &str) -> bool {
 }
 
 /// The server and file a team list link names (`figcraft://join?…&file=<id>&team=1`, or the same
-/// as a `ws(s)://` URL); `None` for any other link.
+/// as a `ws(s)://` URL; the server with its certificate pin, if the link names one); `None` for any
+/// other link.
 pub fn team_link_parts(link: &str) -> Option<(String, String)> {
     let link = figcraft_collab::address::clean(link);
     let query = link.split_once('?')?.1;
@@ -155,7 +193,8 @@ pub fn team_link_parts(link: &str) -> Option<(String, String)> {
 /// The link a member of the team on `server` joins `file` of it with: an invite whose token is
 /// the member's `key` (never shown: it is only handed to the networking).
 pub fn member_link(server: &str, file: &str, key: &str) -> String {
-    format!("figcraft://join?server={}&file={file}&token={key}", plain_server(server))
+    let (plain, cert) = link_parts(server);
+    format!("figcraft://join?server={plain}&{cert}file={file}&token={key}")
 }
 
 /// A file id as servers make them (and nothing a link could be bent with).

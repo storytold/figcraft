@@ -186,10 +186,30 @@ fn a_removed_member_stops_and_a_changed_one_joins_again() {
         "you left the team",
         "that key isn't a team member's (you may have been removed from the team)",
         "this file isn't on the team list now (it may have been removed, or its sharing stopped)",
+        "This file left the team list, so your key no longer opens it. Your copy stays open",
     ] {
         let next = after(Outcome::Refused(why.into()), &cfg, true, &mut 0, &inbox);
         assert!(matches!(next, Next::Stop(Some(_))), "{why}: tried again");
     }
     let next = after(Outcome::Refused("your access changed: join again".into()), &cfg, true, &mut 0, &inbox);
     assert!(matches!(next, Next::Reconnect(_)), "a changed member joins again");
+}
+
+/// The link a member joins a file with (the engine makes it) reads as an invite whose token is the
+/// key, with the certificate pin of a server whose links name one.
+#[test]
+fn a_members_link_is_an_invite_with_the_key_and_the_servers_pin() {
+    let pin = "PinPinPinPinPinPinPinPinPinPinPinPinPinPin0";
+    let (server, _) =
+        figcraft_engine::team::parse_invite(&format!("figcraft://team?server=wss://team.example:443/&cert={pin}&invite={KEY}")).unwrap();
+    let invite = crate::invite::Invite::parse(&figcraft_engine::team::member_link(&server, FILE, KEY)).unwrap();
+    assert_eq!((invite.file.as_str(), invite.token.as_str()), (FILE, KEY));
+    assert!(invite.server.secure && invite.server.cert.is_some(), "the pin is kept: {:?}", invite.server);
+    let plain = crate::invite::Invite::parse(&figcraft_engine::team::member_link("wss://team.example/", FILE, KEY)).unwrap();
+    assert_eq!(plain.server.cert, None);
+    // A team link names no token: the server is asked, or the member's key used.
+    assert!(
+        crate::invite::Invite::parse_join(&figcraft_engine::team::team_link(&server, FILE))
+            .is_ok_and(|(i, l)| i.server.cert.is_some() && l.is_some())
+    );
 }
