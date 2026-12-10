@@ -150,6 +150,31 @@ fn move_to_takes_a_group_where_a_drop_would_in_one_undo_step() {
     assert_eq!(focused(&u), "brand");
 }
 
+/// Click the item that has the keyboard.
+fn click_focused(u: &mut Ui) {
+    let pos = u.ctx.memory(|m| m.focused()).and_then(|id| u.ctx.read_response(id)).unwrap().rect.center();
+    u.frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        u.frame(vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+#[test]
+fn a_click_in_move_to_gives_the_keyboard_back_to_the_group() {
+    let mut u = window();
+    tab_to(&mut u, "brand");
+    menu(&mut u);
+    down_to(&mut u, "Move to");
+    keys(&mut u, &[Key::ArrowRight, Key::ArrowDown]);
+    click_focused(&mut u);
+    assert!(!menu_open(&u));
+    assert!(variables(&u).contains(&"space/brand/red".to_string()), "{:?}", variables(&u));
+    assert_eq!(focused(&u), "brand");
+}
+
 #[test]
 fn alt_arrows_move_the_variable_whose_row_has_the_keyboard() {
     let mut u = window();

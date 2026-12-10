@@ -185,10 +185,12 @@ pub(crate) fn row_menu(resp: &egui::Response, rect: Rect, content: impl FnOnce(&
         return false;
     };
     if shown.response.should_close() {
+        // A submenu is a layer of its own: a click in it isn't one elsewhere.
+        let in_submenu = ctx.data(|d| d.get_temp(submenu_clicked())) == Some(ctx.cumulative_pass_nr());
         // This Escape closed the menu: what is behind it leaves it alone.
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         ctx.data_mut(|d| d.remove::<bool>(key));
-        return entered.is_some() && !shown.response.clicked_elsewhere();
+        return entered.is_some() && (in_submenu || !shown.response.clicked_elsewhere());
     }
     if entered == Some(false) {
         if let Some(first) = a11y::first_in(ctx, shown.response.layer_id) {
@@ -221,7 +223,16 @@ pub(crate) fn submenu(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
         }
         fitted(ui, id.with("menu_rows"), id.with("scroll_bar"), content);
     });
+    if shown.as_ref().is_some_and(|s| ui.input(|i| i.pointer.any_click()) && !s.response.clicked_elsewhere()) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(submenu_clicked(), pass));
+    }
     a11y::submenu(&resp, label, shown.is_some());
+}
+
+/// Where [`submenu`] keeps the pass in which a click last landed in one, for [`row_menu`].
+fn submenu_clicked() -> Id {
+    Id::unique("figcraft_submenu_clicked")
 }
 
 pub fn menu_item(ui: &mut Ui, label: &str, shortcut: &str) -> bool {
