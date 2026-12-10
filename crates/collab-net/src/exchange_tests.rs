@@ -54,7 +54,7 @@ fn server() -> Endpoint {
 fn job(key: Option<&str>, share: bool) -> Publish {
     let mut doc = Document::new("Poster");
     doc.repair();
-    Publish { server: server(), key: key.map(String::from), name: "Poster".into(), doc: Arc::new(doc), share }
+    Publish { server: server(), key: key.map(String::from), name: "Poster".into(), doc: Arc::new(doc), share, expires: None }
 }
 
 fn config() -> GuestConfig {
@@ -74,7 +74,7 @@ fn publish(job: Publish, t0: Instant) -> (Driver<Script>, Inbox) {
 }
 
 fn new_link(id: &str, access: Access, token: &str) -> NewLink {
-    NewLink { link: LinkInfo { id: id.into(), file: FILE.into(), access, label: String::new(), created: 0 }, token: token.into() }
+    NewLink { link: LinkInfo { id: id.into(), file: FILE.into(), access, label: String::new(), created: 0, expires: None }, token: token.into() }
 }
 
 fn file() -> FileInfo {
@@ -163,7 +163,8 @@ fn publishing_without_the_key_uploads_shares_then_joins() {
     say(&mut d, &hosted(), t0);
     make_links(&mut d, t0);
     let events = inbox.drain();
-    let [Event::Hosting(h), Event::Published(p), Event::Shared(Ok(Shared { edit, view: Some(view), comment: Some(comment) }))] = events.as_slice()
+    let [Event::Hosting(h), Event::Published(p), Event::Shared(Ok(Shared { edit, view: Some(view), comment: Some(comment), expires: None }))] =
+        events.as_slice()
     else {
         panic!("{events:#?}")
     };
@@ -336,18 +337,69 @@ fn background_requests_ask_about_hosting_and_sharing() {
         matches!(reply, NetReply::Hosting(Ok((_, Some(AdminReply::Link(l))))) if l.token.starts_with("figcraft://join?") && l.token.contains(TOKEN))
     );
     // Stopping a share revokes its links, with the key when the address carries it.
-    let stop =
-        NetRequest::Share { server: format!("{SERVER}?key=k3y"), file: FILE.into(), owner: String::new(), revoke: vec!["e1".into()], create: false };
+    let stop = NetRequest::Share {
+        server: format!("{SERVER}?key=k3y"),
+        file: FILE.into(),
+        owner: String::new(),
+        revoke: vec!["e1".into()],
+        create: false,
+        expires: None,
+    };
     let (reply, sent) = background(stop, &[admin(AdminReply::Ready), admin(AdminReply::Done)]);
     assert!(matches!(reply, NetReply::Share(Ok(None))));
     assert!(matches!(sent.as_slice(), [ClientMsg::Manage(m), ClientMsg::Admin(Admin::Revoke { link, .. })] if m.key == "k3y" && link == "e1"));
     // Addresses that aren't one answer at once; what the browser doesn't send stays the engine's.
     let bad_hosting = NetRequest::Hosting { server: "nope".into(), file: String::new(), owner: String::new(), req: None };
-    let bad_share = NetRequest::Share { server: "http://x".into(), file: FILE.into(), owner: String::new(), revoke: Vec::new(), create: true };
+    let bad_share =
+        NetRequest::Share { server: "http://x".into(), file: FILE.into(), owner: String::new(), revoke: Vec::new(), create: true, expires: None };
     for bad in [bad_hosting, bad_share] {
         let Some(Next::Done(events, None)) = exchange::background(1, bad) else { panic!("not answered at once") };
         assert!(matches!(events.as_slice(), [Event::Net { reply, .. }] if matches!(**reply, NetReply::Hosting(Err(_)) | NetReply::Share(Err(_)))));
     }
+}
+
+/// Sharing with an expiry asks for links that stop opening then (and only then), and the links
+/// come back with it; a server older than link expiry says it can't.
+#[test]
+fn sharing_with_an_expiry_asks_for_links_that_stop_opening() {
+    let at = 1_900_000_000;
+    let share = || NetRequest::Share {
+        server: format!("{SERVER}?key=k3y"),
+        file: FILE.into(),
+        owner: String::new(),
+        revoke: Vec::new(),
+        create: true,
+        expires: Some(at),
+    };
+    let ready = || admin(AdminReply::Ready);
+    let made = |id: &str, access, token: &str| {
+        let l = new_link(id, access, token);
+        admin(AdminReply::LinkWithExpiry(NewLink { link: LinkInfo { expires: Some(at), ..l.link }, token: l.token }))
+    };
+    let code = |c: &str| admin(AdminReply::Code { code: c.into() });
+    let answers = [
+        ready(),
+        made("e1", Access::Edit, "EditEditEditEditEditEd"),
+        made("v1", Access::View, "SeeSeeSeeSeeSeeSeeSeeS"),
+        ready(),
+        made("c1", Access::Comment, "NoteNoteNoteNoteNoteNo"),
+        ready(),
+        code("K7M2QX9TD"),
+        code("4FHJ8R2WN"),
+        code("C0MM3NT00"),
+    ];
+    let (reply, sent) = background(share(), &answers);
+    let NetReply::Share(Ok(Some(shared))) = reply else { panic!("{reply:?}") };
+    assert_eq!(shared.expires, Some(at));
+    let asked: Vec<(Access, u64)> = sent
+        .iter()
+        .filter_map(|m| if let ClientMsg::Admin(Admin::CreateExpiringLink { access, expires, .. }) = m { Some((*access, *expires)) } else { None })
+        .collect();
+    assert_eq!(asked, [(Access::Edit, at), (Access::View, at), (Access::Comment, at)]);
+    assert!(!sent.iter().any(|m| matches!(m, ClientMsg::Admin(Admin::CreateLink { .. }))));
+    // An older server can't read the request.
+    let (reply, _) = background(share(), &[ready(), ServerMsg::Refused { reason: "that message couldn't be read".into() }]);
+    assert!(matches!(&reply, NetReply::Share(Err(e)) if e.contains("can't make links that expire")), "{reply:?}");
 }
 
 #[test]

@@ -235,6 +235,9 @@ struct Link {
     /// A team link's token: the server made the link for its team list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     team: Option<TeamToken>,
+    /// When it stops opening (seconds since 1970, UTC); `None`: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires: Option<u64>,
 }
 
 /// A team link's token, kept so the team list can hand it out; never shown in debug output.
@@ -250,7 +253,20 @@ impl std::fmt::Debug for TeamToken {
 
 impl Link {
     fn info(&self, file: &str) -> LinkInfo {
-        LinkInfo { id: self.id.clone(), file: file.to_string(), access: self.access, label: self.label.clone(), created: self.created }
+        LinkInfo {
+            id: self.id.clone(),
+            file: file.to_string(),
+            access: self.access,
+            label: self.label.clone(),
+            created: self.created,
+            expires: self.expires,
+        }
+    }
+
+    /// Why it no longer opens at `now` (seconds since 1970), if it expired.
+    fn expired(&self, now: u64) -> Option<String> {
+        let at = self.expires.filter(|&at| at <= now)?;
+        Some(format!("this link expired on {}: ask whoever shared it for a new one", figcraft_collab::message::utc_date(at)))
     }
 }
 
@@ -699,5 +715,5 @@ fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), Strin
 /// A new link and its token.
 fn new_link(access: Access, label: &str, created: u64) -> Result<(Link, String), String> {
     let token = token::secret()?;
-    Ok((Link { id: token::file_id()?, access, label: label.to_string(), created, hash: hash(&token), code: None, team: None }, token))
+    Ok((Link { id: token::file_id()?, access, label: label.to_string(), created, hash: hash(&token), code: None, team: None, expires: None }, token))
 }
