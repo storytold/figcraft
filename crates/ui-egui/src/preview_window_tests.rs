@@ -23,16 +23,24 @@ fn click_second_button(u: &mut Ui) {
     click(u, at);
 }
 
-/// The preview's window publishes its own screen-reader tree, as every window does, so the pane
-/// pops out with a screen reader running too.
+/// The pane pops out with a screen reader running too, and its window publishes its own
+/// screen-reader tree, as every window does.
 #[test]
 fn the_pane_pops_out_with_a_screen_reader_running() {
     let (mut u, ..) = setup();
-    u.ctx.set_embed_viewports(false);
+    let second = crate::present_window_tests::Second::install(&u);
     u.ctx.enable_accesskit();
     u.run("proto.preview", json!({}));
     click_second_button(&mut u);
     assert!(windowed(&u), "the pop-out button sits next to Close");
+    second.frame(&mut u, vec![]);
+    let tree = second.tree();
+    for name in ["Restart", "Close preview", "Return preview to the editor"] {
+        assert!(
+            tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(name)),
+            "{name} is named in the window"
+        );
+    }
 }
 
 #[test]

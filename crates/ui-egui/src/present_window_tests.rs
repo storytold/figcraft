@@ -40,12 +40,12 @@ struct Pending {
 }
 
 #[derive(Clone, Default)]
-struct Second(Arc<Mutex<Pending>>);
+pub(crate) struct Second(Arc<Mutex<Pending>>);
 
 impl Second {
     /// Draws other windows the way the desktop app does: each immediate viewport runs a pass of
     /// its own with its own input.
-    fn install(u: &Ui) -> Self {
+    pub(crate) fn install(u: &Ui) -> Self {
         u.ctx.set_embed_viewports(false);
         let second = Second::default();
         let state = second.clone();
@@ -69,9 +69,14 @@ impl Second {
     }
 
     /// Runs a frame of the app (and so of the second window) with `events` in the second window.
-    fn frame(&self, u: &mut Ui, events: Vec<Event>) {
+    pub(crate) fn frame(&self, u: &mut Ui, events: Vec<Event>) {
         self.0.lock().unwrap().events = events;
         u.frame(vec![]);
+    }
+
+    /// The screen-reader tree the second window published in its last frame, while one runs.
+    pub(crate) fn tree(&self) -> egui::accesskit::TreeUpdate {
+        self.0.lock().unwrap().tree.take().expect("the window's own AccessKit update")
     }
 
     fn key(&self, u: &mut Ui, key: Key) {
@@ -191,7 +196,7 @@ fn with_a_screen_reader_running_the_window_publishes_its_own_tree() {
     second.frame(&mut u, vec![]);
     assert_eq!(window(&u)["current"], json!(a), "the presentation is in its window");
     assert!(!presenting(&u), "not in a tab");
-    let tree = second.0.lock().unwrap().tree.take().expect("the window's own AccessKit update");
+    let tree = second.tree();
     for name in ["Previous frame", "Next frame"] {
         assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(name)), "{name} is named");
     }
