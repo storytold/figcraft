@@ -259,6 +259,14 @@ accounts anywhere else. Each member has an access to the team's files (`edit`, `
 `view`), and **admins** also invite people and change or remove members. It is refused with
 `open_publish`.
 
+**Not in the apps yet.** This is the server's side of team members, their devices,
+[projects](#team-projects) and [private and archived files](#private-and-archived-team-files). The
+apps' side (joining with an invitation or a link to one more device, and the team's members,
+projects and private files in Home) comes with #3495: until then neither the desktop app nor the
+browser build joins with the links below (the browser build ignores `#team=`), and what these
+sections say a member's app does describes that change. Meanwhile the server key manages the team
+with `figcraft-server` (see [Managing files and links](#managing-files-and-links)).
+
 - **Inviting.** The operator makes the first invitation, `figcraft-server members invite --admin`,
   which prints its code, its app link
   `figcraft://team?server=wss://figcraft.example.com/&invite=<code>` and, with `web_url` set, its
