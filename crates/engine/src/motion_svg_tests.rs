@@ -285,14 +285,23 @@ fn a_layer_drawn_as_an_image_fades_in_from_nothing_as_its_image() {
     assert!(image.attribute("href").is_some_and(|h| h.starts_with("data:image/png")));
     assert_eq!(image.attribute("display"), Some("none"), "hidden where SMIL is ignored");
     assert!(shown(&image, "inline"));
-    let vectors: Vec<_> =
-        group.children().filter(|c| c.is_element() && !c.tag_name().name().starts_with("animate") && c.tag_name().name() != "image").collect();
+    let vectors: Vec<_> = group
+        .children()
+        .filter(|c| c.is_element() && !c.tag_name().name().starts_with("animate") && !matches!(c.tag_name().name(), "image" | "set"))
+        .collect();
     assert!(!vectors.is_empty() && vectors.iter().all(|v| shown(v, "none")), "the stand-in vectors hide");
+    // The blur the group draws the vectors with doesn't blur the render again.
+    let filtered = image.ancestors().filter(|a| a.attribute("filter").is_some()).collect::<Vec<_>>();
+    assert!(
+        !filtered.is_empty()
+            && filtered.iter().all(|a| a.children().any(|c| c.attribute("attributeName") == Some("filter") && c.attribute("to") == Some("none"))),
+        "{svg}"
+    );
     assert_still_the_static_export(&mut s, r, &svg);
 }
 
 #[test]
-fn a_layer_with_noise_fading_in_from_nothing_keeps_its_vectors() {
+fn a_layer_with_noise_fading_in_from_nothing_keeps_its_vectors_and_grain() {
     let mut s = Session::new();
     let r = rect(&mut s, 0.0, 0.0);
     let n = s.doc_mut().expect("doc").node_mut(r).expect("rect");
@@ -307,7 +316,15 @@ fn a_layer_with_noise_fading_in_from_nothing_keeps_its_vectors() {
     assert!(animations(&doc, "animate").iter().any(|a| a.attribute("attributeName") == Some("opacity")), "{svg}");
     let hidden = doc.descendants().any(|e| e.tag_name().name() == "set" && e.attribute("to") == Some("none"));
     assert!(!hidden, "the fill stays drawn under the grain: {svg}");
-    assert!(doc.descendants().any(|e| e.attribute("fill") == Some("#000000")), "{svg}");
+    let fill = doc.descendants().position(|e| e.attribute("fill") == Some("#000000")).expect("the fill");
+    // The grain, shown while it plays (or already drawn), over the fill.
+    let grain = doc
+        .descendants()
+        .position(|e| {
+            e.tag_name().name() == "image" && (e.attribute("display").is_none() || e.children().any(|c| c.attribute("to") == Some("inline")))
+        })
+        .expect("the grain plays");
+    assert!(grain > fill, "{svg}");
     assert_still_the_static_export(&mut s, r, &svg);
 }
 

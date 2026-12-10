@@ -155,7 +155,8 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
         })
         .collect();
     let mut shapes = Shapes { marked, played: &played, page, ids, setting: marked_setting, layers: shape_layers, cache: HashMap::new() };
-    let mut inserts: BTreeMap<usize, String> = BTreeMap::new();
+    // Markup per element: as its first children, and (`appends`) as its last.
+    let (mut inserts, mut appends): (BTreeMap<usize, String>, BTreeMap<usize, String>) = (BTreeMap::new(), BTreeMap::new());
     let mut animated = 0;
     for id in &layers {
         let Some(n) = played.node(*id) else { continue };
@@ -170,8 +171,8 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
             |props: &[AnimProperty]| -> Vec<&Track> { n.motion.tracks.iter().filter(|t| t.visible && props.contains(&t.property)).collect() };
 
         // Opacity, on the group. A layer drawn as an image has its start opacity in the image; one
-        // fading in from nothing plays as its whole render, if the exporter draws it as one.
-        let mut whole: Vec<(String, String)> = Vec::new();
+        // fading in from nothing shows the images of its opaque render while it plays.
+        let mut shown: Vec<(String, bool, String)> = Vec::new();
         let fades = tracks(&[AnimProperty::Opacity]);
         let fade_clips = clips(&[ClipKind::Opacity]);
         if !fades.is_empty() || fade_clips {
@@ -183,10 +184,10 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
                 for (el, markup) in fade.markup {
                     inserts.entry(el).or_default().push_str(&markup);
                 }
-                whole = fade.whole.into_iter().map(|tag| (tag, String::new())).collect();
+                shown = fade.shown.into_iter().map(|(tag, over)| (tag, over, String::new())).collect();
             }
         }
-        let embedded = !tree.images(g).is_empty() || !whole.is_empty();
+        let embedded = !tree.images(g).is_empty() || !shown.is_empty();
         if embedded {
             warnings.push(format!("{name}: its effects are an image of the start, so only its position, scale, rotation and opacity animate"));
         }
@@ -204,7 +205,7 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
             let found = transform_targets(&tree, g);
             // The frame's clip moves along when the group carrying it (or holding what it clips) takes the move.
             let clip_moves = found.is_none() || (tree.els[g].attr("clip-path").is_none() && clipped_above(doc, *id, &drawn));
-            // What the group holds moves on its own: so does the whole render shown in its place.
+            // What the group holds moves on its own: so do the images shown while it plays.
             let held = found.as_ref().is_some_and(|f| f.first().is_none_or(|(el, _)| *el != g));
             let targets = found.unwrap_or_else(|| vec![(g, Affine::IDENTITY)]);
             let mut moved = false;
@@ -236,7 +237,7 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
                     moved = true;
                 }
             }
-            for (tag, inner) in whole.iter_mut().filter(|_| held) {
+            for (tag, _, inner) in shown.iter_mut().filter(|_| held) {
                 inner.extend(parse(tag).first().and_then(|e| e.attr("transform").map_or(Some(Affine::IDENTITY), matrix)).and_then(&markup));
             }
             if moved && clip_moves {
@@ -250,8 +251,7 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
             }
         }
 
-        let shown: String = whole.iter().map(|(tag, inner)| playback_only(tag, inner)).collect();
-        inserts.entry(g).or_default().push_str(&shown);
+        show_while_playing(&tree, g, &shown, &mut inserts, &mut appends);
 
         // The outline and the fill, on the layer's own elements, as the exporter writes them.
         let reshapes = tracks(&SHAPES);
@@ -293,7 +293,7 @@ pub fn animated_svg(doc: &Document, page: NodeId, ids: &[NodeId], setting: &Expo
             animated += 1;
         }
     }
-    Ok(AnimatedSvg { svg: splice(&svg, &plain, &inserts), animated, warnings })
+    Ok(AnimatedSvg { svg: splice(&svg, &plain, &inserts, &appends), animated, warnings })
 }
 
 /// How the fade of layer `id` (group `g`, opacity `o0` at the start) plays when it is drawn as an
@@ -306,12 +306,12 @@ fn image_fade(tree: &Tree, shapes: &Shapes, id: NodeId, g: usize, o0: f64, name:
         // The start opacity is in the pixels: each image swaps to its opaque render, and the group fades.
         let (_, opaque) = shapes.opaque_images(id);
         if opaque.len() == images.len() {
-            let swap = |(el, (href, _)): (usize, (String, String))| {
+            let swap = |(el, OpaqueImage { href, .. }): (usize, OpaqueImage)| {
                 // The image's own opacity (a backdrop's) is the layer's start opacity too.
                 let own = tree.els[el].attr("opacity").map_or("", |_| "<set attributeName=\"opacity\" to=\"1\"/>");
                 (el, format!("<set attributeName=\"href\" to=\"{href}\"/>{own}"))
             };
-            return Fade { baked: 1.0, markup: images.into_iter().zip(opaque).map(swap).collect(), whole: Vec::new() };
+            return Fade { baked: 1.0, markup: images.into_iter().zip(opaque).map(swap).collect(), shown: Vec::new() };
         }
         warnings.push(format!("{name}: it is drawn as an image at its start opacity, so it fades no higher than that"));
         return Fade { baked: o0, ..Fade::default() };
@@ -324,27 +324,51 @@ fn image_fade(tree: &Tree, shapes: &Shapes, id: NodeId, g: usize, o0: f64, name:
     if opaque.len() <= images.len() {
         return Fade::default();
     }
+    let shown = opaque.into_iter().map(|i| (i.tag, i.over)).collect();
     if !whole {
-        // Images over or under its vectors (noise, a backdrop): the vectors stay, those are left out.
-        warnings.push(format!("{name}: it starts fully transparent, so its effects drawn as images are left out"));
-        return Fade::default();
+        if !images.is_empty() {
+            warnings.push(format!("{name}: it starts fully transparent, so its effects drawn as images are left out"));
+            return Fade::default();
+        }
+        // Images over or under its vectors (noise, a backdrop): shown beside them while it plays.
+        return Fade { shown, ..Fade::default() };
     }
-    // Drawn whole as an image once visible: that render replaces the vectors while it plays.
+    // Drawn whole as an image once visible: that render replaces the vectors while it plays, without
+    // the filter the group has for them (the render has its effects already).
     let hide = "<set attributeName=\"display\" to=\"none\"/>";
-    let markup = tree.kids[g].iter().map(|k| (*k, hide.to_string())).collect();
-    Fade { baked: 1.0, markup, whole: opaque.into_iter().map(|(_, tag)| tag).collect() }
+    let mut markup: Vec<(usize, String)> = tree.kids[g].iter().map(|k| (*k, hide.to_string())).collect();
+    if tree.els[g].attr("filter").is_some() {
+        markup.push((g, "<set attributeName=\"filter\" to=\"none\"/>".into()));
+    }
+    Fade { baked: 1.0, markup, shown }
 }
 
 /// How a layer's fade plays (see [`image_fade`]).
 struct Fade {
     baked: f64,
     markup: Vec<(usize, String)>,
-    whole: Vec<String>,
+    /// `<image/>` tags shown only while it plays, each with whether it goes over the vectors.
+    shown: Vec<(String, bool)>,
 }
 
 impl Default for Fade {
     fn default() -> Self {
-        Fade { baked: 1.0, markup: Vec::new(), whole: Vec::new() }
+        Fade { baked: 1.0, markup: Vec::new(), shown: Vec::new() }
+    }
+}
+
+/// Group `g` with the images `shown` (tag, drawn over the vectors, own animation) it shows while
+/// playing, in the drawing order of the opaque render: under the vectors first, over them last.
+fn show_while_playing(
+    tree: &Tree,
+    g: usize,
+    shown: &[(String, bool, String)],
+    inserts: &mut BTreeMap<usize, String>,
+    appends: &mut BTreeMap<usize, String>,
+) {
+    for (tag, over, inner) in shown {
+        let to = if *over && !tree.els[g].empty { &mut *appends } else { &mut *inserts };
+        to.entry(g).or_default().push_str(&playback_only(tag, inner));
     }
 }
 
@@ -692,6 +716,14 @@ struct Shapes<'a> {
     cache: HashMap<u64, Option<HashMap<NodeId, Vec<Owned>>>>,
 }
 
+/// An `<image/>` of a layer's opaque render: its `href`, its whole tag, and whether it is drawn
+/// over the layer's vectors.
+struct OpaqueImage {
+    href: String,
+    tag: String,
+    over: bool,
+}
+
 #[derive(Clone)]
 struct Owned {
     name: String,
@@ -710,9 +742,9 @@ impl Shapes<'_> {
         el.attrs.iter().find(|(k, _)| k == attr).map(|(_, v)| v.clone()).or_else(|| (attr == "fill-opacity").then(|| "1".into()))
     }
 
-    /// The images layer `id`'s group holds, drawn at the start but opaque: whether they are all
-    /// it holds (the layer drawn whole), and each one's `href` and whole `<image/>` tag.
-    fn opaque_images(&self, id: NodeId) -> (bool, Vec<(String, String)>) {
+    /// The images layer `id`'s group holds, drawn at the start but opaque, and whether they are
+    /// all it holds (the layer drawn whole).
+    fn opaque_images(&self, id: NodeId) -> (bool, Vec<OpaqueImage>) {
         let mut doc = self.marked.clone();
         if let Some(n) = doc.node_mut(id) {
             n.opacity = 1.0;
@@ -722,11 +754,13 @@ impl Shapes<'_> {
         let Some(&g) = tree.layers.get(&id) else { return (false, Vec::new()) };
         let images = tree.images(g);
         let whole = images.len() == tree.kids[g].len();
+        // The vectors start at the group's first element that isn't an image.
+        let vectors = tree.kids[g].iter().copied().find(|k| tree.els[*k].name != "image").unwrap_or(usize::MAX);
         let tags = images
             .into_iter()
             .filter_map(|i| {
                 let el = &tree.els[i];
-                Some((el.attr("href")?.to_string(), text.get(el.start..el.end)?.to_string()))
+                Some(OpaqueImage { href: el.attr("href")?.to_string(), tag: text.get(el.start..el.end)?.to_string(), over: i > vectors })
             })
             .collect();
         (whole, tags)
@@ -773,6 +807,8 @@ struct El {
     end: usize,
     /// `<…/>`.
     empty: bool,
+    /// Byte offset of the end tag (of an empty element, its start).
+    close: usize,
     attrs: Vec<(String, String)>,
     parent: Option<usize>,
 }
@@ -792,7 +828,9 @@ fn parse(svg: &str) -> Vec<El> {
     while let Some(s) = b[i..].iter().position(|x| *x == b'<').map(|p| i + p) {
         match b.get(s + 1) {
             Some(b'/') => {
-                stack.pop();
+                if let Some(open) = stack.pop() {
+                    out[open].close = s;
+                }
                 i = past(s, b'>');
             }
             Some(b'?' | b'!') => i = past(s, b'>'),
@@ -835,7 +873,7 @@ fn parse(svg: &str) -> Vec<El> {
                         }
                     }
                 }
-                out.push(El { name, start: s, end: j, empty, attrs, parent: stack.last().copied() });
+                out.push(El { name, start: s, end: j, empty, close: s, attrs, parent: stack.last().copied() });
                 if !empty {
                     stack.push(out.len() - 1);
                 }
@@ -883,24 +921,28 @@ impl Tree {
     }
 }
 
-/// `svg` with `inserts` (markup per element index into `els`) added as the elements' first children.
-fn splice(svg: &str, els: &[El], inserts: &BTreeMap<usize, String>) -> String {
-    let mut out = String::with_capacity(svg.len() + inserts.values().map(String::len).sum::<usize>());
-    let mut done = 0;
+/// `svg` with `inserts` (markup per element index into `els`) added as the elements' first children
+/// and `appends` as the last children of elements that aren't empty.
+fn splice(svg: &str, els: &[El], inserts: &BTreeMap<usize, String>, appends: &BTreeMap<usize, String>) -> String {
+    // Each edit replaces the bytes `from..to` with its text; first children before last ones.
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for (i, markup) in inserts {
         let Some(el) = els.get(*i) else { continue };
         if el.empty {
             let open = svg[el.start..el.end].trim_end_matches('>').trim_end_matches('/').trim_end();
-            out.push_str(&svg[done..el.start]);
-            out.push_str(open);
-            out.push('>');
-            out.push_str(markup);
-            out.push_str(&format!("</{}>", el.name));
+            edits.push((el.start, el.end, format!("{open}>{markup}</{}>", el.name)));
         } else {
-            out.push_str(&svg[done..el.end]);
-            out.push_str(markup);
+            edits.push((el.end, el.end, markup.clone()));
         }
-        done = el.end;
+    }
+    edits.extend(appends.iter().filter_map(|(i, markup)| els.get(*i).filter(|el| !el.empty).map(|el| (el.close, el.close, markup.clone()))));
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(svg.len() + edits.iter().map(|e| e.2.len()).sum::<usize>());
+    let mut done = 0;
+    for (from, to, markup) in edits {
+        out.push_str(&svg[done..from]);
+        out.push_str(&markup);
+        done = to;
     }
     out.push_str(&svg[done..]);
     out
