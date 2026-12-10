@@ -98,8 +98,8 @@ impl FileSnapshot {
     /// relative to its folder, the faces its text is set in recorded) and its thumbnail.
     fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
         let mut doc = (*self.doc).clone();
-        let opening = doc.pages.iter().copied().find(|&p| matches!(doc.get(p).map(|n| &n.kind), Ok(NodeKind::Page { opening: true, .. })));
-        doc.current_page = Some(opening.unwrap_or(self.page));
+        // The same choice a join makes, also when two people chose at once.
+        doc.current_page = Some(crate::cmd::page::opening_choice(&doc).unwrap_or(self.page));
         if let Some(path) = path {
             crate::library::relate_links(&mut doc, path);
         }
