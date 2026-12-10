@@ -91,17 +91,26 @@ fn view(ctx: &Ctx, id: NodeId, depth: usize, place: Place, used: &mut Vec<String
     for c in kids {
         let Some(cn) = doc.node(c) else { continue };
         let [_, _, _, _, x, y] = cn.transform.as_coeffs();
-        // shortcut: a child filling the stack gets no constraint; add one to the stack's edges if needed.
-        let (place, add) = match stack {
-            Some(_) if !cn.child_layout.absolute => (
-                Place::Arranged { width: cn.child_layout.sizing_h == Sizing::Fixed, height: cn.child_layout.sizing_v == Sizing::Fixed },
-                "addArrangedSubview",
-            ),
-            _ => (Place::At(x, y), "addSubview"),
+        let (sizing_h, sizing_v) = (cn.child_layout.sizing_h, cn.child_layout.sizing_v);
+        // A child filling the stack across is as wide (or tall) as the stack inside its margins.
+        // shortcut: filling along the stack is left to `.fill` distribution; add priorities if several fill.
+        let (place, add, cross_fill) = match stack {
+            Some(l) if !cn.child_layout.absolute => {
+                let anchor = if l.mode == LayoutMode::Vertical { "widthAnchor" } else { "heightAnchor" };
+                let across = if l.mode == LayoutMode::Vertical { sizing_h } else { sizing_v };
+                let guide = if l.padding.iter().any(|p| *p > 0.0) { format!("{v}.layoutMarginsGuide") } else { v.clone() };
+                let fill = (across == Sizing::Fill).then(|| format!("{anchor}.constraint(equalTo: {guide}.{anchor}).isActive = true"));
+                (Place::Arranged { width: sizing_h == Sizing::Fixed, height: sizing_v == Sizing::Fixed }, "addArrangedSubview", fill)
+            }
+            _ => (Place::At(x, y), "addSubview", None),
         };
         out.push('\n');
         if let Some(child) = view(ctx, c, depth + 1, place, used, out) {
             out.push_str(&format!("{PAD}{v}.{add}({child})\n"));
+            // The constraint ties the child to the stack, so it is activated once the child is in it.
+            if let Some(fill) = cross_fill {
+                out.push_str(&format!("{PAD}{child}.{fill}\n"));
+            }
         }
     }
     if depth == 0 {
@@ -121,8 +130,9 @@ fn label_lines(doc: &Document, n: &Node, t: &TextData, v: &str, label: &str, use
     let mut lines = vec![format!("{v}.numberOfLines = 0")];
     let text = bound(doc, n, &["characters"], literal(&t.characters, false));
     let size = t.style.font_size;
+    let italic = if t.style.italic() { ", .symbolic: UIFontDescriptor.SymbolicTraits.traitItalic.rawValue" } else { "" };
     let font = format!(
-        "UIFont(descriptor: UIFontDescriptor(fontAttributes: [.family: {}, .traits: [UIFontDescriptor.TraitKey.weight: UIFont.Weight{}]]), size: {})",
+        "UIFont(descriptor: UIFontDescriptor(fontAttributes: [.family: {}, .traits: [.weight: UIFont.Weight{}{italic}] as [UIFontDescriptor.TraitKey: Any]]), size: {})",
         bound(doc, n, &["fontFamily"], literal(&t.style.font_family, false)),
         swift_weight(t.style.weight()),
         bound(doc, n, &["fontSize"], num(size))
@@ -334,15 +344,50 @@ mod tests {
     }
 
     #[test]
+    fn children_filling_a_stack_across_are_tied_to_its_margins() {
+        let mut s = Session::new();
+        let f = card(&mut s);
+        let b = s.doc().unwrap().node(f).unwrap().children[1];
+        s.execute("node.set", &json!({"id": b, "props": {"sizingH": "fill"}})).unwrap();
+        let code = code_for(s.doc().unwrap(), f, CodeLang::UiKit);
+        let tie = "box.widthAnchor.constraint(equalTo: card.layoutMarginsGuide.widthAnchor).isActive = true";
+        assert!(code.contains(tie), "{code}");
+        assert!(code.find("card.addArrangedSubview(box)").unwrap() < code.find(tie).unwrap(), "activated after it joins the stack: {code}");
+        assert!(!code.contains("box.widthAnchor.constraint(equalToConstant"), "{code}");
+        // Across a row is its height; without padding the stack's own edges.
+        s.execute("node.set", &json!({"id": f, "props": {"layout": "horizontal", "padding": 0, "sizingH": "fixed", "sizingV": "fixed"}})).unwrap();
+        s.execute("node.set", &json!({"id": b, "props": {"sizingH": "fixed", "sizingV": "fill"}})).unwrap();
+        let code = code_for(s.doc().unwrap(), f, CodeLang::UiKit);
+        assert!(code.contains("box.heightAnchor.constraint(equalTo: card.heightAnchor).isActive = true"), "{code}");
+        assert!(code.contains("box.widthAnchor.constraint(equalToConstant: "), "a fixed width stays: {code}");
+        assert!(!code.contains("title.widthAnchor") && !code.contains("title.heightAnchor"), "hugging text stays free: {code}");
+    }
+
+    #[test]
+    fn swift_keywords_are_not_view_names_and_italics_are_kept() {
+        let mut s = Session::new();
+        let f = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Inout"}));
+        let t = make(&mut s, "text.create", json!({"text": "Hi", "x": 0, "y": 0, "parent": f, "name": "subscript"}));
+        let code = code_for(s.doc().unwrap(), f, CodeLang::UiKit);
+        assert!(code.contains("let inoutValue = UIView()") && code.contains("let subscriptValue = UILabel()"), "{code}");
+        assert!(!code.contains("traitItalic"), "{code}");
+        s.execute("node.set", &json!({"id": t, "props": {"fontStyle": "Italic"}})).unwrap();
+        let code = code_for(s.doc().unwrap(), f, CodeLang::UiKit);
+        assert!(code.contains(".symbolic: UIFontDescriptor.SymbolicTraits.traitItalic.rawValue"), "{code}");
+    }
+
+    #[test]
     fn uikit_is_offered_and_parses() {
         assert!(CodeLang::ALL.contains(&CodeLang::UiKit));
         assert_eq!(CodeLang::from_id("UIKit"), Some(CodeLang::UiKit));
         let mut s = Session::new();
         let f = card(&mut s);
-        // An oval, a line height and a shadow reach the rest of the statements.
-        make(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 40, "height": 20, "parent": f}));
+        // An oval named by a keyword that fills the stack, an italic line height and a shadow reach
+        // the rest of the statements.
+        let e = make(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 40, "height": 20, "parent": f, "name": "inout"}));
+        s.execute("node.set", &json!({"id": e, "props": {"sizingH": "fill"}})).unwrap();
         let t = s.doc().unwrap().node(f).unwrap().children[0];
-        s.execute("node.set", &json!({"id": t, "props": {"lineHeight": 20}})).unwrap();
+        s.execute("node.set", &json!({"id": t, "props": {"lineHeight": 20, "fontStyle": "Italic"}})).unwrap();
         s.execute("effect.add", &json!({"ids": [f], "type": "dropShadow"})).unwrap();
         let out = s.execute("inspect.code", &json!({"id": f, "language": "uikit"})).unwrap();
         assert_eq!(out["language"], "uikit");
