@@ -94,6 +94,9 @@ pub enum NodeKind {
         /// saving writes it as the document's `current_page` instead of the page the saver was viewing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         opening: bool,
+        /// The sound files the page's Motion timeline plays (see [`AudioTrack`](crate::anim::motion::AudioTrack)).
+        #[serde(default, skip_serializing_if = "crate::anim::motion::no_audio", deserialize_with = "crate::anim::motion::read_audio")]
+        audio: crate::anim::motion::PageAudio,
     },
     Frame,
     Group,

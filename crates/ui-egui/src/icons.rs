@@ -46,6 +46,8 @@ icons! {
     Image,
     /// A layer with a video fill: the image mark's frame with a play triangle in it.
     Video,
+    /// An audio track on the Motion timeline: a speaker with two sound waves.
+    Sound,
     Pen,
     Pencil,
     Text,

@@ -566,9 +566,13 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     } else {
         tr("Drop to import")
     };
-    match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
-        Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
-        None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+    if let Some(rect) = crate::motion::timeline::audio_drop_target(app, &ctx) {
+        crate::drop_overlay(&ctx, rect, tr("Drop to add audio"));
+    } else {
+        match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
+            Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
+            None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+        }
     }
     crate::guides::end_released(app, &ctx);
     crate::live::track_pointer(app, &ctx);

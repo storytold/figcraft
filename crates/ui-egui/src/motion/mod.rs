@@ -8,6 +8,7 @@ pub mod easing;
 #[cfg(test)]
 mod fps_tests;
 pub mod inspector;
+pub mod sound;
 pub mod timeline;
 
 use figcraft_doc::NodeId;
@@ -49,8 +50,11 @@ pub fn set_open(app: &mut FigApp, open: bool) {
     if open == app.ui.motion_open {
         return;
     }
-    // A closed timeline never runs, so it cannot forget the last playback's frames itself.
+    // A closed timeline never runs, so it cannot forget the last playback's frames or stop its
+    // sound itself.
     app.ui.motion.fps.reset();
+    app.ui.motion.sound.stop();
+    app.ui.motion.area = None;
     if open {
         app.ui.motion_right_width = Some(app.ui.right_width);
         app.ui.right_width = inspector::WIDTH;
@@ -97,13 +101,20 @@ pub enum SelItem {
     Segment(NodeId, AnimProperty, u32),
     /// A clip bar.
     Clip(NodeId, u32),
+    /// An audio track of a page (the page, the track's id).
+    Audio(NodeId, u32),
 }
 
 impl SelItem {
     /// The layer this item belongs to.
     pub fn node(self) -> NodeId {
         match self {
-            SelItem::Layer(n) | SelItem::Track(n, _) | SelItem::Key(n, _, _) | SelItem::Segment(n, _, _) | SelItem::Clip(n, _) => n,
+            SelItem::Layer(n)
+            | SelItem::Track(n, _)
+            | SelItem::Key(n, _, _)
+            | SelItem::Segment(n, _, _)
+            | SelItem::Clip(n, _)
+            | SelItem::Audio(n, _) => n,
         }
     }
 }
@@ -141,6 +152,16 @@ pub struct LayerDrag {
     pub lo: u32,
     pub hi: u32,
     pub orig: figcraft_doc::anim::motion::NodeMotion,
+}
+
+/// An audio track drag: the track as it was when the drag began, and the end grabbed (`Move`
+/// slides it, the ends trim it).
+#[derive(Clone, Debug)]
+pub struct AudioDrag {
+    pub page: NodeId,
+    pub edge: ClipEdge,
+    pub origin_x: f32,
+    pub orig: figcraft_doc::anim::motion::AudioTrack,
 }
 
 /// What an evaluated preview was built from. The canvas preview is rebuilt only when one of these
@@ -199,6 +220,12 @@ pub struct MotionUi {
     pub clip_drag: Option<ClipDrag>,
     /// The layer-summary drag in progress (recomputed from `orig` each frame).
     pub layer_drag: Option<LayerDrag>,
+    /// The audio track drag in progress (recomputed from `orig` each frame).
+    pub audio_drag: Option<AudioDrag>,
+    /// The page's audio tracks as they sound with the preview.
+    pub sound: sound::Sound,
+    /// Where the timeline was drawn last frame: sound files dropped there become audio tracks.
+    pub area: Option<egui::Rect>,
     /// The inspector shows the easing panel for the selected segment.
     pub easing_target: bool,
     /// A drag's interaction could not open (a read-only document, or a preview): its frames skip

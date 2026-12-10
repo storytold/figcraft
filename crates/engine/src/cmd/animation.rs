@@ -1,4 +1,5 @@
-//! Animation commands: keyframes, clips, a layer's motion and its timeline settings.
+//! Animation commands: keyframes, clips, a layer's motion, and a page's timeline settings and
+//! audio tracks.
 //!
 //! The playback itself lives in `figcraft_doc::anim`; these commands are the one way the editor, the
 //! control channel and MCP change a document's animation, so an edit is an undo step, a read-only
@@ -62,7 +63,111 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             true,
             motion_timeline
         ),
+        spec!(
+            "motion.audio",
+            "Add audio",
+            "{path | data, name?, page?, start?} (a sound file, by `path` or base64 `data` named by `name`, kept as it is and played by the page's timeline from `start` ms; WAV, AIFF, MP3, M4A, Ogg and Opus, up to the longest timeline; returns the track)",
+            true,
+            audio_add
+        ),
+        spec!(
+            "motion.audioUpdate",
+            "Edit audio track",
+            "{id, page?, start?, trimIn?, trimOut?, volume?} (moves the track to `start` ms on the timeline, plays the file from `trimIn` to `trimOut` ms, at `volume` 0–1; returns the track as kept)",
+            true,
+            audio_update
+        ),
+        spec!(
+            "motion.audioDelete",
+            "Delete audio track",
+            "{id, page?} (the file leaves the document with the last track that plays it)",
+            true,
+            audio_delete
+        ),
     ]
+}
+
+/// The page a `motion.audio*` command names, or the current one; refused when it isn't a page.
+fn audio_page(cmd: &str, s: &Session, p: &Value) -> Result<figcraft_doc::NodeId> {
+    let page = match opt_id(cmd, p, "page")? {
+        Some(page) => page,
+        None => s.page()?,
+    };
+    if !s.doc()?.node(page).is_some_and(|n| n.is_page()) {
+        return Err(bad(cmd, format!("{} is not a page", page.0)));
+    }
+    Ok(page)
+}
+
+/// A track as a command returns it: every field, the volume too (a file leaves out a full one).
+fn track_json(track: &motion::AudioTrack) -> Value {
+    let mut out = json!(track);
+    out["volume"] = json!(track.volume);
+    out
+}
+
+/// A non-negative whole number of ms from `key`, when given.
+fn ms_param(p: &Value, key: &str) -> Option<u32> {
+    num(p, key).map(|v| v.clamp(0.0, f64::from(u32::MAX)) as u32)
+}
+
+fn audio_add(s: &mut Session, p: &Value) -> Result<Value> {
+    let page = audio_page("motion.audio", s, p)?;
+    let bytes = super::create::image_bytes("motion.audio", p)?;
+    let length = figcraft_format::audio::length_ms(&bytes).map_err(|e| bad("motion.audio", e))?;
+    let name = string(p, "name")
+        .or_else(|| string(p, "path").and_then(|path| std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned())))
+        .unwrap_or_else(|| "Audio".into());
+    let source = figcraft_format::image_hash(&bytes);
+    let doc = s.doc_mut()?;
+    doc.images.entry(source.clone()).or_insert_with(|| figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), 0, 0));
+    let tracks = audio_mut(doc, page)?;
+    let mut track = motion::AudioTrack::new(motion::next_audio_id(tracks), name, source, length);
+    track.start_ms = ms_param(p, "start").unwrap_or(0);
+    let out = track_json(&track);
+    tracks.push(track);
+    doc.mark_dirty([page]);
+    Ok(out)
+}
+
+fn audio_update(s: &mut Session, p: &Value) -> Result<Value> {
+    let page = audio_page("motion.audioUpdate", s, p)?;
+    let id = req_num("motion.audioUpdate", p, "id")?.max(0.0) as u32;
+    let doc = s.doc_mut()?;
+    let Some(track) = audio_mut(doc, page)?.iter_mut().find(|a| a.id == id) else {
+        return Err(bad("motion.audioUpdate", format!("page {} has no audio track {id}", page.0)));
+    };
+    if let Some(v) = ms_param(p, "start") {
+        track.start_ms = v;
+    }
+    if let Some(v) = ms_param(p, "trimIn") {
+        track.trim_in_ms = v;
+    }
+    if let Some(v) = ms_param(p, "trimOut") {
+        track.trim_out_ms = v;
+    }
+    if let Some(v) = num(p, "volume") {
+        track.volume = v as f32;
+    }
+    track.sanitize();
+    let out = track_json(track);
+    doc.mark_dirty([page]);
+    Ok(out)
+}
+
+fn audio_delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let page = audio_page("motion.audioDelete", s, p)?;
+    let id = req_num("motion.audioDelete", p, "id")?.max(0.0) as u32;
+    let doc = s.doc_mut()?;
+    let tracks = audio_mut(doc, page)?;
+    let Some(i) = tracks.iter().position(|a| a.id == id) else { return Ok(json!({"removed": false})) };
+    let source = tracks.remove(i).source;
+    // The file stays while another track (or a fill) still uses it; undo brings both back.
+    if !figcraft_doc::used_images(doc).contains(&source) {
+        doc.images.remove(&source);
+    }
+    doc.mark_dirty([page]);
+    Ok(json!({"removed": true}))
 }
 
 /// The property a name picks (`Opacity`, `Position`, `Stop 2 color`…), case-insensitively.
@@ -94,6 +199,11 @@ fn mode_of(name: &str) -> Option<ClipMode> {
         "custom" => Some(ClipMode::Custom),
         _ => None,
     }
+}
+
+/// The page's audio tracks, or an error naming the page that isn't there.
+fn audio_mut(doc: &mut figcraft_doc::Document, page: figcraft_doc::NodeId) -> Result<&mut Vec<motion::AudioTrack>> {
+    doc.node_mut(page).and_then(motion::audio_of_mut).ok_or(EngineError::NoNode(page))
 }
 
 /// The layer's motion, or an error naming the layer that isn't there.
@@ -633,6 +743,56 @@ mod tests {
         assert!((px(layer0) - auto_px).abs() < 1e-9 && (px(run0) - 20.0).abs() < 1e-9, "{layer0:?} {run0:?}");
         let (layer1, run1) = at(1000.0);
         assert!((px(layer1) - (auto_px + 5.0)).abs() < 1e-9 && (px(run1) - 25.0).abs() < 1e-9, "{layer1:?} {run1:?}");
+    }
+
+    /// A sound file added to the page's timeline: kept as it is, moved, trimmed, saved and loaded,
+    /// and its file gone with its last track.
+    #[test]
+    fn an_audio_track_is_added_moved_trimmed_and_kept_with_the_file() {
+        use base64::Engine as _;
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let wav = figcraft_format::audio::test_wav(2000, 8000);
+        let data = base64::engine::general_purpose::STANDARD.encode(&wav);
+        let undo_depth = s.ds().expect("ds").history.undo.len();
+        let added = s.execute("motion.audio", &json!({"data": data, "name": "Tune.wav", "start": 250})).expect("add");
+        assert_eq!(s.ds().expect("ds").history.undo.len(), undo_depth + 1, "one undo step");
+        assert_eq!((added["name"].as_str(), added["start_ms"].as_u64(), added["length_ms"].as_u64()), (Some("Tune.wav"), Some(250), Some(2000)));
+        let id = added["id"].clone();
+        let source = added["source"].as_str().expect("source").to_string();
+        assert_eq!(s.doc().expect("doc").images.get(&source).and_then(|i| i.bytes()).as_deref(), Some(&wav), "the file kept as it is");
+
+        // Moved and trimmed; a trim past the file's end stops there.
+        let t = s.execute("motion.audioUpdate", &json!({"id": id, "start": 1000, "trimIn": 500, "trimOut": 99_999, "volume": 3})).expect("edit");
+        assert_eq!(
+            (t["start_ms"].as_u64(), t["trim_in_ms"].as_u64(), t["trim_out_ms"].as_u64(), t["volume"].as_f64()),
+            (Some(1000), Some(500), Some(2000), Some(1.0))
+        );
+        assert!(s.execute("motion.audioUpdate", &json!({"id": 7, "start": 0})).is_err(), "no such track");
+
+        // Saved and loaded: the track and its file come back.
+        let bytes = figcraft_format::save_bytes(s.doc().expect("doc"), None).expect("save");
+        let (back, _) = figcraft_format::load_bytes(&bytes).expect("load");
+        assert_eq!(
+            figcraft_doc::anim::motion::audio_of(back.node(page).expect("page")),
+            figcraft_doc::anim::motion::audio_of(s.doc().expect("doc").node(page).expect("page"))
+        );
+        assert_eq!(back.images.get(&source).and_then(|i| i.bytes()).as_deref(), Some(&wav));
+
+        assert_eq!(s.execute("motion.audioDelete", &json!({"id": id})).expect("delete")["removed"], true);
+        assert!(!s.doc().expect("doc").images.contains_key(&source), "the file went with its last track");
+        s.undo().expect("undo");
+        assert!(s.doc().expect("doc").images.contains_key(&source), "and comes back with it");
+    }
+
+    #[test]
+    fn what_is_not_a_sound_file_is_refused_and_nothing_is_kept() {
+        let mut s = Session::new();
+        let err = s.execute("motion.audio", &json!({"data": "bm90IHNvdW5k", "name": "notes.txt"})).expect_err("refused");
+        assert!(err.to_string().contains("can't be read"), "{err}");
+        let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone();
+        assert!(s.execute("motion.audio", &json!({"page": rect, "data": "bm90IHNvdW5k"})).is_err(), "only a page takes audio");
+        assert!(s.doc().expect("doc").images.is_empty());
     }
 
     #[test]
