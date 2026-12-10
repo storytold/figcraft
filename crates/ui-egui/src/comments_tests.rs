@@ -423,24 +423,102 @@ fn an_unanchored_thread_on_overlapping_frames_in_a_section_is_on_the_top_one() {
 }
 
 #[test]
-fn a_narrow_presentation_window_keeps_the_prototype_and_comment_popovers_usable() {
-    use crate::present::{COMMENTS_W, side_widths};
-    // Room to spare: the panels keep their widths.
-    assert_eq!(side_widths(1440.0, true, true).0, COMMENTS_W);
-    for total in [360.0, 600.0, 800.0] {
-        let (c, i) = side_widths(total, true, true);
-        assert!(c > 0.0 && i > 0.0 && c + i < total, "{total}: both panels fit beside some prototype ({c}, {i})");
-        assert!(c <= COMMENTS_W && i <= COMMENTS_W);
-        let (alone, _) = side_widths(total, true, false);
-        assert!(alone >= c, "{total}: one panel alone takes no less room");
+fn side_panels_dock_while_the_prototype_keeps_its_room_and_float_in_a_small_window() {
+    use crate::present::{COMMENTS_W, side_layout};
+    let roomy = side_layout(1440.0, true, true);
+    assert!(!roomy.overlay && roomy.comments == COMMENTS_W && roomy.inspect > 0.0, "room to spare: both docked at their widths");
+    let mid = side_layout(800.0, true, true);
+    assert!(!mid.overlay && mid.comments < COMMENTS_W && mid.inspect > 0.0, "shrunk alike beside the prototype");
+    for total in [360.0, 400.0] {
+        let s = side_layout(total, true, true);
+        assert!(s.overlay && s.comments > 0.0 && s.inspect == 0.0, "{total}: only the comments, floating");
+        assert!(s.comments <= total * 0.6, "{total}: much of the prototype stays in view");
+        let i = side_layout(total, false, true);
+        assert!(i.overlay && i.inspect > 0.0 && i.comments == 0.0, "{total}: Inspect alone floats too");
     }
-    // A player narrower than a popover lets the reply and draft popovers use the whole window.
-    let window = egui::Rect::from_min_size(Pos2::ZERO, vec2(360.0, 360.0));
-    let (c, i) = side_widths(360.0, true, true);
-    let player = egui::Rect::from_min_max(Pos2::ZERO, pos2(360.0 - c - i, 360.0));
-    assert_eq!(crate::comments::popover_bounds(player, window), window);
-    let wide = egui::Rect::from_min_max(Pos2::ZERO, pos2(800.0, 600.0));
-    assert_eq!(crate::comments::popover_bounds(wide, window), wide, "a roomy player keeps them beside the panels");
+}
+
+/// A button on the presenter's bar, by the start of its accessible name.
+fn bar_button(u: &mut Ui, name: &str) -> egui::Rect {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        // The presenter's bar, under the window's title bar.
+        .find(|(l, b)| l.starts_with(name) && b.y0 >= 40.0 && b.y1 <= 80.0)
+        .map(|(_, b)| b)
+        .unwrap_or_else(|| panic!("no {name} button on the bar"));
+    egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
+#[test]
+fn the_smallest_presentation_window_keeps_the_bar_the_prototype_and_the_composer_usable() {
+    let mut s = Session::new();
+    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 300, "height": 200})).unwrap());
+    let next = id(&s.execute("node.create", &json!({"type": "frame", "x": 600, "y": 0, "width": 300, "height": 200})).unwrap());
+    // A hotspot over the whole frame shows where the frame is drawn.
+    let hit = id(&s.execute("node.create", &json!({"type": "rectangle", "parent": f, "x": 0, "y": 0, "width": 300, "height": 200})).unwrap());
+    s.execute("proto.interaction.add", &json!({"id": hit, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": next}})).unwrap();
+    let c = add(&mut s, 150.0, 100.0, "Already here", "Sam");
+    let mut u = Ui::new(s);
+    u.size = vec2(360.0, 360.0);
+    u.run("proto.present", json!({"start": f}));
+    u.frames(2, Vec::new);
+    // Every button of the bar is inside the window, none on top of another.
+    let names = ["Close", "Restart", "Options", "Show comments", "Inspect"];
+    let buttons: Vec<egui::Rect> = names.iter().map(|n| bar_button(&mut u, n)).collect();
+    for (b, n) in buttons.iter().zip(names) {
+        assert!(b.min.x >= 0.0 && b.max.x <= 360.0, "{n} is inside the window: {b:?}");
+    }
+    for (i, a) in buttons.iter().enumerate() {
+        assert!(buttons[i + 1..].iter().all(|b| !a.intersects(b.shrink(0.5))), "{} overlaps another button", names[i]);
+    }
+    // The bar's Comments button opens the sidebar, floating over part of the prototype.
+    click(&mut u, buttons[3].center());
+    assert_eq!(u.app.inspect()["presenter"]["comments"], true);
+    u.frames(2, Vec::new);
+    let r = row(&u, c).expect("the thread is listed");
+    assert!(r.min.x > 0.0 && r.max.x <= 360.0, "its row is in the window: {r:?}");
+    let frame = &u.app.inspect()["presenter"]["hotspots"][0]["rect"];
+    let frame = egui::Rect::from_min_max(
+        pos2(frame[0].as_f64().unwrap() as f32, frame[1].as_f64().unwrap() as f32),
+        pos2(frame[2].as_f64().unwrap() as f32, frame[3].as_f64().unwrap() as f32),
+    );
+    assert!(frame.min.x + 20.0 < r.min.x, "part of the frame is left in view beside the sidebar: {frame:?} {r:?}");
+    // A click on that part starts a comment; typing and Enter post it on the frame.
+    click(&mut u, pos2(frame.min.x + 10.0, frame.center().y));
+    assert!(comments(&u)["draft"].is_array(), "the click opens a draft");
+    u.frame(vec![Event::Text("Small window".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(comment_count(&u), 2, "the comment posted");
+    assert_eq!(u.app.session.doc().unwrap().comments[1].first.text, "Small window");
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(f), "the click went to the composer, not the hotspot");
+    // With no thread open (Escape closes one), C closes the sidebar.
+    if !comments(&u)["open"].is_null() {
+        key(&mut u, Key::Escape, Modifiers::NONE);
+    }
+    assert!(u.app.ui.present.is_some());
+    key(&mut u, Key::C, Modifiers::NONE);
+    assert_eq!(u.app.inspect()["presenter"]["comments"], false);
+    u.frame(vec![]);
+    assert!(row(&u, c).is_none(), "the sidebar is gone");
+    // Only one panel fits: Inspect and the comments take each other's place.
+    let inspect = bar_button(&mut u, "Inspect");
+    click(&mut u, inspect.center());
+    assert_eq!(u.app.inspect()["presenter"]["inspect"], true);
+    key(&mut u, Key::C, Modifiers::NONE);
+    u.frame(vec![]);
+    assert_eq!(u.app.inspect()["presenter"]["comments"], true);
+    assert_eq!(u.app.inspect()["presenter"]["inspect"], false, "the comments took Inspect's place");
+    let inspect = bar_button(&mut u, "Inspect");
+    click(&mut u, inspect.center());
+    assert_eq!(u.app.inspect()["presenter"]["inspect"], true);
+    assert_eq!(u.app.inspect()["presenter"]["comments"], false, "and Inspect theirs");
+    click(&mut u, inspect.center());
+    assert_eq!(u.app.inspect()["presenter"]["inspect"], false, "closed again");
 }
 
 #[test]

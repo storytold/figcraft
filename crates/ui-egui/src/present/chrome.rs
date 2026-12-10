@@ -252,38 +252,20 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     // on another screen goes there first. The prototype keeps out of its room. A tab lists the
     // comments of the file in front; a window those of its own file.
     let commenting = live || owner.is_some();
-    let (comments_w, inspect_w) = side_widths(ctx.content_rect().width(), commenting && pres.view.comments, pres.view.inspect);
-    if commenting && pres.view.comments {
-        let t = Tokens::get(&ctx);
-        let frames = pres.flow_frames();
-        let picked = egui::Panel::right("present_comments")
-            .resizable(false)
-            .exact_size(comments_w)
-            .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                        with_owner(app, owner, |app| crate::comments::presenter_panel(app, ui, &frames)).flatten()
-                    })
-                    .inner
-            })
-            .inner;
-        if let Some((id, frame)) = picked {
-            if frame != pres.current {
-                pres.go(frame, Transition::Instant, 0.0, Easing::Linear, now, true, false);
-            }
-            app.ui.comments.show(id);
-        }
+    let total = ctx.content_rect().width();
+    let sides = side_layout(total, commenting && pres.view.comments, pres.view.inspect);
+    // Too narrow for both: Inspect gives way to the comments.
+    if pres.view.inspect && sides.inspect == 0.0 {
+        pres.view.inspect = false;
     }
-    if pres.view.inspect {
-        let t = Tokens::get(&ctx);
-        egui::Panel::right("present_inspect")
-            .resizable(false)
-            .exact_size(inspect_w)
-            .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)))
-            .show(ui, |ui| inspect_panel(app, ui, pres));
+    let mut picked = None;
+    if !sides.overlay {
+        if sides.comments > 0.0 {
+            picked = side_panel(ui, "present_comments", sides.comments, None, |ui| comments_side(app, ui, pres, owner));
+        }
+        if sides.inspect > 0.0 {
+            side_panel(ui, "present_inspect", sides.inspect, None, |ui| inspect_panel(app, ui, pres));
+        }
     }
     let chrome = Chrome { keys: !typing, view_only, pop: pop.then_some(false), ..FULL };
     // The player's room, beside the side panels: comment popovers stay inside it.
@@ -292,6 +274,28 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
         area = ui.max_rect();
         action = player(pres, ui, area, now, chrome).or(action);
     });
+    // A small window: the panel floats over the prototype's right side, under its bar.
+    let mut covered = None;
+    if sides.overlay {
+        let top = if pres.view.hide_ui { 0.0 } else { chrome.bar_h };
+        let w = sides.comments.max(sides.inspect);
+        let rect = Rect::from_min_max(pos2(area.max.x - w, area.min.y + top), area.max);
+        covered = Some(rect);
+        if sides.comments > 0.0 {
+            picked = side_panel(ui, "present_comments", w, Some(rect), |ui| comments_side(app, ui, pres, owner));
+        } else {
+            side_panel(ui, "present_inspect", w, Some(rect), |ui| inspect_panel(app, ui, pres));
+        }
+    }
+    // A pick on another screen leaves this pass's drawn screen behind: its pins wait a pass.
+    let mut moved = false;
+    if let Some((id, frame)) = picked {
+        if frame != pres.current {
+            pres.go(frame, Transition::Instant, 0.0, Easing::Linear, now, true, false);
+            moved = true;
+        }
+        app.ui.comments.show(id);
+    }
     let picked_device = if pres.view.hide_ui { None } else { navigation_bar(pres, &ctx, now, !view_only) };
     // Keys the prototype left alone: C shows the comments, F fills the screen.
     if !typing {
@@ -309,7 +313,13 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     }
     match action {
         Some(BarAction::Comments) => pres.view.comments = !pres.view.comments,
-        Some(BarAction::Inspect) => pres.view.inspect = !pres.view.inspect,
+        Some(BarAction::Inspect) => {
+            pres.view.inspect = !pres.view.inspect;
+            // Where the window holds only one panel, Inspect takes the comments' place.
+            if pres.view.inspect && side_layout(total, true, true).inspect == 0.0 {
+                pres.view.comments = false;
+            }
+        }
         Some(BarAction::HideUi) => {
             pres.view.hide_ui = !pres.view.hide_ui;
             // As the reference tool does, say how the bars come back.
@@ -337,7 +347,11 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
         && pres.view.comments
         && let Some((frame, place, clip)) = pres.shown
     {
-        with_owner(app, owner, |app| crate::comments::presenter(app, &ctx, frame, place, clip, area));
+        if !moved {
+            // Pins stay off a floating panel.
+            let clip = covered.map_or(clip, |r| Rect::from_min_max(clip.min, pos2(clip.max.x.min(r.min.x), clip.max.y)));
+            with_owner(app, owner, |app| crate::comments::presenter(app, &ctx, frame, place, clip, area));
+        }
     } else if app.ui.comments.open.is_some() || app.ui.comments.draft.is_some() {
         app.ui.comments.close();
     }
@@ -613,20 +627,79 @@ fn link_notice(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context, id: Id)
 const INSPECT_W: f32 = 280.0;
 /// The width of the presenter's comments sidebar.
 pub(crate) const COMMENTS_W: f32 = 280.0;
-/// The room the side panels leave the prototype when the window allows it.
+/// The room docked side panels leave the prototype.
 const MIN_PLAYER_W: f32 = 320.0;
-/// The narrowest a side panel gets in a small window.
+/// The narrowest a docked side panel gets.
 const MIN_SIDE_W: f32 = 160.0;
+/// The share of a small window a floating panel covers: the rest shows the prototype.
+const OVERLAY_SHARE: f32 = 0.6;
 
-/// The widths of the comments sidebar and the Inspect panel (0 when off) in a window `total` wide:
-/// their own widths when the prototype keeps [`MIN_PLAYER_W`], else shrunk alike, down to
-/// [`MIN_SIDE_W`] each.
-pub(crate) fn side_widths(total: f32, comments: bool, inspect: bool) -> (f32, f32) {
+/// How the comments sidebar and the Inspect panel sit in a window `total` wide (a width of 0: not
+/// shown).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Sides {
+    pub comments: f32,
+    pub inspect: f32,
+    /// The one panel shown floats over the prototype instead of taking room beside it.
+    pub overlay: bool,
+}
+
+/// Docked beside the prototype while it keeps [`MIN_PLAYER_W`] (the panels shrunk alike, down to
+/// [`MIN_SIDE_W`]); in a smaller window one panel, the comments when both are on, floats over part
+/// of the prototype.
+pub(crate) fn side_layout(total: f32, comments: bool, inspect: bool) -> Sides {
     let wanted = [(comments, COMMENTS_W), (inspect, INSPECT_W)].map(|(on, w)| if on { w } else { 0.0 });
     let sum = wanted[0] + wanted[1];
-    let k = if sum > 0.0 { ((total - MIN_PLAYER_W) / sum).min(1.0) } else { 1.0 };
-    let fit = |w: f32| if w > 0.0 { (w * k).max(MIN_SIDE_W) } else { 0.0 };
-    (fit(wanted[0]), fit(wanted[1]))
+    let shown = wanted.iter().filter(|w| **w > 0.0).count() as f32;
+    if total - shown * MIN_SIDE_W >= MIN_PLAYER_W {
+        let k = if sum > 0.0 { ((total - MIN_PLAYER_W) / sum).min(1.0) } else { 1.0 };
+        let fit = |w: f32| if w > 0.0 { (w * k).max(MIN_SIDE_W) } else { 0.0 };
+        return Sides { comments: fit(wanted[0]), inspect: fit(wanted[1]), overlay: false };
+    }
+    let float = |w: f32| (total * OVERLAY_SHARE).min(w);
+    if comments {
+        Sides { comments: float(COMMENTS_W), inspect: 0.0, overlay: true }
+    } else {
+        Sides { comments: 0.0, inspect: float(INSPECT_W), overlay: true }
+    }
+}
+
+/// A side panel `width` wide: docked at the window's right, or floating at `over` above the
+/// prototype (under the comment popovers).
+fn side_panel<R>(ui: &mut Ui, id: &'static str, width: f32, over: Option<Rect>, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = Tokens::get(ui.ctx());
+    let frame = egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border));
+    match over {
+        None => egui::Panel::right(id).resizable(false).exact_size(width).frame(frame).show(ui, add).inner,
+        Some(r) => {
+            egui::Area::new(Id::new(id))
+                .order(egui::Order::Middle)
+                .fixed_pos(r.min)
+                .show(ui.ctx(), |ui| {
+                    frame
+                        .show(ui, |ui| {
+                            ui.set_min_size(r.size());
+                            ui.set_max_size(r.size());
+                            add(ui)
+                        })
+                        .inner
+                })
+                .inner
+        }
+    }
+}
+
+/// The comments sidebar's list (of the window's own file for a window); the thread picked and
+/// its screen.
+fn comments_side(app: &mut FigApp, ui: &mut Ui, pres: &Presenter, owner: Option<u64>) -> Option<(u64, NodeId)> {
+    let frames = pres.flow_frames();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            with_owner(app, owner, |app| crate::comments::presenter_panel(app, ui, &frames)).flatten()
+        })
+        .inner
 }
 
 /// The presenter's Inspect panel: the inspected layer's properties, as in the Inspect tab.
