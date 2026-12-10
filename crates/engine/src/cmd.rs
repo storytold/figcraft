@@ -96,6 +96,7 @@ fn registry() -> &'static Registry {
         list.extend(image::specs());
         list.extend(variables::specs());
         list.extend(variables_io::specs());
+        list.extend(crate::assets::variable_suggest::specs());
         list.extend(component::specs());
         list.extend(library::specs());
         list.extend(proto::specs());

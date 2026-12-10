@@ -384,7 +384,7 @@ fn ids_arg(cmd: &str, p: &Value) -> Result<Option<Vec<NodeId>>> {
     Ok(Some(ids))
 }
 
-fn scope_of(s: &Session, cmd: &str, p: &Value) -> Result<(String, Vec<NodeId>, Option<NodeId>, String)> {
+pub(crate) fn scope_of(s: &Session, cmd: &str, p: &Value) -> Result<(String, Vec<NodeId>, Option<NodeId>, String)> {
     let doc = s.doc()?;
     // `ids` names the layers directly (the review window fixes only the findings the user kept).
     // An empty or unknown id checks nothing, which a CI gate must not mistake for a pass.
@@ -438,6 +438,10 @@ fn scope_arg(cmd: &str, p: &Value) -> Result<Option<String>> {
     let s = s.trim().to_ascii_lowercase();
     if s.is_empty() {
         return Ok(None);
+    }
+    // The whole file, as the other commands name it.
+    if s == "file" {
+        return Ok(Some("document".into()));
     }
     if matches!(s.as_str(), "selection" | "page" | "document") {
         Ok(Some(s))
