@@ -771,6 +771,111 @@ mod tests {
         assert_eq!(times("s"), (0..=30).map(f64::from).collect::<Vec<_>>());
     }
 
+    /// `motion.export` of `node` as Lottie: the document and its warnings.
+    fn lottie_of(s: &mut Session, node: &serde_json::Value) -> (serde_json::Value, Vec<String>) {
+        use base64::Engine as _;
+        let out = s.execute("motion.export", &json!({"format": "lottie", "node": node})).expect("export");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+        let warnings = serde_json::from_value(out["warnings"].clone()).expect("warnings");
+        (serde_json::from_slice(&bytes).expect("JSON"), warnings)
+    }
+
+    /// Every shape item of type `ty` in `items`, groups searched too.
+    fn items_of<'a>(items: &'a serde_json::Value, ty: &str, out: &mut Vec<&'a serde_json::Value>) {
+        for it in items.as_array().into_iter().flatten() {
+            if it["ty"] == ty {
+                out.push(it);
+            }
+            items_of(&it["it"], ty, out);
+        }
+    }
+
+    fn layer<'a>(lottie: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        lottie["layers"].as_array().and_then(|l| l.iter().find(|l| l["nm"] == name)).expect("layer")
+    }
+
+    #[test]
+    fn lottie_paints_outlines_and_springs_stay_valid_and_bounded() {
+        let mut s = Session::new();
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).expect("timeline");
+        let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 200, "name": "Stage"})).expect("frame")["id"].clone();
+        let make = |s: &mut Session, name: &str| {
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20, "parent": frame, "name": name})).expect("rect")["id"]
+                .clone()
+        };
+        let plain = make(&mut s, "Plain");
+        s.execute("node.set", &json!({"id": plain, "props": {"fills": ["#ff0000", "#00ff00"], "strokes": ["#0000ff"], "strokeWeight": 2}}))
+            .expect("paints");
+        let chamfered = make(&mut s, "Chamfered");
+        s.execute("node.set", &json!({"id": chamfered, "props": {"cornerRadius": 8, "cornerStyle": "chamfer"}})).expect("corners");
+        let path = "M0 0 L10 0 L10 10 Z M20 0 L30 0";
+        let mixed =
+            s.execute("node.create", &json!({"type": "vector", "path": path, "parent": frame, "name": "Mixed"})).expect("vector")["id"].clone();
+        s.execute("node.set", &json!({"id": mixed, "props": {"fills": ["#ff0000"], "strokes": ["#000000"]}})).expect("paints");
+        // A spring towards a key far past the end of the timeline.
+        for (time, v) in [(0u64, 1.0), (4_000_000_000, 2.0)] {
+            let value = json!({"Vec2": {"x": v, "y": v}});
+            s.execute("motion.keyframe", &json!({"ids": [plain], "property": "Scale", "time": time, "value": value})).expect("key");
+        }
+        s.execute("motion.keyframeEase", &json!({"node": plain, "property": "Scale", "time": 0, "ease": "SpringBouncy"})).expect("spring");
+        let (lottie, _) = lottie_of(&mut s, &frame);
+
+        let mut paints = Vec::new();
+        for l in lottie["layers"].as_array().expect("layers") {
+            items_of(&l["shapes"], "fl", &mut paints);
+            items_of(&l["shapes"], "st", &mut paints);
+        }
+        assert!(paints.len() >= 5, "two fills and a stroke, the frame's fill, the vector's paints: {}", paints.len());
+        assert!(paints.iter().all(|p| p["c"]["k"].is_array() && p["c"]["a"].is_number()), "every colour is a property: {paints:?}");
+
+        let mut rects = Vec::new();
+        items_of(&layer(&lottie, "Chamfered")["shapes"], "rc", &mut rects);
+        assert!(rects.is_empty(), "chamfered corners keep their outline");
+
+        let mixed = &layer(&lottie, "Mixed")["shapes"];
+        let groups = mixed.as_array().expect("shapes");
+        assert_eq!(groups.len(), 2, "the strokes and the fills follow their own geometry: {mixed}");
+        let count = |g: &serde_json::Value, ty: &str| {
+            let mut v = Vec::new();
+            items_of(&g["it"], ty, &mut v);
+            v.len()
+        };
+        assert!(count(&groups[0], "st") == 1 && count(&groups[1], "fl") == 1, "{mixed}");
+        assert!(count(&groups[0], "sh") > count(&groups[1], "sh"), "the open segment is stroked too: {mixed}");
+
+        let op = lottie["op"].as_f64().expect("op");
+        let keys = layer(&lottie, "Plain")["ks"]["s"]["k"].as_array().expect("keys").len() as f64;
+        assert!(keys <= op + 3.0, "sampled only over the timeline: {keys} keys for {op} frames");
+    }
+
+    #[test]
+    fn a_fading_group_fades_the_layers_inside_it() {
+        let mut s = Session::new();
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).expect("timeline");
+        let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 200, "name": "Stage"})).expect("frame")["id"].clone();
+        let rects: Vec<_> = ["A", "B"]
+            .into_iter()
+            .map(|name| {
+                s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20, "parent": frame, "name": name})).expect("rect")
+                        ["id"]
+                        .clone()
+            })
+            .collect();
+        let group = s.execute("object.group", &json!({"ids": rects, "name": "Pair"})).expect("group")["id"].clone();
+        for (time, v) in [(0, 1.0), (1000, 0.0)] {
+            s.execute("motion.keyframe", &json!({"ids": [group], "property": "Opacity", "time": time, "value": {"Scalar": v}})).expect("key");
+        }
+        let (lottie, warnings) = lottie_of(&mut s, &frame);
+        for name in ["A", "B"] {
+            let o = &layer(&lottie, name)["ks"]["o"];
+            assert_eq!(o["a"], 1, "{name} fades with its group");
+            let keys = o["k"].as_array().expect("keys");
+            let (first, last) = (keys[0]["s"][0].as_f64(), keys[keys.len() - 1]["s"][0].as_f64());
+            assert!(matches!((first, last), (Some(a), Some(b)) if a > b && b < 1e-9), "{name}: {first:?} to {last:?}");
+        }
+        assert!(warnings.iter().any(|w| w.contains("Pair")), "the overlap the fade can't keep is named: {warnings:?}");
+    }
+
     #[test]
     fn a_timeline_is_only_set_on_a_page() {
         let mut s = Session::new();

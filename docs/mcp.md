@@ -203,7 +203,7 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   are never listed, opened, removed or named: `index` counts the files listed), `file.reopenClosed`
   (closed files outside the roots are passed over, never opened or named), `file.import`,
   `file.placeImage`, `image.place`, `file.save`, `file.saveAs`, `file.revert`, `file.recover`,
-  `file.export`, `file.exportSvg`, `file.exportLayers` (and the folders it makes), `file.exportFramesPdf`, `file.exportPrototypeHtml`, the images and variables JSON read next to an imported REST API
+  `file.export`, `file.exportSvg`, `file.exportLayers` (and the folders it makes), `file.exportFramesPdf`, `file.exportPrototypeHtml`, `motion.export`, the images and variables JSON read next to an imported REST API
   file, `library.add` and the library files open documents link to, `variable.import` /
   `variable.export`, `codeConnect.import` / `codeConnect.export`, `component.playground {path}`,
   `plugin.import {path}`, a development plugin's module read again from disk,
@@ -659,6 +659,17 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
+- **Exporting an animation**: `motion.export {format: "lottie", node?, path?}` writes a layer's
+  Motion timeline (the page's first top-level frame without `node`) as a Lottie JSON animation at
+  the timeline's fps and duration. For example
+  `run_command {"command": "motion.export", "params": {"format": "lottie", "path": "/out/intro.json"}}`
+  returns `{format, layers, bytes, warnings, path}`; without `path` it returns `{format, layers,
+  bytes, warnings, data}`, the JSON as base64. Rectangles, ellipses, vectors and frames become
+  shape layers with their solid fills and strokes, and groups become null layers. Animated
+  position, scale, rotation, opacity, corner radius and first solid fill colour are kept. A frame's
+  or group's opacity is multiplied into each layer inside it, so overlapping layers fade one by
+  one rather than as a whole. `warnings` names each layer and what was left out: text, images,
+  gradients, effects, masks and the other animated properties.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

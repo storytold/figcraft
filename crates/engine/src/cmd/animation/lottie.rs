@@ -10,10 +10,15 @@
 
 use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::anim::motion::{self, AnimProperty, AnimValue, Ease, TimelineSettings};
-use figcraft_doc::{Document, Node, NodeId, NodeKind, StrokeAlign, StrokeCap, StrokeJoin};
+use figcraft_doc::{Document, Node, NodeId, NodeKind, StrokeAlign, StrokeCap, StrokeJoin, geometry};
 use figcraft_geom::kurbo::{PathEl, Point};
 use figcraft_geom::{BezPath, Vec2};
 use serde_json::{Value, json};
+use std::cell::Cell;
+
+/// The most keyframes sampled at every frame (springs, clips, inherited fades) in one export, so
+/// a long timeline with many layers stays a file a player can load.
+const MAX_SAMPLES: usize = 250_000;
 
 /// The animated properties the export carries; the others are left out with a warning.
 const CARRIED: [AnimProperty; 6] =
@@ -23,8 +28,11 @@ const CARRIED: [AnimProperty; 6] =
 pub(super) fn lottie(doc: &Document, root: NodeId, settings: TimelineSettings) -> (Value, Vec<String>) {
     let fps = settings.fps as f64;
     let op = settings.duration_ms as f64 * fps / 1000.0;
-    let mut w = Writer { doc, fps, op, root, layers: Vec::new(), warnings: Vec::new() };
+    let mut w = Writer { doc, fps, op, root, layers: Vec::new(), warnings: Vec::new(), fading: Vec::new(), samples: Cell::new(MAX_SAMPLES) };
     w.layer(root, None);
+    if w.samples.get() == 0 {
+        w.warnings.push(format!("the animation has more than {MAX_SAMPLES} sampled keyframes: later springs, clips and fades hold their last value"));
+    }
     let (width, height) = doc.node(root).map_or((0.0, 0.0), |n| (n.width, n.height));
     // Lottie lists layers top first; they were collected in paint order.
     w.layers.reverse();
@@ -51,6 +59,11 @@ struct Writer<'a> {
     root: NodeId,
     layers: Vec<Value>,
     warnings: Vec<String>,
+    /// The frames and groups around the layer being written whose opacity is not a still 100%:
+    /// Lottie's parenting does not pass opacity on, so each layer multiplies theirs into its own.
+    fading: Vec<NodeId>,
+    /// Sampled keyframes left of [`MAX_SAMPLES`].
+    samples: Cell<usize>,
 }
 
 impl Writer<'_> {
@@ -73,12 +86,16 @@ impl Writer<'_> {
         for t in n.motion.tracks.iter().filter(|t| t.visible && !CARRIED.contains(&t.property)) {
             self.warn(name, &format!("its {} animation is left out", t.property.name()));
         }
+        if ty == 4 && n.motion.animates(AnimProperty::CornerRadius) && !rect_shape(n) {
+            self.warn(name, "its Corner radius animation is left out (only round corners of a rectangle or frame animate)");
+        }
         if n.motion.clips.iter().any(|c| c.visible && !c.kind.properties().iter().all(|p| CARRIED.contains(p))) {
             self.warn(name, "its resize animation is left out");
         }
         let has_children = n.children.iter().any(|c| doc.node(*c).is_some_and(|c| c.visible));
-        if has_children && (n.opacity < 1.0 || n.motion.animates(AnimProperty::Opacity)) {
-            self.warn(name, "its opacity does not reach the layers inside it");
+        let fades = has_children && (n.opacity < 1.0 || n.motion.animates(AnimProperty::Opacity));
+        if fades {
+            self.warn(name, "the layers inside it fade one by one, so where they overlap they show through each other");
         }
         let ind = self.layers.len() + 1;
         let mut layer = json!({
@@ -101,8 +118,14 @@ impl Writer<'_> {
             layer["parent"] = json!(p);
         }
         self.layers.push(layer);
+        if fades {
+            self.fading.push(id);
+        }
         for c in &n.children {
             self.layer(*c, Some(ind));
+        }
+        if fades {
+            self.fading.pop();
         }
     }
 
@@ -124,26 +147,72 @@ impl Writer<'_> {
             "s": self.property(n, AnimProperty::Scale, |v| vec![v[0] * 100.0, v[1] * flip * 100.0, 100.0]),
             // Lottie turns clockwise; a layer's rotation is counter-clockwise.
             "r": self.property(n, AnimProperty::Rotation, |v| vec![-v[0]]),
-            "o": self.property(n, AnimProperty::Opacity, |v| vec![v[0] * 100.0]),
+            "o": self.opacity(n),
         })
     }
 
+    /// The layer's opacity times that of the frames and groups around it: keyed where any of them
+    /// animates it (sampled at every frame), else the layer's own scaled by theirs.
+    fn opacity(&self, n: &Node) -> Value {
+        let around: Vec<&Node> = self.fading.iter().filter_map(|id| self.doc.node(*id)).collect();
+        if !around.iter().any(|a| a.motion.animates(AnimProperty::Opacity)) {
+            let k: f64 = around.iter().map(|a| wide(a.opacity)).product();
+            return self.property(n, AnimProperty::Opacity, |v| vec![v[0] * k * 100.0]);
+        }
+        let at = |x: &Node, t: f64| motion::value_at(x, AnimProperty::Opacity, t).map_or(1.0, |v| numbers(v)[0]);
+        let keys: Vec<Value> = self
+            .frames()
+            .map(|f| {
+                let t = f * 1000.0 / self.fps;
+                key(f, vec![around.iter().map(|a| at(a, t)).product::<f64>() * at(n, t) * 100.0], Ease::Linear)
+            })
+            .collect();
+        if keys.len() > 1 { json!({"a": 1, "k": keys}) } else { json!({"a": 0, "k": keys.first().map_or(json!(0), |k| k["s"][0].clone())}) }
+    }
+
+    /// Every frame of the composition, from 0 to the end, while the sampling budget lasts.
+    fn frames(&self) -> impl Iterator<Item = f64> + '_ {
+        (0..=self.op.ceil() as u64).map(|f| f as f64).take_while(|_| self.take_sample())
+    }
+
+    /// Spends one sampled keyframe of the budget; `false` once it is gone.
+    fn take_sample(&self) -> bool {
+        let left = self.samples.get();
+        self.samples.set(left.saturating_sub(1));
+        left > 0
+    }
+
     /// The outline, then the strokes and the fills, each list top first (Lottie draws an earlier
-    /// shape item over a later one).
+    /// shape item over a later one). Where the strokes follow other geometry than the fills (a
+    /// vector's open segments, a line), each goes in a group of its own, the strokes' on top.
     fn shapes(&mut self, n: &Node) -> Vec<Value> {
-        let mut out = self.outline(n);
+        let mut strokes = Vec::new();
         for p in n.strokes.iter().rev().filter(|p| p.visible) {
             if let Some(color) = self.paint(n, p, None) {
-                out.push(self.stroke(n, color));
+                strokes.push(self.stroke(n, color));
             }
         }
+        let mut fills = Vec::new();
         let first_solid = n.fills.iter().position(|p| matches!(p.kind, PaintKind::Solid { .. }));
         for (i, p) in n.fills.iter().enumerate().rev().filter(|(_, p)| p.visible) {
             if let Some((c, o)) = self.paint(n, p, (first_solid == Some(i)).then_some(AnimProperty::FillColor)) {
-                out.push(json!({"ty": "fl", "c": c, "o": o, "r": 1}));
+                fills.push(json!({"ty": "fl", "c": c, "o": o, "r": 1}));
             }
         }
-        out
+        let outline = self.outline(n);
+        let stroked = match n.kind {
+            NodeKind::Vector { .. } => geometry::stroke_geometry(n).map(|p| paths(&p)).unwrap_or_default(),
+            _ => outline.clone(),
+        };
+        let filled = if geometry::is_closed(n) { outline } else { Vec::new() };
+        if stroked == filled {
+            return [filled, strokes, fills].concat();
+        }
+        [(stroked, strokes), (filled, fills)]
+            .into_iter()
+            .filter(|(geo, paints)| !geo.is_empty() && !paints.is_empty())
+            .map(|(geo, paints)| group(geo, paints))
+            .collect()
     }
 
     /// A solid paint's colour and opacity (`animated`: the property that animates its colour);
@@ -163,7 +232,7 @@ impl Writer<'_> {
         let paint_opacity = wide(p.opacity) * 100.0;
         Some(match animated {
             Some(prop) => (self.property(n, prop, |c| c[..3].to_vec()), self.property(n, prop, |c| vec![c[3] * paint_opacity])),
-            None => (json!([wide(color.r), wide(color.g), wide(color.b)]), json!({"a": 0, "k": wide(color.a) * paint_opacity})),
+            None => (json!({"a": 0, "k": [wide(color.r), wide(color.g), wide(color.b)]}), json!({"a": 0, "k": wide(color.a) * paint_opacity})),
         })
     }
 
@@ -190,13 +259,9 @@ impl Writer<'_> {
         st
     }
 
-    /// The layer's outline: a rectangle shape (`rc`) where its corners are one radius, else its
-    /// path.
+    /// The layer's outline: a rectangle shape (`rc`) where [`rect_shape`] says so, else its path.
     fn outline(&self, n: &Node) -> Vec<Value> {
-        let boxed = matches!(n.kind, NodeKind::Rectangle | NodeKind::Section { .. }) || n.kind.is_frame_like();
-        let r = n.corners.radii;
-        let one_radius = r.iter().all(|v| *v == r[0]) && n.corners.smoothing == 0.0;
-        if boxed && (one_radius || n.motion.animates(AnimProperty::CornerRadius)) {
+        if rect_shape(n) {
             let (w, h) = (n.width, n.height);
             return vec![json!({
                 "ty": "rc",
@@ -206,7 +271,7 @@ impl Writer<'_> {
                 "r": self.property(n, AnimProperty::CornerRadius, |v| vec![v[0]]),
             })];
         }
-        figcraft_doc::geometry::shape_path(n).map(|p| paths(&p)).unwrap_or_default()
+        geometry::shape_path(n).map(|p| paths(&p)).unwrap_or_default()
     }
 
     /// A Lottie property: keyed (`a: 1`) where the layer animates `prop`, else its static value,
@@ -219,9 +284,9 @@ impl Writer<'_> {
         let clipped = n.motion.clips.iter().any(|c| c.visible && c.kind.properties().contains(&prop));
         if clipped {
             // A clip adds to the keyframes: the result, at every frame.
-            for f in 0..=self.op.ceil() as u64 {
-                if let Some(v) = motion::value_at(n, prop, ms(f as f64)) {
-                    keys.push(key(f as f64, value(v), Ease::Linear));
+            for f in self.frames() {
+                if let Some(v) = motion::value_at(n, prop, ms(f)) {
+                    keys.push(key(f, value(v), Ease::Linear));
                 }
             }
         } else if let Some(t) = n.motion.track(prop).filter(|t| t.visible) {
@@ -230,9 +295,10 @@ impl Writer<'_> {
                 keys.push(key(at, value(k.value), k.easing));
                 // A spring has no bezier: its segment is sampled at the frames inside it.
                 if let (Some(next), true) = (t.keys.get(i + 1), k.easing.is_spring()) {
-                    let end = frame(next.time_ms as f64);
+                    // Only the frames the composition plays: a key far past the end costs nothing.
+                    let end = frame(next.time_ms as f64).min(self.op.ceil() + 1.0);
                     let mut f = at.floor() + 1.0;
-                    while f < end {
+                    while f < end && self.take_sample() {
                         if let Some(v) = t.value_at(ms(f)) {
                             keys.push(key(f, value(v), Ease::Linear));
                         }
@@ -251,6 +317,22 @@ impl Writer<'_> {
             None => json!({"a": 0, "k": 0}),
         }
     }
+}
+
+/// Whether the layer is drawn as a Lottie rectangle shape: a box with unsmoothed round corners of
+/// one radius, or an animated radius (which sets all four).
+fn rect_shape(n: &Node) -> bool {
+    let boxed = matches!(n.kind, NodeKind::Rectangle | NodeKind::Section { .. }) || n.kind.is_frame_like();
+    let c = &n.corners;
+    boxed && c.style.is_round() && c.smoothing == 0.0 && (c.uniform().is_some() || n.motion.animates(AnimProperty::CornerRadius))
+}
+
+/// A shape group: `items` drawn with `paints`, under an identity transform.
+fn group(items: Vec<Value>, paints: Vec<Value>) -> Value {
+    let still = |k: Value| json!({"a": 0, "k": k});
+    let tr = json!({"ty": "tr", "p": still(json!([0, 0])), "a": still(json!([0, 0])), "s": still(json!([100, 100])), "r": still(json!(0)), "o": still(json!(100)), "sk": still(json!(0)), "sa": still(json!(0))});
+    let it = [items, paints, vec![tr]].concat();
+    json!({"ty": "gr", "it": it})
 }
 
 /// One keyframe at frame `t`, easing into the next one by `ease`.
