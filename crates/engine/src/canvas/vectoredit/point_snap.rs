@@ -95,33 +95,37 @@ fn add_vector(doc: &Document, id: NodeId, skip: &BTreeSet<usize>, t: &mut Target
     }
 }
 
-/// The snapping that applies to a pointer event: (objects and points, the pixel grid).
-pub(crate) fn modes(s: &Session, ev: &PointerEvent) -> (bool, bool) {
-    let (objects, pixel) = s.ds().map(|d| (d.view.snap_objects, d.view.snap_pixel)).unwrap_or((true, true));
+/// The snapping that applies to a pointer event: (objects and points, the pixel grid's cell when
+/// Snap to pixel grid is on).
+pub(crate) fn modes(s: &Session, ev: &PointerEvent) -> (bool, Option<f64>) {
+    let (objects, pixel) = s.ds().map(|d| (d.view.snap_objects, d.view.snap_pixel.then(|| d.view.grid_step()))).unwrap_or((true, Some(1.0)));
     (objects && !ev.cmd, pixel)
 }
 
 /// The correction that snaps page points `pts` (already moved by the pointer) together, and the
 /// guides at the result. Object snapping comes first; the axes it leaves free put `grab` (the point
-/// under the pointer) on whole pixels. `lock`: the points only move horizontally (`Some(true)`) or
-/// vertically (`Some(false)`), so the other axis keeps still.
+/// under the pointer) on the pixel grid (`pixel`: its cell, `None` when off). `lock`: the points
+/// only move horizontally (`Some(true)`) or vertically (`Some(false)`), so the other axis keeps
+/// still.
 pub(crate) fn snap(
     t: &Targets,
     pts: &[Point],
     grab: Option<Point>,
     zoom: f64,
-    (objects, pixel): (bool, bool),
+    (objects, pixel): (bool, Option<f64>),
     lock: Option<bool>,
 ) -> (Vec2, Vec<Guide>) {
     let pts = pts.get(..MAX_MOVING).unwrap_or(pts);
     let (dx, dy, _) = if objects { t.snap_points(pts, SNAP_PX / zoom.max(1e-6)) } else { (None, None, Vec::new()) };
     let mut d = Vec2::new(dx.unwrap_or(0.0), dy.unwrap_or(0.0));
-    if pixel && let Some(g) = grab.filter(|g| g.x.is_finite() && g.y.is_finite()) {
+    if let Some(step) = pixel
+        && let Some(g) = grab.filter(|g| g.x.is_finite() && g.y.is_finite())
+    {
         if dx.is_none() {
-            d.x = g.x.round() - g.x;
+            d.x = crate::view_state::round_to(g.x, step) - g.x;
         }
         if dy.is_none() {
-            d.y = g.y.round() - g.y;
+            d.y = crate::view_state::round_to(g.y, step) - g.y;
         }
     }
     match lock {
@@ -155,7 +159,7 @@ impl Session {
     /// plus `extra` points: the pen path's own), with the guides to show.
     pub(crate) fn snap_pen(&mut self, ev: &PointerEvent, edited: Option<NodeId>, extra: &[Point]) -> Result<(Point, Vec<Guide>)> {
         let modes = modes(self, ev);
-        if modes == (false, false) {
+        if modes == (false, None) {
             return Ok((ev.p(), Vec::new()));
         }
         let (doc, page) = {

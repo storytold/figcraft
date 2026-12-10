@@ -17,6 +17,10 @@ pub struct ViewState {
     #[serde(skip)]
     pub bottom_inset: f64,
     pub pixel_grid: bool,
+    /// The pixel grid's cell in whole page pixels (1 by default): its lines draw every this many
+    /// pixels, and Snap to pixel grid puts layers on its multiples (`view.pixelGridSize`).
+    #[serde(deserialize_with = "read_grid_size")]
+    pub pixel_grid_size: u32,
     pub layout_grids: bool,
     pub rulers: bool,
     pub outlines: bool,
@@ -57,6 +61,7 @@ impl Default for ViewState {
             vh: 800.0,
             bottom_inset: 0.0,
             pixel_grid: true,
+            pixel_grid_size: 1,
             layout_grids: true,
             rulers: false,
             outlines: false,
@@ -136,11 +141,22 @@ impl ViewState {
         self.cx = r.center().x;
         self.cy = r.center().y + (self.vh - area_h) / 2.0 / self.zoom;
     }
-    /// The zoom from which the pixel grid shows (400%).
+    /// The zoom from which the pixel grid shows (400%) with its default one-pixel cell.
     pub const PIXEL_GRID_ZOOM: f64 = 4.0;
-    /// Whether the pixel grid draws: it's on and the canvas is zoomed in to 400% or more.
+    /// The largest pixel grid cell (page pixels).
+    pub const MAX_PIXEL_GRID_SIZE: u32 = 1000;
+    /// Whether the pixel grid draws: it's on and its cells are at least as large on screen as a
+    /// one-pixel cell at 400% (a cell of 8 shows from 50%).
     pub fn pixel_grid_shown(&self) -> bool {
-        self.pixel_grid && self.zoom >= Self::PIXEL_GRID_ZOOM - 1e-9
+        self.pixel_grid && self.zoom * self.grid_step() >= Self::PIXEL_GRID_ZOOM - 1e-9
+    }
+    /// The pixel grid's cell in page pixels, kept within 1..=[`Self::MAX_PIXEL_GRID_SIZE`].
+    pub fn grid_step(&self) -> f64 {
+        f64::from(self.pixel_grid_size.clamp(1, Self::MAX_PIXEL_GRID_SIZE))
+    }
+    /// Where Snap to pixel grid puts coordinate `v`: the nearest multiple of the grid's cell.
+    pub fn snap_to_grid(&self, v: f64) -> f64 {
+        round_to(v, self.grid_step())
     }
     /// Pixel preview's resolution (rendered pixels per page pixel) when it's on and zoomed in past
     /// it; below that the canvas is already coarser than the preview.
@@ -206,4 +222,27 @@ impl ViewState {
         let z = self.zoom.max(1e-9);
         (ox + x / z, oy + y / z)
     }
+}
+
+/// `v` rounded to the nearest multiple of `step` (a step that isn't a positive number: whole
+/// pixels). A result that isn't finite leaves `v` as it is.
+pub fn round_to(v: f64, step: f64) -> f64 {
+    let step = if step.is_finite() && step > 0.0 { step } else { 1.0 };
+    let r = (v / step).round() * step;
+    if r.is_finite() { r } else { v }
+}
+
+/// A pixel grid cell from `v`, or `None` when it isn't a whole number from 1 to
+/// [`ViewState::MAX_PIXEL_GRID_SIZE`].
+pub fn valid_grid_size(v: &serde_json::Value) -> Option<u32> {
+    let n = v
+        .as_u64()
+        .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && *f >= 1.0 && *f <= f64::from(ViewState::MAX_PIXEL_GRID_SIZE)).map(|f| f as u64))?;
+    u32::try_from(n).ok().filter(|n| (1..=ViewState::MAX_PIXEL_GRID_SIZE).contains(n))
+}
+
+/// Reads a saved pixel grid cell: anything but a valid size reads as 1, so a file edited by hand
+/// never costs the rest of its view.
+pub(crate) fn read_grid_size<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
+    Ok(valid_grid_size(&serde_json::Value::deserialize(d)?).unwrap_or(1))
 }

@@ -322,6 +322,142 @@ fn snapping_to_the_pixel_grid_places_and_moves_on_whole_pixels() {
 }
 
 #[test]
+fn a_large_pixel_grid_leaves_a_nearby_layer_edge_in_reach() {
+    // A layer with edges at x 48, 68 and 88, far above everything else; a 100 px grid. Rounding to
+    // the grid first would take an edge dragged to 47 or 87 out of the layer's reach.
+    let setup = || {
+        let mut s = Session::new();
+        rect(&mut s, 48.0, -1000.0, 40.0, 40.0, None);
+        ex(&mut s, "view.pixelGridSize", json!({"size": 100}));
+        s
+    };
+
+    // Moving: x snaps to the layer's edge, y (nothing near) lands on the grid.
+    let mut s = setup();
+    let r = rect(&mut s, 200.0, 200.0, 40.0, 40.0, None);
+    drag(&mut s, (220.0, 220.0), (67.0, 233.0));
+    let o = origin(&s, r);
+    assert!(near(o.0, 48.0) && near(o.1, 200.0), "the layer's edge wins on x, the grid takes y: {o:?}");
+
+    // Resizing the bottom-right corner.
+    let mut s = setup();
+    let r = rect(&mut s, 0.0, 400.0, 40.0, 40.0, None);
+    drag(&mut s, (40.0, 440.0), (87.0, 513.0));
+    let b = s.doc().unwrap().world_bounds(r).unwrap();
+    assert!(near(b.x1, 88.0) && near(b.y1, 500.0), "the dragged corner snaps to the edge on x, the grid on y: {b:?}");
+
+    // Drawing a new shape.
+    let mut s = setup();
+    ex(&mut s, "tool.rectangle", json!({}));
+    drag(&mut s, (-90.0, 200.0), (87.0, 313.0));
+    let b = s.doc().unwrap().world_bounds(s.selection()[0]).unwrap();
+    assert!(near(b.x1, 88.0) && near(b.y1, 300.0), "the drawn corner snaps to the edge on x, the grid on y: {b:?}");
+}
+
+#[test]
+fn a_grid_cell_larger_than_a_new_shape_never_leaves_it_without_a_size() {
+    let on_cells = |v: f64| near(v / 256.0, (v / 256.0).round());
+    let session = || {
+        let mut s = Session::new();
+        ex(&mut s, "view.snapObjects", json!({"on": false}));
+        ex(&mut s, "view.pixelGridSize", json!({"size": 256}));
+        s
+    };
+    let drawn = |s: &Session| s.doc().unwrap().world_bounds(s.selection()[0]).unwrap();
+
+    // A click makes the tool's default size; only its origin goes on the grid.
+    for (tool, at) in [("tool.rectangle", (10.0, 10.0)), ("tool.frame", (300.0, -200.0))] {
+        let mut s = session();
+        ex(&mut s, tool, json!({}));
+        click(&mut s, at.0, at.1);
+        let b = drawn(&s);
+        assert!(near(b.width(), 100.0) && near(b.height(), 100.0), "{tool}: a click keeps the default size: {b:?}");
+        assert!(on_cells(b.x0) && on_cells(b.y0), "{tool}: its origin is on the grid: {b:?}");
+    }
+
+    // A short drag inside one cell takes a cell in the direction it went, either way.
+    for (to, x_after) in [((60.0, 40.0), true), ((-40.0, -30.0), false)] {
+        let mut s = session();
+        ex(&mut s, "tool.rectangle", json!({}));
+        drag(&mut s, (10.0, 10.0), to);
+        let b = drawn(&s);
+        assert!(near(b.width(), 256.0) && near(b.height(), 256.0), "a short drag makes one cell: {b:?}");
+        assert_eq!(near(b.x0, 0.0), x_after, "the cell lies the way the pointer went: {b:?}");
+    }
+
+    // A straight horizontal or vertical drag: the side the pointer didn't move along gets a cell
+    // too (right or down), so the shape is never zero wide or tall.
+    for (to, up) in [((60.0, 10.0), false), ((10.0, -40.0), true)] {
+        let mut s = session();
+        ex(&mut s, "tool.rectangle", json!({}));
+        drag(&mut s, (10.0, 10.0), to);
+        let b = drawn(&s);
+        assert!(near(b.width(), 256.0) && near(b.height(), 256.0), "a straight drag to {to:?} makes one cell: {b:?}");
+        assert!(near(b.x0, 0.0) && near(b.y0, if up { -256.0 } else { 0.0 }), "the cell lies the way the pointer went: {b:?}");
+    }
+
+    // A short line keeps a length along the way it was dragged, and stays flat.
+    for to in [(70.0, 15.0), (70.0, 10.0)] {
+        let mut s = session();
+        ex(&mut s, "tool.line", json!({}));
+        drag(&mut s, (10.0, 10.0), to);
+        let b = drawn(&s);
+        assert!(near(b.width(), 256.0) && near(b.height(), 0.0), "a short line to {to:?} takes one cell across: {b:?}");
+    }
+}
+
+#[test]
+fn a_custom_pixel_grid_size_draws_and_snaps_on_its_cells() {
+    let mut s = Session::new();
+    ex(&mut s, "view.snapObjects", json!({"on": false}));
+    let on_cells = |v: f64, k: f64| near(v / k, (v / k).round());
+    // Invalid sizes are refused and change nothing.
+    for bad in [json!(0), json!(-8), json!(2.5), json!(1001), json!("8"), json!(null), json!(1e300)] {
+        assert!(s.execute("view.pixelGridSize", &json!({"size": bad})).is_err(), "{bad} is refused");
+        assert_eq!(view(&s).pixel_grid_size, 1, "a refused size leaves the grid as it was");
+    }
+    assert!(s.execute("view.pixelGridSize", &json!({})).is_err(), "a size is required");
+    assert_eq!(ex(&mut s, "view.pixelGridSize", json!({"size": 8})), json!({"size": 8}));
+    assert!(s.prefs_unsaved, "the preferences keep the size");
+
+    // With no file open (Preferences on the home screen) the kept size still changes.
+    let mut home = Session::empty();
+    assert_eq!(ex(&mut home, "view.pixelGridSize", json!({"size": 12})), json!({"size": 12}));
+    assert!(home.prefs.pixel_grid_size == 12 && home.prefs_unsaved, "kept without an open file");
+    ex(&mut home, "file.new", json!({}));
+    assert_eq!(view(&home).pixel_grid_size, 12, "the next file starts with it");
+
+    // A larger cell shows from a lower zoom: its lines are as far apart on screen.
+    let at = |zoom: f64, size: u32| ViewState { zoom, pixel_grid_size: size, ..ViewState::default() }.pixel_grid_shown();
+    assert!(at(0.5, 8) && !at(0.5, 1), "a grid of 8 shows where a one-pixel grid doesn't");
+    assert!(!at(0.25, 8), "a grid of 8 still hides when its cells get small on screen");
+
+    // Moving and drawing land on multiples of the cell.
+    let r = rect(&mut s, 100.0, 100.0, 40.0, 40.0, None);
+    drag(&mut s, (120.0, 120.0), (133.4, 125.3));
+    let o = origin(&s, r);
+    assert!(on_cells(o.0, 8.0) && on_cells(o.1, 8.0), "a moved layer lands on the grid of 8: {o:?}");
+    ex(&mut s, "tool.rectangle", json!({}));
+    drag(&mut s, (300.3, 300.6), (341.7, 333.2));
+    let b = s.doc().unwrap().world_bounds(s.selection()[0]).unwrap();
+    assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| on_cells(*v, 8.0)), "a new shape is drawn on the grid of 8: {b:?}");
+    // Off, the grid doesn't pull.
+    ex(&mut s, "view.snapPixel", json!({"on": false}));
+    ex(&mut s, "tool.move", json!({}));
+    drag(&mut s, (120.0, 120.0), (125.4, 120.3));
+    let o2 = origin(&s, r);
+    assert!(!on_cells(o2.0, 1.0), "without Snap to pixel grid the layer moves by fractions: {o2:?}");
+
+    // Files made later start with the kept size; a bad saved size reads as the default.
+    ex(&mut s, "file.new", json!({}));
+    assert_eq!(view(&s).pixel_grid_size, 8, "a new file takes the kept size");
+    let v: ViewState = serde_json::from_value(json!({"pixel_grid_size": 0})).unwrap();
+    assert_eq!(v.pixel_grid_size, 1, "a saved size out of range reads as 1");
+    let p: crate::Prefs = serde_json::from_value(json!({"pixel_grid_size": "big", "nudge_big": 20.0})).unwrap();
+    assert!(p.pixel_grid_size == 1 && p.nudge_big == 20.0, "a bad kept size costs no other preference");
+}
+
+#[test]
 fn rulers() {
     let mut s = Session::new();
     assert!(!view(&s).rulers, "docs silent: the rulers start hidden (pinned)");

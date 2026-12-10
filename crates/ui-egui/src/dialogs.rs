@@ -362,6 +362,16 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     if a.changed() || b.changed() {
                         app.run("pref.nudge", json!({"small": small, "big": big}));
                     }
+                    // On the nudge row, so Preferences keep their height. The open file's cell (new
+                    // files take the preferences' one).
+                    ui.add_space(16.0);
+                    let label = ui.label(tr("Pixel grid size"));
+                    let mut size = app.session.ds().map_or(prefs.pixel_grid_size, |d| d.view.pixel_grid_size);
+                    let max = figcraft_engine::ViewState::MAX_PIXEL_GRID_SIZE;
+                    let r = ui.add(egui::DragValue::new(&mut size).range(1..=max).suffix(" px")).labelled_by(label.id);
+                    if r.changed() {
+                        app.run("view.pixelGridSize", json!({"size": size}));
+                    }
                 });
                 ui.add_space(8.0);
                 interface_size(app, ui, prefs.ui_scale);

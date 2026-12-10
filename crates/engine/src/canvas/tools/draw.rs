@@ -28,23 +28,27 @@ impl Session {
     }
 
     pub(super) fn draw_drag(&mut self, ev: &PointerEvent, start: Point, id: Option<NodeId>, parent: NodeId, targets: &Targets) -> Result<()> {
+        self.draw_shape(ev, start, id, parent, targets, false)
+    }
+
+    /// [`Self::draw_drag`]; `click`: a click's shape of the tool's default size, whose origin alone
+    /// goes on the pixel grid so a cell larger than it never shrinks it.
+    fn draw_shape(&mut self, ev: &PointerEvent, start: Point, id: Option<NodeId>, parent: NodeId, targets: &Targets, click: bool) -> Result<()> {
         let tool = self.tool.tool;
+        let raw = ev.p();
         let mut p = ev.p();
-        let mut guides = Vec::new();
         // Frames and sections land on whole pixels whatever the setting, also where a layer they
         // snap to doesn't (see `snap::always_on_pixels`).
         let board = matches!(tool, ToolId::Frame | ToolId::Section);
-        let pixel = board || self.ds().map(|d| d.view.snap_pixel).unwrap_or(true);
-        // The pixel grid first: snapping to layers comes after, so it wins on the axes it snaps.
-        if pixel {
-            p = Point::new(p.x.round(), p.y.round());
-        }
-        if self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl {
-            let (dx, dy, g) = targets.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
-            p.x += dx;
-            p.y += dy;
-            guides = g;
-        }
+        // The pixel grid's cell with Snap to pixel grid on (whole pixels for frames without it).
+        let grid = self.ds().map(|d| d.view.snap_pixel.then(|| d.view.grid_step())).unwrap_or(Some(1.0)).or(board.then_some(1.0));
+        let on_grid = |p: Point| grid.map_or(p, |step| Point::new(crate::view_state::round_to(p.x, step), crate::view_state::round_to(p.y, step)));
+        // Snapping to layers is worked out at the pointer and wins on the axes it snaps; the pixel
+        // grid takes the others.
+        let objects = self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl;
+        let (dx, dy, guides) = targets.snap_point_on(p.x, p.y, objects.then(|| SNAP_PX / ev.zoom.max(1e-6)), grid);
+        p.x += dx;
+        p.y += dy;
         if board {
             p = Point::new(p.x.round(), p.y.round());
         }
@@ -58,10 +62,8 @@ impl Session {
             None
         };
         self.preview(|doc, sel| {
-            let (mut a, b) = (start, p);
-            if pixel {
-                a = Point::new(a.x.round(), a.y.round());
-            }
+            let a = on_grid(start);
+            let b = if click { a + (raw - start) } else { keep_size(a, p, raw - start, grid, matches!(tool, ToolId::Line | ToolId::Arrow)) };
             let pw = doc.world_transform(parent);
             let (kind, base) = match tool {
                 ToolId::Frame => (NodeKind::Frame, "Frame"),
@@ -249,7 +251,7 @@ impl Session {
                     fake.alt = false;
                     self.tool.gesture = Gesture::None;
                     let targets = Targets::default();
-                    self.draw_drag(&fake, start, None, parent, &targets)?;
+                    self.draw_shape(&fake, start, None, parent, &targets, true)?;
                     self.tool.gesture = Gesture::None;
                 }
                 if matches!(self.tool.tool, ToolId::Frame | ToolId::Section)
@@ -307,4 +309,24 @@ impl Session {
         pencil_add(&mut points, &mut pressure, ev);
         self.pencil_finish(&points, &pressure, ev.zoom)
     }
+}
+
+/// The far corner of a shape drawn from `a` to `b` (both snapped), where the pointer moved by
+/// `dragged` from where it was pressed. A pixel grid cell (`grid`) larger than a pixel can put both
+/// corners on the same grid line: that side then takes one cell, in the direction dragged (right
+/// or down when the pointer didn't move that way, as in a straight horizontal or vertical drag), so
+/// the shape never ends up zero in width or height. A line (`line`) only needs a length, so it gets
+/// a cell along the way it was dragged further only when both its ends meet after the pointer
+/// moved.
+pub(crate) fn keep_size(a: Point, b: Point, dragged: Vec2, grid: Option<f64>, line: bool) -> Point {
+    let Some(k) = grid.filter(|k| k.is_finite() && *k > 1.0) else { return b };
+    let cell = |v: f64| if v < 0.0 { -k } else { k };
+    let met = |b: f64, a: f64| (b - a).abs() < 1e-9;
+    if line {
+        if (b - a).hypot() > 1e-9 || dragged.hypot() <= 1e-9 {
+            return b;
+        }
+        return if dragged.x.abs() >= dragged.y.abs() { Point::new(a.x + cell(dragged.x), b.y) } else { Point::new(b.x, a.y + cell(dragged.y)) };
+    }
+    Point::new(if met(b.x, a.x) { a.x + cell(dragged.x) } else { b.x }, if met(b.y, a.y) { a.y + cell(dragged.y) } else { b.y })
 }

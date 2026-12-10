@@ -99,23 +99,21 @@ fn place(doc: &Document, owner: NodeId, index: usize, vertical: bool, offset: f6
 }
 
 /// Guide `index` of `owner` (a page or frame) through page point `p`. Its offset snaps to a nearby
-/// layer edge or centre when `object_zoom` is set (`None`: object snapping off), then to whole
-/// pixels with `pixel` (else to hundredths); a snapped offset keeps the edge exactly.
-fn through(app: &FigApp, owner: NodeId, index: usize, vertical: bool, p: Point, pixel: bool, object_zoom: Option<f64>) -> Option<Placed> {
+/// layer edge or centre when `object_zoom` is set (`None`: object snapping off), then to the pixel
+/// grid's cell `pixel` (`None`: Snap to pixel grid off, so to hundredths); a snapped offset keeps
+/// the edge exactly.
+fn through(app: &FigApp, owner: NodeId, index: usize, vertical: bool, p: Point, pixel: Option<f64>, object_zoom: Option<f64>) -> Option<Placed> {
     let ds = app.session.ds().ok()?;
     let v = guides::offset_at(&ds.doc, owner, vertical, p)?;
-    let offset = match object_zoom.and_then(|zoom| figcraft_engine::snap::snap_guide(&ds.doc, ds.page, owner, vertical, v, zoom)) {
-        Some(snapped) => snapped,
-        None if pixel => v.round(),
-        None => (v * 100.0).round() / 100.0,
-    };
+    let snapped = object_zoom.and_then(|zoom| figcraft_engine::snap::snap_guide(&ds.doc, ds.page, owner, vertical, v, zoom));
+    let offset = figcraft_engine::snap::place_guide_offset(v, snapped, pixel);
     if owner == ds.page { Some(Placed { owner, index, vertical, offset, line: None }) } else { place(&ds.doc, owner, index, vertical, offset) }
 }
 
 /// A guide dragged out of a ruler (`vertical`: the left one) and dropped at page point `p`: on the
 /// top-level frame under it, in the frame's coordinates and along its axis nearer the ruler's, or
 /// on the page.
-fn drop_target(app: &FigApp, p: Point, vertical: bool, pixel: bool, object_zoom: Option<f64>) -> Option<Placed> {
+fn drop_target(app: &FigApp, p: Point, vertical: bool, pixel: Option<f64>, object_zoom: Option<f64>) -> Option<Placed> {
     let ds = app.session.ds().ok()?;
     match guides::drop_owner(&ds.doc, ds.page, p) {
         f if f != ds.page => through(app, f, usize::MAX, guides::frame_axis(&ds.doc, f, vertical), p, pixel, object_zoom),
@@ -201,8 +199,11 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
             GuideDrag::New { vertical, .. } | GuideDrag::Move { vertical, .. } => vertical,
         };
         let p = app.to_page(pos);
-        let (pixel, object_zoom) =
-            app.session.ds().map(|d| (d.view.snap_pixel, (d.view.snap_objects && !suspend).then_some(d.view.zoom))).unwrap_or((true, None));
+        let (pixel, object_zoom) = app
+            .session
+            .ds()
+            .map(|d| (d.view.snap_pixel.then(|| d.view.grid_step()), (d.view.snap_objects && !suspend).then_some(d.view.zoom)))
+            .unwrap_or((Some(1.0), None));
         let at = match drag {
             GuideDrag::New { vertical, .. } => drop_target(app, p, vertical, pixel, object_zoom),
             // A click only selects the guide: object snapping starts once the pointer moves.
