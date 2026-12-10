@@ -298,6 +298,7 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
         if let NodeKind::Text(t) = &mut n.kind {
             t.map_text_styles(|s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())));
         }
+        n.motion.map_clip_styles(|s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())));
         for v in n.bound.values_mut() {
             if let Some(b) = vars.get(v) {
                 *v = b.clone();

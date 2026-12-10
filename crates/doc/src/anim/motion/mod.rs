@@ -14,7 +14,7 @@ pub mod eval;
 mod track;
 mod value;
 
-pub use clip::{Clip, ClipDirection, ClipKind, ClipMode, ClipRepeat};
+pub use clip::{Clip, ClipDirection, ClipKind, ClipMode, ClipRepeat, ClipStyle};
 pub use easing::{
     DEFAULT_ELASTICITY, ELASTICITY_RANGE, Ease, EaseFamily, SPRING_SETTLE_EPS, SPRING_SETTLE_K, SpringAlgorithm, cubic_bezier,
     spring_angular_frequency, spring_at, spring_damping_ratio, spring_overshoot, spring_settle_secs, spring_step, spring_stiffness_damping,
