@@ -523,20 +523,20 @@ impl Session {
 }
 
 /// `team.join {link, name?}`: join a team with an invitation. A device link (`&device=1`) adds this
-/// device to the member it was made for: it asks no name, and the member keeps theirs.
+/// device to the member it was made for: it asks no name, the member keeps theirs, and it takes the
+/// place of a membership this device had on that server.
 fn join(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "team.join";
     let link = req_string(CMD, p, "link").map_err(|_| bad(CMD, "`link` must be the invitation link you were given"))?;
     let Invitation { server, code, device } = parse_invitation(&link).map_err(|e| bad(CMD, e))?;
-    if let Some(t) = s.prefs.teams.iter().find(|t| same_server(&t.server, &server)) {
-        let why = if device {
-            format!("this device is in {} already, as {}: open the link on your other computer or in your browser", t.team, t.name)
-        } else {
-            format!("this computer is a member of the team on that server already, as {}: `team.leave` first to join again", t.name)
-        };
-        return Err(bad(CMD, why));
+    let had = s.prefs.teams.iter().find(|t| same_server(&t.server, &server));
+    if let Some(t) = had.filter(|_| !device) {
+        return Err(bad(
+            CMD,
+            format!("this computer is a member of the team on that server already, as {}: `team.leave` first to join again", t.name),
+        ));
     }
-    if s.prefs.teams.len() >= MAX_TEAMS {
+    if had.is_none() && s.prefs.teams.len() >= MAX_TEAMS {
         return Err(bad(CMD, format!("this computer is a member of {MAX_TEAMS} teams already: leave one first")));
     }
     // A device joins as the member it was made for: the server keeps their name.
@@ -561,7 +561,11 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
     result["device"] = json!(device);
     s.message =
         Some(if device { format!("This device is in {} now, as {}", record.team, record.name) } else { format!("You joined {}", record.team) });
-    s.prefs.teams.push(record);
+    // One membership per server: a device link's takes the place of the one this device had.
+    match s.prefs.teams.iter().position(|t| same_server(&t.server, &server)) {
+        Some(i) => s.prefs.teams[i] = record,
+        None => s.prefs.teams.push(record),
+    }
     s.teams_changed();
     s.live.teams.retain(|k, _| !same_server(k, &server));
     Ok(result)
@@ -886,7 +890,17 @@ fn link_device(s: &mut Session, p: &Value) -> Result<Value> {
         d => d,
     };
     let expires = days.map(|d| now() + d * 86_400);
-    let AdminReply::Invited(made) = s.team_answer(&t, Admin::LinkDevice { member: member.clone(), expires })? else {
+    let reply = match s.team_answer(&t, Admin::LinkDevice { member: member.clone(), expires }) {
+        // A server that keeps members but not their devices yet takes it for an operator's request.
+        Err(EngineError::Other(why)) if why.contains("needs the server key") => {
+            return Err(EngineError::Other(format!(
+                "{} can't link another device to a member yet (it is older than this app)",
+                server_host(&t.server)
+            )));
+        }
+        r => r?,
+    };
+    let AdminReply::Invited(made) = reply else {
         return Err(EngineError::Other("the server answered something else".into()));
     };
     if !valid_secret(&made.code) || !valid_id(&made.id) {
@@ -985,7 +999,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.join",
             "Join a team",
-            "{link (the invitation link: figcraft://team?server=…&invite=…, or the browser's …#team=…), name? (the name you go by in the team, 1 to 64 characters; default: your name in Preferences)} → the team as `team.list` gives it, with device: you are a member now, and this computer keeps your key with the preferences (never shown, in no result). One membership per server. A device link (…&device=1, from `team.linkDevice`) adds this device to the member it was made for: no name is asked, and they keep their name and access (device: true)",
+            "{link (the invitation link: figcraft://team?server=…&invite=…, or the browser's …#team=…), name? (the name you go by in the team, 1 to 64 characters; default: your name in Preferences)} → the team as `team.list` gives it, with device: you are a member now, and this computer keeps your key with the preferences (never shown, in no result). One membership per server. A device link (…&device=1, from `team.linkDevice`) adds this device to the member it was made for: no name is asked, they keep their name and access, and it takes the place of a membership this device had on that server (device: true)",
             false,
             join
         ),

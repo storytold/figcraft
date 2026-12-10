@@ -47,6 +47,9 @@ struct Script {
     /// A server that keeps team members but is older than projects (and linking devices): it can't
     /// read a request about them.
     older: bool,
+    /// A server that keeps members but not their devices: it takes a device link for an
+    /// operator's request.
+    no_devices: bool,
     offline: bool,
     /// Requests on member connections (the server and what was asked), and invitations redeemed.
     asked: Vec<(String, Option<Admin>)>,
@@ -178,6 +181,7 @@ impl Script {
                 }
                 AdminReply::Done
             }
+            Admin::LinkDevice { .. } if self.no_devices => AdminReply::Failed { reason: "that needs the server key".into() },
             // Someone else's device: admins only, as the server says it.
             Admin::LinkDevice { member: Some(id), .. } if !me.admin && id != me.id => admins_only(),
             Admin::LinkDevice { member, expires } => {
@@ -917,9 +921,19 @@ fn a_device_link_signs_another_device_in_as_the_same_member_with_no_name_asked()
     let named: Vec<&str> = listed["members"].as_array().unwrap().iter().filter_map(|m| m["name"].as_str()).collect();
     assert_eq!(named, ["Ada", "Grace"], "the team shows Ada once");
     no_secrets("team.join", &joined.to_string(), &[&other.prefs.teams[0].key]);
-    // Opened again on a device that is in the team already: refused, saying where to open it.
-    let e = err(&mut other, "team.join", json!({"link": device_link(SERVER, DEVICE_CODE)}));
-    assert!(e.contains("already") && e.contains("other computer"), "{e}");
+    // A computer in the team already (as Grace): the link's membership takes the place of the one
+    // it had, so the team still shows once there.
+    let mut shared = session_on(&script);
+    let grace = json!({"teams": [{"server": SERVER, "key": "OtherKeyOtherKeyOther2", "team": "Studio", "member": "m2", "name": "Grace"}]});
+    shared.prefs = serde_json::from_value(grace).unwrap();
+    ex(&mut s, "team.linkDevice", json!({"team": SERVER}));
+    ex(&mut shared, "team.join", json!({"link": device_link(SERVER, DEVICE_CODE)}));
+    let [t] = shared.prefs.teams.as_slice() else { panic!("{} memberships", shared.prefs.teams.len()) };
+    assert_eq!((t.member.as_str(), t.name.as_str()), ("m1", "Ada"));
+    assert_ne!(t.key, "OtherKeyOtherKeyOther2");
+    // A plain invitation there is still refused: one membership per server.
+    let e = err(&mut shared, "team.join", json!({"link": invite_link(SERVER, CODE), "name": "Bo"}));
+    assert!(e.contains("already") && e.contains("team.leave"), "{e}");
 }
 
 #[test]
@@ -952,6 +966,11 @@ fn device_links_for_others_are_for_admins_and_say_whose_and_for_how_long() {
     let e = err(&mut o, "team.linkDevice", json!({"team": SERVER}));
     assert!(e.contains("can't link another device"), "{e}");
     assert_eq!(ex(&mut o, "team.list", json!({}))["teams"][0]["problem"], Value::Null);
+    // One that reads it but keeps no devices: the same, not "the server key".
+    let (mut o, script) = member_of(false);
+    script.lock().unwrap().no_devices = true;
+    let e = err(&mut o, "team.linkDevice", json!({"team": SERVER}));
+    assert!(e.contains("can't link another device") && !e.contains("server key"), "{e}");
 }
 
 #[test]
