@@ -15,6 +15,7 @@ pub mod bridge;
 pub mod brief;
 pub mod cli;
 pub mod config;
+pub mod documents;
 pub mod http;
 pub mod mcp_http;
 pub mod neutral;

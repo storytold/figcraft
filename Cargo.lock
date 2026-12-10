@@ -2946,6 +2946,7 @@ version = "0.20.0"
 dependencies = [
  "base64 0.22.1",
  "figcraft-color",
+ "figcraft-doc",
  "figcraft-engine",
  "figcraft-mcp",
  "getrandom 0.4.3",
