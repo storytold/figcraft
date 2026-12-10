@@ -5,10 +5,17 @@
 //! link) joins with the key while the session hands out only the team link; admins invite, list and
 //! revoke invitations, change, rename and remove members; leaving drops the key; putting a file in
 //! the team uploads it as the member and syncs it as the team's; requests run in the background.
+//! A server that keeps projects lists each file with its project; members make, rename and fill
+//! projects, admins remove them (their files stay, in no project); a new file opens at once and goes
+//! in the team, in a project or in none; a file is renamed on the server; and a server older than
+//! projects is listed as before, by name.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, FileInfo, InviteInfo, MemberInfo, Membership, TeamFile, TeamInfo};
+use figcraft_collab::message::{
+    Access, Admin, AdminReply, ClientMsg, FileInfo, InviteInfo, MemberInfo, Membership, ProjectFile, ProjectInfo, TeamFile, TeamInfo,
+};
 use serde_json::{Value, json};
 
 use crate::live::{Event, HostOptions, LiveLink, NetRequest, Presence, PublishOptions, Published, Role, Secret, SessionInfo};
@@ -29,6 +36,12 @@ struct Script {
     /// Invitations with their codes.
     invites: Vec<InviteInfo>,
     files: Vec<TeamFile>,
+    /// The team's projects, and the project of each file that is in one.
+    projects: Vec<ProjectInfo>,
+    placed: BTreeMap<String, String>,
+    /// A server that keeps team members but is older than projects: it can't read a request about
+    /// them.
+    older: bool,
     offline: bool,
     /// Requests on member connections (the server and what was asked), and invitations redeemed.
     asked: Vec<(String, Option<Admin>)>,
@@ -60,8 +73,50 @@ impl Script {
 
     fn answer(&mut self, me: &MemberInfo, req: Admin) -> AdminReply {
         let admins_only = || AdminReply::Failed { reason: "team admins only".into() };
+        // The real server's words.
+        let editors_only = || AdminReply::Failed { reason: "that needs edit access to the team's files".into() };
+        let taken = |s: &Script, name: &str, id: &str| s.projects.iter().any(|p| p.id != id && p.name.eq_ignore_ascii_case(name));
         match req {
             Admin::Team => AdminReply::Team { web: WEB.into(), files: self.files.clone() },
+            Admin::TeamProjects => AdminReply::TeamProjects {
+                web: WEB.into(),
+                files: self.files.iter().map(|f| ProjectFile { team: f.clone(), project: self.placed.get(&f.file.id).cloned() }).collect(),
+                projects: self.projects.clone(),
+            },
+            Admin::CreateProject { .. } | Admin::RenameProject { .. } | Admin::MoveFile { .. } | Admin::Rename { .. }
+                if me.access != Access::Edit =>
+            {
+                editors_only()
+            }
+            Admin::CreateProject { name } | Admin::RenameProject { name, .. } if taken(self, &name, req_id(&req)) => {
+                AdminReply::Failed { reason: format!("the team already has a project named {name}: choose another name") }
+            }
+            Admin::CreateProject { name } => {
+                let made = ProjectInfo { id: format!("p{}", self.projects.len() + 1), name, created: 1_790_000_000 };
+                self.projects.push(made.clone());
+                AdminReply::Project(made)
+            }
+            Admin::RenameProject { id, name } => {
+                self.projects.iter_mut().filter(|p| p.id == id).for_each(|p| p.name.clone_from(&name));
+                AdminReply::Done
+            }
+            Admin::RemoveProject { .. } if !me.admin => AdminReply::Failed { reason: "only the team's admins may do that".into() },
+            Admin::RemoveProject { id } => {
+                self.projects.retain(|p| p.id != id);
+                self.placed.retain(|_, p| *p != id);
+                AdminReply::Done
+            }
+            Admin::MoveFile { file, project } => {
+                match project {
+                    Some(p) => self.placed.insert(file, p),
+                    None => self.placed.remove(&file),
+                };
+                AdminReply::Done
+            }
+            Admin::Rename { file, name } => {
+                self.files.iter_mut().filter(|f| f.file.id == file).for_each(|f| f.file.name.clone_from(&name));
+                AdminReply::Done
+            }
             Admin::Members => AdminReply::Members(self.members.iter().map(|(m, _)| m.clone()).collect()),
             Admin::Invite { .. } | Admin::Invites | Admin::RevokeInvite { .. } | Admin::SetMember { .. } if !me.admin => admins_only(),
             Admin::Invite { access, admin, label, max_uses, expires } => {
@@ -110,6 +165,11 @@ impl Script {
     }
 }
 
+/// The project a rename is of (none for a new one).
+fn req_id(req: &Admin) -> &str {
+    if let Admin::RenameProject { id, .. } = req { id } else { "" }
+}
+
 fn new_link(token: &str) -> figcraft_collab::message::NewLink {
     figcraft_collab::message::NewLink {
         link: figcraft_collab::message::LinkInfo {
@@ -147,6 +207,19 @@ impl LiveLink for Link {
             return Err("no answer from the server (timed out)".into());
         }
         let me = s.me(key).ok_or("the server refused: that key isn't a team member's (you may have been removed from the team)")?;
+        let about_projects = |r: &Admin| {
+            matches!(
+                r,
+                Admin::TeamProjects
+                    | Admin::CreateProject { .. }
+                    | Admin::RenameProject { .. }
+                    | Admin::RemoveProject { .. }
+                    | Admin::MoveFile { .. }
+            )
+        };
+        if s.older && req.as_ref().is_some_and(about_projects) {
+            return Err("the server refused: that message couldn't be read".into());
+        }
         let answer = req.map(|r| s.answer(&me, r));
         // Who you are now (a change to yourself shows at once).
         let me = s.me(key).unwrap_or(me);
@@ -306,19 +379,30 @@ fn junk_in_the_preferences_never_costs_the_rest() {
     assert_eq!((t.name.as_str(), t.web.as_str(), t.access), ("Ada", "", Access::View), "cleaned; the least access until the server says more");
 }
 
+fn project(id: &str, name: &str) -> ProjectInfo {
+    ProjectInfo { id: id.into(), name: name.into(), created: 1_790_000_000 }
+}
+
 #[test]
 fn a_teams_files_come_with_their_projects_and_team_links_and_an_unreachable_server_keeps_the_last_list() {
     let (mut s, script) = member_of(false);
-    script.lock().unwrap().files = vec![file("f1", "Hike · Trail map", 20, 2), file("f2", "Notes", 10, 0)];
+    let mut sc = script.lock().unwrap();
+    sc.files = vec![file("f1", "Trail map", 20, 2), file("f2", "Notes", 10, 0)];
+    sc.projects = vec![project("p1", "Hike"), project("p2", "Archive")];
+    sc.placed.insert("f1".into(), "p1".into());
+    drop(sc);
     let listed = ex(&mut s, "team.files", json!({"team": "wss://TEAM.example:443"}));
     assert_eq!((&listed["state"], &listed["name"], &listed["web"]), (&json!("listed"), &json!("Studio"), &json!(WEB)));
     let f = &listed["files"][0];
-    assert_eq!((&f["project"], &f["title"], &f["people"]), (&json!("Hike"), &json!("Trail map"), &json!(2)));
+    assert_eq!((&f["project"], &f["projectName"], &f["title"], &f["people"]), (&json!("p1"), &json!("Hike"), &json!("Trail map"), &json!(2)));
     assert_eq!(f["link"], json!(team_link(SERVER, "f1")));
     let web = f["webLink"].as_str().unwrap();
     assert!(web.starts_with(WEB) && web.contains("#join="), "{web}");
-    assert_eq!((&listed["files"][1]["project"], &listed["files"][1]["title"]), (&Value::Null, &json!("Notes")));
-    assert_eq!(script.lock().unwrap().asked.last(), Some(&(SERVER.to_string(), Some(Admin::Team))));
+    assert_eq!((&listed["files"][1]["project"], &listed["files"][1]["title"]), (&Value::Null, &json!("Notes")), "in no project");
+    // The projects by name, with how many files each has; an empty one too.
+    let projects: Vec<(Value, Value)> = listed["projects"].as_array().unwrap().iter().map(|p| (p["name"].clone(), p["files"].clone())).collect();
+    assert_eq!(projects, [(json!("Archive"), json!(0)), (json!("Hike"), json!(1))]);
+    assert_eq!(script.lock().unwrap().asked.last(), Some(&(SERVER.to_string(), Some(Admin::TeamProjects))));
     no_secrets("team.files", &listed.to_string(), &[]);
 
     script.lock().unwrap().offline = true;
@@ -521,13 +605,34 @@ fn team_requests_run_in_the_background_and_answer_later() {
     assert_eq!(s.start_background("team.files", json!({"team": SERVER})).unwrap(), None, "nothing waited for");
     assert!(s.waiting_for("team.files"));
     let (job, req) = script.lock().unwrap().out.pop().unwrap();
-    assert!(matches!(&req, NetRequest::Team { req: Some(Admin::Team), .. }));
+    assert!(matches!(&req, NetRequest::Team { req: Some(Admin::TeamProjects), .. }));
     let reply = Link(script.clone()).request(req);
     script.lock().unwrap().answers.push(Event::Net { job, reply: Box::new(reply) });
     s.live_poll();
     let (cmd, done) = s.take_background_done().unwrap();
     assert_eq!((cmd.as_str(), done.unwrap()["files"][0]["file"].clone()), ("team.files", json!("f1")));
     assert!(!s.waiting_for("team.files"));
+
+    // A server older than projects: the command asks again without them, then answers.
+    let (mut s, script) = member_of(false);
+    let mut sc = script.lock().unwrap();
+    (sc.background, sc.older) = (true, true);
+    sc.files = vec![file("f1", "Hike · Trail map", 20, 0)];
+    drop(sc);
+    assert_eq!(s.start_background("team.files", json!({"team": SERVER})).unwrap(), None);
+    let mut done = None;
+    for _ in 0..3 {
+        let Some((job, req)) = script.lock().unwrap().out.pop() else { break };
+        let reply = Link(script.clone()).request(req);
+        script.lock().unwrap().answers.push(Event::Net { job, reply: Box::new(reply) });
+        s.live_poll();
+        done = done.or_else(|| s.take_background_done());
+    }
+    let (_, done) = done.expect("answered");
+    let done = done.unwrap();
+    assert_eq!((&done["state"], &done["projects"], &done["files"][0]["projectName"]), (&json!("listed"), &Value::Null, &json!("Hike")));
+    let asked: Vec<bool> = script.lock().unwrap().asked.iter().map(|(_, r)| matches!(r, Some(Admin::TeamProjects))).collect();
+    assert_eq!(asked, [true, false], "with projects first, then as before them");
 }
 
 #[test]
@@ -572,4 +677,152 @@ fn invitation_links_read_back_in_both_forms_and_anything_else_is_refused() {
     assert!(team_link_parts(&team_link(SERVER, "f1")).is_some_and(|(s, _)| crate::online::same_server(&s, SERVER)));
     assert_eq!(team_link_parts(&format!("figcraft://join?server={SERVER}&file=f1&token={KEY}")), None);
     assert_eq!(team_link_parts(&app), None);
+}
+
+/// A member of the team on [`SERVER`] (`admin`: one of its admins) whose server keeps the projects
+/// Hike (with Trail map in it) and Archive (empty), with Notes in no project; listed once.
+fn with_projects(admin: bool) -> (Session, Arc<Mutex<Script>>) {
+    let (mut s, script) = member_of(admin);
+    let mut sc = script.lock().unwrap();
+    sc.files = vec![file("f1", "Trail map", 20, 0), file("f2", "Notes", 10, 0)];
+    sc.projects = vec![project("p1", "Hike"), project("p2", "Archive")];
+    sc.placed.insert("f1".into(), "p1".into());
+    drop(sc);
+    ex(&mut s, "team.files", json!({"team": SERVER}));
+    (s, script)
+}
+
+/// The project of `file` as `team.files` says it now (the server is asked again).
+fn project_now(s: &mut Session, file: &str) -> Value {
+    let listed = ex(s, "team.files", json!({"team": SERVER}));
+    listed["files"].as_array().unwrap().iter().find(|f| f["file"] == file).map(|f| f["projectName"].clone()).unwrap()
+}
+
+#[test]
+fn members_make_rename_and_fill_projects_and_admins_remove_them_leaving_their_files_in_no_project() {
+    let (mut s, script) = with_projects(true);
+    let listed = ex(&mut s, "team.projects", json!({"team": SERVER}));
+    let names: Vec<&str> = listed["projects"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names, ["Archive", "Hike"], "by name");
+    assert_eq!(listed["noProject"], 1);
+
+    // A new project: kept here at once, in name order.
+    let made = ex(&mut s, "team.createProject", json!({"team": SERVER, "name": "  Brand  "}));
+    assert_eq!((&made["name"], &made["files"]), (&json!("Brand"), &json!(0)), "trimmed, empty");
+    let kept: Vec<String> = s.team_now(SERVER).and_then(|n| n.projects.clone()).unwrap().into_iter().map(|p| p.name).collect();
+    assert_eq!(kept, ["Archive", "Brand", "Hike"]);
+    let e = err(&mut s, "team.createProject", json!({"team": SERVER, "name": "hike"}));
+    assert!(e.contains("already"), "names are unique ignoring case: {e}");
+    assert!(err(&mut s, "team.createProject", json!({"team": SERVER, "name": " \u{7} "})).contains("`name`"));
+
+    // A file moved into it, then out again.
+    let id = made["id"].as_str().unwrap().to_string();
+    let moved = ex(&mut s, "team.moveFile", json!({"team": SERVER, "file": "f2", "project": id}));
+    assert_eq!(moved["projectName"], "Brand");
+    assert_eq!(project_now(&mut s, "f2"), json!("Brand"), "on the server too");
+    ex(&mut s, "team.moveFile", json!({"team": SERVER, "file": "f2", "project": null}));
+    assert_eq!(project_now(&mut s, "f2"), Value::Null);
+    let e = err(&mut s, "team.moveFile", json!({"team": SERVER, "file": "f2"}));
+    assert!(e.contains("`project`"), "where it goes must be said, null for none: {e}");
+    let e = err(&mut s, "team.moveFile", json!({"team": SERVER, "file": "f2", "project": "nope"}));
+    assert!(e.contains("team.projects"), "{e}");
+
+    // Renamed; then the project with a file in it removed: the file stays, in no project.
+    ex(&mut s, "team.renameProject", json!({"team": SERVER, "id": "p1", "name": "Hiking"}));
+    assert_eq!(project_now(&mut s, "f1"), json!("Hiking"));
+    let removed = ex(&mut s, "team.removeProject", json!({"team": SERVER, "id": "p1"}));
+    assert_eq!(removed["files"], 1);
+    let listed = ex(&mut s, "team.files", json!({"team": SERVER}));
+    assert!(listed["files"].as_array().unwrap().iter().any(|f| f["file"] == "f1" && f["project"].is_null()), "{listed}");
+    assert!(!script.lock().unwrap().projects.iter().any(|p| p.id == "p1"));
+
+    // A member who isn't an admin removes no project; one who only views makes none.
+    let (mut m, script) = with_projects(false);
+    assert!(err(&mut m, "team.removeProject", json!({"team": SERVER, "id": "p2"})).contains("admins"));
+    assert!(m.team_now(SERVER).and_then(|n| n.project("p2")).is_some(), "still listed here");
+    script.lock().unwrap().members[0].0.access = Access::View;
+    assert!(err(&mut m, "team.createProject", json!({"team": SERVER, "name": "Mine"})).contains("edit access"));
+}
+
+#[test]
+fn a_new_file_opens_at_once_and_goes_in_the_team_in_its_project_or_in_none() {
+    let (mut s, script) = with_projects(false);
+    let docs = s.docs.len();
+    let made = ex(&mut s, "team.new", json!({"team": SERVER}));
+    assert_eq!(s.docs.len(), docs + 1, "a new tab");
+    assert_eq!(made["document"], json!(s.active), "in front");
+    assert_eq!((&made["name"], &made["status"], &made["project"]), (&json!("Untitled"), &json!("connecting"), &Value::Null));
+    let opts = script.lock().unwrap().published.last().cloned().unwrap();
+    assert_eq!((opts.name.as_str(), opts.member.as_ref().map(|k| k.0.as_str()), opts.project.as_deref()), ("Untitled", Some(KEY), None));
+    assert_eq!(s.live().member.as_ref().map(|m| m.server.as_str()), Some(SERVER), "this tab syncs as the team's file");
+
+    // A board, in a project.
+    let made = ex(&mut s, "team.new", json!({"team": SERVER, "board": true, "project": "p1"}));
+    assert_eq!((&made["name"], &made["projectName"]), (&json!("Untitled board"), &json!("Hike")));
+    assert_eq!(s.doc().unwrap().kind, figcraft_doc::FileKind::Board);
+    assert_eq!(script.lock().unwrap().published.last().and_then(|o| o.project.clone()), Some("p1".into()));
+    let published = Published {
+        server: SERVER.into(),
+        file: "n1".into(),
+        name: "Untitled board".into(),
+        edit: team_link(SERVER, "n1"),
+        view: String::new(),
+        owner: None,
+        expires: None,
+    };
+    script.lock().unwrap().events.push(Event::Published(published));
+    s.live_poll();
+    assert!(s.live().member.as_ref().is_some_and(|m| m.is(SERVER, "n1")), "its team file, once it is there");
+
+    // A project the team doesn't have, or a member who only views: nothing made, nothing left open.
+    let (docs, sent) = (s.docs.len(), script.lock().unwrap().published.len());
+    assert!(err(&mut s, "team.new", json!({"team": SERVER, "project": "gone"})).contains("team.projects"));
+    s.prefs.teams[0].access = Access::View;
+    assert!(err(&mut s, "team.new", json!({"team": SERVER, "board": true})).contains("edit access"));
+    assert_eq!((s.docs.len(), script.lock().unwrap().published.len()), (docs, sent));
+}
+
+#[test]
+fn renaming_a_team_file_renames_it_on_the_server_and_in_the_list() {
+    let (mut s, script) = with_projects(false);
+    let renamed = ex(&mut s, "team.renameFile", json!({"team": SERVER, "file": "f2", "name": " Meeting notes "}));
+    assert_eq!(renamed["name"], "Meeting notes");
+    let asked = script.lock().unwrap().asked.last().cloned();
+    assert!(matches!(&asked, Some((_, Some(Admin::Rename { file, name }))) if file == "f2" && name == "Meeting notes"), "{asked:?}");
+    let listed = s.team_now(SERVER).and_then(|n| n.files.clone()).unwrap();
+    assert!(listed.iter().any(|f| f.file == "f2" && f.name == "Meeting notes"), "the list follows");
+    assert!(err(&mut s, "team.renameFile", json!({"team": SERVER, "file": "f2", "name": "  "})).contains("`name`"));
+    assert!(err(&mut s, "team.renameFile", json!({"team": SERVER, "file": "../f2", "name": "x"})).contains("`file`"));
+}
+
+#[test]
+fn a_server_older_than_projects_lists_files_by_name_and_new_files_still_go_in() {
+    let (mut s, script) = member_of(false);
+    let mut sc = script.lock().unwrap();
+    sc.older = true;
+    sc.files = vec![file("f1", "Hike · Trail map", 20, 2), file("f2", "Notes", 10, 0)];
+    drop(sc);
+    let listed = ex(&mut s, "team.files", json!({"team": SERVER}));
+    assert_eq!((&listed["state"], &listed["reason"], &listed["projects"]), (&json!("listed"), &Value::Null, &Value::Null));
+    let f = &listed["files"][0];
+    assert_eq!(
+        (&f["project"], &f["projectName"], &f["title"]),
+        (&Value::Null, &json!("Hike"), &json!("Trail map")),
+        "by the name's part before \" · \""
+    );
+    // Asked again: as before projects at once.
+    let before = script.lock().unwrap().asked.len();
+    ex(&mut s, "team.files", json!({"team": SERVER}));
+    assert!(matches!(&script.lock().unwrap().asked[before..], [(_, Some(Admin::Team))]));
+
+    let e = err(&mut s, "team.projects", json!({"team": SERVER}));
+    assert!(e.contains("keeps no projects"), "{e}");
+    let e = err(&mut s, "team.createProject", json!({"team": SERVER, "name": "Hike"}));
+    assert!(e.contains("keeps no projects"), "{e}");
+    assert_eq!(ex(&mut s, "team.list", json!({}))["teams"][0]["problem"], Value::Null, "the team itself is fine");
+    let e = err(&mut s, "team.new", json!({"team": SERVER, "project": "p1"}));
+    assert!(e.contains("keeps no projects"), "{e}");
+    // New files still go in the team, in no project.
+    ex(&mut s, "team.new", json!({"team": SERVER, "board": true}));
+    assert_eq!(script.lock().unwrap().published.last().map(|o| o.project.clone()), Some(None));
 }

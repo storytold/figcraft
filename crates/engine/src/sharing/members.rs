@@ -12,13 +12,22 @@
 //! a server you are a member of does the same. A file put in the team (`team.publish`) is uploaded
 //! on a member connection, then its tab syncs through the server as a file of the team.
 //!
+//! A server that keeps projects groups the team's files in them ([`projects`]): `team.files` lists
+//! each file with its project, `team.new` makes a new design file or board in the team (in a project,
+//! or in none) and opens it at once, and the team's members make, rename, remove and fill projects.
+//! A server older than projects lists the files without; then a file's project is the part of its
+//! name before " · " ([`project_of`]), as before.
+//!
 //! What the servers said last is kept for this run only ([`TeamNow`]); the `team` parameter of
 //! every command is the team's server address, as `team.list` gives it. Requests go through the
 //! live link like every server request ([`Session::net`]), so the window sends them in the
 //! background.
 
+use std::collections::BTreeMap;
+
 use figcraft_collab::message::{
-    Access, Admin, AdminReply, InviteInfo, MAX_INVITES, MAX_MEMBERS, MemberInfo, Membership as ServerMembership, TeamInfo,
+    Access, Admin, AdminReply, InviteInfo, MAX_INVITES, MAX_MEMBERS, MAX_PROJECTS, MemberInfo, Membership as ServerMembership, ProjectFile,
+    ProjectInfo, TeamInfo,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -40,6 +49,10 @@ pub const MAX_MEMBER_NAME: usize = 64;
 pub const MAX_LABEL: usize = 100;
 /// The longest an invitation may work for (days).
 pub const MAX_INVITE_DAYS: u64 = 365;
+/// The longest name a project of a team has (characters).
+pub const MAX_PROJECT_NAME: usize = 64;
+
+mod projects;
 
 /// A team this computer is a member of, as kept with the preferences.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -164,6 +177,15 @@ pub fn read_value(v: &Value) -> Vec<JoinedTeam> {
 pub struct TeamNow {
     /// The team's files with your access, most recently changed first (`None`: not asked yet).
     pub files: Option<Vec<TeamFile>>,
+    /// The team's projects by name, when its server keeps them (`None`: not asked yet, or its
+    /// server is older than projects: [`no_projects`](Self::no_projects)).
+    pub projects: Option<Vec<ProjectInfo>>,
+    /// The project each of [`files`](Self::files) is in (file id → project id); a file that isn't
+    /// here is in no project.
+    pub placed: BTreeMap<String, String>,
+    /// The team's server keeps no projects (it is older than them): its files are listed without,
+    /// and a file's project is the part of its name before " · " ([`project_of`]).
+    pub no_projects: bool,
     /// Its members, admins first (`None`: not asked yet).
     pub members: Option<Vec<MemberInfo>>,
     /// The invitations that still work, without their codes (`None`: not asked yet; admins only).
@@ -177,6 +199,50 @@ pub struct TeamNow {
 
 /// How a server that keeps team members refuses a key that isn't a member's.
 pub const NOT_MEMBER: &str = "isn't a team member's";
+
+/// How the app (and a server that knows the requests but not the projects) says a team's server
+/// keeps no projects.
+pub const NO_PROJECTS: &str = "keeps no projects";
+
+impl TeamNow {
+    /// The project file `file` is in, on a server that keeps projects.
+    pub fn file_project(&self, file: &str) -> Option<&ProjectInfo> {
+        let id = self.placed.get(file)?;
+        self.projects.as_ref()?.iter().find(|p| &p.id == id)
+    }
+
+    /// The project with id `id`, on a server that keeps projects.
+    pub fn project(&self, id: &str) -> Option<&ProjectInfo> {
+        self.projects.as_ref()?.iter().find(|p| p.id == id)
+    }
+
+    /// The files in no project, on a server that keeps projects (on one that doesn't: the files
+    /// whose names say none).
+    pub fn loose(&self) -> impl Iterator<Item = &TeamFile> {
+        let kept = self.projects.is_some();
+        self.files.iter().flatten().filter(move |f| if kept { self.file_project(&f.file).is_none() } else { project_of(&f.name).0.is_none() })
+    }
+
+    /// The projects in name order, ignoring case, as the server keeps them.
+    fn sort_projects(&mut self) {
+        if let Some(list) = self.projects.as_mut() {
+            list.sort_by_cached_key(|p| (p.name.to_lowercase(), p.id.clone()));
+        }
+    }
+}
+
+/// A request about a team's projects (a server older than them can't read it).
+fn about_projects(req: &Admin) -> bool {
+    matches!(
+        req,
+        Admin::TeamProjects
+            | Admin::CreateProject { .. }
+            | Admin::RenameProject { .. }
+            | Admin::RemoveProject { .. }
+            | Admin::MoveFile { .. }
+            | Admin::PublishInto { .. }
+    )
+}
 
 /// Whether a server ended a member's connection with `reason` because they are no longer in the
 /// team (removed, or a key it doesn't know).
@@ -207,6 +273,26 @@ fn clean_members(members: Vec<MemberInfo>) -> Vec<MemberInfo> {
             m.name = clean_text(&m.name, MAX_MEMBER_NAME);
             m
         })
+        .collect()
+}
+
+/// A project's name as kept: no control characters, trimmed, at most [`MAX_PROJECT_NAME`]
+/// characters.
+fn project_name(name: &str) -> String {
+    clean_text(name, MAX_PROJECT_NAME)
+}
+
+/// The projects in a server's answer, made safe to show (anything may arrive).
+fn clean_projects(projects: Vec<ProjectInfo>) -> Vec<ProjectInfo> {
+    projects
+        .into_iter()
+        .filter(|p| valid_id(&p.id))
+        .take(MAX_PROJECTS)
+        .map(|mut p| {
+            p.name = project_name(&p.name);
+            p
+        })
+        .filter(|p| !p.name.is_empty())
         .collect()
 }
 
@@ -296,6 +382,7 @@ impl Session {
     /// reached or refused it (the outer error: why it couldn't be sent from here). Who the member
     /// is there is taken over into the record.
     fn team_request(&mut self, t: &JoinedTeam, req: Admin) -> Result<std::result::Result<AdminReply, String>> {
+        let projects = about_projects(&req);
         let ask = NetRequest::Team { server: t.server.clone(), key: Secret(t.key.clone()), req: Some(req) };
         let (reply, _) = self.net(ask)?;
         let answer = match reply {
@@ -306,6 +393,11 @@ impl Session {
                 let now = self.team_now_mut(&t.server);
                 (now.problem, now.removed) = (None, false);
                 answer
+            }
+            // The connection opened, then the server couldn't read the request: one about
+            // projects from a server that keeps members but is older than projects.
+            NetReply::Team(Err(why)) if projects && why.contains("couldn't be read") => {
+                return Ok(Err(self.no_projects(&t.server, None)));
             }
             NetReply::Team(Err(why)) => {
                 let why = if why.contains("couldn't be read") {
@@ -321,10 +413,20 @@ impl Session {
             _ => return Ok(Err("the server answered something else".into())),
         };
         Ok(match answer {
+            Some(AdminReply::Failed { reason }) if projects && reason.contains(NO_PROJECTS) => Err(self.no_projects(&t.server, Some(reason))),
             Some(AdminReply::Failed { reason }) => Err(reason),
             Some(r) => Ok(r),
             None => Err("the server didn't answer".into()),
         })
+    }
+
+    /// The team on `server` keeps no projects (its server said so with `why`, or couldn't read the
+    /// request): its files are listed without from now on. Why, as the app says it.
+    fn no_projects(&mut self, server: &str, why: Option<String>) -> String {
+        let now = self.team_now_mut(server);
+        (now.no_projects, now.projects) = (true, None);
+        now.placed.clear();
+        why.unwrap_or_else(|| format!("{} {NO_PROJECTS} (it is older than this app)", server_host(server)))
     }
 
     /// [`team_request`](Self::team_request), whatever kept it from an answer an error.
@@ -397,16 +499,28 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"teams": teams, "max": MAX_TEAMS}))
 }
 
-/// The team's files as `team.files` gives them.
-fn files_json(t: &JoinedTeam, files: &[TeamFile]) -> Vec<Value> {
-    files
+/// The team's files as `team.files` gives them: each with its project (on a server older than
+/// projects, the part of its name before " · ").
+fn files_json(t: &JoinedTeam, now: &TeamNow) -> Vec<Value> {
+    now.files
         .iter()
+        .flatten()
         .map(|f| {
-            let (project, title) = project_of(&f.name);
+            let (project, project_name, title) = match &now.projects {
+                Some(_) => {
+                    let p = now.file_project(&f.file);
+                    (p.map(|p| p.id.as_str()), p.map(|p| p.name.as_str()), f.name.as_str())
+                }
+                None => {
+                    let (project, title) = project_of(&f.name);
+                    (None, project, title)
+                }
+            };
             json!({
                 "file": f.file,
                 "name": f.name,
                 "project": project,
+                "projectName": project_name,
                 "title": title,
                 "updated": f.updated,
                 "people": f.people,
@@ -418,19 +532,59 @@ fn files_json(t: &JoinedTeam, files: &[TeamFile]) -> Vec<Value> {
         .collect()
 }
 
+/// The team's projects as `team.files` and `team.projects` give them, with how many files each
+/// has (`None`: the server keeps none).
+fn projects_json(now: &TeamNow) -> Option<Vec<Value>> {
+    let projects = now.projects.as_ref()?;
+    let count = |id: &str| now.placed.values().filter(|p| p.as_str() == id).count();
+    Some(projects.iter().map(|p| json!({"id": p.id, "name": p.name, "created": p.created, "files": count(&p.id)})).collect())
+}
+
+impl Session {
+    /// The server listed the team's files with their projects: keep them.
+    fn take_projects(&mut self, server: &str, files: Vec<ProjectFile>, projects: Vec<ProjectInfo>) {
+        let projects = clean_projects(projects);
+        let mut placed = BTreeMap::new();
+        let mut list = Vec::with_capacity(files.len());
+        for f in files {
+            if let Some(p) = f.project.filter(|p| projects.iter().any(|q| &q.id == p)) {
+                placed.insert(f.team.file.id.clone(), p);
+            }
+            list.push(f.team);
+        }
+        let list = clean_files(list);
+        placed.retain(|file, _| list.iter().any(|f| &f.file == file));
+        let now = self.team_now_mut(server);
+        (now.files, now.projects, now.placed, now.no_projects) = (Some(list), Some(projects), placed, false);
+        now.sort_projects();
+    }
+
+    /// Ask team `t` for its files: with their projects, or, from a server older than projects,
+    /// without. Why it couldn't, if it couldn't (what was heard last stays).
+    fn ask_files(&mut self, t: &JoinedTeam) -> Result<std::result::Result<(), String>> {
+        let with_projects = !self.team_now(&t.server).is_some_and(|n| n.no_projects);
+        match self.team_request(t, if with_projects { Admin::TeamProjects } else { Admin::Team })? {
+            Ok(AdminReply::TeamProjects { files, projects, .. }) => self.take_projects(&t.server, files, projects),
+            Ok(AdminReply::Team { files, .. }) => {
+                let now = self.team_now_mut(&t.server);
+                (now.files, now.projects) = (Some(clean_files(files)), None);
+                now.placed.clear();
+            }
+            Ok(_) => return Ok(Err("the server answered something else".into())),
+            // Older than projects (it is marked so now): as before them.
+            Err(_) if with_projects && self.team_now(&t.server).is_some_and(|n| n.no_projects) => return self.ask_files(t),
+            Err(why) => return Ok(Err(why)),
+        }
+        Ok(Ok(()))
+    }
+}
+
 fn files(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "team.files";
     let t = s.team_param(CMD, p)?;
-    let state = match s.team_request(&t, Admin::Team)? {
-        Ok(AdminReply::Team { files, .. }) => {
-            s.team_now_mut(&t.server).files = Some(clean_files(files));
-            "listed"
-        }
+    let state = match s.ask_files(&t)? {
+        Ok(()) => "listed",
         // The server couldn't be reached, or refused: what was heard last stays, with why.
-        Ok(_) => {
-            s.team_now_mut(&t.server).problem = Some("the server answered something else".into());
-            "offline"
-        }
         Err(why) => {
             s.team_now_mut(&t.server).problem = Some(why);
             "offline"
@@ -447,7 +601,8 @@ fn files(s: &mut Session, p: &Value) -> Result<Value> {
         "state": state,
         "reason": now.problem,
         "removed": now.removed,
-        "files": files_json(&t, now.files.as_deref().unwrap_or_default()),
+        "files": files_json(&t, &now),
+        "projects": projects_json(&now),
     }))
 }
 
@@ -472,12 +627,19 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(brief(id, "connecting", None, false))
 }
 
+/// The member may put files in team `t` (they edit, or are one of its admins).
+fn may_add(cmd: &str, t: &JoinedTeam) -> Result<()> {
+    if t.access != Access::Edit && !t.admin {
+        return Err(bad(cmd, format!("you may only {} in {}: putting files in it needs edit access", t.access.id(), t.team)));
+    }
+    Ok(())
+}
+
 fn publish(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "team.publish";
     let t = s.team_param(CMD, p)?;
-    if t.access != Access::Edit && !t.admin {
-        return Err(bad(CMD, format!("you may only {} in {}: putting files in it needs edit access", t.access.id(), t.team)));
-    }
+    may_add(CMD, &t)?;
+    let project = projects::project_param(s, CMD, &t, p)?;
     let name = string(p, "name").map(|n| clean_text(&n, 256)).filter(|n| !n.is_empty());
     match get(p, "board").map(|b| b.as_bool().ok_or_else(|| bad(CMD, "`board` must be true (a new board) or false (a new design file)"))) {
         None => {}
@@ -486,7 +648,7 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute(new, &json!({"name": name.clone().unwrap_or_else(|| "Untitled".into())}))?;
         }
     }
-    let id = start_member_publish(s, CMD, &t.server, &t.key, name, None)?;
+    let id = start_member_publish(s, CMD, &t.server, &t.key, name, project)?;
     Ok(s.live.get(id).map_or(Value::Null, |l| s.summary(l)))
 }
 
@@ -692,7 +854,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.files",
             "Team files",
-            "{team} → {team, name, access, admin, web, state: listed | offline (the server couldn't be reached or refused: `reason` says why, and the files are those listed last), reason, removed (the server said your key isn't a member's), files: [{file (its id), name, project (the part of its name before \" · \", or null), title, updated (seconds since 1970), people (in it now), access (yours), link (figcraft://join?…&team=1: no secret in it; whoever is a member opens it with their own key), webLink (the same in the browser, or null)}]}: the team's files, most recently changed first",
+            "{team} → {team, name, access, admin, web, state: listed | offline (the server couldn't be reached or refused: `reason` says why, and the files are those listed last), reason, removed (the server said your key isn't a member's), files: [{file (its id), name, project (the id of its project, or null: in no project), projectName (its project's name; on a server older than projects, the part of its name before \" · \"; null: in no project), title (the name to show: on a server older than projects, the part after \" · \"), updated (seconds since 1970), people (in it now), access (yours), link (figcraft://join?…&team=1: no secret in it; whoever is a member opens it with their own key), webLink (the same in the browser, or null)}], projects: [{id, name, created, files}] by name (null: the server keeps no projects: it is older than them)}: the team's files, most recently changed first",
             false,
             files
         ),
@@ -706,7 +868,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.publish",
             "Put file in team",
-            "{team, name? (its name in the team, \"Project · Title\" to put it in a project; default: the file's name), board? (true: a new empty board, false: a new empty design file, made first and named `name`; omitted: the open file)} → the session as `collab.peers` gives it, status \"connecting\": the file is uploaded as a file of the team (on its list for every member at once) and this tab syncs through the server. Needs edit access in the team",
+            "{team, name? (its name in the team; default: the file's name), board? (true: a new empty board, false: a new empty design file, made first and named `name`; omitted: the open file), project? (the id of the team's project it goes in, from `team.projects`; omitted or null: in no project)} → the session as `collab.peers` gives it, status \"connecting\": the file is uploaded as a file of the team (on its list for every member at once) and this tab syncs through the server. Needs edit access in the team (`team.new` makes a new file and opens it in one step)",
             false,
             publish
         ),
@@ -767,4 +929,7 @@ pub fn specs() -> Vec<CommandSpec> {
             leave
         ),
     ]
+    .into_iter()
+    .chain(projects::specs())
+    .collect()
 }
