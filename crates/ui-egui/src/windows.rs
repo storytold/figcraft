@@ -974,7 +974,7 @@ pub(crate) fn as_window<R>(app: &mut FigApp, id: u64, f: impl FnOnce(&mut FigApp
 }
 
 /// One frame of window `id`, with its state swapped in.
-fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
+pub(crate) fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let files_before = app.session.docs.len();
     let prefs = app.session.prefs.clone();
@@ -1002,4 +1002,5 @@ fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
         repaint_others(app, &ctx);
     }
     leave(app, e, Some(&ctx));
+    app.wake_for_widget_timers(&ctx);
 }

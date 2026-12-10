@@ -466,12 +466,17 @@ impl FigApp {
         }
         // Files that arrived without a command (joined, recovered) take the kept View toggles too.
         self.session.apply_view_prefs();
+        // Widget timers fire here whichever window shows their file, even while it is hidden.
+        self.widget_timers_tick(ctx);
         let now = self.clock.now();
         self.autosave_tick(ctx, now);
         self.auto_save_tick(ctx, now);
         updates_ui::tick(self, ctx);
         crate::plugins_ui::check_updates(self, ctx);
         crate::assets_panel::refresh_libraries(self, ctx);
+        // The timer music follows a pause, stop or 0:00 that arrived while the window is hidden;
+        // it asks to be woken when the soonest timer runs out.
+        crate::timer_music::sync(self, ctx);
         self.logic_ticked = true;
     }
 }

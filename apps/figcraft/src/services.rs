@@ -49,6 +49,8 @@ pub struct Desktop {
     team_keys: Option<Box<dyn KeyStore>>,
     /// What reading the team keys at start has to tell the person ([`Desktop::take_team_notice`]).
     team_notice: Option<String>,
+    /// The board timer's music ([`Services::loop_play`]).
+    sound: crate::sound::Sound,
 }
 
 /// The settings folder's name in the platform folder, as it always was (the suite keeps existing
@@ -179,6 +181,7 @@ impl Desktop {
             teams_away: opened.away,
             team_keys: Some(Box::new(keys)),
             team_notice: opened.notice,
+            sound: Default::default(),
         }
     }
 
@@ -1041,6 +1044,28 @@ impl Services for Desktop {
     }
     fn system_language(&self) -> Option<String> {
         self.language.clone()
+    }
+    fn sound(&self) -> bool {
+        true
+    }
+    fn loop_play(&mut self, pcm: Arc<[f32]>, rate: u32, volume: f32) -> bool {
+        // An output that fails later wakes the window, so the music settings can say so.
+        let ctx = self.egui_ctx.clone();
+        let wake: crate::sound::Wake = Arc::new(move || {
+            if let Some(ctx) = &ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.sound.play(pcm, rate, volume, wake)
+    }
+    fn loop_volume(&mut self, volume: f32) {
+        self.sound.set_volume(volume);
+    }
+    fn loop_failed(&mut self) -> bool {
+        self.sound.failed()
+    }
+    fn loop_stop(&mut self) {
+        self.sound.stop();
     }
 }
 

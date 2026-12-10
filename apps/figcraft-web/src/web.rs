@@ -11,6 +11,8 @@ const LOADING_ID: &str = "figcraft_loading";
 const STOPPED_ID: &str = "figcraft_stopped";
 /// The local storage key your name is kept under ([`crate::kept`]).
 const NAME_KEY: &str = "figcraft.userName";
+/// The local storage key the board timer's music settings are kept under ([`crate::kept`]).
+const MUSIC_KEY: &str = "figcraft.timerMusic";
 /// The local storage key your own keyboard shortcuts are kept under ([`crate::kept`]): a shortcuts
 /// file, as Save… in the Keyboard shortcuts panel writes it.
 const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
@@ -107,6 +109,7 @@ pub fn start() {
                         session.prefs.publish_server = server;
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
+                    crate::kept::restore_timer_music(&mut session, local_storage().and_then(|s| s.get_item(MUSIC_KEY).ok().flatten()));
                     // Before the app is made, so the menus and the canvas start with your keys.
                     let shortcuts_left_out =
                         crate::kept::restore_shortcuts(&mut session, local_storage().and_then(|s| s.get_item(SHORTCUTS_KEY).ok().flatten()));
@@ -125,9 +128,20 @@ pub fn start() {
                     }
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
                     let teams = crate::kept::KeptTeams::new(&session.prefs);
-                    let services =
-                        WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone(), shortcuts, teams, prefs_not_saved: None };
-                    let mut fig = FigApp::new(session, Box::new(services));
+                    let music = crate::kept::KeptTimerMusic::new(&session.prefs);
+                    let mut fig = FigApp::new(
+                        session,
+                        Box::new(WebServices {
+                            reduce_motion,
+                            ctx: cc.egui_ctx.clone(),
+                            host: app_bridge.clone(),
+                            shortcuts,
+                            teams,
+                            prefs_not_saved: None,
+                            music,
+                            sound: crate::sound::WebSound::new(),
+                        }),
+                    );
                     fig.note_recovered(recovered);
                     fig.note_shortcuts_left_out(&shortcuts_left_out);
                     // A workspace opens on its files: Home ▸ Online lists the team's.
@@ -395,6 +409,10 @@ struct WebServices {
     teams: crate::kept::KeptTeams,
     /// Why the last save couldn't keep the teams ([`Services::prefs_not_saved`]).
     prefs_not_saved: Option<String>,
+    /// The timer music the storage holds as far as this page knows: only a change here is written.
+    music: crate::kept::KeptTimerMusic,
+    /// The board timer's music ([`crate::sound`]).
+    sound: crate::sound::WebSound,
 }
 
 impl Services for WebServices {
@@ -477,8 +495,8 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name, your own shortcuts and your teams are kept ([`crate::kept`]): the rest
-    /// starts afresh with each page.
+    /// Only your name, your timer music, your own shortcuts and your teams are kept
+    /// ([`crate::kept`]): the rest starts afresh with each page.
     /// The teams go into what the storage holds now, team by team ([`crate::kept::KeptTeams`]).
     /// When they can't be kept, the window says so: they work until the page is closed or
     /// reloaded, and the next save tries again.
@@ -511,7 +529,14 @@ impl Services for WebServices {
                 }
             }
         }
-        // Only when they changed in this page: another tab may have kept newer ones.
+        // The music and the shortcuts only when they changed in this page: another tab may have
+        // kept newer ones.
+        if let Some(music) = self.music.changed(prefs) {
+            match storage.set_item(MUSIC_KEY, &music) {
+                Ok(()) => self.music.written(music),
+                Err(e) => log::warn!("couldn't keep the timer music: {e:?}"),
+            }
+        }
         let Some(now) = self.shortcuts.changed(prefs) else { return };
         let kept = match &now {
             Some(file) => storage.set_item(SHORTCUTS_KEY, file),
@@ -524,6 +549,19 @@ impl Services for WebServices {
     }
     fn prefs_not_saved(&mut self) -> Option<String> {
         self.prefs_not_saved.take()
+    }
+    /// Web Audio, where the browser has it.
+    fn sound(&self) -> bool {
+        self.sound.available()
+    }
+    fn loop_play(&mut self, pcm: std::sync::Arc<[f32]>, rate: u32, volume: f32) -> bool {
+        self.sound.play(&pcm, rate, volume)
+    }
+    fn loop_volume(&mut self, volume: f32) {
+        self.sound.set_volume(volume);
+    }
+    fn loop_stop(&mut self) {
+        self.sound.stop();
     }
     /// The browser's language (`navigator.language`).
     fn system_language(&self) -> Option<String> {

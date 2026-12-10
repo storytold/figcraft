@@ -18,6 +18,7 @@ mod autopan;
 mod background;
 mod builder;
 mod drag_sprite;
+mod grid_clip;
 pub(crate) mod input;
 pub(crate) use input::release_fields_for_press;
 mod outline;
@@ -806,6 +807,9 @@ fn describe_box([x0, y0, x1, y1]: [f64; 4]) -> String {
 
 #[cfg(test)]
 mod builder_poly_tests;
+
+#[cfg(test)]
+mod grid_overlay_tests;
 
 #[cfg(test)]
 mod outline_tests;

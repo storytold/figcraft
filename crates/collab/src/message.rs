@@ -76,6 +76,11 @@ pub const LINK_EXPIRY: &str = "link-expiry";
 /// say so (older ones get entries without hosts, and refuse such plugins when installing).
 pub const PLUGIN_HOSTS: &str = "plugin-hosts";
 
+/// The word a client puts in its [`Hello::client_version`] (with [`SIGNALS`]) when it reads
+/// [`Signal::HIGH_FIVE`]: a server that takes them says so with [`Signal::ready_for`] after its
+/// `ready`, and passes high-fives on only to clients that announced this word.
+pub const HIGH_FIVES: &str = "high-fives";
+
 /// What a client answers itself, without sending it, to a [`PluginReq::PublishWithHosts`] when the
 /// server opened its directory with [`PluginReply::Ready`]: an older server, which couldn't show the
 /// hosts the plugin reads from the web.
@@ -115,7 +120,7 @@ pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -138,6 +143,11 @@ fn announces(client_version: &str, word: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`SIGNALS`].
 pub fn reads_signals(client_version: &str) -> bool {
     announces(client_version, SIGNALS)
+}
+
+/// A [`Hello::client_version`] that announces [`SIGNALS`] and [`HIGH_FIVES`].
+pub fn reads_high_fives(client_version: &str) -> bool {
+    reads_signals(client_version) && announces(client_version, HIGH_FIVES)
 }
 
 /// A [`Hello::client_version`] that announces [`HOSTING`].
@@ -395,11 +405,13 @@ pub struct EditingText {
 /// ignored: a server drops them, a client skips them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signal {
-    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], [`Signal::EMOTE`], (client to server)
-    /// [`Signal::NAME`] or (server to client) [`Signal::READY`].
+    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], [`Signal::EMOTE`], [`Signal::HIGH_FIVE`], (client
+    /// to server) [`Signal::NAME`] or (server to client) [`Signal::READY`].
     pub kind: String,
     /// Chat: the message (empty: closed). Spotlight: `"on"`, or empty when it stopped. Name: the
-    /// new name. Emote: `"<kind> <page> <x> <y>"` (see [`Signal::emote`]).
+    /// new name. Emote: `"<kind> <page> <x> <y>"` (see [`Signal::emote`]). High-five: the client
+    /// id of the person the hand is raised to, from the server followed by ` clap` when it met
+    /// theirs in time (see [`Signal::high_five`], [`Signal::high_five_clap`]).
     pub text: String,
 }
 
@@ -415,6 +427,17 @@ impl Signal {
     pub const NAME: &str = "name";
     /// A short-lived reaction burst on a board, at a point of a page: passed on, never kept.
     pub const EMOTE: &str = "emote";
+    /// A hand raised to another person's cursor; theirs raised back in time makes a high-five.
+    /// Passed on, never kept.
+    pub const HIGH_FIVE: &str = "highFive";
+    /// The shortest time between two high-fives from one person (milliseconds): the server drops
+    /// the ones that come sooner (on its clock), and a client doesn't send its own sooner. A client
+    /// takes the server's spacing of others' high-fives as it is: they may arrive together.
+    pub const HIGH_FIVE_GAP_MS: u64 = 1000;
+    /// How long a raised hand waits for one raised back (milliseconds), on the server's clock: the
+    /// server alone decides whether two hands met in time ([`Signal::high_five_clap`]), so a client
+    /// that gets them late, or together, shows what everyone else does.
+    pub const HIGH_FIVE_WAIT_MS: u64 = 4000;
     /// Longest emote kind (ASCII letters; the client knows which kinds it draws).
     pub const MAX_EMOTE_KIND: usize = 16;
     /// Longest name shown to others (characters).
@@ -434,6 +457,13 @@ impl Signal {
 
     pub fn ready() -> Signal {
         Signal { kind: Signal::READY.into(), text: String::new() }
+    }
+
+    /// From the server, about the client itself, after its [`ready`](Self::ready): it takes and
+    /// passes on signals of `kind` too (only [`Signal::HIGH_FIVE`] so far). Clients from before it
+    /// drop a `ready` with a text, so they never take it for the plain one.
+    pub fn ready_for(kind: &str) -> Signal {
+        Signal { kind: Signal::READY.into(), text: kind.into() }
     }
 
     pub fn name(name: &str) -> Signal {
@@ -459,6 +489,40 @@ impl Signal {
         parts.next().is_none().then_some((kind, page, x, y))
     }
 
+    /// A hand raised to client `peer` (what a client sends, and what the server passes on while
+    /// the hand waits for one raised back).
+    pub fn high_five(peer: u32) -> Signal {
+        Signal { kind: Signal::HIGH_FIVE.into(), text: peer.to_string() }
+    }
+
+    /// From the server: a hand raised to client `peer` that met the hand `peer` had raised to its
+    /// sender within [`HIGH_FIVE_WAIT_MS`](Self::HIGH_FIVE_WAIT_MS) on the server's clock: the
+    /// high-five. Clients play it as the server says, whenever it arrives.
+    pub fn high_five_clap(peer: u32) -> Signal {
+        Signal { kind: Signal::HIGH_FIVE.into(), text: format!("{peer} {}", Signal::CLAP) }
+    }
+
+    /// What marks a high-five the server found met in time.
+    const CLAP: &str = "clap";
+
+    /// The client a high-five is raised to, and whether the server found it met (`"<id>"` or
+    /// `"<id> clap"`); `None` for anything else, or a text that isn't a client id (decimal digits
+    /// only), with nothing else than `clap` after it.
+    pub fn high_five_of(&self) -> Option<(u32, bool)> {
+        if self.kind != Signal::HIGH_FIVE {
+            return None;
+        }
+        let (id, clap) = match self.text.split_once(' ') {
+            Some((id, Signal::CLAP)) => (id, true),
+            Some(_) => return None,
+            None => (self.text.as_str(), false),
+        };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((id.parse().ok()?, clap))
+    }
+
     /// A spotlight that is on.
     pub fn on(&self) -> bool {
         self.text == "on"
@@ -469,7 +533,7 @@ impl Signal {
     /// it is cut to [`MAX_CHAT`](Self::MAX_CHAT) characters (an all-blank one is empty: closed); a
     /// name is trimmed, loses its control characters and is cut to [`MAX_NAME`](Self::MAX_NAME);
     /// an emote is written again from what [`emote_of`](Self::emote_of) reads (`None` if it reads
-    /// nothing).
+    /// nothing), and a high-five from what [`high_five_of`](Self::high_five_of) reads.
     pub fn clean(self) -> Option<Signal> {
         if self.kind.len() + self.text.len() > Signal::MAX_BYTES {
             return None;
@@ -480,8 +544,9 @@ impl Signal {
                 Some(Signal::chat(if text.trim().is_empty() { "" } else { &text }))
             }
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
-            Signal::READY if self.text.is_empty() => Some(self),
+            Signal::READY if self.text.is_empty() || self.text == Signal::HIGH_FIVE => Some(self),
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
+            Signal::HIGH_FIVE => self.high_five_of().map(|(peer, clap)| if clap { Signal::high_five_clap(peer) } else { Signal::high_five(peer) }),
             Signal::NAME => {
                 let name: String = self.text.trim().chars().filter(|c| !c.is_control()).take(Signal::MAX_NAME).collect();
                 let name = name.trim_end();

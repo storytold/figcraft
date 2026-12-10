@@ -25,6 +25,7 @@ mod compose;
 mod css;
 mod flutter;
 pub(crate) mod html;
+pub(crate) mod keyframes;
 mod swift;
 mod uno;
 

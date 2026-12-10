@@ -18,7 +18,8 @@ use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use figcraft_engine::live::{
-    Access, Live, PEOPLE, Role, SessionId, Share, Signal, Status, TOO_LARGE_TO_JOIN, Upload, Via, initials, parse_color, presence_page,
+    Access, HIGH_FIVE_CLAP, HIGH_FIVE_FADE, HIGH_FIVE_WAIT, Hands, Live, PEOPLE, Role, SessionId, Share, Signal, Status, TOO_LARGE_TO_JOIN, Upload,
+    Via, initials, parse_color, presence_page,
 };
 use serde_json::{Value, json};
 
@@ -108,6 +109,10 @@ pub struct LiveUi {
     last: f64,
     /// The pointer position last handed to the session (page coordinates).
     seen: Option<(f64, f64)>,
+    /// The pointer was busy last frame (a button pressed, held or let go, or a tool gesture under
+    /// way): no wave samples then, and a change of it is handed to the session even when the
+    /// pointer stays still.
+    busy: bool,
     /// The Join dialog's link field (open when `Some`).
     pub join: Option<String>,
     /// Put the keyboard in the Join dialog's field on its next frame.
@@ -274,12 +279,20 @@ pub fn track_pointer(app: &mut FigApp, ctx: &egui::Context) {
         ui.seen = None;
         return;
     }
-    let at = ctx.input(|i| i.pointer.hover_pos()).filter(|p| app.canvas.rect.contains(*p)).map(|p| app.to_page(p)).map(|p| (p.x, p.y));
-    if at != app.ui.live.seen {
+    // A button pressed and let go within one frame (a quick click) counts as well as one held.
+    let (hover, pressed) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()));
+    let hover = hover.filter(|p| app.canvas.rect.contains(*p));
+    let at = hover.map(|p| app.to_page(p)).map(|p| (p.x, p.y));
+    // A quick wave of the pointer itself next to someone's cursor raises your hand to them (a
+    // high-five); not while a button is used (a click, a drag, a pan) or a gesture is under way.
+    let busy = pressed || app.session.tool.busy();
+    // Handed over when the pointer moved, and also when it became busy or idle without moving: a
+    // click between two halves of a wave starts the wave over.
+    if at != app.ui.live.seen || busy != app.ui.live.busy {
         app.ui.live.seen = at;
-        if let Some(l) = app.session.live_mut() {
-            l.cursor = at;
-        }
+        app.ui.live.busy = busy;
+        let screen = hover.filter(|_| !busy).map(|p| (f64::from(p.x), f64::from(p.y)));
+        app.session.live_pointer(at, screen);
     }
 }
 
@@ -337,6 +350,7 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter, ctx: &egui::Context) {
     let zoom = ds.view.zoom.max(1e-9);
     let mut gliding = false;
     let mut shown = BTreeMap::new();
+    let mut tips = BTreeMap::new();
     for (id, name, fill, (x, y)) in cursors {
         let (mut sx, mut sy) = app.ui.live.shown.get(&id).copied().unwrap_or((x, y));
         sx += (x - sx) * k;
@@ -349,6 +363,7 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter, ctx: &egui::Context) {
         }
         shown.insert(id, (sx, sy));
         let tip = app.to_screen(sx, sy);
+        tips.insert(id, (tip, fill));
         pointer(painter, tip, fill);
         // Their chat message takes the name tag's place while it shows.
         let chat = app.ui.live.chat_seen.get(&id).map(|(text, at)| (text, chat_fade(ctx, now - at, reduce))).filter(|(_, a)| *a > 0.0);
@@ -357,9 +372,80 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter, ctx: &egui::Context) {
             None => name_tag(painter, tip + vec2(12.0, 16.0), Align2::LEFT_TOP, &name, fill),
         }
     }
+    // Your own cursor in the session (the pointer, or an agent's `collab.cursor`), for your raised
+    // hand.
+    if let (Some(info), Some((x, y))) = (live.info.as_ref(), live.cursor) {
+        tips.insert(info.me, (app.to_screen(x, y), color(&info.color)));
+    }
+    hands(&live.hands, &tips, painter, ctx, reduce);
     app.ui.live.shown = shown;
     if gliding {
         ctx.request_repaint();
+    }
+}
+
+/// The hands raised for high-fives, each at its person's pointer in `tips` (screen point and
+/// colour): a hand waiting for one back, or the high-five itself, leaning toward the other
+/// person's pointer with a burst around it (`reduce`: the hands stay still, no burst).
+fn hands(hands: &Hands, tips: &BTreeMap<u32, (Pos2, Color32)>, painter: &egui::Painter, ctx: &egui::Context, reduce: bool) {
+    let now = web_time::Instant::now();
+    let mut next: Option<f64> = None;
+    for (who, hand) in hands.showing(now) {
+        let Some(((clapped, age), (tip, fill))) = hand.stage(now).zip(tips.get(&who).copied()) else { continue };
+        let alpha = hand.alpha(now, reduce);
+        let hold = if clapped { HIGH_FIVE_CLAP } else { HIGH_FIVE_WAIT };
+        // Frames while it moves or fades; otherwise only when it next changes.
+        let moving = !reduce && (clapped || age >= hold);
+        let wait = if age < hold { hold - age } else { hold + HIGH_FIVE_FADE - age };
+        next = Some(next.map_or(wait, |n| n.min(wait)));
+        if moving {
+            ctx.request_repaint();
+        }
+        let mut at = tip + vec2(8.0, -20.0);
+        let mut scale = 1.0;
+        if clapped && !reduce && age < HIGH_FIVE_CLAP {
+            let swing = (std::f64::consts::PI * age / HIGH_FIVE_CLAP).sin() as f32;
+            if let Some((other, _)) = tips.get(&hand.to) {
+                let toward = (*other + vec2(8.0, -20.0)) - at;
+                at += toward.normalized() * 10.0 * swing;
+            }
+            scale += 0.3 * swing;
+            burst(painter, at, (age / HIGH_FIVE_CLAP) as f32, fill);
+        }
+        paint_hand(painter, at, scale, fill, alpha);
+    }
+    if let Some(s) = next {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(s.max(0.0)));
+    }
+}
+
+/// A raised hand drawn for FigCraft: an open palm with four fingers and a thumb in a person's
+/// colour on a white disc, `scale` times its size, `alpha` opaque.
+fn paint_hand(painter: &egui::Painter, center: Pos2, scale: f32, fill: Color32, alpha: f32) {
+    let (fill, white) = (fill.gamma_multiply(alpha), Color32::WHITE.gamma_multiply(alpha));
+    let s = scale;
+    painter.circle_filled(center, 13.0 * s, white);
+    painter.circle_stroke(center, 13.0 * s, Stroke::new(1.0, fill.gamma_multiply(0.5)));
+    let palm = Rect::from_center_size(center + vec2(0.0, 3.0 * s), vec2(10.0 * s, 9.0 * s));
+    painter.rect_filled(palm, CornerRadius::same((3.0 * s) as u8), fill);
+    let finger = |from: Pos2, to: Pos2| {
+        painter.line_segment([from, to], Stroke::new(2.6 * s, fill));
+        painter.circle_filled(to, 1.3 * s, fill);
+    };
+    for (i, len) in [7.0, 8.5, 8.0, 6.5].into_iter().enumerate() {
+        let x = palm.min.x + (1.3 + 2.5 * i as f32) * s;
+        finger(pos2(x, palm.min.y + 1.0 * s), pos2(x, palm.min.y - len * s + 3.0 * s));
+    }
+    finger(pos2(palm.min.x + 1.0 * s, palm.max.y - 3.0 * s), pos2(palm.min.x - 3.5 * s, palm.min.y + 1.0 * s));
+}
+
+/// Short strokes bursting out around a high-five at `center`, `t` (0 to 1) of the way through.
+fn burst(painter: &egui::Painter, center: Pos2, t: f32, fill: Color32) {
+    let a = 1.0 - t;
+    for i in 0..8 {
+        let dir = egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 8.0);
+        let (r0, r1) = (16.0 + 10.0 * t, 21.0 + 14.0 * t);
+        painter.line_segment([center + dir * r0, center + dir * r1], Stroke::new(2.0, fill.gamma_multiply(a)));
     }
 }
 
@@ -1754,4 +1840,98 @@ pub fn inspect(app: &FigApp) -> serde_json::Value {
 #[cfg(test)]
 pub(crate) fn shown_at(app: &FigApp) -> Vec<(u32, (f64, f64))> {
     app.ui.live.shown.iter().map(|(k, v)| (*k, *v)).collect()
+}
+
+/// High-fives from the pointer, driven through the window's input: a wave raises your hand, and
+/// a click in the middle of one starts it over even when the pointer doesn't move.
+#[cfg(test)]
+mod high_five_tests {
+    use egui::{Event, PointerButton, Pos2, pos2};
+    use figcraft_engine::live::{Event as LiveEvent, Signal};
+
+    use crate::live_tests::{Harness, cursor};
+
+    /// Side to side and back twice, 40 pixels each way (screen offsets).
+    const WAVE: [f32; 9] = [0.0, 20.0, 40.0, 20.0, 0.0, 20.0, 40.0, 20.0, 0.0];
+
+    /// Joined as Ada (2) with Hana's cursor on the canvas, the host taking high-fives; where to
+    /// wave next to her cursor.
+    fn ready() -> (Harness, Pos2) {
+        let (mut h, _) = Harness::new();
+        h.frames(3);
+        h.joined();
+        h.send(vec![LiveEvent::Signal(2, Signal::ready()), LiveEvent::Signal(2, Signal::ready_for(Signal::HIGH_FIVE))]);
+        let page = h.page();
+        h.send(vec![LiveEvent::Presence(1, cursor(page, 400.0, 300.0))]);
+        h.frames(2);
+        assert!(h.app.session.live().high_fives);
+        let at = h.app.to_screen(420.0, 320.0);
+        assert!(h.app.canvas.rect.contains(at + egui::vec2(40.0, 0.0)), "the wave is over the canvas");
+        (h, at)
+    }
+
+    fn moved(h: &mut Harness, at: Pos2, dx: f32) {
+        h.frame(vec![Event::PointerMoved(at + egui::vec2(dx, 0.0))]);
+    }
+
+    fn raised(h: &Harness) -> Option<u32> {
+        h.app.session.live().hands.get(2, web_time::Instant::now()).map(|hand| hand.to)
+    }
+
+    fn button(p: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    #[test]
+    fn a_wave_of_the_pointer_raises_your_hand() {
+        let (mut h, at) = ready();
+        for dx in WAVE {
+            moved(&mut h, at, dx);
+        }
+        assert_eq!(raised(&h), Some(1));
+    }
+
+    #[test]
+    fn a_click_without_moving_starts_the_wave_over() {
+        // Pressed in one frame and let go in the next, the pointer still.
+        let (mut h, at) = ready();
+        for dx in &WAVE[..4] {
+            moved(&mut h, at, *dx);
+        }
+        let still = still_of(at);
+        h.frame(vec![button(still, true)]);
+        h.frame(vec![button(still, false)]);
+        for dx in &WAVE[4..] {
+            moved(&mut h, at, *dx);
+        }
+        assert_eq!(raised(&h), None, "half a wave, a click, half a wave: no high-five");
+        // A quick click, pressed and let go within one frame, does the same.
+        let (mut h, at) = ready();
+        for dx in &WAVE[..4] {
+            moved(&mut h, at, *dx);
+        }
+        h.frame(vec![button(still_of(at), true), button(still_of(at), false)]);
+        for dx in &WAVE[4..] {
+            moved(&mut h, at, *dx);
+        }
+        assert_eq!(raised(&h), None, "a click within one frame counts too");
+    }
+
+    /// Where the pointer rests halfway through the wave.
+    fn still_of(at: Pos2) -> Pos2 {
+        at + egui::vec2(WAVE[3], 0.0)
+    }
+
+    #[test]
+    fn a_click_before_a_whole_wave_doesnt_stop_it() {
+        let (mut h, at) = ready();
+        let p = pos2(at.x, at.y);
+        h.frame(vec![Event::PointerMoved(p), button(p, true)]);
+        h.frame(vec![button(p, false)]);
+        h.frames(1);
+        for dx in WAVE {
+            moved(&mut h, at, dx);
+        }
+        assert_eq!(raised(&h), Some(1));
+    }
 }

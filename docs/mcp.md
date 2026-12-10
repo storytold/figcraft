@@ -659,6 +659,21 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
+- **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
+  timeline (or one layer's) as one `@keyframes` rule and one class rule per animated layer, named
+  as the layer's class in the HTML code of its page (`inspect.code {language: "html"}` on the
+  page), so it lines up with that code's rules and stays unique even where layers in one frame or
+  in several share a name. The class rule plays it
+  for the timeline's duration, `infinite` times when the timeline loops, with
+  `animation-fill-mode: both`. Position, scale and rotation become `transform`; opacity, width,
+  height, corner radius (`border-radius`), the first solid fill (`background-color`, `color` on
+  text), font size, line height, letter spacing, the first drop shadow (`box-shadow`) and the layer
+  blur (`filter: blur()`) keep their CSS names. A stop sits at every keyframe and at both ends of
+  every clip cycle, plus one just before a repeating clip starts a cycle over, so each cycle plays
+  to its end; a segment eases by `cubic-bezier()`, a spring by `linear()`, a hold by `steps()`,
+  and a segment whose properties ease differently is sampled into linear stops. Gradient and
+  stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
+  0 and nothing is written. Without `path` the CSS comes back as `text`.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -1152,6 +1167,15 @@ design file they refuse.
   client counts down on its own clock. `board.timerState {}` reads it: `state` is `off`,
   `running`, `paused` or `done` (it ran out: 0:00 until someone stops it), `left` milliseconds,
   `text` as `m:ss` (or `h:mm:ss`).
+- `board.timerMusic {track?: calm|focus|upbeat, volume?, muted?, reset?}` → `{track, volume, muted,
+  tracks: [{id, name}]}`: the loop this computer plays while a board's timer runs, kept with your
+  preferences rather than in the file (omit everything to read it). `volume` is 0–1 (a number over
+  1 or a `%` string is a percentage); muted, or at volume 0, nothing plays. The loops are made by
+  FigCraft from a few notes each. Each client plays its own music as the shared timer runs: it
+  starts with the timer, stops on pause, stop or 0:00, and goes on through a minute more; nothing
+  about it goes over the network. The desktop app plays it on the default sound output (PulseAudio
+  or PipeWire on Linux and the BSDs), and the browser through Web Audio once the page has had a
+  click or a key; with no sound output the timer stays silent and the timer's popover says so.
 - `board.vote {action: start|cast|retract|end|clear|delete, …}` → the vote as `board.voteResults` gives
   it. One vote at a time: `start {votes? (per person, 1–99, default 3), on?: all|stickies|selection
   (default all), ids? (with selection; default the selected layers), prompt? (the question it asks:
@@ -1176,6 +1200,7 @@ design file they refuse.
 
 ```json
 {"command": "board.timer", "params": {"action": "start", "minutes": 10}}
+{"command": "board.timerMusic", "params": {"track": "focus", "volume": 0.3}}
 {"command": "board.vote", "params": {"action": "start", "votes": 2, "on": "stickies"}}
 {"command": "board.vote", "params": {"action": "cast", "id": 2}}
 {"command": "board.vote", "params": {"action": "end"}}
@@ -2207,11 +2232,17 @@ don't see them). A branch made in the session makes its ids in your own client s
 the ids the main file makes, so the session server takes them. Everyone's edits on main while the
 branch is open are main's changes in the review (against the branch's own base), and conflicts
 with them are resolved as offline. `branch.merge` is one edit of the session document: everyone
-gets it, and it is one step of your own undo history. It is refused on a view link, and for a
-branch made outside the session (or in an earlier one) whose new layers, styles, variables or
-comments lie in another id space, which the server would refuse; merge those once the file has
-left the session. While a session is still starting, branch commands that need your client id
-wait for it.
+gets it, and it is one step of your own undo history. It is refused on a view or comment link. A
+branch made outside the session (or in an earlier one) merges too: the layers, styles, variables,
+collections and comments it adds lie in another id space, so they take new ids in your own client
+space as they merge (where a branch made in the session would make them), and everything that
+names them follows: parents, instances' mains, variable bindings, style links, prototype
+destinations and comment pins. A layer the main file deleted after such a branch was made, which
+the merge brings back (a conflict resolved for the branch), comes back under a new id in your space
+too. `branch.review` shows such a branch with those new ids, and `branch.updateFromMain` in the
+session gives them to it for good: from then on the branch makes its ids in your space like one
+made in the session. While a session is still starting, branch commands that need your
+client id wait for it.
 
 ### Collaboration changes
 
@@ -2457,6 +2488,18 @@ only: a host stops hosting it, a guest leaves it.
   spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
+- `collab.highFive {peer}` → `{peer, name, answers}` raises your hand at your cursor to `peer`
+  (a client id from `collab.peers`), for everyone in the session to see. `answers` is true when
+  their hand is up for you here, so yours answers it. The host decides, on its own clock,
+  whether the two hands met within 4 seconds and tells everyone, you included, a moment later:
+  then both cursors play a high-five (`clapped` on both hands in `collab.peers`). Otherwise your
+  hand waits 4 seconds for theirs, then fades. At most one a second (sooner
+  is refused, and the host drops it too); never in the file or the undo history. `collab.peers`
+  gives each hand that is up as `highFive: {to, clapped}` (yours at the top level, others' on
+  each peer). It needs a live session whose host takes high-fives (`highFives` in
+  `collab.peers`); a host that reads signals but is older than high-fives is refused with the
+  reason, and nothing is sent. In the app, waving the pointer itself quickly side to side next
+  to someone's cursor does the same (not the view panning under it, and not while dragging).
 - `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared}` plays a
   reaction in the open file's live session, a design file or a board: a few copies float up and
   fade over about 1.5 s at that page point, for you and everyone in the session, shown with your
@@ -2721,7 +2764,19 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   the box itself (`Background`, `BorderBrush`, `BorderThickness`, `CornerRadius`, `Opacity`) with `Orientation`, `Spacing`, `Padding` (less
   the stroke weight unless the layout includes strokes; where a side would go negative the border sits behind the layout in a `Grid`),
   `PrimaryAxisAlignment`, `CounterAxisAlignment` and `Justify`; space around and evenly are written as space between, baseline alignment
-  and a wrapping layout are `// not mapped: …` notes (a wrapping layout is one line). Children are sized per axis: fixed writes `Width` /
+  is a `// not mapped: …` note. A wrapping layout is a Toolkit `FlexPanel` (Uno Toolkit 10 or later; `using Uno.Toolkit.UI;`) with
+  `Direction`, `Wrap(FlexWrap.Wrap)`, the gap as `ColumnGap` in a row (`RowGap` in a column) and the cross gap between lines as the other
+  one (left out where space between makes the gaps), `Padding`, `JustifyContent` (`FlexJustify`), `AlignItems` and `AlignContent`
+  (`FlexAlign`: the cross alignment, or space between when the lines are spread; left out at the default `FlexStart`); the panel has only a
+  `Background`, so a frame with a stroke or rounded corners puts a `Border` with its box behind the panel in a `Grid`. A filling child is
+  `.FlexPanel(grow: 1, alignSelf: FlexAlign.Stretch)`. The children
+  that ignore the layout take no place in its lines and keep their paint order: each goes with the child in the lines that paints just
+  under it (below them all, the lowest), which becomes a `Grid` in its place in the line (taking its attached calls) holding that child
+  and a `Canvas` over it (under it for the lowest) with the other at `.Canvas(left:, top:)`, its offset from that child; a `LayoutUpdated` handler on the `Grid` keeps it where its
+  constraints put it in the frame as sized now (right, bottom and centre move it, left-and-right, top-and-bottom and scale also size it;
+  a text keeps its half-leading), less where the `Grid` sits in the panel, when the lines reflow. With no child in
+  the lines they go in a `Canvas` over the panel, both in a `Grid`, each with a handler of its own that keeps it to its constraints against that canvas (in slot content too). Slot content passed in is placed the same way; a wrapping slot always
+  has the `Canvas` over its panel, and content placed on a canvas (`Canvas.Left` set) goes there instead of in the lines. Children are sized per axis: fixed writes `Width` /
   `Height`, hug writes none, fill stretches with `.AutoLayout(primaryAlignment:, counterAlignment:)`, `MinWidth` / `MaxWidth` / `MinHeight`
   / `MaxHeight` go on the child; a child that ignores the layout is `.AutoLayout(isIndependentLayout: true)` at its offset as a `Margin`
   (a hugging parent with one is written at its current size), and "first on top" is a descending `.Canvas(zIndex: n)`. A grid is a `Grid`

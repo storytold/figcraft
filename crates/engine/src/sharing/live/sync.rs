@@ -438,7 +438,8 @@ impl Session {
                 let presence = l.presence.get(&p.client_id);
                 let typing = presence.and_then(|pr| pr.editing_text.as_deref()).map(editing);
                 let chat = l.chats.get(&p.client_id);
-                json!({"id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "presence": presence})
+                let hand = super::high_five::hand_json(&l.hands, p.client_id);
+                json!({"id": p.client_id, "name": p.name, "color": p.color, "editing": typing, "chat": chat, "highFive": hand, "presence": presence})
             })
             .collect();
         let mine = synced.and_then(|d| d.text_edit.as_ref()).map(|t| editing(&editing_of(t)));
@@ -503,6 +504,8 @@ impl Session {
             "follow": l.follow,
             "signals": l.signals,
             "chat": l.chat,
+            "highFives": l.high_fives,
+            "highFive": info.map_or(Value::Null, |i| super::high_five::hand_json(&l.hands, i.me)),
             "spotlight": l.spotlight,
             "spotlighting": l.spotlighting,
             "syncing": l.syncing(),

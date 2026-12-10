@@ -193,6 +193,16 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
+/// Run `f` on the presenter's file: a window's own file (`owner`) comes forward for it only, and
+/// the editor keeps the one it shows. None when that file can't come forward.
+fn with_owner<R>(app: &mut FigApp, owner: Option<u64>, f: impl FnOnce(&mut FigApp) -> R) -> Option<R> {
+    let Some(uid) = owner else { return Some(f(app)) };
+    let forward = app.session.bring_forward(&json!(uid)).ok()?;
+    let r = f(app);
+    app.session.put_back(forward);
+    Some(r)
+}
+
 /// A window without the system's title bar moves by the free space of the presenter's top bar
 /// (`bar_h` high; its buttons, drawn later, keep their clicks), and a double click maximizes it.
 fn drag_by_bar(ui: &mut Ui, bar_h: f32) {
@@ -237,18 +247,45 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
         app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(pres.current));
         app.toast(tr("Link copied"));
     }
-    if pres.view.inspect {
-        let t = Tokens::get(&ctx);
-        egui::Panel::right("present_inspect")
-            .resizable(false)
-            .exact_size(INSPECT_W)
-            .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)))
-            .show(ui, |ui| inspect_panel(app, ui, pres));
+    // The comment mode shows the comments sidebar: the threads on the flow's screens. Picking one
+    // on another screen goes there first. The prototype keeps out of its room. A tab lists the
+    // comments of the file in front; a window those of its own file.
+    let commenting = live || owner.is_some();
+    let total = ctx.content_rect().width();
+    let sides = side_layout(total, commenting && pres.view.comments, pres.view.inspect);
+    // Too narrow for both: Inspect gives way to the comments.
+    if pres.view.inspect && sides.inspect == 0.0 {
+        pres.view.inspect = false;
     }
-    let chrome = Chrome { keys: !typing, view_only, pop: pop.then_some(false), ..FULL };
+    let mut picked = None;
+    if !sides.overlay {
+        if sides.comments > 0.0 {
+            picked = side_panel(ui, "present_comments", sides.comments, None, |ui| comments_side(app, ui, pres, owner));
+        }
+        if sides.inspect > 0.0 {
+            side_panel(ui, "present_inspect", sides.inspect, None, |ui| inspect_panel(app, ui, pres));
+        }
+    }
+    let float_w = if sides.overlay { sides.comments.max(sides.inspect) } else { 0.0 };
+    let chrome = Chrome { keys: !typing, view_only, pop: pop.then_some(false), covered_right: float_w, ..FULL };
+    // The player's room, beside the side panels: comment popovers stay inside it.
+    let mut area = ctx.content_rect();
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-        action = player(pres, ui, ui.max_rect(), now, chrome).or(action);
+        area = ui.max_rect();
+        action = player(pres, ui, area, now, chrome).or(action);
     });
+    // A small window: the panel floats at the right under the full-width bar, the prototype fitted
+    // beside it.
+    if sides.overlay {
+        let top = if pres.view.hide_ui { 0.0 } else { chrome.bar_h };
+        let rect = Rect::from_min_max(pos2(area.max.x - float_w, area.min.y + top), area.max);
+        if sides.comments > 0.0 {
+            picked = side_panel(ui, "present_comments", float_w, Some(rect), |ui| comments_side(app, ui, pres, owner));
+        } else {
+            side_panel(ui, "present_inspect", float_w, Some(rect), |ui| inspect_panel(app, ui, pres));
+        }
+    }
+    let moved = picked.is_some_and(|p| show_picked(app, pres, p, now));
     let picked_device = if pres.view.hide_ui { None } else { navigation_bar(pres, &ctx, now, !view_only) };
     // Keys the prototype left alone: C shows the comments, F fills the screen.
     if !typing {
@@ -266,7 +303,13 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     }
     match action {
         Some(BarAction::Comments) => pres.view.comments = !pres.view.comments,
-        Some(BarAction::Inspect) => pres.view.inspect = !pres.view.inspect,
+        Some(BarAction::Inspect) => {
+            pres.view.inspect = !pres.view.inspect;
+            // Where the window holds only one panel, Inspect takes the comments' place.
+            if pres.view.inspect && side_layout(total, true, true).inspect == 0.0 {
+                pres.view.comments = false;
+            }
+        }
         Some(BarAction::HideUi) => {
             pres.view.hide_ui = !pres.view.hide_ui;
             // As the reference tool does, say how the bars come back.
@@ -278,8 +321,6 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
         _ => {}
     }
     // Escape with no draft or thread open turns the comment mode off and keeps the presentation.
-    // A tab shows the comments of the file in front; a window those of its own file.
-    let commenting = live || owner.is_some();
     let cu = &app.ui.comments;
     if commenting
         && pres.view.comments
@@ -296,20 +337,13 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
         && pres.view.comments
         && let Some((frame, place, clip)) = pres.shown
     {
-        match owner {
-            // Its file comes forward for the comments only: the editor keeps the one it shows.
-            Some(uid) => {
-                if let Ok(forward) = app.session.bring_forward(&json!(uid)) {
-                    crate::comments::presenter(app, &ctx, frame, place, clip);
-                    app.session.put_back(forward);
-                }
-            }
-            None => crate::comments::presenter(app, &ctx, frame, place, clip),
+        if !moved {
+            with_owner(app, owner, |app| crate::comments::presenter(app, &ctx, frame, place, clip, area));
         }
     } else if app.ui.comments.open.is_some() || app.ui.comments.draft.is_some() {
         app.ui.comments.close();
     }
-    finish(app, pres);
+    finish(app, &ctx, pres);
     link_notice(app, pres, &ctx, Id::unique("present_link_notice").with(window));
     app.ui.present_view = pres.view;
     // A tab changes the file only while it plays the one in front; a window always changes its own.
@@ -497,12 +531,13 @@ fn poll_pads(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context) {
     crate::repaint_in(ctx, PAD_POLL_SECS);
 }
 
-/// After a player's frame: the links it opens and the widget clicks it took. Every link waits in
+/// After a player's frame: the links it opens, the widget clicks it took and the widget timers due
+/// on its copy. Every link waits in
 /// [`link_notice`] — to a website or to the mail app (#1096). Skipping the notice opens at once
 /// only a link the viewer's own click, press, drag or key fired, one per frame, and never while a
 /// notice shows: a delay or the pointer passing over a layer never opens anything unasked. A
 /// further link that fires while the notice shows is dropped, whatever fired it.
-fn finish(app: &mut FigApp, p: &mut Presenter) {
+fn finish(app: &mut FigApp, ctx: &egui::Context, p: &mut Presenter) {
     let skipped = app.session.prefs.link_notice_skipped;
     let mut opened = false;
     for (u, asked, new_tab) in p.urls.drain(..) {
@@ -516,8 +551,17 @@ fn finish(app: &mut FigApp, p: &mut Presenter) {
             p.press = None;
         }
     }
-    if let Some(e) = p.click_widgets(&app.session) {
+    let run = p.click_widgets(&app.session);
+    if let Some(e) = run.error {
         app.toast(e);
+    }
+    // The frame was drawn before the callbacks: what they changed shows in the next one, at once,
+    // and the next widget timer on the player's copy wakes it.
+    if run.changed {
+        ctx.request_repaint();
+    }
+    if let Some(wait) = run.next {
+        ctx.request_repaint_after(wait);
     }
 }
 
@@ -579,6 +623,94 @@ fn link_notice(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context, id: Id)
 
 /// The width of the presenter's Inspect panel.
 const INSPECT_W: f32 = 280.0;
+/// The width of the presenter's comments sidebar.
+pub(crate) const COMMENTS_W: f32 = 280.0;
+/// The room docked side panels leave the prototype.
+const MIN_PLAYER_W: f32 = 320.0;
+/// The narrowest a docked side panel gets.
+const MIN_SIDE_W: f32 = 160.0;
+/// The share of a small window a floating panel takes: the prototype is fitted in the rest.
+const OVERLAY_SHARE: f32 = 0.5;
+
+/// How the comments sidebar and the Inspect panel sit in a window `total` wide (a width of 0: not
+/// shown).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Sides {
+    pub comments: f32,
+    pub inspect: f32,
+    /// The one panel shown floats under the bar, which keeps the window's width; the prototype is
+    /// fitted beside it.
+    pub overlay: bool,
+}
+
+/// Docked beside the prototype while it keeps [`MIN_PLAYER_W`] (the panels shrunk alike, down to
+/// [`MIN_SIDE_W`]); in a smaller window one panel, the comments when both are on, floats under the
+/// bar and takes at most [`OVERLAY_SHARE`] of the width.
+pub(crate) fn side_layout(total: f32, comments: bool, inspect: bool) -> Sides {
+    let wanted = [(comments, COMMENTS_W), (inspect, INSPECT_W)].map(|(on, w)| if on { w } else { 0.0 });
+    let sum = wanted[0] + wanted[1];
+    let shown = wanted.iter().filter(|w| **w > 0.0).count() as f32;
+    if total - shown * MIN_SIDE_W >= MIN_PLAYER_W {
+        let k = if sum > 0.0 { ((total - MIN_PLAYER_W) / sum).min(1.0) } else { 1.0 };
+        let fit = |w: f32| if w > 0.0 { (w * k).max(MIN_SIDE_W) } else { 0.0 };
+        return Sides { comments: fit(wanted[0]), inspect: fit(wanted[1]), overlay: false };
+    }
+    let float = |w: f32| (total * OVERLAY_SHARE).min(w);
+    if comments {
+        Sides { comments: float(COMMENTS_W), inspect: 0.0, overlay: true }
+    } else {
+        Sides { comments: 0.0, inspect: float(INSPECT_W), overlay: true }
+    }
+}
+
+/// A side panel `width` wide: docked at the window's right, or floating at `over` above the
+/// prototype (under the comment popovers).
+fn side_panel<R>(ui: &mut Ui, id: &'static str, width: f32, over: Option<Rect>, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = Tokens::get(ui.ctx());
+    let frame = egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border));
+    match over {
+        None => egui::Panel::right(id).resizable(false).exact_size(width).frame(frame).show(ui, add).inner,
+        Some(r) => {
+            egui::Area::new(Id::unique(id))
+                .order(egui::Order::Middle)
+                .fixed_pos(r.min)
+                .show(ui.ctx(), |ui| {
+                    frame
+                        .show(ui, |ui| {
+                            ui.set_min_size(r.size());
+                            ui.set_max_size(r.size());
+                            add(ui)
+                        })
+                        .inner
+                })
+                .inner
+        }
+    }
+}
+
+/// Opens the thread picked in the sidebar, on its screen. Whether that moved to another screen:
+/// the screen drawn this pass is then behind, and its pins wait a pass.
+fn show_picked(app: &mut FigApp, pres: &mut Presenter, (id, frame): (u64, NodeId), now: f64) -> bool {
+    let moved = frame != pres.current;
+    if moved {
+        pres.go(frame, Transition::Instant, 0.0, Easing::Linear, now, true, false);
+    }
+    app.ui.comments.show(id);
+    moved
+}
+
+/// The comments sidebar's list (of the window's own file for a window); the thread picked and
+/// its screen.
+fn comments_side(app: &mut FigApp, ui: &mut Ui, pres: &Presenter, owner: Option<u64>) -> Option<(u64, NodeId)> {
+    let frames = pres.flow_frames();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            with_owner(app, owner, |app| crate::comments::presenter_panel(app, ui, &frames)).flatten()
+        })
+        .inner
+}
 
 /// The presenter's Inspect panel: the inspected layer's properties, as in the Inspect tab.
 fn inspect_panel(app: &mut FigApp, ui: &mut Ui, pres: &Presenter) {
@@ -635,6 +767,11 @@ fn selected_frame(ds: &figcraft_engine::DocState) -> Option<NodeId> {
 }
 
 impl Pane {
+    /// The open file it previews.
+    pub(crate) fn doc_uid(&self) -> u64 {
+        self.doc_uid
+    }
+
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
         Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None }
@@ -758,6 +895,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
         keys: windowed || !typing,
         view_only: false,
         pop: can_pop.then_some(windowed),
+        covered_right: 0.0,
     };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;
@@ -821,7 +959,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             app.toast(tr("Link copied"));
         }
     }
-    finish(app, &mut pane.player);
+    finish(app, ctx, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
     match action {
         Some(BarAction::Close) => {}
