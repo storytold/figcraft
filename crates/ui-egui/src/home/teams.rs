@@ -532,22 +532,6 @@ fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
                 app.ui.teams.page = Page::Members;
                 app.ui.teams.drawn = None;
             }
-            if can_edit {
-                // Made at once, in the project whose page this is (else in none), and opened;
-                // with Private on, private to you as soon as it is on the server.
-                let into = project.as_ref().map(|p| p.id.clone());
-                let private = app.ui.teams.new_private && kept(&now);
-                if widgets::button(ui, tr("New board"), true, true).clicked() {
-                    new_file(app, &team.server, true, into.clone(), private);
-                }
-                if widgets::button(ui, tr("New design file"), true, true).clicked() {
-                    new_file(app, &team.server, false, into, private);
-                }
-                // A server older than projects keeps no private files either.
-                if kept(&now) && private_toggle(ui, t, app.ui.teams.new_private).clicked() {
-                    app.ui.teams.new_private = !app.ui.teams.new_private;
-                }
-            }
             let resp = widgets::text_input(ui, Id::unique("team_search"), &mut app.ui.teams.query, 200.0, tr("Search files"));
             a11y::text(&resp, tr("Search files"), &app.ui.teams.query);
         });
@@ -563,6 +547,27 @@ fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
                 app.ui.teams.remove_project = Some((team.server.clone(), p.id.clone(), p.name.clone()));
             }
         });
+    }
+    if can_edit {
+        // The home screen's cards, here making the file in the team: at once, in the project whose
+        // page this is (else in none), and opened; with Private on, private to you as soon as it
+        // is on the server.
+        let into = project.as_ref().map(|p| p.id.clone());
+        let private = app.ui.teams.new_private && kept(&now);
+        let (mut design, mut board) = (false, false);
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            design = super::action_card(ui, t, Icon::PenNib, tr("New design file"), tr("Start from a blank canvas"));
+            board = super::action_card(ui, t, Icon::Board, tr("New board"), tr("Sticky notes, shapes and connectors"));
+            // A server older than projects keeps no private files either.
+            if kept(&now) && private_toggle(ui, t, app.ui.teams.new_private).clicked() {
+                app.ui.teams.new_private = !app.ui.teams.new_private;
+            }
+        });
+        if design || board {
+            new_file(app, &team.server, board, into, private);
+        }
+        ui.add_space(4.0);
     }
     problems(app, ui, t, team);
     if let Some(session) = app.ui.live.home_join {
