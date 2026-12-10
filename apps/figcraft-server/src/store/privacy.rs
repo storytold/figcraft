@@ -82,10 +82,11 @@ impl TeamFiles {
     }
 }
 
-/// Read the private and archived files at `root` (none kept yet: none), or why they can't be read.
+/// Read the private and archived files at `root` (none kept yet: none), or why they can't be read
+/// (also when whether it is there can't be told).
 pub(super) fn load(root: &Path) -> Result<TeamFiles, String> {
     let path = root.join(TEAM_FILES);
-    if !path.exists() {
+    if !path.try_exists().map_err(|e| format!("{TEAM_FILES} can't be read ({e})"))? {
         return Ok(TeamFiles::default());
     }
     disk::read_capped(&path, 16 << 20).and_then(|b| serde_json::from_slice(&b).map_err(|e| format!("{TEAM_FILES} is damaged ({e})")))
@@ -208,8 +209,9 @@ impl Store {
     /// As the store opens, with members on: the files private to someone who is no longer in the
     /// team are the team's again, archived, as when they left. That is left to do when the server
     /// stopped between writing `members.json` and `team-files.json` as a member left, or when
-    /// `team-files.json` couldn't be read or written then. While either can't be read, nothing is
-    /// given back, and that is said.
+    /// `team-files.json` couldn't be read or written then. While either can't be read, or
+    /// `members.json` is missing although files are private to members (a team nobody joined has
+    /// none: it was lost), nothing is given back, and that is said.
     pub(super) fn release_departed(&mut self) {
         if !self.cfg.hosting.members {
             return;
@@ -220,6 +222,14 @@ impl Store {
             );
             return;
         };
+        if !marks.private.is_empty() && !self.root.join(MEMBERS).exists() {
+            let why = format!(
+                "{MEMBERS} is missing, but files are private to team members: they stay private, and aren't given back to the team, until it is restored and the server starts again"
+            );
+            log::warn!("{why}");
+            self.note(why);
+            return;
+        }
         let gone: BTreeSet<String> = marks.private.values().filter(|id| self.has_member(id).is_err()).cloned().collect();
         for id in gone {
             log::warn!("member {id} is no longer in the team, but files are still private to them: they are the team's again, archived");

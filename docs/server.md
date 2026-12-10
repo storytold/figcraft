@@ -414,7 +414,9 @@ and a team file can be **archived**.
   between writing `members.json` and `team-files.json`), they stay hidden from the members and
   the server logs a warning; the next time it starts, it gives the files private to anyone no
   longer in the team back to the team, archived, and logs that (`figcraft-server files private
-  FILE off` gives one back at once).
+  FILE off` gives one back at once). A missing `members.json` is never a team that everyone left:
+  while files are private to members, the server then gives none back and reports it, until it is
+  restored.
 - **Without members** the server keeps no private or archived files: the requests are answered
   "private and archived files need team members (members = true)". Turning members off keeps
   `team-files.json`, and its private files stay off the team list everyone then sees (their team

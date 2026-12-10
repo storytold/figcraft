@@ -347,6 +347,50 @@ fn private_files_of_someone_no_longer_in_the_team_are_given_back_at_startup() {
     assert!(on_disk["private"].as_object().is_none_or(serde_json::Map::is_empty), "{on_disk}");
 }
 
+/// A `members.json` that is missing is a team nobody joined yet, never one that everyone left: the
+/// files private to members stay theirs, and it is reported, until it is restored.
+#[test]
+fn a_missing_member_list_gives_no_private_file_back() {
+    let dir = TempDir::new("privacy-no-roster");
+    let (ada_key, ada, sketches) = {
+        let server = crate::start(&crew(dir.path())).unwrap();
+        let (ada_key, ada) = member(dir.path(), server.addr(), "Ada", Access::Edit, true);
+        let (mut team, _) = open_team(server.addr(), &ada_key).unwrap();
+        let sketches = publish(&mut team, "Sketches");
+        assert_eq!(private(&mut team, &sketches, Some(&ada.id)), AdminReply::Done);
+        (ada_key, ada.id, sketches)
+    };
+    let roster = std::fs::read(dir.path().join(MEMBERS)).unwrap();
+    let marked = kept(dir.path());
+    std::fs::remove_file(dir.path().join(MEMBERS)).unwrap();
+    {
+        let store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+        assert!(store.problems().iter().any(|p| p.contains(MEMBERS)), "{:?}", store.problems());
+    }
+    assert_eq!(kept(dir.path()), marked, "nothing given back");
+    // Restored, the file is still hers alone.
+    std::fs::write(dir.path().join(MEMBERS), roster).unwrap();
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let (mut team, _) = open_team(server.addr(), &ada_key).unwrap();
+    assert_eq!(marks(&mut team).get(&sketches), Some(&(Some(ada), false)));
+}
+
+/// A `team-files.json` or `members.json` whose presence can't be told (here: a link to itself) is
+/// one that can't be read, never one that isn't there: no file is taken for the team's, and no
+/// member for gone.
+#[cfg(unix)]
+#[test]
+fn lists_that_cant_be_looked_at_are_reported_as_unreadable() {
+    let dir = TempDir::new("privacy-unstattable");
+    for name in [TEAM_FILES, MEMBERS] {
+        std::os::unix::fs::symlink(name, dir.path().join(name)).unwrap();
+    }
+    let store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+    for name in [TEAM_FILES, MEMBERS] {
+        assert!(store.problems().iter().any(|p| p.contains(name)), "{name}: {:?}", store.problems());
+    }
+}
+
 #[test]
 fn private_and_archived_files_survive_a_restart_and_a_removed_file_drops_out() {
     let dir = TempDir::new("privacy-restart");

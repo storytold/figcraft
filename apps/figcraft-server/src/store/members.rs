@@ -219,10 +219,11 @@ impl Invitation {
     }
 }
 
-/// Read the team at `root` (none kept yet: an empty one), or why it can't be read.
+/// Read the team at `root` (none kept yet: an empty one), or why it can't be read (also when
+/// whether it is there can't be told).
 pub(super) fn load(root: &Path) -> Result<Roster, String> {
     let path = root.join(MEMBERS);
-    if !path.exists() {
+    if !path.try_exists().map_err(|e| format!("{MEMBERS} can't be read ({e})"))? {
         return Ok(Roster::default());
     }
     disk::read_capped(&path, 16 << 20).and_then(|b| serde_json::from_slice(&b).map_err(|e| format!("{MEMBERS} is damaged ({e})")))
