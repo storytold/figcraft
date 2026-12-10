@@ -12,9 +12,11 @@
 //! your own asks first; removing someone asks first), a search shows for many people, and Use on
 //! another device… shows a link to copy; anyone leaves; the Join a team dialog, opened from a
 //! browser invitation, joins and shows the team, and asks no name for a device link; and the Share
-//! popover of a team file copies its link, never the key.
+//! popover of a team file copies its link, never the key. A private file's card has a lock and its
+//! menu shares it again (another's makes it private); Archive takes a file out of the rows into the
+//! team's Archive, whose Restore brings it back; and the Private option makes new files private.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use egui::accesskit::{Node, Role as A11yRole};
@@ -46,6 +48,9 @@ struct Script {
     /// Studio's projects and the project of each of its files in one (Lab keeps none).
     projects: Vec<ProjectInfo>,
     placed: BTreeMap<String, String>,
+    /// Studio's private files (whom each is private to) and archived files.
+    private: BTreeMap<String, String>,
+    archived: BTreeSet<String>,
     /// Files put in the team.
     published: Vec<PublishOptions>,
     invites: Vec<InviteInfo>,
@@ -105,15 +110,37 @@ impl Script {
     fn answer(&mut self, server: &str, req: Admin) -> AdminReply {
         match req {
             Admin::Team => AdminReply::Team { web: team_of(server).web, files: self.files_of(server) },
+            // Someone else's private files are never listed (you are m1).
             Admin::TeamProjects => AdminReply::TeamProjects {
                 web: team_of(server).web,
                 files: self
                     .files_of(server)
                     .into_iter()
-                    .map(|f| ProjectFile { private_to: None, archived: false, project: self.placed.get(&f.file.id).cloned(), team: f })
+                    .filter(|f| self.private.get(&f.file.id).is_none_or(|m| m == "m1"))
+                    .map(|f| ProjectFile {
+                        private_to: self.private.get(&f.file.id).cloned(),
+                        archived: self.archived.contains(&f.file.id),
+                        project: self.placed.get(&f.file.id).cloned(),
+                        team: f,
+                    })
                     .collect(),
                 projects: self.projects.clone(),
             },
+            Admin::SetPrivate { file, member } => {
+                match member {
+                    Some(m) => self.private.insert(file, m),
+                    None => self.private.remove(&file),
+                };
+                AdminReply::Done
+            }
+            Admin::SetArchived { file, archived } => {
+                if archived {
+                    self.archived.insert(file);
+                } else {
+                    self.archived.remove(&file);
+                }
+                AdminReply::Done
+            }
             Admin::CreateProject { name } if self.projects.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) => {
                 AdminReply::Failed { reason: format!("the team already has a project named {name}: choose another name") }
             }
@@ -912,4 +939,165 @@ fn a_server_older_than_projects_groups_by_name_and_offers_no_project_actions() {
     click(&mut h, &shapes, "New board");
     assert_eq!(put_in(&script), None);
     assert!(asked(&script, |r| matches!(r, Admin::CreateProject { .. } | Admin::MoveFile { .. })).is_empty());
+}
+
+/// Studio's page, its project Archive renamed Drafts (the team's Archive is another thing), after
+/// `prepare` changed what its server keeps.
+fn studio_page(prepare: impl FnOnce(&mut Script)) -> (Harness, Shared, Vec<Shape>) {
+    let (mut h, script) = harness(&[(STUDIO, KEY)]);
+    let mut sc = script.lock().unwrap();
+    sc.projects[0].name = "Drafts".into();
+    prepare(&mut sc);
+    drop(sc);
+    let shapes = h.frames(1);
+    let shapes = click(&mut h, &shapes, "Studio");
+    (h, script, shapes)
+}
+
+/// The card of the file titled `title` (a screen reader's name for it starts with the title).
+fn card_node(h: &mut Harness, title: &str) -> Node {
+    let start = format!("{title}, ");
+    a11y_tree(h).into_iter().find(|n| n.label().is_some_and(|l| l.starts_with(&start))).unwrap_or_else(|| panic!("no card {title:?}"))
+}
+
+/// How often Studio was asked to make `file` private to `member` (`None`: the team's again).
+fn set_private(script: &Shared, file: &str, member: Option<&str>) -> usize {
+    script
+        .lock()
+        .unwrap()
+        .asked
+        .iter()
+        .filter(|(_, r)| matches!(r, Some(Admin::SetPrivate { file: f, member: m }) if f == file && m.as_deref() == member))
+        .count()
+}
+
+#[test]
+fn a_private_files_card_has_a_lock_and_its_menu_shares_it_and_makes_others_private() {
+    // Notes is private to you; Grace's private Plans never reach the app.
+    let (mut h, script, shapes) = studio_page(|sc| {
+        sc.private.insert("f3".into(), "m1".into());
+        sc.files[0].1.push(file("f4", "Plans", 40));
+        sc.private.insert("f4".into(), "m2".into());
+    });
+    assert!(has_text(&shapes, "Notes") && !has_text(&shapes, "Plans"), "{:?}", names(&shapes));
+    assert_eq!(card_node(&mut h, "Notes").description(), Some("Only you see this file"), "a lock that says so");
+    assert_eq!(card_node(&mut h, "Trail map").description(), None);
+    // Its menu shares it with the team again.
+    let shapes = h.frames(1);
+    let shapes = secondary_click(&mut h, text_center(&shapes, "Notes"));
+    assert!(has_text(&shapes, "Share with the team") && !has_text(&shapes, "Make private") && has_text(&shapes, "Archive"), "{:?}", names(&shapes));
+    click(&mut h, &shapes, "Share with the team");
+    assert_eq!(set_private(&script, "f3", None), 1);
+    assert_eq!(toast(&h), "Shared Notes with the team");
+    assert_eq!(card_node(&mut h, "Notes").description(), None, "the lock goes");
+    // Another file's menu makes it private to you.
+    let shapes = h.frames(1);
+    let shapes = secondary_click(&mut h, text_center(&shapes, "Trail map"));
+    click(&mut h, &shapes, "Make private");
+    assert_eq!(set_private(&script, "f1", Some("m1")), 1);
+    assert_eq!(toast(&h), "Only you see Trail map now");
+    assert_eq!(card_node(&mut h, "Trail map").description(), Some("Only you see this file"));
+    // Someone who only views makes nothing private and archives nothing.
+    let team = &mut h.app.session.prefs.teams[0];
+    (team.access, team.admin) = (Access::View, false);
+    let shapes = h.frames(2);
+    let shapes = secondary_click(&mut h, text_center(&shapes, "Lodges"));
+    assert!(has_text(&shapes, "Copy link") && !has_text(&shapes, "Make private") && !has_text(&shapes, "Archive"), "{:?}", names(&shapes));
+    no_key(&h);
+}
+
+/// What Studio was asked to archive (`true`) or restore, file by file.
+fn archived(script: &Shared) -> Vec<(String, bool)> {
+    script
+        .lock()
+        .unwrap()
+        .asked
+        .iter()
+        .filter_map(|(_, r)| match r {
+            Some(Admin::SetArchived { file, archived }) => Some((file.clone(), *archived)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn archiving_moves_a_file_from_the_rows_into_the_archive_whose_restore_brings_it_back() {
+    let (mut h, script, shapes) = studio_page(|_| {});
+    assert!(!has_text(&shapes, "Archive"), "no Archive while nothing is archived: {:?}", names(&shapes));
+    let shapes = secondary_click(&mut h, text_center(&shapes, "Lodges"));
+    click(&mut h, &shapes, "Archive");
+    assert_eq!(archived(&script), [("f2".to_string(), true)]);
+    assert_eq!(toast(&h), "Archived Lodges: it is in the team's Archive now");
+    let shapes = h.frames(2);
+    assert!(!has_text(&shapes, "Lodges") && has_text(&shapes, "Trail map"), "out of Hike's row: {:?}", names(&shapes));
+    assert_eq!(h.app.inspect()["teams"]["teams"][0]["archived"], 1);
+    // The sidebar's Archive, after the projects: archived files by project, each with Restore.
+    let y = |shapes: &[Shape], t: &str| text_center(shapes, t).y;
+    assert!(y(&shapes, "Archive") > y(&shapes, "No project"), "after the projects");
+    let shapes = click(&mut h, &shapes, "Archive");
+    assert_eq!(h.app.inspect()["teams"]["archive"], true);
+    assert!(has_text(&shapes, "Lodges") && has_text(&shapes, "Restore") && !has_text(&shapes, "Trail map"), "{:?}", names(&shapes));
+    let restore = named(&a11y_tree(&mut h), "Restore Lodges").clone();
+    assert_eq!(restore.role(), A11yRole::Button);
+    // It still opens.
+    let shapes = h.frames(1);
+    let shapes = click(&mut h, &shapes, "Lodges");
+    assert_eq!(script.lock().unwrap().joined, [member_link(STUDIO, "f2", KEY)]);
+    // Restored: back in Hike's row.
+    click(&mut h, &shapes, "Restore");
+    assert_eq!(archived(&script).last(), Some(&("f2".to_string(), false)));
+    assert_eq!(toast(&h), "Restored Lodges");
+    let shapes = h.frames(2);
+    assert!(
+        has_text(&shapes, "Nothing is archived. Archive in a file's menu takes it out of the project rows and keeps it here."),
+        "{:?}",
+        names(&shapes)
+    );
+    let shapes = click(&mut h, &shapes, "← All projects");
+    assert!(has_text(&shapes, "Lodges") && !has_text(&shapes, "Archive"), "{:?}", names(&shapes));
+    no_key(&h);
+}
+
+/// Studio said the file it was given last is on the server as `file`.
+fn on_server(h: &mut Harness, script: &Shared, file: &str) {
+    let published = Published {
+        server: STUDIO.into(),
+        file: file.into(),
+        name: "Untitled".into(),
+        edit: figcraft_engine::team::team_link(STUDIO, file),
+        view: String::new(),
+        owner: None,
+        expires: None,
+    };
+    script.lock().unwrap().events.push(LiveEvent::Published(published));
+    h.frames(4);
+}
+
+#[test]
+fn the_private_option_makes_new_files_private_to_you_once_they_are_on_the_server() {
+    let (mut h, script, _) = studio_page(|_| {});
+    let toggle = named(&a11y_tree(&mut h), "Private").clone();
+    assert_eq!((toggle.role(), toggle.toggled()), (A11yRole::CheckBox, Some(egui::accesskit::Toggled::False)), "off at first");
+    let shapes = h.frames(1);
+    click(&mut h, &shapes, "Private");
+    assert_eq!(h.app.inspect()["teams"]["newPrivate"], true);
+    assert_eq!(named(&a11y_tree(&mut h), "Private").toggled(), Some(egui::accesskit::Toggled::True));
+    let shapes = h.frames(1);
+    click(&mut h, &shapes, "New board");
+    assert!(!h.app.ui.home, "opened at once");
+    assert!(asked(&script, |r| matches!(r, Admin::SetPrivate { .. })).is_empty(), "it has no id before it is on the server");
+    on_server(&mut h, &script, "n1");
+    assert_eq!(set_private(&script, "n1", Some("m1")), 1);
+    // Off again: the next new file is the team's.
+    let shapes = home(&mut h);
+    click(&mut h, &shapes, "Private");
+    let shapes = h.frames(1);
+    click(&mut h, &shapes, "New design file");
+    on_server(&mut h, &script, "n2");
+    assert_eq!(asked(&script, |r| matches!(r, Admin::SetPrivate { .. })).len(), 1);
+    // A server older than projects keeps no private files: no option there.
+    let (mut lab, _) = harness(&[(LAB, LAB_KEY)]);
+    let shapes = lab.frames(1);
+    let shapes = click(&mut lab, &shapes, "Lab");
+    assert!(has_text(&shapes, "New design file") && !has_text(&shapes, "Private"), "{:?}", names(&shapes));
 }

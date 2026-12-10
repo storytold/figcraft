@@ -10,6 +10,12 @@
 //! without: a file's project is then the part of its name before " · ", and there are no project
 //! actions. Renaming a team file you have open renames it on its server too ([`renamed`]).
 //!
+//! A file private to you shows a lock; its menu shares it with the team again, and Make private
+//! makes another file yours alone. The Private option beside the new-file buttons makes new files
+//! private to you at once. Archive in a file's menu takes it out of the project rows: the team's
+//! Archive (in the sidebar after its projects, with a count) lists the archived files project by
+//! project, each with Restore.
+//!
 //! Its Members page ([`members`]) shows who is in the team and their roles; admins invite people in
 //! one click and change roles inline. The Join a team dialog takes an invitation link and a name
 //! (none for a link that adds this device to an existing member); the browser opens it filled in
@@ -50,6 +56,8 @@ const GAP: f32 = 16.0;
 const CARD_MIN: f32 = 180.0;
 const MAX_COLS: usize = 5;
 const CARD_TEXT: f32 = 42.0;
+/// The widest an archived file's row gets.
+const ARCHIVE_ROW: f32 = 760.0;
 
 /// Which page of a team shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,6 +77,8 @@ pub enum Narrow {
     Project(String),
     /// Those in no project.
     Loose,
+    /// Its archived files, project by project.
+    Archive,
 }
 
 /// The Join a team dialog.
@@ -121,6 +131,9 @@ pub struct TeamsUi {
     /// The Join a team dialog (open when `Some`).
     pub join: Option<JoinForm>,
     new_project: Option<NewProject>,
+    /// New files made from a team's pages are private to you (the Private option beside the
+    /// new-file buttons; off until turned on).
+    new_private: bool,
     /// Rename… was chosen for a project or a file, with the name being typed.
     renaming: Option<(Renaming, String)>,
     /// Remove project… was chosen (team, id, name): the question shows.
@@ -223,16 +236,16 @@ struct Group {
 
 /// The team's files by project: each of its projects by name (an empty one too), then the files in
 /// no project when there are some. On a server older than projects: the parts of names before
-/// " · ", most recently changed first.
+/// " · ", most recently changed first. Archived files are left out ([`archive_groups`]).
 fn groups(now: &TeamNow) -> Vec<Group> {
-    let files = now.files.as_deref().unwrap_or_default();
+    let files: Vec<&TeamFile> = now.current().collect();
     let mut out: Vec<Group> = match &now.projects {
         Some(projects) => projects
             .iter()
             .map(|p| Group {
                 view: Narrow::Project(p.id.clone()),
                 name: p.name.clone(),
-                files: files.iter().filter(|f| now.placed.get(&f.file) == Some(&p.id)).cloned().collect(),
+                files: files.iter().filter(|f| now.placed.get(&f.file) == Some(&p.id)).map(|f| (*f).clone()).collect(),
             })
             .collect(),
         None => {
@@ -256,6 +269,36 @@ fn groups(now: &TeamNow) -> Vec<Group> {
         g.files.sort_by_key(|f| std::cmp::Reverse(f.updated));
     }
     out
+}
+
+/// The team's archived files by project: each project that has some, by name, then those in no
+/// project; most recently changed first.
+fn archive_groups(now: &TeamNow) -> Vec<Group> {
+    let archived: Vec<&TeamFile> = now.archive().collect();
+    let of = |project: Option<&str>| -> Vec<TeamFile> {
+        let mut files: Vec<TeamFile> =
+            archived.iter().filter(|f| now.file_project(&f.file).map(|p| p.id.as_str()) == project).map(|f| (*f).clone()).collect();
+        files.sort_by_key(|f| std::cmp::Reverse(f.updated));
+        files
+    };
+    let mut out: Vec<Group> = now
+        .projects
+        .iter()
+        .flatten()
+        .map(|p| Group { view: Narrow::Project(p.id.clone()), name: p.name.clone(), files: of(Some(&p.id)) })
+        .filter(|g| !g.files.is_empty())
+        .collect();
+    let loose = of(None);
+    if !loose.is_empty() {
+        out.push(Group { view: Narrow::Loose, name: tr("No project").to_string(), files: loose });
+    }
+    out
+}
+
+/// `file` is private to you: its lock badge shows (a server lists no one else's private files,
+/// not even to an admin).
+fn mine(team: &JoinedTeam, now: &TeamNow, file: &str) -> bool {
+    now.private_to(file) == Some(team.member.as_str())
 }
 
 // ---- the sidebar ------------------------------------------------------------------------------
@@ -296,6 +339,16 @@ pub fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, left: Rect, mut y: f32
             let id = Id::unique(("home_team_project", &team.server, &g.view));
             if side_row(ui, t, row(y, 28.0, 26.0), id, None, &g.name, &g.files.len().to_string(), current, false) {
                 go(app, &team.server, g.view.clone(), Page::Files);
+            }
+            y += 28.0;
+        }
+        // Its archived files, after the projects (while it has some, or its page shows).
+        let archived = now.archive().count();
+        let current = shown && app.ui.teams.page == Page::Files && app.ui.teams.view == Narrow::Archive;
+        if (archived > 0 || current) && y + 28.0 <= bottom - 34.0 {
+            let id = Id::unique(("home_team_archive", &team.server));
+            if side_row(ui, t, row(y, 28.0, 26.0), id, Some(Icon::Archive), tr("Archive"), &archived.to_string(), current, false) {
+                go(app, &team.server, Narrow::Archive, Page::Files);
             }
             y += 28.0;
         }
@@ -431,13 +484,18 @@ fn problems(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
     }
 }
 
-/// The team's files: its projects as rows of cards, or one project's (or those in no project).
+/// The team's files: its projects as rows of cards, or one project's (or those in no project), or
+/// its archived files.
 fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
     let now = app.session.team_now(&team.server).cloned().unwrap_or_default();
+    if app.ui.teams.view == Narrow::Archive {
+        archive_page(app, ui, t, team, &now);
+        return;
+    }
     let all = groups(&now);
     let view = app.ui.teams.view.clone();
     let group = match &view {
-        Narrow::All => None,
+        Narrow::All | Narrow::Archive => None,
         Narrow::Loose => Some(all.iter().find(|g| g.view == Narrow::Loose).cloned().unwrap_or_else(|| Group {
             view: Narrow::Loose,
             name: tr("No project").to_string(),
@@ -456,7 +514,7 @@ fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
     if group.is_some() && link_button(ui, t, tr("← All projects")) {
         app.ui.teams.view = Narrow::All;
     }
-    let count = group.as_ref().map_or_else(|| now.files.as_ref().map_or(0, Vec::len), |g| g.files.len());
+    let count = group.as_ref().map_or_else(|| now.current().count(), |g| g.files.len());
     let can_edit = may_edit(team);
     // A project of a server that keeps them: new files go in it, and it can be renamed and removed.
     let project = match &view {
@@ -475,13 +533,19 @@ fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
                 app.ui.teams.drawn = None;
             }
             if can_edit {
-                // Made at once, in the project whose page this is (else in none), and opened.
+                // Made at once, in the project whose page this is (else in none), and opened;
+                // with Private on, private to you as soon as it is on the server.
                 let into = project.as_ref().map(|p| p.id.clone());
+                let private = app.ui.teams.new_private && kept(&now);
                 if widgets::button(ui, tr("New board"), false, true).clicked() {
-                    new_file(app, &team.server, true, into.clone());
+                    new_file(app, &team.server, true, into.clone(), private);
                 }
                 if widgets::button(ui, tr("New design file"), true, true).clicked() {
-                    new_file(app, &team.server, false, into);
+                    new_file(app, &team.server, false, into, private);
+                }
+                // A server older than projects keeps no private files either.
+                if kept(&now) && private_toggle(ui, t, app.ui.teams.new_private).clicked() {
+                    app.ui.teams.new_private = !app.ui.teams.new_private;
                 }
             }
             let resp = widgets::text_input(ui, Id::unique("team_search"), &mut app.ui.teams.query, 200.0, tr("Search files"));
@@ -557,11 +621,147 @@ fn files_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam) {
 }
 
 /// Make a new design file (or a `board`) in the team on `server`, in `project` (`None`: in none),
-/// and open it at once: the home screen gives way to it.
-fn new_file(app: &mut FigApp, server: &str, board: bool, project: Option<String>) {
-    if app.run("team.new", json!({"team": server, "board": board, "project": project})).is_some() {
+/// `private` to you or the team's, and open it at once: the home screen gives way to it.
+fn new_file(app: &mut FigApp, server: &str, board: bool, project: Option<String>, private: bool) {
+    if app.run("team.new", json!({"team": server, "board": board, "project": project, "private": private})).is_some() {
         app.ui.home = false;
     }
+}
+
+/// The Private option beside the new-file buttons: a checkbox with a lock, as wide as its label.
+fn private_toggle(ui: &mut Ui, t: &Tokens, on: bool) -> egui::Response {
+    let label = tr("Private");
+    let galley = ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text);
+    let (rect, resp) = ui.allocate_exact_size(vec2(14.0 + 6.0 + 12.0 + 4.0 + galley.size().x + 6.0, widgets::FIELD_H), Sense::click());
+    a11y::checkbox(&resp, label, on);
+    let resp = resp.on_hover_text(tr("New files made here are private to you: only you see them until you share them with the team."));
+    let rtl = crate::i18n::right_to_left();
+    let at = |x: f32, w: f32| widgets::flip_rect(rtl, rect, Rect::from_min_size(pos2(rect.min.x + x, rect.center().y - w / 2.0), vec2(w, w)));
+    let b = at(0.0, 14.0);
+    if on {
+        ui.painter().rect_filled(b, CornerRadius::same(3), t.accent);
+        icons::paint(ui.painter(), b.shrink(1.5), Icon::Check, t.accent_on);
+    } else {
+        ui.painter().rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
+    }
+    icons::paint(ui.painter(), at(20.0, 12.0), Icon::Lock, t.icon);
+    let (x, align) = if rtl { (rect.max.x - 36.0, Align2::RIGHT_CENTER) } else { (rect.min.x + 36.0, Align2::LEFT_CENTER) };
+    ui.painter().text(pos2(x, rect.center().y), align, label, regular(11.0), t.text);
+    focus_ring(ui, t, rect, &resp, 4);
+    resp
+}
+
+/// The team's Archive: its archived files, project by project (by name, then those in no project),
+/// each with Restore. They are kept and still open, but stay out of the project rows.
+fn archive_page(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, now: &TeamNow) {
+    if link_button(ui, t, tr("← All projects")) {
+        app.ui.teams.view = Narrow::All;
+    }
+    let count = now.archive().count();
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            heading(ui, t, tr("Archive"));
+            widgets::label(ui, &format!("{} · {}", server_host(&team.server), trn("{n} files", count, &[])), t.text_secondary);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let resp = widgets::text_input(ui, Id::unique("team_search"), &mut app.ui.teams.query, 200.0, tr("Search files"));
+            a11y::text(&resp, tr("Search files"), &app.ui.teams.query);
+        });
+    });
+    widgets::label(ui, tr("Archived files are kept and still open, but stay out of the project rows."), t.text_secondary);
+    problems(app, ui, t, team);
+    if let Some(session) = app.ui.live.home_join {
+        crate::live::join_status(app, ui, t, session);
+    }
+    if now.files.is_none() {
+        widgets::label(ui, &trf("Asking {server}…", &[("server", &server_host(&team.server))]), t.text_secondary);
+        return;
+    }
+    let query = app.ui.teams.query.trim().to_lowercase();
+    let shown: Vec<Group> = archive_groups(now)
+        .into_iter()
+        .map(|g| Group { files: g.files.into_iter().filter(|f| query.is_empty() || f.name.to_lowercase().contains(&query)).collect(), ..g })
+        .filter(|g| !g.files.is_empty())
+        .collect();
+    ui.add_space(6.0);
+    egui::ScrollArea::vertical().id_salt("team_archive").auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if shown.is_empty() {
+            ui.add_space(12.0);
+            let empty = if query.is_empty() {
+                tr("Nothing is archived. Archive in a file's menu takes it out of the project rows and keeps it here.").to_string()
+            } else {
+                trf("Nothing matches “{query}”.", &[("query", &app.ui.teams.query.trim())])
+            };
+            widgets::label(ui, &empty, t.text_secondary);
+            return;
+        }
+        for g in &shown {
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(egui::RichText::new(&g.name).font(semibold(15.0)).color(t.text));
+                widgets::label(ui, &trn("{n} files", g.files.len(), &[]), t.text_secondary);
+            });
+            ui.add_space(6.0);
+            for f in &g.files {
+                archived_row(app, ui, t, team, now, f);
+            }
+        }
+        ui.add_space(32.0);
+    });
+}
+
+/// An archived file's row: its mark, title and when it changed (with a lock when it is private to
+/// you), and Restore for those who may. A click opens it; its menu is a card's.
+fn archived_row(app: &mut FigApp, ui: &mut Ui, t: &Tokens, team: &JoinedTeam, now: &TeamNow, f: &TeamFile) {
+    let server = team.server.as_str();
+    // Restore stays near the name on a wide page.
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(ARCHIVE_ROW), 48.0), Sense::hover());
+    let row = r.shrink2(vec2(0.0, 2.0));
+    let resp = ui.interact(row, Id::unique(("team_archived", server, &f.file)), Sense::click());
+    let title = title(now, f).to_string();
+    let detail = crate::online::activity(f.updated, f.people.into());
+    a11y::button(&resp, &format!("{title}, {detail}"));
+    if resp.hovered() {
+        ui.painter().rect_filled(row, CornerRadius::same(6), t.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    focus_ring(ui, t, row, &resp, 6);
+    let rtl = crate::i18n::right_to_left();
+    let at = |x: f32, w: f32, h: f32| widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(row.min.x + x, row.center().y - h / 2.0), vec2(w, h)));
+    icons::paint(ui.painter(), at(12.0, 18.0, 18.0), Icon::Frame, t.icon_secondary);
+    // Restore, at the far end, for whoever may archive it.
+    let can_restore = may_edit(team);
+    let restore_w = if can_restore { ui.painter().layout_no_wrap(tr("Restore").to_string(), regular(11.0), t.text).size().x + 24.0 } else { 0.0 };
+    let mut lead = 42.0;
+    let resp = if mine(team, now, &f.file) {
+        // On the title's line.
+        let lock = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(row.min.x + lead, row.center().y - 15.0), vec2(14.0, 14.0)));
+        icons::paint(ui.painter(), lock, Icon::Lock, t.icon);
+        lead += 20.0;
+        a11y::describe(&resp, tr("Only you see this file"));
+        let over = ui.ctx().pointer_hover_pos().is_some_and(|p| lock.expand(4.0).contains(p));
+        if over { resp.on_hover_text(tr("Only you see this file")) } else { resp }
+    } else {
+        resp
+    };
+    let room = (row.width() - lead - restore_w - 24.0).max(40.0);
+    let (x, align) = if rtl { (row.max.x - lead, Align2::RIGHT_CENTER) } else { (row.min.x + lead, Align2::LEFT_CENTER) };
+    ui.painter().text(pos2(x, row.center().y - 8.0), align, widgets::elide_font(ui, &title, room, semibold(12.0)), semibold(12.0), t.text);
+    let (x, align) = if rtl { (row.max.x - 42.0, Align2::RIGHT_CENTER) } else { (row.min.x + 42.0, Align2::LEFT_CENTER) };
+    ui.painter().text(pos2(x, row.center().y + 9.0), align, widgets::elide_font(ui, &detail, room, regular(11.0)), regular(11.0), t.text_secondary);
+    let mut action = resp.clicked().then_some(CardAction::Open);
+    if can_restore {
+        let place = at(row.width() - 8.0 - restore_w, restore_w, widgets::FIELD_H);
+        let b = ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| widgets::button(ui, tr("Restore"), false, true)).inner;
+        a11y::named_button(&b, &trf("Restore {file}", &[("file", &title)]));
+        if b.clicked() {
+            action = Some(CardAction::Archive(false));
+        }
+    }
+    file_menu(ui, &resp, team, now, f, &mut action);
+    act(app, ui.ctx(), team, f, &title, action);
 }
 
 /// One project: its name (to its own page) and file count, then a row of its newest files (or that
@@ -625,11 +825,16 @@ enum CardAction {
     /// Move it to this project (`None`: to none).
     Move(Option<(String, String)>),
     Rename,
+    /// Make it private to you (`true`) or share it with the team again.
+    Private(bool),
+    /// Archive it (`true`) or restore it.
+    Archive(bool),
 }
 
-/// A file: a picture place, its title and when it changed (and who is in it). A click opens it;
-/// its context menu (a secondary click, or Shift+F10) opens it, copies its link and, for those who
-/// may edit, moves it to another project (on a server that keeps them) and renames it.
+/// A file: a picture place, its title and when it changed (and who is in it), with a lock on one
+/// private to you. A click opens it; its context menu (a secondary click, or Shift+F10) opens it,
+/// copies its link and, for those who may edit, moves it to another project (on a server that
+/// keeps them), renames it, makes it private or shares it again, and archives it.
 #[allow(clippy::too_many_arguments)]
 fn card(app: &mut FigApp, ui: &mut Ui, t: &Tokens, r: Rect, thumb_h: f32, team: &JoinedTeam, now: &TeamNow, f: &TeamFile) {
     let server = team.server.as_str();
@@ -643,6 +848,15 @@ fn card(app: &mut FigApp, ui: &mut Ui, t: &Tokens, r: Rect, thumb_h: f32, team: 
     ui.painter().rect_stroke(thumb, CornerRadius::same(8), Stroke::new(1.0, if resp.hovered() { t.accent } else { t.border }), StrokeKind::Inside);
     focus_ring(ui, t, thumb, &resp, 8);
     let rtl = crate::i18n::right_to_left();
+    let resp = if mine(team, now, &f.file) {
+        let badge = widgets::flip_rect(rtl, thumb, Rect::from_min_size(pos2(thumb.max.x - 30.0, thumb.min.y + 8.0), vec2(22.0, 22.0)));
+        lock_badge(ui, t, badge);
+        a11y::describe(&resp, tr("Only you see this file"));
+        let over = ui.ctx().pointer_hover_pos().is_some_and(|p| badge.contains(p));
+        if over { resp.on_hover_text(tr("Only you see this file")) } else { resp }
+    } else {
+        resp
+    };
     let (x, align) = if rtl { (r.max.x - 2.0, Align2::RIGHT_CENTER) } else { (r.min.x + 2.0, Align2::LEFT_CENTER) };
     let w = r.width() - 4.0;
     ui.painter().text(pos2(x, thumb.max.y + 15.0), align, widgets::elide_font(ui, &title, w, semibold(12.0)), semibold(12.0), t.text);
@@ -650,40 +864,80 @@ fn card(app: &mut FigApp, ui: &mut Ui, t: &Tokens, r: Rect, thumb_h: f32, team: 
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    let mut action = resp.clicked().then_some(CardAction::Open);
+    file_menu(ui, &resp, team, now, f, &mut action);
+    act(app, ui.ctx(), team, f, &title, action);
+}
+
+/// The lock on a file private to you, in `r`.
+fn lock_badge(ui: &Ui, t: &Tokens, r: Rect) {
+    ui.painter().rect_filled(r, CornerRadius::same(5), t.panel);
+    ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Lock, t.icon);
+}
+
+/// A file's context menu on `resp` (a secondary click, or Shift+F10 with the keyboard on it): Open
+/// and Copy link; for those who may edit, Move to (on a server that keeps projects) and Rename…;
+/// Make private or Share with the team, and Archive or Restore, as the file and the member allow.
+fn file_menu(ui: &mut Ui, resp: &egui::Response, team: &JoinedTeam, now: &TeamNow, f: &TeamFile, action: &mut Option<CardAction>) {
     let can_edit = may_edit(team);
     let here = now.placed.get(&f.file).cloned();
-    let mut action = resp.clicked().then_some(CardAction::Open);
+    let yours = mine(team, now, &f.file);
+    let archived = now.is_archived(&f.file);
     // Its menu opens from the keyboard too: Shift+F10 on the card that has it.
     let keyed = resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
-    crate::right::context_popup_or_keys(&resp, keyed).width(220.0).show(|ui| {
-        if crate::right::menu_item(ui, tr("Open"), "") {
-            action = Some(CardAction::Open);
+    let item = |ui: &mut Ui, label: &str, chosen: CardAction, action: &mut Option<CardAction>| {
+        if crate::right::menu_item(ui, label, "") {
+            *action = Some(chosen);
             ui.close();
         }
-        if crate::right::menu_item(ui, tr("Copy link"), "") {
-            action = Some(CardAction::CopyLink);
-            ui.close();
-        }
+    };
+    crate::right::context_popup_or_keys(resp, keyed).width(220.0).show(|ui| {
+        item(ui, tr("Open"), CardAction::Open, action);
+        item(ui, tr("Copy link"), CardAction::CopyLink, action);
         if let Some(projects) = now.projects.as_ref().filter(|_| can_edit) {
             ui.menu_button(tr("Move to"), |ui| {
                 for p in projects {
                     if crate::right::menu_check(ui, here.as_deref() == Some(p.id.as_str()), &p.name, "") {
-                        action = Some(CardAction::Move(Some((p.id.clone(), p.name.clone()))));
+                        *action = Some(CardAction::Move(Some((p.id.clone(), p.name.clone()))));
                         ui.close();
                     }
                 }
                 widgets::separator(ui);
                 if crate::right::menu_check(ui, here.is_none(), tr("No project"), "") {
-                    action = Some(CardAction::Move(None));
+                    *action = Some(CardAction::Move(None));
                     ui.close();
                 }
             });
         }
-        if can_edit && crate::right::menu_item(ui, tr("Rename…"), "") {
-            action = Some(CardAction::Rename);
-            ui.close();
+        if can_edit {
+            item(ui, tr("Rename…"), CardAction::Rename, action);
+        }
+        // Private and archived files need a server that keeps projects.
+        if !kept(now) {
+            return;
+        }
+        // Your own private file goes back to the team at any access; making one private needs
+        // edit access, as archiving does.
+        if yours || can_edit {
+            widgets::separator(ui);
+        }
+        if yours {
+            item(ui, tr("Share with the team"), CardAction::Private(false), action);
+        } else if can_edit {
+            item(ui, tr("Make private"), CardAction::Private(true), action);
+        }
+        let archive = can_edit;
+        if archive {
+            item(ui, if archived { tr("Restore") } else { tr("Archive") }, CardAction::Archive(!archived), action);
         }
     });
+}
+
+/// Do what a file's card or row (or its menu) asked for.
+fn act(app: &mut FigApp, ctx: &egui::Context, team: &JoinedTeam, f: &TeamFile, title: &str, action: Option<CardAction>) {
+    let server = team.server.as_str();
+    let here = app.session.team_now(server).and_then(|n| n.placed.get(&f.file).cloned());
     match action {
         Some(CardAction::Open) => open(app, server, &f.file),
         Some(CardAction::CopyLink) => copy_file_link(app, server, &team.web, &f.file),
@@ -692,18 +946,37 @@ fn card(app: &mut FigApp, ui: &mut Ui, t: &Tokens, r: Rect, thumb_h: f32, team: 
         Some(CardAction::Move(to)) => {
             let (project, name) = to.map_or((None, tr("No project").to_string()), |(id, name)| (Some(id), name));
             let said = trf("Moved {file} to {project}", &[("file", &title), ("project", &name)]);
-            let done: crate::Done = Box::new(move |app, ctx, _| {
-                app.toast(said);
-                ctx.request_repaint();
-            });
-            app.run_background(ui.ctx(), "team.moveFile", json!({"team": server, "file": f.file, "project": project}), done);
+            app.run_background(ctx, "team.moveFile", json!({"team": server, "file": f.file, "project": project}), toast_when_done(said));
         }
         Some(CardAction::Rename) => {
             app.ui.teams.renaming = Some((Renaming::File { team: server.to_string(), file: f.file.clone() }, f.name.clone()));
             app.ui.teams.focus_rename = true;
         }
+        Some(CardAction::Private(private)) => {
+            let said =
+                if private { trf("Only you see {file} now", &[("file", &title)]) } else { trf("Shared {file} with the team", &[("file", &title)]) };
+            let params = json!({"team": server, "file": f.file, "private": private});
+            app.run_background(ctx, "team.setPrivate", params, toast_when_done(said));
+        }
+        Some(CardAction::Archive(archived)) => {
+            let said = if archived {
+                trf("Archived {file}: it is in the team's Archive now", &[("file", &title)])
+            } else {
+                trf("Restored {file}", &[("file", &title)])
+            };
+            let params = json!({"team": server, "file": f.file, "archived": archived});
+            app.run_background(ctx, "team.setArchived", params, toast_when_done(said));
+        }
         None => {}
     }
+}
+
+/// What a command run in the background does when it is done: say `said`.
+fn toast_when_done(said: String) -> crate::Done {
+    Box::new(move |app, ctx, _| {
+        app.toast(said);
+        ctx.request_repaint();
+    })
 }
 
 /// Open `file` of the team on `server` with the member's key; its tab shows once it arrives.
@@ -732,7 +1005,14 @@ fn copy_file_link(app: &mut FigApp, server: &str, web: &str, file: &str) {
 pub(crate) fn share_rows(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
     let Some(m) = app.session.live().member.clone().filter(|m| !m.file.is_empty()) else { return false };
     let web = app.session.teams().iter().find(|t| same_server(&t.server, &m.server)).map(|t| t.web.clone()).unwrap_or_default();
-    widgets::label(ui, tr("A file of your team: everyone in it opens the link with their own access."), t.text_secondary);
+    let me = app.session.teams().iter().find(|t| same_server(&t.server, &m.server)).map(|t| t.member.clone());
+    let private = app.session.team_now(&m.server).and_then(|n| n.private_to(&m.file)).is_some_and(|p| Some(p) == me.as_deref());
+    let about = if private {
+        tr("A private file of your team: only you open the link until you share the file with the team.")
+    } else {
+        tr("A file of your team: everyone in it opens the link with their own access.")
+    };
+    widgets::label(ui, about, t.text_secondary);
     if widgets::button(ui, tr("Copy link"), true, true).clicked() {
         copy_file_link(app, &m.server, &web, &m.file);
     }
@@ -1036,6 +1316,8 @@ pub fn inspect(app: &FigApp) -> Value {
             let now = app.session.team_now(&t.server);
             let files = now.and_then(|n| n.files.as_ref());
             let project = |f: &TeamFile| now.and_then(|n| n.file_project(&f.file)).map(|p| p.name.clone());
+            let private = |f: &TeamFile| now.and_then(|n| n.private_to(&f.file));
+            let archived = |f: &TeamFile| now.is_some_and(|n| n.is_archived(&f.file));
             let groups = now.filter(|n| n.files.is_some()).map(groups);
             json!({
                 "team": t.server,
@@ -1043,7 +1325,8 @@ pub fn inspect(app: &FigApp) -> Value {
                 "me": t.name,
                 "access": t.access.id(),
                 "admin": t.admin,
-                "files": files.map(|f| f.iter().map(|f| json!({"file": f.file, "name": f.name, "project": project(f)})).collect::<Vec<_>>()),
+                "files": files.map(|f| f.iter().map(|f| json!({"file": f.file, "name": f.name, "project": project(f), "privateTo": private(f), "archived": archived(f)})).collect::<Vec<_>>()),
+                "archived": now.map(|n| n.archive().count()),
                 "keepsProjects": now.is_some_and(kept),
                 "projects": groups.map(|g| g.into_iter().filter(|g| g.view != Narrow::Loose).map(|g| g.name).collect::<Vec<_>>()),
                 "members": now.and_then(|n| n.members.as_ref()).map(|m| m.iter().map(|m| json!({"id": m.id, "name": m.name, "role": MemberRole::of(m.access, m.admin).id(), "online": m.online})).collect::<Vec<_>>()),
@@ -1055,7 +1338,7 @@ pub fn inspect(app: &FigApp) -> Value {
         .collect();
     let s = &app.ui.teams;
     let (project, loose) = match &s.view {
-        Narrow::All => (None, false),
+        Narrow::All | Narrow::Archive => (None, false),
         Narrow::Project(p) => (Some(p.as_str()), false),
         Narrow::Loose => (None, true),
     };
@@ -1065,6 +1348,8 @@ pub fn inspect(app: &FigApp) -> Value {
         "page": match s.page { Page::Files => "files", Page::Members => "members" },
         "project": project,
         "noProject": loose,
+        "archive": s.view == Narrow::Archive,
+        "newPrivate": s.new_private,
         "teams": teams,
         "joinDialog": s.join.is_some(),
         "joinAddsDevice": s.join.as_ref().is_some_and(|j| parse_invitation(j.link.trim()).is_ok_and(|i| i.device)),
