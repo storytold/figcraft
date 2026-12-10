@@ -119,9 +119,10 @@ impl Mix {
 }
 
 /// The timeline's sound: decoded files, the output once one is needed, and the shared mix.
-#[derive(Default)]
 pub struct Sound {
     decoded: HashMap<String, Decoded>,
+    /// The most decoded stereo frames kept at once, across files ([`BUDGET_FRAMES`]).
+    budget: usize,
     mix: Arc<Mutex<Mix>>,
     /// The output, opened the first time a page with audio plays (or why it couldn't be).
     out: Option<Result<output::Output, String>>,
@@ -133,6 +134,16 @@ pub struct Sound {
 
 /// Frames the preview plays on a clock that stands still before the output counts as stopped.
 const STALL_FRAMES: u32 = 60;
+
+/// Decoded sound kept at most, in stereo frames: 256 MiB of samples, about 11 minutes at 48 kHz.
+/// A file that doesn't fit beside the others isn't played, and says why.
+const BUDGET_FRAMES: usize = (256 << 20) / size_of::<[f32; 2]>();
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self { decoded: HashMap::new(), budget: BUDGET_FRAMES, mix: Arc::default(), out: None, synced: None, stalled: 0 }
+    }
+}
 
 fn locked(mix: &Mutex<Mix>) -> std::sync::MutexGuard<'_, Mix> {
     mix.lock().unwrap_or_else(PoisonError::into_inner)
@@ -149,9 +160,17 @@ impl Sound {
     }
 
     /// The decoded file kept under `source`, once it is ready; starts decoding it the first time,
-    /// and `Err` when it can't be played.
+    /// and `Err` when it can't be played. One file decodes at a time, within what the budget has
+    /// left, so the decoded samples never pass it.
     pub fn clip(&mut self, doc: &Document, source: &str) -> Result<Option<Arc<Clip>>, String> {
-        let entry = self.decoded.entry(source.to_string()).or_insert_with(|| decode(doc, source));
+        if !self.decoded.contains_key(source) {
+            if self.decoded.values().any(|d| matches!(d, Decoded::Loading(_))) {
+                return Ok(None);
+            }
+            let used: usize = self.decoded.values().map(|d| if let Decoded::Ready(c) = d { c.sound.frames.len() } else { 0 }).sum();
+            self.decoded.insert(source.to_string(), decode(doc, source, self.budget.saturating_sub(used)));
+        }
+        let Some(entry) = self.decoded.get_mut(source) else { return Ok(None) };
         if let Decoded::Loading(rx) = entry {
             *entry = match rx.try_recv() {
                 Ok(Ok(clip)) => Decoded::Ready(Arc::new(clip)),
@@ -239,10 +258,24 @@ impl Sound {
         self.stalled = 0;
     }
 
-    /// Stops the sound and lets go of every decoded file (the timeline closed, or no file is open).
+    /// Stops the sound and lets go of every decoded file (the timeline closed).
     pub fn release(&mut self) {
         self.stop();
         self.decoded.clear();
+    }
+
+    /// Lets go of the decoded files no page of `docs` (the open documents) has a track on.
+    pub fn keep_files_of<'a>(&mut self, docs: impl IntoIterator<Item = &'a Document>) {
+        if self.decoded.is_empty() {
+            return;
+        }
+        let mut used = std::collections::HashSet::new();
+        for doc in docs {
+            for page in doc.pages.iter().filter_map(|p| doc.node(*p)) {
+                used.extend(motion::audio_of(page).iter().map(|t| t.source.as_str()));
+            }
+        }
+        self.decoded.retain(|source, _| used.contains(source.as_str()));
     }
 
     /// Whether the output is asked to play.
@@ -254,11 +287,11 @@ impl Sound {
 
 /// Starts decoding the file kept under `source`: on a thread of its own, as a long file takes a
 /// while; in the browser, which has no decoders, it fails at once.
-fn decode(doc: &Document, source: &str) -> Decoded {
+fn decode(doc: &Document, source: &str, budget: usize) -> Decoded {
     let Some(bytes) = doc.images.get(source).and_then(|i| i.bytes()) else {
         return Decoded::Failed("the sound file is missing from this document".into());
     };
-    let job = move || figcraft_format::audio::decode(&bytes).map(Clip::new);
+    let job = move || figcraft_format::audio::decode(&bytes, budget).map(Clip::new);
     if cfg!(target_arch = "wasm32") {
         return match job() {
             Ok(clip) => Decoded::Ready(Arc::new(clip)),
@@ -340,23 +373,62 @@ mod tests {
         }
     }
 
-    /// Only the shown page's files stay decoded, and nothing once the timeline lets go.
-    #[test]
-    fn files_no_track_plays_are_not_kept_decoded() {
+    /// A session whose page has a track on a WAV of each of `ms`, and those tracks' files.
+    fn with_tracks(ms: &[u32]) -> (figcraft_engine::Session, figcraft_doc::NodeId, Vec<String>) {
         use base64::Engine as _;
         let mut session = figcraft_engine::Session::new();
         let page = session.page().unwrap();
-        let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(100, 8000));
-        session.execute("motion.audio", &serde_json::json!({"data": data})).unwrap();
+        for ms in ms {
+            let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(*ms, 8000));
+            session.execute("motion.audio", &serde_json::json!({"data": data})).unwrap();
+        }
+        let sources = figcraft_doc::anim::motion::audio_of(session.doc().unwrap().node(page).unwrap()).iter().map(|t| t.source.clone()).collect();
+        (session, page, sources)
+    }
+
+    /// `source` once its decoding has finished.
+    fn decoded(s: &mut Sound, doc: &figcraft_doc::Document, source: &str) -> Result<Arc<Clip>, String> {
+        for _ in 0..500 {
+            if let Some(clip) = s.clip(doc, source)? {
+                return Ok(clip);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{source} never finished decoding");
+    }
+
+    /// Only the shown page's files stay decoded, those of open documents once the timeline is
+    /// gone, and nothing once it lets go.
+    #[test]
+    fn files_no_track_plays_are_not_kept_decoded() {
+        let (session, page, sources) = with_tracks(&[100]);
         let doc = session.doc().unwrap();
-        let source = figcraft_doc::anim::motion::audio_of(doc.node(page).unwrap())[0].source.clone();
         let mut s = Sound::default();
-        let _ = s.clip(doc, &source);
-        let _ = s.clip(doc, "a deleted track's file");
+        decoded(&mut s, doc, &sources[0]).unwrap();
+        assert!(decoded(&mut s, doc, "a deleted track's file").is_err());
         s.sync(doc, page, &TimelineSettings::default(), false, 0.0);
-        assert_eq!(s.decoded.keys().collect::<Vec<_>>(), [&source]);
+        assert_eq!(s.decoded.keys().collect::<Vec<_>>(), [&sources[0]]);
+        s.keep_files_of([doc]);
+        assert_eq!(s.decoded.len(), 1, "its document is still open");
+        s.keep_files_of([]);
+        assert!(s.decoded.is_empty(), "its document closed");
+        decoded(&mut s, doc, &sources[0]).unwrap();
         s.release();
         assert!(s.decoded.is_empty());
+    }
+
+    /// Decoded sound stays within its budget: a file that doesn't fit beside the others is refused
+    /// and says why, and fits once the others are gone.
+    #[test]
+    fn decoded_sound_stays_within_its_budget() {
+        let (session, _, sources) = with_tracks(&[100, 150]);
+        let doc = session.doc().unwrap();
+        let mut s = Sound { budget: 1500, ..Sound::default() };
+        let first = decoded(&mut s, doc, &sources[0]).unwrap();
+        assert!(first.sound.frames.len() <= 1500);
+        assert!(decoded(&mut s, doc, &sources[1]).is_err_and(|why| why.contains("memory")), "800 + 1200 frames don't fit in 1500");
+        s.release();
+        assert!(decoded(&mut s, doc, &sources[1]).is_ok(), "alone it fits");
     }
 
     #[test]

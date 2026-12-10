@@ -52,18 +52,33 @@ pub fn length_ms(bytes: &[u8]) -> Result<u32, String> {
     Ok(ms as u32)
 }
 
-/// The samples of sound file `bytes`, block by block, mixed down to stereo; at most [`MAX_MS`].
-pub fn decode(bytes: &[u8]) -> Result<Sound, String> {
+/// The samples of sound file `bytes`, block by block, mixed down to stereo; at most [`MAX_MS`],
+/// and refused rather than kept past `budget` frames.
+pub fn decode(bytes: &[u8], budget: usize) -> Result<Sound, String> {
     let mut dec = opened(bytes)?;
     let rate = dec.info().sample_rate;
     if rate == 0 {
         return Err("this sound file holds no sound".into());
     }
     let cap = (u64::from(rate) * u64::from(MAX_MS) / 1000) as usize;
+    let over = || {
+        let mib = budget.saturating_mul(size_of::<[f32; 2]>()) >> 20;
+        Err(format!("this sound file needs more memory than is left for timeline sound ({mib} MiB)"))
+    };
     let mut frames = Vec::new();
+    if dec.length_known() {
+        let known = usize::try_from(dec.info().frames).unwrap_or(usize::MAX).min(cap);
+        if known > budget {
+            return over();
+        }
+        frames.reserve_exact(known);
+    }
     while frames.len() < cap {
         let Some(block) = dec.next_block().map_err(|e| format!("this sound file can't be read: {e}"))? else { break };
         let n = block.frames().min(cap - frames.len());
+        if frames.len() + n > budget {
+            return over();
+        }
         frames.extend((0..n).map(|i| stereo(&block.channels, i)));
     }
     Ok(Sound { rate, frames })
@@ -101,7 +116,7 @@ mod tests {
     fn a_wav_reads_its_length_and_plays_its_tone() {
         let wav = test_wav(1500, 8000);
         assert_eq!(length_ms(&wav), Ok(1500));
-        let sound = decode(&wav).unwrap();
+        let sound = decode(&wav, usize::MAX).unwrap();
         assert_eq!((sound.rate, sound.frames.len()), (8000, 12_000));
         let [l, r] = sound.at_ms(1.0);
         assert!(l != 0.0 && l == r, "a mono tone on both sides: {l} {r}");
@@ -113,7 +128,7 @@ mod tests {
     fn what_is_not_sound_is_refused_with_a_reason() {
         for bytes in [&b""[..], b"not a sound file at all", &[0u8; 64]] {
             assert!(length_ms(bytes).is_err());
-            assert!(decode(bytes).is_err());
+            assert!(decode(bytes, usize::MAX).is_err());
         }
     }
 
@@ -121,6 +136,13 @@ mod tests {
     fn a_file_longer_than_the_longest_timeline_is_refused() {
         let wav = test_wav(MAX_MS + 1000, 100);
         assert!(length_ms(&wav).is_err_and(|e| e.contains("longer")));
+    }
+
+    #[test]
+    fn a_file_past_the_memory_budget_is_refused() {
+        let wav = test_wav(1000, 8000);
+        assert!(decode(&wav, 8000).is_ok_and(|s| s.frames.len() <= 8000));
+        assert!(decode(&wav, 7999).is_err_and(|e| e.contains("memory")));
     }
 
     #[test]

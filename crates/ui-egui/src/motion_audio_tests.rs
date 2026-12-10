@@ -112,7 +112,7 @@ fn delete_removes_the_picked_track() {
     assert!(tracks(&u).is_empty());
 }
 
-/// The sound stops when the timeline stops drawing: the interface hidden, or back home.
+/// The sound stops in the very frame the timeline stops drawing: the interface hidden, or back home.
 #[test]
 fn the_sound_stops_when_the_timeline_goes_away() {
     let mut u = with_track();
@@ -126,13 +126,11 @@ fn the_sound_stops_when_the_timeline_goes_away() {
     play(&mut u);
     u.app.session.ds_mut().unwrap().view.ui_hidden = true;
     u.frame(vec![]);
-    u.frame(vec![]);
     assert!(!u.app.ui.motion.sound.playing(), "stopped with the interface hidden");
 
     u.app.session.ds_mut().unwrap().view.ui_hidden = false;
     play(&mut u);
     u.app.ui.home = true;
-    u.frame(vec![]);
     u.frame(vec![]);
     assert!(!u.app.ui.motion.sound.playing(), "stopped on the home screen");
 }

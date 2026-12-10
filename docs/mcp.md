@@ -1564,7 +1564,8 @@ The tracks play with the preview in the desktop app on Windows and macOS, and th
 playhead with it. Elsewhere they keep their place and timing but are silent, and the row says so:
 "Silent in this build" (Linux and FreeBSD), "Silent in the browser" (the web build, which can't
 add sound files either) or "Silent: no sound output" (no output device, or it stopped). A file
-that can't be decoded says "Can't be played". Sound isn't part of any export yet.
+that can't be decoded says "Can't be played", as does one that doesn't fit in the memory the preview
+keeps for decoded sound (256 MiB, about 11 minutes of 48 kHz sound across a page's tracks). Sound isn't part of any export yet.
 
 `motion.audio {path | data, name?, page?, start?}` adds a track (`data` is base64; `page` is the
 current page when left out; `start` in ms), `motion.audioUpdate {id, page?, start?, trimIn?,

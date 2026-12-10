@@ -31,6 +31,6 @@ pub fn length_ms(_bytes: &[u8]) -> Result<u32, String> {
 }
 
 /// No sound file is decoded in the browser.
-pub fn decode(_bytes: &[u8]) -> Result<Sound, String> {
+pub fn decode(_bytes: &[u8], _budget: usize) -> Result<Sound, String> {
     Err(UNAVAILABLE.into())
 }

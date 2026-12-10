@@ -39,19 +39,21 @@ pub(crate) fn icon_button(
     resp
 }
 
-/// Each frame, before the timeline may draw. The timeline says where it is each frame it draws
-/// (for sound files dropped on it); one that didn't draw last frame (hidden interface, narrow
-/// window, home, presenting) is no longer previewing, so its sound stops too, and with no file left
-/// nothing decoded is needed.
+/// Each frame, before the timeline may draw: it says where it is each frame it draws (for sound
+/// files dropped on it, and for [`end_frame`]).
 pub fn begin_frame(app: &mut FigApp) {
-    if app.ui.motion.area.take().is_some() {
+    app.ui.motion.area = None;
+}
+
+/// Each frame, after everything drew. A timeline that didn't draw this frame (hidden interface,
+/// narrow window, home, presenting) is no longer previewing, so its sound stops at once, and the
+/// decoded files of documents that closed are let go.
+pub fn end_frame(app: &mut FigApp) {
+    if app.ui.motion.area.is_some() {
         return;
     }
-    if app.has_files() {
-        app.ui.motion.sound.stop();
-    } else {
-        app.ui.motion.sound.release();
-    }
+    app.ui.motion.sound.stop();
+    app.ui.motion.sound.keep_files_of(app.session.docs.iter().map(|d| &*d.doc));
 }
 
 /// Opens or closes Motion mode, widening the right panel to the inspector while it is open.
