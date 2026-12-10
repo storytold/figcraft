@@ -280,6 +280,18 @@ fn draw_fliph(p: &P) {
     p.fill(&[(9.0, 3.0), (14.0, 13.0), (9.0, 13.0)]);
 }
 
+/// A speaker with two sound waves (`on`), or crossed out.
+fn speaker(p: &P, on: bool) {
+    p.poly(&[(2.5, 6.0), (5.0, 6.0), (8.5, 3.0), (8.5, 13.0), (5.0, 10.0), (2.5, 10.0)], true);
+    if on {
+        p.arc(8.5, 8.0, 3.0, -FRAC_PI_4, FRAC_PI_4);
+        p.arc(8.5, 8.0, 5.5, -FRAC_PI_4, FRAC_PI_4);
+    } else {
+        p.line(10.5, 6.0, 14.0, 10.0);
+        p.line(14.0, 6.0, 10.5, 10.0);
+    }
+}
+
 /// Draw `icon` on the 16-unit grid through `p`, which maps grid units to the target box.
 fn draw(p: &P, icon: Icon) {
     use Icon::*;
@@ -1094,6 +1106,8 @@ fn draw(p: &P, icon: Icon) {
             p.fill_rect(4.0, 3.0, 6.5, 13.0, 0.5);
             p.fill_rect(9.5, 3.0, 12.0, 13.0, 0.5);
         }
+        Sound => speaker(p, true),
+        SoundOff => speaker(p, false),
         Vote => {
             p.rect(2.5, 8.5, 13.5, 13.5, 1.0);
             p.poly(&[(5.5, 8.5), (5.5, 2.5), (10.5, 2.5), (10.5, 8.5)], false);

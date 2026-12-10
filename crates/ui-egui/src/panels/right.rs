@@ -39,7 +39,7 @@ pub use menu::{
     blend_menu, context_popup, context_popup_or_keys, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup,
     menu_row,
 };
-pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_rect};
+pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_menu, row_rect};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
 #[cfg(test)]
 pub(crate) use stroke::open_settings as open_stroke_settings;

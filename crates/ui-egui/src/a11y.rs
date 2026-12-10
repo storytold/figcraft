@@ -764,7 +764,7 @@ fn last_widget(ctx: &Context, id: Id) -> Option<egui::WidgetRect> {
 
 /// The first control of `layer` the last frame drew (not the area itself: egui's `Area` senses
 /// clicks on its background as `<area id>.with("move")`).
-fn first_in(ctx: &Context, layer: LayerId) -> Option<Id> {
+pub(crate) fn first_in(ctx: &Context, layer: LayerId) -> Option<Id> {
     let background = layer.id.with("move");
     ctx.viewport(|v| {
         v.prev_pass.widgets.get_layer(layer).find(|w| w.enabled && w.sense.is_focusable() && w.rect.is_positive() && w.id != background).map(|w| w.id)

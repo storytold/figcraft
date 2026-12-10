@@ -14,6 +14,16 @@ fn loop_notice(names: &str) -> String {
     format!("Components contain each other's instances ({names}): those instances stop where they would show themselves")
 }
 
+/// The page a file joined from a session opens on: the one set with `page.setOpening` (the page
+/// flagged `opening`, which syncs with the page; see [`opening_choice`] for two chosen at once),
+/// else the first page that isn't a divider. The page the file was saved or published on (its
+/// `current_page`) doesn't decide; files and servers from before the flag open on the first page.
+///
+/// [`opening_choice`]: crate::cmd::page::opening_choice
+fn joined_opening_page(doc: &Document) -> Option<NodeId> {
+    crate::cmd::page::opening_choice(doc).or_else(|| doc.first_open_page())
+}
+
 /// A session that starts reconnecting forgets who's here (that comes again with the next welcome;
 /// edits wait for it), and the host's signal support until it says it reads them again (a
 /// spotlight of yours goes out again then).
@@ -26,6 +36,8 @@ fn reset_for_reconnect(live: &mut Live) {
     live.shared_versions = false;
     live.chats.clear();
     live.chat.clear();
+    live.high_fives = false;
+    live.hands.clear();
     live.spotlight = None;
     // What the dropped connection had waiting goes again once it is back.
     live.upload_bytes = (0, 0);
@@ -216,6 +228,7 @@ impl Session {
             Event::PeerLeft(peer) => {
                 live.presence.remove(&peer);
                 live.chats.remove(&peer);
+                live.hands.forget(peer);
                 if live.spotlight == Some(peer) {
                     live.spotlight = None;
                 }
@@ -282,14 +295,18 @@ impl Session {
         }
     }
 
-    /// Someone's cursor chat or spotlight in session `id` (checked again: the host is untrusted
+    /// Someone's cursor chat, spotlight, emote or high-five in session `id` (checked again: the host is untrusted
     /// too), or the host saying it reads them.
     fn live_signal_in(&mut self, id: SessionId, peer: u32, sig: Signal) {
         let Some(sig) = sig.clean() else { return };
         let Some(live) = self.live.sessions.get_mut(&id) else { return };
         let name = live.peers.get(&peer).map(|p| p.name.clone());
         match (sig.kind.as_str(), name) {
-            (Signal::READY, _) if live.info.as_ref().is_some_and(|i| i.me == peer) => {
+            // The host takes high-fives too.
+            (Signal::READY, _) if sig.text == Signal::HIGH_FIVE && live.info.as_ref().is_some_and(|i| i.me == peer) => {
+                live.high_fives = true;
+            }
+            (Signal::READY, _) if sig.text.is_empty() && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.signals = true;
                 if live.spotlighting {
                     self.live.send(id, [ClientMsg::Signal(Signal::spotlight(true))]);
@@ -303,6 +320,13 @@ impl Session {
             }
             (Signal::CHAT, Some(_)) => {
                 live.chats.insert(peer, sig.text);
+            }
+            // Someone's hand, or yours passed back with the host's verdict (`live_hand_in` checks
+            // who).
+            (Signal::HIGH_FIVE, _) => {
+                if let Some((to, met)) = sig.high_five_of() {
+                    Session::live_hand_in(live, peer, to, met);
+                }
             }
             (Signal::EMOTE, Some(name)) => {
                 let (Some((kind, page, x, y)), Some(uid)) = (sig.emote_of(), live.doc_uid) else { return };
@@ -477,8 +501,12 @@ impl Session {
                 (uid, Some(doc))
             }
             (Some(Role::Guest), None) => {
-                // The session's file gets a tab of its own, in front.
-                let ds = DocState::new(client.document().clone(), None);
+                // The session's file gets a tab of its own, in front, on its opening page.
+                let mut ds = DocState::new(client.document().clone(), None);
+                if let Some(page) = joined_opening_page(&ds.doc).filter(|p| *p != ds.page) {
+                    ds.page = page;
+                    ds.zoom_to_fit();
+                }
                 self.message = Some(match crate::components::cycle_text(&ds.doc) {
                     Some(names) => format!("Joined {}. {}", ds.doc.name, loop_notice(&names)),
                     None => format!("Joined {}", ds.doc.name),

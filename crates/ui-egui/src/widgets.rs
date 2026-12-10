@@ -1800,8 +1800,14 @@ pub fn slider(
         let ring = if resp.hovered() || resp.dragged() { crate::theme::ACCENT } else { t.border_strong };
         p.circle_stroke(pos2(x, track.center().y), 6.0, Stroke::new(1.0, ring));
     }
+    if resp.has_focus() {
+        p.rect_stroke(rect, CornerRadius::same(5), Stroke::new(2.0, t.focus), StrokeKind::Inside);
+    }
     if resp.double_clicked() {
         return Some((None, true));
+    }
+    if let Some(v) = slider_keys(ui, &resp, value, min, max) {
+        return Some((Some(v), true));
     }
     if (resp.dragged() || resp.clicked() || resp.drag_started())
         && let Some(pos) = resp.interact_pointer_pos()
@@ -1813,6 +1819,37 @@ pub fn slider(
         return value.map(|v| (Some(v), true));
     }
     None
+}
+
+/// What the keys do to a [`slider`] that has the keyboard: the left and down arrows take a
+/// twentieth of the range off, the right and up arrows add one (a hundredth with Shift), Home and
+/// End go to either end. A mixed value moves from the start. The arrows stay with the slider
+/// instead of moving the keyboard elsewhere.
+fn slider_keys(ui: &Ui, resp: &Response, value: Option<f64>, min: f64, max: f64) -> Option<f64> {
+    if !resp.has_focus() {
+        return None;
+    }
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+    let now = value.unwrap_or(min);
+    ui.input_mut(|i| {
+        let step = (max - min) / if i.modifiers.shift { 100.0 } else { 20.0 };
+        use egui::Key;
+        let mods = i.modifiers;
+        let steps = [(Key::ArrowLeft, -1.0), (Key::ArrowDown, -1.0), (Key::ArrowRight, 1.0), (Key::ArrowUp, 1.0)]
+            .into_iter()
+            .map(|(key, dir)| i.count_and_consume_key(mods, key) as f64 * dir)
+            .sum::<f64>();
+        let to = if i.consume_key(mods, Key::Home) {
+            min
+        } else if i.consume_key(mods, Key::End) {
+            max
+        } else if steps != 0.0 {
+            now + steps * step
+        } else {
+            return None;
+        };
+        Some(to.clamp(min, max))
+    })
 }
 
 /// [`swatch`] with the screen reader's name for the field it belongs to, so a panel's swatches
