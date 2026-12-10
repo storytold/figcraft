@@ -420,13 +420,23 @@ fn with_bleed(doc: &Document, root: NodeId, b: f64) -> Option<Document> {
     let n = doc.node(root).filter(|n| n.kind.is_frame_like())?;
     let mut d = doc.clone();
     // Its children go into a pass-through group, in the order they are drawn, so their order
-    // (reversed in some auto layouts) and their masks stay among themselves.
-    let order: Vec<NodeId> = n.paint_order().collect();
-    if !order.is_empty() {
-        let g = d.create(root, NodeKind::Group, "", 0.0, 0.0, 0.0, 0.0).ok()?;
-        d.node_mut(g)?.blend = BlendMode::PassThrough;
-        for c in order {
-            d.reparent(c, g, None).ok()?;
+    // (reversed in some auto layouts) and their masks stay among themselves. A reversed layout
+    // reverses whole mask runs (a mask stays under what it masks): each run with a mask goes
+    // into a pass-through group of its own, so it masks only its own layers, as before.
+    let runs = doc.paint_runs(n);
+    if !runs.is_empty() {
+        let pass = |d: &mut Document, parent: NodeId| -> Option<NodeId> {
+            let g = d.create(parent, NodeKind::Group, "", 0.0, 0.0, 0.0, 0.0).ok()?;
+            d.node_mut(g)?.blend = BlendMode::PassThrough;
+            Some(g)
+        };
+        let g = pass(&mut d, root)?;
+        for run in runs {
+            let ids = n.children.get(run).unwrap_or(&[]);
+            let into = if ids.len() > 1 { pass(&mut d, g)? } else { g };
+            for c in ids {
+                d.reparent(*c, into, None).ok()?;
+            }
         }
     }
     if let Some(l) = d.node_mut(root)?.layout.as_mut() {
