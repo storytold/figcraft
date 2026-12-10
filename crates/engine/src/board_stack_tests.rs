@@ -510,6 +510,56 @@ fn a_move_by_nothing_stacks_nothing() {
 }
 
 #[test]
+fn a_sticky_moved_with_a_frame_does_not_stack_onto_one_inside_it() {
+    let mut s = board();
+    let fr = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 600, "height": 600})).unwrap(), "id");
+    let inner = id(&s.execute("board.sticky", &json!({"x": 100, "y": 100, "parent": fr})).unwrap(), "id");
+    let loose = sticky(&mut s, 1200.0, 0.0);
+    // The frame alone goes under the loose sticky: a frame drops nothing.
+    let d = bx(&s, loose).center() - bx(&s, inner).center();
+    s.execute("transform.move", &json!({"ids": [fr], "dx": d.x, "dy": d.y})).unwrap();
+    assert!(bx(&s, inner).contains(bx(&s, loose).center()), "loose's middle is on inner");
+    let parents = |s: &Session| (node(s, loose).parent, node(s, inner).parent);
+    let before = parents(&s);
+    s.execute("transform.move", &json!({"ids": [fr, loose], "dx": 30, "dy": 10})).unwrap();
+    assert_eq!(parents(&s), before, "moved together, neither takes the other");
+    assert!(stacks(&s).is_empty());
+}
+
+#[test]
+fn a_drop_lands_on_the_sticky_on_top() {
+    let mut s = board();
+    let (a, b) = (sticky(&mut s, 0.0, 0.0), sticky(&mut s, 60.0, 60.0));
+    // `a` is older, then brought in front of `b`.
+    s.execute("arrange.front", &json!({"ids": [a]})).unwrap();
+    let c = sticky(&mut s, 1200.0, 0.0);
+    let spot = bx(&s, a).intersect(bx(&s, b)).center();
+    let d = spot - bx(&s, c).center();
+    s.execute("transform.move", &json!({"ids": [c], "dx": d.x, "dy": d.y})).unwrap();
+    let k = stack_of(s.doc().unwrap(), c).expect("c stacked");
+    assert_eq!(stack_of(s.doc().unwrap(), a), Some(k), "c joins the sticky in front");
+    assert_eq!(stack_of(s.doc().unwrap(), b), None, "not the one behind it");
+}
+
+#[test]
+fn a_sticky_an_arrow_stacks_selects_its_stack_and_the_next_arrow_moves_it() {
+    let mut s = board();
+    let (a, b) = (sticky(&mut s, 0.0, 0.0), sticky(&mut s, 1200.0, 0.0));
+    // b's middle just right of a: one step left puts it on a.
+    let (ra, rb) = (bx(&s, a), bx(&s, b));
+    s.execute("transform.move", &json!({"ids": [b], "dx": ra.x1 + 0.5 - rb.center().x, "dy": ra.center().y - rb.center().y})).unwrap();
+    assert!(stacks(&s).is_empty(), "not yet on a");
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.execute("transform.nudge", &json!({"dx": -1, "dy": 0})).unwrap();
+    let k = stack_of(s.doc().unwrap(), b).expect("b stacked");
+    assert_eq!(s.selection(), [k], "the stack is selected");
+    let was = bx(&s, k);
+    s.execute("transform.nudge", &json!({"dx": 0, "dy": 1})).unwrap();
+    assert!(bx(&s, k).y0 > was.y0, "the stack moved");
+    assert_eq!(stack_stickies(s.doc().unwrap(), k).len(), 2, "whole");
+}
+
+#[test]
 fn a_deleted_count_comes_back() {
     let mut s = board();
     let ids = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();

@@ -239,27 +239,30 @@ pub(super) fn lay_out(doc: &mut Document, id: NodeId) -> Result<()> {
 }
 
 /// The stack or loose sticky a sticky `s` moved with `moved` and let go with its middle at `mid`
-/// lands on: on its page, shown, unlocked and not one moved with it (the newest when several are).
+/// lands on: on its page, shown, unlocked, neither moved with it nor inside a layer that was, and
+/// the topmost on the canvas when several are.
 fn drop_target(doc: &Document, s: NodeId, mid: Point, moved: &[NodeId]) -> Option<NodeId> {
-    let page = doc.page_of(s);
+    let page = doc.page_of(s)?;
     let own = stack_of(doc, s);
     let takes = |n: &Node| match n.board {
         Some(BoardItem::Stack { .. }) => stack_stickies(doc, n.id).len() < STACK_MAX,
         Some(BoardItem::Sticky { .. }) => stack_of(doc, n.id).is_none(),
         _ => false,
     };
-    doc.nodes()
-        .filter(|n| n.id != s && Some(n.id) != own && n.visible && !n.locked && !moved.contains(&n.id) && takes(n))
-        .filter(|n| doc.page_of(n.id) == page && !in_instance(doc, n.id) && doc.world_bounds(n.id).is_some_and(|r| r.contains(mid)))
-        .filter(|n| reachable(doc, n.id))
-        .map(|n| n.id)
-        .max()
-}
-
-/// Whether every container `id` lies in is shown and unlocked: what a drop can land in (a hidden
-/// or locked frame or section keeps its contents out of reach, as for any other drop).
-fn reachable(doc: &Document, id: NodeId) -> bool {
-    doc.ancestors(id).iter().all(|a| doc.node(*a).is_some_and(|k| k.is_page() || (k.visible && !k.locked)))
+    // The page in paint order, bottom to top: the last layer that takes the drop is on top.
+    let (mut top, mut todo) = (None, vec![page]);
+    while let Some(id) = todo.pop() {
+        let Some(n) = doc.node(id) else { continue };
+        // A hidden, locked or moving layer takes nothing, and nor does anything inside it.
+        if id != page && (!n.visible || n.locked || moved.contains(&id)) {
+            continue;
+        }
+        if id != s && Some(id) != own && takes(n) && !in_instance(doc, id) && doc.world_bounds(id).is_some_and(|r| r.contains(mid)) {
+            top = Some(id);
+        }
+        todo.extend(n.paint_order().rev());
+    }
+    top
 }
 
 /// The selection after a drag that ended: a sticky the drop put in a stack (one it was not in when

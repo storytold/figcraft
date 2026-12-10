@@ -225,8 +225,17 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if changed {
-        crate::board::stack_drops(&mut work, &moved, &ids);
+        // A sticky the arrow stacked stands for its stack, so the next arrow moves the stack, as
+        // after a drag.
+        let stacked = if crate::board::stack_drops(&mut work, &moved, &ids) {
+            Some(crate::board::select_stacks(s.doc()?, &work, &s.selection())).filter(|sel| *sel != s.selection())
+        } else {
+            None
+        };
         s.ds_mut()?.doc = std::sync::Arc::new(work);
+        if let Some(sel) = stacked {
+            s.set_selection(sel);
+        }
     }
     ok()
 }
