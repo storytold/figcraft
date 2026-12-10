@@ -88,7 +88,7 @@ fn text_of(s: &Session, id: NodeId) -> Result<TextData> {
     }
 }
 
-/// The settings of the widget field being edited, when it has any (API 10; as strict as those of
+/// The settings of the widget field being edited, when it has any (API 13; as strict as those of
 /// every layer showing the same field), and how many more characters it takes in place of the
 /// selection.
 fn field_settings(s: &Session) -> Option<(crate::widgets::FieldOptions, usize)> {
@@ -315,9 +315,12 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
         }
         return Ok(ImeInsertion::Nothing);
     }
-    // A widget's field with a single line or a length (API 10) takes line breaks as spaces and
+    // A widget's field with a single line or a length (API 13) takes line breaks as spaces and
     // stops at its limit.
-    let normalized = match field_settings(s) {
+    let settings = field_settings(s);
+    // It takes text as typed, as `widget.setText` and the prototype's box do.
+    let field = settings.is_some();
+    let normalized = match settings {
         Some((o, room)) => {
             let fitted = o.fit(&normalized, room);
             if fitted.is_empty() {
@@ -333,8 +336,9 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
     // A commit the editor had to transform is an application edit, not a plain insertion.
     let mut outcome = if normalized == text { ImeInsertion::Plain } else { ImeInsertion::Transformed };
     let text = normalized;
-    // Code is typed as it is: no list from "- " (and no smart punctuation or link to come).
-    let code = in_code(s);
+    // Code (and a field with settings) is typed as it is: no list from "- " (and no smart
+    // punctuation or link to come).
+    let code = field || in_code(s);
     edit(s, |t, te| {
         let (a, b) = range(te);
         // "- ", "* ", "<number>. " or "1) " typed at the start of a plain paragraph starts a list

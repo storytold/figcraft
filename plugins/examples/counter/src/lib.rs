@@ -3,7 +3,7 @@
 //! calls the plugin back with the widget's state; it hands back the new state and the redrawn
 //! widget. Its menu's "Set count…" opens a panel (API 5) whose Set button redraws the widget. An SVG
 //! icon and a line (API 6) set off its label, a one-line field of at most 40 characters with a
-//! placeholder (API 10).
+//! placeholder (API 13).
 
 use figcraft_plugin_sdk::{Event, Input, Result, TextField, Value, Widget, close_ui, entry, json, render_widget, show_ui};
 
@@ -64,7 +64,7 @@ fn button(target: &str, name: &str, label: &str) -> Value {
 }
 
 /// The label field showing `label`: one line of at most [`LABEL_CHARS`], and a placeholder while
-/// it's empty (API 10).
+/// it's empty (API 13).
 fn label_field(label: &str) -> Value {
     let mut v = TextField::new("label", label.trim()).placeholder(PLACEHOLDER).max_length(LABEL_CHARS).single_line().to_value();
     if let Some(o) = v.as_object_mut() {

@@ -168,9 +168,9 @@ fn field_settings_are_checked_and_shape_values() {
     };
     let w = field(json!({"placeholder": "Add a label", "maxLength": 5, "singleLine": true})).unwrap();
     let o = &w.root.children[0].options;
-    assert!(w.uses_api_10() && w.uses_api_4());
+    assert!(w.uses_api_13() && w.uses_api_4());
     assert_eq!((o.placeholder.as_str(), o.max_length, o.single_line), ("Add a label", Some(5), true));
-    assert!(!field(json!({})).unwrap().uses_api_10(), "a plain field is an API 4 one");
+    assert!(!field(json!({})).unwrap().uses_api_13(), "a plain field is an API 4 one");
     for (extra, why) in [
         (json!({"maxLength": 0}), "from 1 to"),
         (json!({"maxLength": MAX_FIELD_CHARS + 1}), "from 1 to"),

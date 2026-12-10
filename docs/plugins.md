@@ -23,7 +23,7 @@ permissions its manifest asks for, and nothing more.
   parts calls the plugin back to redraw it from its state, which is kept in the document. Since
   API 4 a widget can also have editable text fields and a small property menu, since API 5 it
   can open its plugin's panel, whose buttons and fields redraw it, since API 6 it can draw
-  lines and SVG pictures, and since API 10 its fields can have a placeholder, a length limit and a
+  lines and SVG pictures, and since API 13 its fields can have a placeholder, a length limit and a
   single line.
 - **Permissions.** The manifest says whether the plugin only reads the document or may edit it, and
   can narrow the commands it may call. FigCraft enforces both. Since API 8 it can also name
@@ -182,7 +182,7 @@ rest of it. A widget can also carry a property menu: while it is the only layer 
 small bar over it shows its actions and toggles as buttons and its colour choices as swatches;
 using one calls the plugin back, one undo step. The labels are the plugin's own text.
 
-**Field settings (API 10).** A field can have three settings of its own. A **placeholder** is shown
+**Field settings (API 13).** A field can have three settings of its own. A **placeholder** is shown
 in the field's colours at half their opacity while the field is empty, typing into it included; it
 is never the field's value (the state keeps an empty value), and the caret starts before it. A
 **maximum length** stops typing and pasting at that many characters (a paste is cut
@@ -353,7 +353,7 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
 | `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
 | `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web) or `10` (clickable panel images and widget field settings). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web), `10` (clickable panel images) or `13` (widget field settings). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
 | `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
@@ -415,13 +415,13 @@ allocation or copy. This also applies when the configured per-call overhead is z
 read is charged for the bytes actually returned, not the requested buffer size. `calls` counts
 every ABI import, including calls which only query the reply length.
 
-## ABI (version 10)
+## ABI (version 13)
 
 Version 2 adds panels and settings to version 1, version 3 adds widgets, version 4 adds
 `save_file` and widget fields and property menus (new keys in the widget description and new
-widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back and adds a field's `placeholder`, `maxLength` and `singleLine` to the widget description (no new imports); a module written for an older version runs unchanged and gets the input it always
+widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys), version 13 adds a field's `placeholder`, `maxLength` and `singleLine` to the widget description (no new imports); a module written for an older version runs unchanged and gets the input it always
 got. A widget description with a field or a menu from a plugin whose manifest says `3` is refused, as
-is one with a line or an SVG from a manifest that says less than `6`, and one with a field setting from a manifest that says less than `10`,
+is one with a line or an SVG from a manifest that says less than `6`, and one with a field setting from a manifest that says less than `13`,
 and a FigCraft that runs an older API refuses a manifest that asks for `4` when it's imported. Strings are UTF-8 `(ptr, len)` pairs in the plugin's linear memory; all values
 are `i32`.
 
@@ -559,7 +559,7 @@ ignored in auto layout), `width` and `height`, `fill` and `stroke` (hex colours)
 layout) and `children`;
 with auto layout it hugs its contents on an axis without a size. A text has `text`, `size`,
 `color` and `bold` (with a `width` it wraps), and with API 4 may have a `field` (a name like a
-target's): the text is then an editable field showing its current value. With API 10 a field may
+target's): the text is then an editable field showing its current value. With API 13 a field may
 also have a `placeholder` (text shown, dimmer, while the field is empty: give `text` as `""`), a
 `maxLength` (1 to 1,000 characters) and `singleLine` (`true`: no line breaks); its `text` must fit
 them, layers showing the same field must give the same `maxLength` and `singleLine`, and anything
@@ -607,7 +607,7 @@ colours, and optionally `value`, one of them: the current one). Every redraw rep
   button; the palette
   picked last is remembered as a setting for next time. **From hex colours…** takes a palette of
   hex colours in the parameters form.
-- **Counter** (`counter`, API 10): a widget, a count between − and + buttons under a label; each
+- **Counter** (`counter`, API 13): a widget, a count between − and + buttons under a label; each
   click changes the count kept in the widget's state, a double-click on the label edits it (one
   line of at most 40 characters, "Add a label" while it's empty), and its
   menu resets the count, counts in tens or colours it; its **Set count…** opens a panel whose Set
@@ -682,7 +682,7 @@ never learns a path. With `"api": 7`, `input.now_ms` and `input.utc_offset_min`.
 and `"permissions": {"libraries": [...]}`, `call("library.add", &json!({"path": "icons.figcraft"}))`
 enables a library from its `assets` folder. With `"api": 9` and `"permissions": {"network": {...}}`,
 `http_request("GET", "https://catalogue.example.org/icons.json")` reads it. `TextField` describes
-a field (`TextField::new("label", &value).to_value()`), and with `"api": 10` its settings:
+a field (`TextField::new("label", &value).to_value()`), and with `"api": 13` its settings:
 `.placeholder("Add a label")`, `.max_length(40)`, `.single_line()`. Outside
 WebAssembly every host call fails, so the plugin's own logic can be unit-tested with `cargo test`.
 

@@ -80,7 +80,7 @@ pub struct WidgetNode {
     /// back with the field and its new value, which is also kept in the state under this name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub field: String,
-    /// API 10, editable fields: a placeholder, a length limit and single-line typing.
+    /// API 13, editable fields: a placeholder, a length limit and single-line typing.
     #[serde(flatten)]
     pub options: FieldOptions,
     /// Position in the parent frame (ignored inside auto layout and for the widget itself).
@@ -141,7 +141,7 @@ pub struct WidgetNode {
     pub children: Vec<WidgetNode>,
 }
 
-/// API 10: how an editable field takes its value. Left out, a field is as it was in API 4: plain
+/// API 13: how an editable field takes its value. Left out, a field is as it was in API 4: plain
 /// text of up to [`MAX_FIELD_CHARS`] characters, line breaks kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldOptions {
@@ -157,7 +157,7 @@ pub struct FieldOptions {
 }
 
 impl FieldOptions {
-    /// Whether any setting is given (the field then needs plugin API 10).
+    /// Whether any setting is given (the field then needs plugin API 13).
     pub fn is_set(&self) -> bool {
         *self != FieldOptions::default()
     }
@@ -324,8 +324,8 @@ impl WidgetRender {
         self.root.any(&|n| matches!(n.kind, WidgetKind::Line | WidgetKind::Svg))
     }
 
-    /// Whether it uses what plugin API 10 added (a field's placeholder, length or single line).
-    pub fn uses_api_10(&self) -> bool {
+    /// Whether it uses what plugin API 13 added (a field's placeholder, length or single line).
+    pub fn uses_api_13(&self) -> bool {
         self.root.any(&|n| n.options.is_set())
     }
 }

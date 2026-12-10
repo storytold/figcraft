@@ -229,7 +229,7 @@ fn a_widget_without_its_plugin_says_so_and_stays() {
     assert!(toast(&u).is_some_and(|t| t.contains("no plugin")), "{:?}", toast(&u));
 }
 
-/// A widget plugin (API 10) with a field, one line of at most 5 characters with a placeholder,
+/// A widget plugin (API 13) with a field, one line of at most 5 characters with a placeholder,
 /// and a clickable square `go`. Inserted or clicked it draws the field empty (its state stays);
 /// an edit draws nothing (the value stays).
 fn field_module() -> Vec<u8> {
@@ -279,7 +279,7 @@ fn field_setup() -> (Harness, NodeId, NodeId) {
 /// Screen A (presented) holding a widget of plugin `module`; the widget.
 fn form_setup(module: Vec<u8>) -> (Harness, NodeId) {
     let mut s = Session::new();
-    let manifest = json!({"id": "org.test.form", "name": "Form", "version": "1.0.0", "main": "w.wasm", "api": 10, "widget": true, "permissions": {"access": "read"}});
+    let manifest = json!({"id": "org.test.form", "name": "Form", "version": "1.0.0", "main": "w.wasm", "api": 13, "widget": true, "permissions": {"access": "read"}});
     ex(&mut s, "plugin.import", json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(module)}));
     let a = frame(&mut s, "A", 0.0);
     let w = id(&ex(&mut s, "widget.insert", json!({"plugin": "org.test.form", "x": 40, "y": 40})));

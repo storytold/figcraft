@@ -1,4 +1,4 @@
-//! Widget field settings (plugin API 10): a placeholder shown while a field is empty and never its
+//! Widget field settings (plugin API 13): a placeholder shown while a field is empty and never its
 //! value, a maximum length that typing, pasting and `widget.setText` keep, and single-line fields
 //! where Enter ends the edit and line breaks become spaces; on the canvas, on boards and in a
 //! presented prototype's copy. The test plugin outputs its input; on a field edit it draws nothing
@@ -38,7 +38,7 @@ fn form() -> Vec<u8> {
 
 fn session() -> (Session, NodeId) {
     let mut s = Session::new();
-    install(&mut s, manifest(ID, 10), &form());
+    install(&mut s, manifest(ID, 13), &form());
     let w = idv(&ex(&mut s, "widget.insert", json!({"plugin": ID, "x": 40, "y": 40})));
     (s, w)
 }
@@ -169,10 +169,25 @@ fn enter_ends_a_single_line_field_and_line_breaks_become_spaces() {
 }
 
 #[test]
-fn field_settings_need_api_10() {
+fn a_field_takes_typed_list_marks_as_text_like_set_text() {
+    let (mut s, w) = session();
+    // Typed a character at a time, "- " and "1. " stay as typed instead of starting a list.
+    edit(&mut s, w, 1);
+    for c in ["-", " ", "a", "\n", "1", ".", " ", "b"] {
+        ex(&mut s, "text.edit.insert", json!({"text": c}));
+    }
+    ex(&mut s, "text.edit.end", json!({}));
+    let typed = state(&mut s, w)["notes"].clone();
+    let set = ex(&mut s, "widget.setText", json!({"id": w, "field": "notes", "value": "- a\n1. b"}))["state"]["notes"].clone();
+    assert_eq!((typed, set), (json!("- a\n1. b"), json!("- a\n1. b")));
+}
+
+#[test]
+fn field_settings_need_api_13() {
     let mut s = Session::new();
-    install(&mut s, manifest("org.test.older", 9), &form());
-    assert!(err(&mut s, "widget.insert", json!({"plugin": "org.test.older"})).contains("need plugin API 10"));
+    // An API 10 plugin (clickable panel images) keeps plain fields.
+    install(&mut s, manifest("org.test.older", 10), &form());
+    assert!(err(&mut s, "widget.insert", json!({"plugin": "org.test.older"})).contains("need plugin API 13"));
     assert!(ex(&mut s, "widget.list", json!({}))["widgets"].as_array().unwrap().is_empty(), "rolled back");
     // Settings forged into a file are checked like a plugin's: junk reads as none.
     let (mut s, w) = session();
@@ -211,7 +226,7 @@ fn layers_of_one_field_keep_the_strictest_settings() {
 #[test]
 fn field_settings_work_on_a_board() {
     let mut s = Session::new();
-    install(&mut s, manifest(ID, 10), &form());
+    install(&mut s, manifest(ID, 13), &form());
     ex(&mut s, "file.newBoard", json!({}));
     let w = idv(&ex(&mut s, "widget.insert", json!({"plugin": ID, "x": 400, "y": 40})));
     assert_eq!(label(&s, w), shows_placeholder());

@@ -34,7 +34,7 @@
 //! back with [`Widget::menu`] and, for a toggle or a colour, [`Widget::value`]). With API 5 a
 //! widget's callback can [`show_ui`]: the panel's callbacks then come with both [`Input::event`] and
 //! [`Input::widget`] (its state; no target, field or menu), and [`render_widget`] redraws it.
-//! With API 10 a field can have a placeholder, a length limit and a single line ([`TextField`]).
+//! With API 13 a field can have a placeholder, a length limit and a single line ([`TextField`]).
 //!
 //! The SDK is `no_std` (it needs `alloc`); outside WebAssembly every host call fails, so a plugin's
 //! own logic can still be unit-tested on the host. See `docs/plugins.md` for the ABI underneath.
@@ -197,7 +197,7 @@ pub fn render_widget(widget: &Value) -> Result<()> {
     if host::widget_render(spec.as_bytes()) == 0 { Ok(()) } else { Err(String::from_utf8_lossy(&host::reply()).into_owned()) }
 }
 
-/// An editable text field for a widget description (API 4; its settings, API 10): a text layer
+/// An editable text field for a widget description (API 4; its settings, API 13): a text layer
 /// whose `field` names it, showing `value`. Add the look you want (`size`, `color`, `width`…) to
 /// the JSON [`TextField::to_value`] gives.
 ///
@@ -225,19 +225,19 @@ impl TextField {
         TextField { field: field.into(), value: value.into(), ..TextField::default() }
     }
 
-    /// API 10: show `text` while the field is empty.
+    /// API 13: show `text` while the field is empty.
     pub fn placeholder(mut self, text: &str) -> TextField {
         self.placeholder = text.into();
         self
     }
 
-    /// API 10: take at most `chars` characters.
+    /// API 13: take at most `chars` characters.
     pub fn max_length(mut self, chars: u32) -> TextField {
         self.max_length = Some(chars);
         self
     }
 
-    /// API 10: one line: Enter ends the edit.
+    /// API 13: one line: Enter ends the edit.
     pub fn single_line(mut self) -> TextField {
         self.single_line = true;
         self

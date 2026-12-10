@@ -11,7 +11,7 @@
 //! field's name and the plugin is called back), and a widget can have a small property menu
 //! (actions, toggles, a colour from a few) shown while it's selected (`widget.menu`). Since API 5 a
 //! callback can open the plugin's panel, whose callbacks get the widget and can redraw it
-//! ([`panel_callback`]). Since API 10 a field can have a placeholder (drawn dimmer while it's
+//! ([`panel_callback`]). Since API 13 a field can have a placeholder (drawn dimmer while it's
 //! empty, never its value), a `maxLength` and `singleLine` ([`field_options`]), which typing on
 //! the canvas and `widget.setText` both keep. See `docs/plugins.md`.
 
@@ -41,7 +41,7 @@ const TARGET: &str = "figcraft.widget.target";
 const FIELD: &str = "figcraft.widget.field";
 /// On a widget or a layer inside one: how it looks while the pointer is over it (JSON).
 const HOVER: &str = "figcraft.widget.hover";
-/// On an editable field's text layer: its settings (API 10: placeholder, length, single line; JSON).
+/// On an editable field's text layer: its settings (API 13: placeholder, length, single line; JSON).
 const FIELD_OPTIONS: &str = "figcraft.widget.field.options";
 /// On an editable field's text layer while it shows its placeholder: the field is empty.
 const PLACEHOLDER: &str = "figcraft.widget.field.placeholder";
@@ -304,8 +304,8 @@ fn callback(s: &mut Session, p: &InstalledPlugin, w: NodeId, event: Option<Value
     match out.widget.take() {
         Some(r) if m.api < 4 && r.uses_api_4() => return Err(bad("widget.render", format!("{}: fields and menus need plugin API 4", m.name))),
         Some(r) if m.api < 6 && r.uses_api_6() => return Err(bad("widget.render", format!("{}: lines and SVG need plugin API 6", m.name))),
-        Some(r) if m.api < 10 && r.uses_api_10() => {
-            return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 10", m.name)));
+        Some(r) if m.api < 13 && r.uses_api_13() => {
+            return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 13", m.name)));
         }
         Some(r) => build(s, &m.id, w, &r)?,
         None if inserting => return Err(bad("widget.insert", format!("{} drew no widget", m.name))),
@@ -342,8 +342,8 @@ pub(crate) fn panel_callback(
             e
         })?;
         if let Some(r) = out.widget.take() {
-            if m.api < 10 && r.uses_api_10() {
-                return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 10", m.name)));
+            if m.api < 13 && r.uses_api_13() {
+                return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 13", m.name)));
             }
             build(s, &m.id, w, &r)?;
         }
@@ -620,7 +620,7 @@ fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("the widget has no field `{field}` (it has: {})", all.join(", "))));
     }
     // The field's layers (more than one may show it): the value must suit all of them, so the
-    // strictest of their settings apply (API 10).
+    // strictest of their settings apply (API 13).
     let layers = field_layers(s.doc()?, w, &field);
     let options = strictest(s.doc()?, &layers, None);
     let value = match p.get("value") {
