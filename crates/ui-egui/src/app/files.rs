@@ -344,7 +344,14 @@ impl FigApp {
     /// With auto-save on, files that have a path are saved [`AUTO_SAVE_SECS`] after they last
     /// changed (not during a gesture, a live preview or while a version is shown). The file is
     /// encoded on a thread of its own, so a big one doesn't hold up the window, and written here.
-    pub(super) fn auto_save_tick(&mut self, ctx: &egui::Context, now: f64) {
+    pub(crate) fn auto_save_tick(&mut self, ctx: &egui::Context, now: f64) {
+        // A Save (the menu's, or an agent's `file.save`) is writing a file on another thread:
+        // writing here too would make one of the two refuse, as if another app had changed the
+        // file. Wait until it is committed; the window looks again shortly while it is in flight.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.async_control.has_in_flight() {
+            return;
+        }
         let mut failed = self.auto_save_done();
         // The browser has no files to save to.
         let on = !cfg!(target_arch = "wasm32") && self.session.prefs.auto_save;
