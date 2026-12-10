@@ -313,6 +313,22 @@ everything an older peer reads is unchanged; a server from before them can't rea
 `Redeem` and refuses the connection ("that message couldn't be read"), and an older app never sends
 them.
 
+**Team projects** came later within version 2 the same way. On a member connection, `teamProjects`
+is answered `teamProjects {web, files, projects}`: the team list as `team` gives it, each file
+with the id of its project (or none), and the projects (`id`, `name`, `created`) by name. Members
+with edit access make a project (`createProject {name}`, answered `project` with the new one),
+rename one (`renameProject {id, name}`), put a file of the team list in one or in none
+(`moveFile {file, project}`) and publish a new team file straight into one
+(`publishInto {name, snapshot, project}`, answered `files [file]` as `publish` is: the file lands in
+the project, or nothing is kept); admins remove one (`removeProject {id}`), and its files stay on
+the list in no project. Names are trimmed, 1 to 64 characters and unique in the team, case aside; a
+team has at most `MAX_PROJECTS` (500). A managing connection may make every one of them. On a
+server without members they are answered `Failed` ("projects need team members (members = true)"),
+and on an `OpenHosting` connection of a server with members as `team` is there. All are new
+variants at the end of their enums (`ProjectInfo` and `ProjectFile` are new types), so everything
+an older peer reads is unchanged; a server from before them can't read the requests and refuses the
+connection ("that message couldn't be read"), and an older app never sends them.
+
 **Encoding (decided):** a binary message is a 1-byte wire version followed by **postcard** (serde),
 which is compact and needs no schema files. Property values inside are compact JSON text: the
 document types use tagged and flattened serde forms that only self-describing formats can read

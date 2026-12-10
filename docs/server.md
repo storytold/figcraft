@@ -8,7 +8,8 @@ headless, native only (no web build), and runs on the same platforms as the desk
 
 There are no user accounts: a share link is the access to one file, and the **server key**
 manages files (publishing, links, removal). A server can keep a **team** of people instead, each
-with a key of their own and their own access to the team's files (see [Team members](#team-members)). A file
+with a key of their own and their own access to the team's files (see [Team members](#team-members)), which
+it groups in projects (see [Team projects](#team-projects)). A file
 can also hold a **team library** that other files use through one of its links (see
 [Team libraries](#team-libraries)), and the server can keep a **plugin directory** for the team (see
 [Plugin directory](#plugin-directory)). A server can also be **open to the public**: anyone
@@ -309,6 +310,43 @@ accounts anywhere else. Each member has an access to the team's files (`edit`, `
 - **Upgrade note.** An app older than team members can't join with an invitation; a server older
   than them can't read the requests and refuses the connection.
 
+## Team projects
+
+With [team members](#team-members) on, the team's files can be grouped in **projects**: named
+groups of the team's own, which its members' apps show. A file of the team list is in one project
+or in none.
+
+- **Who does what.** Every member sees the projects and the project each file of the team list is
+  in. Members who may edit make projects, rename them, move the team's files from one to another
+  (or out of any) and put a new file straight into one; admins also remove a project, and its
+  files stay on the team list, in no project. The server key may do all of it (see
+  [Managing files and links](#managing-files-and-links)).
+- **Names.** A project's name is trimmed, without control characters, 1 to 64 characters, and
+  unique in the team, case aside. Renaming a project keeps its id. A team has at most 500
+  projects.
+- **From names.** Teams that named their files `PROJECT · NAME` (the part before ` · ` is the
+  project apps from before projects group them under) move them into real projects with
+  `figcraft-server projects from-names`: each team file in no project named that way goes into
+  project PROJECT (the one by that name, case aside, or a new one, spelled as the first such file
+  in name order spells it) and is renamed NAME. It prints each file it moved and each project it
+  made; `--dry-run` prints what it would do and changes nothing. A file is moved first and renamed
+  after, so one that couldn't be moved keeps its name; files already in a project are left alone,
+  so running it again changes nothing. Through a running server it makes at most 60 changes a
+  minute (the address's budget, see [Resource limits](#resource-limits)), waiting when it needs
+  more.
+- **What the server keeps.** `projects.json` in the data directory, written atomically: each
+  project's id (12 hex digits), name, when it was made and by whom (a member's id, or `operator`),
+  and the project of each file in one. A removed file drops out of it, and a removed project takes
+  its files' entries with it. A file the server key publishes into a project is a team file kept
+  as the `operator`'s. A `projects.json` that can't be read is reported at startup and left alone:
+  the projects can't be listed or changed until it is restored.
+- **Without members** the server keeps no projects: their requests are answered "projects need
+  team members (members = true)". Turning members off keeps `projects.json` for when they are
+  turned on again.
+- **Upgrade note.** An app older than projects groups the team's files by the part of their names
+  before ` · `, as before. A server older than projects can't read their requests and refuses the
+  connection ("that message couldn't be read").
+
 ## Joining
 
 A [join code](#sharing-with-a-join-code) is the short way in. Share links look like the desktop
@@ -463,6 +501,11 @@ port as everything else; no other service is involved.
 | `figcraft-server members invites` / `members revoke-invite ID` | The invitations that still work / stop one working (whoever joined with it stays a member) |
 | `figcraft-server members set ID [--access edit\|comment\|view] [--admin\|--no-admin]` | Change a member: their open connections end, and they join again with the new access |
 | `figcraft-server members rename ID NAME` / `members remove ID` | Rename a member / take them out of the team: their key stops working and they are disconnected |
+| `figcraft-server projects [list]` | The [team's projects](#team-projects): id, name, how many files are in each and when it was made; then how many files are in none |
+| `figcraft-server projects create NAME` / `projects rename ID NAME` | A new project (its id is printed) / a project's new name |
+| `figcraft-server projects remove ID` | Remove a project: its files stay on the team list, in no project |
+| `figcraft-server projects move FILE ID\|none` | Put a file of the team list in a project, or in none |
+| `figcraft-server projects from-names [--dry-run]` | Put each team file in no project named `PROJECT · NAME` into project PROJECT (made when missing), renamed NAME; prints what it did, or with `--dry-run` what it would do |
 | `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size, rating (average and count) and SHA-256 |
 | `figcraft-server plugins remove ID [--version V]` | Unpublish a version of a plugin, or every version |
 | `figcraft-server plugins clear-ratings ID` | Forget every rating of a plugin |
@@ -550,6 +593,7 @@ behaves as before (blocked addresses, report rates and the limits on
 <data>/reports.json            the last 1,000 reports people sent about files
 <data>/members.json            the team's members and invitations (SHA-256 of their keys and
                                codes, never the keys or codes)
+<data>/projects.json           the team's projects and the project each file is in
 ```
 
 A file published without the key also has, in its `meta.json`, the SHA-256 of its owner token,
