@@ -83,13 +83,20 @@ pub fn start() {
                     // mode, where the host sends the files).
                     let present =
                         crate::query::present_entry(&hash).filter(|_| app_bridge.is_none()).map(|(file, start)| (decoded(file), start.map(decoded)));
-                    // A page that only presents keeps its file off the workspace.
-                    let workspace = workspace.filter(|_| present.is_none());
+                    // `<web>embed#join=<view link>`: the page shows that file read-only, framed by
+                    // another page (not in host mode either).
+                    let path = web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default();
+                    let embed = crate::query::embed(&path, &hash)
+                        .filter(|_| app_bridge.is_none())
+                        .map(|(link, play)| (decoded(link), play.is_some(), play.flatten().map(decoded)));
+                    let present = present.filter(|_| embed.is_none());
+                    // A page that only presents or embeds keeps its file off the workspace.
+                    let workspace = workspace.filter(|_| present.is_none() && embed.is_none());
                     // Host mode: the host sends the file to edit, so start with no document (the
                     // home screen), as the desktop app does without a file; so does a page that
-                    // only presents, and a workspace, whose files are on its server. Otherwise the
-                    // session starts with one new document.
-                    let empty = app_bridge.is_some() || present.is_some() || workspace.is_some();
+                    // only presents or embeds, and a workspace, whose files are on its server.
+                    // Otherwise the session starts with one new document.
+                    let empty = app_bridge.is_some() || present.is_some() || embed.is_some() || workspace.is_some();
                     let mut session = if empty { Session::empty() } else { Session::new() };
                     // The host names its own server: the default for sharing, codes and the team list.
                     if let Some(server) = page_server {
@@ -100,8 +107,10 @@ pub fn start() {
                     let shortcuts_left_out =
                         crate::kept::restore_shortcuts(&mut session, local_storage().and_then(|s| s.get_item(SHORTCUTS_KEY).ok().flatten()));
                     // A page that only presents leaves the files the last page kept for the editor, and so
-                    // does a host's page: the host keeps its files, and the copies are the origin's.
-                    let recovered = crate::recovery::reopen(&mut session, app_bridge.is_none() && present.is_none(), take_unsaved);
+                    // does a host's page: the host keeps its files, and the copies are the origin's. An
+                    // embed above all: the page framing it must never get this site's files.
+                    let editor = app_bridge.is_none() && present.is_none() && embed.is_none();
+                    let recovered = crate::recovery::reopen(&mut session, editor, take_unsaved);
                     // Live sessions: the browser joins sessions and publishes files to servers;
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
@@ -128,9 +137,11 @@ pub fn start() {
                     {
                         crate::host::Bridge::set_author(&mut fig, &author);
                     }
-                    // `#present=`: open the file and present it; `#join=<link>`: join that session, as
-                    // opening an invite link does on the desktop.
-                    if let Some((file, start)) = present {
+                    // An embed joins its view link at once; `#present=`: open the file and present it;
+                    // `#join=<link>`: join that session, as opening an invite link does on the desktop.
+                    if let Some((link, play, start)) = embed {
+                        figcraft_ui_egui::view_only::embed(&mut fig, &link, play, start);
+                    } else if let Some((file, start)) = present {
                         let (name, read) = fetch_prototype(&file);
                         figcraft_ui_egui::view_only::open(&mut fig, &name, read, start);
                     } else if let Some(link) = crate::query::join_link(&hash) {

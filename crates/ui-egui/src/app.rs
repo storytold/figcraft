@@ -276,6 +276,8 @@ impl FigApp {
         tabs::relink_presents(self);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
+        // An embed of a file's canvas: the editor below draws it, its interface hidden.
+        let embed_canvas = view_only && crate::view_only::canvas(self);
         // A presentation in a window of its own plays on whatever this window shows.
         present::show_window(self, &ctx);
         if !view_only {
@@ -284,7 +286,7 @@ impl FigApp {
         // Control/window work and this pass's physical tab click may have replaced the owner.
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
-        if self.ui.present.is_some() || view_only {
+        if self.ui.present.is_some() || (view_only && !embed_canvas) {
             // Leaving the editor ends the way back from a main component to its instance.
             self.leave_return_to_instance();
             // A close request can arrive while the presenter fills the window. Let its unsaved

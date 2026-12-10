@@ -28,6 +28,26 @@ pub fn present_entry(fragment: &str) -> Option<(&str, Option<&str>)> {
     Some((file, value("start").filter(|s| !s.is_empty() && s.len() <= 64)))
 }
 
+/// An embed (`<web>embed#join=<view link>`, or `#play[=<frame>]&join=…` for the prototype): the
+/// page's path (`location.pathname`) ends in `/embed`, the one address a server's site lets other
+/// pages frame. The view link (still escaped), and with `play` the frame to start at, if given
+/// (`Some(None)`: where Present starts). `None` on any other path, or without a link.
+pub fn embed<'a>(pathname: &str, fragment: &'a str) -> Option<(&'a str, Option<Option<&'a str>>)> {
+    if !pathname.trim_end_matches('/').ends_with("/embed") {
+        return None;
+    }
+    let link = join_link(fragment)?;
+    let fragment = fragment.strip_prefix('#').unwrap_or(fragment);
+    // What comes before the link (the link takes the rest of the fragment).
+    let head = fragment.get(..fragment.len() - link.len() - "join=".len()).unwrap_or_default();
+    let play = head.split('&').find_map(|entry| match entry.split_once('=') {
+        None if entry == "play" => Some(None),
+        Some(("play", start)) => Some(Some(start).filter(|s| !s.is_empty() && s.len() <= 64)),
+        _ => None,
+    });
+    Some((link, play))
+}
+
 /// Whether a prototype file at a resolved address (its `protocol` and `origin`, as `URL` gives
 /// them) may be fetched by the page at `page_origin`: only from the page's own site, over HTTP(S).
 pub fn same_site(protocol: &str, origin: &str, page_origin: &str) -> bool {

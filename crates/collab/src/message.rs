@@ -557,6 +557,10 @@ pub enum Admin {
     /// [`AdminReply::Team`]; they are joined with [`ResolveTeam`]. Servers older than this request
     /// can't read it.
     Team,
+    /// On an open hosting connection, or with the server key: where the server's browser build is
+    /// served ([`AdminReply::Web`]), the page an embed code points at. Servers older than this
+    /// request can't read it.
+    Web,
 }
 
 /// The most files an [`AdminReply::Team`] lists (the most recently changed ones).
@@ -688,6 +692,11 @@ pub enum AdminReply {
     Team {
         web: String,
         files: Vec<TeamFile>,
+    },
+    /// The answer to [`Admin::Web`]: where the server's browser build is served (empty when the
+    /// operator didn't say).
+    Web {
+        web: String,
     },
 }
 

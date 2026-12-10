@@ -134,6 +134,19 @@ then a set of prototype links.
 - The fragment isn't sent to the web host, but the address bar and history keep it. In host mode
   (`?host=parent`, `data-host="page"`) the entry is ignored: the host sends the files.
 
+## Showing a shared file read-only (`embed`)
+
+The page at `embed` beside `index.html` (`https://example.com/app/embed`, served as
+`index.html`) with `#join=<view link, escaped>` joins the file behind that view link at once and
+shows its canvas with no tabs, toolbar or panels; with `#play&join=…` (or `#play=<frame>&join=…`)
+it plays the file's prototype. Any link but a view link is left at once. This is what the embed
+codes of a `figcraft-server` point at, so serve the editor at that path too, and let other sites
+frame that path only: send `Content-Security-Policy: frame-ancestors 'self'` (and
+`X-Frame-Options: SAMEORIGIN`) for every other page. See
+[`docs/server.md`](../../docs/server.md#embedding-a-file-in-another-page) and the Caddy example in
+`packaging/server/Caddyfile`. In host mode the entry is ignored, and an embed never reopens the
+files a page of this site kept in the browser.
+
 ## Embedding in a page (iframe)
 
 ```html

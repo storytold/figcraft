@@ -116,6 +116,8 @@ pub struct LiveUi {
     /// The Share popover's Advanced part shows; what it sets for a local network share: only
     /// this computer can join, and the port (empty: the usual one).
     pub advanced: bool,
+    /// The Share popover's Copy embed code part shows (what the code shows, to pick).
+    pub embed: bool,
     pub this_computer: bool,
     pub port: String,
     /// The server key for online sharing, and the server address it was entered for (a server
@@ -1223,6 +1225,9 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
             link_rows(app, ui, &[(tr("Invite link"), &link, tr("Invite link copied"))]);
         }
     }
+    if online && share.links.as_ref().is_some_and(|l| l.view.is_some()) {
+        embed_ui(app, ui, t);
+    }
     access_choice(app, ui, share);
     let who = match (online, share.access) {
         (true, Access::View) => tr("Anyone with this code can look at the file, not change it."),
@@ -1242,6 +1247,43 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         expiry_line(ui, t, h.expires);
     }
     stop(app, ui);
+}
+
+const EMBED: &str = "collab.embedCode";
+
+/// Copy embed code: opens to what the `<iframe>` copied shows (the file, the selected frame or the
+/// prototype from its start), read-only and live, in another page.
+fn embed_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
+    if widgets::disclosure(ui, tr("Copy embed code"), app.ui.live.embed) {
+        app.ui.live.embed = !app.ui.live.embed;
+    }
+    if !app.ui.live.embed {
+        return;
+    }
+    widgets::label(ui, tr("Show this file read-only in another page; it follows every edit"), t.text_secondary);
+    let (one, idle) = (app.session.selection().len() == 1, !app.session.waiting_for(EMBED));
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        for (target, label, enabled) in [("file", tr("Whole file"), true), ("frame", tr("Selected frame"), one), ("prototype", tr("Prototype"), true)]
+        {
+            if widgets::button(ui, label, false, enabled && idle).clicked() {
+                picked = Some(target);
+            }
+        }
+    });
+    if let Some(target) = picked {
+        app.run_background(
+            &ui.ctx().clone(),
+            EMBED,
+            json!({"target": target}),
+            Box::new(|app, _, v| {
+                if let Some(code) = v["code"].as_str() {
+                    app.clipboard_set_text(code);
+                    app.toast(tr("Embed code copied"));
+                }
+            }),
+        );
+    }
 }
 
 /// What the code shown lets people do, to pick from the levels the share has links for: a server

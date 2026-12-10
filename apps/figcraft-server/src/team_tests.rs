@@ -64,7 +64,7 @@ fn invite(addr: SocketAddr, file: &str, token: &str) -> String {
 }
 
 /// Ada shares a file online: the app with the file live, and the file's id.
-fn share(addr: SocketAddr, name: &str) -> (figcraft_engine::Session, String) {
+pub(crate) fn share(addr: SocketAddr, name: &str) -> (figcraft_engine::Session, String) {
     let mut a = session("Ada");
     ex(&mut a, "pref.publishServer", json!({"url": format!("ws://{addr}/")}));
     ex(&mut a, "file.rename", json!({"name": name}));
