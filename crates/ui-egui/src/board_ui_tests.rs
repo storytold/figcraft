@@ -160,6 +160,13 @@ fn a_board_offers_share_in_its_top_right_pill_while_its_panel_is_hidden() {
     let shapes = flat(&u.frame_output(vec![]).shapes);
     assert_eq!(shares(&shapes), 1, "the panel's Share only");
     assert!(text_center(&shapes, "Share").x > u.app.canvas.rect.max.x, "in the panel, beside the canvas");
+    // Minimized with nothing selected, the interface hides the panel again: Share is the pill's.
+    u.app.run("view.minimize", json!({"on": true}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(u.app.ui.right_panel_rect.is_none(), "minimized: no panel");
+    assert_eq!(shares(&shapes), 1, "Share shows in the pill again");
+    assert!(text_center(&shapes, "Share").x < u.app.canvas.rect.max.x, "on the canvas");
 }
 
 #[test]

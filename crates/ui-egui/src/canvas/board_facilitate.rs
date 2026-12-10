@@ -75,8 +75,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
                         ui.add_space(4.0);
                         vote_part(app, ui, vote, editable, &t);
                         // The right panel, with its people and Share button, is hidden until asked
-                        // for: they show here meanwhile.
-                        if !app.ui.board_panel {
+                        // for (and while the interface is minimized with nothing selected): they
+                        // show here whenever it isn't drawn (it draws before the canvas).
+                        if app.ui.right_panel_rect.is_none() {
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(4.0);
