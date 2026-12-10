@@ -56,11 +56,13 @@ pub(crate) fn styles(app: &FigApp, doc: &Document, clip: &Clip) -> Styles {
         .collect();
     for (_, lib) in library::read_libraries(&app.session.libraries, doc) {
         let lib_ref = (lib.manifest.id.clone(), lib.manifest.name.clone());
-        entries.extend(
-            lib.doc.styles.iter().filter(|s| lib.manifest.style(&s.id).is_some_and(|x| x.published)).filter_map(|s| {
-                Some(Entry { name: s.name.clone(), library: Some(lib_ref.clone()), style: s.id.clone(), values: animation(&s.kind)? })
-            }),
-        );
+        entries.extend(lib.doc.styles.iter().filter(|s| lib.manifest.style(&s.id).is_some_and(|x| x.published)).filter_map(|s| {
+            // A style already copied in applies as that copy until its library's updates are
+            // accepted, so the preview plays the copy's values.
+            let copy = doc.libraries.styles.iter().find(|r| r.library == lib_ref.0 && r.key == s.id).and_then(|r| doc.style(&r.local));
+            let values = copy.and_then(|c| animation(&c.kind)).or_else(|| animation(&s.kind))?;
+            Some(Entry { name: s.name.clone(), library: Some(lib_ref.clone()), style: s.id.clone(), values })
+        }));
     }
     let local = clip.style.as_deref();
     // A library style's copy is linked by its local id; the menu lists it by its library's.
@@ -124,7 +126,7 @@ pub(crate) fn dropdown(ui: &mut Ui, styles: &Styles, still: bool) -> Option<Pick
     menu_popup(&resp).show(|ui| {
         let t = Tokens::get(ui.ctx());
         if styles.entries.is_empty() {
-            ui.label(RichText::new(tr("No animation styles")).font(regular(11.0)).color(t.text_secondary));
+            ui.label(RichText::new(tr("No styles yet.")).font(regular(11.0)).color(t.text_secondary));
         }
         let now = ui.input(|i| i.time) * 1000.0;
         let grouped = styles.entries.iter().any(|e| e.library.is_some());
@@ -260,5 +262,100 @@ mod tests {
         }
         let detached = clip(&u);
         assert!(detached.style.is_none() && detached.duration_ms == 300, "detach keeps the values");
+    }
+
+    fn press(u: &mut crate::layers_drag_tests::Ui, key: egui::Key) {
+        let ev = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        u.frame(vec![ev(true), ev(false)]);
+    }
+
+    /// Tab until the control named `name` has the keyboard; false when it never does.
+    fn tab_to(u: &mut crate::layers_drag_tests::Ui, name: &str) -> bool {
+        (0..80).any(|_| {
+            press(u, egui::Key::Tab);
+            crate::a11y::focused_name(&u.ctx) == name
+        })
+    }
+
+    /// A library's published animation style is listed under the library, chosen from the clip
+    /// window by the keyboard, applied in one undo step and marked as the clip's. Once copied in,
+    /// it previews the copy's values, which it keeps applying after the library publishes a change.
+    #[test]
+    fn a_library_style_is_picked_by_keyboard_and_previews_what_applies() {
+        let dir = std::env::temp_dir().join(format!("figcraft-motion-style-library-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let (library, file) = (dir.join("motion.figcraft"), dir.join("site.figcraft"));
+        let value = |ms: u32| json!({"kind": "Scale", "duration_ms": ms, "delay_ms": 0, "easing": "Linear"});
+        let mut publisher = figcraft_engine::Session::new();
+        publisher.execute("style.create", &json!({"type": "animation", "name": "Lib pop", "value": value(300)})).unwrap();
+        publisher.execute("library.publish", &json!({})).unwrap();
+        publisher.execute("file.saveAs", &json!({"path": library})).unwrap();
+        let mut site = figcraft_engine::Session::new();
+        let layer = NodeId(site.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        let cid = site.execute("motion.clip", &json!({"ids": [layer.0], "kind": "Rotation"})).unwrap()["clips"][0]["id"].as_u64().unwrap() as u32;
+        site.execute("library.add", &json!({"path": library})).unwrap();
+        site.execute("file.saveAs", &json!({"path": file})).unwrap();
+
+        let open = |file: &std::path::Path| {
+            let mut s = figcraft_engine::Session::new();
+            s.execute("file.open", &json!({"path": file})).unwrap();
+            s.execute("select.set", &json!({"ids": [layer.0]})).unwrap();
+            let mut u = crate::layers_drag_tests::Ui::new(s);
+            crate::motion::set_open(&mut u.app, true);
+            u
+        };
+        let clip = |u: &crate::layers_drag_tests::Ui| u.app.session.doc().unwrap().node(layer).unwrap().motion.clip(cid).cloned().unwrap();
+        let listed = |u: &crate::layers_drag_tests::Ui| {
+            let doc = u.app.session.doc().unwrap().clone();
+            styles(&u.app, &doc, &clip(u))
+        };
+        let mut u = open(&file);
+        let menu = listed(&u);
+        let lib = menu.entries.iter().position(|e| e.name == "Lib pop").expect("the library's style is listed");
+        assert!(menu.entries[lib].library.as_ref().is_some_and(|l| !l.1.is_empty()), "under its library");
+        let before = clip(&u);
+
+        // The clip window, then the keyboard alone: Tab to the Style dropdown, open it, Tab to the
+        // library's style and pick it.
+        u.app.ui.motion.clip_popover = Some((layer, cid));
+        u.app.ui.motion.clip_just_opened = true;
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        // F6's move: the keyboard leaves the canvas (where Tab selects the next layer) for the panel.
+        u.app.ui.nav.go(crate::a11y::Region::Properties);
+        u.frame(vec![]);
+        assert!(tab_to(&mut u, crate::i18n::tr("None")), "the Style dropdown takes the keyboard");
+        press(&mut u, egui::Key::Enter);
+        u.frame(vec![]);
+        assert!(tab_to(&mut u, "Lib pop"), "the library's style takes the keyboard");
+        press(&mut u, egui::Key::Enter);
+        u.frame(vec![]);
+        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+        let after = clip(&u);
+        assert_eq!((after.kind, after.duration_ms), (ClipKind::Scale, 300));
+        assert!(
+            after.style.as_deref().is_some_and(|s| figcraft_engine::library::is_remote_style(u.app.session.doc().unwrap(), s)),
+            "linked to the copy"
+        );
+        assert_eq!(listed(&u).current, Some(lib), "marked as the clip's");
+        u.app.session.undo().unwrap();
+        assert_eq!(clip(&u), before, "one undo takes the style back");
+        u.app.session.redo().unwrap();
+        u.app.session.execute("file.save", &json!({})).unwrap();
+
+        // The library publishes a slower version; until it is accepted, the copy is what applies.
+        publisher.execute("style.update", &json!({"style": "Lib pop", "value": value(900)})).unwrap();
+        publisher.execute("library.publish", &json!({})).unwrap();
+        publisher.execute("file.save", &json!({})).unwrap();
+        let mut u = open(&file);
+        let menu = listed(&u);
+        let lib = menu.entries.iter().position(|e| e.name == "Lib pop").unwrap();
+        assert_eq!(menu.entries[lib].values.duration_ms, 300, "the preview plays the copy");
+        u.app.session.execute("motion.clipUpdate", &json!({"node": layer.0, "id": cid, "style": null})).unwrap();
+        apply(&mut u.app, layer, cid, &menu, Pick::Apply(lib));
+        assert_eq!(clip(&u).duration_ms, menu.entries[lib].values.duration_ms, "what applies is what played");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
