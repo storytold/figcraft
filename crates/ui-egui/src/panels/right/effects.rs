@@ -401,9 +401,11 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
 fn shader_code(ui: &mut Ui, i: usize, sh: &Shader) -> Option<Shader> {
     widgets::sublabels(ui, tr("Code"), None);
     let out = widgets::code_field(ui, Id::unique(("fx_code", i)), &sh.source, "0.5 + 0.5 * sin(tau * x)", 5).map(|src| sh.with_source(src));
-    if let Some(Err(err)) = sh.code() {
+    if let Err(err) = figcraft_doc::ShaderProgram::check(&sh.source, &sh.params) {
         let line = sh.source.chars().take(err.at).filter(|c| *c == '\n').count() + 1;
-        widgets::note(ui, &trf("Line {line}: {message}", &[("line", &line), ("message", &err.message)]), crate::theme::Tokens::get(ui.ctx()).danger);
+        let args: Vec<(&str, &dyn std::fmt::Display)> = err.args.iter().map(|(k, v)| (*k, v as &dyn std::fmt::Display)).collect();
+        let message = trf(err.template, &args);
+        widgets::note(ui, &trf("Line {line}: {message}", &[("line", &line), ("message", &message)]), crate::theme::Tokens::get(ui.ctx()).danger);
     }
     out
 }

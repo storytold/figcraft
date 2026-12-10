@@ -993,12 +993,28 @@ pub fn code_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize) -> 
     multiline_in(ui, id, value, hint, rows, egui::FontId::monospace(11.0))
 }
 
+/// What multiline field `id` holds while it has focus (its text not yet committed).
+pub fn multiline_draft(ui: &Ui, id: Id) -> Option<String> {
+    ui.memory(|m| m.has_focus(id.with("te"))).then(|| ui.data(|d| d.get_temp(id.with("editing")))).flatten()
+}
+
+/// Drop what multiline field `id` holds: with focus kept, it starts again from its value.
+pub fn forget_multiline_draft(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| {
+        d.remove::<String>(id.with("editing"));
+        d.remove::<SelectionSnapshot>(id.with("owner_sel"));
+        d.remove::<String>(id.with("owner_text"));
+    });
+}
+
 fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font: egui::FontId) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let te = id.with("te");
-    // The draft outlives the focus by the frame that reports it lost (Tab, a click elsewhere).
-    let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| value.to_string());
+    // The draft outlives the focus by the frame that reports it lost (Tab, a click elsewhere), and
+    // is dropped when the selection or the value it was typed over changes (another layer's field).
+    let (draft, snap) = sync_text_field_owner(ui, id, value);
+    let mut text = draft.clone().unwrap_or_else(|| value.to_string());
     let mut done = false;
     ui.horizontal(|ui| {
         ui.add_space(PAD);
@@ -1018,13 +1034,21 @@ fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font:
         done = r.inner.lost_focus();
     });
     if done {
-        ui.data_mut(|d| d.remove::<String>(id));
+        clear_field_editor(ui, id);
         return (text != value).then_some(text);
     }
     if ui.memory(|m| m.has_focus(te)) {
-        ui.data_mut(|d| d.insert_temp(id, text));
+        ui.data_mut(|d| {
+            if draft.is_none() {
+                if let Some(s) = snap {
+                    d.insert_temp(id.with("owner_sel"), s);
+                }
+                d.insert_temp(id.with("owner_text"), value.to_string());
+            }
+            d.insert_temp(id.with("editing"), text);
+        });
     } else {
-        ui.data_mut(|d| d.remove::<String>(id));
+        clear_field_editor(ui, id);
     }
     None
 }

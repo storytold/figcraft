@@ -99,4 +99,17 @@ fn new_code_takes_the_names_it_reads_as_parameters() {
     let s = old.with_source("speed * (x +".into());
     assert_eq!(s.params, [param("speed", 4.0)]);
     assert!(matches!(s.code(), Some(Err(_))));
+    // Code past the length limit isn't read for names; it is kept as typed and refused for its length.
+    let long = "k + ".repeat(crate::MAX_SHADER_SOURCE);
+    let s = old.with_source(long.clone());
+    assert!(s.params.is_empty() && s.source == long);
+    assert!(s.code().unwrap().unwrap_err().message.contains("characters"));
+}
+
+#[test]
+fn an_error_is_a_template_and_its_values() {
+    let e = ShaderProgram::check("sin(x, y)", &[]).unwrap_err();
+    assert!(e.template.contains("{name}") && !e.template.contains("sin"), "{e:?}");
+    assert_eq!(e.message(), "`sin` takes 1 value, not 2");
+    assert_eq!(ShaderProgram::compile("sin(x, y)", &[]).unwrap_err().message, e.message());
 }
