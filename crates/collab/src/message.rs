@@ -580,6 +580,10 @@ pub enum Admin {
     /// [`CreateLink`](Self::CreateLink) for a link that stops opening at `expires` (seconds since
     /// 1970, UTC; it must be later than now). Servers older than this request can't read it.
     CreateExpiringLink { file: String, access: Access, label: String, expires: u64 },
+    /// On an open hosting connection, or with the server key: where the server's browser build is
+    /// served ([`AdminReply::Web`]), the page an embed code points at. Servers older than this
+    /// request can't read it.
+    Web,
 }
 
 impl Admin {
@@ -818,6 +822,11 @@ pub enum AdminReply {
     LinksWithExpiry(Vec<LinkInfo>),
     /// [`Link`](Self::Link) with its expiry, likewise.
     LinkWithExpiry(NewLink),
+    /// The answer to [`Admin::Web`]: where the server's browser build is served (empty when the
+    /// operator didn't say).
+    Web {
+        web: String,
+    },
 }
 
 /// A file with what its operator moderates by.

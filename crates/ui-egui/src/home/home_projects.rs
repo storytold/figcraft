@@ -4,12 +4,12 @@
 //! files onto folders. Folders sit side by side, one level deep. Everything acts through the
 //! `projects.*` commands: a file on disk is never moved, renamed or deleted from here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use egui::{Align2, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::file_access::{Access, allowed};
-use figcraft_engine::projects::{Favorite, Folder, Projects};
+use figcraft_engine::projects::{Favorite, Folder, ProjectFile, Projects};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -597,8 +597,9 @@ fn contents(p: &Projects, page: &Page, kind: KindFilter) -> (Vec<String>, Vec<St
 
 /// `folders` in `sort` order: by name, or by when they were made.
 fn sort_folders(p: &Projects, mut folders: Vec<String>, sort: Sort) -> Vec<String> {
-    let name = |id: &String| p.folder(id).map(|f| f.name.to_lowercase()).unwrap_or_default();
-    let created = |id: &String| p.folder(id).map_or(0, |f| f.created);
+    let by_id: HashMap<&str, &Folder> = p.folders.iter().map(|f| (f.id.as_str(), f)).collect();
+    let name = |id: &String| by_id.get(id.as_str()).map(|f| f.name.to_lowercase()).unwrap_or_default();
+    let created = |id: &String| by_id.get(id.as_str()).map_or(0, |f| f.created);
     folders.sort_by(|a, b| {
         let o = match sort.key {
             SortKey::Name => name(a).cmp(&name(b)),
@@ -641,9 +642,11 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     state.refresh(ui.ctx(), &paths, time);
     // What each file is, found out whatever the Type filter: a board not known yet would never
     // be drawn under Boards, so never read as one.
+    // Indexed once a frame: up to 50,000 files, looked up for each one shown.
+    let by_path: HashMap<&str, &ProjectFile> = lib.files.iter().map(|f| (f.path.as_str(), f)).collect();
     let mut learned: Vec<(String, figcraft_doc::FileKind)> = Vec::new();
     for path in &paths {
-        let known = lib.file(path).and_then(|x| x.kind);
+        let known = by_path.get(path.as_str()).and_then(|x| x.kind);
         match state.known_kind(path) {
             // The library remembers it, so the next start knows without reading the file.
             Some(k) if known != Some(k) => learned.push((path.clone(), k)),
@@ -654,7 +657,7 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     }
     let mut files: Vec<Shown> = crate::home_recents::sorted(state.shown(&paths), sort);
     for f in &mut files {
-        if let Some(k) = lib.file(&f.path).and_then(|x| x.kind).or_else(|| state.known_kind(&f.path)) {
+        if let Some(k) = by_path.get(f.path.as_str()).and_then(|x| x.kind).or_else(|| state.known_kind(&f.path)) {
             f.kind = k;
         }
     }
@@ -665,7 +668,10 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
             && kind_matches(kind, f.kind)
             && (query.is_empty()
                 || f.name.to_lowercase().contains(&query)
-                || lib.file(&f.path).and_then(|x| x.folder.as_deref()).is_some_and(|id| lib.folder_name(id).to_lowercase().contains(&query)))
+                || by_path
+                    .get(f.path.as_str())
+                    .and_then(|x| x.folder.as_deref())
+                    .is_some_and(|id| lib.folder_name(id).to_lowercase().contains(&query)))
     });
     let with_created = files.iter().any(|f| f.stat.is_some_and(|s| s.created.is_some()));
     let count = match (folders.len(), files.len()) {

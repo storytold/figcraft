@@ -709,6 +709,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
+| `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; `id` reads that one as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
 | `export_assets {ids?, dir?, dryRun?}` | Write the selection's images and vectors into `dir` as files named by their content: see [Asset handoff](#asset-handoff). |
 | `compare_design {image, id?, density?, tolerance?}` | Compare a capture of the built page with a frame, on this computer: see [Visual verification](#visual-verification). |
@@ -1191,6 +1192,11 @@ Commands:
 - `node.set {id, props: {markdown}}`: replaces the source. One undo step.
 - `file.exportMarkdown {id?, path?}` → `{id, path, bytes}`, or `{id, format: "md", data}` (base64) without
   a path: the document's source, byte for byte. `id` (or the one selected layer) may be the document or a layer in it.
+
+Documents are where a team writes the rules for its design (voice, spacing, which component to use
+when), so agents read them whole: the `design_documents` tool, and a `figcraft://markdown/{id}`
+resource per document in `resources/list`. The in-app agent is sent them with every conversation
+([harness](harness.md)).
 
 ### Sections, handoff and arrow keys
 
@@ -2314,6 +2320,13 @@ only: a host stops hosting it, a guest leaves it.
   server says about its hosting, before publishing (`open`: no key needed; `idleDays`: how long
   files published without the key are kept unopened, null when they are kept). A server older
   than open hosting is reported as taking files only with its key.
+- `collab.embedCode {target?, id?}` → `{code, url}`: an `<iframe>` that shows the open file
+  read-only and live in another page, for a file shared online (`collab.share`) or published.
+  `target`: `file` (default), `frame` (layer `id`, default the one selected, zoomed to) or
+  `prototype` (played from frame `id`, default where Present starts). `url` is the server's
+  browser build (its `web_url`) at `embed`, with the file's view link in the fragment. Refused
+  when the file has no view link on a server, the server names no browser build, or is older
+  than embed codes ([`server.md`](server.md#embedding-a-file-in-another-page)).
 - `collab.files {refresh?}` → `{files: [{server, host, file, name, created, opened, shared, code,
   viewCode, state, expires, session, document, hasOwnerToken}], problems: [{server, host, state,
   reason}], max}`: **your online files**, the files this session (or, attached, the app with its
@@ -3063,6 +3076,7 @@ A name a tool or command doesn't take (`run_command {args}` for `params`, a step
 | `figcraft://comments` | Every open comment thread on every page, as JSON. |
 | `figcraft://node/{id}` (template) | One layer with children to depth 2; the link Copy link to selection copies. |
 | `figcraft://command/{id}` (template) | One command's docs, e.g. `figcraft://command/layout.add`. |
+| `figcraft://markdown/{id}` (template) | One Markdown document layer's source, whole, as `text/markdown`; any other layer is not found. `resources/list` lists one such resource per document in the file, named after it. |
 
 ## Prompts
 

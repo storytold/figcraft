@@ -86,8 +86,8 @@ enum Backup {
     Keep(String),
 }
 
-/// The backup, when the library file is gone or damaged. A damaged backup is moved aside, so a
-/// save never replaces it unseen.
+/// The backup, when the library file is gone or damaged, or before a save replaces it. A damaged
+/// backup is moved aside, so a save never replaces it unseen.
 fn backup(dir: &Path) -> Backup {
     let path = dir.join(BACKUP);
     let keep = |e: &dyn std::fmt::Display| Backup::Keep(format!("{}: {e}", path.display()));
@@ -136,10 +136,14 @@ pub fn read(dir: &Path) -> Loaded {
         log::warn!("projects: {e}");
     }
     let path = dir.join(FILE);
+    // Held while recovering, so another window's save can't land between reading the file and
+    // moving it aside (`None`: no folder, or a window kept saving).
+    let lock = DiskFiles.lock(&path);
     let bytes = match read_capped(&path) {
         Ok(Some(bytes)) => bytes,
         // Gone with its backup still there (removed by hand): the backup comes back.
-        Ok(None) => return from_backup(dir, None),
+        Ok(None) if lock.is_some() => return from_backup(dir, None),
+        Ok(None) => return Loaded::default(),
         Err(e) => {
             log::warn!("projects: can't read {}: {e}", path.display());
             return Loaded::blocked(format!("{}: {e}", path.display()));
@@ -174,6 +178,9 @@ pub fn read(dir: &Path) -> Loaded {
         }
         Err(e) => {
             log::warn!("projects: {} is damaged: {e}", path.display());
+            if lock.is_none() {
+                return Loaded::blocked(format!("{}: {e}", path.display()));
+            }
             match DiskFiles.move_aside(&path) {
                 Ok(damaged) => from_backup(dir, Some(damaged.to_string_lossy().into_owned())),
                 // It can't be moved aside: leave it, and don't write over it.
@@ -203,10 +210,16 @@ pub fn write(dir: &Path, projects: &Projects, baseline: &mut Baseline, overwrite
     }
     if let Some(old) = &on_disk {
         match parse(old) {
-            // The library lists the user's file paths: the backup takes the file's owner-only mode.
-            Ok(_) => crate::services::narrow_to_owner(&path)
-                .and_then(|()| DiskFiles.write_backup(&path, std::str::from_utf8(old).unwrap_or_default()))
-                .map_err(|e| fail(&e))?,
+            Ok(_) => {
+                // A backup a newer build wrote, or one that can't be read, is never replaced.
+                if let Backup::Keep(why) = backup(dir) {
+                    return Err(ProjectsNotSaved::Failed(why));
+                }
+                // The library lists the user's file paths: the backup takes the file's owner-only mode.
+                crate::services::narrow_to_owner(&path)
+                    .and_then(|()| DiskFiles.write_backup(&path, std::str::from_utf8(old).unwrap_or_default()))
+                    .map_err(|e| fail(&e))?;
+            }
             // Another window of a newer build wrote it: never downgraded.
             Err(e @ LoadError::Newer(_)) => return Err(fail(&e)),
             // Damaged meanwhile: kept aside, never in place of the last good backup.

@@ -316,6 +316,38 @@ fn a_newer_backup_is_never_written_over() {
     }
 }
 
+/// A newer build's backup next to a good library: the library reads, but no save replaces it.
+#[test]
+fn a_newer_backup_beside_a_good_library_is_never_written_over() {
+    let d = dir("newer-backup-good");
+    save(&d, &library()).unwrap();
+    let newer = format!(r#"{{"version":{},"folders":[]}}"#, figcraft_engine::projects::VERSION + 1);
+    std::fs::write(d.join(BACKUP), &newer).unwrap();
+    assert_eq!(read(&d).projects, Some(library()));
+    assert!(matches!(save(&d, &library()), Err(ProjectsNotSaved::Failed(_))));
+    assert_eq!(std::fs::read_to_string(d.join(BACKUP)).unwrap(), newer);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Recovery takes the save lock: while another window holds it, a damaged file stays where it is.
+#[test]
+fn a_damaged_file_is_left_in_place_while_another_window_saves() {
+    use craft_settings::SettingsFiles;
+    let d = dir("recover-locked");
+    std::fs::write(d.join(FILE), b"{ broken").unwrap();
+    let held = craft_settings::DiskFiles.lock(&d.join(FILE)).unwrap();
+    let back = std::thread::spawn({
+        let d = d.clone();
+        move || read(&d)
+    })
+    .join()
+    .unwrap();
+    drop(held);
+    assert!(back.blocked.is_some());
+    assert_eq!(std::fs::read(d.join(FILE)).unwrap(), b"{ broken");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn a_damaged_backup_is_kept_aside_rather_than_replaced_unseen() {
     let d = dir("damaged-backup");
