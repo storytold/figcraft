@@ -2,8 +2,9 @@
 //! their own, which opens a member connection (the team list with their access, the members,
 //! publishing for those who may edit, inviting and changing members for admins) and joins the
 //! team's files with their access and under their name. Changing or removing a member ends their
-//! connections; the last admin stays one; without a key the team list is closed; the team survives
-//! a restart.
+//! connections, library connections included, and takes back the invitations an admin made; a file
+//! that leaves the team list ends its members' sessions in it; the last admin stays one unless the
+//! server key says otherwise; without a key the team list is closed; the team survives a restart.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -336,12 +337,17 @@ fn the_last_admin_stays_one() {
     let (mut team, _) = open_team(addr, &ada_key).unwrap();
     assert!(failed(&request(&mut team, Admin::SetMember { id: ada.id.clone(), access: Access::Edit, admin: false }), LAST_ADMIN));
     assert!(failed(&request(&mut team, Admin::RemoveMember { id: ada.id.clone() }), LAST_ADMIN));
-    assert!(failed(&operator(dir.path(), addr, Admin::RemoveMember { id: ada.id.clone() }), LAST_ADMIN), "the server key too");
     // With another admin, she may stop being one.
     assert_eq!(request(&mut team, Admin::SetMember { id: bob.id.clone(), access: Access::Edit, admin: true }), AdminReply::Done);
     assert_eq!(request(&mut team, Admin::SetMember { id: ada.id.clone(), access: Access::Edit, admin: false }), AdminReply::Done);
-    let AdminReply::Members(people) = operator(dir.path(), addr, Admin::Members) else { panic!("no members") };
-    assert_eq!(people.iter().filter(|m| m.admin).map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Bob"]);
+    let admins = || match operator(dir.path(), addr, Admin::Members) {
+        AdminReply::Members(people) => people.into_iter().filter(|m| m.admin).map(|m| m.name).collect::<Vec<_>>(),
+        other => panic!("no members: {other:?}"),
+    };
+    assert_eq!(admins(), ["Bob"]);
+    // The server key always manages the team: it may demote or remove the last admin.
+    assert_eq!(operator(dir.path(), addr, Admin::SetMember { id: bob.id.clone(), access: Access::Edit, admin: false }), AdminReply::Done);
+    assert!(admins().is_empty());
 }
 
 #[test]
@@ -437,6 +443,35 @@ fn a_member_in_a_file_that_leaves_the_team_list_is_disconnected() {
         ServerMsg::Refused { reason } => panic!("the link holder was disconnected: {reason}"),
         _ => None,
     });
+}
+
+#[test]
+fn member_names_are_unique_in_the_team() {
+    let dir = TempDir::new("members-names");
+    let server = crate::start(&crew(dir.path())).unwrap();
+    let addr = server.addr();
+    let (ada_key, ada) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let code = invitation(dir.path(), addr, Access::Edit, false, 0, None);
+    assert!(redeem(addr, &code, " ada ").is_err_and(|e| e.contains("already")));
+    let bob = redeem(addr, &code, "Bob").unwrap().team.me;
+    let (mut team, _) = open_team(addr, &ada_key).unwrap();
+    assert!(failed(&request(&mut team, Admin::RenameMember { id: bob.id.clone(), name: "ADA".into() }), "already"));
+    assert_eq!(request(&mut team, Admin::RenameMember { id: ada.id.clone(), name: "ADA".into() }), AdminReply::Done, "her own name, cased anew");
+}
+
+#[test]
+fn too_many_wrong_codes_from_everyone_pause_invitations() {
+    let dir = TempDir::new("members-paused");
+    let mut store = Store::open(dir.path(), crew(dir.path()).store()).unwrap();
+    store.frozen = Some(std::time::Instant::now());
+    let invite = Admin::Invite { access: Access::Edit, admin: false, label: String::new(), max_uses: 0, expires: None };
+    let AdminReply::Invited(i) = store.team_request(ip("127.0.0.1"), None, invite, &|_| None, &|_| false).reply else { panic!("not invited") };
+    // Many addresses, one wrong code each: none is locked out, but everyone's budget runs out.
+    for n in 0..crate::abuse::WRONG_CODES_PER_HOUR as u32 {
+        let from = std::net::IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n));
+        assert!(store.redeem(from, "AAAAAAAAAAAAAAAAAAAAAA", "X").is_err());
+    }
+    assert!(store.redeem(ip("198.51.100.9"), &i.code, "Ada").is_err_and(|e| e.contains("paused")));
 }
 
 #[test]

@@ -253,11 +253,26 @@ fn managing_the_team_from_the_command_line() {
     assert!(run(Command::Invites).unwrap().contains("Bob"));
     let bob = crate::members_tests::redeem(addr, &code, "Bob").unwrap().team.me;
     assert!(run(Command::Invites).unwrap().contains("No invitations"), "used up");
-    assert!(run(Command::SetMember { id: ada.id.clone(), access: None, admin: Some(false) }).unwrap_err().contains("last admin"));
+    // The server key always manages the team: it may demote even the last admin.
+    let demoted = run(Command::SetMember { id: ada.id.clone(), access: None, admin: Some(false) }).unwrap();
+    assert!(demoted.contains("edit access") && !demoted.contains("admin"), "{demoted}");
     assert!(run(Command::SetMember { id: bob.id.clone(), access: Some(Access::Comment), admin: None }).unwrap().contains("comment access"));
     run(Command::RenameMember { id: bob.id.clone(), name: "Robert".into() }).unwrap();
     assert!(run(Command::Members).unwrap().contains("Robert"));
     assert!(run(Command::RemoveMember { id: bob.id.clone() }).unwrap().contains("Removed"));
     assert!(!run(Command::Members).unwrap().contains(&bob.id));
     server.stop();
+}
+
+#[test]
+fn an_invitation_names_the_servers_certificate_as_its_links_do() {
+    let dir = TempDir::new("cli-members-cert");
+    let pin = "A".repeat(43);
+    let public = format!("wss://figcraft.example.com/?cert={pin}");
+    let cfg = Config { public_url: Some(public), ..crate::members_tests::crew(dir.path()) };
+    let out =
+        cli::run(&Cli { config: cfg, command: Command::Invite { access: Access::View, admin: false, uses: 1, days: None, label: String::new() } })
+            .unwrap();
+    assert!(out.contains(&format!("figcraft://team?server=wss://figcraft.example.com:443/&cert={pin}&invite=")), "{out}");
+    assert!(out.contains(&format!("cert%3D{pin}%26invite%3D")), "the browser link carries it too: {out}");
 }

@@ -3,7 +3,8 @@
 //! member's key opens a member connection (the team list, the members, publishing a team file,
 //! and for admins inviting people and changing or removing members) and joins any file on the
 //! team list with the member's access and under their name. The server key may do everything an
-//! admin may.
+//! admin may, and also demote or remove the last admin. An admin who is removed or stops being one
+//! takes back the invitations they made; two members never go by the same name.
 //!
 //! Kept in `<data>/members.json`, written atomically: the members (id, name, access, admin, when
 //! they joined, the SHA-256 of their key and the invitation they came with) and the invitations
@@ -43,11 +44,14 @@ pub const ADMINS_ONLY: &str = "only the team's admins may do that";
 /// Why a member who may only view or comment can't change the team's files.
 pub const EDITORS_ONLY: &str = "that needs edit access to the team's files";
 
-/// Why the last admin stays one.
+/// Why the last admin stays one (the server key may still demote or remove them).
 pub const LAST_ADMIN: &str = "the team's last admin can't leave or stop being an admin: make someone else an admin first";
 
 /// Why a code that is no invitation's is refused.
 pub const WRONG_INVITE: &str = "that invitation isn't valid (it may have been revoked)";
+
+/// Why invitations are refused while everyone together tried too many wrong codes (see `abuse`).
+pub const INVITES_PAUSED: &str = "Joining with invitations is paused on this server for a while (too many wrong codes were tried): try again later";
 
 /// What a member's open connections are told when they end, by why.
 pub const REMOVED: &str = "you were removed from the team";
@@ -184,6 +188,16 @@ impl Roster {
     fn at(&self, id: &str) -> Result<usize, String> {
         self.members.iter().position(|m| m.id == id).ok_or_else(|| "the team has no member with that id".to_string())
     }
+
+    /// Whether no member but `me` goes by `name` (case aside): two people under one name couldn't
+    /// be told apart on their cursors and comments.
+    fn name_free(&self, name: &str, me: Option<&str>) -> Result<(), String> {
+        let taken = |m: &&Member| Some(m.id.as_str()) != me && m.name.to_lowercase() == name.to_lowercase();
+        match self.members.iter().find(taken) {
+            Some(_) => Err(format!("someone in the team already goes by {name}: choose another name")),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Store {
@@ -247,6 +261,9 @@ impl Store {
         if !self.abuse.allow(ip, Action::Code, at) {
             return Err("Too many codes tried from your address: wait a minute and try again".into());
         }
+        if !self.abuse.codes_open(at) {
+            return Err(INVITES_PAUSED.into());
+        }
         let name = member_name(name)?;
         let presented = hash(code);
         let mut found = None;
@@ -259,10 +276,12 @@ impl Store {
         let found = found.ok_or(WRONG_INVITE)?;
         let today = self.today();
         let mut next = self.roster()?.clone();
-        let inv = next.invites.get_mut(found).ok_or(WRONG_INVITE)?;
-        if let Some(why) = inv.dead(today) {
+        if let Some(why) = next.invites.get(found).ok_or(WRONG_INVITE)?.dead(today) {
             return Err(why);
         }
+        // Only for a code that works: nobody else learns who is in the team.
+        next.name_free(&name, None)?;
+        let inv = next.invites.get_mut(found).ok_or(WRONG_INVITE)?;
         inv.uses = inv.uses.saturating_add(1);
         let (access, admin, via) = (inv.access, inv.admin, inv.id.clone());
         if next.members.len() >= MAX_MEMBERS {
@@ -323,11 +342,11 @@ impl Store {
             }
             Admin::Invites => AdminReply::Invites(self.invites()).into(),
             Admin::RevokeInvite { id } => done(self.revoke_invite(&id)),
-            Admin::SetMember { id, access, admin } => self.set_member(&id, access, admin),
+            Admin::SetMember { id, access, admin } => self.set_member(&id, access, admin, by.is_none()),
             Admin::RemoveMember { id } | Admin::RenameMember { id, .. } if !admin && !me(&id) => refused(ADMINS_ONLY),
             Admin::RemoveMember { id } => {
                 let why = if me(&id) { LEFT } else { REMOVED };
-                self.remove_member(&id, why)
+                self.remove_member(&id, why, by.is_none())
             }
             Admin::RenameMember { id, name } => done(self.rename_member(&id, &name)),
             Admin::Publish { .. } | Admin::Rename { .. } if access != Access::Edit => refused(EDITORS_ONLY),
@@ -409,12 +428,13 @@ impl Store {
 
     /// Change member `id`'s access and whether they are an admin: their open connections end (they
     /// join again with what they may do now), and an admin who stops being one takes back the
-    /// invitations they made. The last admin stays one.
-    fn set_member(&mut self, id: &str, access: Access, admin: bool) -> Handled {
+    /// invitations they made. The last admin stays one, unless the `operator` says otherwise (the
+    /// server key always manages the team).
+    fn set_member(&mut self, id: &str, access: Access, admin: bool, operator: bool) -> Handled {
         let changed = self.roster().and_then(|r| {
             let at = r.at(id)?;
             let m = r.members.get(at).ok_or("the team has no member with that id")?;
-            if m.admin && !admin && r.admins() == 1 {
+            if m.admin && !admin && r.admins() == 1 && !operator {
                 return Err(LAST_ADMIN.to_string());
             }
             if (m.access, m.admin) == (access, admin) {
@@ -443,11 +463,12 @@ impl Store {
     }
 
     /// Take member `id` out of the team: their key stops working, their open connections end, told
-    /// `why`, and the invitations they made stop working. The last admin stays.
-    fn remove_member(&mut self, id: &str, why: &str) -> Handled {
+    /// `why`, and the invitations they made stop working. The last admin stays, unless the
+    /// `operator` says otherwise.
+    fn remove_member(&mut self, id: &str, why: &str, operator: bool) -> Handled {
         let next = self.roster().and_then(|r| {
             let at = r.at(id)?;
-            if r.members.get(at).is_some_and(|m| m.admin) && r.admins() == 1 {
+            if r.members.get(at).is_some_and(|m| m.admin) && r.admins() == 1 && !operator {
                 return Err(LAST_ADMIN.to_string());
             }
             let mut next = r.clone();
@@ -469,6 +490,7 @@ impl Store {
         let name = member_name(name)?;
         let mut next = self.roster()?.clone();
         let at = next.at(id)?;
+        next.name_free(&name, Some(id))?;
         if let Some(m) = next.members.get_mut(at) {
             m.name = name;
         }

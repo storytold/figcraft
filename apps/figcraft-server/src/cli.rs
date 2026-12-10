@@ -545,11 +545,12 @@ fn members(cfg: &Config) -> Result<Vec<MemberInfo>, String> {
     }
 }
 
-/// The app link of an invitation to the team on `server`, `figcraft://team?server=…&invite=<code>`,
-/// and the browser link to it in the browser build at `web` (`<web>#team=<the app link, escaped>`;
-/// none without one). The browser never sends an address's fragment to the web server.
+/// The app link of an invitation to the team on `server`, `figcraft://team?server=…&invite=<code>`
+/// (with the server's certificate pin, `cert=`, as its other links have it), and the browser link
+/// to it in the browser build at `web` (`<web>#team=<the app link, escaped>`; none without one).
+/// The browser never sends an address's fragment to the web server.
 pub fn invitation_links(server: &Endpoint, web: &str, code: &str) -> (String, Option<String>) {
-    let link = format!("figcraft://team?server={}&invite={code}", server.url());
+    let link = format!("figcraft://team?server={}&{}invite={code}", server.url(), server.cert_pair());
     let escaped: String = link
         .bytes()
         .map(|b| match b {

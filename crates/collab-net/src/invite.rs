@@ -84,7 +84,7 @@ impl Endpoint {
     }
 
     /// `cert=…&` for a pinned endpoint (empty otherwise): a link's query starts with it.
-    fn cert_pair(&self) -> String {
+    pub fn cert_pair(&self) -> String {
         self.cert.map(|c| format!("{CERT}={}&", B64.encode(c))).unwrap_or_default()
     }
 
