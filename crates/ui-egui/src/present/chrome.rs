@@ -267,35 +267,26 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
             side_panel(ui, "present_inspect", sides.inspect, None, |ui| inspect_panel(app, ui, pres));
         }
     }
-    let chrome = Chrome { keys: !typing, view_only, pop: pop.then_some(false), ..FULL };
+    let float_w = if sides.overlay { sides.comments.max(sides.inspect) } else { 0.0 };
+    let chrome = Chrome { keys: !typing, view_only, pop: pop.then_some(false), covered_right: float_w, ..FULL };
     // The player's room, beside the side panels: comment popovers stay inside it.
     let mut area = ctx.content_rect();
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
         area = ui.max_rect();
         action = player(pres, ui, area, now, chrome).or(action);
     });
-    // A small window: the panel floats over the prototype's right side, under its bar.
-    let mut covered = None;
+    // A small window: the panel floats at the right under the full-width bar, the prototype fitted
+    // beside it.
     if sides.overlay {
         let top = if pres.view.hide_ui { 0.0 } else { chrome.bar_h };
-        let w = sides.comments.max(sides.inspect);
-        let rect = Rect::from_min_max(pos2(area.max.x - w, area.min.y + top), area.max);
-        covered = Some(rect);
+        let rect = Rect::from_min_max(pos2(area.max.x - float_w, area.min.y + top), area.max);
         if sides.comments > 0.0 {
-            picked = side_panel(ui, "present_comments", w, Some(rect), |ui| comments_side(app, ui, pres, owner));
+            picked = side_panel(ui, "present_comments", float_w, Some(rect), |ui| comments_side(app, ui, pres, owner));
         } else {
-            side_panel(ui, "present_inspect", w, Some(rect), |ui| inspect_panel(app, ui, pres));
+            side_panel(ui, "present_inspect", float_w, Some(rect), |ui| inspect_panel(app, ui, pres));
         }
     }
-    // A pick on another screen leaves this pass's drawn screen behind: its pins wait a pass.
-    let mut moved = false;
-    if let Some((id, frame)) = picked {
-        if frame != pres.current {
-            pres.go(frame, Transition::Instant, 0.0, Easing::Linear, now, true, false);
-            moved = true;
-        }
-        app.ui.comments.show(id);
-    }
+    let moved = picked.is_some_and(|p| show_picked(app, pres, p, now));
     let picked_device = if pres.view.hide_ui { None } else { navigation_bar(pres, &ctx, now, !view_only) };
     // Keys the prototype left alone: C shows the comments, F fills the screen.
     if !typing {
@@ -348,8 +339,6 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
         && let Some((frame, place, clip)) = pres.shown
     {
         if !moved {
-            // Pins stay off a floating panel.
-            let clip = covered.map_or(clip, |r| Rect::from_min_max(clip.min, pos2(clip.max.x.min(r.min.x), clip.max.y)));
             with_owner(app, owner, |app| crate::comments::presenter(app, &ctx, frame, place, clip, area));
         }
     } else if app.ui.comments.open.is_some() || app.ui.comments.draft.is_some() {
@@ -631,8 +620,8 @@ pub(crate) const COMMENTS_W: f32 = 280.0;
 const MIN_PLAYER_W: f32 = 320.0;
 /// The narrowest a docked side panel gets.
 const MIN_SIDE_W: f32 = 160.0;
-/// The share of a small window a floating panel covers: the rest shows the prototype.
-const OVERLAY_SHARE: f32 = 0.6;
+/// The share of a small window a floating panel takes: the prototype is fitted in the rest.
+const OVERLAY_SHARE: f32 = 0.5;
 
 /// How the comments sidebar and the Inspect panel sit in a window `total` wide (a width of 0: not
 /// shown).
@@ -640,13 +629,14 @@ const OVERLAY_SHARE: f32 = 0.6;
 pub(crate) struct Sides {
     pub comments: f32,
     pub inspect: f32,
-    /// The one panel shown floats over the prototype instead of taking room beside it.
+    /// The one panel shown floats under the bar, which keeps the window's width; the prototype is
+    /// fitted beside it.
     pub overlay: bool,
 }
 
 /// Docked beside the prototype while it keeps [`MIN_PLAYER_W`] (the panels shrunk alike, down to
-/// [`MIN_SIDE_W`]); in a smaller window one panel, the comments when both are on, floats over part
-/// of the prototype.
+/// [`MIN_SIDE_W`]); in a smaller window one panel, the comments when both are on, floats under the
+/// bar and takes at most [`OVERLAY_SHARE`] of the width.
 pub(crate) fn side_layout(total: f32, comments: bool, inspect: bool) -> Sides {
     let wanted = [(comments, COMMENTS_W), (inspect, INSPECT_W)].map(|(on, w)| if on { w } else { 0.0 });
     let sum = wanted[0] + wanted[1];
@@ -672,7 +662,7 @@ fn side_panel<R>(ui: &mut Ui, id: &'static str, width: f32, over: Option<Rect>, 
     match over {
         None => egui::Panel::right(id).resizable(false).exact_size(width).frame(frame).show(ui, add).inner,
         Some(r) => {
-            egui::Area::new(Id::new(id))
+            egui::Area::new(Id::unique(id))
                 .order(egui::Order::Middle)
                 .fixed_pos(r.min)
                 .show(ui.ctx(), |ui| {
@@ -687,6 +677,17 @@ fn side_panel<R>(ui: &mut Ui, id: &'static str, width: f32, over: Option<Rect>, 
                 .inner
         }
     }
+}
+
+/// Opens the thread picked in the sidebar, on its screen. Whether that moved to another screen:
+/// the screen drawn this pass is then behind, and its pins wait a pass.
+fn show_picked(app: &mut FigApp, pres: &mut Presenter, (id, frame): (u64, NodeId), now: f64) -> bool {
+    let moved = frame != pres.current;
+    if moved {
+        pres.go(frame, Transition::Instant, 0.0, Easing::Linear, now, true, false);
+    }
+    app.ui.comments.show(id);
+    moved
 }
 
 /// The comments sidebar's list (of the window's own file for a window); the thread picked and
@@ -881,6 +882,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
         keys: windowed || !typing,
         view_only: false,
         pop: can_pop.then_some(windowed),
+        covered_right: 0.0,
     };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;

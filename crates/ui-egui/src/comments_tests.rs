@@ -432,7 +432,7 @@ fn side_panels_dock_while_the_prototype_keeps_its_room_and_float_in_a_small_wind
     for total in [360.0, 400.0] {
         let s = side_layout(total, true, true);
         assert!(s.overlay && s.comments > 0.0 && s.inspect == 0.0, "{total}: only the comments, floating");
-        assert!(s.comments <= total * 0.6, "{total}: much of the prototype stays in view");
+        assert!(s.comments <= total / 2.0, "{total}: the prototype keeps at least half the width");
         let i = side_layout(total, false, true);
         assert!(i.overlay && i.inspect > 0.0 && i.comments == 0.0, "{total}: Inspect alone floats too");
     }
@@ -456,13 +456,24 @@ fn bar_button(u: &mut Ui, name: &str) -> egui::Rect {
 
 #[test]
 fn the_smallest_presentation_window_keeps_the_bar_the_prototype_and_the_composer_usable() {
+    small_window_presenter(300.0, 200.0);
+}
+
+#[test]
+fn a_portrait_phone_screen_stays_in_view_beside_the_sidebar_in_the_smallest_window() {
+    small_window_presenter(390.0, 844.0);
+}
+
+/// A `w` x `h` frame presented in the smallest window (360 x 360): the bar, the sidebar beside the
+/// whole frame, a comment posted on it, and the panels taking each other's place.
+fn small_window_presenter(w: f64, h: f64) {
     let mut s = Session::new();
-    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 300, "height": 200})).unwrap());
-    let next = id(&s.execute("node.create", &json!({"type": "frame", "x": 600, "y": 0, "width": 300, "height": 200})).unwrap());
+    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": w, "height": h})).unwrap());
+    let next = id(&s.execute("node.create", &json!({"type": "frame", "x": w + 300.0, "y": 0, "width": 300, "height": 200})).unwrap());
     // A hotspot over the whole frame shows where the frame is drawn.
-    let hit = id(&s.execute("node.create", &json!({"type": "rectangle", "parent": f, "x": 0, "y": 0, "width": 300, "height": 200})).unwrap());
+    let hit = id(&s.execute("node.create", &json!({"type": "rectangle", "parent": f, "x": 0, "y": 0, "width": w, "height": h})).unwrap());
     s.execute("proto.interaction.add", &json!({"id": hit, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": next}})).unwrap();
-    let c = add(&mut s, 150.0, 100.0, "Already here", "Sam");
+    let c = add(&mut s, w / 2.0, h / 2.0, "Already here", "Sam");
     let mut u = Ui::new(s);
     u.size = vec2(360.0, 360.0);
     u.run("proto.present", json!({"start": f}));
@@ -476,7 +487,7 @@ fn the_smallest_presentation_window_keeps_the_bar_the_prototype_and_the_composer
     for (i, a) in buttons.iter().enumerate() {
         assert!(buttons[i + 1..].iter().all(|b| !a.intersects(b.shrink(0.5))), "{} overlaps another button", names[i]);
     }
-    // The bar's Comments button opens the sidebar, floating over part of the prototype.
+    // The bar's Comments button opens the sidebar under the bar; the prototype is fitted beside it.
     click(&mut u, buttons[3].center());
     assert_eq!(u.app.inspect()["presenter"]["comments"], true);
     u.frames(2, Vec::new);
@@ -487,9 +498,10 @@ fn the_smallest_presentation_window_keeps_the_bar_the_prototype_and_the_composer
         pos2(frame[0].as_f64().unwrap() as f32, frame[1].as_f64().unwrap() as f32),
         pos2(frame[2].as_f64().unwrap() as f32, frame[3].as_f64().unwrap() as f32),
     );
-    assert!(frame.min.x + 20.0 < r.min.x, "part of the frame is left in view beside the sidebar: {frame:?} {r:?}");
-    // A click on that part starts a comment; typing and Enter post it on the frame.
-    click(&mut u, pos2(frame.min.x + 10.0, frame.center().y));
+    assert!(frame.min.x >= 0.0 && frame.max.x <= r.min.x && frame.max.y <= 360.0, "the whole frame is in view beside the sidebar: {frame:?} {r:?}");
+    assert!(frame.width() >= 60.0 && frame.height() >= 60.0, "and big enough to comment on: {frame:?}");
+    // A click on it (off the thread's pin) starts a comment; typing and Enter post it on the frame.
+    click(&mut u, frame.min + frame.size() * 0.25);
     assert!(comments(&u)["draft"].is_array(), "the click opens a draft");
     u.frame(vec![Event::Text("Small window".into())]);
     key(&mut u, Key::Enter, Modifiers::NONE);
