@@ -10,15 +10,16 @@ use std::sync::Arc;
 
 use figcraft_color::{Color, PaintKind};
 use figcraft_doc::{
-    CollectionId, Document, ImportedRecord, LetterSpacing, LibraryLink, LineHeight, ModeId, Node, NodeId, NodeKind, PublishedLibrary, Style,
-    StyleKind, TextStyle, Variable, VariableValue,
+    CollectionId, Document, ImportedRecord, LayoutMode, LetterSpacing, LibraryLink, LineHeight, ModeId, Node, NodeId, NodeKind, PublishedLibrary,
+    Style, StyleKind, TextStyle, Variable, VariableValue,
 };
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
 use crate::cmd::lists::{BoundList, paint_binding_key};
+use crate::cmd::styles::style_sets;
 use crate::cmd::variables::{field_scope, field_takes};
-use crate::style_vars::kind_for;
+use crate::style_vars::resolved;
 use crate::{Result, Session, spec};
 
 /// Colours this close (the largest difference of a channel, 0–255) are near matches.
@@ -31,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "variable.suggest",
         "Suggest variables",
-        "{scope?: selection|page|file (default: selection when something is selected, else page; document is the same as file), ids?: [layer ids] (instead of scope)} → {scope, suggestions: [{node, name, property, value, matches: [{type: variable|style, id, name, collection?, library?, libraryName?, value?, exact}]}]}  the hard-coded fill and stroke colours, auto layout gaps and padding, corner radii, font sizes and line heights and letter spacing in pixels, and unstyled text of the layers, each with the variables and styles of this file and its enabled libraries holding that value: exact first, then the nearest (colours within 8 of 255 per channel, numbers within 1 px or 5%); variables are read in the modes the layer resolves to; bound or styled properties, zero numbers and values nothing matches are left out; bind a match with variable.bind (library.bindVariable for a library's) or apply the style; changes nothing",
+        "{scope?: selection|page|file (default: selection when something is selected, else page; document is the same as file), ids?: [layer ids] (instead of scope)} → {scope, suggestions: [{node, name, property, value, matches: [{type: variable|style, id, name, collection?, library?, libraryName?, value?, exact}]}]}  the hard-coded fill and stroke colours, auto layout gaps (a grid's row gap too) and padding, corner radii, font sizes and line heights and letter spacing in pixels, and unstyled text of the layers, each with the variables and styles of this file and its enabled libraries holding that value: exact first, then the nearest (colours within 8 of 255 per channel, numbers within 1 px or 5%, a zero only by a zero); variables and the variables styles bind are read in the modes the layer resolves to; a paint style is offered only for a layer's only fill or stroke, a text style only when the text shows its typography and paragraph formatting and binds none of what it sets; bound or styled properties and values nothing matches are left out; bind a match with variable.bind (library.bindVariable for a library's) or apply the style; changes nothing",
         false,
         suggest
     )]
@@ -61,7 +62,8 @@ impl Val {
                 // Colours the same in 8 bits per channel are the same colour.
                 (if d < 0.5 { 0.0 } else { d }, COLOR_TOLERANCE)
             }
-            (Val::Number(a), Val::Number(b)) => ((a - b).abs(), NUMBER_TOLERANCE.max(a.abs() * NUMBER_SHARE)),
+            // A zero is "none" (no radius, no padding): only a zero token stands for it.
+            (Val::Number(a), Val::Number(b)) => ((a - b).abs(), if a == 0.0 { 0.0 } else { NUMBER_TOLERANCE.max(a.abs() * NUMBER_SHARE) }),
             _ => return None,
         };
         (d <= tolerance).then_some(d)
@@ -112,9 +114,9 @@ impl<'a> Source<'a> {
         self.doc.styles.iter().filter(move |st| self.offers(&st.id, |lib| lib.manifest.style(&st.id).is_some_and(|x| x.published), copies))
     }
 
-    /// Style `st` as layer `id` shows it: this file's in the layer's modes, a library's as published.
+    /// Style `st` as layer `id` would show it: its bound fields read in the layer's modes.
     fn style_kind<'s>(&self, here: &Document, st: &'s Style, id: NodeId) -> Cow<'s, StyleKind> {
-        if self.library.is_none() { kind_for(here, st, id) } else { Cow::Borrowed(&st.kind) }
+        if st.bound.is_empty() { Cow::Borrowed(&st.kind) } else { Cow::Owned(resolved(&self.doc.variables, st, &self.modes(here, id))) }
     }
 
     /// Layer `id`'s modes as this source's collections know them (a library's through its copies
@@ -133,6 +135,9 @@ impl<'a> Source<'a> {
 struct Hardcoded {
     field: String,
     value: Val,
+    /// The style link (`fillStyle`, `strokeStyle`) a paint style would take: set only when this
+    /// paint is the whole list, as applying the style replaces the list.
+    paint_style: Option<&'static str>,
 }
 
 /// The chars of text layer `n` (its own style and its runs') when no text style is linked.
@@ -142,21 +147,22 @@ fn unstyled_text(n: &Node) -> Option<Vec<&TextStyle>> {
     all.iter().all(|s| s.style_id.is_none()).then_some(all)
 }
 
-/// The unbound, unstyled values of layer `n` (zero numbers are left out: nothing was chosen there).
+/// The unbound, unstyled values of layer `n`.
 fn hardcoded(n: &Node) -> Vec<Hardcoded> {
     let mut out = Vec::new();
     // `keys`: every binding that sets the property.
     let mut number = |field: &str, x: f64, keys: &[&str]| {
-        if x != 0.0 && x.is_finite() && keys.iter().all(|k| !n.bound.contains_key(*k)) {
-            out.push(Hardcoded { field: field.to_string(), value: Val::Number(x) });
+        if x.is_finite() && keys.iter().all(|k| !n.bound.contains_key(*k)) {
+            out.push(Hardcoded { field: field.to_string(), value: Val::Number(x), paint_style: None });
         }
     };
     if let Some(l) = &n.layout {
         if !l.main_align.is_auto_gap() {
-            number("gap", l.gap, &["gap", "columnGap"]);
+            number("gap", l.gap, &["gap", "columnGap", "itemSpacing"]);
         }
-        if l.wrap {
-            number("crossGap", l.cross_gap, &["crossGap", "rowGap"]);
+        // Rows of a wrapping layout, a grid's row gap.
+        if l.wrap || l.mode == LayoutMode::Grid {
+            number("crossGap", l.cross_gap, &["crossGap", "rowGap", "counterAxisSpacing"]);
         }
         let sides = [
             ("paddingTop", "paddingVertical"),
@@ -170,11 +176,14 @@ fn hardcoded(n: &Node) -> Vec<Hardcoded> {
     }
     let corners = ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"];
     let r = n.corners.radii;
-    if r.iter().all(|x| *x == r[0]) {
-        number("cornerRadius", r[0], &["cornerRadius", corners[0], corners[1], corners[2], corners[3]]);
-    } else {
-        for (field, x) in corners.into_iter().zip(r) {
-            number(field, x, &[field, "cornerRadius"]);
+    if n.kind.has_corner_radius() {
+        // One radius for the four corners while none of them is bound on its own.
+        if r.iter().all(|x| *x == r[0]) && corners.iter().all(|c| !n.bound.contains_key(*c)) {
+            number("cornerRadius", r[0], &["cornerRadius"]);
+        } else if n.kind.has_independent_corners() {
+            for (field, x) in corners.into_iter().zip(r) {
+                number(field, x, &[field, "cornerRadius"]);
+            }
         }
     }
     if let Some(all) = unstyled_text(n) {
@@ -191,15 +200,19 @@ fn hardcoded(n: &Node) -> Vec<Hardcoded> {
             }
         }
     }
-    for (list, paints, styled) in [(BoundList::Fills, &n.fills, n.styles.fill.is_some()), (BoundList::Strokes, &n.strokes, n.styles.stroke.is_some())]
-    {
+    let lists = [
+        (BoundList::Fills, &n.fills, n.styles.fill.is_some(), "fillStyle"),
+        (BoundList::Strokes, &n.strokes, n.styles.stroke.is_some(), "strokeStyle"),
+    ];
+    for (list, paints, styled, link) in lists {
         for (i, p) in paints.iter().enumerate().filter(|_| !styled) {
             if let PaintKind::Solid { color } = &p.kind
                 && p.visible
                 && paint_binding_key(n, list == BoundList::Fills, i).is_none()
             {
                 // The paint's typed alpha is the colour's; an opacity set on its own is not.
-                out.push(Hardcoded { field: list.key(i, "color"), value: Val::Color(color.with_alpha(color.a * p.color_alpha)) });
+                let value = Val::Color(color.with_alpha(color.a * p.color_alpha));
+                out.push(Hardcoded { field: list.key(i, "color"), value, paint_style: (paints.len() == 1).then_some(link) });
             }
         }
     }
@@ -236,7 +249,7 @@ fn matches(here: &Document, sources: &[Source], n: &Node, h: &Hardcoded) -> Vec<
             m["collection"] = json!(vars.collection_by_id(&v.collection).map_or(v.collection.as_str(), |c| c.name.as_str()));
             add(d, x, m);
         }
-        if matches!(h.value, Val::Color(_)) {
+        if h.paint_style.is_some() {
             for st in src.styles(here) {
                 let Some(x) = style_color(&src.style_kind(here, st, n.id)) else { continue };
                 if let Some(d) = h.value.distance(x) {
@@ -250,14 +263,19 @@ fn matches(here: &Document, sources: &[Source], n: &Node, h: &Hardcoded) -> Vec<
     found.into_iter().map(|(_, m)| m).collect()
 }
 
-/// The text styles of `sources` that every char of unstyled text layer `n` matches.
+/// The text styles of `sources` that unstyled text layer `n` shows already: every char's
+/// typography and the paragraph formatting the style sets, with no variable bound to what the
+/// style sets (applying it would drop the binding).
 fn text_style_matches(here: &Document, sources: &[Source], n: &Node) -> Vec<Value> {
-    let Some(all) = unstyled_text(n) else { return Vec::new() };
+    let (Some(all), Some(t)) = (unstyled_text(n), n.kind.text()) else { return Vec::new() };
     let mut out = Vec::new();
     for src in sources {
         for st in src.styles(here) {
-            if let StyleKind::Text { style, .. } = src.style_kind(here, st, n.id).as_ref()
+            let kind = src.style_kind(here, st, n.id);
+            if let StyleKind::Text { style, paragraph } = kind.as_ref()
                 && all.iter().all(|s| s.text_style_changes(style).is_empty())
+                && t.shows_paragraph_style_in(0, t.char_count(), paragraph)
+                && !n.bound.keys().any(|k| style_sets("textStyle", &kind, k))
             {
                 let mut m = src.tag("style", &st.id, &st.name);
                 m["exact"] = json!(true);

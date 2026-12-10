@@ -660,7 +660,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether a `field` link (fillStyle, …) to a style of `kind` sets the property bound as `key`.
-fn style_sets(field: &str, kind: &StyleKind, key: &str) -> bool {
+pub(crate) fn style_sets(field: &str, kind: &StyleKind, key: &str) -> bool {
     use super::lists::{BoundList, list_binding};
     let list = match (field, kind) {
         ("fillStyle", _) => BoundList::Fills,

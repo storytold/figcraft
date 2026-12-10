@@ -142,6 +142,130 @@ fn enabled_libraries_offer_their_variables_until_copied_in() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Binds `field` of `node` to variable `name` under exactly that key, as a file may carry it.
+fn bind_raw(s: &mut Session, node: NodeId, field: &str, name: &str) {
+    let doc = s.doc_mut().unwrap();
+    let v = doc.variables.variables.iter().find(|v| v.name == name).unwrap().id.clone();
+    doc.get_mut(node).unwrap().bound.insert(field.to_string(), v);
+}
+
+#[test]
+fn zero_values_match_only_a_zero_token() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    var(&mut s, "T", "none", "number", json!(0));
+    var(&mut s, "T", "hairline", "number", json!(1));
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "node.set", json!({"id": f, "props": {"layout": "vertical", "padding": 0, "gap": 0, "fills": []}}));
+    let rows = suggest(&mut s);
+    assert_eq!(names(&rows, f, "paddingTop"), ["none"], "1 is not near a zero");
+    assert_eq!(names(&rows, f, "gap"), ["none"]);
+    assert_eq!(names(&rows, f, "cornerRadius"), ["none"]);
+}
+
+#[test]
+fn grid_row_gaps_are_checked_and_gap_aliases_count_as_bound() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    var(&mut s, "T", "space", "number", json!(12));
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "node.set", json!({"id": f, "props": {"layout": "grid", "padding": 3, "gap": 12, "crossGap": 12, "fills": []}}));
+    let rows = suggest(&mut s);
+    assert_eq!(names(&rows, f, "gap"), ["space"]);
+    assert_eq!(names(&rows, f, "crossGap"), ["space"], "a grid's row gap without wrapping");
+    bind_raw(&mut s, f, "itemSpacing", "space");
+    bind_raw(&mut s, f, "counterAxisSpacing", "space");
+    let rows = suggest(&mut s);
+    assert!(names(&rows, f, "gap").is_empty() && names(&rows, f, "crossGap").is_empty(), "{rows:?}");
+}
+
+#[test]
+fn the_other_corners_are_listed_when_one_is_bound() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    var(&mut s, "T", "round", "number", json!(8));
+    let r = rect(&mut s, json!({"fill": "#ABCDEF", "cornerRadius": 8}));
+    ex(&mut s, "variable.bind", json!({"ids": [r], "field": "topLeftRadius", "variable": "round"}));
+    let rows = suggest(&mut s);
+    assert!(names(&rows, r, "cornerRadius").is_empty() && names(&rows, r, "topLeftRadius").is_empty());
+    for corner in ["topRightRadius", "bottomRightRadius", "bottomLeftRadius"] {
+        assert_eq!(names(&rows, r, corner), ["round"], "{corner}");
+    }
+}
+
+#[test]
+fn paint_styles_are_offered_only_for_a_layers_only_paint() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    var(&mut s, "T", "brand", "color", json!("#FF0000"));
+    ex(&mut s, "style.create", json!({"type": "paint", "name": "Brand", "value": "#FF0000"}));
+    let one = rect(&mut s, json!({"fill": "#FF0000"}));
+    let two = rect(&mut s, json!({"fill": "#FF0000"}));
+    ex(&mut s, "fill.add", json!({"ids": [two], "color": "#00FF00"}));
+    let rows = suggest(&mut s);
+    assert_eq!(names(&rows, one, "fills/0/color"), ["brand", "Brand"]);
+    let red = s.doc().unwrap().node(two).unwrap().fills.iter().position(|p| p.solid_color().is_some_and(|c| c.to_hex() == "FF0000")).unwrap();
+    assert_eq!(names(&rows, two, &format!("fills/{red}/color")), ["brand"], "the style would replace the other fill");
+}
+
+#[test]
+fn text_styles_are_not_offered_over_bindings_or_other_paragraph_formatting() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    let a = idv(&ex(&mut s, "text.create", json!({"text": "Title", "x": 0, "y": 0})));
+    let size = s.doc().unwrap().node(a).unwrap().kind.text().unwrap().style.font_size;
+    var(&mut s, "T", "size", "number", json!(size));
+    ex(&mut s, "style.create", json!({"type": "text", "name": "Body", "from": a}));
+    let bound = idv(&ex(&mut s, "text.create", json!({"text": "Bound", "x": 0, "y": 50})));
+    ex(&mut s, "variable.bind", json!({"ids": [bound], "field": "fontSize", "variable": "size"}));
+    let spaced = idv(&ex(&mut s, "text.create", json!({"text": "Spaced", "x": 0, "y": 100})));
+    ex(&mut s, "node.set", json!({"id": spaced, "props": {"paragraphSpacing": 12}}));
+    let rows = suggest(&mut s);
+    assert!(names(&rows, bound, "textStyle").is_empty(), "applying it would drop the binding: {rows:?}");
+    assert!(names(&rows, spaced, "textStyle").is_empty(), "applying it would change the paragraph spacing: {rows:?}");
+}
+
+#[test]
+fn library_styles_bound_to_variables_are_read_in_the_layers_mode() {
+    let d = std::env::temp_dir().join(format!("figcraft-suggest-style-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join("theme.figcraft").to_string_lossy().into_owned();
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut lib, "variable.addMode", json!({"collection": "Theme", "name": "Dark"}));
+    ex(
+        &mut lib,
+        "variable.create",
+        json!({"collection": "Theme", "name": "surface", "type": "color", "values": {"Mode 1": "#FFFFFF", "Dark": "#111111"}}),
+    );
+    ex(&mut lib, "style.create", json!({"type": "paint", "name": "Surface", "value": "#FFFFFF"}));
+    ex(&mut lib, "style.bind", json!({"style": "Surface", "field": "fill", "variable": "surface"}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let dark = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "node.set", json!({"id": dark, "props": {"fills": []}}));
+    ex(&mut s, "library.setVariableMode", json!({"library": lid, "collection": "Theme", "mode": "Dark", "ids": [dark]}));
+    let inside =
+        idv(&ex(&mut s, "shape.rectangle", json!({"parent": dark, "x": 0, "y": 0, "width": 10, "height": 10, "props": {"fill": "#111111"}})));
+    let outside = rect(&mut s, json!({"fill": "#111111"}));
+    let rows = suggest(&mut s);
+    let styles = |node: NodeId| -> Vec<Value> {
+        rows.iter()
+            .filter(|r| r["node"] == json!(node.0))
+            .flat_map(|r| r["matches"].as_array().unwrap().clone())
+            .filter(|m| m["type"] == "style")
+            .collect()
+    };
+    let m = styles(inside);
+    assert_eq!(m.len(), 1, "{rows:?}");
+    assert_eq!((m[0]["name"].as_str(), m[0]["library"].as_str()), (Some("Surface"), Some(lid.as_str())));
+    assert!(styles(outside).is_empty(), "outside the dark frame the style is white: {rows:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn the_scope_limits_the_layers() {
     let mut s = Session::new();
