@@ -498,10 +498,12 @@ fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
         .reduce(|a, b| a.union(b))
         .ok_or_else(|| refused("nothing to export".into()))?;
     let (w, h) = figcraft_render::area_pixels(area, scale);
-    if w > f64::from(u16::MAX) || h > f64::from(u16::MAX) || w * h * f64::from(frames) > MAX_EXPORT_PIXELS {
+    // The renderer's side limit, which is also under GIF's 65,535 px.
+    let side = f64::from(figcraft_render::MAX_AREA_SIDE);
+    if w > side || h > side || w * h * f64::from(frames) > MAX_EXPORT_PIXELS {
         return Err(refused(format!(
             "{frames} frames of {w} x {h} px pass what one GIF export renders ({} px per side, {} megapixels in all): use a smaller scale, a shorter timeline or a lower frame rate",
-            u16::MAX,
+            figcraft_render::MAX_AREA_SIDE,
             MAX_EXPORT_PIXELS as u64 >> 20
         )));
     }
@@ -864,6 +866,11 @@ mod tests {
         let (mut s, frame) = moving_rectangle();
         let err = s.execute("motion.export", &json!({"scale": 100})).expect_err("too many pixels");
         assert!(err.to_string().contains("megapixels"), "{err}");
+        // Wider than the renderer draws, though few pixels in all: refused with the reason too.
+        s.execute("node.set", &json!({"ids": [frame], "props": {"width": 20_000, "height": 40}})).expect("a wide strip");
+        let err = s.execute("motion.export", &json!({"node": frame})).expect_err("too wide");
+        assert!(err.to_string().contains("px per side"), "{err}");
+        s.execute("node.set", &json!({"ids": [frame], "props": {"width": 100}})).expect("back");
         s.execute("motion.timeline", &json!({"duration": 60_000, "fps": 60})).expect("a minute");
         let err = s.execute("motion.export", &json!({"node": frame})).expect_err("too many frames");
         assert!(err.to_string().contains("frames"), "{err}");
