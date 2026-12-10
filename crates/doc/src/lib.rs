@@ -527,14 +527,14 @@ impl Document {
         }
     }
 
-    /// Whether everything of the file but its nodes, page order, id counter and image store
-    /// (styles, variables, comments, settings…) is the same in `other`.
+    /// Whether everything of the file but its nodes, page order, id counter, image store and the
+    /// pages' own settings (styles, variables, comments, file settings…) is the same in `other`.
     pub fn same_file_data(&self, other: &Document) -> bool {
         self.file_data() == other.file_data()
     }
 
-    /// Take everything of the file but its nodes, page order, id counter and image store from
-    /// `src` (see [`same_file_data`](Self::same_file_data)).
+    /// Take everything of the file but its nodes, page order, id counter, image store and the
+    /// pages' own settings from `src` (see [`same_file_data`](Self::same_file_data)).
     pub fn take_file_data_from(&mut self, src: &Document) {
         *self = Document {
             pages: std::mem::take(&mut self.pages),
@@ -542,15 +542,24 @@ impl Document {
             dirty: std::mem::take(&mut self.dirty),
             next_id: self.next_id,
             images: std::mem::take(&mut self.images),
+            timelines: std::mem::take(&mut self.timelines),
             ..src.file_data()
         };
     }
 
-    /// The file without its nodes, page order and image store: what
-    /// [`same_file_data`](Self::same_file_data) compares. The node map and images are shared, so
-    /// the copy is cheap, and a field added to the file is part of it without listing it here.
+    /// The file without its nodes, page order, image store and the pages' own settings (motion
+    /// timelines): what [`same_file_data`](Self::same_file_data) compares. The node map and
+    /// images are shared, so the copy is cheap, and a field added to the file is part of it
+    /// without listing it here.
     fn file_data(&self) -> Document {
-        Document { pages: Vec::new(), nodes: imbl::OrdMap::new(), dirty: Dirty::default(), images: BTreeMap::new(), ..self.clone() }
+        Document {
+            pages: Vec::new(),
+            nodes: imbl::OrdMap::new(),
+            dirty: Dirty::default(),
+            images: BTreeMap::new(),
+            timelines: BTreeMap::new(),
+            ..self.clone()
+        }
     }
 
     /// Every node id (pages included), ascending.

@@ -244,8 +244,26 @@ impl Step {
         written.chain(self.nodes.keys().copied()).collect()
     }
 
-    /// The pages in `doc` the layers the step changed are on; a layer `doc` doesn't have counts
-    /// on the page of the parent the step would bring it back under.
+    /// The pages whose setting the step changed (a page's motion timeline) and the parents a
+    /// layer it moved had before and after: they place the step on pages besides its layers.
+    fn page_anchors(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for (t, sides) in &self.writes {
+            match t {
+                Target::Node(_, Prop::Parent) => {
+                    out.extend(sides.iter().flatten().filter_map(|v| v.read::<Option<NodeId>>("parent").ok().flatten()));
+                }
+                Target::Entry(Entry::Timeline(page)) => out.push(*page),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The pages in `doc` the layers the step changed are on, with those of its
+    /// [`page_anchors`](Self::page_anchors) (a layer moved off a page belongs to that page too);
+    /// a layer `doc` doesn't have counts on the page of the parent the step would bring it back
+    /// under.
     pub fn pages(&self, doc: &figcraft_doc::Document) -> BTreeSet<NodeId> {
         let page_in = |mut id: NodeId| {
             for _ in 0..=self.nodes.len() {
@@ -259,15 +277,15 @@ impl Step {
             }
             None
         };
-        self.layers().into_iter().filter_map(page_in).collect()
+        self.layers().into_iter().chain(self.page_anchors()).filter_map(page_in).collect()
     }
 
     /// The pages the step belongs to, the first of them that is left, when none of the pages of
     /// [`pages`](Self::pages) is (a deleted page): the one shown when it was made, then the one
-    /// shown right after it. None for a step that changed no layer (a style, a variable): that
-    /// belongs to every page.
+    /// shown right after it. None for a step that changed no layer and no page's setting (a
+    /// style, a variable): that belongs to every page.
     pub fn fallback_pages(&self) -> &[NodeId] {
-        if self.layers().is_empty() { &[] } else { &self.origin }
+        if self.layers().is_empty() && self.page_anchors().is_empty() { &[] } else { &self.origin }
     }
 
     /// Whether the two steps changed nothing in common (no layer, no file-wide value), so either

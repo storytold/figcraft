@@ -31,6 +31,9 @@ pub struct Footprint {
     pub only_pages: bool,
     /// It changed the image store (placing an image adds to it).
     pub images: bool,
+    /// The pages whose own settings (motion timeline) it changed, ascending: those settings are
+    /// the page's, not the file's.
+    pub timelines: Vec<NodeId>,
     /// The page shown when it was made: the step's page when none of the pages it changed is
     /// left (deleting a page from the pages list).
     pub made_on: NodeId,
@@ -44,12 +47,16 @@ impl Footprint {
     /// shown.
     pub fn of(before: &Document, after: &Document, made_on: NodeId, landed_on: NodeId) -> Footprint {
         let nodes = after.changed_ids(before, usize::MAX).unwrap_or_default();
-        let pages: BTreeSet<NodeId> = nodes.iter().filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
+        let timelines: BTreeSet<NodeId> =
+            before.timelines.keys().chain(after.timelines.keys()).filter(|p| before.timelines.get(*p) != after.timelines.get(*p)).copied().collect();
+        let mut pages: BTreeSet<NodeId> = nodes.iter().filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
+        pages.extend(&timelines);
         let is_page = |id: &NodeId| after.node(*id).or_else(|| before.node(*id)).is_some_and(|n| n.is_page());
         Footprint {
             only_pages: nodes.iter().all(is_page),
             nodes,
             pages: pages.into_iter().collect(),
+            timelines: timelines.into_iter().collect(),
             order: before.pages != after.pages,
             file: !before.same_file_data(after),
             // Images are stored by content hash: the keys say what is there.
@@ -75,7 +82,7 @@ impl Footprint {
         if !on.is_empty() {
             return Some(on);
         }
-        let page_edit = !self.nodes.is_empty() || self.order || self.images;
+        let page_edit = !self.nodes.is_empty() || self.order || self.images || !self.timelines.is_empty();
         let fallback = [self.made_on, self.landed_on].into_iter().find(open);
         fallback.filter(|_| page_edit).map(|p| vec![p])
     }
@@ -86,10 +93,11 @@ impl Footprint {
     }
 
     /// Whether this step can be taken back (or again) without `other`, a later one: they changed
-    /// no layer in common, not both the page list, and this one changed nothing in the file
-    /// beyond layers and images (a later layer may use a style or variable it made).
+    /// no layer and no page's setting in common, not both the page list, and this one changed
+    /// nothing in the file beyond layers, images and pages' settings (a later layer may use a
+    /// style or variable it made).
     pub fn independent_of(&self, other: &Footprint) -> bool {
-        if self.file {
+        if self.file || self.timelines.iter().any(|p| other.timelines.contains(p)) {
             return false;
         }
         let (mut a, mut b) = (self.nodes.iter().peekable(), other.nodes.iter().peekable());
@@ -114,6 +122,12 @@ impl Footprint {
         }
         if self.file {
             doc.take_file_data_from(from);
+        }
+        for page in &self.timelines {
+            match from.timelines.get(page) {
+                Some(t) => doc.timelines.insert(*page, *t),
+                None => doc.timelines.remove(page),
+            };
         }
         let used = figcraft_doc::used_images(doc);
         let mut images = if self.images { from.images.clone() } else { doc.images.clone() };

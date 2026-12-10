@@ -137,6 +137,26 @@ fn a_step_belongs_to_the_page_it_changed() {
     assert_eq!(s.page().unwrap(), one);
 }
 
+fn timeline_of(s: &Session, page: NodeId) -> Option<u32> {
+    s.doc().unwrap().timelines.get(&page).map(|t| t.duration_ms)
+}
+
+/// A page's motion timeline is that page's setting, not the file's: changed from another page,
+/// it is undone on its own page and nowhere else.
+#[test]
+fn a_page_s_timeline_is_undone_only_on_that_page() {
+    let (mut s, one, two) = two_pages();
+    select(&mut s, two);
+    ex(&mut s, "motion.timeline", json!({"page": one, "duration": 3000}));
+    let set = timeline_of(&s, one);
+    let r = ex(&mut s, "edit.undo", json!({}));
+    assert_eq!((r["undone"].clone(), id_of(&r["elsewhere"])), (json!(false), one), "not from another page");
+    assert_eq!(timeline_of(&s, one), set, "the timeline is kept");
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    assert_ne!(timeline_of(&s, one), set, "undone on its page");
+}
+
 /// A small PNG, `seed` making it distinct, as `image.place` takes it.
 fn png(seed: u8) -> String {
     use base64::Engine;
@@ -470,4 +490,45 @@ fn live_deleting_the_page_shown_is_undone_only_on_the_page_shown_after_it() {
     room.settle();
     room.check();
     assert!(room.server.document().pages.contains(&two), "back for everyone");
+}
+
+/// In a live session, moving a layer to another page belongs to the page it left too, as in a
+/// file of your own: undo there puts it back for everyone.
+#[test]
+fn live_a_layer_moved_to_another_page_is_undone_from_the_page_it_left() {
+    let (mut s, one, two) = two_pages();
+    let a = rect(&mut s, 0.0);
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 13);
+    let p = room.s(0);
+    select(p, one);
+    ex(p, "object.moveToPage", json!({"ids": [a], "page": two}));
+    room.settle();
+    let p = room.s(0);
+    select(p, one);
+    assert_eq!(ex(p, "edit.undo", json!({}))["undone"], true, "from the page it left");
+    room.settle();
+    room.check();
+    assert_eq!(room.server.document().page_of(a), Some(one), "back for everyone");
+}
+
+/// In a live session too, a page's timeline is undone on that page only.
+#[test]
+fn live_a_page_s_timeline_is_undone_only_on_that_page() {
+    let (s, one, two) = two_pages();
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 15);
+    let p = room.s(0);
+    select(p, two);
+    ex(p, "motion.timeline", json!({"page": one, "duration": 3000}));
+    room.settle();
+    let set = room.server.document().timelines.get(&one).copied();
+    let r = ex(room.s(0), "edit.undo", json!({}));
+    assert_eq!((r["undone"].clone(), id_of(&r["elsewhere"])), (json!(false), one), "not from another page");
+    room.settle();
+    assert_eq!(room.server.document().timelines.get(&one).copied(), set, "the timeline is kept");
+    let p = room.s(0);
+    select(p, one);
+    assert_eq!(ex(p, "edit.undo", json!({}))["undone"], true);
+    room.settle();
+    room.check();
+    assert_ne!(room.server.document().timelines.get(&one).copied(), set, "undone on its page, for everyone");
 }
