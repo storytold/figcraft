@@ -366,14 +366,31 @@ fn commit_text_field(def: &TextStyle, field: &str, typed: &str) -> Option<TextSt
 }
 
 #[test]
-fn a_text_styles_list_sample_fits_its_row_whatever_the_styles_line_height() {
+fn a_text_styles_list_title_takes_only_its_font_and_fits_its_row() {
+    use figcraft_doc::{LetterSpacing, LineHeight, TextCase, TextDecoration};
+    let plain = TextStyle { font_family: "Playfair Display".into(), font_style: "Bold".into(), ..Default::default() };
+    let odd = [
+        TextStyle { font_size: 120.0, line_height: LineHeight::Pixels(100.0), ..plain.clone() },
+        TextStyle { font_size: 2.0, line_height: LineHeight::Percent(1000.0), ..plain.clone() },
+        TextStyle { letter_spacing: LetterSpacing::Pixels(80.0), case: TextCase::Upper, decoration: TextDecoration::Strikethrough, ..plain.clone() },
+        TextStyle { variations: [("wdth".to_string(), 25.0)].into(), ..plain.clone() },
+    ];
+    let expected = list_title_style(&plain);
+    assert_eq!((expected.font_family.as_str(), expected.font_style.as_str()), ("Playfair Display", "Bold"), "drawn in its own font");
+    // A generous natural ratio: the drawn line still fits inside the row.
+    assert!(expected.line_height.resolve(expected.font_size, 1.5) < f64::from(TEXT_ROW_H));
+    for def in &odd {
+        assert_eq!(list_title_style(def), expected, "nothing but the font carries over: {def:?}");
+    }
+}
+
+#[test]
+fn a_text_styles_sample_tile_ignores_its_line_height() {
     use figcraft_doc::LineHeight;
-    for line_height in [LineHeight::Pixels(100.0), LineHeight::Pixels(0.0), LineHeight::Percent(1000.0)] {
-        let def = TextStyle { font_family: "Playfair Display".into(), font_size: 120.0, line_height, ..Default::default() };
-        let shown = sample_style(&def, LIST_PREVIEW_MAX);
-        // A generous natural ratio: the drawn line still fits inside the row.
-        assert!(shown.line_height.resolve(shown.font_size, 1.5) < f64::from(TEXT_ROW_H), "{line_height:?}");
-        assert_eq!(shown.font_family, def.font_family, "still drawn in its own font");
+    for line_height in [LineHeight::Pixels(100.0), LineHeight::Percent(1000.0)] {
+        let def = TextStyle { font_size: 120.0, line_height, ..Default::default() };
+        let shown = sample_style(&def, 24.0);
+        assert!(shown.line_height.resolve(shown.font_size, 1.5) < f64::from(TILE.y), "{line_height:?}");
     }
 }
 

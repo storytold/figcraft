@@ -38,8 +38,8 @@ const TEXT_ROW_H: f32 = 32.0;
 const SWATCH: f32 = 24.0;
 /// A text style's tile in the grid view.
 const TILE: egui::Vec2 = egui::vec2(54.0, 44.0);
-/// Largest size a text style's name previews at in the list (the grid's "Ag" goes to 24).
-const LIST_PREVIEW_MAX: f64 = 16.0;
+/// Size a text style's name previews at in the list (the grid's "Ag" goes to 24).
+const LIST_PREVIEW_SIZE: f64 = 16.0;
 
 /// A style slot on a layer: what a style picker lists and what a style chip shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -562,19 +562,23 @@ fn text_meta(def: &TextStyle) -> String {
     format!("{}/{}", trim_num(def.font_size), def.line_height.label())
 }
 
-/// How a text style's sample is drawn: its own font at most `max` big, on the font's natural line
-/// height, since the style's own (e.g. 100 px for a 120 px title) would push the glyphs out of the row.
+/// How a text style's "Ag" sample is drawn: the style at most `max` big, on the font's natural line
+/// height, since the style's own (e.g. 100 px for a 120 px title) would push the glyphs out of the tile.
 fn sample_style(def: &TextStyle, max: f64) -> TextStyle {
     TextStyle { font_size: def.font_size.clamp(6.0, max), line_height: figcraft_doc::LineHeight::Auto, ..def.clone() }
 }
 
-/// A text style's sample (`text` in its own font at most `max` big), painted from `start` (its
-/// left, or its right end when `rtl`); falls back to plain UI text until the preview renders (or
-/// when the font is missing).
-fn text_sample(ui: &Ui, def: &TextStyle, text: &str, max: f64, start: egui::Pos2, rtl: bool, max_w: f32, max_h: f32, budget: &mut usize) {
+/// How a text style's name is drawn in the list: only its font (family and face) at one size, so
+/// every name reads whatever the style's size, line height, spacing, case or decoration.
+fn list_title_style(def: &TextStyle) -> TextStyle {
+    TextStyle { font_family: def.font_family.clone(), font_style: def.font_style.clone(), font_size: LIST_PREVIEW_SIZE, ..TextStyle::default() }
+}
+
+/// `text` drawn in `shown`, painted from `start` (its left, or its right end when `rtl`); falls
+/// back to plain UI text until the preview renders (or when the font is missing).
+fn text_sample(ui: &Ui, shown: &TextStyle, text: &str, start: egui::Pos2, rtl: bool, max_w: f32, max_h: f32, budget: &mut usize) {
     let t = Tokens::get(ui.ctx());
-    let shown = sample_style(def, max);
-    match crate::font_preview::texture(ui.ctx(), &shown, text, budget) {
+    match crate::font_preview::texture(ui.ctx(), shown, text, budget) {
         Some(tex) => {
             let left = if rtl {
                 let w = (tex.size_vec2().x / ui.ctx().pixels_per_point().max(0.5)).min(max_w.max(0.0));
@@ -638,7 +642,7 @@ fn style_row(ui: &mut Ui, s: &Style, key: Key, slot: StyleSlot, applied: bool, e
             let end_align = if rtl { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER };
             ui.painter().text(pos2(x(edit_in - 4.0), r.center().y), end_align, meta, regular(10.0), if hovered { t.menu_text } else { t.menu_dim });
             let max_w = edit_in - 12.0 - meta_w - (r.min.x + 8.0);
-            text_sample(ui, def, leaf(&s.name), LIST_PREVIEW_MAX, pos2(x(r.min.x + 8.0), r.center().y), rtl, max_w, h - 4.0, &mut out.budget);
+            text_sample(ui, &list_title_style(def), leaf(&s.name), pos2(x(r.min.x + 8.0), r.center().y), rtl, max_w, h - 4.0, &mut out.budget);
         }
         None => {
             preview(ui, Rect::from_center_size(pos2(x(r.min.x + 12.0), r.center().y), vec2(14.0, 14.0)), s, slot);
@@ -695,9 +699,8 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                         let sample_w = ui.painter().layout_no_wrap("Ag".into(), regular(18.0), t.menu_text).size().x;
                         text_sample(
                             ui,
-                            def,
+                            &sample_style(def, 24.0),
                             "Ag",
-                            24.0,
                             pos2(r.center().x - sample_w / 2.0, r.center().y),
                             false,
                             r.width() - 6.0,
@@ -1068,7 +1071,7 @@ fn text_sample_header(ui: &mut Ui, def: &TextStyle, out: &mut Frame) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(W, 40.0), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::same(5), Color32::from_white_alpha(14));
-    text_sample(ui, def, "Ag", 28.0, pos2(r.min.x + 10.0, r.center().y), false, 60.0, r.height() - 4.0, &mut out.budget);
+    text_sample(ui, &sample_style(def, 28.0), "Ag", pos2(r.min.x + 10.0, r.center().y), false, 60.0, r.height() - 4.0, &mut out.budget);
     let summary = format!("{} {}\n{}", def.font_family, def.font_style, text_meta(def));
     let g = ui.painter().layout(summary, regular(10.5), t.menu_dim, W - 80.0);
     ui.painter().galley(pos2(r.min.x + 72.0, r.center().y - g.size().y / 2.0), g, t.menu_dim);
