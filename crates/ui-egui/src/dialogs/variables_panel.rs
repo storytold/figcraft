@@ -1,7 +1,8 @@
 //! The Variables editor: collections on the left (this file's, then each enabled library's,
 //! read-only under the library's name); the selected collection's variables on the right as a
 //! table with one value column per mode. Double-click a name to rename it, right-click for more; a
-//! value's variable button turns it into an alias of another variable (a library one too).
+//! value's variable button turns it into an alias of another variable (a library one too), and a
+//! colour's calculation button into a colour calculation (Alpha or Mix), edited in its own window.
 //! A collection (this file's or a library's) can be extended: a collection of this file with its
 //! modes and variables, whose overridden values are marked (with a reset). Import and export read
 //! and write the variables JSON (or CSS). Everything goes through `variable.*` / `library.*`
@@ -12,8 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use egui::{Align2, Context, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use figcraft_doc::{Collection, Document, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for};
-use figcraft_engine::cmd::variables::{natural_cmp, tidy_name};
+use figcraft_doc::{Collection, ColorOperand, Document, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for};
+use figcraft_engine::cmd::variables::{alias_target, natural_cmp, tidy_name};
 use figcraft_engine::library;
 use serde_json::{Value, json};
 
@@ -103,6 +104,52 @@ pub struct Editor {
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
     bulk_tab: usize,
+    /// The colour calculation whose editor is open.
+    pub(crate) calc: Option<CalcEdit>,
+}
+
+/// A colour calculation being edited: a variable's value in one mode, and where its editor opens.
+/// Ids are per document: the editor belongs to the one it opened in (`DocState::uid`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CalcEdit {
+    doc: u64,
+    variable: String,
+    mode: String,
+    at: egui::Pos2,
+    /// A field of the editor is being scrubbed: its gesture is an interaction open in `doc`.
+    scrubbing: bool,
+}
+
+/// The undo label of the calculation editor's scrubs (what [`finish_calc`] commits).
+const CALC_SCRUB: &str = "Edit calculation";
+
+impl CalcEdit {
+    /// The editor of `variable`'s value in `mode` in the active document, opening at `at`.
+    fn open(app: &FigApp, variable: &str, mode: &str, at: egui::Pos2) -> Option<CalcEdit> {
+        let doc = app.session.ds().ok()?.uid;
+        Some(CalcEdit { doc, variable: variable.to_string(), mode: mode.to_string(), at, scrubbing: false })
+    }
+}
+
+/// Open the calculation editor on `variable`'s value in `mode` (the one open before is closed).
+fn open_calc(app: &mut FigApp, st: &mut Editor, variable: &str, mode: &str, at: egui::Pos2) {
+    finish_calc(app, st);
+    st.calc = CalcEdit::open(app, variable, mode, at);
+}
+
+/// Close the calculation editor. A scrub it left unfinished (the editor closed mid-gesture, say as
+/// another document took the window) is committed in the document it began in, as one undo step,
+/// so later edits there aren't folded into it.
+fn finish_calc(app: &mut FigApp, st: &mut Editor) {
+    let Some(edit) = st.calc.take().filter(|e| e.scrubbing) else { return };
+    let Some(index) = app.session.docs.iter().position(|d| d.uid == edit.doc) else { return };
+    if app.session.docs[index].interaction.as_ref().is_none_or(|i| i.label != CALC_SCRUB) {
+        return;
+    }
+    let active = app.session.active;
+    app.session.active = index;
+    let _ = app.session.commit_interaction();
+    app.session.active = active;
 }
 
 /// A click on row `id`: plain selects only it, Shift extends from the anchor to it through the
@@ -307,10 +354,22 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
     }
 }
 
+/// Open the editor as `next` (None closes it), in place of the one open: a scrub its calculation
+/// editor left unfinished is committed first, in its own document.
+pub(crate) fn replace(app: &mut FigApp, next: Option<Editor>) {
+    if let Some(mut st) = app.ui.variables.take() {
+        finish_calc(app, &mut st);
+    }
+    app.ui.variables = next;
+}
+
 /// Show the editor while it's open (call once per frame).
 pub fn show(app: &mut FigApp, ctx: &Context) {
     let Some(mut st) = app.ui.variables.take() else { return };
-    let Ok((uid, doc)) = app.session.ds().map(|d| (d.uid, d.doc.clone())) else { return };
+    let Ok((uid, doc)) = app.session.ds().map(|d| (d.uid, d.doc.clone())) else {
+        finish_calc(app, &mut st);
+        return;
+    };
     // A drag belongs to the document it started in (ids are per document): another document
     // taking the window ends it, before anything shown can return early.
     if uid != st.drag_doc {
@@ -375,6 +434,10 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         });
     details(app, ctx, &doc.variables, &mut st);
     bulk_details(app, ctx, &doc.variables, &mut st);
+    calc_editor(app, ctx, &mut st);
+    if !open {
+        finish_calc(app, &mut st);
+    }
     app.ui.variables = open.then_some(st);
 }
 
@@ -1506,7 +1569,7 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
     for (i, m) in coll.modes.iter().enumerate() {
         let x = r.min.x + NAME_W + i as f32 * MODE_W;
         let cell = Rect::from_min_max(pos2(x + 4.0, r.center().y - 12.0), pos2(x + MODE_W - 8.0, r.center().y + 12.0));
-        value_cell(app, ui, view, v, coll, &m.id, cell);
+        value_cell(app, ui, view, v, coll, &m.id, cell, st);
     }
     if editable {
         // A drag (with the primary button) carries the selection when the row is part of a
@@ -1608,8 +1671,9 @@ fn set(app: &mut FigApp, v: &Variable, mode: &str, value: Value) {
 }
 
 /// One value cell: an editor for the value, or the aliased variable's chip; the variable button
-/// on the right makes it an alias. A library's values only show.
-fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &Collection, mode: &str, rect: Rect) {
+/// on the right makes it an alias, and a colour's calculation button a calculation (edited in
+/// [`calc_editor`]). A library's values only show.
+fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &Collection, mode: &str, rect: Rect, st: &mut Editor) {
     let t = Tokens::get(ui.ctx());
     let Some(val) = v.values.get(mode) else { return };
     let editable = view.editable();
@@ -1656,10 +1720,17 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
         }
         return;
     }
-    // A calculation shows what it resolves to and names its operands. It is set through the
-    // commands; here, like an alias, it can be swapped for an alias or detached to its colour.
+    // A calculation shows what it resolves to and names its operands. A click opens its editor
+    // (which can also swap it for an alias); it can be detached to its colour.
     if matches!(val, VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. }) {
-        let name = |id: &str| view.vars.get_by_id(id).map_or_else(|| tr("Missing variable").to_string(), |x| x.name.clone());
+        // Operands are named as the editor names them (a name shared across collections with its
+        // collection's); only the operands' names are counted, the cell being drawn every frame.
+        let reads: Vec<&str> = val.references().iter().filter_map(|id| view.vars.get_by_id(id)).map(|x| x.name.as_str()).collect();
+        let mut named: HashMap<&str, usize> = HashMap::new();
+        for x in view.vars.variables.iter().filter(|x| x.kind == VariableType::Color && reads.contains(&x.name.as_str())) {
+            *named.entry(x.name.as_str()).or_default() += 1;
+        }
+        let name = |id: &str| operand_name(view.vars, &named, id);
         let formula = val.display_with(&name);
         let resp = ui.interact(body, id.with("calc"), if editable { Sense::click() } else { Sense::hover() });
         let resp = resp.tip(format!("{formula}\n{}", tr("Calculated from other variables; it follows them")));
@@ -1670,7 +1741,7 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
         // The formula is the point of the cell: it keeps the width an alpha readout would take.
         read_only_cell(ui, body, shown, formula, false);
         if resp.clicked() {
-            crate::variable_ui::open_alias(ui, &v.id, mode, v.kind, body.left_bottom());
+            open_calc(app, st, &v.id, mode, body.left_bottom());
         }
         if hovered {
             detach(app, ui, view, v, coll, mode, (id.with("detach"), alias_btn), tr("Detach calculation"));
@@ -1690,14 +1761,30 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
             app.picker_control(PickerTarget::Variable { id: v.id.clone(), mode: mode.to_string() }, &response);
             let hex_r = Rect::from_min_max(pos2(sw.max.x + 8.0, body.min.y + 4.0), pos2(body.max.x - 44.0, body.max.y - 4.0));
             if let Some(h) = widgets::text_field_inline(ui, id.with("hex"), &c.to_hex(), hex_r, regular(11.0))
-                && let Some(nc) = figcraft_color::Color::from_hex_or_name(&h)
+                && let Some(nc) = typed_colour(&h, c)
             {
-                // Six digits (or a colour name) keep the alpha; eight digits set it.
-                let digits = h.trim().trim_start_matches('#');
-                let nc = if digits.len() == 8 && digits.chars().all(|ch| ch.is_ascii_hexdigit()) { nc } else { nc.with_alpha(c.a) };
                 set(app, v, mode, json!(nc.to_css_hex()));
             }
-            alpha_text(ui, c, body);
+            // On hover, or while it has the keyboard (Tab reaches it after the hex field), the
+            // alpha readout makes room for the button that turns the colour into a calculation: a
+            // mix of the colour with itself, which shows the same until edited.
+            let calc_btn = Rect::from_center_size(pos2(body.max.x - 13.0, body.center().y), vec2(22.0, 22.0));
+            let resp = ui.interact(calc_btn, id.with("mkcalc"), Sense::click()).tip(tr("Create calculation"));
+            if hovered || resp.has_focus() {
+                if resp.hovered() {
+                    ui.painter().rect_filled(calc_btn, CornerRadius::same(5), t.hover);
+                }
+                icons::paint(ui.painter(), widgets::icon_glyph_rect(calc_btn), Icon::Blend, t.icon);
+            } else {
+                alpha_text(ui, c, body);
+            }
+            if resp.clicked() {
+                let same = json!({"literal": c});
+                let made = app.run("variable.set", json!({"variable": v.id, "mode": mode, "value": {"mix": {"from": same, "to": same, "t": 0.5}}}));
+                if made.is_some() {
+                    open_calc(app, st, &v.id, mode, body.left_bottom());
+                }
+            }
         }
         VariableValue::Number(x) => {
             let mut child = ui.new_child(UiBuilder::new().max_rect(body));
@@ -1726,6 +1813,14 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
     if hovered && widgets::icon_button_at(ui, id.with("mkalias"), alias_btn, Icon::Variable, tr("Create alias")) {
         crate::variable_ui::open_alias(ui, &v.id, mode, v.kind, body.left_bottom());
     }
+}
+
+/// The colour typed in a hex field that showed `was`: six digits (or a colour name) keep its
+/// alpha, eight digits set it. None when it isn't a colour.
+fn typed_colour(typed: &str, was: &figcraft_color::Color) -> Option<figcraft_color::Color> {
+    let nc = figcraft_color::Color::from_hex_or_name(typed)?;
+    let digits = typed.trim().trim_start_matches('#');
+    Some(if digits.len() == 8 && digits.chars().all(|ch| ch.is_ascii_hexdigit()) { nc } else { nc.with_alpha(was.a) })
 }
 
 /// A colour's alpha as a percentage at the right end of `body`.
@@ -1981,6 +2076,265 @@ fn bulk_details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Edit
     if !open {
         st.bulk_edit.clear();
     }
+}
+
+/// The editor of a colour calculation (a variable's value in one mode), with the colour it shows:
+/// Alpha (a colour variable at an opacity) or Mix (two operands, each a colour variable or a
+/// colour, blended at an amount). Each change is one `variable.set`, one undo step (a scrub's
+/// whole gesture one too); one that would loop is refused with the engine's message. It closes
+/// when the value is no longer a calculation (detached, aliased, undone), its variable or mode
+/// has gone, or another document takes the window (ids are per document).
+fn calc_editor(app: &mut FigApp, ctx: &Context, st: &mut Editor) {
+    let Some(edit) = st.calc.clone() else { return };
+    // The document as it is now: the table may have just made the calculation this frame.
+    let Some(doc) = app.session.ds().ok().filter(|d| d.uid == edit.doc).map(|d| d.doc.clone()) else {
+        finish_calc(app, st);
+        return;
+    };
+    let doc = &doc;
+    let vars = &doc.variables;
+    let found = vars.get_by_id(&edit.variable).filter(|_| st.library.is_none()).and_then(|v| Some((v, v.values.get(&edit.mode)?)));
+    let Some((v, val)) = found.filter(|(_, val)| matches!(val, VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. })) else {
+        finish_calc(app, st);
+        return;
+    };
+    // What it can read: this file's colour variables (a library's are read through the copies
+    // its pickers make), not itself.
+    // How many colour variables have each name: a shared one is followed by its collection's.
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for x in vars.variables.iter().filter(|x| x.kind == VariableType::Color) {
+        *named.entry(x.name.as_str()).or_default() += 1;
+    }
+    let name = |id: &str| operand_name(vars, &named, id);
+    let sources: Vec<(String, String)> = vars
+        .variables
+        .iter()
+        .filter(|x| x.kind == VariableType::Color && x.id != v.id && !library::is_remote_variable(doc, &x.id))
+        .map(|x| (x.id.clone(), name(&x.id)))
+        .collect();
+    let mode_name = vars.collection_by_id(&v.collection).and_then(|c| c.modes.iter().find(|m| m.id == edit.mode)).map_or("", |m| m.name.as_str());
+    let modes: BTreeMap<String, String> = [(v.collection.clone(), edit.mode.clone())].into_iter().collect();
+    // A variable operand turned into a colour starts as the colour it shows in this mode.
+    let colour_of = |id: &str| match vars.resolve(id, &modes) {
+        Some(VariableValue::Color(c)) => c,
+        _ => figcraft_color::Color::new(1.0, 1.0, 1.0, 1.0),
+    };
+    let shown = match vars.flattened(v, &edit.mode, val) {
+        Some(VariableValue::Color(c)) => Some(c),
+        _ => None,
+    };
+    let t = Tokens::get(ctx);
+    let mut open = true;
+    // The value to set, and while a field is scrubbed whether the gesture ended.
+    let mut change: Option<(Value, Option<bool>)> = None;
+    let mut no_source = false;
+    let key = Id::unique(("variable_calc", &edit.variable, &edit.mode));
+    egui::Window::new(tr("Edit calculation"))
+        // One per cell, so each opens by its own cell.
+        .id(key)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(edit.at)
+        .default_width(280.0)
+        .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel).inner_margin(egui::Margin::same(16)))
+        .show(ctx, |ui| {
+            ui.set_width(260.0);
+            ui.horizontal(|ui| {
+                let (sw, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                if let Some(c) = shown {
+                    widgets::paint_swatch(ui.painter(), sw, &figcraft_color::Paint::solid(c));
+                }
+                ui.add_space(8.0);
+                let title = format!("{} · {mode_name}", v.name);
+                ui.add(egui::Label::new(egui::RichText::new(title).font(regular(11.0)).color(t.text)).truncate());
+            });
+            ui.add_space(8.0);
+            let alpha = matches!(val, VariableValue::ColorAlpha { .. });
+            if let Some(k) = widgets::segmented_text(ui, &[tr("Alpha"), tr("Mix")], usize::from(!alpha))
+                && (k == 0) != alpha
+            {
+                // A mix of colours alone becomes an alpha of the first variable it may read
+                // (one reading this variable would loop).
+                let fallback = sources.iter().map(|(id, _)| id.as_str()).find(|id| alias_target(vars, v, id).is_ok());
+                match switched_calc(val, fallback) {
+                    Some(value) => change = Some((value, None)),
+                    None => no_source = true,
+                }
+            }
+            ui.add_space(8.0);
+            match val {
+                VariableValue::ColorAlpha { variable, opacity } => {
+                    calc_row(ui, tr("Variable"), |ui| {
+                        if let Some(Some(id)) = source_menu(ui, &name(variable), 200.0, false, &sources) {
+                            change = Some((json!({"alpha": {"variable": id, "opacity": opacity}}), None));
+                        }
+                    });
+                    calc_row(ui, tr("Opacity"), |ui| {
+                        if let Some((x, scrub)) = unit_field(ui, key.with("opacity"), tr("Opacity"), *opacity) {
+                            change = Some((json!({"alpha": {"variable": variable, "opacity": x}}), scrub));
+                        }
+                    });
+                }
+                VariableValue::ColorMix { from, to, t: amount } => {
+                    let mix = |from: Value, to: Value, t: f64| json!({"mix": {"from": from, "to": to, "t": t}});
+                    let (from_j, to_j) = (operand_json(from), operand_json(to));
+                    calc_row(ui, tr("From"), |ui| {
+                        if let Some(op) = operand_editor(ui, key.with("from"), from, &sources, &name, &colour_of) {
+                            change = Some((mix(op, to_j.clone(), f64::from(*amount)), None));
+                        }
+                    });
+                    calc_row(ui, tr("To"), |ui| {
+                        if let Some(op) = operand_editor(ui, key.with("to"), to, &sources, &name, &colour_of) {
+                            change = Some((mix(from_j.clone(), op, f64::from(*amount)), None));
+                        }
+                    });
+                    calc_row(ui, tr("Amount"), |ui| {
+                        if let Some((x, scrub)) = unit_field(ui, key.with("t"), tr("Amount"), *amount) {
+                            change = Some((mix(from_j.clone(), to_j.clone(), x), scrub));
+                        }
+                    });
+                }
+                _ => {}
+            }
+            ui.add_space(8.0);
+            let resp = widgets::button(ui, tr("Use an alias instead"), false, true);
+            if resp.clicked() {
+                crate::variable_ui::open_alias(ui, &v.id, &edit.mode, v.kind, resp.rect.left_bottom());
+            }
+        });
+    if no_source {
+        app.show_error(tr("Alpha reads another colour variable, and there is none").to_string());
+    }
+    match change {
+        Some((value, None)) => set(app, v, &edit.mode, value),
+        Some((value, Some(done))) => {
+            let params = json!({"variable": v.id, "mode": edit.mode, "value": value});
+            crate::typography::live(app, CALC_SCRUB, "variable.set", params, done);
+            if let Some(c) = st.calc.as_mut() {
+                c.scrubbing = !done;
+            }
+        }
+        None => {}
+    }
+    if !open {
+        finish_calc(app, st);
+    }
+}
+
+/// `val` (a colour calculation) as the other kind, keeping what it reads: an alpha's variable
+/// becomes a mix's first operand (mixed with white), a mix's first variable operand (else
+/// `fallback`) an alpha's variable at 50%. None when the alpha would have no variable to read.
+fn switched_calc(val: &VariableValue, fallback: Option<&str>) -> Option<Value> {
+    match val {
+        VariableValue::ColorAlpha { variable, .. } => {
+            let white = figcraft_color::Color::new(1.0, 1.0, 1.0, 1.0);
+            Some(json!({"mix": {"from": {"variable": variable}, "to": {"literal": white}, "t": 0.5}}))
+        }
+        VariableValue::ColorMix { from, to, .. } => {
+            let variable = from.variable().or(to.variable()).map(String::as_str).or(fallback)?;
+            Some(json!({"alpha": {"variable": variable, "opacity": 0.5}}))
+        }
+        _ => None,
+    }
+}
+
+/// A mix operand as `variable.set` takes it. The colour is written whole, not as hex, so setting
+/// the other parts of the mix leaves it exactly as it was.
+fn operand_json(op: &ColorOperand) -> Value {
+    match op {
+        ColorOperand::Variable { variable } => json!({"variable": variable}),
+        ColorOperand::Literal { literal } => json!({"literal": literal}),
+    }
+}
+
+/// A row of the calculation editor: `label`, then the 200-point wide control `add` lays out.
+fn calc_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (lr, _) = ui.allocate_exact_size(vec2(56.0, 28.0), Sense::hover());
+        let shown = widgets::elide(ui, label, lr.width());
+        ui.painter().text(lr.left_center(), Align2::LEFT_CENTER, shown, regular(11.0), t.text_secondary);
+        add(ui);
+    });
+}
+
+/// How the calculation editor names colour variable `id`: its name, followed by its collection's
+/// when another colour variable has the same name (in another collection; `named` counts the
+/// colour variables of each name), so the two can be told apart.
+fn operand_name(vars: &Variables, named: &HashMap<&str, usize>, id: &str) -> String {
+    let Some(x) = vars.get_by_id(id) else { return tr("Missing variable").to_string() };
+    let twin = named.get(x.name.as_str()).is_some_and(|n| *n > 1);
+    match vars.collection_by_id(&x.collection).filter(|_| twin) {
+        Some(c) => format!("{} ({})", x.name, c.name),
+        None => x.name.clone(),
+    }
+}
+
+/// A dropdown `width` wide showing `label`, whose menu lists Colour (when `colour`) and the
+/// variables `sources` (id, name as [`operand_name`] gives it). What was picked: None for Colour,
+/// else the variable's id.
+fn source_menu(ui: &mut Ui, label: &str, width: f32, colour: bool, sources: &[(String, String)]) -> Option<Option<String>> {
+    let resp = widgets::dropdown(ui, label, width, None);
+    let mut out = None;
+    crate::right::menu_popup(&resp).show(|ui| {
+        if colour && menu_item(ui, tr("Colour"), "") {
+            out = Some(None);
+            ui.close();
+        }
+        for (id, name) in sources {
+            if menu_item(ui, name, "") {
+                out = Some(Some(id.clone()));
+                ui.close();
+            }
+        }
+    });
+    out
+}
+
+/// A mix operand's editor: which variable it reads, or Colour with the colour's swatch and hex.
+/// The operand it becomes, as `variable.set` takes it, when it was changed.
+fn operand_editor(
+    ui: &mut Ui,
+    id: Id,
+    op: &ColorOperand,
+    sources: &[(String, String)],
+    name: &dyn Fn(&str) -> String,
+    colour_of: &dyn Fn(&str) -> figcraft_color::Color,
+) -> Option<Value> {
+    match op {
+        ColorOperand::Variable { variable } => match source_menu(ui, &name(variable), 200.0, true, sources)? {
+            Some(other) => Some(json!({"variable": other})),
+            None => Some(json!({"literal": colour_of(variable)})),
+        },
+        ColorOperand::Literal { literal } => {
+            let mut out = source_menu(ui, tr("Colour"), 96.0, true, sources).flatten().map(|other| json!({"variable": other}));
+            let (sw, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            widgets::paint_swatch(ui.painter(), sw, &figcraft_color::Paint::solid(*literal));
+            // The field commits on Enter or focus loss even when nothing was typed: the hex it
+            // showed is the colour rounded to 8 bits, which must not replace the exact colour.
+            let hex = literal.to_hex();
+            if let Some(h) = widgets::text_field_named(ui, id.with("hex"), &hex, 76.0, tr("Colour"))
+                && !h.trim().trim_start_matches('#').eq_ignore_ascii_case(&hex)
+                && let Some(nc) = typed_colour(&h, literal)
+            {
+                out = Some(json!({"literal": nc}));
+            }
+            out
+        }
+    }
+}
+
+/// A percentage field (named `name`, 200 points wide) for a 0-to-1 parameter: what was typed or
+/// scrubbed, kept from 0 to 1, and while scrubbed whether the gesture ended.
+fn unit_field(ui: &mut Ui, id: Id, name: &str, x: f32) -> Option<(f64, Option<bool>)> {
+    let shown = (f64::from(x) * 1e4).round() / 100.0;
+    let (n, scrub) = match widgets::number_field(ui, id, Lead::Named(name), Some(shown), "%", 200.0, 1.0)? {
+        FieldEdit::Set(n) => (n, None),
+        FieldEdit::Scrub(n, done) => (n, Some(done)),
+    };
+    n.is_finite().then(|| ((n / 100.0).clamp(0.0, 1.0), scrub))
 }
 
 #[cfg(test)]

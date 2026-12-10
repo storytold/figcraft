@@ -1439,14 +1439,16 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     // The Variables editor: true / a collection (id or name) / {library, collection?} (an
     // enabled library's, by id or name) opens it, false closes it.
     match p.get("variables") {
-        Some(Value::Bool(open)) => app.ui.variables = open.then(Default::default),
-        Some(Value::String(c)) => app.ui.variables = Some(crate::variables_panel::Editor::on(Some(c.clone()))),
+        // Through `replace`, which finishes a scrub the editor it replaces left open.
+        Some(Value::Bool(open)) => crate::variables_panel::replace(app, open.then(Default::default)),
+        Some(Value::String(c)) => crate::variables_panel::replace(app, Some(crate::variables_panel::Editor::on(Some(c.clone())))),
         Some(v @ Value::Object(_)) => {
             let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-            app.ui.variables = Some(match text("library") {
+            let next = match text("library") {
                 Some(lib) => crate::variables_panel::Editor::in_library(lib, text("collection")),
                 None => crate::variables_panel::Editor::on(text("collection")),
-            });
+            };
+            crate::variables_panel::replace(app, Some(next));
         }
         _ => {}
     }
