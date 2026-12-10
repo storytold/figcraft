@@ -170,6 +170,23 @@ fn a_narrow_windows_board_opens_its_panel_from_the_top_right_pill() {
     assert!(u.app.ui.right_panel_rect.is_some(), "the Design panel opens");
 }
 
+/// With the interface minimized and nothing selected, the top-right pill's Design panel button
+/// opens the panel, whether it was asked for before or not.
+#[test]
+fn a_minimized_boards_top_right_pill_opens_its_panel() {
+    for asked in [false, true] {
+        let mut u = board();
+        u.ctx.enable_accesskit();
+        u.app.ui.board_panel = asked;
+        u.app.run("view.minimize", json!({"on": true}));
+        u.frame(vec![]);
+        assert!(u.app.ui.right_panel_rect.is_none(), "asked for {asked}: minimized, no panel");
+        let design = top_pill_control(&mut u, "Design panel").center();
+        click(&mut u, design);
+        assert!(u.app.ui.right_panel_rect.is_some(), "asked for {asked}: the Design panel opens");
+    }
+}
+
 #[test]
 fn a_board_offers_share_in_its_top_right_pill_while_its_panel_is_hidden() {
     let mut u = board();

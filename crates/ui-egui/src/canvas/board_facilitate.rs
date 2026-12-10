@@ -104,6 +104,11 @@ fn people_and_share(app: &mut FigApp, ui: &mut Ui) {
         // A narrow window shows one side panel at a time, opened as its own Design button does.
         if app.ui.narrow {
             app.ui.mobile_panel = Some(crate::MobilePanel::Right);
+        } else if app.session.ds().is_ok_and(|d| d.view.ui_minimized && d.selection.is_empty()) {
+            // Minimized, the panel shows only for a selection: the interface comes back, as its
+            // Expand button brings it back, with the panel asked for.
+            app.ui.board_panel = true;
+            app.run("view.minimize", json!({"on": false}));
         } else {
             app.run("view.design", json!({}));
         }
