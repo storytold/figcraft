@@ -2471,8 +2471,8 @@ key (the member was taken out), says so in the error or in `team.files`' `state`
 - `team.members {team}` → `{team, me, admin, members: [{id, name, access, admin, joined, online,
   me}], max}`.
 - `team.invite {team, access, admin?, label?, maxUses?, days?}` → `{id, link, web, access, admin,
-  label, uses, maxUses, expires, created}`: a new invitation (`maxUses` 0 and `days` 0, the
-  defaults: any number of people, never stops). `link` carries the invitation's code, shown this
+  label, uses, maxUses, expires, created}`: a new invitation (by default for one person,
+  `maxUses` 1, 0 being any number; `days` 0, the default: it never stops). `link` carries the invitation's code, shown this
   once: hand it only to the people invited; `web` is the same for the browser, when the team has a
   browser build. Team admins only, like `team.invites {team}` (the invitations that still work,
   without codes), `team.revokeInvite {team, id}`, `team.setMember {team, id, access, admin?}`

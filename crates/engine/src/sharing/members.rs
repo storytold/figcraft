@@ -530,7 +530,7 @@ fn invite(s: &mut Session, p: &Value) -> Result<Value> {
     let access = access_param(CMD, p, "access")?;
     let admin = boolean(p, "admin").unwrap_or(false);
     let label = clean_text(&string(p, "label").unwrap_or_default(), MAX_LABEL);
-    let max_uses = count_param(CMD, p, "maxUses", u64::from(u32::MAX))?.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+    let max_uses = count_param(CMD, p, "maxUses", u64::from(u32::MAX))?.and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
     let expires = count_param(CMD, p, "days", MAX_INVITE_DAYS)?.filter(|d| *d > 0).map(|d| now() + d * 86_400);
     let AdminReply::Invited(made) = s.team_answer(&t, Admin::Invite { access, admin, label, max_uses, expires })? else {
         return Err(EngineError::Other("the server answered something else".into()));
@@ -720,7 +720,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "team.invite",
             "Invite to team",
-            "{team, access: edit | comment | view (what the people who join with it may do), admin? (they are admins too; default false), label? (a note for the admins, at most 100 characters), maxUses? (how many people may join with it; 0, the default: any number), days? (it stops working after this many days, at most 365; 0 or omitted: never)} → {id, link (figcraft://team?server=…&invite=…: it carries the invitation's code, shown this once; hand it only to the people invited), web (the same for the browser, when the team has a browser build, else null), access, admin, label, uses, maxUses, expires, created}. Team admins only",
+            "{team, access: edit | comment | view (what the people who join with it may do), admin? (they are admins too; default false), label? (a note for the admins, at most 100 characters), maxUses? (how many people may join with it; default 1, one person; 0: any number), days? (it stops working after this many days, at most 365; 0 or omitted: never)} → {id, link (figcraft://team?server=…&invite=…: it carries the invitation's code, shown this once; hand it only to the people invited), web (the same for the browser, when the team has a browser build, else null), access, admin, label, uses, maxUses, expires, created}. Team admins only",
             false,
             invite
         ),
