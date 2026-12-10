@@ -96,12 +96,19 @@ pub(super) fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
                 crate::cmd::lists::take_character_fills(n);
                 n.fills = vec![Paint::solid(line_shade(color))];
             }
+            // A stack's colour is its stickies'.
+            BoardItem::Stack { .. } => {
+                for st in super::stack_stickies(doc, id) {
+                    doc.get_mut(st)?.fills = vec![Paint::solid(color)];
+                }
+            }
             BoardItem::Label { .. }
             | BoardItem::Stamp { .. }
             | BoardItem::Sticker { .. }
             | BoardItem::Table
             | BoardItem::CodeBlock { .. }
-            | BoardItem::Link { .. } => continue,
+            | BoardItem::Link { .. }
+            | BoardItem::StackCount => continue,
         }
         changed.push(id);
     }

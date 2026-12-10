@@ -361,6 +361,9 @@ pub struct Presenter {
     /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
     /// which the detail waits out.
     last_view: Option<(figcraft_geom::Rect, f64)>,
+    /// Where the pointer is this frame on the page of each root shown (the screen and its open
+    /// overlays, each placed on its own): what their code shaders read as `pointer`.
+    pointers: Vec<(NodeId, Point)>,
     /// Small current-screen preview in the full-window bar, cached until its content changes.
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
@@ -471,6 +474,7 @@ impl Presenter {
             detail_asked: None,
             detail_worker: None,
             last_view: None,
+            pointers: Vec::new(),
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),

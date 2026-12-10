@@ -2,16 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{DocState, Document, EngineError, LineHeight, NodeId, NodeKind, Result, StyleKind, TextStyle, Value, bad, get, json};
 
-/// The recovery copy at `path` as a document with unsaved changes and no path.
-pub(crate) fn recovered(path: &str) -> Result<DocState> {
+/// The recovery copy at `path` as a document with unsaved changes and no path, and how many of
+/// its images weren't loaded (past what is read from one file).
+pub(crate) fn recovered(path: &str) -> Result<(DocState, usize)> {
     recovered_from(&read(path)?)
 }
 
 /// A recovery copy's bytes as a document with unsaved changes and no path (the browser keeps its
-/// copies in the page's storage, not in files).
-pub(crate) fn recovered_from(bytes: &[u8]) -> Result<DocState> {
+/// copies in the page's storage, not in files), and how many of its images weren't loaded.
+pub(crate) fn recovered_from(bytes: &[u8]) -> Result<(DocState, usize)> {
     let loaded = figcraft_format::load_bytes_with_versions(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved())
+    let left_out = loaded.images_past_budget;
+    Ok((DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved(), left_out))
 }
 
 /// The largest file opened or imported as a document. A `.figcraft` file keeps its images as

@@ -257,7 +257,7 @@ impl LiveLink for NetLink {
         // Until the upload is done the invite names only the server.
         let cfg = self.guest_config(Invite { server: server.clone(), file: String::new(), token: String::new() }, None, &o.me);
         let inbox = self.sessions.inbox();
-        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share };
+        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share, expires: o.expires };
         let guest = Guest::publish(job, cfg, inbox.clone()).map_err(|e| format!("can't start the connection: {e}"))?;
         self.started(session, Active::Guest(guest), inbox);
         Ok(())
@@ -279,16 +279,24 @@ impl LiveLink for NetLink {
         hosting(server, file, owner, req, &self.limits)
     }
 
-    fn share(&mut self, server: &str, file: &str, owner: &str, revoke: &[String], create: bool) -> Result<Option<Shared>, String> {
-        share(server, file, owner, revoke, create, &self.limits)
+    fn share(
+        &mut self,
+        server: &str,
+        file: &str,
+        owner: &str,
+        revoke: &[String],
+        create: bool,
+        expires: Option<u64>,
+    ) -> Result<Option<Shared>, String> {
+        share(server, file, owner, revoke, create, expires, &self.limits)
     }
 
     fn web(&mut self, url: &str) -> Result<WebPage, String> {
         crate::fetch::web(url)
     }
 
-    fn http(&mut self, url: &str, method: &str) -> Result<HttpResponse, String> {
-        crate::fetch::http(url, method)
+    fn http(&mut self, url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<HttpResponse, String> {
+        crate::fetch::http(url, method, headers, body)
     }
 
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
@@ -300,9 +308,11 @@ impl LiveLink for NetLink {
                 NetRequest::Library { link, req } => NetReply::Library(manage::library(&link, req, &limits, CONNECT)),
                 NetRequest::Upload(o) => NetReply::Upload(upload(o, &limits)),
                 NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(hosting(&server, &file, &owner, req, &limits)),
-                NetRequest::Share { server, file, owner, revoke, create } => NetReply::Share(share(&server, &file, &owner, &revoke, create, &limits)),
+                NetRequest::Share { server, file, owner, revoke, create, expires } => {
+                    NetReply::Share(share(&server, &file, &owner, &revoke, create, expires, &limits))
+                }
                 NetRequest::Web { url } => NetReply::Web(crate::fetch::web(&url)),
-                NetRequest::Http { url, method } => NetReply::Http(crate::fetch::http(&url, &method)),
+                NetRequest::Http { url, method, headers, body } => NetReply::Http(crate::fetch::http(&url, &method, &headers, &body)),
             };
             inbox.push(Event::Net { job, reply: Box::new(reply) });
         });
@@ -418,11 +428,19 @@ fn hosting(server: &str, file: &str, owner: &str, req: Option<Admin>, limits: &N
 
 /// See [`LiveLink::share`]: as the server's operator when the address carries its key, else as
 /// the file's owner.
-fn share(server: &str, file: &str, owner: &str, revoke: &[String], create: bool, limits: &NetLimits) -> Result<Option<Shared>, String> {
+fn share(
+    server: &str,
+    file: &str,
+    owner: &str,
+    revoke: &[String],
+    create: bool,
+    expires: Option<u64>,
+    limits: &NetLimits,
+) -> Result<Option<Shared>, String> {
     let (endpoint, query) = Endpoint::parse(server)?;
     let key = requests::server_key(None, query);
     requests::key_over_tls(&endpoint, key.as_deref())?;
-    manage::share(&endpoint, key.as_deref(), file, owner, revoke, create, limits, CONNECT)
+    manage::share(&endpoint, key.as_deref(), file, owner, revoke, create, expires, limits, CONNECT)
 }
 
 /// One request to the plugin directory at `server` (its key in the address's query, if any).

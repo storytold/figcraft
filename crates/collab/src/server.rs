@@ -4,15 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, ImageData, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::change::{Change, Entry, Family, Prop, Target};
+use crate::change::{Change, Entry, Family, Prop, Reads, Target};
 use crate::message::{
-    Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, MAX_SHARED_BRANCHES,
-    MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg,
-    SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments, reads_delta_snapshot, reads_design_review,
-    reads_high_fives, reads_signals,
+    Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageBytes, ImageRef,
+    MAX_IMAGES_PER_REQUEST, MAX_SHARED_BRANCHES, MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer,
+    Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments,
+    reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_signals,
 };
 use crate::replica::{Mode, Replica, create_change};
 use crate::{Error, Limits, diff, docprops, same_secret};
@@ -165,10 +165,10 @@ pub struct Server {
     branches: Vec<BranchData>,
     /// The connected clients that read shared branches' version histories.
     branch_versions_capable: BTreeSet<u32>,
-    /// The connected clients that read the design review settings (`DocProp::DesignReview`): a
-    /// peer that doesn't announce them can't decode the variant, so the server keeps review
-    /// edits out of everything it sends them.
-    design_review: BTreeSet<u32>,
+    /// What each connected client reads of the document properties and entries added after the
+    /// protocol (`DocProp::DesignReview`, `Entry::PluginData`): a peer that doesn't announce one
+    /// can't decode its variant, so the server keeps those edits out of everything it sends them.
+    reads: BTreeMap<u32, Reads>,
     /// Who spotlights now (a newcomer is told).
     spotlight: Option<u32>,
     /// The hand each connected client last raised that was passed on: high-fives are rate limited
@@ -184,6 +184,10 @@ pub struct Server {
     /// Cached compressed [`CatchUp::DeltaSnapshot`] for `self.seq`, so repeated joins of large
     /// files pay ~0 ms server CPU while no edit has arrived (#1819).
     delta_cache: Option<(u64, Vec<u8>)>,
+    /// The same for the document without its content-addressed images ([`CatchUp::Lean`]): small
+    /// even for a file that is mostly pictures, so it stays cached (unless images that stayed in
+    /// make it bigger than [`MAX_DELTA_CACHE_BYTES`]).
+    lean_cache: Option<(u64, Vec<u8>)>,
 }
 
 /// A hand a client raised, as the server passed it on.
@@ -217,6 +221,11 @@ const MAX_REMEMBERED: usize = 65_536;
 /// earliest clients' first layers): undoing the delete of one of those is then refused, unless the
 /// layer is in the undoing client's own id space, which it may always create.
 pub(crate) const MAX_DELETED: usize = 1 << 18;
+
+/// The biggest compressed delta snapshot a server keeps for the next join (the whole document's,
+/// and the one without its content-addressed images): a bigger one is built again each time, so a
+/// room's memory stays bounded.
+const MAX_DELTA_CACHE_BYTES: usize = 16 << 20;
 
 /// What a session server needs to carry on after a restart: the document, the sequence number,
 /// the client-id counter (so ids are never handed out twice), the clients that can reconnect,
@@ -270,12 +279,13 @@ impl Server {
             branches_capable: BTreeSet::new(),
             branches: Vec::new(),
             branch_versions_capable: BTreeSet::new(),
-            design_review: BTreeSet::new(),
+            reads: BTreeMap::new(),
             spotlight: None,
             high_fives: BTreeMap::new(),
             high_five_capable: BTreeSet::new(),
             resync: false,
             delta_cache: None,
+            lean_cache: None,
         }
     }
 
@@ -534,27 +544,32 @@ impl Server {
         }
         // The log holds every batch after `floor`.
         let floor = self.log.front().map_or(self.seq, |a| a.seq.saturating_sub(1));
-        let reads_design_review = reads_design_review(&hello.client_version);
+        let reads = Reads::of(&hello.client_version);
         let reads_delta = reads_delta_snapshot(&hello.client_version);
+        let delta_fits = self.state.document().node_count() <= Limits::default().max_nodes;
         let catch_up = match resume {
             Some(r) if !self.resync && r.seq <= self.seq && r.seq >= floor => {
                 CatchUp::Delta(self.log.iter().filter(|a| a.seq > r.seq).cloned().collect())
             }
+            // A client that keeps the images it has seen gets the document without the bytes of
+            // its content-addressed images, and takes them from its cache or asks for them.
+            _ if reads_image_cache(&hello.client_version) && self.state.document().images.keys().any(|k| ImageData::claims_content_hash(k)) => {
+                self.lean_catch_up(reads_delta && reads.design_review && delta_fits).map_err(|e| refuse(&e.to_string()))?
+            }
             // Only send the cached delta snapshot to peers that also read `design-review`, since
             // the compressed payload carries the document's review config without per-peer filtering,
-            // and only when the document fits within the client decoder's default node cap.
+            // and only when the document fits within the client decoder's default node cap. (Its
+            // plugin data is a key older decoders pass over.)
             // If delta encoding fails (e.g. materialized budget exceeded), fall back to `Snapshot`.
-            _ if reads_delta && reads_design_review && self.state.document().node_count() <= Limits::default().max_nodes => {
-                match self.cached_delta_snapshot() {
-                    Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
-                    Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
-                }
-            }
+            _ if reads_delta && reads.design_review && delta_fits => match self.cached_delta_snapshot() {
+                Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
+                Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
+            },
             _ => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
         };
-        // A peer that doesn't read the review settings can't decode them: its catch-up carries
-        // everything else.
-        let catch_up = filter_catch_up(catch_up, reads_design_review);
+        // A peer that doesn't read the review settings or the plugin data can't decode them: its
+        // catch-up carries everything else.
+        let catch_up = filter_catch_up(catch_up, reads);
         let (id, secret) = match resume {
             Some(r) => (r.client_id, *self.secrets.entry(r.client_id).or_insert(r.secret)),
             None => {
@@ -602,7 +617,7 @@ impl Server {
         }
         if branches {
             self.branches_capable.insert(id);
-            outs.push(Outgoing::To(id, ServerMsg::Branches(self.wire_branches_within_limit())));
+            outs.push(Outgoing::To(id, readable(ServerMsg::Branches(self.wire_branches_within_limit()), reads)));
         } else {
             self.branches_capable.remove(&id);
         }
@@ -610,23 +625,18 @@ impl Server {
             self.branch_versions_capable.insert(id);
             outs.push(Outgoing::To(id, ServerMsg::BranchVersion(Box::new(BranchVersionEvent::Ready))));
             for b in &self.branches {
-                outs.extend(self.history_messages(b).into_iter().map(|h| Outgoing::To(id, ServerMsg::BranchVersion(Box::new(h)))));
+                outs.extend(self.history_messages(b).into_iter().map(|h| Outgoing::To(id, readable(ServerMsg::BranchVersion(Box::new(h)), reads))));
             }
         } else {
             self.branch_versions_capable.remove(&id);
         }
-        if reads_design_review {
-            self.design_review.insert(id);
-        } else {
-            self.design_review.remove(&id);
-        }
+        self.reads.insert(id, reads);
         Ok((id, outs))
     }
 
-    /// Whether every connected peer reads the design review settings: then a batch goes out as
-    /// one message, the common case.
-    fn everyone_reads_design_review(&self) -> bool {
-        self.peers.keys().all(|id| self.design_review.contains(id))
+    /// What peer `id` reads of the newer document properties.
+    fn reads(&self, id: u32) -> Reads {
+        self.reads.get(&id).copied().unwrap_or(Reads::ALL)
     }
 
     /// Whether `r` may take its client id back: it carries the secret that id was given with, or
@@ -648,7 +658,7 @@ impl Server {
         self.high_five_capable.remove(&id);
         self.branches_capable.remove(&id);
         self.branch_versions_capable.remove(&id);
-        self.design_review.remove(&id);
+        self.reads.remove(&id);
         self.high_fives.remove(&id);
         // Hands raised to the leaver can't meet one any more (clients took them down; it may
         // resume under the same id), but their senders keep their gap.
@@ -756,6 +766,7 @@ impl Server {
             ClientMsg::Ping => vec![Outgoing::To(from, ServerMsg::Pong)],
             ClientMsg::Branch(req) => self.branch_request(from, *req),
             ClientMsg::BranchVersion(req) => self.branch_version_request(from, *req),
+            ClientMsg::Images { keys } => self.images_for(from, keys),
             ClientMsg::Manage(_)
             | ClientMsg::Admin(_)
             | ClientMsg::OpenLibrary(_)
@@ -772,10 +783,12 @@ impl Server {
     }
 
     /// Send an accepted batch to every connected peer. A peer that doesn't read the review
-    /// settings can't decode them, so it gets the same batch (its seq, batch id and the peer's
-    /// own accounting included) with those edits left out and everything else in order.
+    /// settings or the plugin data can't decode them, so it gets the same batch (its seq, batch id
+    /// and the peer's own accounting included) with those edits left out and everything else in
+    /// order.
     fn relay_changes(&self, acc: Accepted) -> Vec<Outgoing> {
-        if !acc.changes.iter().any(Change::is_design_review) || self.everyone_reads_design_review() {
+        let oldest = Reads { design_review: false, plugin_data: false };
+        if acc.changes.iter().all(|c| oldest.reads(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
             return vec![Outgoing::All(ServerMsg::Changes(acc))];
         }
         // Every peer hears the batch, even one with nothing left for it: the batch still carries
@@ -785,13 +798,11 @@ impl Server {
             .keys()
             .copied()
             .map(|id| {
-                if self.design_review.contains(&id) || id == acc.author {
-                    Outgoing::To(id, ServerMsg::Changes(acc.clone()))
-                } else {
-                    let mut filtered = acc.clone();
-                    filtered.changes = Change::without_design_review(filtered.changes);
-                    Outgoing::To(id, ServerMsg::Changes(filtered))
+                let mut sent = acc.clone();
+                if id != acc.author {
+                    sent.changes = self.reads(id).keep(sent.changes);
                 }
+                Outgoing::To(id, ServerMsg::Changes(sent))
             })
             .collect()
     }
@@ -868,6 +879,7 @@ impl Server {
         self.state = next;
         self.seq += 1;
         self.delta_cache = None;
+        self.lean_cache = None;
         Ok(())
     }
 
@@ -875,7 +887,6 @@ impl Server {
     /// Snapshots larger than 16 MiB compressed (e.g. files with large embedded images) are still
     /// sent, but are not pinned in `self.delta_cache` so room memory stays bounded.
     fn cached_delta_snapshot(&mut self) -> Result<Vec<u8>, Error> {
-        const MAX_DELTA_CACHE_BYTES: usize = 16 << 20;
         if let Some((seq, bytes)) = &self.delta_cache
             && *seq == self.seq
         {
@@ -886,6 +897,89 @@ impl Server {
             self.delta_cache = Some((self.seq, bytes.clone()));
         }
         Ok(bytes)
+    }
+
+    /// The document without the bytes of its content-addressed images, and those images by key,
+    /// size and length ([`CatchUp::Lean`]): as a delta snapshot when `delta` (cached like
+    /// [`cached_delta_snapshot`](Self::cached_delta_snapshot), and as long as the document and
+    /// the images left out of it fit a delta snapshot reader's ceiling together), else as a
+    /// snapshot.
+    fn lean_catch_up(&mut self, delta: bool) -> Result<CatchUp, Error> {
+        use crate::delta_snapshot::{DEFAULT_MAX_MATERIALIZED_BYTES, encode_delta_snapshot_with_budget};
+        // An image too big for one images message stays in the document: it couldn't be sent alone.
+        let room = self.image_room();
+        let left_out = |k: &String, img: &ImageData| ImageData::claims_content_hash(k) && image_message_bytes(k, img.byte_len()) <= room;
+        let images: Vec<ImageRef> = self
+            .state
+            .document()
+            .images
+            .iter()
+            .filter(|(k, img)| left_out(k, img))
+            .map(|(k, img)| ImageRef { key: k.clone(), width: img.width, height: img.height, len: img.byte_len(), bytes: None })
+            .collect();
+        let mut lean = self.state.clone();
+        lean.document_mut().images.retain(|k, img| !left_out(k, img));
+        // The client counts the images against the ceiling its reader has for the delta snapshot
+        // (as when the snapshot carries them): what they take, the snapshot may not.
+        let left = DEFAULT_MAX_MATERIALIZED_BYTES.saturating_sub(crate::message::left_out_bytes(&images));
+        let cached = self.lean_cache.as_ref().filter(|(seq, _)| *seq == self.seq).map(|(_, b)| b.clone());
+        let base = match cached {
+            Some(bytes) if delta => CatchUp::DeltaSnapshot(bytes),
+            _ if delta => match encode_delta_snapshot_with_budget(&lean, left) {
+                Ok(bytes) => {
+                    // Small without the images left out; with big ones that stayed in, it is
+                    // sent but not kept, like the whole document's.
+                    if bytes.len() <= MAX_DELTA_CACHE_BYTES {
+                        self.lean_cache = Some((self.seq, bytes.clone()));
+                    }
+                    CatchUp::DeltaSnapshot(bytes)
+                }
+                Err(_) => CatchUp::Snapshot(lean.snapshot()?),
+            },
+            _ => CatchUp::Snapshot(lean.snapshot()?),
+        };
+        Ok(CatchUp::Lean { base: Box::new(base), images })
+    }
+
+    /// How many bytes of images one [`ServerMsg::Images`] may carry: the message size limit, less
+    /// room for the message's own fields and the keys it names as missing (at most
+    /// [`MAX_IMAGES_PER_REQUEST`] content hashes of 64 characters, about a quarter of the margin).
+    fn image_room(&self) -> usize {
+        const MARGIN: usize = 256 << 10;
+        self.limits.max_message_bytes.saturating_sub(MARGIN).max(1)
+    }
+
+    /// The answer to client `to`'s [`ClientMsg::Images`]: the bytes of the content-addressed
+    /// images it asks for (at most [`MAX_IMAGES_PER_REQUEST`]), in as many messages as the message
+    /// size limit takes, the last one `done`, with the keys the document doesn't hold (or can't
+    /// read) as `missing`. A key that isn't a content hash names no image a lean welcome leaves
+    /// out: it gets no answer, so whatever a client asks for, the answer stays within the limit.
+    fn images_for(&self, to: u32, keys: Vec<String>) -> Vec<Outgoing> {
+        let room = self.image_room();
+        let mut outs = Vec::new();
+        let (mut images, mut missing, mut size) = (Vec::new(), Vec::new(), 0usize);
+        let mut seen = std::collections::HashSet::new();
+        // Each key once: a repeated one would take another slot and send the bytes again.
+        let keys = keys.into_iter().take(MAX_IMAGES_PER_REQUEST).filter(|k| ImageData::claims_content_hash(k) && seen.insert(k.clone()));
+        for key in keys {
+            let found = self.state.document().images.get(&key).and_then(|img| img.bytes().map(|b| (img.width, img.height, b)));
+            // One too big for a message on its own isn't sent (a lean welcome keeps such images).
+            let Some((width, height, bytes)) =
+                found.filter(|(_, _, b)| image_message_bytes(&key, u64::try_from(b.len()).unwrap_or(u64::MAX)) <= room)
+            else {
+                missing.push(key);
+                continue;
+            };
+            let n = image_message_bytes(&key, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            if !images.is_empty() && size.saturating_add(n) > room {
+                outs.push(Outgoing::To(to, ServerMsg::Images { images: std::mem::take(&mut images), missing: Vec::new(), done: false }));
+                size = 0;
+            }
+            size = size.saturating_add(n);
+            images.push(ImageBytes { key, width, height, bytes });
+        }
+        outs.push(Outgoing::To(to, ServerMsg::Images { images, missing, done: true }));
+        outs
     }
 
     /// The document-level entries (styles, variables, collections, comments) a batch adds or
@@ -1060,7 +1154,7 @@ impl Server {
             .iter()
             .copied()
             .filter(|id| Some(*id) != skip)
-            .map(|id| Outgoing::To(id, ServerMsg::Branch(Box::new(ev.clone()))))
+            .map(|id| Outgoing::To(id, readable(ServerMsg::Branch(Box::new(ev.clone())), self.reads(id))))
             .collect()
     }
 
@@ -1412,7 +1506,10 @@ impl Server {
     }
 
     fn broadcast_version(&self, ev: BranchVersionEvent) -> Vec<Outgoing> {
-        self.branch_versions_capable.iter().map(|id| Outgoing::To(*id, ServerMsg::BranchVersion(Box::new(ev.clone())))).collect()
+        self.branch_versions_capable
+            .iter()
+            .map(|id| Outgoing::To(*id, readable(ServerMsg::BranchVersion(Box::new(ev.clone())), self.reads(*id))))
+            .collect()
     }
 
     fn branch_version_request(&mut self, from: u32, req: BranchVersionReq) -> Vec<Outgoing> {
@@ -1570,6 +1667,11 @@ fn valid_branch_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// What an image of `len` bytes under `key` takes in a [`ServerMsg::Images`].
+fn image_message_bytes(key: &str, len: u64) -> usize {
+    usize::try_from(len).unwrap_or(usize::MAX).saturating_add(key.len()).saturating_add(16)
+}
+
 fn clean_branch_name(name: &str) -> String {
     name.trim().chars().filter(|c| !c.is_control()).take(256).collect()
 }
@@ -1678,22 +1780,55 @@ pub fn weight(changes: &[Change]) -> usize {
         .fold(0, usize::saturating_add)
 }
 
-/// A catch-up a peer that doesn't read the design review settings can decode: the review-setting
-/// edits are left out of a delta and out of a snapshot, everything else as it was.
-fn filter_catch_up(cu: CatchUp, reads_design_review: bool) -> CatchUp {
-    if reads_design_review {
+/// `msg` as a peer that reads only `reads` of the newer document properties can decode: the
+/// changes a shared branch or branch version message carries leave out the others' edits.
+fn readable(mut msg: ServerMsg, reads: Reads) -> ServerMsg {
+    if reads == Reads::ALL {
+        return msg;
+    }
+    let keep = |v: &mut Vec<Change>| *v = reads.keep(std::mem::take(v));
+    let shared = |b: &mut SharedBranch| {
+        keep(&mut b.base_diff);
+        keep(&mut b.head_diff);
+    };
+    match &mut msg {
+        ServerMsg::Branches(list) => list.iter_mut().for_each(shared),
+        ServerMsg::Branch(ev) => match ev.as_mut() {
+            BranchEvent::Created { branch, .. } => shared(branch),
+            BranchEvent::Edited { changes, .. } => keep(changes),
+            BranchEvent::UpdatedFromMain { base_changes, head_changes, .. } => {
+                keep(base_changes);
+                keep(head_changes);
+            }
+            BranchEvent::State { .. } | BranchEvent::Rejected { .. } => {}
+        },
+        ServerMsg::BranchVersion(ev) => match ev.as_mut() {
+            BranchVersionEvent::History { versions, .. } => versions.iter_mut().for_each(|v| keep(&mut v.diff)),
+            BranchVersionEvent::Saved { version, .. } => keep(&mut version.diff),
+            _ => {}
+        },
+        _ => {}
+    }
+    msg
+}
+
+/// A catch-up a peer that reads only `reads` of the newer document properties can decode: the
+/// others' edits are left out of a delta and out of a snapshot, everything else as it was.
+fn filter_catch_up(cu: CatchUp, reads: Reads) -> CatchUp {
+    if reads == Reads::ALL {
         return cu;
     }
     match cu {
         CatchUp::Delta(list) => CatchUp::Delta(
             list.into_iter()
                 .map(|mut a| {
-                    a.changes = Change::without_design_review(a.changes);
+                    a.changes = reads.keep(a.changes);
                     a
                 })
                 .collect(),
         ),
-        CatchUp::Snapshot(changes) => CatchUp::Snapshot(Change::without_design_review(changes)),
+        CatchUp::Snapshot(changes) => CatchUp::Snapshot(reads.keep(changes)),
+        CatchUp::Lean { base, images } => CatchUp::Lean { base: Box::new(filter_catch_up(*base, reads)), images },
         packed => packed,
     }
 }

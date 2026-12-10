@@ -2,6 +2,7 @@
 //! (a version byte, then postcard) and a JSON form for debugging and agents.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use figcraft_doc::NodeId;
 use serde::de::DeserializeOwned;
@@ -45,6 +46,11 @@ pub const BRANCHES: &str = "branches";
 pub const DESIGN_REVIEW: &str = "design-review";
 
 /// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`Entry::PluginData`](crate::Entry::PluginData): a server keeps the document's plugin data
+/// out of what it sends to clients that don't say so (older ones couldn't decode the variant).
+pub const PLUGIN_DATA: &str = "plugin-data";
+
+/// The word a client puts in its [`Hello::client_version`] when it reads
 /// [`CatchUp::DeltaSnapshot`]: a server sends a direct value-checked mirror-delta + vector-dedup
 /// compressed snapshot instead of `Vec<Change>` (#1819, #2041).
 pub const DELTA_SNAPSHOT: &str = "delta-snapshot";
@@ -58,6 +64,11 @@ pub const LIBRARY_NOTICES: &str = "library-notices";
 /// [`ServerMsg::BranchVersion`]: a server syncs the version history of shared branches only with
 /// clients that say so (older ones keep a branch's history on their own computer).
 pub const BRANCH_VERSIONS: &str = "branch-versions";
+
+/// The word a client puts in its managing or hosting connection's `client_version` when it reads
+/// [`AdminReply::LinksWithExpiry`] and [`AdminReply::LinkWithExpiry`]: a server tells a link's
+/// expiry ([`LinkInfo::expires`]) only to clients that say so (older ones get the link without it).
+pub const LINK_EXPIRY: &str = "link-expiry";
 
 /// The word a client puts in its [`OpenPlugins::client_version`] when it reads the hosts a plugin
 /// reads from the web ([`PluginEntry::hosts`]): a server that keeps them opens its directory with
@@ -75,12 +86,53 @@ pub const HIGH_FIVES: &str = "high-fives";
 /// hosts the plugin reads from the web.
 pub const NO_PLUGIN_HOSTS: &str = "this server's plugin directory can't show the hosts a plugin reads from the web";
 
+/// The word a client puts in its [`OpenPlugins::client_version`] when it reads the team libraries a
+/// plugin may enable ([`PluginEntry::team_libraries`]) as well as its hosts: a server that keeps
+/// them opens its directory with [`PluginReply::ReadyWithTeamLibraries`] and answers with the
+/// `…WithTeamLibraries` replies only to clients that say so.
+pub const PLUGIN_TEAM_LIBRARIES: &str = "plugin-team-libraries";
+
+/// What a client answers itself, without sending it, to a [`PluginReq::PublishWithTeamLibraries`]
+/// when the server didn't open its directory with [`PluginReply::ReadyWithTeamLibraries`]: an older
+/// server, which couldn't show the team libraries the plugin enables.
+pub const NO_PLUGIN_TEAM_LIBRARIES: &str = "this server's plugin directory can't show the team libraries a plugin enables";
+/// The word a client puts in its [`Hello::client_version`] when it keeps the images it has seen
+/// (by their content hash) and reads [`CatchUp::Lean`] and [`ServerMsg::Images`]: a server leaves
+/// the bytes of content-addressed images out of such a client's welcome, and the client takes them
+/// from its cache or asks for them with [`ClientMsg::Images`]. Not in [`client_version`]: only a
+/// connection that has such a cache announces it ([`with_image_cache`]).
+pub const IMAGE_CACHE: &str = "image-cache";
+
+/// The most image keys one [`ClientMsg::Images`] asks for: a server answers the first this many.
+pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
+
+/// The word a client puts in its [`OpenPlugins::client_version`] (beside [`PLUGIN_TEAM_LIBRARIES`])
+/// when it reads plugin ratings: a server that keeps them opens its directory with
+/// [`PluginReply::ReadyWithRatings`], lists with [`PluginReply::ListWithRatings`] and takes
+/// [`PluginReq::Rate`] only from clients that say so.
+pub const PLUGIN_RATINGS: &str = "plugin-ratings";
+
+/// What a client answers itself, without sending it, to a [`PluginReq::Rate`] or
+/// [`PluginReq::ClearRatings`] when the server didn't open its directory with
+/// [`PluginReply::ReadyWithRatings`]: an older server, which keeps no ratings.
+pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep ratings";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {HIGH_FIVES}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+/// `client_version` announcing [`IMAGE_CACHE`] too.
+pub fn with_image_cache(client_version: &str) -> String {
+    if reads_image_cache(client_version) { client_version.to_string() } else { format!("{client_version} {IMAGE_CACHE}") }
+}
+
+/// A [`Hello::client_version`] that announces [`IMAGE_CACHE`].
+pub fn reads_image_cache(client_version: &str) -> bool {
+    announces(client_version, IMAGE_CACHE)
 }
 
 /// Whether `client_version` announces `word`.
@@ -118,6 +170,11 @@ pub fn reads_design_review(client_version: &str) -> bool {
     announces(client_version, DESIGN_REVIEW)
 }
 
+/// A [`Hello::client_version`] that announces [`PLUGIN_DATA`].
+pub fn reads_plugin_data(client_version: &str) -> bool {
+    announces(client_version, PLUGIN_DATA)
+}
+
 /// A [`Hello::client_version`] that announces [`BRANCHES`].
 pub fn reads_branches(client_version: &str) -> bool {
     announces(client_version, BRANCHES)
@@ -128,6 +185,11 @@ pub fn reads_branch_versions(client_version: &str) -> bool {
     announces(client_version, BRANCH_VERSIONS)
 }
 
+/// A managing or hosting connection's `client_version` that announces [`LINK_EXPIRY`].
+pub fn reads_link_expiry(client_version: &str) -> bool {
+    announces(client_version, LINK_EXPIRY)
+}
+
 /// A [`Hello::client_version`] that announces [`DELTA_SNAPSHOT`].
 pub fn reads_delta_snapshot(client_version: &str) -> bool {
     announces(client_version, DELTA_SNAPSHOT)
@@ -136,6 +198,37 @@ pub fn reads_delta_snapshot(client_version: &str) -> bool {
 /// An [`OpenPlugins::client_version`] that announces [`PLUGIN_HOSTS`].
 pub fn reads_plugin_hosts(client_version: &str) -> bool {
     announces(client_version, PLUGIN_HOSTS)
+}
+
+/// What a plugin directory client reads of an entry, by what its [`OpenPlugins::client_version`]
+/// announces: each level reads all of the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PluginReads {
+    /// Neither the hosts nor the team libraries (before [`PLUGIN_HOSTS`]).
+    Plain,
+    /// The hosts a plugin reads from the web ([`PLUGIN_HOSTS`]).
+    Hosts,
+    /// Its hosts and the team libraries it enables ([`PLUGIN_TEAM_LIBRARIES`]).
+    TeamLibraries,
+    /// All of that and the plugins' ratings ([`PLUGIN_RATINGS`] beside [`PLUGIN_TEAM_LIBRARIES`]).
+    Ratings,
+}
+
+/// What a client whose [`OpenPlugins::client_version`] is `client_version` reads of an entry.
+pub fn plugin_reads(client_version: &str) -> PluginReads {
+    if announces(client_version, PLUGIN_TEAM_LIBRARIES) {
+        if announces(client_version, PLUGIN_RATINGS) { PluginReads::Ratings } else { PluginReads::TeamLibraries }
+    } else if reads_plugin_hosts(client_version) {
+        PluginReads::Hosts
+    } else {
+        PluginReads::Plain
+    }
+}
+
+/// An [`OpenPlugins::client_version`] that announces [`PLUGIN_RATINGS`] (and
+/// [`PLUGIN_TEAM_LIBRARIES`], which the replies carrying ratings carry too).
+pub fn reads_plugin_ratings(client_version: &str) -> bool {
+    plugin_reads(client_version) == PluginReads::Ratings
 }
 
 /// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
@@ -511,6 +604,91 @@ pub enum CatchUp {
     /// ([`crate::delta_snapshot`]), for a client whose hello announced [`DELTA_SNAPSHOT`].
     /// Appended last so earlier postcard discriminants remain unchanged.
     DeltaSnapshot(Vec<u8>),
+    /// For a client whose hello announced [`IMAGE_CACHE`]: the document as `base` (a
+    /// [`Snapshot`](CatchUp::Snapshot), [`Packed`](CatchUp::Packed) or
+    /// [`DeltaSnapshot`](CatchUp::DeltaSnapshot)) without the content-addressed images listed in
+    /// `images`. The client's transport fills in their bytes ([`ImageRef::bytes`]) from its cache
+    /// or with [`ClientMsg::Images`] before the sync client opens the document. Appended last.
+    Lean {
+        #[serde(deserialize_with = "whole_document")]
+        base: Box<CatchUp>,
+        images: Vec<ImageRef>,
+    },
+}
+
+/// A [`CatchUp::Lean`]'s `base` as it is read: the same variants in the same order (so the same
+/// bytes), but a lean one inside is refused before anything in it is read, so a server can't nest
+/// them until reading overflows the stack.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum WholeDocument {
+    Snapshot(Vec<Change>),
+    Delta(Vec<Accepted>),
+    Packed(Vec<u8>),
+    DeltaSnapshot(Vec<u8>),
+    Lean(NotInLean),
+}
+
+/// What a [`CatchUp::Lean`] inside a lean one would be read as: never anything.
+enum NotInLean {}
+
+impl<'de> Deserialize<'de> for NotInLean {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom("a lean welcome inside a lean welcome"))
+    }
+}
+
+fn whole_document<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<CatchUp>, D::Error> {
+    Ok(Box::new(match WholeDocument::deserialize(d)? {
+        WholeDocument::Snapshot(c) => CatchUp::Snapshot(c),
+        WholeDocument::Delta(a) => CatchUp::Delta(a),
+        WholeDocument::Packed(p) => CatchUp::Packed(p),
+        WholeDocument::DeltaSnapshot(d) => CatchUp::DeltaSnapshot(d),
+        WholeDocument::Lean(never) => match never {},
+    }))
+}
+
+/// An image a [`CatchUp::Lean`] left out of the document: its key (the lowercase sha256 of its
+/// bytes), its size and how many bytes it has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub len: u64,
+    /// The bytes, filled in on the client by its transport (from its cache, or the server's
+    /// [`ServerMsg::Images`]) once they hash to `key`. Never on the wire: what a server sends
+    /// can't fill it in.
+    #[serde(skip)]
+    pub bytes: Option<Arc<Vec<u8>>>,
+}
+
+/// What the images a [`CatchUp::Lean`] left out take in the document once they are filled in
+/// again, counted as a delta snapshot's reader counts the images it carries: their keys and their
+/// bytes, by the lengths the welcome gives. The document and its images share the limits a whole
+/// welcome has, so this is room the lean welcome's own document doesn't have.
+pub fn left_out_bytes(images: &[ImageRef]) -> usize {
+    images.iter().fold(0usize, |sum, img| sum.saturating_add(img.key.len()).saturating_add(usize::try_from(img.len).unwrap_or(usize::MAX)))
+}
+
+/// An image's bytes, sent on request ([`ServerMsg::Images`]).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageBytes {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ImageBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageBytes")
+            .field("key", &self.key)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 /// Opens a connection that manages a server's files (instead of [`Hello`]): the server's admin
@@ -569,6 +747,25 @@ pub enum Admin {
     /// [`AdminReply::Team`]; they are joined with [`ResolveTeam`]. Servers older than this request
     /// can't read it.
     Team,
+    /// [`CreateLink`](Self::CreateLink) for a link that stops opening at `expires` (seconds since
+    /// 1970, UTC; it must be later than now). Servers older than this request can't read it.
+    CreateExpiringLink { file: String, access: Access, label: String, expires: u64 },
+    /// On an open hosting connection, or with the server key: where the server's browser build is
+    /// served ([`AdminReply::Web`]), the page an embed code points at. Servers older than this
+    /// request can't read it.
+    Web,
+}
+
+impl Admin {
+    /// The request for a new link of `access` to `file` that stops opening at `expires` (seconds
+    /// since 1970, UTC; `None`: never, sent as a [`CreateLink`](Self::CreateLink) any server reads).
+    pub fn create_link(file: &str, access: Access, label: String, expires: Option<u64>) -> Admin {
+        let file = file.to_string();
+        match expires {
+            Some(expires) => Admin::CreateExpiringLink { file, access, label, expires },
+            None => Admin::CreateLink { file, access, label },
+        }
+    }
 }
 
 /// The most files an [`AdminReply::Team`] lists (the most recently changed ones).
@@ -628,6 +825,71 @@ pub struct LinkInfo {
     pub label: String,
     /// Seconds since 1970 (UTC).
     pub created: u64,
+    /// When it stops opening (seconds since 1970, UTC); `None`: never. Only the `…WithExpiry`
+    /// replies carry it ([`LINK_EXPIRY`]); the others encode a link without it ([`plain_link`]).
+    #[serde(default)]
+    pub expires: Option<u64>,
+}
+
+/// A [`LinkInfo`] as the replies from before [`LINK_EXPIRY`] encode it: without its expiry, so an
+/// older client's postcard decoder reads exactly what it expects (a link read so has none).
+mod plain_link {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{Access, LinkInfo, NewLink};
+
+    #[derive(Serialize, Deserialize)]
+    struct Plain {
+        id: String,
+        file: String,
+        access: Access,
+        label: String,
+        created: u64,
+    }
+
+    impl From<&LinkInfo> for Plain {
+        fn from(l: &LinkInfo) -> Self {
+            Plain { id: l.id.clone(), file: l.file.clone(), access: l.access, label: l.label.clone(), created: l.created }
+        }
+    }
+
+    impl From<Plain> for LinkInfo {
+        fn from(Plain { id, file, access, label, created }: Plain) -> Self {
+            LinkInfo { id, file, access, label, created, expires: None }
+        }
+    }
+
+    /// A list of links.
+    pub mod list {
+        use super::{Deserialize, Deserializer, LinkInfo, Plain, Serializer};
+
+        pub fn serialize<S: Serializer>(list: &[LinkInfo], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(list.iter().map(Plain::from))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<LinkInfo>, D::Error> {
+            Vec::<Plain>::deserialize(d).map(|list| list.into_iter().map(LinkInfo::from).collect())
+        }
+    }
+
+    /// A new link with its token.
+    pub mod new {
+        use super::{Deserialize, Deserializer, NewLink, Plain, Serialize, Serializer};
+
+        #[derive(Serialize, Deserialize)]
+        struct PlainNew {
+            link: Plain,
+            token: String,
+        }
+
+        pub fn serialize<S: Serializer>(l: &NewLink, s: S) -> Result<S::Ok, S::Error> {
+            PlainNew { link: Plain::from(&l.link), token: l.token.clone() }.serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<NewLink, D::Error> {
+            PlainNew::deserialize(d).map(|PlainNew { link, token }| NewLink { link: link.into(), token })
+        }
+    }
 }
 
 /// A link just made, with its token: shown this once.
@@ -654,6 +916,25 @@ impl AdminReply {
         }
         self
     }
+
+    /// This reply as a client that announces [`LINK_EXPIRY`] (`reads_expiry`) is sent it: with the
+    /// links' expiry ([`LinksWithExpiry`](Self::LinksWithExpiry), [`LinkWithExpiry`](Self::LinkWithExpiry)).
+    pub fn with_expiry(self, reads_expiry: bool) -> AdminReply {
+        match self {
+            AdminReply::Links(links) if reads_expiry => AdminReply::LinksWithExpiry(links),
+            AdminReply::Link(l) if reads_expiry => AdminReply::LinkWithExpiry(l),
+            other => other,
+        }
+    }
+
+    /// This reply as the client reads it: a `…WithExpiry` reply as the plain one, the expiry kept.
+    pub fn read(self) -> AdminReply {
+        match self {
+            AdminReply::LinksWithExpiry(links) => AdminReply::Links(links),
+            AdminReply::LinkWithExpiry(l) => AdminReply::Link(l),
+            other => other,
+        }
+    }
 }
 
 /// The answer to an [`Admin`] request (the first one on a connection answers [`Manage`]).
@@ -664,12 +945,14 @@ pub enum AdminReply {
     Ready,
     Published {
         file: FileInfo,
+        #[serde(with = "plain_link::new")]
         edit: NewLink,
+        #[serde(with = "plain_link::new")]
         view: NewLink,
     },
     Files(Vec<FileInfo>),
-    Links(Vec<LinkInfo>),
-    Link(NewLink),
+    Links(#[serde(with = "plain_link::list")] Vec<LinkInfo>),
+    Link(#[serde(with = "plain_link::new")] NewLink),
     /// Done (a revoke or a removal).
     Done,
     /// The request couldn't be done (the connection stays open).
@@ -680,7 +963,9 @@ pub enum AdminReply {
     /// (tokens shown once), and when it is deleted if nobody opens it (seconds since 1970).
     Hosted {
         file: FileInfo,
+        #[serde(with = "plain_link::new")]
         edit: NewLink,
+        #[serde(with = "plain_link::new")]
         view: NewLink,
         owner: String,
         expires: Option<u64>,
@@ -700,6 +985,17 @@ pub enum AdminReply {
     Team {
         web: String,
         files: Vec<TeamFile>,
+    },
+    // Newer, appended so the earlier postcard discriminants stay as they are.
+    /// [`Links`](Self::Links) with each link's expiry, sent only to clients that announce
+    /// [`LINK_EXPIRY`] ([`with_expiry`](Self::with_expiry); [`read`](Self::read) turns it back).
+    LinksWithExpiry(Vec<LinkInfo>),
+    /// [`Link`](Self::Link) with its expiry, likewise.
+    LinkWithExpiry(NewLink),
+    /// The answer to [`Admin::Web`]: where the server's browser build is served (empty when the
+    /// operator didn't say).
+    Web {
+        web: String,
     },
 }
 
@@ -980,17 +1276,113 @@ pub struct PluginEntry {
     /// doesn't. Only the `…WithHosts` replies carry them: the older ones leave them out, as
     /// servers and clients before [`PLUGIN_HOSTS`] encode an entry.
     pub hosts: Vec<String>,
+    /// The team libraries it may enable (its manifest's `permissions.teamLibraries`, read as the
+    /// server and file each names, never a link's token), empty when it enables none. Only the
+    /// `…WithTeamLibraries` replies carry them: the older ones leave them out, as servers and
+    /// clients before [`PLUGIN_TEAM_LIBRARIES`] encode an entry.
+    #[serde(rename = "teamLibraries")]
+    pub team_libraries: Vec<crate::address::TeamLibrary>,
+    /// In listings from a server that keeps ratings: its ratings (`None` from an older server).
+    /// Never encoded with the entry: [`PluginReply::ListWithRatings`] carries it beside it.
+    #[serde(skip)]
+    pub rating: Option<PluginRating>,
 }
 
-/// An entry as the older plugin replies encode it: without [`PluginEntry::hosts`] (`serde(with)`).
-mod entry_without_hosts {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+/// A plugin's ratings in a directory: how many raters rated it and their stars together (each
+/// rated 1–5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginRating {
+    pub count: u64,
+    pub stars: u64,
+}
 
-    use super::PluginEntry;
+impl PluginRating {
+    /// The average stars, when someone rated it.
+    pub fn average(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.stars as f64 / self.count as f64)
+    }
+}
 
-    #[derive(Default, Serialize, Deserialize)]
-    #[serde(default)]
-    struct Entry {
+/// A serde adapter (`serde(with)`) that encodes a [`PluginEntry`] as an older plugin reply does:
+/// with the fields listed, in [`PluginEntry`]'s order, and none after them, so an older peer's
+/// postcard decoder reads exactly what it expects. What it leaves out decodes empty.
+macro_rules! older_entry {
+    ($(#[$doc:meta])* $module:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$doc])*
+        mod $module {
+            use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+            use super::PluginEntry;
+
+            #[derive(Default, Serialize, Deserialize)]
+            #[serde(default)]
+            struct Entry {
+                $($field: $ty,)*
+            }
+
+            impl From<&PluginEntry> for Entry {
+                fn from(e: &PluginEntry) -> Self {
+                    Entry { $($field: e.$field.clone(),)* }
+                }
+            }
+
+            impl From<Entry> for PluginEntry {
+                fn from(e: Entry) -> Self {
+                    PluginEntry { $($field: e.$field,)* ..PluginEntry::default() }
+                }
+            }
+
+            pub fn serialize<S: Serializer>(e: &PluginEntry, s: S) -> Result<S::Ok, S::Error> {
+                Entry::from(e).serialize(s)
+            }
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginEntry, D::Error> {
+                Entry::deserialize(d).map(PluginEntry::from)
+            }
+
+            /// A list of them.
+            pub mod list {
+                use serde::{Deserialize, Deserializer, Serializer};
+
+                use super::{Entry, PluginEntry};
+
+                pub fn serialize<S: Serializer>(list: &[PluginEntry], s: S) -> Result<S::Ok, S::Error> {
+                    s.collect_seq(list.iter().map(Entry::from))
+                }
+
+                pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PluginEntry>, D::Error> {
+                    Vec::<Entry>::deserialize(d).map(|list| list.into_iter().map(PluginEntry::from).collect())
+                }
+            }
+        }
+    };
+}
+
+older_entry!(
+    /// An entry as the `…WithHosts` plugin replies encode it: with [`PluginEntry::hosts`] but without
+    /// [`PluginEntry::team_libraries`].
+    entry_without_team_libraries {
+        id: String,
+        name: String,
+        version: String,
+        description: String,
+        author: String,
+        api: u32,
+        access: String,
+        commands: Vec<String>,
+        widget: bool,
+        bytes: u64,
+        sha256: String,
+        published: u64,
+        versions: Vec<String>,
+        hosts: Vec<String>,
+    }
+);
+
+older_entry!(
+    /// An entry as the older plugin replies encode it: without [`PluginEntry::hosts`].
+    entry_without_hosts {
         id: String,
         name: String,
         version: String,
@@ -1005,72 +1397,7 @@ mod entry_without_hosts {
         published: u64,
         versions: Vec<String>,
     }
-
-    impl From<&PluginEntry> for Entry {
-        fn from(e: &PluginEntry) -> Self {
-            let e = e.clone();
-            Entry {
-                id: e.id,
-                name: e.name,
-                version: e.version,
-                description: e.description,
-                author: e.author,
-                api: e.api,
-                access: e.access,
-                commands: e.commands,
-                widget: e.widget,
-                bytes: e.bytes,
-                sha256: e.sha256,
-                published: e.published,
-                versions: e.versions,
-            }
-        }
-    }
-
-    impl From<Entry> for PluginEntry {
-        fn from(e: Entry) -> Self {
-            PluginEntry {
-                id: e.id,
-                name: e.name,
-                version: e.version,
-                description: e.description,
-                author: e.author,
-                api: e.api,
-                access: e.access,
-                commands: e.commands,
-                widget: e.widget,
-                bytes: e.bytes,
-                sha256: e.sha256,
-                published: e.published,
-                versions: e.versions,
-                hosts: Vec::new(),
-            }
-        }
-    }
-
-    pub fn serialize<S: Serializer>(e: &PluginEntry, s: S) -> Result<S::Ok, S::Error> {
-        Entry::from(e).serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginEntry, D::Error> {
-        Entry::deserialize(d).map(PluginEntry::from)
-    }
-
-    /// A list of them.
-    pub mod list {
-        use serde::{Deserialize, Deserializer, Serializer};
-
-        use super::{Entry, PluginEntry};
-
-        pub fn serialize<S: Serializer>(list: &[PluginEntry], s: S) -> Result<S::Ok, S::Error> {
-            s.collect_seq(list.iter().map(Entry::from))
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PluginEntry>, D::Error> {
-            Vec::<Entry>::deserialize(d).map(|list| list.into_iter().map(PluginEntry::from).collect())
-        }
-    }
-}
+);
 
 /// A request on a plugin directory connection; each gets one [`PluginReply`], in order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1090,6 +1417,36 @@ pub enum PluginReq {
     /// that opened with [`PluginReply::ReadyWithHosts`], which lists the plugin with its hosts; a
     /// client answers itself [`NO_PLUGIN_HOSTS`] otherwise. Needs the key.
     PublishWithHosts { bundle: Vec<u8> },
+    /// [`Publish`](Self::Publish) a bundle whose plugin enables team libraries (and may read from
+    /// the web). Sent only to a server that opened with [`PluginReply::ReadyWithTeamLibraries`],
+    /// which lists the plugin with its team libraries and hosts; a client answers itself
+    /// [`NO_PLUGIN_TEAM_LIBRARIES`] otherwise. Needs the key.
+    PublishWithTeamLibraries { bundle: Vec<u8> },
+    /// Rate plugin `id` 1–5 `stars` as `rater` (a random id the app keeps; a later rating from it
+    /// replaces its earlier one). Sent only to a server that opened with
+    /// [`PluginReply::ReadyWithRatings`]; a client answers itself [`NO_PLUGIN_RATINGS`] otherwise.
+    Rate { id: String, rater: String, stars: u8 },
+    /// Forget every rating of plugin `id` (moderation). Needs the key; sent as [`Rate`](Self::Rate).
+    ClearRatings { id: String },
+}
+
+impl PluginReq {
+    /// The request needs a server that keeps ratings ([`PLUGIN_RATINGS`]).
+    pub fn needs_ratings(&self) -> bool {
+        matches!(self, PluginReq::Rate { .. } | PluginReq::ClearRatings { .. })
+    }
+
+    /// Why this request isn't sent to a directory that lists `lists` of an entry, if it isn't: a
+    /// publish whose plugin it couldn't show as it is, or a rating for a directory that keeps none
+    /// (the client answers it itself).
+    pub fn unshown_by(&self, lists: PluginReads) -> Option<&'static str> {
+        match self {
+            PluginReq::PublishWithHosts { .. } if lists < PluginReads::Hosts => Some(NO_PLUGIN_HOSTS),
+            PluginReq::PublishWithTeamLibraries { .. } if lists < PluginReads::TeamLibraries => Some(NO_PLUGIN_TEAM_LIBRARIES),
+            _ if self.needs_ratings() && lists < PluginReads::Ratings => Some(NO_PLUGIN_RATINGS),
+            _ => None,
+        }
+    }
 }
 
 /// The answer to a [`PluginReq`] (the first one on a connection answers [`OpenPlugins`]).
@@ -1121,37 +1478,115 @@ pub enum PluginReply {
     ReadyWithHosts {
         publisher: bool,
     },
-    ListWithHosts(Vec<PluginEntry>),
+    ListWithHosts(#[serde(with = "entry_without_team_libraries::list")] Vec<PluginEntry>),
     BundleWithHosts {
+        #[serde(with = "entry_without_team_libraries")]
         entry: PluginEntry,
         bundle: Vec<u8>,
     },
-    PublishedWithHosts(PluginEntry),
+    PublishedWithHosts(#[serde(with = "entry_without_team_libraries")] PluginEntry),
+    // Newer still, sent only to clients announcing [`PLUGIN_TEAM_LIBRARIES`]: the replies above
+    // with each entry's hosts and team libraries.
+    /// [`Ready`](Self::Ready), from a server that lists the hosts and the team libraries of plugins.
+    ReadyWithTeamLibraries {
+        publisher: bool,
+    },
+    ListWithTeamLibraries(Vec<PluginEntry>),
+    BundleWithTeamLibraries {
+        entry: PluginEntry,
+        bundle: Vec<u8>,
+    },
+    PublishedWithTeamLibraries(PluginEntry),
+    // Newer, sent only to clients announcing [`PLUGIN_RATINGS`] (see [`PluginReply::for_client`]).
+    /// [`ReadyWithTeamLibraries`](Self::ReadyWithTeamLibraries), from a server that keeps ratings too.
+    ReadyWithRatings {
+        publisher: bool,
+    },
+    /// [`ListWithTeamLibraries`](Self::ListWithTeamLibraries) with each plugin's ratings.
+    ListWithRatings(Vec<(PluginEntry, PluginRating)>),
+    /// Rated: the plugin's ratings now.
+    Rated(PluginRating),
+    /// The ratings cleared: how many there were.
+    RatingsCleared(u64),
 }
 
 impl PluginReply {
-    /// The reply as a server sends it to a client that announces [`PLUGIN_HOSTS`] (`hosts`) or
-    /// doesn't: the older replies leave the hosts out.
-    pub fn for_client(self, hosts: bool) -> Self {
+    /// The reply as a server sends it to a client that reads `reads` of an entry: the older
+    /// replies leave out what that client can't read (the ratings too).
+    pub fn for_client(self, reads: PluginReads) -> Self {
+        let publisher = match self {
+            PluginReply::Ready { publisher }
+            | PluginReply::ReadyWithHosts { publisher }
+            | PluginReply::ReadyWithTeamLibraries { publisher }
+            | PluginReply::ReadyWithRatings { publisher } => Some(publisher),
+            _ => None,
+        };
+        let reply = match self.plain() {
+            PluginReply::ListWithRatings(rated) if reads < PluginReads::Ratings => PluginReply::List(rated.into_iter().map(|(e, _)| e).collect()),
+            other => other,
+        };
+        match (reads, publisher, reply) {
+            (PluginReads::Plain, Some(publisher), _) => PluginReply::Ready { publisher },
+            (PluginReads::Hosts, Some(publisher), _) => PluginReply::ReadyWithHosts { publisher },
+            (PluginReads::TeamLibraries, Some(publisher), _) => PluginReply::ReadyWithTeamLibraries { publisher },
+            (PluginReads::Ratings, Some(publisher), _) => PluginReply::ReadyWithRatings { publisher },
+            (PluginReads::Hosts, None, PluginReply::List(entries)) => PluginReply::ListWithHosts(entries),
+            (PluginReads::Hosts, None, PluginReply::Bundle { entry, bundle }) => PluginReply::BundleWithHosts { entry, bundle },
+            (PluginReads::Hosts, None, PluginReply::Published(entry)) => PluginReply::PublishedWithHosts(entry),
+            (PluginReads::TeamLibraries | PluginReads::Ratings, None, PluginReply::List(entries)) => PluginReply::ListWithTeamLibraries(entries),
+            (PluginReads::TeamLibraries | PluginReads::Ratings, None, PluginReply::Bundle { entry, bundle }) => {
+                PluginReply::BundleWithTeamLibraries { entry, bundle }
+            }
+            (PluginReads::TeamLibraries | PluginReads::Ratings, None, PluginReply::Published(entry)) => {
+                PluginReply::PublishedWithTeamLibraries(entry)
+            }
+            (_, _, other) => other,
+        }
+    }
+
+    /// The reply as a client handles it: the `…WithHosts` and `…WithTeamLibraries` answers as the
+    /// older ones, their entries keeping what they carry (`ReadyWithHosts`,
+    /// `ReadyWithTeamLibraries`, `ReadyWithRatings` and `ListWithRatings` stay: they say what the
+    /// server lists and keeps; read a listing with [`listing`](Self::listing)).
+    pub fn plain(self) -> Self {
         match self {
-            PluginReply::Ready { publisher } if hosts => PluginReply::ReadyWithHosts { publisher },
-            PluginReply::List(entries) if hosts => PluginReply::ListWithHosts(entries),
-            PluginReply::Bundle { entry, bundle } if hosts => PluginReply::BundleWithHosts { entry, bundle },
-            PluginReply::Published(entry) if hosts => PluginReply::PublishedWithHosts(entry),
-            PluginReply::ReadyWithHosts { publisher } if !hosts => PluginReply::Ready { publisher },
-            other if !hosts => other.plain(),
+            PluginReply::ListWithHosts(entries) | PluginReply::ListWithTeamLibraries(entries) => PluginReply::List(entries),
+            PluginReply::BundleWithHosts { entry, bundle } | PluginReply::BundleWithTeamLibraries { entry, bundle } => {
+                PluginReply::Bundle { entry, bundle }
+            }
+            PluginReply::PublishedWithHosts(entry) | PluginReply::PublishedWithTeamLibraries(entry) => PluginReply::Published(entry),
             other => other,
         }
     }
 
-    /// The reply as a client handles it: the `…WithHosts` answers as the older ones, their
-    /// entries keeping their hosts (`ReadyWithHosts` stays: it says the server lists hosts).
-    pub fn plain(self) -> Self {
+    /// What the server that opened its directory with this reply lists of an entry (`None`: it
+    /// isn't an opening reply).
+    pub fn lists(&self) -> Option<PluginReads> {
         match self {
-            PluginReply::ListWithHosts(entries) => PluginReply::List(entries),
-            PluginReply::BundleWithHosts { entry, bundle } => PluginReply::Bundle { entry, bundle },
-            PluginReply::PublishedWithHosts(entry) => PluginReply::Published(entry),
-            other => other,
+            PluginReply::Ready { .. } => Some(PluginReads::Plain),
+            PluginReply::ReadyWithHosts { .. } => Some(PluginReads::Hosts),
+            PluginReply::ReadyWithTeamLibraries { .. } => Some(PluginReads::TeamLibraries),
+            PluginReply::ReadyWithRatings { .. } => Some(PluginReads::Ratings),
+            _ => None,
+        }
+    }
+
+    /// A listing's entries, each carrying its ratings ([`PluginEntry::rating`]) when the server
+    /// keeps them, and whether it does (also when it lists nothing); `None` for other replies.
+    pub fn listing(self) -> Option<(Vec<PluginEntry>, bool)> {
+        match self.plain() {
+            PluginReply::List(entries) => Some((entries, false)),
+            PluginReply::ListWithRatings(rated) => Some((
+                rated
+                    .into_iter()
+                    .map(|(mut e, r)| {
+                        e.rating = Some(r);
+                        e
+                    })
+                    .collect(),
+                true,
+            )),
+            _ => None,
         }
     }
 }
@@ -1426,6 +1861,12 @@ pub enum ClientMsg {
     /// Shared branch version history changes (only to a server that sent
     /// [`BranchVersionEvent::Ready`]).
     BranchVersion(Box<BranchVersionReq>),
+    /// Ask for the bytes of images of the file (only to a server that sent a
+    /// [`CatchUp::Lean`]): at most [`MAX_IMAGES_PER_REQUEST`] keys, answered with
+    /// [`ServerMsg::Images`].
+    Images {
+        keys: Vec<String>,
+    },
 }
 
 /// Server → client.
@@ -1511,6 +1952,14 @@ pub enum ServerMsg {
     },
     /// A shared branch history update, sent to clients announcing [`BRANCH_VERSIONS`].
     BranchVersion(Box<BranchVersionEvent>),
+    /// The answer to [`ClientMsg::Images`], in one or more messages: images of the file, and the
+    /// keys asked for that it doesn't hold (removed since the welcome: a later batch says so).
+    /// `done` is set on the last message of an answer.
+    Images {
+        images: Vec<ImageBytes>,
+        missing: Vec<String>,
+        done: bool,
+    },
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock
@@ -1615,13 +2064,23 @@ fn from_postcard<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
 /// its fastest level: the hub packs on its own thread, and a document's changes still shrink
 /// about eightfold.
 pub fn pack(msg: &mut ServerMsg) -> Result<(), Error> {
-    if let ServerMsg::Welcome { catch_up, .. } = msg
-        && let CatchUp::Snapshot(changes) = catch_up
-    {
-        let raw = postcard::to_allocvec(changes).map_err(|e| Error::Encode(e.to_string()))?;
-        let mut z = flate2::write::DeflateEncoder::new(Vec::with_capacity(raw.len() / 4), flate2::Compression::fast());
-        z.write_all(&raw).map_err(|e| Error::Encode(e.to_string()))?;
-        *catch_up = CatchUp::Packed(z.finish().map_err(|e| Error::Encode(e.to_string()))?);
+    if let ServerMsg::Welcome { catch_up, .. } = msg {
+        pack_catch_up(catch_up)?;
+    }
+    Ok(())
+}
+
+/// [`pack`] a catch-up: a snapshot, also the one a [`CatchUp::Lean`] carries.
+fn pack_catch_up(catch_up: &mut CatchUp) -> Result<(), Error> {
+    match catch_up {
+        CatchUp::Snapshot(changes) => {
+            let raw = postcard::to_allocvec(changes).map_err(|e| Error::Encode(e.to_string()))?;
+            let mut z = flate2::write::DeflateEncoder::new(Vec::with_capacity(raw.len() / 4), flate2::Compression::fast());
+            z.write_all(&raw).map_err(|e| Error::Encode(e.to_string()))?;
+            *catch_up = CatchUp::Packed(z.finish().map_err(|e| Error::Encode(e.to_string()))?);
+        }
+        CatchUp::Lean { base, .. } => pack_catch_up(base)?,
+        CatchUp::Delta(_) | CatchUp::Packed(_) | CatchUp::DeltaSnapshot(_) => {}
     }
     Ok(())
 }
@@ -1631,25 +2090,36 @@ pub fn pack(msg: &mut ServerMsg) -> Result<(), Error> {
 /// Anything else is left as it is.
 pub fn unpack(msg: &mut ServerMsg, max_bytes: usize) -> Result<(), Error> {
     if let ServerMsg::Welcome { catch_up, .. } = msg {
-        match catch_up {
-            CatchUp::Packed(packed) => {
-                let _reading = crate::heap::reading();
-                let mut raw = Vec::new();
-                let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
-                flate2::read::DeflateDecoder::new(packed.as_slice())
-                    .take(limit)
-                    .read_to_end(&mut raw)
-                    .map_err(|e| Error::Decode(format!("packed document: {e}")))?;
-                if raw.len() > max_bytes {
-                    return Err(Error::TooLarge(max_bytes));
-                }
-                *catch_up = CatchUp::Snapshot(from_postcard(&raw)?);
+        unpack_catch_up(catch_up, max_bytes, true)?;
+    }
+    Ok(())
+}
+
+/// [`unpack`] a catch-up; a [`CatchUp::Lean`]'s own (`outer`: it may hold one, and only one).
+fn unpack_catch_up(catch_up: &mut CatchUp, max_bytes: usize, outer: bool) -> Result<(), Error> {
+    match catch_up {
+        CatchUp::Packed(packed) => {
+            let _reading = crate::heap::reading();
+            let mut raw = Vec::new();
+            let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+            flate2::read::DeflateDecoder::new(packed.as_slice())
+                .take(limit)
+                .read_to_end(&mut raw)
+                .map_err(|e| Error::Decode(format!("packed document: {e}")))?;
+            if raw.len() > max_bytes {
+                return Err(Error::TooLarge(max_bytes));
             }
-            CatchUp::DeltaSnapshot(bytes) => {
-                crate::delta_snapshot::check_header_limit(bytes, max_bytes)?;
-            }
-            CatchUp::Snapshot(_) | CatchUp::Delta(_) => {}
+            *catch_up = CatchUp::Snapshot(from_postcard(&raw)?);
         }
+        CatchUp::DeltaSnapshot(bytes) => {
+            crate::delta_snapshot::check_header_limit(bytes, max_bytes)?;
+        }
+        // A lean welcome carries a whole document, not batches or another lean one.
+        CatchUp::Lean { base, .. } if outer && !matches!(**base, CatchUp::Delta(_) | CatchUp::Lean { .. }) => {
+            unpack_catch_up(base, max_bytes, false)?;
+        }
+        CatchUp::Lean { .. } => return Err(Error::Decode("a lean welcome must carry a whole document".into())),
+        CatchUp::Snapshot(_) | CatchUp::Delta(_) => {}
     }
     Ok(())
 }

@@ -16,6 +16,9 @@ mod files;
 mod frame;
 mod ime;
 
+#[cfg(test)]
+pub(crate) use commands::TOGGLE_NOTES;
+
 impl FigApp {
     /// Construct `FigApp` from a session and services, taking panel widths and pages height
     /// from preferences and initializing UI, canvas, clocks, capture/IME and transient channel
@@ -213,6 +216,8 @@ impl FigApp {
         {
             self.save_prefs();
         }
+        // So is the project library, each time it changes.
+        self.save_projects();
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.ui.frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -276,6 +281,8 @@ impl FigApp {
         tabs::relink_presents(self);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
+        // An embed of a file's canvas: the editor below draws it, its interface hidden.
+        let embed_canvas = view_only && crate::view_only::canvas(self);
         // A presentation in a window of its own plays on whatever this window shows.
         present::show_window(self, &ctx);
         if !view_only {
@@ -284,7 +291,7 @@ impl FigApp {
         // Control/window work and this pass's physical tab click may have replaced the owner.
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
-        if self.ui.present.is_some() || view_only {
+        if self.ui.present.is_some() || (view_only && !embed_canvas) {
             // Leaving the editor ends the way back from a main component to its instance.
             self.leave_return_to_instance();
             // A close request can arrive while the presenter fills the window. Let its unsaved
@@ -485,21 +492,26 @@ impl FigApp {
         }
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
-        present::show_pane(self, &ctx);
-        comments::keys(self, &ctx);
-        dev_compare::keys(self, &ctx);
-        branch_ui::keys(self, &ctx);
-        crate::version_compare::keys(self, &ctx);
-        live::dialog_keys(self, &ctx);
-        super::shortcuts_panel::keys(self, &ctx);
-        dialogs::keys(self, &ctx);
-        shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
-        menus::popups(self, &ctx);
-        variable_ui::picker(self, &ctx);
-        style_picker::show(self, &ctx);
-        crate::component_panel::prop_edit_window(self, &ctx);
-        crate::layout_panel::show(self, &ctx);
-        crate::right::show_stroke_settings(self, &ctx);
+        // An embed's canvas has no shortcuts, menus or editing windows: it is only looked at.
+        if embed_canvas {
+            shortcuts::clear_field_save_marker(&ctx);
+        } else {
+            present::show_pane(self, &ctx);
+            comments::keys(self, &ctx);
+            dev_compare::keys(self, &ctx);
+            branch_ui::keys(self, &ctx);
+            crate::version_compare::keys(self, &ctx);
+            live::dialog_keys(self, &ctx);
+            super::shortcuts_panel::keys(self, &ctx);
+            dialogs::keys(self, &ctx);
+            shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
+            menus::popups(self, &ctx);
+            variable_ui::picker(self, &ctx);
+            style_picker::show(self, &ctx);
+            crate::component_panel::prop_edit_window(self, &ctx);
+            crate::layout_panel::show(self, &ctx);
+            crate::right::show_stroke_settings(self, &ctx);
+        }
         self.end_unwanted_text_preview(&ctx);
         self.end_pen_outside_design();
         dialogs::show(self, &ctx);
@@ -573,8 +585,30 @@ impl FigApp {
             self.ui.motion.preview = None;
             return None;
         }
-        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate(doc, page, self.ui.motion.playhead_ms));
+        let measure = figcraft_engine::cmd::animation::LaidOutText;
+        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &measure));
         self.ui.motion.preview = Some((key, evaluated.clone()));
         Some(evaluated)
+    }
+
+    /// What code shaders on the page read while Motion is open: the playhead as their `time`, and
+    /// the pointer over the canvas. Still while it is closed, and for an input no shown shader on
+    /// the page reads, so the canvas redraws for neither. What the page's shaders read is kept per
+    /// document revision.
+    pub(crate) fn motion_live(&mut self, ctx: &egui::Context) -> figcraft_render::Live {
+        let Some(ds) = self.ui.motion_open.then(|| self.session.ds().ok()).flatten() else {
+            return figcraft_render::Live::default();
+        };
+        let key = motion::Preview { uid: ds.uid, revision: ds.revision, page: ds.page, playhead: 0 };
+        let (time, follows) = match self.ui.motion.live_reads {
+            Some((built, reads)) if built == key => reads,
+            _ => {
+                let reads = figcraft_render::shader::reads_live(&ds.doc, ds.page);
+                self.ui.motion.live_reads = Some((key, reads));
+                reads
+            }
+        };
+        let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|q| follows && self.canvas.rect.contains(*q)).map(|q| self.to_page(q));
+        figcraft_render::Live { time: if time { self.ui.motion.playhead_ms / 1000.0 } else { 0.0 }, pointer }
     }
 }

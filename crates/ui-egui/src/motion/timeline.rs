@@ -45,11 +45,14 @@ const SCROLL_SPEED: f32 = 1200.0;
 enum RowKind {
     Layer,
     Property(AnimProperty),
+    /// The header the rows of a property group (Text) sit under.
+    Group,
     Clip,
 }
 
 enum RowData {
     Layer { span: Option<(u32, u32)> },
+    Group,
     Property { keys: Vec<u32>, visible: bool },
     Clip { id: u32, start: u32, end: u32 },
 }
@@ -138,11 +141,14 @@ fn value_at_prop(app: &FigApp, node: NodeId, prop: AnimProperty) -> Option<motio
 fn value_text(prop: AnimProperty, v: motion::AnimValue) -> String {
     match v {
         motion::AnimValue::Scalar(x) => format!("{:.2}{}", x * prop.display_factor(), prop.unit()),
-        motion::AnimValue::Vec2(p) => format!("{:.1}, {:.1}", p.x, p.y),
-        motion::AnimValue::Color(c) => {
-            let [r, g, b, _] = c.to_rgba8();
-            format!("#{r:02X}{g:02X}{b:02X}")
+        // A gradient handle reads as percentages of the box, like its inspector fields.
+        motion::AnimValue::Vec2(p) if prop.is_gradient() => {
+            let f = prop.display_factor();
+            format!("{:.1}{u}, {:.1}{u}", p.x * f, p.y * f, u = prop.unit())
         }
+        motion::AnimValue::Vec2(p) => format!("{:.1}, {:.1}", p.x, p.y),
+        // `#RRGGBBAA` when translucent, so an animated alpha reads as it changes.
+        motion::AnimValue::Color(c) => c.to_css_hex(),
     }
 }
 
@@ -171,11 +177,23 @@ fn build_rows(app: &FigApp, page: NodeId) -> Vec<Row> {
                 data: RowData::Clip { id: c.id, start: c.delay_ms, end: c.end_ms(dur) },
             });
         }
-        for track in n.motion.tracks.iter().filter(|t| !t.is_empty()) {
+        // The tracks in inspector order (a gradient's stops and handles under Fill), whatever order
+        // they were keyed in; a group's (Text) under its header.
+        let mut tracks: Vec<&motion::Track> = n.motion.tracks.iter().filter(|t| !t.is_empty()).collect();
+        tracks.sort_by_key(|t| t.property);
+        let mut header = None;
+        for track in tracks {
+            let group = track.property.group();
+            if let Some(name) = group
+                && header != group
+            {
+                rows.push(Row { node: id, kind: RowKind::Group, label: tr(name).to_string(), data: RowData::Group });
+            }
+            header = group;
             rows.push(Row {
                 node: id,
                 kind: RowKind::Property(track.property),
-                label: tr(track.property.name()).to_string(),
+                label: tr(&track.property.name()).to_string(),
                 data: RowData::Property { keys: track.keys.iter().map(|k| k.time_ms).collect(), visible: track.visible },
             });
         }
@@ -548,6 +566,7 @@ fn draw_rows(
             };
             match &row.data {
                 RowData::Layer { .. } => layer_sel.then_some(main_bg),
+                RowData::Group => layer_sel.then_some(big_bg),
                 RowData::Property { .. } => {
                     if layer_sel {
                         Some(big_bg)
@@ -574,6 +593,10 @@ fn draw_rows(
         let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll };
         match &row.data {
             RowData::Layer { span } => draw_layer_row(app, ui, row, &g, &f, span, &mut acts),
+            RowData::Group => {
+                let name = widgets::elide(ui, &row.label, LEFT_W - NAME_X - 30.0);
+                ui.painter().text(pos2(name_x, cy), Align2::LEFT_CENTER, name, semibold(10.0), t.text_secondary);
+            }
             RowData::Property { keys, visible } => draw_property_row(app, ui, row, &g, &f, keys, *visible, &mut acts),
             RowData::Clip { id, start, end } => draw_clip_row(app, ui, row, &g, &f, *id, *start, *end, &mut acts),
         }
@@ -1445,6 +1468,71 @@ mod tests {
             assert_eq!(layer_dragged(&m, 0, 0, edge, 40), m, "{edge:?}: nothing to stretch");
             assert_eq!(layer_dragged(&m, 0, 0, edge, -40), m, "{edge:?}: nor backwards");
         }
+    }
+
+    /// A text layer's text tracks sit under a Text row in inspector order, after its other tracks,
+    /// whatever order they were keyed in.
+    #[test]
+    fn text_tracks_list_under_a_text_group_in_inspector_order() {
+        let mut s = figcraft_engine::Session::new();
+        let created = s.execute("text.create", &serde_json::json!({"text": "Hello", "x": 0, "y": 0})).unwrap();
+        let layer = figcraft_doc::NodeId(created["id"].as_u64().unwrap());
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        crate::motion::set_open(&mut u.app, true);
+        for (prop, v) in
+            [(AnimProperty::LineHeight, 150.0), (AnimProperty::Opacity, 0.5), (AnimProperty::FontSize, 20.0), (AnimProperty::LetterSpacing, 2.0)]
+        {
+            crate::motion::inspector::commit_anim_value(&mut u.app, layer, prop, AnimValue::Scalar(v));
+        }
+        let page = u.app.session.page().unwrap();
+        let rows: Vec<String> = super::build_rows(&u.app, page)
+            .iter()
+            .map(|r| match r.kind {
+                super::RowKind::Group => format!("[{}]", r.label),
+                _ => r.label.clone(),
+            })
+            .collect();
+        assert_eq!(rows[1..], ["Opacity", "[Text]", "Font size", "Line height", "Letter spacing"], "{rows:?}");
+    }
+
+    #[test]
+    fn property_rows_follow_the_inspector_with_the_gradient_under_fill() {
+        let mut s = figcraft_engine::Session::new();
+        let made = s.execute("node.create", &serde_json::json!({"type": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let layer = figcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        let page = s.page().unwrap();
+        {
+            let n = s.doc_mut().unwrap().node_mut(layer).unwrap();
+            // Keyed out of order: stroke, a stop's colour, the end handle, the solid fill, a stop's position.
+            let c = AnimValue::Color(figcraft_color::Color::BLACK);
+            let v = AnimValue::Vec2(figcraft_geom::Vec2::ZERO);
+            for (p, val) in [
+                (AnimProperty::StrokeColor, c),
+                (AnimProperty::GradientStopColor(1), c),
+                (AnimProperty::GradientEnd, v),
+                (AnimProperty::FillColor, c),
+                (AnimProperty::GradientStopPosition(1), AnimValue::Scalar(0.5)),
+                (AnimProperty::GradientStopColor(0), c),
+                (AnimProperty::Opacity, AnimValue::Scalar(1.0)),
+            ] {
+                n.motion.ensure_track(p).set_key(0, val, None);
+            }
+        }
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let u = crate::layers_drag_tests::Ui::new(s);
+        let rows: Vec<String> =
+            super::build_rows(&u.app, page).into_iter().filter(|r| matches!(r.kind, super::RowKind::Property(_))).map(|r| r.label).collect();
+        assert_eq!(rows, ["Opacity", "Fill", "Stop 1 color", "Stop 2 position", "Stop 2 color", "Gradient end", "Stroke"]);
+    }
+
+    #[test]
+    fn a_colour_value_shows_its_alpha() {
+        let half = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 0.5));
+        let opaque = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 1.0));
+        let stop = AnimProperty::GradientStopColor(0);
+        assert_eq!(super::value_text(stop, opaque), "#FFFFFF");
+        assert_eq!(super::value_text(stop, half), "#FFFFFF80", "a fade in alpha alone still reads");
     }
 
     #[test]

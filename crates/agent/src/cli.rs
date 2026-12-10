@@ -211,6 +211,11 @@ pub struct Turn<'a> {
 /// The token's environment variable for Codex, which reads a bearer token from one.
 const TOKEN_ENV: &str = "FIGCRAFT_MCP_TOKEN";
 
+/// The name FigCraft's server has in Codex. Codex merges the `-c` settings into the person's own
+/// `config.toml`, so a name they already use (often `figcraft`, for FigCraft's MCP server started
+/// over stdio) would get a `url` next to their `command` and fail to load.
+const CODEX_SERVER: &str = "figcraft_app";
+
 /// Whether this OpenCode can run a turn on a server of its own (`run --standalone`, OpenCode 2).
 /// Without it, `run` joins the background service when one is running, and that service never sees
 /// the agent and MCP server FigCraft hands over in `OPENCODE_CONFIG_CONTENT`: the turn fails with
@@ -277,8 +282,8 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command 
             // resumed turn must keep the read-only sandbox.
             cmd.arg("exec");
             cmd.args(["--json", "--skip-git-repo-check", "--sandbox", "read-only"]);
-            cmd.arg("-c").arg(format!("mcp_servers.figcraft.url={}", toml_string(turn.mcp_url)));
-            cmd.arg("-c").arg(format!("mcp_servers.figcraft.bearer_token_env_var={}", toml_string(TOKEN_ENV)));
+            cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.url={}", toml_string(turn.mcp_url)));
+            cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.bearer_token_env_var={}", toml_string(TOKEN_ENV)));
             if !turn.model.trim().is_empty() {
                 cmd.arg("--model").arg(turn.model.trim());
             }
@@ -643,10 +648,39 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
     } else if let Ok(s) = status
         && !s.success()
     {
-        let tail: String = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(400).collect();
+        let tail = failure(&stderr);
         outcome.error = Some(if tail.is_empty() { format!("{name} exited with {s}") } else { format!("{name}: {tail}") });
     }
     outcome
+}
+
+/// Why a program that exited with an error failed, from its standard error, on one line of at most
+/// 400 characters. A report that starts with an `Error:` line and goes on over more lines (Codex's
+/// "Error: … / Caused by: / …") is kept whole from that line on, its causes after a colon; otherwise
+/// the last line that isn't empty.
+fn failure(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let start = lines.iter().rposition(|l| l.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("error:")));
+    let text = match start {
+        Some(i) => {
+            let mut text = lines[i][6..].trim().to_string();
+            let mut cause = false;
+            for l in &lines[i + 1..] {
+                if l.eq_ignore_ascii_case("caused by:") {
+                    cause = true;
+                    continue;
+                }
+                let sep = if std::mem::take(&mut cause) { ": " } else { " " };
+                if !text.is_empty() {
+                    text.push_str(sep);
+                }
+                text.push_str(l);
+            }
+            text
+        }
+        None => lines.last().copied().unwrap_or("").to_string(),
+    };
+    text.chars().take(400).collect()
 }
 
 #[cfg(test)]
@@ -773,6 +807,42 @@ mod tests {
         let resume = at("resume").expect("resumes");
         assert!(at("--sandbox").is_some_and(|i| i < resume && args[i + 1] == "read-only"), "{args:?}");
         assert!(at("--json").is_some_and(|i| i < resume));
+    }
+
+    #[test]
+    fn codex_gets_figcraft_under_a_name_of_its_own() {
+        // A person's `config.toml` often has `[mcp_servers.figcraft]` with `command` and `args`;
+        // Codex merges `-c` settings into it, and a `url` there fails as "not supported for stdio".
+        let dir = std::env::temp_dir();
+        let turn = Turn {
+            kind: ApiKind::Codex,
+            program: Path::new("codex"),
+            model: "",
+            session: None,
+            prompt: "hi",
+            system: "rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let args: Vec<String> = command(&turn, &[], false).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let set: Vec<&String> = args.windows(2).filter(|w| w[0] == "-c").map(|w| &w[1]).collect();
+        assert!(set.iter().all(|s| !s.starts_with("mcp_servers.figcraft.")), "{set:?}");
+        assert!(set.contains(&&format!("mcp_servers.{CODEX_SERVER}.url=\"http://127.0.0.1:1/mcp\"")), "{set:?}");
+        assert!(set.contains(&&format!("mcp_servers.{CODEX_SERVER}.bearer_token_env_var=\"{TOKEN_ENV}\"")), "{set:?}");
+    }
+
+    #[test]
+    fn a_failed_program_says_the_whole_reason() {
+        let codex =
+            "Error: failed to load bootstrap configuration\n\nCaused by:\n    url is not supported for stdio\n    in `mcp_servers.figcraft`\n";
+        assert_eq!(failure(codex), "failed to load bootstrap configuration: url is not supported for stdio in `mcp_servers.figcraft`");
+        assert_eq!(failure("warming up\nERROR: no network\n"), "no network");
+        assert_eq!(failure("starting\nsomething went wrong\n\n"), "something went wrong", "no Error: line keeps the last line");
+        assert_eq!(failure("Error: first\nretrying\nError: second\n"), "second", "the last report");
+        assert_eq!(failure(""), "");
+        assert_eq!(failure(&format!("Error: {}", "é".repeat(500))).chars().count(), 400);
     }
 
     #[test]
@@ -1038,6 +1108,35 @@ $w = [N.W]::GetConsoleWindow()
         assert_eq!(got.lines().collect::<Vec<_>>(), request(&turn).lines().collect::<Vec<_>>());
         let args = std::fs::read_to_string(dir.join("args.txt")).expect("the launcher ran");
         assert!(args.contains("read-only") && args.trim_end().ends_with("-- -"), "{args}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_codex_that_cant_load_its_config_shows_why() {
+        let program = launcher_named(
+            "codex-config",
+            "codex.cmd",
+            "@echo Error: failed to load bootstrap configuration 1>&2\n@echo. 1>&2\n@echo Caused by: 1>&2\n@echo     url is not supported for stdio 1>&2\n@echo     in `mcp_servers.figcraft` 1>&2\n@exit /b 1\n",
+        );
+        let dir = program.parent().expect("dir").to_path_buf();
+        let turn = Turn {
+            kind: ApiKind::Codex,
+            program: &program,
+            model: "",
+            session: None,
+            prompt: "hi",
+            system: "rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let outcome = run(&turn, &mut |_| {}, &Arc::new(AtomicBool::new(false)));
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("Codex: failed to load bootstrap configuration: url is not supported for stdio in `mcp_servers.figcraft`")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

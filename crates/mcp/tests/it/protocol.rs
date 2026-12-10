@@ -187,7 +187,7 @@ fn resources_and_templates() {
     assert!(uris.contains(&"figcraft://document") && uris.contains(&"figcraft://comments"));
     let t = c.rpc("resources/templates/list", json!({}));
     let tpl: Vec<&str> = t["result"]["resourceTemplates"].as_array().unwrap().iter().map(|r| r["uriTemplate"].as_str().unwrap()).collect();
-    assert_eq!(tpl, ["figcraft://node/{id}", "figcraft://command/{id}"]);
+    assert_eq!(tpl, ["figcraft://node/{id}", "figcraft://command/{id}", "figcraft://markdown/{id}"]);
 
     let id = c.create(json!({"type": "frame", "name": "Hero", "width": 200, "height": 100}));
     let r = c.rpc("resources/read", json!({"uri": "figcraft://document"}));
@@ -214,6 +214,49 @@ fn resources_and_templates() {
         assert_eq!(c.rpc("resources/read", json!({"uri": bad}))["error"]["code"], -32002, "{bad}");
     }
     assert_eq!(c.rpc("resources/read", json!({}))["error"]["code"], -32602);
+}
+
+#[test]
+fn design_language_documents_are_listed_and_read_whole() {
+    let mut c = Client::new();
+    let source = "# Voice\n\nShort sentences.\n\n```css\n.card { padding: 16px; }\n```\n";
+    let frame = c.create(json!({"type": "frame", "name": "Rules", "width": 600, "height": 400}));
+    let doc = c.run("node.create", json!({"type": "document", "name": "Voice", "markdown": source, "parent": frame}))["id"].clone();
+    let guides = c.run("page.add", json!({"name": "Guides"}))["id"].clone();
+    let other = c.run("node.create", json!({"type": "document", "name": "Spacing", "markdown": "8 px steps", "parent": guides}))["id"].clone();
+
+    let list = c.rpc("resources/list", json!({}));
+    let docs: Vec<&Value> = list["result"]["resources"].as_array().unwrap().iter().filter(|r| r["mimeType"] == "text/markdown").collect();
+    let uris: Vec<&str> = docs.iter().map(|r| r["uri"].as_str().unwrap()).collect();
+    assert_eq!(uris, [format!("figcraft://markdown/{doc}"), format!("figcraft://markdown/{other}")], "every page's, nested ones too");
+    assert_eq!(docs[0]["name"], "Voice");
+
+    let r = c.rpc("resources/read", json!({"uri": uris[0]}));
+    assert_eq!(r["result"]["contents"][0]["mimeType"], "text/markdown");
+    assert_eq!(r["result"]["contents"][0]["text"], source, "the source byte for byte");
+    assert_eq!(c.rpc("resources/read", json!({"uri": format!("figcraft://markdown/{frame}")}))["error"]["code"], -32002, "a frame is no document");
+
+    let all = c.ok("design_documents", json!({}));
+    assert_eq!(all["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(all["documents"][1]["page"], "Guides");
+    let one = c.ok("design_documents", json!({"id": doc}));
+    assert_eq!(one["documents"][0]["markdown"], source);
+    assert!(c.err("design_documents", json!({"id": frame})).contains("not a document"));
+}
+
+#[test]
+fn a_document_nested_deeper_than_an_inspection_goes_is_still_listed() {
+    let mut c = Client::new();
+    let mut parent = c.create(json!({"type": "frame", "name": "Level 0", "width": 600, "height": 400}));
+    for i in 1..70 {
+        parent = c.create(json!({"type": "frame", "name": format!("Level {i}"), "width": 600, "height": 400, "parent": parent}));
+    }
+    let deep = c.run("node.create", json!({"type": "document", "name": "Deep", "markdown": "Deep rules", "parent": parent}))["id"].clone();
+    let all = c.ok("design_documents", json!({}));
+    assert_eq!(all["documents"][0]["id"], deep, "{all}");
+    assert_eq!(all["documents"][0]["markdown"], "Deep rules");
+    let list = c.rpc("resources/list", json!({}));
+    assert!(list["result"]["resources"].as_array().unwrap().iter().any(|r| r["uri"] == format!("figcraft://markdown/{deep}")));
 }
 
 #[test]

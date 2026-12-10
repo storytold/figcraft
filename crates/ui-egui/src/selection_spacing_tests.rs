@@ -438,6 +438,50 @@ fn small_layers_on_screen_have_no_reorder_ring_and_drag_the_selection_from_their
     assert_eq!(u.app.session.selection(), ids);
 }
 
+/// The spacing handles shrink with the layers beside them on screen as the zoom goes out, and
+/// leave the gaps once they would cover the layers: a drag there then moves the selection.
+#[test]
+fn spacing_handles_shrink_with_the_zoom_and_hide_between_small_layers() {
+    // The grid's layers are 50 x 60: a gap between columns runs along 60 units, one between rows
+    // along 50. Bars are 20 px at full size, down to 10 px, and hidden below 24 px of layer.
+    for (zoom, columns, rows) in
+        [(2.0, Some(20.0), Some(20.0)), (1.0, Some(20.0), Some(20.0)), (0.6, Some(15.0), Some(12.5)), (0.45, Some(11.25), None), (0.3, None, None)]
+    {
+        let (mut u, ids) = scene(true);
+        u.app.session.ds_mut().unwrap().view.zoom = zoom;
+        // Hover the selection away from any gap, so the handles show without being hot.
+        let corner = u.app.to_screen(101., 101.);
+        let output = u.frame_output(vec![Event::PointerMoved(corner)]);
+        let bars: Vec<(bool, f32)> = crate::live_tests::flat(&output.shapes)
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::LineSegment { points: [a, b], stroke } if stroke.color == crate::handles::PINK => Some((a.x == b.x, a.distance(*b))),
+                _ => None,
+            })
+            .collect();
+        // Upright bars sit between columns (two rows of them), flat ones between rows.
+        let upright: Vec<f32> = bars.iter().filter(|b| b.0).map(|b| b.1).collect();
+        let flat: Vec<f32> = bars.iter().filter(|b| !b.0).map(|b| b.1).collect();
+        assert_eq!(upright.len(), if columns.is_some() { 4 } else { 0 }, "zoom {zoom}");
+        assert_eq!(flat.len(), if rows.is_some() { 3 } else { 0 }, "zoom {zoom}");
+        for (lengths, expected) in [(upright, columns), (flat, rows)] {
+            for length in lengths {
+                assert!(expected.is_some_and(|e| (length - e).abs() < 1e-3), "zoom {zoom}: {length} for {expected:?}");
+            }
+        }
+        if columns.is_none() {
+            // Pressing in a gap drags the whole selection; the spacing stays.
+            let p = u.app.to_screen(165., 130.);
+            let output = u.frame_output(vec![Event::PointerMoved(p)]);
+            assert_ne!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+            drag(&mut u, p, vec2(20., 0.), true);
+            let (a, b) = (xy(&u, ids[0]), xy(&u, ids[1]));
+            assert!(a.0 > 100., "the selection moved");
+            assert!((b.0 - a.0 - 80.).abs() < 1e-6, "the gap is unchanged");
+        }
+    }
+}
+
 /// Three 50 x 60 layers 30 apart along a row from (100, 100), or along a column.
 fn line(vertical: bool) -> (Ui, Vec<NodeId>) {
     if !vertical {

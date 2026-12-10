@@ -52,6 +52,10 @@ const COMMENT_NOTE: &str =
 const LEVELS: [(Access, &str); 3] =
     [(Access::Edit, tr_noop("Can edit")), (Access::Comment, tr_noop("Can comment")), (Access::View, tr_noop("Can view"))];
 
+/// How long the links and codes of an online share open, as the Share popover offers it: days
+/// (0: until sharing stops).
+const EXPIRIES: [(u64, &str); 4] = [(0, tr_noop("Never")), (1, tr_noop("1 day")), (7, tr_noop("7 days")), (30, tr_noop("30 days"))];
+
 /// What a published file's links are.
 const PUBLISHED_NOTE: &str = tr_noop(
     "Anyone with the edit link can change the file; the view link only lets people look. The links carry their secrets: share them like passwords. `figcraft-server links` makes more and revokes them.",
@@ -118,9 +122,14 @@ pub struct LiveUi {
     /// What the code a local network share starts with lets people do: edit, or only look (the
     /// edit code then doesn't show until it is picked).
     pub local_access: Access,
+    /// How many days the links and codes of an online share open ([`EXPIRIES`]; 0: until sharing
+    /// stops).
+    pub expiry_days: u64,
     /// The Share popover's Advanced part shows; what it sets for a local network share: only
     /// this computer can join, and the port (empty: the usual one).
     pub advanced: bool,
+    /// The Share popover's Copy embed code part shows (what the code shows, to pick).
+    pub embed: bool,
     pub this_computer: bool,
     pub port: String,
     /// The server key for online sharing, and the server address it was entered for (a server
@@ -629,13 +638,25 @@ fn follow_frame(painter: &egui::Painter, canvas: Rect, name: &str, fill: Color32
     painter.galley(r.min + vec2(8.0, 3.0), galley, text_on(fill));
 }
 
+/// The radius of [`people_bar`]'s avatars, and the step from one to the next.
+const AVATAR_R: f32 = 12.0;
+const AVATAR_STEP: f32 = 20.0;
+
+/// How wide an `area` [`people_bar`] needs for you, `others` more people, the agent while it is
+/// at work and the people menu's chevron.
+pub fn people_width(app: &FigApp, ctx: &egui::Context, others: usize) -> f32 {
+    let avatars = others + usize::from(agent::shown(app, ctx).is_some());
+    // Yours 2 in, a step to each next one, the chevron (16 wide) 10 past the last; 2 to spare.
+    2.0 * AVATAR_R + 22.0 + AVATAR_STEP * avatars as f32
+}
+
 /// You and the others at the top of the right panel, within `area`: click someone to follow
 /// them (again to stop); right-click them to remove them from the session (when you host it or
 /// own the file); the chevron lists everyone.
 pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     let t = Tokens::get(ui.ctx());
-    const R: f32 = 12.0;
-    const STEP: f32 = 20.0;
+    const R: f32 = AVATAR_R;
+    const STEP: f32 = AVATAR_STEP;
     let cy = area.center().y;
     let live = app.session.live();
     let me_name = match live.info.as_ref() {
@@ -1085,6 +1106,7 @@ fn start_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         local_access_choice(app, ui);
     } else {
         online_note(app, ui, t, &server);
+        expiry_choice(app, ui, t);
     }
     if widgets::button(ui, tr("Start sharing"), true, true).clicked() {
         start_sharing(app, local, &server);
@@ -1102,13 +1124,29 @@ fn local_access_choice(app: &mut FigApp, ui: &mut Ui) {
     }
 }
 
+/// How long the links and codes of an online share open, picked before it starts.
+fn expiry_choice(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
+    widgets::label(ui, tr("Links and codes stop working after"), t.text);
+    let labels: Vec<&str> = EXPIRIES.iter().map(|(_, l)| tr(l)).collect();
+    let at = EXPIRIES.iter().position(|(d, _)| *d == app.ui.live.expiry_days).unwrap_or_default();
+    if let Some((days, _)) = widgets::segmented_text(ui, &labels, at).and_then(|i| EXPIRIES.get(i)) {
+        app.ui.live.expiry_days = *days;
+    }
+}
+
+/// `collab.share`'s parameters for an online share: `via`, and when its links stop opening.
+fn online_share_params(app: &FigApp) -> Value {
+    let mut params = json!({"via": "online"});
+    if app.ui.live.expiry_days > 0 {
+        params["expires"] = json!(figcraft_engine::cmd::comment::now_secs() + app.ui.live.expiry_days * 86_400);
+    }
+    params
+}
+
 /// Start sharing the open file on the local network, or online on `server` (the one in
 /// Preferences).
 fn start_sharing(app: &mut FigApp, local: bool, server: &str) {
-    let mut params = json!({"via": if local { "local" } else { "online" }});
-    if local {
-        params["access"] = json!(app.ui.live.local_access.id());
-    }
+    let mut params = if local { json!({"via": "local", "access": app.ui.live.local_access.id()}) } else { online_share_params(app) };
     if local && app.ui.live.this_computer {
         params["bind"] = json!("local");
     }
@@ -1209,8 +1247,11 @@ fn private_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
     }
     if app.session.waiting_for(SHARE) {
         widgets::label(ui, tr("Starting to share…"), t.text_secondary);
-    } else if widgets::button(ui, tr("Start sharing"), true, true).clicked() {
-        app.run_background(&ui.ctx().clone(), SHARE, json!({"via": "online"}), Box::new(|_, _, _| {}));
+    } else {
+        expiry_choice(app, ui, t);
+        if widgets::button(ui, tr("Start sharing"), true, true).clicked() {
+            app.run_background(&ui.ctx().clone(), SHARE, online_share_params(app), Box::new(|_, _, _| {}));
+        }
     }
     // Whoever published it without the server's key holds its owner token (in this session, or
     // recorded with their online files), and with the key the address carries it goes as the
@@ -1309,6 +1350,9 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
             link_rows(app, ui, &[(tr("Invite link"), &link, tr("Invite link copied"))]);
         }
     }
+    if online && share.links.as_ref().is_some_and(|l| l.view.is_some()) {
+        embed_ui(app, ui, t);
+    }
     access_choice(app, ui, share);
     let who = match (online, share.access) {
         (true, Access::View) => tr("Anyone with this code can look at the file, not change it."),
@@ -1321,6 +1365,10 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         (false, Access::Edit) => tr("Anyone on your network with this code can edit the file, while this app stays open."),
     };
     widgets::label(ui, who, t.text_secondary);
+    if let Some(at) = share.links.as_ref().and_then(|l| l.expires) {
+        let date = figcraft_engine::live::utc_date(at);
+        widgets::label(ui, &trf("These codes and links stop working on {date}.", &[("date", &date)]), t.text_secondary);
+    }
     let here = trf("Here: {names}", &[("names", &names.join(", "))]);
     ui.label(egui::RichText::new(widgets::elide(ui, &here, ui.available_width())).font(regular(11.0)).color(t.text_secondary)).on_hover_text(here);
     if let Some(h) = &hosting {
@@ -1328,6 +1376,43 @@ fn share_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         expiry_line(ui, t, h.expires);
     }
     stop(app, ui);
+}
+
+const EMBED: &str = "collab.embedCode";
+
+/// Copy embed code: opens to what the `<iframe>` copied shows (the file, the selected frame or the
+/// prototype from its start), read-only and live, in another page.
+fn embed_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
+    if widgets::disclosure(ui, tr("Copy embed code"), app.ui.live.embed) {
+        app.ui.live.embed = !app.ui.live.embed;
+    }
+    if !app.ui.live.embed {
+        return;
+    }
+    widgets::label(ui, tr("Show this file read-only in another page; it follows every edit"), t.text_secondary);
+    let (one, idle) = (app.session.selection().len() == 1, !app.session.waiting_for(EMBED));
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        for (target, label, enabled) in [("file", tr("Whole file"), true), ("frame", tr("Selected frame"), one), ("prototype", tr("Prototype"), true)]
+        {
+            if widgets::button(ui, label, false, enabled && idle).clicked() {
+                picked = Some(target);
+            }
+        }
+    });
+    if let Some(target) = picked {
+        app.run_background(
+            &ui.ctx().clone(),
+            EMBED,
+            json!({"target": target}),
+            Box::new(|app, _, v| {
+                if let Some(code) = v["code"].as_str() {
+                    app.clipboard_set_text(code);
+                    app.toast(tr("Embed code copied"));
+                }
+            }),
+        );
+    }
 }
 
 /// What the code shown lets people do, to pick from the levels the share has links for: a server

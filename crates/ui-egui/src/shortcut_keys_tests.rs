@@ -3,7 +3,8 @@
 //! drawing it out, list indentation while editing text, symbols another keyboard layout types with
 //! Shift, the presentation keys (Space and N forward, C comments, F full screen), Alt+R for the
 //! rotation origin, Enter placing a shape with its tool chosen, Cmd/Ctrl+= and - zooming the
-//! canvas, not the interface, and Shift+Cmd/Ctrl+' saying whether it snaps to the pixel grid.
+//! canvas, not the interface, Shift+Cmd/Ctrl+' saying whether it snaps to the pixel grid, and the
+//! other View toggles saying their state while actions with nothing selected stay quiet.
 
 use egui::{Event, Key, Modifiers, ViewportCommand, ViewportId};
 use figcraft_doc::NodeId;
@@ -327,4 +328,33 @@ fn shift_cmd_quote_says_whether_snapping_to_the_pixel_grid_is_on() {
     press(&mut u, Key::Quote, cmd() | Modifiers::SHIFT);
     assert!(snap(&u));
     assert_eq!(toast(&u), "Snap to pixel grid on");
+}
+
+/// Settings that may not show on the canvas say which way they went; an action that needs a
+/// selection, run with nothing selected, does nothing and says nothing (#3479).
+#[test]
+fn view_toggles_say_their_state_and_nothing_selected_stays_quiet() {
+    let mut u = Ui::new(Session::new());
+    let toast = |u: &Ui| u.app.ui.toast.as_ref().map(|t| t.0.clone());
+    for &(cmd, on, off) in crate::app::TOGGLE_NOTES {
+        assert_ne!(on, off, "{cmd}");
+        u.app.run(cmd, json!({"on": true}));
+        assert_eq!(toast(&u).as_deref(), Some(on), "{cmd} on");
+        u.app.run(cmd, json!({"on": false}));
+        assert_eq!(toast(&u).as_deref(), Some(off), "{cmd} off");
+    }
+    u.app.ui.toast = None;
+    assert!(u.app.session.selection().is_empty());
+    for cmd in ["vector.flatten", "object.group"] {
+        assert!(u.app.run(cmd, json!({})).is_none(), "{cmd} refused");
+        assert_eq!(toast(&u), None, "{cmd} with nothing selected says nothing");
+    }
+    // Alt+R (the rotation origin) acts only on the selection and takes no `ids`.
+    press(&mut u, Key::R, Modifiers::ALT);
+    assert!(u.app.session.ds().unwrap().origin_handle().is_none());
+    assert_eq!(toast(&u), None, "Alt+R with nothing selected says nothing");
+    assert!(u.app.ui.last_error.is_none());
+    // Other refusals still say why.
+    u.app.run("vector.flatten", json!({"ids": [999_999]}));
+    assert!(toast(&u).is_some());
 }
