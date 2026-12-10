@@ -74,6 +74,7 @@ enum Act {
     AddKey(NodeId, AnimProperty, u32),
     MoveKey(SelectedKey, u32),
     SetLoop(bool),
+    Export,
     Play,
     AddKeyAtPlayhead,
     Seek(u32),
@@ -295,6 +296,10 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     // Collapse / expand every layer.
     if icon_button(ui, at(163.0, 22.0, 24.0), Icon::ChevronUp, "fold", tr("Collapse layers"), false, t).clicked() {
         acts.push(Act::FoldAll);
+    }
+    // Export the page's animation (`motion.export`).
+    if icon_button(ui, at(186.0, 22.0, 24.0), Icon::Export, "export", tr("Export as GIF"), false, t).clicked() {
+        acts.push(Act::Export);
     }
     // While it plays: the frames per second actually drawn, next to the page's target.
     if playing {
@@ -1089,6 +1094,7 @@ fn apply_one(app: &mut FigApp, page: NodeId, act: Act) {
             app.ui.motion.selected = Some(SelectedKey { node: k.node, property: k.property, time_ms: time });
         }
         Act::SetLoop(on) => edit(app, "Loop animation", |a| set_loop(a, page, on)),
+        Act::Export => crate::menus::export_page_file(app, "motion.export", "gif"),
         Act::Play => {
             if app.ui.motion.playing {
                 app.ui.motion.playing = false;
@@ -1609,5 +1615,51 @@ mod tests {
         assert_eq!((t.delay_ms, t.duration_ms), (0, 300), "the start cannot go before 0");
         let t = clip_dragged(&orig, ClipEdge::TrimEnd, -1000);
         assert_eq!(t.duration_ms, 1, "a clip keeps at least 1 ms");
+    }
+
+    /// A save dialog that always answers `0`.
+    struct SaveTo(std::path::PathBuf);
+    impl crate::Services for SaveTo {
+        fn pick_save(&mut self, _title: &str, _name: &str, _exts: &[&str]) -> crate::DialogFuture {
+            Box::pin(std::future::ready(Some(self.0.clone())))
+        }
+    }
+
+    /// The header's Export button asks where to save and writes the GIF `motion.export` makes.
+    #[test]
+    fn the_export_button_saves_the_timelines_gif() {
+        use base64::Engine as _;
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        use serde_json::json;
+        let mut s = figcraft_engine::Session::new();
+        let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 40})).unwrap()["id"].clone();
+        let rect = s.execute("shape.rectangle", &json!({"parent": frame, "x": 0, "y": 15, "width": 10, "height": 10})).unwrap()["id"].clone();
+        for (t, x) in [(0, 0.0), (1000, 90.0)] {
+            let key = json!({"ids": [rect], "property": "Position", "time": t, "value": {"Vec2": {"x": x, "y": 15.0}}});
+            s.execute("motion.keyframe", &key).unwrap();
+        }
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).unwrap();
+        let expected = s.execute("motion.export", &json!({})).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD.decode(expected["data"].as_str().unwrap()).unwrap();
+
+        let path = std::env::temp_dir().join(format!("figcraft-timeline-export-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        crate::motion::set_open(&mut u.app, true);
+        u.frame(vec![]);
+        // The button, in the header at the top of the 309 pt panel on the 900 pt test screen.
+        let at = pos2(186.0, 900.0 - super::HEIGHT + super::HEADER_H / 2.0);
+        u.frame(vec![Event::PointerMoved(at)]);
+        u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        // The dialog answers asynchronously; a later frame takes the answer.
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+        let written = std::fs::read(&path).expect("the button writes the GIF where the dialog said");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
     }
 }

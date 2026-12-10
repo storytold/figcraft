@@ -659,6 +659,17 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?}` writes
+  a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is below): the page's first
+  visible top-level frame, or `node`, rendered like a PNG export at every 1/fps up to the duration,
+  looping forever when the timeline loops and playing once otherwise. It returns `path` and
+  `bytes` (or base64 `data` without `path`), `frames`, `width`, `height` and `warnings`. GIF times
+  frames in hundredths of a second: each frame starts where its time rounds to, so the GIF lasts as
+  long as the timeline. GIF pixels are opaque or clear: semi-transparent ones (soft edges, a layer
+  fading over nothing) lose their transparency, named in `warnings`. A page without animation, a
+  timeline faster than 50 fps (GIF frames last at least 1/50 s, so it can't play at its speed: set
+  the timeline to 50 fps or less), more than 1000 frames, more than 256 megapixels over all frames,
+  or more than 16,384 px per side is refused with the reason.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
   timeline (or one layer's) as one `@keyframes` rule and one class rule per animated layer, named
   as the layer's class in the HTML code of its page (`inspect.code {language: "html"}` on the

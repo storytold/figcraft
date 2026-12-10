@@ -32,6 +32,8 @@ chrono = { workspace = true, features = ["clock"] }
 thiserror = { workspace = true }
 log = { workspace = true }
 base64 = { workspace = true }
+# Encodes the Motion timeline's animated GIF (`motion.export`); already built for figcraft-render.
+image = { workspace = true }
 regex = { workspace = true }
 deunicode = { workspace = true }
 same-file = { workspace = true }
@@ -54,7 +56,6 @@ figcraft-format = { workspace = true, features = ["test-support"] }
 zip = { workspace = true }
 craft-heif = { workspace = true, features = ["test-support"] }
 wat = { workspace = true }
-image = { workspace = true }
 # Writes the DNG files the camera raw tests open.
 craft-raw = { workspace = true }
 # Parses the Android layout XML the code tests generate (already in the tree through figcraft-vectordrawable).
