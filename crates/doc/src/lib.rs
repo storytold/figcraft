@@ -30,6 +30,7 @@ pub mod plugin_store;
 pub mod props;
 pub mod proto;
 mod section_tone;
+pub mod shader_code;
 pub mod shared;
 pub mod styles;
 #[cfg(feature = "test-support")]
@@ -61,6 +62,7 @@ pub use node::*;
 pub use plugin_store::PluginStore;
 pub use props::*;
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
+pub use shader_code::*;
 pub use shared::Shared;
 pub use styles::*;
 pub use text::*;
@@ -1292,6 +1294,12 @@ impl Document {
         issues
     }
 
+    /// The layers' code shaders whose code can't be drawn, each with its layer and why (the
+    /// first hundred): they are kept as written, and draw nothing.
+    pub fn shader_issues(&self) -> Vec<String> {
+        self.nodes.values().flat_map(|n| n.shader_problems()).take(100).collect()
+    }
+
     /// Every node reachable from a page through reciprocal parent/child links, each once (cycles
     /// and repeated children are walked once, so this is linear in the node count).
     fn reachable(&self) -> std::collections::BTreeSet<NodeId> {
@@ -1495,6 +1503,8 @@ mod proto_expr_tests;
 mod proto_overlay_anchor_tests;
 #[cfg(test)]
 mod section_tone_tests;
+#[cfg(test)]
+mod shader_code_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]

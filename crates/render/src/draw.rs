@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{BlendMode, Paint, PaintKind};
-use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
+use figcraft_doc::{Document, Effect, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 use figcraft_pathops::PathOpsError;
 use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, PixmapPaint, Transform};
@@ -831,7 +831,7 @@ fn shadows_only(n: &Node) -> bool {
         && !n.isolates_children()
         && n.effects
             .iter()
-            .filter(|e| e.visible)
+            .filter(|e| e.shows())
             .all(|e| matches!(&e.kind, EffectKind::DropShadow(s) if s.blend == BlendMode::Normal || s.color.a <= 0.0))
 }
 
@@ -857,7 +857,7 @@ pub(crate) fn outline_cast(doc: &Document, n: &Node, lod: bool) -> Option<Vec<sh
 fn needs_layer(n: &Node) -> bool {
     n.opacity < 0.999
         || !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
-        || n.effects.iter().any(|e| e.visible)
+        || n.effects.iter().any(Effect::shows)
         || n.isolates_children()
 }
 
@@ -1132,7 +1132,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let layer_fx = n
             .effects
             .iter()
-            .any(|e| e.visible && matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_)));
+            .any(|e| e.shows() && matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_)));
         let content = (casts && layer_fx).then(|| {
             let mut c = layer.clone();
             layer_effects(ctx, &mut c, n, id, lxf);
@@ -1191,7 +1191,7 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
     if n.blend != BlendMode::PassThrough || n.opacity < 0.999 || backdrop {
         return false;
     }
-    if !n.effects.iter().filter(|e| e.visible).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
+    if !n.effects.iter().filter(|e| e.shows()).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
         return false;
     }
     if shadow::inner_from_pixels(doc, n) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
@@ -1302,7 +1302,7 @@ fn fill_vector_regions(ctx: &Ctx, pix: &mut Pixmap, n: &Node, network: &figcraft
 fn snapping_box(n: &Node) -> Option<Rect> {
     let boxed = matches!(n.kind, NodeKind::Rectangle | NodeKind::Frame) && n.corners.uniform() == Some(0.0);
     let filled = n.fills.iter().any(|p| p.visible && p.opacity > 0.0);
-    let bare = !n.has_visible_stroke() && n.children.is_empty() && !n.effects.iter().any(|e| e.visible);
+    let bare = !n.has_visible_stroke() && n.children.is_empty() && !n.effects.iter().any(Effect::shows);
     if !(boxed && filled && bare && n.visible && !n.is_mask && n.opacity > 0.0 && lod::axis_aligned(n.transform)) {
         return None;
     }

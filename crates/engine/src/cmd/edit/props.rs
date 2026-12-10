@@ -210,6 +210,10 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
         warnings.push(format!("{} “{}” ({}): `{key}` {was} → Fixed, because {why}", n.id, n.name, n.kind.type_name()));
     }
     warnings.extend(clipped_variants(doc, &targets));
+    if props.contains_key("effects") {
+        // Shader code that can't be drawn is kept, as `effect.set` keeps it: say why it draws nothing.
+        warnings.extend(targets.iter().filter_map(|i| doc.node(*i)).flat_map(Node::shader_problems));
+    }
     let notice = crate::cmd::props::fixed_notice(&[parents, children].concat());
     if let Some(notice) = notice {
         s.message = Some(notice);
@@ -762,7 +766,16 @@ pub(super) fn effect_add(s: &mut Session, p: &Value) -> Result<Value> {
     for i in req_targets("effect.add", s, p)? {
         s.doc_mut()?.get_mut(i)?.effects.push(e.clone());
     }
-    ok()
+    effect_result(&e)
+}
+
+/// The reply to placing effect `e`: `ok`, with a warning when it is a code shader whose code
+/// can't be drawn (it is kept, and draws nothing), saying what is wrong and where.
+pub(super) fn effect_result(e: &Effect) -> Result<Value> {
+    match e.code_problem() {
+        Some(warning) => Ok(json!({"ok": true, "warnings": [warning]})),
+        None => ok(),
+    }
 }
 
 /// Copy effect `index` (the top one by default) of the first target into the clipboard.
