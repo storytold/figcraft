@@ -112,7 +112,7 @@ pub use mindmap::{
 pub(crate) use reshape::path_handle_at;
 pub use reshape::{bend_of, selected_connector_handles};
 pub(crate) use stack::settle_stacks;
-pub use stack::{STACK_MAX, STACK_STEP, is_stack, select_stacks, stack_of, stack_stickies};
+pub use stack::{STACK_MAX, STACK_STEP, is_stack, select_stacks, stack_drops, stack_of, stack_stickies};
 
 /// Why a board command refuses on a design file.
 pub const NEEDS_BOARD: &str = "this is for boards: make one with File ▸ New board";

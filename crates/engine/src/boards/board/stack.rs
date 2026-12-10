@@ -3,10 +3,12 @@
 //! and moved as one; it fans out into a row or piles up again (`board.stackLayout`), or spreads
 //! into a grid of loose stickies (`board.spreadStack`).
 //!
-//! [`settle_stacks`] keeps stacks in shape in the normalize pass, so a drag, a nudge,
-//! `transform.move`, undo and live-session edits all end the same: a sticky moved by itself whose
-//! middle lands on another sticky or a stack joins it, one moved off its stack leaves it, and a
-//! touched stack lays its stickies out again, counts them and goes when fewer than two are left.
+//! A drag, a nudge and `transform.move` drop what they move ([`stack_drops`]): a sticky whose
+//! middle lands on another sticky or a stack joins it, one moved off its stack leaves it. Other
+//! edits that move stickies (rotating, aligning, resizing, auto layout) stack nothing.
+//! [`settle_stacks`] keeps stacks in shape in the normalize pass, so undo and live-session edits
+//! end the same: a touched stack lays its stickies out again, counts them and goes when fewer
+//! than two are left.
 
 use std::collections::BTreeSet;
 
@@ -77,8 +79,9 @@ fn in_instance(doc: &Document, id: NodeId) -> bool {
 /// Set `id`'s place in its parent to `at`, when it is elsewhere.
 fn put(doc: &mut Document, id: NodeId, at: (f64, f64)) {
     let to = Affine::translate(at);
-    if let Some(n) = doc.node_mut(id)
-        && n.transform != to
+    // Read first: `node_mut` marks the layer changed even when nothing is written.
+    if doc.node(id).is_some_and(|n| n.transform != to)
+        && let Some(n) = doc.node_mut(id)
     {
         n.transform = to;
     }
@@ -86,8 +89,8 @@ fn put(doc: &mut Document, id: NodeId, at: (f64, f64)) {
 
 /// Set `id`'s size to `size`, when it is another.
 fn resize(doc: &mut Document, id: NodeId, (w, h): (f64, f64)) {
-    if let Some(n) = doc.node_mut(id)
-        && (n.width != w || n.height != h)
+    if doc.node(id).is_some_and(|n| n.width != w || n.height != h)
+        && let Some(n) = doc.node_mut(id)
     {
         (n.width, n.height) = (w, h);
     }
@@ -124,6 +127,12 @@ fn make_badge(doc: &mut Document, stack: NodeId) -> Result<NodeId> {
         n.clip = false;
         n.board = Some(BoardItem::StackCount);
     })?;
+    make_count(doc, badge)?;
+    Ok(badge)
+}
+
+/// The number in badge `badge` (made again when it was deleted).
+fn make_count(doc: &mut Document, badge: NodeId) -> Result<NodeId> {
     let mut td = TextData { auto_resize: TextAutoResize::WidthAndHeight, align_h: TextAlignH::Center, ..TextData::default() };
     td.style.font_size = BADGE_TEXT;
     // Hugging its number, as an auto-width text is (a drop makes the badge after that is settled).
@@ -131,8 +140,7 @@ fn make_badge(doc: &mut Document, stack: NodeId) -> Result<NodeId> {
         n.fills = vec![Paint::solid(Color::WHITE)];
         (n.child_layout.sizing_h, n.child_layout.sizing_v) = (Sizing::Hug, Sizing::Hug);
         n.board = Some(BoardItem::StackCount);
-    })?;
-    Ok(badge)
+    })
 }
 
 /// Where stack `stack`'s badge says `count`: over the stack's top right corner, `size` being the
@@ -146,11 +154,16 @@ fn set_badge(doc: &mut Document, stack: NodeId, count: usize, size: (f64, f64)) 
     if doc.node(stack).and_then(|n| n.children.last()) != Some(&badge) {
         doc.place(badge, stack, usize::MAX)?;
     }
-    let Some(text) = badge_text(doc, badge) else { return Ok(()) };
+    let text = match badge_text(doc, badge) {
+        Some(t) => t,
+        None => make_count(doc, badge)?,
+    };
     let count = count.to_string();
-    if let Some(n) = doc.node_mut(text)
+    // Read first: a write marks the layer changed even when it changes nothing.
+    let stale = doc.node(text).is_some_and(|n| matches!(&n.kind, NodeKind::Text(td) if td.characters != count));
+    if stale
+        && let Some(n) = doc.node_mut(text)
         && let NodeKind::Text(td) = &mut n.kind
-        && td.characters != count
     {
         td.characters = count;
     }
@@ -161,8 +174,8 @@ fn set_badge(doc: &mut Document, stack: NodeId, count: usize, size: (f64, f64)) 
     put(doc, text, ((w - tw) / 2.0, BADGE_PAD.1));
     resize(doc, badge, (w, h));
     put(doc, badge, (size.0 - w / 2.0, -h / 2.0));
-    if let Some(n) = doc.node_mut(badge)
-        && n.corners.radii != [h / 2.0; 4]
+    if doc.node(badge).is_some_and(|n| n.corners.radii != [h / 2.0; 4])
+        && let Some(n) = doc.node_mut(badge)
     {
         n.corners.radii = [h / 2.0; 4];
     }
@@ -267,21 +280,6 @@ pub fn is_stack(doc: &Document, id: NodeId) -> bool {
     layout_of(doc, id).is_some()
 }
 
-/// Stickies that moved by themselves since `before`: in the same parent, or still in the stack
-/// they were in (one a command took out of a stack, or put in, was not dropped).
-fn moved_stickies(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> Vec<NodeId> {
-    touched
-        .iter()
-        .copied()
-        .filter(|id| is_sticky(doc, *id) && !in_instance(doc, *id))
-        .filter(|id| {
-            let (Some(b), Some(n)) = (before.node(*id), doc.node(*id)) else { return false };
-            let left_stack = b.parent.is_some_and(|p| layout_of(before, p).is_some()) && b.parent != n.parent;
-            b.transform != n.transform && !left_stack
-        })
-        .collect()
-}
-
 /// Stacks with something in them touched (edited, added or removed).
 fn touched_stacks(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
     let mut out = BTreeSet::new();
@@ -329,23 +327,34 @@ fn drop_sticky(doc: &mut Document, s: NodeId, moved: &[NodeId]) -> Vec<NodeId> {
     stale
 }
 
-/// After layout: stickies dropped on stickies or stacks stack up, stickies moved off their stack
-/// leave it, and touched stacks lay themselves out again (a stack in place is not written to, so
-/// the pass is idempotent).
+/// After layout: touched stacks lay themselves out again (a stack in place is not written to, so
+/// the pass is idempotent). Drops are not decided here: a rotation, alignment, resize or auto
+/// layout moves stickies too, and stacks nothing ([`stack_drops`] does, for the moves that drop).
 pub(crate) fn settle_stacks(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) {
     if !is_board(doc) || touched.is_empty() {
         return;
     }
-    let moved = moved_stickies(doc, before, touched);
-    let mut stale = touched_stacks(doc, before, touched);
-    for &s in &moved {
-        if doc.contains(s) {
-            stale.extend(drop_sticky(doc, s, &moved));
-        }
-    }
-    for k in stale {
+    for k in touched_stacks(doc, before, touched) {
         let _ = lay_out(doc, k);
     }
+}
+
+/// Layers `moved` were let go after a drag, a nudge or `transform.move`: each sticky among them
+/// stays in its stack while its middle is on it, else leaves it, and joins the sticky or stack it
+/// lands on. Whether a stack was laid out.
+pub fn stack_drops(doc: &mut Document, moved: &[NodeId]) -> bool {
+    if !is_board(doc) {
+        return false;
+    }
+    let stickies: Vec<NodeId> = moved.iter().copied().filter(|s| is_sticky(doc, *s) && !in_instance(doc, *s)).collect();
+    let mut changed = false;
+    for s in stickies {
+        for k in drop_sticky(doc, s, moved) {
+            changed = true;
+            let _ = lay_out(doc, k);
+        }
+    }
+    changed
 }
 
 /// The stack a command acts on: `id`, else the selection's first layer; a sticky in a stack stands

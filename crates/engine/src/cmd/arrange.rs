@@ -104,9 +104,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let (dx, dy) = (num_or(p, "dx", 0.0), num_or(p, "dy", 0.0));
             let ids = req_targets("transform.move", s, p)?;
             let doc = s.doc_mut()?;
-            for i in roots(doc, &ids) {
+            let ids = roots(doc, &ids);
+            for &i in &ids {
                 move_world(doc, i, dx, dy)?;
             }
+            crate::board::stack_drops(doc, &ids);
             ok()
         }),
         spec!("transform.moveTo", "Move to", "{ids?, x, y} (page coordinates of the selection's top-left)", true, |s, p| {

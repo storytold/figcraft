@@ -455,6 +455,8 @@ impl Session {
                         }
                     }
                     drop_target = (flow && !ev.space && target != page).then_some(target);
+                    // Stickies let go here stack (or leave their stack), as the drop will have it.
+                    shifted &= !crate::board::stack_drops(doc, &moving);
                     Ok(())
                 })?;
                 if let Some(it) = self.ds_mut()?.interaction.as_mut() {

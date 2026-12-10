@@ -452,3 +452,44 @@ fn a_text_put_in_a_badge_keeps_its_words_and_place() {
     assert!(!s.doc().unwrap().contains(k));
     assert_eq!((node(&s, found).parent, bx(&s, found), characters(&s, found)), (Some(page), at, "Also mine".to_string()));
 }
+
+#[test]
+fn only_a_drop_stacks_not_a_rotation_or_an_alignment() {
+    let mut s = board();
+    let (a, b) = (sticky(&mut s, 0.0, 0.0), sticky(&mut s, 120.0, 0.0));
+    // Turned half way round a point between them, b's middle lands on a.
+    s.execute("transform.rotate", &json!({"ids": [b], "degrees": 180, "cx": 160, "cy": 100})).unwrap();
+    assert!(bx(&s, a).contains(bx(&s, b).center()), "b's middle is on a");
+    assert!(stacks(&s).is_empty(), "a rotation stacks nothing");
+    // Aligned, c's middle lands on a too.
+    let c = sticky(&mut s, 150.0, 30.0);
+    s.execute("align.left", &json!({"ids": [a, c]})).unwrap();
+    assert!(bx(&s, a).contains(bx(&s, c).center()), "c's middle is on a");
+    assert!(stacks(&s).is_empty(), "an alignment stacks nothing");
+}
+
+#[test]
+fn a_deleted_count_comes_back() {
+    let mut s = board();
+    let ids = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    let badge = *node(&s, k).children.last().unwrap();
+    let number = node(&s, badge).children[0];
+    s.execute("edit.delete", &json!({"ids": [number]})).unwrap();
+    assert_eq!(count_shown(&s, k), "3", "the badge counts again");
+    second_pass_is_a_no_op(&s);
+}
+
+#[test]
+fn moving_a_stack_leaves_its_stickies_and_badge_untouched() {
+    let mut s = board();
+    let ids = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    let before = s.doc().unwrap().clone();
+    s.execute("transform.move", &json!({"ids": [k], "dx": 50, "dy": 20})).unwrap();
+    let doc = s.doc().unwrap();
+    let inside: Vec<NodeId> = doc.subtree(k).into_iter().filter(|i| *i != k).collect();
+    for i in inside {
+        assert!(std::sync::Arc::ptr_eq(before.node_arc(i).unwrap(), doc.node_arc(i).unwrap()), "{i:?} was written to");
+    }
+}
