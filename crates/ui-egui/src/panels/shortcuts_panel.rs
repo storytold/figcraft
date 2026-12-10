@@ -223,6 +223,7 @@ fn row(ui: &mut Ui, t: &Tokens, row: &Row, width: f32, rebind: Option<&Rebind>) 
         // Tab still moves on.
         let keys = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, tab: false };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, keys));
+        crate::framework::host_recorder(ui.ctx(), resp.id);
     }
     resp.clicked()
 }

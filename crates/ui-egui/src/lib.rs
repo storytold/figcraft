@@ -57,6 +57,8 @@ mod agents_preferences_tests;
 #[cfg(test)]
 mod align_grid_double_click_tests;
 #[cfg(test)]
+mod alt_digit_claims_tests;
+#[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
 mod board_fit_tests;

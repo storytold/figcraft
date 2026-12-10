@@ -33,6 +33,7 @@ fn record_history(u: &mut Ui) {
 
 #[test]
 fn the_panel_records_a_new_shortcut_asks_before_taking_one_and_resets() {
+    let _keys = crate::shortcuts_tests::user_keys();
     let mut u = Ui::new(Session::new());
     u.app.ui.shortcuts_panel = true;
     // A command without a key shows in a search.
