@@ -107,6 +107,14 @@ fn topo_order(doc: &Document) -> Vec<NodeId> {
 /// Returns `Error::TooLarge` if the payload would exceed the client decoder's materialized-memory
 /// budget, allowing callers such as `Server::join_as` to fall back to `CatchUp::Snapshot`.
 pub fn encode_delta_snapshot(replica: &Replica) -> Result<Vec<u8>, Error> {
+    encode_delta_snapshot_with_budget(replica, DEFAULT_MAX_MATERIALIZED_BYTES)
+}
+
+/// [`encode_delta_snapshot`] for a decoder with `max_materialized_bytes` to spend
+/// ([`decode_delta_snapshot_with_budget`](super::decode_delta_snapshot_with_budget)): less than
+/// the default when the client holds more than this payload against the same ceiling (the images
+/// a lean welcome left out of it).
+pub fn encode_delta_snapshot_with_budget(replica: &Replica, max_materialized_bytes: usize) -> Result<Vec<u8>, Error> {
     let doc = replica.document();
     let order = topo_order(doc);
     let mut interner = VectorInterner::default();
@@ -125,7 +133,7 @@ pub fn encode_delta_snapshot(replica: &Replica) -> Result<Vec<u8>, Error> {
     let est_materialized = estimate_decode_charge(&meta, &interner.table, &records);
     let wire = DeltaWireRef { meta: &meta, vectors: &interner.table, records: &records };
     let (out, written) = compress_wire(&wire)?;
-    let budget = materialized_budget(written, DEFAULT_MAX_MATERIALIZED_BYTES);
+    let budget = materialized_budget(written, max_materialized_bytes);
     if est_materialized > budget {
         return Err(Error::TooLarge(budget));
     }

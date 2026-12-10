@@ -11,7 +11,9 @@ use figcraft_doc::{
 };
 use figcraft_geom::Affine;
 
-use crate::delta_snapshot::{DELTA_MAGIC, DELTA_VERSION, decode_delta_snapshot, decode_delta_snapshot_with_budget, encode_delta_snapshot};
+use crate::delta_snapshot::{
+    DELTA_MAGIC, DELTA_VERSION, decode_delta_snapshot, decode_delta_snapshot_with_budget, encode_delta_snapshot, encode_delta_snapshot_with_budget,
+};
 use crate::message::{self, CatchUp, ClientMsg, ServerMsg};
 use crate::{Client, Error, Limits, Outgoing, Replica, Server};
 
@@ -427,4 +429,61 @@ fn server_falls_back_to_legacy_snapshot_when_delta_exceeds_decode_budget() {
         })
         .unwrap();
     assert!(matches!(welcome, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(_), .. }));
+}
+
+#[test]
+fn a_mirror_of_a_mirror_decodes_within_the_budget_it_was_encoded_for() {
+    use figcraft_doc::proto::Interaction;
+    use figcraft_doc::{DevResource, ExportSetting, Guide, LayoutGrid, Measurement};
+    // A mirror whose own lists (guides and the like) its source doesn't have, and mirrors of it:
+    // each of those is charged, while decoding, against the size of the first one as built.
+    let mut doc = Document::new("NestedMirrors");
+    let page = doc.first_page().unwrap();
+    let src = doc.create(page, NodeKind::Rectangle, "Src", 0.0, 0.0, 100.0, 50.0).unwrap();
+    let mut first = doc.node(src).unwrap().clone();
+    first.id = doc.alloc_id();
+    first.parent = None;
+    first.source = Some(src);
+    first.guides = vec![Guide { vertical: true, offset: 8.0 }; 64];
+    first.grids = vec![LayoutGrid::default(); 8];
+    first.exports = vec![ExportSetting::default(); 8];
+    first.interactions = vec![
+        Interaction {
+            trigger: Default::default(),
+            actions: Vec::new(),
+            transition: Default::default(),
+            duration_ms: 0,
+            easing: Default::default(),
+            delay_ms: 0
+        };
+        8
+    ];
+    first.dev_resources = vec![DevResource::default(); 8];
+    first.measurements = vec![Measurement { to: None, side: None }; 8];
+    let first_id = first.id;
+    let snap = first.clone();
+    doc.insert(first, page, None).unwrap();
+    for _ in 0..8 {
+        let mut m = snap.clone();
+        m.id = doc.alloc_id();
+        m.parent = None;
+        m.source = Some(first_id);
+        doc.insert(m, page, None).unwrap();
+    }
+    doc.take_dirty();
+    let replica = Replica::new(doc);
+
+    // The smallest budget the encoder takes this document within (under 16 MiB, the least either
+    // side allows any payload, the budget given is the one that binds).
+    let fits = |budget: usize| encode_delta_snapshot_with_budget(&replica, budget).is_ok();
+    let (mut lo, mut hi) = (0usize, 16usize << 20);
+    assert!(fits(hi));
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid }
+    }
+    let bytes = encode_delta_snapshot_with_budget(&replica, hi).unwrap();
+    let decoded = decode_delta_snapshot_with_budget(&bytes, 16 << 20, Limits::default().max_nodes, hi);
+    assert!(decoded.is_ok(), "the decoder charges no more than the encoder counted: {:?}", decoded.err());
+    assert_docs_json_eq(replica.document(), decoded.unwrap().document(), "exact structural equality");
 }

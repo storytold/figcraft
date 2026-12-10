@@ -359,7 +359,8 @@ fn the_window_comments_on_its_own_file_apart_from_the_editor() {
     assert!(second.painted("Comments").is_some(), "the window's bar has the comment mode");
     second.key(&mut u, Key::C);
     assert_eq!(window(&u)["comments"], json!(true), "C turns it on in the window");
-    second.click(&mut u, SIZE.center());
+    // The presented frame sits in the middle of the room the comments sidebar leaves.
+    second.click(&mut u, pos2((SIZE.width() - crate::present::COMMENTS_W) / 2.0, SIZE.center().y));
     let draft = |u: &Ui| u.app.ui.present_window.as_ref().unwrap().comments.draft.is_some();
     assert!(draft(&u), "a click on the presented frame starts a comment in the window");
     assert!(u.app.ui.comments.draft.is_none(), "and not in the editor");

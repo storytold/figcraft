@@ -2,6 +2,7 @@
 //! (a version byte, then postcard) and a JSON form for debugging and agents.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use figcraft_doc::NodeId;
 use serde::de::DeserializeOwned;
@@ -75,6 +76,11 @@ pub const LINK_EXPIRY: &str = "link-expiry";
 /// say so (older ones get entries without hosts, and refuse such plugins when installing).
 pub const PLUGIN_HOSTS: &str = "plugin-hosts";
 
+/// The word a client puts in its [`Hello::client_version`] (with [`SIGNALS`]) when it reads
+/// [`Signal::HIGH_FIVE`]: a server that takes them says so with [`Signal::ready_for`] after its
+/// `ready`, and passes high-fives on only to clients that announced this word.
+pub const HIGH_FIVES: &str = "high-fives";
+
 /// What a client answers itself, without sending it, to a [`PluginReq::PublishWithHosts`] when the
 /// server opened its directory with [`PluginReply::Ready`]: an older server, which couldn't show the
 /// hosts the plugin reads from the web.
@@ -90,6 +96,15 @@ pub const PLUGIN_TEAM_LIBRARIES: &str = "plugin-team-libraries";
 /// when the server didn't open its directory with [`PluginReply::ReadyWithTeamLibraries`]: an older
 /// server, which couldn't show the team libraries the plugin enables.
 pub const NO_PLUGIN_TEAM_LIBRARIES: &str = "this server's plugin directory can't show the team libraries a plugin enables";
+/// The word a client puts in its [`Hello::client_version`] when it keeps the images it has seen
+/// (by their content hash) and reads [`CatchUp::Lean`] and [`ServerMsg::Images`]: a server leaves
+/// the bytes of content-addressed images out of such a client's welcome, and the client takes them
+/// from its cache or asks for them with [`ClientMsg::Images`]. Not in [`client_version`]: only a
+/// connection that has such a cache announces it ([`with_image_cache`]).
+pub const IMAGE_CACHE: &str = "image-cache";
+
+/// The most image keys one [`ClientMsg::Images`] asks for: a server answers the first this many.
+pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
 
 /// The word a client puts in its [`OpenPlugins::client_version`] (beside [`PLUGIN_TEAM_LIBRARIES`])
 /// when it reads plugin ratings: a server that keeps them opens its directory with
@@ -105,9 +120,19 @@ pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+/// `client_version` announcing [`IMAGE_CACHE`] too.
+pub fn with_image_cache(client_version: &str) -> String {
+    if reads_image_cache(client_version) { client_version.to_string() } else { format!("{client_version} {IMAGE_CACHE}") }
+}
+
+/// A [`Hello::client_version`] that announces [`IMAGE_CACHE`].
+pub fn reads_image_cache(client_version: &str) -> bool {
+    announces(client_version, IMAGE_CACHE)
 }
 
 /// Whether `client_version` announces `word`.
@@ -118,6 +143,11 @@ fn announces(client_version: &str, word: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`SIGNALS`].
 pub fn reads_signals(client_version: &str) -> bool {
     announces(client_version, SIGNALS)
+}
+
+/// A [`Hello::client_version`] that announces [`SIGNALS`] and [`HIGH_FIVES`].
+pub fn reads_high_fives(client_version: &str) -> bool {
+    reads_signals(client_version) && announces(client_version, HIGH_FIVES)
 }
 
 /// A [`Hello::client_version`] that announces [`HOSTING`].
@@ -373,11 +403,13 @@ pub struct EditingText {
 /// ignored: a server drops them, a client skips them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signal {
-    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], [`Signal::EMOTE`], (client to server)
-    /// [`Signal::NAME`] or (server to client) [`Signal::READY`].
+    /// [`Signal::CHAT`], [`Signal::SPOTLIGHT`], [`Signal::EMOTE`], [`Signal::HIGH_FIVE`], (client
+    /// to server) [`Signal::NAME`] or (server to client) [`Signal::READY`].
     pub kind: String,
     /// Chat: the message (empty: closed). Spotlight: `"on"`, or empty when it stopped. Name: the
-    /// new name. Emote: `"<kind> <page> <x> <y>"` (see [`Signal::emote`]).
+    /// new name. Emote: `"<kind> <page> <x> <y>"` (see [`Signal::emote`]). High-five: the client
+    /// id of the person the hand is raised to, from the server followed by ` clap` when it met
+    /// theirs in time (see [`Signal::high_five`], [`Signal::high_five_clap`]).
     pub text: String,
 }
 
@@ -393,6 +425,17 @@ impl Signal {
     pub const NAME: &str = "name";
     /// A short-lived reaction burst on a board, at a point of a page: passed on, never kept.
     pub const EMOTE: &str = "emote";
+    /// A hand raised to another person's cursor; theirs raised back in time makes a high-five.
+    /// Passed on, never kept.
+    pub const HIGH_FIVE: &str = "highFive";
+    /// The shortest time between two high-fives from one person (milliseconds): the server drops
+    /// the ones that come sooner (on its clock), and a client doesn't send its own sooner. A client
+    /// takes the server's spacing of others' high-fives as it is: they may arrive together.
+    pub const HIGH_FIVE_GAP_MS: u64 = 1000;
+    /// How long a raised hand waits for one raised back (milliseconds), on the server's clock: the
+    /// server alone decides whether two hands met in time ([`Signal::high_five_clap`]), so a client
+    /// that gets them late, or together, shows what everyone else does.
+    pub const HIGH_FIVE_WAIT_MS: u64 = 4000;
     /// Longest emote kind (ASCII letters; the client knows which kinds it draws).
     pub const MAX_EMOTE_KIND: usize = 16;
     /// Longest name shown to others (characters).
@@ -412,6 +455,13 @@ impl Signal {
 
     pub fn ready() -> Signal {
         Signal { kind: Signal::READY.into(), text: String::new() }
+    }
+
+    /// From the server, about the client itself, after its [`ready`](Self::ready): it takes and
+    /// passes on signals of `kind` too (only [`Signal::HIGH_FIVE`] so far). Clients from before it
+    /// drop a `ready` with a text, so they never take it for the plain one.
+    pub fn ready_for(kind: &str) -> Signal {
+        Signal { kind: Signal::READY.into(), text: kind.into() }
     }
 
     pub fn name(name: &str) -> Signal {
@@ -437,6 +487,40 @@ impl Signal {
         parts.next().is_none().then_some((kind, page, x, y))
     }
 
+    /// A hand raised to client `peer` (what a client sends, and what the server passes on while
+    /// the hand waits for one raised back).
+    pub fn high_five(peer: u32) -> Signal {
+        Signal { kind: Signal::HIGH_FIVE.into(), text: peer.to_string() }
+    }
+
+    /// From the server: a hand raised to client `peer` that met the hand `peer` had raised to its
+    /// sender within [`HIGH_FIVE_WAIT_MS`](Self::HIGH_FIVE_WAIT_MS) on the server's clock: the
+    /// high-five. Clients play it as the server says, whenever it arrives.
+    pub fn high_five_clap(peer: u32) -> Signal {
+        Signal { kind: Signal::HIGH_FIVE.into(), text: format!("{peer} {}", Signal::CLAP) }
+    }
+
+    /// What marks a high-five the server found met in time.
+    const CLAP: &str = "clap";
+
+    /// The client a high-five is raised to, and whether the server found it met (`"<id>"` or
+    /// `"<id> clap"`); `None` for anything else, or a text that isn't a client id (decimal digits
+    /// only), with nothing else than `clap` after it.
+    pub fn high_five_of(&self) -> Option<(u32, bool)> {
+        if self.kind != Signal::HIGH_FIVE {
+            return None;
+        }
+        let (id, clap) = match self.text.split_once(' ') {
+            Some((id, Signal::CLAP)) => (id, true),
+            Some(_) => return None,
+            None => (self.text.as_str(), false),
+        };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((id.parse().ok()?, clap))
+    }
+
     /// A spotlight that is on.
     pub fn on(&self) -> bool {
         self.text == "on"
@@ -447,7 +531,7 @@ impl Signal {
     /// it is cut to [`MAX_CHAT`](Self::MAX_CHAT) characters (an all-blank one is empty: closed); a
     /// name is trimmed, loses its control characters and is cut to [`MAX_NAME`](Self::MAX_NAME);
     /// an emote is written again from what [`emote_of`](Self::emote_of) reads (`None` if it reads
-    /// nothing).
+    /// nothing), and a high-five from what [`high_five_of`](Self::high_five_of) reads.
     pub fn clean(self) -> Option<Signal> {
         if self.kind.len() + self.text.len() > Signal::MAX_BYTES {
             return None;
@@ -458,8 +542,9 @@ impl Signal {
                 Some(Signal::chat(if text.trim().is_empty() { "" } else { &text }))
             }
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
-            Signal::READY if self.text.is_empty() => Some(self),
+            Signal::READY if self.text.is_empty() || self.text == Signal::HIGH_FIVE => Some(self),
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
+            Signal::HIGH_FIVE => self.high_five_of().map(|(peer, clap)| if clap { Signal::high_five_clap(peer) } else { Signal::high_five(peer) }),
             Signal::NAME => {
                 let name: String = self.text.trim().chars().filter(|c| !c.is_control()).take(Signal::MAX_NAME).collect();
                 let name = name.trim_end();
@@ -519,6 +604,91 @@ pub enum CatchUp {
     /// ([`crate::delta_snapshot`]), for a client whose hello announced [`DELTA_SNAPSHOT`].
     /// Appended last so earlier postcard discriminants remain unchanged.
     DeltaSnapshot(Vec<u8>),
+    /// For a client whose hello announced [`IMAGE_CACHE`]: the document as `base` (a
+    /// [`Snapshot`](CatchUp::Snapshot), [`Packed`](CatchUp::Packed) or
+    /// [`DeltaSnapshot`](CatchUp::DeltaSnapshot)) without the content-addressed images listed in
+    /// `images`. The client's transport fills in their bytes ([`ImageRef::bytes`]) from its cache
+    /// or with [`ClientMsg::Images`] before the sync client opens the document. Appended last.
+    Lean {
+        #[serde(deserialize_with = "whole_document")]
+        base: Box<CatchUp>,
+        images: Vec<ImageRef>,
+    },
+}
+
+/// A [`CatchUp::Lean`]'s `base` as it is read: the same variants in the same order (so the same
+/// bytes), but a lean one inside is refused before anything in it is read, so a server can't nest
+/// them until reading overflows the stack.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum WholeDocument {
+    Snapshot(Vec<Change>),
+    Delta(Vec<Accepted>),
+    Packed(Vec<u8>),
+    DeltaSnapshot(Vec<u8>),
+    Lean(NotInLean),
+}
+
+/// What a [`CatchUp::Lean`] inside a lean one would be read as: never anything.
+enum NotInLean {}
+
+impl<'de> Deserialize<'de> for NotInLean {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom("a lean welcome inside a lean welcome"))
+    }
+}
+
+fn whole_document<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<CatchUp>, D::Error> {
+    Ok(Box::new(match WholeDocument::deserialize(d)? {
+        WholeDocument::Snapshot(c) => CatchUp::Snapshot(c),
+        WholeDocument::Delta(a) => CatchUp::Delta(a),
+        WholeDocument::Packed(p) => CatchUp::Packed(p),
+        WholeDocument::DeltaSnapshot(d) => CatchUp::DeltaSnapshot(d),
+        WholeDocument::Lean(never) => match never {},
+    }))
+}
+
+/// An image a [`CatchUp::Lean`] left out of the document: its key (the lowercase sha256 of its
+/// bytes), its size and how many bytes it has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub len: u64,
+    /// The bytes, filled in on the client by its transport (from its cache, or the server's
+    /// [`ServerMsg::Images`]) once they hash to `key`. Never on the wire: what a server sends
+    /// can't fill it in.
+    #[serde(skip)]
+    pub bytes: Option<Arc<Vec<u8>>>,
+}
+
+/// What the images a [`CatchUp::Lean`] left out take in the document once they are filled in
+/// again, counted as a delta snapshot's reader counts the images it carries: their keys and their
+/// bytes, by the lengths the welcome gives. The document and its images share the limits a whole
+/// welcome has, so this is room the lean welcome's own document doesn't have.
+pub fn left_out_bytes(images: &[ImageRef]) -> usize {
+    images.iter().fold(0usize, |sum, img| sum.saturating_add(img.key.len()).saturating_add(usize::try_from(img.len).unwrap_or(usize::MAX)))
+}
+
+/// An image's bytes, sent on request ([`ServerMsg::Images`]).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageBytes {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ImageBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageBytes")
+            .field("key", &self.key)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 /// Opens a connection that manages a server's files (instead of [`Hello`]): the server's admin
@@ -1691,6 +1861,12 @@ pub enum ClientMsg {
     /// Shared branch version history changes (only to a server that sent
     /// [`BranchVersionEvent::Ready`]).
     BranchVersion(Box<BranchVersionReq>),
+    /// Ask for the bytes of images of the file (only to a server that sent a
+    /// [`CatchUp::Lean`]): at most [`MAX_IMAGES_PER_REQUEST`] keys, answered with
+    /// [`ServerMsg::Images`].
+    Images {
+        keys: Vec<String>,
+    },
 }
 
 /// Server → client.
@@ -1776,6 +1952,14 @@ pub enum ServerMsg {
     },
     /// A shared branch history update, sent to clients announcing [`BRANCH_VERSIONS`].
     BranchVersion(Box<BranchVersionEvent>),
+    /// The answer to [`ClientMsg::Images`], in one or more messages: images of the file, and the
+    /// keys asked for that it doesn't hold (removed since the welcome: a later batch says so).
+    /// `done` is set on the last message of an answer.
+    Images {
+        images: Vec<ImageBytes>,
+        missing: Vec<String>,
+        done: bool,
+    },
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock
@@ -1880,13 +2064,23 @@ fn from_postcard<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
 /// its fastest level: the hub packs on its own thread, and a document's changes still shrink
 /// about eightfold.
 pub fn pack(msg: &mut ServerMsg) -> Result<(), Error> {
-    if let ServerMsg::Welcome { catch_up, .. } = msg
-        && let CatchUp::Snapshot(changes) = catch_up
-    {
-        let raw = postcard::to_allocvec(changes).map_err(|e| Error::Encode(e.to_string()))?;
-        let mut z = flate2::write::DeflateEncoder::new(Vec::with_capacity(raw.len() / 4), flate2::Compression::fast());
-        z.write_all(&raw).map_err(|e| Error::Encode(e.to_string()))?;
-        *catch_up = CatchUp::Packed(z.finish().map_err(|e| Error::Encode(e.to_string()))?);
+    if let ServerMsg::Welcome { catch_up, .. } = msg {
+        pack_catch_up(catch_up)?;
+    }
+    Ok(())
+}
+
+/// [`pack`] a catch-up: a snapshot, also the one a [`CatchUp::Lean`] carries.
+fn pack_catch_up(catch_up: &mut CatchUp) -> Result<(), Error> {
+    match catch_up {
+        CatchUp::Snapshot(changes) => {
+            let raw = postcard::to_allocvec(changes).map_err(|e| Error::Encode(e.to_string()))?;
+            let mut z = flate2::write::DeflateEncoder::new(Vec::with_capacity(raw.len() / 4), flate2::Compression::fast());
+            z.write_all(&raw).map_err(|e| Error::Encode(e.to_string()))?;
+            *catch_up = CatchUp::Packed(z.finish().map_err(|e| Error::Encode(e.to_string()))?);
+        }
+        CatchUp::Lean { base, .. } => pack_catch_up(base)?,
+        CatchUp::Delta(_) | CatchUp::Packed(_) | CatchUp::DeltaSnapshot(_) => {}
     }
     Ok(())
 }
@@ -1896,25 +2090,36 @@ pub fn pack(msg: &mut ServerMsg) -> Result<(), Error> {
 /// Anything else is left as it is.
 pub fn unpack(msg: &mut ServerMsg, max_bytes: usize) -> Result<(), Error> {
     if let ServerMsg::Welcome { catch_up, .. } = msg {
-        match catch_up {
-            CatchUp::Packed(packed) => {
-                let _reading = crate::heap::reading();
-                let mut raw = Vec::new();
-                let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
-                flate2::read::DeflateDecoder::new(packed.as_slice())
-                    .take(limit)
-                    .read_to_end(&mut raw)
-                    .map_err(|e| Error::Decode(format!("packed document: {e}")))?;
-                if raw.len() > max_bytes {
-                    return Err(Error::TooLarge(max_bytes));
-                }
-                *catch_up = CatchUp::Snapshot(from_postcard(&raw)?);
+        unpack_catch_up(catch_up, max_bytes, true)?;
+    }
+    Ok(())
+}
+
+/// [`unpack`] a catch-up; a [`CatchUp::Lean`]'s own (`outer`: it may hold one, and only one).
+fn unpack_catch_up(catch_up: &mut CatchUp, max_bytes: usize, outer: bool) -> Result<(), Error> {
+    match catch_up {
+        CatchUp::Packed(packed) => {
+            let _reading = crate::heap::reading();
+            let mut raw = Vec::new();
+            let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+            flate2::read::DeflateDecoder::new(packed.as_slice())
+                .take(limit)
+                .read_to_end(&mut raw)
+                .map_err(|e| Error::Decode(format!("packed document: {e}")))?;
+            if raw.len() > max_bytes {
+                return Err(Error::TooLarge(max_bytes));
             }
-            CatchUp::DeltaSnapshot(bytes) => {
-                crate::delta_snapshot::check_header_limit(bytes, max_bytes)?;
-            }
-            CatchUp::Snapshot(_) | CatchUp::Delta(_) => {}
+            *catch_up = CatchUp::Snapshot(from_postcard(&raw)?);
         }
+        CatchUp::DeltaSnapshot(bytes) => {
+            crate::delta_snapshot::check_header_limit(bytes, max_bytes)?;
+        }
+        // A lean welcome carries a whole document, not batches or another lean one.
+        CatchUp::Lean { base, .. } if outer && !matches!(**base, CatchUp::Delta(_) | CatchUp::Lean { .. }) => {
+            unpack_catch_up(base, max_bytes, false)?;
+        }
+        CatchUp::Lean { .. } => return Err(Error::Decode("a lean welcome must carry a whole document".into())),
+        CatchUp::Snapshot(_) | CatchUp::Delta(_) => {}
     }
     Ok(())
 }
