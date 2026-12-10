@@ -52,11 +52,9 @@ impl Session {
         let page = self.page()?;
         // Edit ▸ Set default properties: what new shapes take (not frames, sections, slices, lines
         // or arrows, which keep their own look).
-        let defaults = if matches!(tool, ToolId::Rectangle | ToolId::Ellipse | ToolId::Polygon | ToolId::Star) {
-            self.default_props.shape.clone()
-        } else {
-            None
-        };
+        let shape = matches!(tool, ToolId::Rectangle | ToolId::Ellipse | ToolId::Polygon | ToolId::Star);
+        let defaults = if shape { self.default_props.shape.clone() } else { None };
+        let selection_color = shape && self.prefs.shape_color_from_selection;
         self.preview(|doc, sel| {
             let (mut a, b) = (start, p);
             if pixel {
@@ -115,6 +113,13 @@ impl Session {
                 if let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", doc, nid, d) {
                     log::warn!("default properties not applied to a new shape: {e}");
                 }
+            }
+            // `sel` is still the selection from before the shape: its colour wins over the defaults.
+            if selection_color
+                && let Some(paint) = selected_color(doc, sel)
+                && let Some(n) = doc.node_mut(nid)
+            {
+                n.fills = vec![paint];
             }
             *sel = vec![nid];
             created = Some(nid);
@@ -307,4 +312,11 @@ impl Session {
         pencil_add(&mut points, &mut pressure, ev);
         self.pencil_finish(&points, &pressure, ev.zoom)
     }
+}
+
+/// The colour a new shape takes with Preferences ▸ New shapes use the selected layer's colour: the
+/// top visible solid fill of the first selected layer that has one. Gradients and images aren't a
+/// colour: without a solid fill the shape keeps its default.
+fn selected_color(doc: &figcraft_doc::Document, sel: &[NodeId]) -> Option<figcraft_color::Paint> {
+    sel.iter().filter_map(|id| doc.node(*id)).find_map(|n| n.fills.iter().rev().find(|p| p.visible && p.solid_color().is_some())).cloned()
 }
