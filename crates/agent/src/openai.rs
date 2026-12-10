@@ -67,7 +67,7 @@ fn wire_messages(system: &str, messages: &[Message]) -> Vec<Value> {
                 let mut tool_images = Vec::new();
                 for b in &m.blocks {
                     match b {
-                        Block::Text(t) => content.push(json!({"type": "text", "text": t})),
+                        Block::Text(t) | Block::Context(t) => content.push(json!({"type": "text", "text": t})),
                         Block::Image(i) => content.push(json!({"type": "image_url", "image_url": {"url": data_url(i)}})),
                         Block::ToolResult { id, text, images, .. } => {
                             out.push(json!({"role": "tool", "tool_call_id": id, "content": text}));

@@ -197,16 +197,15 @@ impl Agent {
         out: &dyn Fn(ChatEvent),
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
-        let mut prompt = String::new();
-        if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
-            prompt.push_str(&c);
-            prompt.push_str("\n\n");
-        }
-        prompt.push_str(text);
+        let context = context.filter(|c| !c.trim().is_empty());
         if self.provider.kind.is_cli() {
+            let prompt = context.map_or_else(|| text.to_string(), |c| format!("{c}\n\n{text}"));
             return self.run_cli_turn(&prompt, &images, out, cancel);
         }
-        let mut message = Message::user_text(prompt);
+        // The attached context in a block of its own, so it can be shortened later and the
+        // person's words kept.
+        let mut message = Message { role: Role::User, blocks: context.map(Block::Context).into_iter().collect() };
+        message.blocks.push(Block::Text(text.to_string()));
         // A model that reads no images is told what was left out rather than failing the request.
         if self.provider.vision {
             message.blocks.extend(images.into_iter().map(Block::Image));
@@ -767,8 +766,8 @@ fn without_images(messages: &[Message]) -> Vec<Message> {
 
 /// Shorten the oldest messages until the conversation fits `budget`, keeping the last eight
 /// messages whole where it can: the recent steps are what the model is working from. First old
-/// tool output and images go, then long old text, then the end of recent tool output; messages
-/// stay, so every tool call keeps its result.
+/// tool output, attached context and images go, then long old text, then the end of recent tool
+/// output and attached context; messages stay, so every tool call keeps its result.
 fn trim_messages(messages: &mut [Message], budget: usize) {
     let keep = messages.len().saturating_sub(8);
     let mut total: usize = messages.iter().map(message_chars).sum();
@@ -784,6 +783,7 @@ fn trim_messages(messages: &mut [Message], budget: usize) {
                         }
                         images.clear();
                     }
+                    Block::Context(t) if pass == 0 && t.len() > 200 => *t = "[older design context left out]".to_string(),
                     Block::Image(_) if pass == 0 => *block = Block::Text("[older image left out]".into()),
                     Block::Text(t) if pass == 1 && t.len() > 2_000 => *t = "[older message shortened]".to_string(),
                     _ => {}
@@ -794,14 +794,15 @@ fn trim_messages(messages: &mut [Message], budget: usize) {
             i += 1;
         }
     }
-    // Still too long: recent tool output (several large results in one step) is clipped, oldest
-    // first, by what does not fit; each result stays, with its start.
+    // Still too long: recent tool output and attached context (several large results in one
+    // step, the design context of each request) are clipped, oldest first, by what does not fit;
+    // each keeps its start, and the person's own words stay whole.
     const NOTE: &str = "\n[clipped to fit the model's context window]";
     for block in messages[keep..].iter_mut().flat_map(|m| m.blocks.iter_mut()) {
         if total <= budget {
             break;
         }
-        if let Block::ToolResult { text, .. } = block
+        if let Block::ToolResult { text, .. } | Block::Context(text) = block
             && text.len() > 200 + NOTE.len()
         {
             let mut end = text.len().saturating_sub(total - budget + NOTE.len()).max(200);
@@ -857,7 +858,7 @@ fn message_chars(m: &Message) -> usize {
     m.blocks
         .iter()
         .map(|b| match b {
-            Block::Text(t) => t.len(),
+            Block::Text(t) | Block::Context(t) => t.len(),
             Block::Image(_) => IMAGE_CHARS,
             Block::ToolCall { name, args, .. } => name.len() + args.to_string().len(),
             Block::ToolResult { text, images, .. } => text.len() + images.len() * IMAGE_CHARS,
@@ -1547,6 +1548,25 @@ mod tests {
         assert!(agent.messages.iter().map(message_chars).sum::<usize>() < 3 * TOOL_TEXT_MAX, "the saved tool output was clipped");
         // And the request after that.
         agent.run_turn("and the footer", None, &|_| {}, &cancel).expect("still usable");
+    }
+
+    #[test]
+    fn repeated_requests_with_large_attached_context_stay_usable_and_keep_the_persons_words() {
+        let models = json!({"data": [{"id": "m", "context_window": 64_000, "max_output_tokens": 4_096}]});
+        let (base, bodies) = stand_in(models, |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "m");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Each request carries the dense design context the panel attaches.
+        for step in 0..6 {
+            let context = format!("design context {step}: {}", "x".repeat(30_000));
+            agent.run_turn(&format!("change step {step}"), Some(context), &|_| {}, &cancel).unwrap_or_else(|e| panic!("step {step}: {e}"));
+        }
+        let last = bodies.try_iter().last().unwrap_or_default();
+        for step in 0..6 {
+            assert!(last.contains(&format!("change step {step}")), "the words of step {step} are kept");
+        }
+        assert!(last.contains(&"x".repeat(30_000)), "the newest context goes whole");
+        assert!(last.contains("[older design context left out]") || last.contains("[clipped to fit"), "older context gave way");
     }
 
     #[test]
