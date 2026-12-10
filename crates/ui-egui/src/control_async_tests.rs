@@ -64,6 +64,40 @@ fn save_chosen_again_while_writing_saves_the_tab_it_was_chosen_in() {
 }
 
 #[test]
+fn an_auto_save_waits_for_an_agents_save_instead_of_racing_it() {
+    let dir = std::env::temp_dir().join(format!("figcraft-auto-save-race-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("doc.figcraft");
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
+    s.execute("pref.autoSave", &json!({"on": true})).unwrap();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    let ctx = egui::Context::default();
+    app.session.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
+    // The auto-save comes due and its file is encoded.
+    app.auto_save_tick(&ctx, 0.0);
+    app.auto_save_tick(&ctx, 1.0e6);
+    assert!(!app.ui.auto_saving.is_empty(), "an auto-save started");
+    while !app.ui.auto_saving.iter().all(|(_, h)| h.is_finished()) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // An agent edits and saves while that auto-save waits to be written.
+    app.session.execute("shape.rectangle", &json!({"x": 50, "width": 10, "height": 10})).unwrap();
+    let (reply, rx) = channel();
+    let params = json!({"command": "file.save", "params": {}});
+    let r = ControlRequest { roots: None, id: json!(1), method: "engine.execute".into(), params, reply, state: Default::default() };
+    assert!(crate::control_async::try_dispatch(&mut app, &ctx, r).is_none(), "saved on a worker");
+    app.auto_save_tick(&ctx, 1.0e6);
+    crate::control_async::finish_saves(&mut app);
+    app.auto_save_tick(&ctx, 1.0e6);
+    let saved = rx.recv().unwrap().result;
+    assert!(saved.is_ok(), "the agent's save wasn't refused: {saved:?}");
+    assert!(app.ui.toast.is_none(), "nothing failed: {:?}", app.ui.toast);
+    assert!(!app.session.ds().unwrap().is_dirty(), "the later edit is saved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn save_chosen_again_by_a_confined_request_keeps_its_roots() {
     let dir = std::env::temp_dir().join(format!("figcraft-save-again-roots-{}", std::process::id()));
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
