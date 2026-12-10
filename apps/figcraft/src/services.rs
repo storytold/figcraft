@@ -15,6 +15,13 @@ pub struct Desktop {
     /// Where the preferences live ([`config_dir`]).
     dir: Option<PathBuf>,
     pub prefs: Option<Prefs>,
+    /// The project library read at startup (`None`: none yet), what to tell about it, why it
+    /// must not be saved (its file is there but couldn't be read), and its file as last read or
+    /// written ([`crate::projects_store::Baseline`]).
+    pub projects: Option<figcraft_engine::projects::Projects>,
+    pub projects_notice: Option<figcraft_ui_egui::ProjectsNotice>,
+    projects_blocked: Option<String>,
+    projects_baseline: crate::projects_store::Baseline,
     /// The system's reduce-motion setting (read in the background at startup).
     reduce_motion: Arc<AtomicBool>,
     /// The system's colour scheme ([`watch_system_dark`]): 0 unknown, 1 dark, 2 light.
@@ -114,6 +121,7 @@ impl Desktop {
             p.recent_files.truncate(figcraft_engine::cmd::file::MAX_RECENT);
             p
         });
+        let loaded = dir.as_deref().map(crate::projects_store::read).unwrap_or_default();
         let reduce_motion = Arc::new(AtomicBool::new(false));
         let flag = reduce_motion.clone();
         std::thread::spawn(move || flag.store(system_reduce_motion(), Ordering::Relaxed));
@@ -123,6 +131,10 @@ impl Desktop {
             egui_ctx: None,
             dir,
             prefs,
+            projects: loaded.projects,
+            projects_notice: loaded.notice,
+            projects_blocked: loaded.blocked,
+            projects_baseline: loaded.baseline,
             reduce_motion,
             dark,
             language: system_language(),
@@ -530,6 +542,14 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
         // A normal quit: whatever was being restored, this run got through it.
         mark_restoring(dir, false);
     }
+    // The library is kept as it changes; whatever is left unsaved is kept now. Closing the last
+    // window asked first when it couldn't be (`FigApp::projects_kept_for_quit`).
+    if app.session.projects.unsaved {
+        match app.services.save_projects(&app.session.projects, false) {
+            Ok(()) => app.session.projects.unsaved = false,
+            Err(e) => log::warn!("projects: not kept when quitting: {e:?}"),
+        }
+    }
     // Before the sessions end: a recovered online file's copy waits for its session's outcome.
     // A quit that didn't ask about unsaved changes because their copies were written
     // (Preferences ▸ Keep unsaved files when quitting) keeps the copies for the next start.
@@ -557,6 +577,11 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
     let on_disk = read_state(dir);
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
+    // The installation's plugin rater id, once kept, stays: a window that read the preferences
+    // before it was made (or made its own meanwhile) never replaces or drops it ([`keep_rater`]).
+    if let Some(id) = kept_rater(&on_disk) {
+        kept["plugin_rater"] = json!(id);
+    }
     let saved_at = on_disk.pointer("/prefs/connectAgentsAt").and_then(Value::as_u64);
     if prefs.connect_agents_at <= saved_at
         && let Some(kept) = kept.as_object_mut()
@@ -579,6 +604,37 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
     })
 }
 
+/// The plugin rater id kept in the preferences file `on_disk`, if a valid one is.
+fn kept_rater(on_disk: &Value) -> Option<String> {
+    on_disk.pointer("/prefs/plugin_rater").and_then(Value::as_str).filter(|r| figcraft_engine::plugin_directory::valid_rater(r)).map(str::to_string)
+}
+
+/// The installation's one plugin rater id, shared by every app window
+/// ([`figcraft_engine::plugin_directory::RaterStore`]): the one kept in `dir`'s preferences, or
+/// else `mine`, which is kept there now. Holds the same lock as [`write_prefs`], so two windows
+/// rating for the first time at once still end with one id. `None` when it can't be kept.
+pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
+    let lock = lock_state(dir).map_err(|e| log::warn!("preferences: couldn't lock them in {} for the rater id: {e}", dir.display())).ok()?;
+    let mut state = read_state(dir);
+    if let Some(id) = kept_rater(&state) {
+        return Some(id);
+    }
+    if !state.get("prefs").is_some_and(Value::is_object) {
+        state = json!({"prefs": {}});
+    }
+    state["prefs"]["plugin_rater"] = json!(mine);
+    let tmp = dir.join("state.json.tmp");
+    let written = write_private(&tmp, state.to_string().as_bytes()).and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
+    drop(lock);
+    match written {
+        Ok(()) => Some(mine.to_string()),
+        Err(e) => {
+            log::warn!("preferences: couldn't keep the rater id in {}: {e}", dir.display());
+            None
+        }
+    }
+}
+
 /// The lock every preferences save holds while it reads, merges and writes `state.json`
 /// ([`write_prefs`]), across app processes; released when the file is dropped.
 fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
@@ -588,18 +644,32 @@ fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Write `bytes` to `path`, owner read/write only on Unix from before the first byte (a leftover
-/// file from a crash is narrowed too: the mode given at open only applies to new files).
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+/// `path` opened empty for writing, owner read/write only on Unix from before the first byte (a
+/// leftover file from a crash is narrowed too: the mode given at open only applies to new files).
+pub(crate) fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(path)?;
+    let f = o.open(path)?;
     #[cfg(unix)]
     f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    f.write_all(bytes)
+    Ok(f)
+}
+
+/// Owner read/write only on Unix (a copy keeps its source's mode); nothing elsewhere.
+pub(crate) fn narrow_to_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Write `bytes` to `path` with [`open_private`].
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    open_private(path)?.write_all(bytes)
 }
 
 thread_local! {
@@ -847,6 +917,24 @@ impl Services for Desktop {
     fn restoring(&mut self, on: bool) {
         if let Some(dir) = &self.dir {
             mark_restoring(dir, on);
+        }
+    }
+    fn save_projects(&mut self, projects: &figcraft_engine::projects::Projects, overwrite: bool) -> Result<(), figcraft_ui_egui::ProjectsNotSaved> {
+        if let Some(why) = &self.projects_blocked {
+            return Err(figcraft_ui_egui::ProjectsNotSaved::Failed(why.clone()));
+        }
+        match &self.dir {
+            Some(dir) => crate::projects_store::write(dir, projects, &mut self.projects_baseline, overwrite),
+            None => Ok(()),
+        }
+    }
+    fn reload_projects(&mut self) -> Result<figcraft_engine::projects::Projects, String> {
+        if let Some(why) = &self.projects_blocked {
+            return Err(why.clone());
+        }
+        match &self.dir {
+            Some(dir) => crate::projects_store::reload(dir, &mut self.projects_baseline),
+            None => Err("no settings folder keeps the library".into()),
         }
     }
     fn emergency_save(&mut self, session: &Session) {

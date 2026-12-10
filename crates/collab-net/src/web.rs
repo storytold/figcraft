@@ -239,7 +239,7 @@ impl LiveLink for NetLink {
         let cfg = GuestConfig::new(Invite { server: server.clone(), file: String::new(), token: String::new() }, o.me);
         // The file's images go up now: kept here, the welcome after the upload needn't bring them back.
         crate::web_images::keep(figcraft_collab::hashed_images(&o.doc));
-        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share };
+        let job = Publish { server, key, name: o.name, doc: o.doc, share: o.share, expires: o.expires };
         let (id, sock) = socket();
         let inbox = self.sessions.inbox();
         run(id, Driver::publish(sock, cfg, job, inbox.clone(), Instant::now()).with_images(Box::new(IdbImages { conn: id })));

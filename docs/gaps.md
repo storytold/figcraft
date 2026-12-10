@@ -38,6 +38,16 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 22 | Screen readers never run; browser has no accessibility tree | UI/UX | 4–8 | [ui-parity](ui-parity.md) |
 | 23 | CMYK output intent for print PDFs: landed 2026-12-06 with FigCraft's own profile of its conversion; a print shop's press profile stays theirs to apply | File format | — | [file-format-parity](file-format-parity.md) |
 | 24 | Boards: the whiteboard tail (widgets, mind maps…) | Feature | 20–44 | [boards-parity](boards-parity.md) |
+| 25 | Checking designs against the design system: hard-coded values with matching variables (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
+| 26 | Code in UIKit and Android views (M6) | Feature | 3–6 | [dev-mode-parity](dev-mode-parity.md) |
+| 27 | Embedding a file or prototype in another page (M9) | Feature | 4–8 | [collaboration-parity](collaboration-parity.md) |
+| 28 | Passwords and expiry on share links (M9) | Feature | 2–4 | [collaboration-parity](collaboration-parity.md) |
+| 29 | 3D rotation of layers (M4) | Feature | 6–12 | [target-app-parity](target-app-parity.md) |
+| 30 | Shaders written as code, animated and following the pointer (M4) | Feature | 6–12 | [target-app-parity](target-app-parity.md) |
+| 31 | Design-language documents on the canvas (M3) | Feature | 4–8 | [components-parity](components-parity.md) |
+| 32 | Live code on the canvas (M6, **owner decision**) | Feature | 20–40 | [dev-mode-parity](dev-mode-parity.md) |
+| 33 | Timeline audio and text animated by character, word or line (M5) | Feature | 5–10 | [prototyping-parity](prototyping-parity.md) |
+| 34 | Saved animation styles with previews (M5) | Feature | 2–4 | [prototyping-parity](prototyping-parity.md) |
 
 ## Entries
 
@@ -682,8 +692,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   needs to; closing one asks about unsaved changes; `window.new`, `window.list`, `window.focus` and
   `window` on any control request.
 - **Missing:** wide-gamut colour on the canvas (egui draws sRGB, so P3 colours outside sRGB clip on
-  screen; exports keep them); a screen-reader tree in windows other than the main one (eframe 0.37
-  gives only the main window one; verified in the fork's viewport setup).
+  screen; exports keep them).
+- **Landed (2026-12-10):** every window, the presentation's and the popped-out preview's included,
+  publishes its own screen-reader tree (the pinned eframe fork gives each window its own AccessKit
+  adapter), so files, presentations and the preview no longer stay in the main window while a
+  screen reader runs.
 - **Landed (2026-12-04, #173):** window places, sizes, states and screens are restored at the next
   start with their tabs and panels (session restore).
 - **Estimate:** 4–8 h.
@@ -694,8 +707,19 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   `figcraft://comments`), a bounded in-memory event log, `events.poll` and `wait_for_changes` for
   live feedback. Any MCP client can drive a headless file or an attached app; no in-app model and no
   network dependency.
-- **Missing:** Figma AI (first draft, rename layers, remove background, image generation and
-  editing, visual search, Make).
+- **Landed since:** an in-app agent (the Agent tab, `crates/agent`, [harness.md](harness.md)) that
+  edits the open file through the MCP tools with a model the person connects (OpenAI- or
+  Anthropic-style endpoints), with suggestions for the selection (rewrite, translate, layout).
+- **Missing:** the one-click tools of the reference tool's AI: first draft from a prompt as a
+  dedicated flow, rename layers from their content in one step, image tools (remove background,
+  boost resolution, erase an object, expand an image, generate one), visual search of files and
+  libraries by a sketch or image, and generating a working prototype from a prompt (out of scope
+  as a separate product). From the releases of June to December 2026 also: several image options
+  from one prompt and several image edits running at once, selecting an object in an image to
+  isolate or erase it, plugins and shaders generated from a description, editable vectors and icons
+  generated with strokes, the assistant in the handoff mode (comparing versions, code snippets,
+  downloading assets in bulk), and videos attached to a request (the in-app agent takes images
+  only).
 - **Estimate:** 30–60 h with openly licensed local models. **Owner decision needed.**
 
 ### 20. Mobile apps
@@ -763,10 +787,168 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   workshop round.
 - **Estimate:** 20–44 h.
 
+### 25. Checking designs against the design system
+- **Missing:** a check that finds hard-coded values (colours, numbers, spacing, radii, type)
+  where the file or an enabled library has a style or variable with that value, and offers to bind
+  it. The reference tool added this as a design check that lists each hard-coded value with the
+  variables that match it.
+- **Build:** a read-only `variable.suggest {scope}` command in `crates/engine/src/assets` that
+  returns, per layer and property, the unbound value and the styles and variables that match it
+  (exact matches first, then the nearest within a tolerance, the collection's mode taken into
+  account); a Check designs panel that lists them with Apply and Apply to all, applying through
+  the existing bind commands; the same list through MCP.
+- **Done when:** on a file with colour and number variables, layers with the same values unbound
+  are listed with the matching variable, Apply binds them in one undo step, bound layers are not
+  listed, and a value with no match is not listed.
+- **Estimate:** 4–8 h. M3; builds on nothing else.
+
+### 26. Code in UIKit and Android views
+- **Missing:** Developer Mode writes CSS, Tailwind, HTML, React, Vue, Leptos, SwiftUI, Compose,
+  ArkUI, Flutter and Uno, but no UIKit (Swift) and no Android view XML, the other two native
+  targets a handoff tool offers.
+- **Build:** two more `CodeLang` values in `crates/engine/src/dev/codegen` beside SwiftUI and
+  Compose: UIKit as Swift that builds `UIView`s with their frames or Auto Layout stacks, colours,
+  corner radii, shadows and text attributes; Android as layout XML with `LinearLayout` or
+  `ConstraintLayout`, dimensions in dp and sp, and colours and text appearances, with a bound
+  variable named by its code syntax for that platform as the other languages do.
+- **Done when:** both languages show in the Inspect panel's language menu and `inspect.code`, an
+  auto layout frame comes out as a stack (UIKit) or a `LinearLayout` (Android) with its gap and
+  padding, and the output parses (Swift by `swiftc -parse` where available, the XML by an XML
+  parser in the tests).
+- **Estimate:** 3–6 h. M6; builds on nothing else.
+
+### 27. Embedding a file or prototype in another page
+- **Missing:** a shared file on `figcraft-server` opens only in the app or its own web page; the
+  reference tool gives an embed code that shows a live, read-only view of a file, a frame or a
+  prototype inside another site or a documentation tool.
+- **Related:** #1975 asks for published files to run as prototypes, with their interactive
+  effects, in the browser. That is the view an embed shows; this gap is what comes on top of it:
+  the embed code, a view without the app's chrome inside another site, and framing allowed only
+  for embed URLs. Build #1975 first, or this as its follow-up.
+- **Build:** an embed view on `figcraft-server` (the browser build in a mode without the editing
+  UI, on a view link), a Copy embed code item next to the share links that writes the `<iframe>`
+  for the file, the selected frame or the prototype's starting point, and the server headers that
+  allow it to be framed for embed URLs only.
+- **Done when:** the copied code pasted into a plain HTML page shows the file read-only, follows
+  edits made in the app, plays a prototype from its starting point, and an edit link can't be
+  framed.
+- **Estimate:** 4–8 h on top of #1975. M9; builds on the share links that landed.
+
+### 28. Passwords and expiry on share links
+- **Missing:** a share link is the whole access to a file. The reference tool can put a password
+  on a link and limit who it opens for; FigCraft has no accounts yet (gap 2), but a password and an
+  expiry need none.
+- **Build:** an optional password (stored as a salted hash) and an optional expiry date per link
+  on `figcraft-server`, set in the Share popover and `collab.*`/server commands; the join and the
+  browser ask for the password, with the per-address limits the server already has for failures.
+- **Done when:** a link with a password refuses a join without it and with a wrong one, opens with
+  the right one, stops opening after its expiry, and the password never shows in a log or reply.
+- **Estimate:** 2–4 h. M9; builds on the share links that landed. Touches authentication, so it
+  needs a security review.
+
+### 29. 3D rotation of layers
+- **Missing:** a layer turns only in the plane of the page. The reference tool (since June 2026,
+  with canvas handles since November) turns a layer around its x and y axes too, in perspective,
+  and the handoff mode gives the CSS for it.
+- **Build:** `rotationX`, `rotationY` and a perspective distance on a layer in `crates/doc`, set
+  through `node.set` and fields under Rotation in the Design panel, with handles on the canvas; the
+  renderer draws the layer's own image through a projective warp (tiny-skia draws affine transforms
+  only, so the warp is a mesh or a per-pixel inverse map in `crates/render`); PNG, PDF and SVG
+  exports embed that render; Inspect writes `transform: perspective(...) rotateX(...) rotateY(...)`;
+  Motion can key the two angles; the `.fig` export leaves them out with a note.
+- **Done when:** a rectangle turned 60° around y looks narrower on its far side than its near
+  side on the canvas and in a PNG export, its hit area follows the drawn shape, 0° draws as before,
+  Inspect shows the CSS, and one undo puts it back.
+- **Estimate:** 6–12 h. M4; builds on nothing else.
+
+### 30. Shaders written as code, animated and following the pointer
+- **Missing:** the Shader effect (#860) draws one of four built-in patterns. The reference tool's
+  shaders (June 2026, extended in September) are programs: their code can be read and changed,
+  they move over time and follow the pointer in a prototype, and they are shared through
+  libraries. Making one from a prompt belongs to the AI tools (gap 19).
+- **Build:** a shader kind whose source is a small per-pixel expression language with named
+  parameters, `time` and `pointer` inputs, parsed and checked in `crates/doc` (the prototype
+  expressions in `proto_expr.rs` are the model) and evaluated in `crates/render` within an
+  operation budget per pixel, so an untrusted file can't stall the canvas; a code field with errors
+  shown under it in the Design panel; the parameters as fields; animation played in the presenter
+  and the Motion preview, the pointer read there; shaders kept in effect styles so libraries carry
+  them.
+- **Done when:** the four built-in patterns can be written in the language and draw the same; an
+  edited source redraws the layer; a syntax error is shown and draws nothing instead of failing;
+  a shader using `time` moves in the presenter, one using `pointer` follows it; a source past the
+  budget is refused with a reason.
+- **Estimate:** 6–12 h. M4; builds on the Shader effect that landed.
+
+### 31. Design-language documents
+- **Missing:** a team's rules for its design (voice, spacing, when to use which component) live
+  outside the file. The reference tool (October 2026) keeps them as Markdown documents on the
+  canvas that point at its layers, components and variables, and its assistant follows them.
+- **Build:** a document layer in `crates/doc` holding Markdown, drawn on the canvas with headings,
+  lists, code and links (reusing the text engine and the boards' code block), whose links can name
+  a layer, a component or a variable and select it when clicked; created from the toolbar and
+  `node.create`; read whole by MCP (a `figcraft://` resource and a tool) and attached to every
+  in-app agent request as the design system already is ([harness](harness.md)).
+- **Done when:** a document written on the canvas saves, reopens and exports as Markdown; a link
+  to a component selects it; an agent request carries the document, and an MCP client reads it.
+- **Estimate:** 4–8 h. M3; builds on nothing else.
+
+### 32. Live code on the canvas
+- **Missing:** the reference tool (beta since October 2026) turns a layer into interactive code
+  that runs on the canvas, is edited beside the design, and turns back into layers; coded screens
+  can also be brought onto the canvas with their variables.
+- **Owner decision needed:** running such code needs a runtime. FigCraft is Rust only with no
+  webview (the repository's `AGENTS.md`); the candidates are the sandboxed WASM plugin runtime
+  (`crates/plugin`) running a Rust UI component compiled to WASM, or leaving it out.
+- **Build, once decided:** a code layer in `crates/doc` holding its source and a compiled module,
+  drawn through the plugin runtime's drawing calls and receiving clicks and keys while the
+  presenter runs; generated from a frame by the existing code generators (Leptos is the nearest);
+  turned back into layers from its last drawing.
+- **Done when:** a frame turned into a code layer looks the same, takes clicks in the presenter,
+  an edit to its source redraws it, and it turns back into layers.
+- **Estimate:** 20–40 h after the decision. M6.
+
+### 33. Timeline audio and text animation
+- **Present:** the Motion timeline keys position, scale, rotation, width, height, opacity and corner radius; a text layer's font size, line height and letter spacing; the first fill's colour and gradient (stops, handles, width); stroke colour and weight; shadow offset, blur and colour; and blur radius (`AnimProperty` in
+  `crates/doc/src/anim/motion/value.rs`), so a text layer's size and spacing already animate as a
+  whole.
+- **Missing:** the reference tool's timeline (30 September 2026) also takes audio tracks, trimmed
+  and moved against the keyframes and exported with the video, and animates a text layer's
+  characters, words or lines one after another while the text stays editable. FigCraft animates a
+  text layer only as one block.
+- **Build:** in `figcraft_doc::anim::motion`, an audio track per page (the file kept as is, with
+  start, trim in and out, and volume) and a text clip whose unit is character, word or line, with
+  a stagger and the existing clip kinds (slide, fade, scale, rotate) applied to each unit; edited
+  through new `motion.*` commands; the units taken from the text engine's laid-out glyph clusters
+  in `crates/text`, so editing the text keeps the animation; audio decoded through craft-libs'
+  `craft-media` and played with the timeline preview where the desktop build has sound.
+- **Done when:** a text clip by word moves each word in turn, by the stagger, in the timeline
+  preview; the text can still be edited and the animation follows the new words; an audio file
+  dropped on the timeline shows as a track, can be trimmed and moved, and plays with the preview
+  on the desktop; a build or platform without sound shows the track and says it is silent there.
+- **Estimate:** 5–10 h. M5; audio export waits on the timeline's export (tracked in
+  [prototyping-parity](prototyping-parity.md)).
+
+### 34. Saved animation styles
+- **Missing:** a clip's kind, duration, easing and spring are set on each clip. The reference
+  tool (30 September and 10 November 2026) saves them as named animation styles, springs with
+  mass, stiffness and damping included, kept in a design system and shown as previews to pick
+  from.
+- **Build:** an animation style in `crates/doc` beside the other styles (clip kind, duration,
+  delay, easing or spring), created from a clip and applied to others through `style.*` and new
+  `motion.*` parameters, published and updated through libraries as styles are; a picker in the
+  Motion inspector that plays each style on a small sample.
+- **Done when:** a style made from a clip applies to another clip, editing the style changes every
+  clip using it, it comes from a library into another file, and the picker's previews play.
+- **Estimate:** 2–4 h. M5; builds on nothing else.
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | Gap 33 names the timeline's existing text, fill, stroke, shadow and blur tracks and keeps only animation by character, word or line and audio as missing; gap 34 (saved animation styles with previews). Numbers unchanged. |
+| 2026-12-10 | minor | Gap 33 (timeline audio and text animation, from the 30 September 2026 release); gap 19 lists the AI releases of June to December 2026. Numbers unchanged. |
+| 2026-12-10 | minor | Gaps 29–32 added from the reference tool's public release notes of 23 June to 4 December 2026: 3D rotation of layers, shaders written as code, design-language documents and live code on the canvas (owner decision). Numbers unchanged. |
+| 2026-12-09 | minor | Gaps 25–28 added from a review of the reference tool's current features against the code: checking designs against the design system, UIKit and Android view code, embeds, and passwords and expiry on share links (replacing a missing font, `font.replace`, and choosing which nested instances expose their properties, `component.exposeInstance`, were checked and already exist). Gap 19 brought up to date with the in-app agent. Numbers unchanged. |
 | 2026-12-07 | minor | Gap 24: straight board connectors take bend points of your own (added by dragging a run's middle, dragged, double-clicked away; `board.reshape`, `board.removeBend`), kept as either end moves. Estimate unchanged. Test: `board_bend_tests` |
 | 2026-12-07 | minor | Gap 18, #2280: a save from another process (figcraft-cli, an agent) that a tab's unsaved edits keep out is announced once per save and listed in `file.refresh`'s `conflicts`; clean tabs already reload in place. No parity or estimate changes. Tests: `save_disk_changes_tests::refresh_tells_once_when_local_edits_keep_another_apps_save_out` |
 | 2026-12-06 | minor | Gap 24: a board shape with text grows taller (downwards, or both ways for the ellipse, diamond, hexagon, octagon, summing junction and or; width kept) to fit its text and shrinks back as text goes to the box it was given, never below the height it was last given (kept in its `fit`); one made shorter than its text keeps that height with its text cut off with an ellipsis until a button on its bottom edge or `board.fitShape` fits it again; in the normalize pass, so typing, commands, text sizes, shape types, paste and live sessions agree. Estimate unchanged. Tests: `board_shape_fit_tests` |

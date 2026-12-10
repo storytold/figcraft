@@ -180,15 +180,15 @@ fn craft_fonts(
         if cjk && !embed_cjk {
             continue;
         }
-        // Web builds have a size budget: Inter, Noto Sans Georgian (small, for the Georgian UI),
-        // Noto Sans Arabic (Persian/Arabic would otherwise show boxes without local fonts, #1902),
-        // only the SemiBold wordmark, optionally Noto Sans CJK (every CJK script, for CJK
-        // UI text), the faces of the scripts `FIGCRAFT_EMBED_SCRIPTS` names, and the
+        // Web builds have a size budget: Figtree (the UI font), Inter, Noto Sans Georgian (small, for
+        // the Georgian UI), Noto Sans Arabic (Persian/Arabic would otherwise show boxes without local
+        // fonts, #1902), only the SemiBold wordmark, optionally Noto Sans CJK (every CJK script,
+        // for CJK UI text), the faces of the scripts `FIGCRAFT_EMBED_SCRIPTS` names, and the
         // families a distribution names in `FIGCRAFT_WEB_FONTS` (a Thai face for Thai text, say).
         let wordmark = *family == "Archivo" && *style == "SemiBold";
         let asked = scripts.split(',').map(str::trim).any(|s| embed_scripts.iter().any(|e| e.eq_ignore_ascii_case(s)));
         let added = web_fonts.iter().any(|f| f == family);
-        if wasm && !matches!(*family, "Inter" | "Noto Sans Georgian" | "Noto Sans Arabic") && !wordmark && !cjk && !asked && !added {
+        if wasm && !matches!(*family, "Figtree" | "Inter" | "Noto Sans Georgian" | "Noto Sans Arabic") && !wordmark && !cjk && !asked && !added {
             continue;
         }
         let path = dir.join(file).canonicalize().map_err(|e| format!("{file}: {e}"))?;

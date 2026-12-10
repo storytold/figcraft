@@ -26,6 +26,7 @@ pub mod guard;
 pub mod icons;
 pub mod keymap;
 pub mod measure;
+pub mod projects;
 pub mod proto_run;
 pub mod restore;
 mod selection;
@@ -63,6 +64,7 @@ pub use canvas::textpreview;
 pub use canvas::tools;
 pub use canvas::vectoredit;
 pub use content::datafill;
+pub use content::markdown_doc;
 pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
@@ -83,6 +85,7 @@ pub use dev::tailwind;
 pub use dev::uno_export;
 pub use dev::visual_compare;
 pub use extensions::plugin_directory;
+pub(crate) use extensions::plugin_store;
 pub(crate) use extensions::plugin_team;
 pub use extensions::plugins;
 pub use extensions::widgets;
@@ -178,6 +181,8 @@ pub struct Session {
     pub live: live::Lives,
     /// Commands the UI runs without waiting on a server ([`Session::start_background`]).
     pub background: background::Background,
+    /// The home screen's folders and favourites (`projects.*`); files opened or saved join it.
+    pub projects: projects::Projects,
     /// Session restore: the last run's session while it is on offer, online files on their way.
     pub restore: restore::State,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
@@ -223,6 +228,8 @@ mod al_grid_tests;
 mod al_keys_tests;
 #[cfg(test)]
 mod al_nesting_tests;
+#[cfg(test)]
+mod animation_style_tests;
 #[cfg(test)]
 mod annotation_categories_tests;
 #[cfg(test)]
@@ -297,6 +304,8 @@ mod board_reshape_tests;
 mod board_route_around_tests;
 #[cfg(test)]
 mod board_shape_fit_tests;
+#[cfg(test)]
+mod board_stack_tests;
 #[cfg(test)]
 mod board_sticker_tests;
 #[cfg(test)]
@@ -407,6 +416,8 @@ mod devmode_tail_tests;
 mod doc_list_paths_tests;
 #[cfg(test)]
 mod doc_urls_tests;
+#[cfg(test)]
+mod document_plugin_data_tests;
 #[cfg(test)]
 mod double_click_tests;
 #[cfg(test)]
@@ -582,6 +593,8 @@ mod lock_behaviour_tests;
 #[cfg(test)]
 mod locked_ratio_layout_tests;
 #[cfg(test)]
+mod markdown_doc_tests;
+#[cfg(test)]
 mod marquee_behaviour_tests;
 #[cfg(test)]
 mod mask_tests;
@@ -691,6 +704,8 @@ mod plugin_team_libraries_tests;
 pub(crate) mod plugins_tests;
 #[cfg(test)]
 mod progressive_blur_tests;
+#[cfg(test)]
+mod projects_tests;
 #[cfg(test)]
 mod prop_order_tests;
 #[cfg(test)]

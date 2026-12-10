@@ -1,7 +1,7 @@
 //! Plugins from a server's plugin directory (`figcraft-server`): listing it, installing and updating
-//! plugins from it, checking the directories installed plugins came from for newer versions, and
-//! publishing and unpublishing them with the server's key. See `docs/plugins.md` and
-//! `docs/server.md`.
+//! plugins from it, checking the directories installed plugins came from for newer versions,
+//! rating installed plugins, and publishing and unpublishing them with the server's key. See
+//! `docs/plugins.md` and `docs/server.md`.
 //!
 //! Everything a server sends is untrusted. An install needs the user's say-so (`confirm: true`,
 //! which the app passes only from its confirmation step; nothing here opens a dialog), and the
@@ -13,8 +13,8 @@
 
 use std::cmp::Ordering;
 
-pub use figcraft_collab::message::PluginEntry;
-use figcraft_collab::message::{NO_PLUGIN_HOSTS, NO_PLUGIN_TEAM_LIBRARIES, PluginReply, PluginReq};
+use figcraft_collab::message::{NO_PLUGIN_HOSTS, NO_PLUGIN_RATINGS, NO_PLUGIN_TEAM_LIBRARIES, PluginReply, PluginReq};
+pub use figcraft_collab::message::{PluginEntry, PluginRating};
 pub use figcraft_plugin::bundle;
 pub use figcraft_plugin::bundle::newer as newer_version;
 use figcraft_plugin::bundle::{Asset, Bundle, MAX_ASSETS, check_asset_name, compare_versions, newer, sha256_hex};
@@ -33,6 +33,9 @@ pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop 
 /// an older server, whose entries can't carry the hosts it reads from the web (see
 /// `figcraft_collab::message::PLUGIN_HOSTS`).
 const NO_NETWORK: &str = "it asks for network access, which a plugin directory can't show yet: import it from its manifest instead";
+/// Why a plugin that sends data to the web (`POST`, `PUT`…) isn't published to or installed from a
+/// directory: its entries list hosts but not methods, so the install couldn't show that it sends.
+const NO_SENDING: &str = "it sends data to the web, which a plugin directory can't show yet: import it from its manifest instead";
 /// Why a plugin that enables team libraries isn't published to or installed from a directory on an
 /// older server, whose entries can't carry them (see
 /// `figcraft_collab::message::PLUGIN_TEAM_LIBRARIES`).
@@ -48,8 +51,22 @@ pub(crate) const ASSETS: &str = "assets";
 pub struct Listing {
     /// Its address (`ws://host:port/`, without a key).
     pub server: String,
+    /// Each carries its ratings ([`PluginEntry::rating`]) when the server keeps them.
     pub entries: Vec<PluginEntry>,
+    /// The server keeps ratings (an older one lists its plugins without them), as it said in its
+    /// answer, whatever it listed.
+    pub rated: bool,
 }
+
+impl Listing {
+    /// The server keeps ratings.
+    pub fn ratings(&self) -> bool {
+        self.rated
+    }
+}
+
+/// Why ratings aren't shown for a directory on an older server.
+pub const NO_RATINGS: &str = "this server's plugin directory doesn't keep ratings (it's older than this app)";
 
 /// A newer version of an installed plugin, found by `plugin.directory.updates` in the directory the
 /// plugin was installed from.
@@ -149,7 +166,14 @@ fn describe(s: &Session, e: &PluginEntry) -> Value {
     let have = installed_version(s, &e.id);
     v["installed"] = json!(have);
     v["update"] = json!(have.is_some_and(|h| newer(&e.version, h)));
+    v["rating"] = rating_json(e.rating);
     v
+}
+
+/// A plugin's ratings as commands return them: `{average, count}` (`average` null while unrated),
+/// or null when the server keeps none.
+fn rating_json(r: Option<PluginRating>) -> Value {
+    r.map_or(Value::Null, |r| json!({"average": r.average().map(|a| (a * 100.0).round() / 100.0), "count": r.count}))
 }
 
 /// `server`, or the directory browsed last.
@@ -182,8 +206,8 @@ fn updates(s: &mut Session, _: &Value) -> Result<Value> {
     let mut found: Vec<Update> = Vec::new();
     let mut failed = Vec::new();
     for server in &servers {
-        let why = match request(s, server, PluginReq::List { query: String::new() }) {
-            Ok(PluginReply::List(entries)) => {
+        let why = match request(s, server, PluginReq::List { query: String::new() }).map(PluginReply::listing) {
+            Ok(Some((entries, _))) => {
                 for p in s.prefs.plugins.iter().filter(|p| p.source.as_ref() == Some(server)) {
                     if let Some(e) = entries.iter().find(|e| e.id == p.manifest.id && newer(&e.version, &p.manifest.version)) {
                         found.push(Update { server: server.clone(), entry: e.clone(), permissions_changed: permissions_change(&p.manifest, e) });
@@ -224,12 +248,92 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plugin.directory.list";
     let server = server(s, cmd, p)?;
     let query = string(p, "query").unwrap_or_default();
-    let PluginReply::List(entries) = request(s, &server, PluginReq::List { query })? else { return Err(unexpected(cmd)) };
+    let Some((entries, ratings)) = request(s, &server, PluginReq::List { query })?.listing() else { return Err(unexpected(cmd)) };
     let server = address(&server);
     let plugins: Vec<Value> = entries.iter().map(|e| describe(s, e)).collect();
     s.prefs.plugin_directory = Some(server.clone());
-    s.plugins.directory = Some(Listing { server: server.clone(), entries });
-    Ok(json!({"server": server, "plugins": plugins}))
+    s.plugins.directory = Some(Listing { server: server.clone(), entries, rated: ratings });
+    Ok(json!({"server": server, "plugins": plugins, "ratings": ratings}))
+}
+
+/// A new rater id: random enough that two apps don't pick the same one (it's no secret: it only
+/// keeps one rating per app). The engine has no random source of its own, so it hashes the
+/// standard library's per-process random hash keys with the clock and a counter.
+pub(crate) fn new_rater() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicU64, Ordering as Atomic};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let keys = RandomState::new().hash_one(COUNT.fetch_add(1, Atomic::Relaxed));
+    let clock = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let seed = format!("{keys:x} {clock} {:?} {:p}", web_time::Instant::now(), &COUNT);
+    let hash = sha256_hex(seed.as_bytes());
+    hash.get(..32).unwrap_or(&hash).to_string()
+}
+
+/// A rater id as [`new_rater`] makes them (16–64 letters and digits).
+pub fn valid_rater(r: &str) -> bool {
+    (16..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Where an installation keeps its one rater id when several app processes share its preferences
+/// (the desktop app's windows): given the id this session would use, it answers the id kept there,
+/// keeping the one given when none is yet (`None` when it can't, and the session's own is used).
+pub type RaterStore = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The [`RaterStore`] the app sets ([`crate::plugins::Runtime::rater_store`]); none: the session's
+/// preferences alone keep the id.
+#[derive(Clone, Default)]
+pub struct SharedRater(pub Option<RaterStore>);
+
+impl std::fmt::Debug for SharedRater {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "SharedRater(set)" } else { "SharedRater(none)" })
+    }
+}
+
+/// The id this app rates as: the installation's (see [`RaterStore`]) when the app shares one
+/// between its windows, else the one kept with the preferences (made at the first rating).
+fn rater(s: &mut Session) -> String {
+    let mine = s.prefs.plugin_rater.clone().filter(|r| valid_rater(r));
+    let kept = match s.plugins.rater_store.0.clone() {
+        Some(store) => store(mine.as_deref().map_or_else(new_rater, str::to_string).as_str()).filter(|r| valid_rater(r)),
+        None => None,
+    };
+    let r = kept.or(mine).unwrap_or_else(new_rater);
+    if s.prefs.plugin_rater.as_ref() != Some(&r) {
+        s.prefs.plugin_rater = Some(r.clone());
+        s.prefs_unsaved = true;
+    }
+    r
+}
+
+/// Rate an installed plugin 1–5 stars in the directory it came from (or, for one imported, the
+/// directory browsed last); a later rating replaces this app's earlier one.
+fn rate(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "plugin.directory.rate";
+    let id = string(p, "plugin").ok_or_else(|| bad(cmd, "`plugin` required: an installed plugin's id"))?;
+    let stars = match get(p, "stars").and_then(Value::as_f64) {
+        Some(n) if n.fract() == 0.0 && (1.0..=5.0).contains(&n) => n as u8,
+        _ => return Err(bad(cmd, "`stars` must be a whole number from 1 to 5")),
+    };
+    let source = installed(s, cmd, &id)?.source.clone();
+    let server = match source {
+        Some(src) => src,
+        None => server(s, cmd, p)?,
+    };
+    let rater = rater(s);
+    let reply = match request(s, &server, PluginReq::Rate { id: id.clone(), rater, stars }) {
+        Err(EngineError::Other(why)) if why == NO_PLUGIN_RATINGS => return Err(bad(cmd, NO_RATINGS)),
+        other => other?,
+    };
+    let PluginReply::Rated(rating) = reply else { return Err(unexpected(cmd)) };
+    let server = address(&server);
+    if let Some(l) = s.plugins.directory.as_mut().filter(|l| l.server == server)
+        && let Some(e) = l.entries.iter_mut().find(|e| e.id == id)
+    {
+        e.rating = Some(rating);
+    }
+    Ok(json!({"plugin": id, "stars": stars, "server": server, "rating": rating_json(Some(rating))}))
 }
 
 /// Download, check and install a plugin (see the module docs).
@@ -290,6 +394,9 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     // update whose permissions stay as installed (`samePermissions`, checked below) needs none.
     if manifest.permissions.network.is_some() && entry.hosts.is_empty() {
         return Err(fail(NO_NETWORK));
+    }
+    if manifest.permissions.network.as_ref().is_some_and(figcraft_plugin::Network::sends) {
+        return Err(fail(NO_SENDING));
     }
     if !same_hosts(&manifest, &entry) {
         return Err(fail("its manifest asks to read from other hosts than the directory showed"));
@@ -494,6 +601,9 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked here too, for a clear message before anything is sent.
     let permissions = bundle.check().map_err(|e| bad(cmd, e))?.permissions;
     let network = permissions.network.is_some();
+    if permissions.network.as_ref().is_some_and(figcraft_plugin::Network::sends) {
+        return Err(bad(cmd, NO_SENDING));
+    }
     let teams = !permissions.team_libraries.is_empty();
     // A link's token would reach everyone who can fetch the bundle: the server refuses it too.
     if let Some(i) = permissions.team_libraries.iter().position(|l| figcraft_collab::address::carries_credential(l)) {
@@ -534,7 +644,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.directory.list",
             "Browse plugin directory",
-            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), teamLibraries ([{server, file}] it may enable; no file: any library on that server), installed, update}]}",
+            "{server? (ws://host:port/; default: the one browsed last), query?} → {server, ratings (false: the server keeps none), plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts (it reads from the web), teamLibraries ([{server, file}] it may enable; no file: any library on that server), installed, update, rating: {average, count} | null}]}",
             false,
             list
         ),
@@ -551,6 +661,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{} looks for newer versions of the installed plugins in the directories they came from → {checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, teamLibraries, permissionsChanged}]}",
             false,
             updates
+        ),
+        spec!(
+            "plugin.directory.rate",
+            "Rate plugin in directory",
+            "{plugin (an installed plugin's id), stars (1–5), server? (for a plugin not installed from a directory; default: the one browsed last)} rates it in the directory it came from, replacing this app's earlier rating → {plugin, stars, server, rating: {average, count}}",
+            false,
+            rate
         ),
         spec!(
             "plugin.directory.publish",

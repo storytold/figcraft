@@ -671,6 +671,8 @@ pub enum ShaderPattern {
     Swirl,
     /// Overlapping waves in several directions.
     Plasma,
+    /// The value the shader's own [`Shader::source`] works out (see [`crate::shader_code`]).
+    Code,
 }
 
 impl ShaderPattern {
@@ -681,6 +683,7 @@ impl ShaderPattern {
             ShaderPattern::Rings => "Rings",
             ShaderPattern::Swirl => "Swirl",
             ShaderPattern::Plasma => "Plasma",
+            ShaderPattern::Code => "Code",
         }
     }
 }
@@ -700,6 +703,20 @@ pub struct Shader {
     /// Where the pattern is highest, with its opacity.
     pub secondary: Color,
     pub blend: BlendMode,
+    /// The code a [`ShaderPattern::Code`] shader runs for every pixel.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Named numbers the code reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ShaderParam>,
+}
+
+/// A named number a shader's code reads by name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ShaderParam {
+    pub name: String,
+    pub value: f64,
 }
 
 impl Default for Shader {
@@ -711,6 +728,8 @@ impl Default for Shader {
             color: Color::new(0.2, 0.3, 1.0, 0.5),
             secondary: Color::new(1.0, 0.35, 0.6, 0.5),
             blend: BlendMode::Normal,
+            source: String::new(),
+            params: Vec::new(),
         }
     }
 }
@@ -731,7 +750,34 @@ impl Shader {
             color: self.color.sanitized(),
             secondary: self.secondary.sanitized(),
             blend: self.blend,
+            source: self.source.clone(),
+            params: self
+                .params
+                .iter()
+                .map(|p| ShaderParam { name: p.name.clone(), value: if p.value.is_finite() { p.value } else { 0.0 } })
+                .collect(),
         }
+    }
+
+    /// A code shader's checked code, or why it can't be drawn (a code shader that can't draws
+    /// nothing); `None` for a built-in pattern.
+    pub fn code(&self) -> Option<Result<crate::ShaderProgram, crate::proto::ExprError>> {
+        (self.pattern == ShaderPattern::Code).then(|| crate::ShaderProgram::compile(&self.source, &self.params))
+    }
+
+    /// The shader with new code whose parameters are the names it reads
+    /// ([`crate::shader_param_names`], at most [`crate::MAX_SHADER_PARAMS`]): a kept name keeps its
+    /// value, a new one starts at 1.
+    pub fn with_source(&self, source: String) -> Shader {
+        let params = crate::shader_param_names(&source)
+            .into_iter()
+            .take(crate::MAX_SHADER_PARAMS)
+            .map(|name| {
+                let value = self.params.iter().find(|p| p.name == name).map_or(1.0, |p| p.value);
+                ShaderParam { name, value }
+            })
+            .collect();
+        Shader { source, params, ..self.clone() }
     }
 }
 
@@ -957,6 +1003,19 @@ fn yes() -> bool {
 }
 
 impl Effect {
+    /// Whether the effect draws anything: it is visible, and a code shader's code can be drawn.
+    pub fn shows(&self) -> bool {
+        self.visible && !matches!(&self.kind, EffectKind::Shader(s) if matches!(s.code(), Some(Err(_))))
+    }
+
+    /// Why a code shader's code can't be drawn, and where, for people (it is kept, and draws
+    /// nothing); `None` for every other effect.
+    pub fn code_problem(&self) -> Option<String> {
+        let EffectKind::Shader(s) = &self.kind else { return None };
+        let err = s.code()?.err()?;
+        Some(format!("Shader code, at character {}: {}. The shader draws nothing until it is fixed", err.at, err.message))
+    }
+
     /// Effect types in the order the Design panel lists them: (label, type name).
     pub const TYPES: [(&str, &str); 8] = [
         ("Drop shadow", "dropShadow"),

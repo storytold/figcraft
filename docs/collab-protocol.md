@@ -257,6 +257,16 @@ gets a level it can't read. This build reads a level it doesn't know (a later on
 both encodings. An older server can't read `Admin createLink` with the `comment` access: the app
 asks for the comment link on a connection of its own and shares without one when it fails.
 
+**Link expiry** came later within version 2 the same way. `Admin createExpiringLink {file, access,
+label, expires}` makes a link that stops opening at `expires` (seconds since 1970, UTC; later than
+now); a hello or library connection with it after that is `Refused` with the date it expired. A
+managing or hosting client that reads a link's expiry says so with the word `link-expiry` in its
+`client_version`, and gets `Admin linksWithExpiry [link]` and `linkWithExpiry {link, token}`, each
+link with `expires` (null: never), in place of `links` and `link`. Those, `published` and `hosted`
+encode a link as before, without it, so an older app reads them unchanged. The app sends
+`createExpiringLink` only when an expiry is asked for: an older server can't read it, and the app
+says the server can't make links that expire.
+
 **Open hosting and reports** came later within version 2 the same way. A connection that opens
 with `OpenHosting` asks a server about its hosting, publishes without the key when the server is
 open to the public, or manages one file with its owner token; a server older than that can't read
@@ -332,7 +342,7 @@ Client → server:
 | `Ack {seq}` | Highest sequence applied (lets the server trim per-client buffers). |
 | `Ping` | Keep-alive. |
 | `Manage {protocol, key, client_version}` | Instead of `Hello`: manage a server's files with its key. |
-| `Admin {publish {name, snapshot} \| files \| links {file} \| createLink {file, access, label} \| revoke {file, link} \| remove {file}}` | A request on a managing connection; each gets one `Admin` reply, in order. |
+| `Admin {publish {name, snapshot} \| files \| links {file} \| createLink {file, access, label} \| createExpiringLink {file, access, label, expires} \| revoke {file, link} \| remove {file}}` | A request on a managing connection; each gets one `Admin` reply, in order. |
 | `OpenLibrary {protocol, file, token, client_version}` | Instead of `Hello`: use a file's team library with one of the file's share links. |
 | `Library {fetch {have?, usage?} \| publish {archive} \| usage \| reportDetached {file, components} \| detached \| reportInserted {file, components} \| actions \| reportAssets {file, styles, variables} \| assets \| reportAssetActions {file, inserted, detached} \| assetActions}` | A request on a library connection; each gets one `Library` reply, in order. `usage` is `{file, components: [(id, instances)]}`; `reportDetached` gives the asking file's detached instances per component the same way (answered `noted`), `detached` asks for every file's. The last two are newer: a server from before them can't read them and refuses the request. |
 | `Signal {kind, text}` | Ephemeral presence, only after the server's `ready`: `chat` (the cursor chat message; empty: closed), `spotlight` (`"on"`, or empty: stopped) or `name` (your new name: the server keeps it, cleaned like a hello's, and sends everyone, you too, your `PeerJoined`; never passed on as a signal). |

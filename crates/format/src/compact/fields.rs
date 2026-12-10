@@ -13,7 +13,7 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, StrokeProps,
+    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, Shared, StrokeProps,
     StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
 };
 use serde::Serialize;
@@ -152,6 +152,7 @@ compact_mirror_fields! {
         "dev_resources" => dev_resources: Vec<DevResource> => eq_plain,
         "measurements" => measurements: Vec<Measurement> => eq_vec_exact,
         "board" => board: Option<BoardItem> => eq_opt_exact,
+        "markdown" => markdown: Option<Shared<String>> => eq_plain,
     ]
 }
 
@@ -210,6 +211,7 @@ fn every_node_field_visited(n: &Node) {
         dev_resources: _,
         measurements: _,
         board: _,
+        markdown: _,
     } = n;
 }
 

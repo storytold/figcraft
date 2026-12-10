@@ -5,7 +5,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use craft_automation::agents::AgentSwitch;
-use egui::{Event, Key, Modifiers, Shape};
+use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Shape, TouchPhase, vec2};
 
 use crate::agents::Agents;
 use crate::live_tests::{Harness, has_text, text_center, texts};
@@ -16,10 +16,20 @@ fn with_agents(h: &mut Harness, mcp_flag: bool) {
     h.app.agents = Some(Agents::new(None, "FigCraft test".into(), AgentSwitch::fixed(mcp_flag, false), Box::new(|_, _| None)));
 }
 
-/// Preferences, then AI agents… from them.
+/// Preferences, scrolled down to their end, then AI agents… from them.
 fn agents_window(h: &mut Harness) -> Vec<Shape> {
     h.app.ui.preferences = true;
     let shapes = h.frames(3);
+    let over = text_center(&shapes, "Keep tool selected after use");
+    let wheel = Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        source: MouseWheelSource::Unknown,
+        delta: vec2(0.0, -2000.0),
+        phase: TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(over), wheel]);
+    let shapes = h.frames(30);
     h.click(text_center(&shapes, "AI agents…"));
     h.frames(3)
 }

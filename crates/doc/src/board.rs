@@ -109,6 +109,15 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         print: Option<NodeId>,
     },
+    /// A stack of stickies: a frame holding them (the first at the bottom), moved as one, with a
+    /// badge counting them on top. `layout` says how they lie in it.
+    Stack {
+        #[serde(default, skip_serializing_if = "crate::node::is_default")]
+        layout: StackLayout,
+    },
+    /// What a [`BoardItem::Stack`] makes to count its stickies: its badge (a frame) and the number
+    /// in it (a text). The stack keeps nothing else in its badge.
+    StackCount,
 }
 
 impl BoardItem {
@@ -127,6 +136,7 @@ impl BoardItem {
                 | BoardItem::CodeBlock { .. }
                 | BoardItem::Link { .. }
                 | BoardItem::Tape { .. }
+                | BoardItem::Stack { .. }
         )
     }
 
@@ -213,7 +223,31 @@ impl BoardItem {
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
             BoardItem::Tape { .. } => "tape",
+            BoardItem::Stack { .. } => "stack",
+            BoardItem::StackCount => "stackCount",
         }
+    }
+}
+
+/// How the stickies of a [`BoardItem::Stack`] lie: piled up, each a little below and right of the
+/// one under it, or fanned out side by side in a row so every note reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StackLayout {
+    #[default]
+    Pile,
+    Fan,
+}
+
+impl StackLayout {
+    pub fn id(self) -> &'static str {
+        match self {
+            StackLayout::Pile => "pile",
+            StackLayout::Fan => "fan",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<StackLayout> {
+        [StackLayout::Pile, StackLayout::Fan].into_iter().find(|l| l.id().eq_ignore_ascii_case(s))
     }
 }
 

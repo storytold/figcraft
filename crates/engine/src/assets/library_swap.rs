@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_doc::{Document, ImportedComponent, ImportedRecord, LibraryManifest, NodeId, NodeKind, PublishedLibrary, VariableValue};
+use figcraft_doc::anim::motion::{ClipStyle, NodeMotion};
+use figcraft_doc::{Document, ImportedComponent, ImportedRecord, LibraryManifest, NodeId, NodeKind, PublishedLibrary, StyleKind, VariableValue};
 use serde_json::Value;
 
 use crate::cmd::component::{main_of, swap_instance};
@@ -287,6 +288,7 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
         .filter(|r| r.library == from && !vars.contains_key(&r.local))
         .filter_map(|r| doc.variables.get_by_id(&r.local).map(|v| v.collection.clone()))
         .collect();
+    let anims = animation_styles(doc, &styles);
     let ids: Vec<NodeId> = doc.nodes().map(|n| n.id).collect();
     for id in ids {
         let Ok(n) = doc.get_mut(id) else { continue };
@@ -298,6 +300,7 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
         if let NodeKind::Text(t) = &mut n.kind {
             t.map_text_styles(|s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())));
         }
+        move_clips(&mut n.motion, &styles, &anims);
         for v in n.bound.values_mut() {
             if let Some(b) = vars.get(v) {
                 *v = b.clone();
@@ -329,6 +332,31 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
         out.removed = true;
     }
     Ok(out)
+}
+
+/// What B's animation styles among `styles` (A's style id → B's) set. A copy imported earlier is
+/// kept as it is, so the clips moving to it take its values in [`move_clips`]: no style changed
+/// for normalising to carry them.
+fn animation_styles(doc: &Document, styles: &BTreeMap<String, String>) -> BTreeMap<String, ClipStyle> {
+    doc.styles
+        .iter()
+        .filter(|st| styles.values().any(|b| *b == st.id))
+        .filter_map(|st| match &st.kind {
+            StyleKind::Animation { animation } => Some((st.id.clone(), *animation)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Clips linked to one of A's styles link B's, and take its values when it is an animation style.
+fn move_clips(m: &mut NodeMotion, styles: &BTreeMap<String, String>, anims: &BTreeMap<String, ClipStyle>) {
+    for c in &mut m.clips {
+        let Some(b) = c.style.as_ref().and_then(|s| styles.get(s)) else { continue };
+        if let Some(values) = anims.get(b) {
+            c.take_style(values);
+        }
+        c.style = Some(b.clone());
+    }
 }
 
 #[cfg(test)]
