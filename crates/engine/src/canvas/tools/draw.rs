@@ -189,9 +189,7 @@ impl Session {
                         let before = ds.doc.clone();
                         let d = ds.doc_mut();
                         for m in &moving {
-                            // Group, boolean group and instance layers stay put: they only move.
-                            let from = d.node(*m).and_then(|n| n.parent);
-                            if from.is_some_and(|f| crate::drop::keeps_layers(d, f)) || crate::components::structure_locked(d, target) {
+                            if stays_in_parent(d, *m, target) {
                                 continue;
                             }
                             // A layer can't go into itself; it stays where it is.
@@ -210,6 +208,7 @@ impl Session {
                     if self.refused(&moving, true) {
                         self.cancel_interaction()?;
                     } else {
+                        self.select_dropped_stacks();
                         self.commit_interaction()?;
                         // Duplicate repeats a free Alt-drag's step (an auto layout places its own).
                         if duplicate && !in_al && moving.len() == sources.len() {
@@ -317,6 +316,27 @@ impl Session {
         pencil_add(&mut points, &mut pressure, ev);
         self.pencil_finish(&points, &pressure, ev.zoom)
     }
+
+    /// After a move gesture: a sticky the drop put in a sticky stack stands for its stack, which is
+    /// what is selected now.
+    fn select_dropped_stacks(&mut self) {
+        let stacked = self.ds().ok().and_then(|ds| {
+            let it = ds.interaction.as_ref()?;
+            Some(crate::board::select_stacks(&it.doc, &ds.doc, &ds.selection))
+        });
+        if let Some(sel) = stacked.filter(|sel| *sel != self.selection()) {
+            self.set_selection(sel);
+        }
+    }
+}
+
+/// Whether layer `m`, dropped into `target`, stays in its parent. Group, boolean group and
+/// instance layers stay put (they only move), as does what can't change an instance's structure;
+/// a sticky in a sticky stack stays in it too: the drag stacked it, or kept it in its own stack,
+/// and only stickies moved off a stack leave it.
+fn stays_in_parent(d: &figcraft_doc::Document, m: NodeId, target: NodeId) -> bool {
+    let from = d.node(m).and_then(|n| n.parent);
+    from.is_some_and(|f| crate::drop::keeps_layers(d, f) || crate::board::is_stack(d, f)) || crate::components::structure_locked(d, target)
 }
 
 /// The colour a new shape takes with Preferences ▸ New shapes use the selected layer's colour: the

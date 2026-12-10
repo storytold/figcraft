@@ -190,6 +190,8 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     // A locked layer (or one in a locked layer) ignores the arrow keys.
     let ids: Vec<NodeId> = roots(doc, &ids).into_iter().filter(|i| !crate::tools::locked_in(doc, *i)).collect();
     let mut changed = false;
+    // Only freely moved layers can land on a sticky; a reordered flow child is not a drop.
+    let mut moved = Vec::new();
     // Children in an auto layout flow move one place instead (see `al_keys`).
     for i in &ids {
         if crate::al_keys::flowing_parent(doc, *i).is_none() && (dx, dy) != (0.0, 0.0) {
@@ -206,6 +208,7 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let n = doc.get_mut(*i)?;
             n.transform = Affine::translate((lx, ly)) * n.transform;
+            moved.push(*i);
             changed = true;
         }
     }
@@ -222,7 +225,17 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if changed {
+        // A sticky the arrow stacked stands for its stack, so the next arrow moves the stack, as
+        // after a drag.
+        let stacked = if crate::board::stack_drops(&mut work, &moved, &ids) {
+            Some(crate::board::select_stacks(s.doc()?, &work, &s.selection())).filter(|sel| *sel != s.selection())
+        } else {
+            None
+        };
         s.ds_mut()?.doc = std::sync::Arc::new(work);
+        if let Some(sel) = stacked {
+            s.set_selection(sel);
+        }
     }
     ok()
 }

@@ -33,6 +33,7 @@ mod link;
 mod mindmap;
 mod pens;
 mod reshape;
+mod stack;
 mod sticker;
 mod tape;
 mod tools;
@@ -116,6 +117,8 @@ pub use mindmap::{
 pub(crate) use mindmap::{hidden_by_fold, set_visible, settle_mind_maps};
 pub(crate) use reshape::path_handle_at;
 pub use reshape::{bend_of, selected_connector_handles};
+pub(crate) use stack::settle_stacks;
+pub use stack::{STACK_MAX, STACK_STEP, is_stack, select_stacks, stack_drops, stack_of, stack_stickies};
 
 /// Why a board command refuses on a design file.
 pub const NEEDS_BOARD: &str = "this is for boards: make one with File ▸ New board";
@@ -404,6 +407,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id? (a link card; default the selection)} → {id, url}  opens the card's page in the browser",
             false,
             link::open_cmd
+        ),
+        spec!(
+            "board.stack",
+            "Stack stickies",
+            "{ids? (stickies and sticky stacks, at least two stickies in all; default the selection)} → {id, count, stickies}  one stack where the first one is: a pile moved as one with a badge counting its stickies, the first one's stack taking the others on top in order (a stack named brings its own, bottom first); stacks left with fewer than two stickies go. Dropping a sticky on another sticky or on a stack does the same",
+            true,
+            stack::stack_cmd
+        ),
+        spec!(
+            "board.stackLayout",
+            "Stack layout",
+            "{id? (a sticky stack, or a sticky in one; default the selection), layout: pile|fan} → {id, layout, count}  pile: each sticky a little below and right of the one under it; fan: side by side in a row, 24 apart, so every note reads; still one stack",
+            true,
+            stack::stack_layout_cmd
+        ),
+        spec!(
+            "board.spreadStack",
+            "Spread stack",
+            "{id? (a sticky stack, or a sticky in one; default the selection), columns? (1 to 500; default about as many as rows)} → {ids, columns}  the stack's stickies laid out loose in a grid from its top-left, 24 apart, bottom one first; the stack goes and its stickies are selected",
+            true,
+            stack::spread_cmd
         ),
         spec!("board.label", "Connector label", "{id (a connector; default the selection), text (empty removes it)} → {id, label}", true, label_cmd),
         spec!(

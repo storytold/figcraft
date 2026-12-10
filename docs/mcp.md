@@ -911,7 +911,7 @@ Returns `{fitted: [{id, fontSize, lines, fits, orphan}]}`. Use case: a carousel 
 
 A board is a file of its own kind for thinking together: `file.newBoard {name?}` opens one (its
 page is light; `inspect_document` says `kind: "board"`). Board objects are ordinary layers with a
-`board` entry `get_node` shows (`{type: sticky|shape|connector|label|stamp|sticker|ink|mindNode|codeBlock, …}`; a connector may say
+`board` entry `get_node` shows (`{type: sticky|shape|connector|label|stamp|sticker|ink|mindNode|codeBlock|stack, …}`; a connector may say
 `branch: true`), so the usual
 commands move, resize, recolour, copy, delete and undo them. On a design file the board commands
 refuse; on a board `proto.*`, `dev.*`, `view.prototype` and `view.devMode` refuse. Each of these is
@@ -936,6 +936,19 @@ one undo step and returns the ids it made:
   (`sticky` or a `board.shape` kind) makes that kind instead: a shape after a shape keeps its
   size, a shape after a sticky is a new shape's size (the app's picker on a "+" let go on empty
   board).
+- `board.stack {ids?}` → `{id, count, stickies}`: the stickies and sticky stacks given (or
+  selected) as one stack (`{type: stack, layout?: fan}`) where the first one is: a frame holding the
+  stickies, bottom first, piled 6 units below and right of each other, with a badge counting them
+  on top. The stack is picked and moved as one. A stack named first takes the others in; a stack
+  left with fewer than two stickies goes. Dropping a sticky so its middle lands on another sticky
+  or on a stack (a drag, a nudge or `transform.move`) stacks it the same way; one moved off its
+  stack leaves it.
+- `board.stackLayout {id?, layout: pile|fan}` → `{id, layout, count}`: a stack (or the stack of a
+  sticky in it) piled up, or fanned out side by side in a row, 24 apart, so every note reads; it
+  stays one stack.
+- `board.spreadStack {id?, columns?}` → `{ids, columns}`: a stack's stickies laid out loose in a
+  grid from its top-left corner, 24 apart (`columns` 1 to 500; default about as many as rows); the
+  stack goes and its stickies are selected.
 - `board.mindMap {x?, y?, text?, children?, parent?, edit?}` → `{id, text, children: [{id, text, connector}]}`:
   a mind map: a first node (`mindNode`, bold 24, no box; `text` defaults to `Topic`, `x`/`y` to the
   view's centre, in the parent's coordinates) with up to 20 `children` (texts; default `Idea 1`, `Idea 2`, `Idea 3`)
