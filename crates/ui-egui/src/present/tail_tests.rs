@@ -236,35 +236,45 @@ fn field_module() -> Vec<u8> {
     let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "fill": "#FFFFFF", "children": [
         {"type": "text", "name": "Name", "field": "name", "text": "", "placeholder": "Your name", "maxLength": 5, "singleLine": true, "size": 14, "width": 160},
         {"type": "rectangle", "name": "Go", "target": "go", "width": 20, "height": 20, "fill": "#0D99FF"}]}});
-    form_module(&look, false)
+    form_module(&look, false, None)
 }
 
-/// A widget plugin drawing `look` when inserted or clicked, and after a field edit only when
-/// `redraws` (a redraw makes new layers).
-fn form_module(look: &Value, redraws: bool) -> Vec<u8> {
-    let look = look.to_string();
-    // A field edit, which draws nothing, when the input holds `"fie` (the event's field), read as
-    // one little-endian i32; bytes JSON never holds when every edit redraws.
-    let edits = if redraws { 0x7fff_ffff } else { 0x6569_6622 };
+/// A widget plugin drawing `look` when inserted, clicked or its timer fires, and after a field
+/// edit only when `redraws` (a redraw makes new layers). With `timer` (a `widget_timer` request),
+/// a click also asks for it.
+fn form_module(look: &Value, redraws: bool, timer: Option<&Value>) -> Vec<u8> {
+    let (look, timer) = (look.to_string(), timer.map(Value::to_string).unwrap_or_default());
+    // Needles read as one little-endian i32: `"fie` (a field edit's field), `"tim` (a timer's
+    // event), `"tar` (a click's target); bytes JSON never holds stand for "never".
+    let never = 0x7fff_ffff;
+    let edits = if redraws { never } else { 0x6569_6622 };
+    let clicks = if timer.is_empty() { never } else { 0x7261_7422 };
+    let q = |s: &str| s.replace('"', "\\\"");
     let wat = format!(
         r#"(module
           (import "figcraft" "reply_read" (func $reply_read (param i32 i32) (result i32)))
           (import "figcraft" "widget_render" (func $render (param i32 i32) (result i32)))
+          (import "figcraft" "widget_timer" (func $timer (param i32 i32) (result i32)))
           (memory (export "memory") 2)
-          (data (i32.const 1000) "{}")
-          (func (export "figcraft_run") (param $n i32) (result i32) (local $i i32)
-            (drop (call $reply_read (i32.const 20000) (local.get $n)))
+          (data (i32.const 1000) "{}") (data (i32.const 13000) "{}")
+          (func $has (param $n i32) (param $needle i32) (result i32) (local $i i32)
             (block $done (loop $scan
               (br_if $done (i32.gt_s (i32.add (local.get $i) (i32.const 4)) (local.get $n)))
-              (if (i32.eq (i32.load (i32.add (i32.const 20000) (local.get $i))) (i32.const {}))
-                (then (return (i32.const 0))))
+              (if (i32.eq (i32.load (i32.add (i32.const 20000) (local.get $i))) (local.get $needle)) (then (return (i32.const 1))))
               (local.set $i (i32.add (local.get $i) (i32.const 1)))
               (br $scan)))
+            (i32.const 0))
+          (func (export "figcraft_run") (param $n i32) (result i32)
+            (drop (call $reply_read (i32.const 20000) (local.get $n)))
+            (if (call $has (local.get $n) (i32.const {edits})) (then (return (i32.const 0))))
             (drop (call $render (i32.const 1000) (i32.const {})))
+            (if (call $has (local.get $n) (i32.const 0x6d697422)) (then (return (i32.const 0))))
+            (if (call $has (local.get $n) (i32.const {clicks})) (then (drop (call $timer (i32.const 13000) (i32.const {})))))
             (i32.const 0)))"#,
-        look.replace('"', "\\\""),
-        edits,
-        look.len()
+        q(&look),
+        q(&timer),
+        look.len(),
+        timer.len()
     );
     wat::parse_str(&wat).unwrap()
 }
@@ -441,6 +451,48 @@ fn a_pasted_windows_line_break_counts_as_one_space_in_the_prototype() {
 }
 
 #[test]
+fn a_typed_list_mark_stays_text_in_the_prototype() {
+    let (mut u, w, field) = field_setup();
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    // Typed a key at a time, "- " starts no list here either.
+    for c in ["-", " ", "a"] {
+        u.frame(vec![Event::Text(c.into())]);
+    }
+    u.frame(key(egui::Key::Enter));
+    u.frames(2, Vec::new);
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"- a"}"#);
+}
+
+#[test]
+fn a_widget_timer_waits_while_its_field_is_typed_in() {
+    let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "fill": "#FFFFFF", "children": [
+        {"type": "text", "name": "Name", "field": "name", "text": "", "maxLength": 5, "singleLine": true, "size": 14, "width": 160},
+        {"type": "rectangle", "name": "Go", "target": "go", "width": 20, "height": 20, "fill": "#0D99FF"}]}});
+    let timer = json!({"name": "t", "afterMs": TIMER_MS, "whilePresenting": true});
+    let (mut u, w) = form_setup(form_module(&look, false, Some(&timer)));
+    let child = |u: &Harness, i: usize| u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap().node(w).unwrap().children[i];
+    let timers = |u: &Harness| u.app.ui.present.as_ref().unwrap().widget_timers.len();
+    // A click on the square asks for a timer that redraws the widget on the prototype's copy.
+    let at = on_screen(&u, child(&u, 1)).center();
+    click(&mut u, at);
+    assert_eq!(timers(&u), 1);
+    let field = child(&u, 0);
+    let at = on_screen(&u, field).center();
+    click(&mut u, at);
+    u.frame(vec![Event::Text("Ada".into())]);
+    // Due while typing, it waits: the field keeps its layer and the box its typing.
+    past_due(&mut u);
+    assert_eq!((timers(&u), child(&u, 0), editing(&u)), (1, field, true));
+    // Ending the typing hands the value on, then the timer fires.
+    u.frame(key(egui::Key::Enter));
+    u.frames(2, Vec::new);
+    assert_eq!((timers(&u), editing(&u), toast(&u)), (0, false, None));
+    assert_ne!(child(&u, 0), field, "the timer redrew the widget");
+    assert_eq!(state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w), r#"{"name":"Ada"}"#);
+}
+
+#[test]
 fn a_click_on_the_widget_comes_after_the_typing_it_ends() {
     let (mut u, w, field) = field_setup();
     let at = on_screen(&u, field).center();
@@ -476,7 +528,7 @@ fn moving_to_another_field_of_a_widget_that_redraws_keeps_typing() {
     let look = json!({"root": {"type": "frame", "name": "Form", "layout": "vertical", "padding": 10, "gap": 10, "fill": "#FFFFFF", "children": [
         {"type": "text", "name": "Name", "field": "name", "text": "", "size": 14, "width": 160},
         {"type": "text", "name": "City", "field": "city", "text": "", "maxLength": 3, "size": 14, "width": 160}]}});
-    let (mut u, w) = form_setup(form_module(&look, true));
+    let (mut u, w) = form_setup(form_module(&look, true, None));
     let child = |u: &Harness, i: usize| u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap().node(w).unwrap().children[i];
     let (name, city) = (child(&u, 0), child(&u, 1));
     let at = on_screen(&u, name).center();

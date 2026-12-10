@@ -133,7 +133,11 @@ impl Presenter {
                 Err(e) => run.error = Some(e.to_string()),
             }
         }
-        if self.widget_timers.due()
+        // Timers wait while a field is typed in, as on the canvas: their redraw would replace the
+        // field's layer. Ending the typing runs this again, which fires them.
+        let typing = self.field_edit.is_some();
+        if !typing
+            && self.widget_timers.due()
             && let Some(doc) = self.design.clone()
         {
             match figcraft_engine::widgets::fire_on(s, doc, &mut self.widget_timers) {
@@ -148,7 +152,7 @@ impl Presenter {
                 Err(e) => run.error = Some(e.to_string()),
             }
         }
-        run.next = self.widget_timers.next();
+        run.next = self.widget_timers.next().filter(|_| !typing);
         run
     }
 
