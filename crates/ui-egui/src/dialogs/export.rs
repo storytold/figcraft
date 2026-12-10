@@ -34,7 +34,7 @@ pub(crate) fn fig_exported(app: &mut FigApp, result: &Value) {
     let left_out = result["warnings"].as_array().map_or(0, Vec::len);
     app.toast(match left_out {
         0 => trf("Exported {name}", &[("name", &file)]),
-        // An animation GIF leaves frames out past 50 fps and changes semi-transparent pixels.
+        // An animation GIF changes semi-transparent pixels.
         n if result["format"] == "gif" => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &file)]),
         n => trn("Exported {name}; {n} kinds of content were left out", n, &[("name", &file)]),
     });

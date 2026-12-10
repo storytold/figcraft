@@ -9,7 +9,7 @@
 //! the press and the frames record nothing, so the whole gesture stays one step.
 
 use super::CommandSpec;
-use crate::params::{boolean, num, opt_id, parse, req_id, req_num, req_string, req_targets, string};
+use crate::params::{boolean, get, num, opt_id, parse, req_id, req_num, req_string, req_targets, string};
 use crate::{EngineError, Result, Session, bad, spec};
 use figcraft_doc::anim::motion::{self, AnimProperty, Clip, ClipKind, ClipMode, Ease, NodeMotion};
 use serde_json::{Value, json};
@@ -71,7 +71,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format? (gif, the default, css or svg), path?, scale? (gif), svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (gif:the page's first visible top-level frame, or `node`, played over the page's timeline: one frame every 1/fps up to the duration, looping forever when the timeline loops and playing once otherwise; returns the file's `path`, or its base64 `data`, with `frames`, `width`, `height` and `warnings` (past 50 fps, frames left out so the GIF keeps the timeline's timing; semi-transparent pixels, which GIF can't keep); a page without animation is refused. css: one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written. svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)})",
+            "{page?, node?, format? (gif, the default, css or svg), path?, scale? (gif), svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (gif: the page's first visible top-level frame, or `node`, played over the page's timeline: one frame every 1/fps up to the duration, looping forever when the timeline loops and playing once otherwise; returns the file's `path`, or its base64 `data`, with `frames`, `width`, `height` and `warnings` (semi-transparent pixels, which GIF can't keep); a page without animation, or a timeline past 50 fps, which GIF can't play at its speed, is refused. css: one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written. svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)})",
             false,
             motion_export
         ),
@@ -446,11 +446,16 @@ fn motion_timeline(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `motion.export`: the timeline as a GIF (the default), as CSS or as animated SVG.
 fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
-    match string(p, "format").map(|f| f.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("gif") => motion_gif(s, p),
-        Some("css") => motion_css(s, p),
-        Some("svg") => smil::export(s, p),
-        Some(other) => Err(bad("motion.export", format!("`format` must be gif, css or svg, not `{other}`"))),
+    // Only a missing `format` means gif: one that isn't a string is refused.
+    let format = match get(p, "format") {
+        None | Some(Value::Null) => "gif".to_string(),
+        Some(_) => req_string("motion.export", p, "format")?.trim().to_ascii_lowercase(),
+    };
+    match format.as_str() {
+        "gif" => motion_gif(s, p),
+        "css" => motion_css(s, p),
+        "svg" => smil::export(s, p),
+        other => Err(bad("motion.export", format!("`format` must be gif, css or svg, not `{other}`"))),
     }
 }
 
@@ -461,21 +466,12 @@ const MAX_EXPORT_PIXELS: f64 = 256.0 * 1024.0 * 1024.0;
 /// The shortest frame most GIF players keep, in hundredths of a second (shorter ones play slower).
 const MIN_GIF_DELAY_CS: u32 = 2;
 
-/// The timeline frames a GIF shows, with each one's delay in hundredths of a second (GIF's unit).
-/// A frame starts where its time rounds to; one that would start less than [`MIN_GIF_DELAY_CS`]
-/// after the last one shown (past 50 fps) is left out, so the GIF plays as long as the timeline.
+/// Each timeline frame with its delay in hundredths of a second (GIF's unit): a frame starts where
+/// its time rounds to, so the delays add up to the timeline's length. Up to 50 fps (the rate
+/// [`MIN_GIF_DELAY_CS`] allows) every delay is at least that.
 fn gif_schedule(frames: u32, fps: u32) -> Vec<(u32, u32)> {
     let start = |i: u32| (f64::from(i) * 100.0 / f64::from(fps.max(1))).round() as u32;
-    let total = start(frames);
-    let mut shown: Vec<(u32, u32)> = Vec::new();
-    for i in 0..frames {
-        let at = start(i);
-        if shown.last().is_none_or(|&(_, last)| at >= last + MIN_GIF_DELAY_CS && at + MIN_GIF_DELAY_CS <= total) {
-            shown.push((i, at));
-        }
-    }
-    let ends: Vec<u32> = shown.iter().skip(1).map(|&(_, at)| at).chain([total]).collect();
-    shown.iter().zip(ends).map(|(&(i, at), end)| (i, end.saturating_sub(at).max(MIN_GIF_DELAY_CS))).collect()
+    (0..frames).map(|i| (i, start(i + 1) - start(i))).collect()
 }
 
 fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
@@ -511,6 +507,14 @@ fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
     if frames > MAX_EXPORT_FRAMES {
         return Err(refused(format!(
             "{frames} frames is more than the {MAX_EXPORT_FRAMES} one export renders: shorten the timeline or lower its frame rate"
+        )));
+    }
+    // GIF can't show every frame of a faster timeline at its speed: refused rather than slowed or thinned.
+    let max_fps = 100 / MIN_GIF_DELAY_CS;
+    if timeline.fps > max_fps {
+        return Err(refused(format!(
+            "GIF frames last at least 1/{max_fps} s, so a {} fps timeline can't play at its speed as a GIF: set the timeline to {max_fps} fps or less",
+            timeline.fps
         )));
     }
     let pose = |i: u32| motion::evaluate_measured(doc, page, f64::from(i) * 1000.0 / f64::from(timeline.fps), &LaidOutText);
@@ -557,14 +561,6 @@ fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut warnings = Vec::new();
-    if schedule.len() < frames as usize {
-        warnings.push(format!(
-            "GIF frames last at least 1/{} s: {} of this {} fps timeline's {frames} frames are kept, each at its own time",
-            100 / MIN_GIF_DELAY_CS,
-            schedule.len(),
-            timeline.fps
-        ));
-    }
     if translucent {
         warnings.push(
             "GIF pixels are either opaque or clear: semi-transparent pixels (soft edges, a fading layer over nothing) lose their transparency"
@@ -1295,31 +1291,39 @@ mod tests {
         assert!(!loops(&data(&s.execute("motion.export", &json!({})).expect("export"))));
     }
 
-    /// Past 50 fps, frames GIF can't time are left out, and the GIF still lasts the timeline.
+    /// Up to 50 fps every frame plays at its own time and the GIF lasts the timeline; a faster
+    /// timeline, which GIF can't play at its speed, is refused with the reason.
     #[test]
-    fn a_fast_timeline_keeps_its_length_in_the_gif() {
-        for fps in [30, 50, 60, 120, 240] {
+    fn every_frame_keeps_its_time_and_a_faster_timeline_is_refused() {
+        for fps in [1, 24, 30, 33, 40, 50] {
             for duration in [1000, 1010, 333] {
                 let settings = figcraft_doc::anim::motion::TimelineSettings { duration_ms: duration, fps, looping: false };
                 let frames = settings.frame_count();
                 let schedule = super::gif_schedule(frames, fps);
+                assert_eq!(schedule.len(), frames as usize, "{fps} fps: every frame");
                 let cs: u32 = schedule.iter().map(|&(_, d)| d).sum();
                 let length = f64::from(frames) * 100.0 / f64::from(fps);
-                assert!((f64::from(cs) - length).abs() <= 1.0, "{fps} fps, {duration} ms: {cs} cs for {length}");
+                assert!((f64::from(cs) - length).abs() <= 0.5, "{fps} fps, {duration} ms: {cs} cs for {length}");
                 assert!(schedule.iter().all(|&(_, d)| d >= super::MIN_GIF_DELAY_CS), "{fps} fps: {schedule:?}");
-                assert!(schedule.windows(2).all(|w| w[0].0 < w[1].0) && schedule[0].0 == 0, "in order, from the first");
-                assert_eq!(schedule.len() == frames as usize, fps <= 50, "{fps} fps keeps every frame only up to 50");
             }
         }
 
         let (mut s, _) = moving_rectangle();
-        s.execute("motion.timeline", &json!({"fps": 60})).expect("60 fps");
+        for fps in [51, 60, 240] {
+            s.execute("motion.timeline", &json!({"fps": fps})).expect("fps");
+            let err = s.execute("motion.export", &json!({})).expect_err("too fast for GIF");
+            assert!(err.to_string().contains("50 fps or less"), "{err}");
+        }
+        s.execute("motion.timeline", &json!({"fps": 50})).expect("50 fps");
         let r = s.execute("motion.export", &json!({})).expect("export");
         let frames = gif_frames(&data(&r));
         let ms: u32 = frames.iter().map(|f| f.delay().numer_denom_ms()).map(|(n, d)| n / d).sum();
-        assert_eq!(ms, 1000, "one second still");
-        assert!(frames.len() < 60 && r["frames"].as_u64() == Some(frames.len() as u64));
-        assert!(r["warnings"][0].as_str().is_some_and(|w| w.contains("frames are kept")), "{r}");
+        assert_eq!((frames.len(), ms), (50, 1000), "every frame, one second");
+
+        // A `format` that isn't a string is refused, not taken for the default.
+        for format in [json!(["gif"]), json!({"gif": true})] {
+            assert!(s.execute("motion.export", &json!({"format": format})).is_err(), "{format}");
+        }
     }
 
     /// A layer fading over nothing: GIF can't keep its partial transparency, and says so.
