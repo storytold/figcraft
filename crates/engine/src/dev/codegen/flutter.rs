@@ -114,8 +114,11 @@ fn flutter_paint(doc: &Document, n: &Node, p: &Paint) -> Option<String> {
         PaintKind::Image(i) => {
             let (stem, ext) = image_asset(doc, i);
             let fit = match (i.scale_mode, tile_scale(i), flutter_crop(doc, n, i)) {
-                // `scale` is image pixels per point, the inverse of the tile scale.
-                (ImageScaleMode::Tile, Some(s), _) => format!("fit: BoxFit.none, repeat: ImageRepeat.repeat, scale: {}", num6(1.0 / s)),
+                // `scale` is image pixels per point, the inverse of the tile scale; the tiles start
+                // at the top-left corner, as on the canvas.
+                (ImageScaleMode::Tile, Some(s), _) => {
+                    format!("fit: BoxFit.none, alignment: Alignment.topLeft, repeat: ImageRepeat.repeat, scale: {}", num6(1.0 / s))
+                }
                 (ImageScaleMode::Crop, _, Some(crop)) => crop,
                 (ImageScaleMode::Fit, ..) => "fit: BoxFit.contain".into(),
                 (ImageScaleMode::Tile, ..) => "fit: BoxFit.none, repeat: ImageRepeat.repeat".into(),
@@ -130,8 +133,8 @@ fn flutter_paint(doc: &Document, n: &Node, p: &Paint) -> Option<String> {
 
 /// A crop of image `i` on layer `n` as `DecorationImage` arguments: the picture at its own size
 /// over `scale` (image pixels per point), placed by an `Alignment`. `None` without a crop (see
-/// [`crop_frame`]), when the picture's size isn't known, or when the crop stretches it, which a
-/// `DecorationImage` can't (see [`flutter_notes`]).
+/// [`crop_frame`]), when the picture's size isn't known, or when the crop stretches it or moves it
+/// where no alignment can, which a `DecorationImage` can't (see [`flutter_notes`]).
 fn flutter_crop(doc: &Document, n: &Node, i: &ImagePaint) -> Option<String> {
     let [x, y, w, h] = crop_frame(i, n.width, n.height)?;
     let data = doc.images.get(&i.image)?;
@@ -139,9 +142,14 @@ fn flutter_crop(doc: &Document, n: &Node, i: &ImagePaint) -> Option<String> {
     if !(sx.is_finite() && sx > 0.0) || (sy - sx).abs() > 1e-3 * sx {
         return None;
     }
-    // An alignment of -1 puts the picture's edge on the box's near edge, 1 on its far one.
-    let align = |at: f64, room: f64| if room.abs() < 1e-9 { 0.0 } else { 2.0 * at / room - 1.0 };
-    Some(format!("fit: BoxFit.none, alignment: Alignment({}, {}), scale: {}", num6(align(x, n.width - w)), num6(align(y, n.height - h)), num6(sx)))
+    // An alignment of -1 puts the picture's edge on the box's near edge, 1 on its far one. A picture
+    // as long as the box along an axis has every alignment put it at 0 there, so any other offset is lost.
+    let align = |at: f64, room: f64| match room.abs() < 0.01 {
+        true => (at.abs() < 0.01).then_some(0.0),
+        false => Some(2.0 * at / room - 1.0),
+    };
+    let (ax, ay) = (align(x, n.width - w)?, align(y, n.height - h)?);
+    Some(format!("fit: BoxFit.none, alignment: Alignment({}, {}), scale: {}", num6(ax), num6(ay), num6(sx)))
 }
 
 /// What a layer's Flutter code leaves out, as `//` lines at `pad`: its pattern fills, and each
