@@ -343,7 +343,7 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     } else if app.ui.comments.open.is_some() || app.ui.comments.draft.is_some() {
         app.ui.comments.close();
     }
-    finish(app, pres);
+    finish(app, &ctx, pres);
     link_notice(app, pres, &ctx, Id::unique("present_link_notice").with(window));
     app.ui.present_view = pres.view;
     // A tab changes the file only while it plays the one in front; a window always changes its own.
@@ -531,12 +531,13 @@ fn poll_pads(app: &mut FigApp, p: &mut Presenter, ctx: &egui::Context) {
     crate::repaint_in(ctx, PAD_POLL_SECS);
 }
 
-/// After a player's frame: the links it opens and the widget clicks it took. Every link waits in
+/// After a player's frame: the links it opens, the widget clicks it took and the widget timers due
+/// on its copy. Every link waits in
 /// [`link_notice`] — to a website or to the mail app (#1096). Skipping the notice opens at once
 /// only a link the viewer's own click, press, drag or key fired, one per frame, and never while a
 /// notice shows: a delay or the pointer passing over a layer never opens anything unasked. A
 /// further link that fires while the notice shows is dropped, whatever fired it.
-fn finish(app: &mut FigApp, p: &mut Presenter) {
+fn finish(app: &mut FigApp, ctx: &egui::Context, p: &mut Presenter) {
     let skipped = app.session.prefs.link_notice_skipped;
     let mut opened = false;
     for (u, asked, new_tab) in p.urls.drain(..) {
@@ -550,8 +551,17 @@ fn finish(app: &mut FigApp, p: &mut Presenter) {
             p.press = None;
         }
     }
-    if let Some(e) = p.click_widgets(&app.session) {
+    let run = p.click_widgets(&app.session);
+    if let Some(e) = run.error {
         app.toast(e);
+    }
+    // The frame was drawn before the callbacks: what they changed shows in the next one, at once,
+    // and the next widget timer on the player's copy wakes it.
+    if run.changed {
+        ctx.request_repaint();
+    }
+    if let Some(wait) = run.next {
+        ctx.request_repaint_after(wait);
     }
 }
 
@@ -757,6 +767,11 @@ fn selected_frame(ds: &figcraft_engine::DocState) -> Option<NodeId> {
 }
 
 impl Pane {
+    /// The open file it previews.
+    pub(crate) fn doc_uid(&self) -> u64 {
+        self.doc_uid
+    }
+
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
         Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None }
@@ -944,7 +959,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             app.toast(tr("Link copied"));
         }
     }
-    finish(app, &mut pane.player);
+    finish(app, ctx, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
     match action {
         Some(BarAction::Close) => {}

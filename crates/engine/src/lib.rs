@@ -582,6 +582,8 @@ mod live_layer_link_tests;
 #[cfg(test)]
 mod live_library_tests;
 #[cfg(test)]
+mod live_opening_page_tests;
+#[cfg(test)]
 mod live_peer_cap_tests;
 #[cfg(test)]
 mod live_share_tests;
@@ -609,6 +611,8 @@ mod measure_tests;
 mod menu_gaps_tests;
 #[cfg(test)]
 mod mind_map_handle_tests;
+#[cfg(test)]
+mod motion_svg_tests;
 #[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
@@ -921,6 +925,8 @@ mod widget_input_tests;
 mod widget_panel_tests;
 #[cfg(test)]
 mod widget_shapes_tests;
+#[cfg(test)]
+mod widget_timer_tests;
 #[cfg(test)]
 mod widgets_tests;
 #[cfg(test)]

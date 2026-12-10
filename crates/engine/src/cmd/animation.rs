@@ -71,12 +71,14 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format? (gif, the default, or css), path?, scale? (gif)} (gif: the page's first visible top-level frame, or `node`, played over the page's timeline: one frame every 1/fps up to the duration, looping forever when the timeline loops and playing once otherwise; returns the file's `path`, or its base64 `data`, with `frames`, `width`, `height` and `warnings` (past 50 fps, frames left out so the GIF keeps the timeline's timing; semi-transparent pixels, which GIF can't keep); a page without animation is refused. css: one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written)",
+            "{page?, node?, format? (gif, the default, css or svg), path?, scale? (gif), svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (gif:the page's first visible top-level frame, or `node`, played over the page's timeline: one frame every 1/fps up to the duration, looping forever when the timeline loops and playing once otherwise; returns the file's `path`, or its base64 `data`, with `frames`, `width`, `height` and `warnings` (past 50 fps, frames left out so the GIF keeps the timeline's timing; semi-transparent pixels, which GIF can't keep); a page without animation is refused. css: one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written. svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)})",
             false,
             motion_export
         ),
     ]
 }
+
+mod smil;
 
 /// The property a name picks (`Opacity`, `Position`, `Stop 2 color`…), case-insensitively.
 fn prop_param(cmd: &str, p: &Value) -> Result<AnimProperty> {
@@ -442,12 +444,13 @@ fn motion_timeline(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"duration": settings.duration_ms, "fps": settings.fps, "loop": settings.looping}))
 }
 
-/// `motion.export`: the timeline as a GIF (the default) or as CSS.
+/// `motion.export`: the timeline as a GIF (the default), as CSS or as animated SVG.
 fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
     match string(p, "format").map(|f| f.trim().to_ascii_lowercase()).as_deref() {
         None | Some("gif") => motion_gif(s, p),
         Some("css") => motion_css(s, p),
-        Some(other) => Err(bad("motion.export", format!("`format` must be gif or css, not `{other}`"))),
+        Some("svg") => smil::export(s, p),
+        Some(other) => Err(bad("motion.export", format!("`format` must be gif, css or svg, not `{other}`"))),
     }
 }
 

@@ -64,6 +64,12 @@ pub struct Runtime {
     /// Plugins installed or replaced this session: what was drawn from a plugin's files (its icon)
     /// is drawn again when it changes.
     pub installs: u64,
+    /// Which install of each plugin is the current one: `installs` when it was last installed or
+    /// replaced (none: it was installed when the session started). A widget timer belongs to the
+    /// install that asked for it and never calls back another one.
+    pub(crate) generations: HashMap<String, u64>,
+    /// Widget timers waiting to fire (API 13), in every open file.
+    pub(crate) timers: Vec<crate::widgets::PendingTimer>,
     /// Where the installation's plugin rater id is kept across the app's windows (the desktop app
     /// sets it; see [`crate::plugin_directory::RaterStore`]).
     pub rater_store: crate::plugin_directory::SharedRater,
@@ -801,8 +807,10 @@ pub(crate) fn register(s: &mut Session, entry: InstalledPlugin, wasm: Vec<u8>) -
         s.plugins.modules.remove(&id);
     }
     close_panel(s, &id);
+    crate::widgets::drop_timers(s, &id);
     s.plugins.unsaved = true;
     s.plugins.installs += 1;
+    s.plugins.generations.insert(id.clone(), s.plugins.installs);
     let list = &mut s.prefs.plugins;
     match list.iter_mut().find(|x| x.manifest.id == id) {
         Some(slot) => {
@@ -827,6 +835,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     s.plugins.unsaved = true;
     s.plugins.modules.remove(&id);
     close_panel(s, &id);
+    crate::widgets::drop_timers(s, &id);
     if s.plugins.last.as_ref().is_some_and(|(last, ..)| *last == id) {
         s.plugins.last = None;
     }
@@ -900,7 +909,11 @@ pub(crate) fn call_plugin(
 }
 
 /// What `plugin.run` and `plugin.event` return.
-fn report(s: &Session, id: &str, command: &str, out: RunOutput) -> Value {
+fn report(s: &Session, id: &str, command: &str, mut out: RunOutput) -> Value {
+    // Only a widget's callback can be called back later.
+    if !out.timers.is_empty() {
+        out.logs.push("widget_timer: ignored, only a widget's callback can ask for a timer".into());
+    }
     let output = serde_json::from_str::<Value>(&out.output).unwrap_or(Value::String(out.output));
     let panel = s.plugins.panel(id).map(OpenPanel::describe);
     json!({"plugin": id, "command": command, "output": output, "logs": out.logs, "calls": out.calls, "fuel": out.fuel, "panel": panel})

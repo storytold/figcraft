@@ -210,3 +210,54 @@ fn lines_and_svg_are_checked() {
         assert!(e.contains(why), "{layer}: {e}");
     }
 }
+
+/// A module that asks for each of `requests` with `widget_timer` and outputs the statuses, one
+/// digit each.
+fn timer_module(requests: &[String]) -> Vec<u8> {
+    let mut data = String::new();
+    let mut calls = String::new();
+    let mut at = 1000;
+    for (i, r) in requests.iter().enumerate() {
+        data.push_str(&format!("(data (i32.const {at}) \"{}\")", r.replace('\\', "\\\\").replace('"', "\\\"")));
+        calls.push_str(&format!("(i32.store8 (i32.const {i}) (i32.add (i32.const 48) (call $timer (i32.const {at}) (i32.const {}))))", r.len()));
+        at += r.len() + 1;
+    }
+    let wat = format!(
+        r#"(module
+          (import "figcraft" "widget_timer" (func $timer (param i32 i32) (result i32)))
+          (import "figcraft" "set_output" (func $set_output (param i32 i32)))
+          (memory (export "memory") 1)
+          {data}
+          (func (export "figcraft_run") (param $n i32) (result i32)
+            {calls}
+            (call $set_output (i32.const 0) (i32.const {}))
+            (i32.const 0)))"#,
+        requests.len()
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+#[test]
+fn widget_timers_are_checked_kept_once_per_name_and_capped() {
+    use crate::widget::{MAX_TIMER_MS, MAX_TIMERS, MIN_TIMER_MS};
+    let mut requests = vec![
+        json!({"name": "tick", "afterMs": 1000}).to_string(),
+        // The same name replaces the first.
+        json!({"name": "tick", "afterMs": 2000, "whilePresenting": true}).to_string(),
+        json!({"afterMs": MIN_TIMER_MS}).to_string(),
+        json!({"afterMs": MIN_TIMER_MS - 1.0}).to_string(),
+        json!({"afterMs": MAX_TIMER_MS + 1.0}).to_string(),
+        json!({"name": "a b", "afterMs": 1000}).to_string(),
+        "not json".to_string(),
+    ];
+    // Two are pending: names up to the cap, and one more.
+    requests.extend((0..MAX_TIMERS - 1).map(|i| json!({"name": format!("t{i}"), "afterMs": 500}).to_string()));
+    let wasm = timer_module(&requests);
+    let out = Instance::new(&wasm, &Limits::default()).unwrap().call("{}", &mut Quiet).unwrap();
+    let expected = format!("0001111{}1", "0".repeat(MAX_TIMERS - 2));
+    assert_eq!(out.output, expected, "valid, replaced, valid; four refused; then names until the cap");
+    assert_eq!(out.timers.len(), MAX_TIMERS);
+    let tick = out.timers.iter().find(|t| t.name == "tick").unwrap();
+    assert!(tick.after_ms > 1000.0 && tick.while_presenting, "the later request with a name wins");
+    assert!(out.timers.iter().any(|t| t.name == "timer" && !t.while_presenting), "a timer without a name gets one");
+}

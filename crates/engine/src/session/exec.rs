@@ -141,6 +141,8 @@ impl Session {
                 let tab_before = before.as_ref().map(|b| b.3);
                 self.after_command(spec, before);
                 self.apply_view_prefs();
+                // A deleted widget or a closed file takes its timers with it.
+                crate::widgets::prune_timers(self);
                 // A command that selected something else or went elsewhere ends the way back.
                 self.drop_stale_return_point(tab_before);
                 // A save brought in from another app (`image.syncEdits`) is no command of the user's to repeat.
