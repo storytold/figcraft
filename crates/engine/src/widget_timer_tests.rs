@@ -219,7 +219,7 @@ fn timers_are_capped_per_widget_and_have_a_shortest_delay() {
 }
 
 #[test]
-fn timers_need_api_10() {
+fn timers_need_api_13() {
     let mut s = Session::new();
     install(&mut s, manifest(12), &ticker());
     let e = err(&mut s, "widget.insert", json!({"plugin": ID}));

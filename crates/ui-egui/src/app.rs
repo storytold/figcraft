@@ -167,8 +167,8 @@ impl FigApp {
     }
 
     /// The open files a prototype of plays now, in any window: presented in a window (its present
-    /// tab's file), in a window that only presents (its files), or in a preview pane (over the
-    /// canvas or in a window of its own). Their widget timers wait unless they asked not to.
+    /// tab's file), in a window that only presents (its files), in a presentation window of its
+    /// own, or in a preview pane (over the canvas or in a window of its own). Their widget timers wait unless they asked not to.
     pub(crate) fn presented_files(&self) -> Vec<u64> {
         let mut out = Vec::new();
         // The window drawing now has its state in the app; the one it swapped out (the main
@@ -197,6 +197,9 @@ impl FigApp {
         }
         if let Some(pane) = &ui.preview {
             out.push(pane.doc_uid());
+        }
+        if let Some(w) = &ui.present_window {
+            out.push(w.doc_uid);
         }
     }
 

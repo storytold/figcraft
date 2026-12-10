@@ -486,6 +486,22 @@ fn file_timers_wait_while_a_prototype_plays_full_window_or_in_the_preview_pane()
 }
 
 #[test]
+fn file_timers_wait_while_a_prototype_plays_in_a_presentation_window() {
+    let (mut u, a) = timer_setup();
+    // A platform that can open windows: one that can't presents in a tab instead.
+    u.ctx.set_embed_viewports(false);
+    u.run("proto.present", json!({"window": true, "start": a}));
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.present_window.is_some(), "presented in a window of its own");
+    let w = insert_ticker(&mut u, a);
+    past_due(&mut u);
+    assert_eq!(state(u.app.session.doc().unwrap(), w), r#"{"n":1}"#, "held while the window presents");
+    u.app.ui.present_window = None;
+    past_due(&mut u);
+    assert_eq!(state(u.app.session.doc().unwrap(), w), r#"{"n":3}"#, "fired once the window closed");
+}
+
+#[test]
 fn a_widget_clicked_in_the_prototype_keeps_its_presenting_timers_on_the_copy() {
     let (mut u, a) = timer_setup();
     let w = insert_ticker(&mut u, a);

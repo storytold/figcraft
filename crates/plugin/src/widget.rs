@@ -1,4 +1,4 @@
-//! Widgets (ABI v3; editable text fields and a property menu since v4, timers since v10): a plugin draws a layer on
+//! Widgets (ABI v3; editable text fields and a property menu since v4, timers since v13): a plugin draws a layer on
 //! the canvas by describing it, and FigCraft builds the layers. The description comes from the plugin, so it is untrusted: [`WidgetRender::parse`]
 //! checks its size, node count, depth, numbers, strings, colours and image sizes before the engine
 //! sees it. The engine decides where the layers go (only inside the widget's own layer).
