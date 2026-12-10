@@ -769,8 +769,9 @@ fn project_of(name: &str) -> Option<(&str, &str)> {
 }
 
 /// `projects from-names`: each team file in no project whose name is `PROJECT · NAME` goes into
-/// project PROJECT (an existing one by that name, case aside, or a new one) and is renamed NAME.
-/// What it did (or, with `dry_run`, would do); `Err` with the same report when something failed.
+/// project PROJECT (an existing one by that name, case aside, or a new one) and is renamed NAME. A
+/// file private to a member is skipped: the whole team sees a project's name. What it did (or,
+/// with `dry_run`, would do); `Err` with the same report when something failed.
 fn from_names(cfg: &Config, dry_run: bool) -> Result<String, String> {
     let (mut files, projects) = team_projects(cfg)?;
     // By name: the same list makes the same projects, spelled the same, whatever changed last.
@@ -784,6 +785,14 @@ fn from_names(cfg: &Config, dry_run: bool) -> Result<String, String> {
     let mut failed = false;
     for f in files.iter().filter(|f| f.project.is_none()) {
         let Some((project, title)) = project_of(&f.team.file.name) else { continue };
+        if f.private_to.is_some() {
+            let _ = writeln!(
+                out,
+                "Skipped file {} ({}): it is private to a member, and the whole team sees a project.",
+                f.team.file.id, f.team.file.name
+            );
+            continue;
+        }
         let project = match store::projects::project_name(project) {
             Ok(p) => p,
             Err(e) => {

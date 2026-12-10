@@ -356,12 +356,13 @@ or in none.
   project apps from before projects group them under) move them into real projects with
   `figcraft-server projects from-names`: each team file in no project named that way goes into
   project PROJECT (the one by that name, case aside, or a new one, spelled as the first such file
-  in name order spells it) and is renamed NAME. It prints each file it moved and each project it
-  made; `--dry-run` prints what it would do and changes nothing. A file is moved first and renamed
-  after, so one that couldn't be moved keeps its name; files already in a project are left alone,
-  so running it again changes nothing. Through a running server it makes at most 60 changes a
-  minute (the address's budget, see [Resource limits](#resource-limits)), waiting when it needs
-  more.
+  in name order spells it) and is renamed NAME. A file private to a member is skipped, and said
+  so: the whole team sees a project, and its name would tell what the file is. It prints each file
+  it moved and each project it made; `--dry-run` prints what it would do and changes nothing. A
+  file is moved first and renamed after, so one that couldn't be moved keeps its name; files
+  already in a project are left alone, so running it again changes nothing. Through a running
+  server it makes at most 60 changes a minute (the address's budget, see
+  [Resource limits](#resource-limits)), waiting when it needs more.
 - **What the server keeps.** `projects.json` in the data directory, written atomically: each
   project's id (12 hex digits), name, when it was made and by whom (a member's id, or `operator`),
   and the project of each file in one. A removed file drops out of it, and a removed project takes
@@ -582,7 +583,7 @@ port as everything else; no other service is involved.
 | `figcraft-server projects create NAME` / `projects rename ID NAME` | A new project (its id is printed) / a project's new name |
 | `figcraft-server projects remove ID` | Remove a project: its files stay on the team list, in no project |
 | `figcraft-server projects move FILE ID\|none` | Put a file of the team list in a project, or in none |
-| `figcraft-server projects from-names [--dry-run]` | Put each team file in no project named `PROJECT · NAME` into project PROJECT (made when missing), renamed NAME; prints what it did, or with `--dry-run` what it would do |
+| `figcraft-server projects from-names [--dry-run]` | Put each team file in no project named `PROJECT · NAME` into project PROJECT (made when missing), renamed NAME, skipping private files; prints what it did and skipped, or with `--dry-run` what it would do |
 | `figcraft-server plugins [list]` | The plugin directory: every plugin, its versions, author, access, size, rating (average and count) and SHA-256 |
 | `figcraft-server plugins remove ID [--version V]` | Unpublish a version of a plugin, or every version |
 | `figcraft-server plugins clear-ratings ID` | Forget every rating of a plugin |

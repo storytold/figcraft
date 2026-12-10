@@ -429,6 +429,31 @@ fn without_members_private_files_are_refused_and_kept_off_the_open_team_list() {
     assert!(failed(&ask(server.addr(), Admin::SetArchived { file, archived: true }), MEMBERS_ONLY));
 }
 
+/// `projects from-names` makes no project from a private file's name: the whole team sees
+/// projects, so "Secret · Plan" would tell everyone there is a "Secret".
+#[test]
+fn from_names_skips_private_files_and_says_so() {
+    let dir = TempDir::new("privacy-from-names");
+    let cfg = crew(dir.path());
+    let run = |command: Command| cli::run(&Cli { config: cfg.clone(), command });
+    let server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let (ada_key, ada) = member(dir.path(), addr, "Ada", Access::Edit, true);
+    let (mut team, _) = open_team(addr, &ada_key).unwrap();
+    let secret = publish(&mut team, "Secret · Plan");
+    let home = publish(&mut team, "Website · Home");
+    assert_eq!(private(&mut team, &secret, Some(&ada.id)), AdminReply::Done);
+    let skipped = format!("Skipped file {secret} (Secret · Plan): it is private");
+    let dry = run(Command::ProjectsFromNames { dry_run: true }).unwrap();
+    assert!(dry.contains(&skipped) && dry.contains("Would move 1 file") && !dry.contains("project Secret"), "{dry}");
+    let done = run(Command::ProjectsFromNames { dry_run: false }).unwrap();
+    assert!(done.contains(&skipped) && done.contains("Moved 1 file"), "{done}");
+    let AdminReply::TeamProjects { files, projects, .. } = request(&mut team, Admin::TeamProjects) else { panic!("no team list") };
+    assert_eq!(projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Website"]);
+    let named = |id: &str| files.iter().find(|f| f.team.file.id == id).map(|f| (f.team.file.name.as_str(), f.project.is_some()));
+    assert_eq!((named(&secret), named(&home)), (Some(("Secret · Plan", false)), Some(("Home", true))));
+}
+
 #[test]
 fn the_command_line_makes_files_private_and_archives_them_and_lists_them_so() {
     let dir = TempDir::new("privacy-cli");
