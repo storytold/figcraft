@@ -743,7 +743,8 @@ impl<'a> Exporter<'a> {
         fields.insert("parentId".into(), json!(parent));
         fields.insert("frameId".into(), json!(frame));
         fields.insert("pageId".into(), json!(page_id));
-        fields.insert("fills".into(), Value::Array(self.paints(&node.fills, false)));
+        let (fills, hide_fill_on_export) = self.fills(node, typ);
+        fields.insert("fills".into(), Value::Array(fills));
         fields.insert("strokes".into(), Value::Array(self.strokes(node, typ)));
         appearance_fields(node, &mut fields);
         self.effects(node, &mut fields);
@@ -762,7 +763,7 @@ impl<'a> Exporter<'a> {
         }
         if typ == "frame" {
             fields.insert("showContent".into(), json!(!node.clip));
-            fields.insert("hideFillOnExport".into(), json!(false));
+            fields.insert("hideFillOnExport".into(), json!(hide_fill_on_export));
             if !node.grids.is_empty() {
                 fields.insert("grids".into(), self.grids(node));
             }
@@ -814,6 +815,23 @@ impl<'a> Exporter<'a> {
         }
         objects.push((pid.clone(), shape));
         Some(pid)
+    }
+
+    /// A layer's fills, and whether they are hidden from exports as a whole: Penpot keeps that setting
+    /// per frame, so only a frame whose drawn fills are all hidden from exports keeps it.
+    fn fills(&mut self, node: &Node, typ: &str) -> (Vec<Value>, bool) {
+        let drawn = || node.fills.iter().filter(|p| p.visible);
+        let hide_on_export = typ == "frame" && drawn().next().is_some() && drawn().all(|p| !p.show_in_export);
+        if let NodeKind::Vector { network } = &node.kind
+            && network.regions.iter().flat_map(|r| r.fills.iter().flatten()).any(|p| !p.show_in_export)
+        {
+            self.warn("Fills hidden from exports have no Penpot equivalent; exported as ordinary fills");
+        }
+        if !hide_on_export {
+            return (self.paints(&node.fills, false), false);
+        }
+        let fills: Vec<Paint> = node.fills.iter().map(|p| Paint { show_in_export: true, ..p.clone() }).collect();
+        (self.paints(&fills, false), true)
     }
 
     /// A layer's fields as an auto layout child: its own, and the source's while its parent's layout
