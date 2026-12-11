@@ -169,6 +169,8 @@ impl Session {
         self.tool.overlay.drop_cell = None;
         self.tool.overlay.stamp_target = None;
         let drop_target = self.tool.overlay.drop_target.take();
+        // Why a drop was undone, when the user should hear it (a slot's settings refused it).
+        let mut refusal = None;
         match g {
             Gesture::Move { ids, moved, duplicate, start, deselect, keep, keep_parent, .. } => {
                 if moved {
@@ -203,9 +205,10 @@ impl Session {
                         crate::normalize(ds.doc_mut(), &before);
                     }
                     // Reordering or dragging layers out of an instance (outside its slots), or
-                    // moving layers inside one, are edits only its main can make: the gesture is
-                    // undone.
+                    // moving layers inside one, are edits only its main can make, and a slot takes
+                    // only what its settings allow: the gesture is undone.
                     if self.refused(&moving, true) {
+                        refusal = self.slot_refused(&moving);
                         self.cancel_interaction()?;
                     } else {
                         self.select_dropped_stacks();
@@ -298,7 +301,7 @@ impl Session {
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
         }
-        Ok(())
+        refusal.map_or(Ok(()), |m| Err(crate::EngineError::Disabled(self.tool.tool.label().into(), m)))
     }
 
     /// A Pencil, Marker or Highlighter stroke let go: made as drawn, or as the clean shape a

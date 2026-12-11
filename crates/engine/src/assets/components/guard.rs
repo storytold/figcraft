@@ -3,7 +3,7 @@ use super::rebase::rebase_instance;
 use super::variants::instance_issues;
 use super::{
     ContentAlign, CrossAlign, Document, MainAlign, Node, NodeId, NodeKind, SLOT, Sizing, enclosing_instance, inside_instance, is_instance,
-    owning_instance, structure_locked,
+    owning_instance, slot_def, structure_locked, variant_set,
 };
 
 /// Slot `slot` (inside an instance) takes the instance's own content: the layers it shows (the
@@ -79,6 +79,58 @@ pub fn check_structure_edit(before: &Document, after: &Document) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// Refuse edits that leave an instance's slot content outside its slot's settings: a layer put in
+/// that isn't an instance of a preferred component (or of a variant of a preferred set) when only
+/// those are allowed, more layers than the maximum, or fewer than the minimum. A slot following its
+/// main (the instance switched mains, or the main's default content changed) isn't checked, nor is
+/// a main component's own slot.
+pub fn check_slot_edit(before: &Document, after: &Document) -> Result<(), String> {
+    after.dirty().iter().find_map(|id| slot_refusal(before, after, *id)).map_or(Ok(()), Err)
+}
+
+/// Why the edit from `before` to `after` leaves the content of layer `id`, when it is a slot of an
+/// instance, outside its slot's settings ([`check_slot_edit`]); `None` when it doesn't.
+pub fn slot_refusal(before: &Document, after: &Document, id: NodeId) -> Option<String> {
+    let (n, b) = (after.node(id)?, before.node(id)?);
+    if n.children == b.children || after.is_remote(id) || owning_instance(after, id).is_none() || follows_main(before, after, id) {
+        return None;
+    }
+    let (name, preferred, settings) = slot_def(after, id)?;
+    if settings.preferred_only && !preferred.is_empty() {
+        let allowed = |c: NodeId| match after.node(c).map(|x| &x.kind) {
+            Some(NodeKind::Instance { component, .. }) => {
+                preferred.contains(component) || variant_set(after, *component).is_some_and(|s| preferred.contains(&s))
+            }
+            _ => false,
+        };
+        if let Some(c) = n.children.iter().copied().find(|c| !b.children.contains(c) && !allowed(*c)) {
+            let layer = after.node(c).map(|x| x.name.as_str()).unwrap_or_default();
+            let names: Vec<&str> = preferred.iter().filter_map(|p| after.node(*p)).map(|p| p.name.as_str()).take(3).collect();
+            let more = if preferred.len() > names.len() { ", …" } else { "" };
+            return Some(format!(
+                "\"{layer}\" can't go into the slot \"{name}\": it only takes instances of its preferred components ({}{more})",
+                names.join(", ")
+            ));
+        }
+    }
+    let (count, was) = (n.children.len(), b.children.len());
+    let layers = |k: usize| if k == 1 { "1 layer".to_string() } else { format!("{k} layers") };
+    match (settings.min_items.map(|m| m as usize), settings.max_items.map(|m| m as usize)) {
+        (_, Some(max)) if count > max && count > was => Some(format!("the slot \"{name}\" holds at most {}", layers(max))),
+        (Some(min), _) if count < min && count < was => Some(format!("the slot \"{name}\" needs at least {}", layers(min))),
+        _ => None,
+    }
+}
+
+/// Whether layer `id` of an instance changed with its main in an edit: it mirrors another main
+/// layer now, or the main layer it mirrors gained, lost or reordered layers.
+pub(super) fn follows_main(before: &Document, after: &Document, id: NodeId) -> bool {
+    let source = |d: &Document| d.node(id).and_then(|n| n.source);
+    let children = |d: &Document, s: NodeId| d.node(s).map(|x| x.children.clone());
+    let s = source(after);
+    s != source(before) || s.is_some_and(|s| children(before, s) != children(after, s))
 }
 
 /// Refuse edits an instance doesn't take as overrides ([`refused_override`]); the edit is rolled

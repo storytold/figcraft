@@ -440,6 +440,15 @@ impl Session {
                 (moved && !crate::components::move_allowed(&it.doc, &ds.doc, *m))
                     || crate::components::refused_override(&it.doc, &ds.doc, *m).is_some()
             })
-        })
+        }) || (moved && self.slot_refused(ids).is_some())
+    }
+
+    /// Why moving layers `ids` so far puts into, or takes out of, an instance's slot what its
+    /// settings don't allow ([`crate::components::slot_refusal`] of their new and old parents).
+    pub(super) fn slot_refused(&self, ids: &[NodeId]) -> Option<String> {
+        let ds = self.ds().ok()?;
+        let it = ds.interaction.as_ref()?;
+        let parent = |d: &Document, m: &NodeId| d.node(*m).and_then(|n| n.parent);
+        ids.iter().flat_map(|m| [parent(&ds.doc, m), parent(&it.doc, m)]).flatten().find_map(|p| crate::components::slot_refusal(&it.doc, &ds.doc, p))
     }
 }

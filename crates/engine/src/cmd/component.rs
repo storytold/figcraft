@@ -271,7 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.editProperty",
             "Edit component property",
-            "{id? (component or set), name, newName?, default? (variant properties: that variant takes the top-left place; boolean: the main's bound layers show or hide to match), value? + newValue? (rename a variant value), index? (variant properties: move to this place; the variants' names follow), preferred? (instance swap and slot properties: component or set ids offered first)}",
+            "{id? (component or set), name, newName?, default? (variant properties: that variant takes the top-left place; boolean: the main's bound layers show or hide to match), value? + newValue? (rename a variant value), index? (variant properties: move to this place; the variants' names follow), preferred? (instance swap and slot properties: component or set ids offered first), minItems? + maxItems? (slot properties: the fewest and most layers an instance's slot takes; 0 or null = no limit), preferredOnly? (slot properties: only instances of the preferred components go in), showEmpty? (slot properties: instances outline the slot while it is empty), fillItems? (slot properties: layers put in fill it across its auto layout direction)}",
             true,
             edit_prop
         ),

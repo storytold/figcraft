@@ -398,7 +398,7 @@ fn rename_in_node(n: &mut Node, map: &BTreeMap<NodeId, NodeId>, swaps: &[String]
                         to(default);
                         preferred.iter_mut().for_each(to);
                     }
-                    PropDef::Slot { preferred } => preferred.iter_mut().for_each(to),
+                    PropDef::Slot { preferred, .. } => preferred.iter_mut().for_each(to),
                     _ => {}
                 }
             }
