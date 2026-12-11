@@ -175,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.import",
             "Import",
-            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path)}  SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
+            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
             true,
             import
         ),

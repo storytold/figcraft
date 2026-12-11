@@ -212,7 +212,7 @@ pub fn paste_replace(app: &mut FigApp) {
             let text = match picked {
                 Picked::Contents(_, text) => text,
                 Picked::Unreadable(why) => return app.toast(why),
-                Picked::Path(_) => return,
+                Picked::Path(_) | Picked::Paths(_) => return,
             };
             let svg = String::from_utf8(text).ok().filter(|t| !our_copy(app, t) && figcraft_engine::looks_like_svg(t));
             let mut params = json!({"ids": ids});

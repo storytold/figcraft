@@ -13,6 +13,12 @@ pub trait Services {
     fn pick_open(&mut self, _title: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
     }
+    /// [`Services::pick_open`] for one or more files at once (Place image); never an empty list.
+    /// By default one file, through `pick_open`.
+    fn pick_open_many(&mut self, title: &str, exts: &[&str]) -> ManyFuture {
+        let one = self.pick_open(title, exts);
+        Box::pin(async move { one.await.map(|p| vec![p]) })
+    }
     /// Pick a file and read it, where the platform hands over a file's name and contents rather
     /// than a path to it (the browser). `None`: the platform picks paths ([`Services::pick_open`]).
     fn pick_open_contents(&mut self, _title: &str, _exts: &[&str]) -> Option<ContentsFuture> {
@@ -193,6 +199,9 @@ pub enum Delivery {
 
 pub type DialogFuture = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
 
+/// The files [`Services::pick_open_many`] picked; `None` when the picker was cancelled.
+pub type ManyFuture = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
+
 /// The clipboard's text once it's read ([`Services::clipboard_read_text`]): `Ok(None)` when it
 /// holds none, `Err` when it couldn't be read (the browser was refused, the read timed out).
 pub type TextFuture = Pin<Box<dyn Future<Output = Result<Option<String>, ()>>>>;
@@ -213,18 +222,28 @@ pub(crate) type DialogDone = Box<dyn FnOnce(&mut FigApp, Picked)>;
 /// the picked file couldn't be read.
 pub(crate) enum Picked {
     Path(PathBuf),
+    /// Several files ([`Services::pick_open_many`]), never none.
+    Paths(Vec<PathBuf>),
     Contents(String, Vec<u8>),
     Unreadable(String),
 }
 
 impl Picked {
-    /// The file as `file.open` and `file.import` take it (`Err`: what to tell the user instead).
+    /// The file as `file.open` and `file.import` take it (`Err`: what to tell the user instead);
+    /// of several, the first.
     pub(crate) fn file_params(self) -> Result<Value, String> {
+        self.files().map(|files| files.into_iter().next().unwrap_or_else(|| json!({})))
+    }
+
+    /// Every file picked, each as [`Picked::file_params`] gives it.
+    pub(crate) fn files(self) -> Result<Vec<Value>, String> {
+        let path = |p: &PathBuf| json!({"path": p.to_string_lossy()});
         match self {
-            Picked::Path(p) => Ok(json!({"path": p.to_string_lossy()})),
+            Picked::Path(p) => Ok(vec![path(&p)]),
+            Picked::Paths(paths) => Ok(paths.iter().map(path).collect()),
             Picked::Contents(name, bytes) => {
                 use base64::Engine as _;
-                Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes), "name": name}))
+                Ok(vec![json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes), "name": name})])
             }
             Picked::Unreadable(why) => Err(why),
         }

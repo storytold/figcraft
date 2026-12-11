@@ -511,6 +511,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if key == Key::Escape && crate::selection_spacing::cancel(app, ctx) {
         return true;
     }
+    // Images waiting to be placed: Escape drops the rest.
+    if key == Key::Escape && crate::place_queue::cancel(app) {
+        return true;
+    }
     // The colour picker open: Escape closes it here, before the binding deselects — unless one of
     // its own dropdowns is open, which takes this Escape.
     if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::colorpicker::close_if_open(app) {

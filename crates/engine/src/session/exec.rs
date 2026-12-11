@@ -7,6 +7,9 @@ use super::{
 /// capture to compare with the design.
 fn command_carries_import_bytes(id: &str, params: &Value) -> bool {
     match id {
+        "file.import" if params.get("files").is_some() => {
+            params["files"].as_array().is_some_and(|files| files.iter().any(|f| params::get(f, "data").is_some()))
+        }
         "file.import" | "image.replace" | "inspect.compare" => params::get(params, "data").is_some(),
         "command.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|commands| {
             commands.iter().any(|c| {

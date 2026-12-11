@@ -363,6 +363,8 @@ mod perf_tests;
 #[cfg(test)]
 mod pixel_grid_tests;
 #[cfg(test)]
+mod place_queue_tests;
+#[cfg(test)]
 mod plugin_import_tests;
 #[cfg(test)]
 mod plugin_panel_tests;
@@ -540,6 +542,7 @@ pub use canvas::handles;
 pub use canvas::live_text;
 pub use canvas::measure_overlay;
 pub use canvas::mind_handles;
+pub use canvas::place_queue;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
@@ -617,8 +620,8 @@ pub(crate) use clock::repaint_in;
 pub use clock::{AUTO_SAVE_SECS, AUTOSAVE_SECS, FrameClock, ToastClock};
 pub(crate) use open::{drop_overlay, dropped_bytes, is_document, opens};
 pub use services::{
-    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, NoServices, ReadFuture, Services, TextFuture, browser_can_read, browser_stopped,
-    egui_copy_png, egui_copy_text, save_forgotten_on_open, save_unconfirmed, unreadable,
+    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, ManyFuture, NoServices, ReadFuture, Services, TextFuture, browser_can_read,
+    browser_stopped, egui_copy_png, egui_copy_text, save_forgotten_on_open, save_unconfirmed, unreadable,
 };
 use services::{DialogDone, PickFuture, Picked, RepaintWaker};
 pub use state::{
