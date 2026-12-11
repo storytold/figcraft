@@ -3170,14 +3170,16 @@ through the outlines of its layers.
   hole: areas with paints of their own each by their own fill rule, otherwise all of them by one,
   even-odd when any area is); at most 1,024 path elements. It is stretched along the path (`scatter: false`, the
   default; fitted to the length and one weight across, every side bending with the path) or
-  scattered along it (`scatter: true`; fitted within a circle one weight across). The same name
-  replaces it; a built-in id can't be used, and text, frames, groups, lines and outlines with no
+  scattered along it (`scatter: true`; fitted within a circle one weight across). Without `name`
+  it is named after the layer, numbered past the names already saved (Star, Star 2…), so saving
+  never replaces a brush; a `name` already saved is refused unless `replace: true` replaces that
+  brush. A built-in id can't be used, and text, frames, groups, lines and outlines with no
   area are refused. `stroke.brush`, `node.set {brush}` and `tool.pencilBrush`
   take its name as `preset`, and the stroke carries the shape (`brush.custom`), so it draws the
   same in any file, on the canvas, in PNG, SVG and PDF, after a save and reopen, and after
   `stroke.deleteBrush {name}`. `stroke.brushes` lists the built-in brushes, then the saved ones. In
   the Design panel, Stroke settings ▸ Brush lists the saved brushes after the built-in ones, and
-  *Save as stretch brush* and *Save as scatter brush* save the one selected layer, under its name;
+  *Save as stretch brush* and *Save as scatter brush* save the one selected layer as a new brush, under its name (numbered when taken);
   the canvas and layer right-click menu offers the same two for one such layer, stroked or not.
 - **Pen pressure**: the Pencil records pressure into the stroke's width profile (up to 32 points by
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without

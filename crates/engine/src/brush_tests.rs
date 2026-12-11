@@ -296,6 +296,30 @@ fn pdf_paths(pdf: &[u8]) -> BezPath {
     path
 }
 
+/// Saving never replaces a brush by accident: two shapes of one name, or one shape saved stretched
+/// and then scattered, make brushes of their own; a name given that is saved already is refused
+/// unless `replace` says to replace it.
+#[test]
+fn saving_a_brush_of_a_name_already_saved_makes_a_new_one() {
+    let mut s = Session::new();
+    let star = |s: &mut Session, x: i32| {
+        id(s.execute("node.create", &json!({"type": "star", "x": x, "y": 0, "width": 40, "height": 40, "name": "Star"})).unwrap())
+    };
+    let (a, b) = (star(&mut s, 0), star(&mut s, 100));
+    let name = |s: &mut Session, p: Value| s.execute("stroke.saveBrush", &p).unwrap()["name"].as_str().unwrap().to_string();
+    assert_eq!(name(&mut s, json!({"ids": [a]})), "Star");
+    assert_eq!(name(&mut s, json!({"ids": [b]})), "Star 2");
+    assert_eq!(name(&mut s, json!({"ids": [a], "scatter": true})), "Star 3");
+    let saved = |s: &Session| s.doc().unwrap().brushes.iter().map(|b| (b.name.clone(), b.scatter)).collect::<Vec<_>>();
+    let three = vec![("Star".to_string(), false), ("Star 2".to_string(), false), ("Star 3".to_string(), true)];
+    assert_eq!(saved(&s), three);
+    assert!(s.execute("stroke.saveBrush", &json!({"ids": [b], "name": "Star", "scatter": true})).is_err(), "taken");
+    assert_eq!(saved(&s), three, "nothing replaced");
+    s.execute("stroke.saveBrush", &json!({"ids": [b], "name": "Star", "scatter": true, "replace": true})).unwrap();
+    assert_eq!(saved(&s).first(), Some(&("Star".to_string(), true)), "replaced when asked");
+    assert_eq!(saved(&s).len(), 3);
+}
+
 /// A star saved as a brush is kept in the file, listed after the built-in ones and drawn along a
 /// stroke the same on the canvas and in PNG, SVG and PDF, before and after a save and reopen; the
 /// stroke keeps drawing it once the saved brush is deleted.
@@ -383,7 +407,7 @@ fn a_brush_keeps_the_holes_of_a_vectors_filled_areas() {
                 r.winding = rule;
             }
         }
-        s.execute("stroke.saveBrush", &json!({"ids": [v]})).unwrap();
+        s.execute("stroke.saveBrush", &json!({"ids": [v], "name": "Ring", "replace": true})).unwrap();
         let saved = s.doc().unwrap().brushes.iter().find(|b| b.name == "Ring").cloned().unwrap();
         let brush = figcraft_doc::Brush { custom: Some(Box::new(saved)), ..figcraft_doc::Brush::new("Ring") };
         figcraft_pathops::brush::unit(&brush).unwrap().1

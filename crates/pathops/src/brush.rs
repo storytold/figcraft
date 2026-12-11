@@ -40,8 +40,9 @@ pub const PRESETS: &[Preset] = &[
 pub const MAX_COPIES: usize = 5_000;
 /// Along-path steps of a stretched shape, per subpath.
 const STRETCH_STEPS: usize = 512;
-/// Along-path steps of a stretched shape over the whole path (many subpaths get fewer each).
-const MAX_STRETCH_STEPS: usize = 65_536;
+/// Points a stretched shape adds over the whole path: a detailed shape or many subpaths get
+/// fewer steps along it each.
+pub const MAX_STRETCH_POINTS: usize = 131_072;
 
 /// The most path elements a brush made from a vector layer may have (more draw as no brush).
 pub const MAX_CUSTOM_ELEMENTS: usize = 1_024;
@@ -215,9 +216,19 @@ pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, br
     let mut out = BezPath::new();
     match kind {
         BrushKind::Stretch => {
-            let steps = (MAX_STRETCH_STEPS / lines.len().max(1)).clamp(8, STRETCH_STEPS);
+            // A line takes a point per outline edge plus `steps` per unit the outline travels
+            // along x: sized so the whole path stays within the budget.
+            let flat = flattened(&unit);
+            let travel: f64 = flat.windows(2).map(|w| (w[1].1.x - w[0].1.x).abs()).sum();
+            let per_line = MAX_STRETCH_POINTS / lines.len().max(1);
+            let steps = (per_line.saturating_sub(flat.len()) as f64 / travel.max(1e-9)).floor().clamp(1.0, STRETCH_STEPS as f64) as usize;
             for (k, line) in lines.iter().enumerate() {
-                stretch(&mut out, &unit, line, steps, &scale);
+                // shortcut: subpaths past the budget (more than it has points for the outline
+                // itself) are left undrawn; spread it over them if such paths turn up.
+                if out.elements().len() >= MAX_STRETCH_POINTS {
+                    break;
+                }
+                stretch(&mut out, &flat, line, steps, &scale);
                 if let Some(lm) = marked.get(k) {
                     stretch_joins(&mut out, &unit, line, lm, props.miter_limit.clamp(1.0, 100.0), &scale);
                     for (at_end, cap) in [(false, lm.caps[0]), (true, lm.caps[1])] {
@@ -556,39 +567,51 @@ fn end_cap(
     }
 }
 
-/// `unit` bent along `line` in at most `steps` steps along it: x by length, y across at the scaled
-/// width.
-fn stretch(out: &mut BezPath, unit: &BezPath, line: &Polyline, steps: usize, scale: &dyn Fn(f64) -> f64) {
-    let map = |q: Point| line.at(q.x).map(|(p, n)| p + n * (q.y * scale(q.x)));
-    let (mut last, mut start) = (Point::ZERO, Point::ZERO);
-    // Short steps along x so the shape bends with the path.
-    let line_to = |out: &mut BezPath, last: Point, q: Point| {
-        let n = (((q.x - last.x).abs() * steps as f64).ceil() as usize).clamp(1, steps);
-        for k in 1..=n {
-            if let Some(m) = map(last.lerp(q, k as f64 / n as f64)) {
-                out.line_to(m);
-            }
-        }
-    };
+/// `unit` as straight edges: each point, starting a subpath (`true`) or continuing it, with every
+/// subpath closed back to its start.
+fn flattened(unit: &BezPath) -> Vec<(bool, Point)> {
+    let mut out = Vec::new();
+    let mut start = Point::ZERO;
     kurbo::flatten(unit.iter(), 0.002, |el| match el {
         PathEl::MoveTo(q) => {
-            (last, start) = (q, q);
+            start = q;
+            out.push((true, q));
+        }
+        PathEl::LineTo(q) => out.push((false, q)),
+        // The closing edge bends with the path too (a polygon's last side is often only implied).
+        PathEl::ClosePath => out.push((false, start)),
+        _ => {}
+    });
+    out
+}
+
+/// The outline `flat` ([`flattened`]) bent along `line` in at most `steps` steps along it per unit
+/// of x: x by length, y across at the scaled width.
+fn stretch(out: &mut BezPath, flat: &[(bool, Point)], line: &Polyline, steps: usize, scale: &dyn Fn(f64) -> f64) {
+    let map = |q: Point| line.at(q.x).map(|(p, n)| p + n * (q.y * scale(q.x)));
+    let mut last = Point::ZERO;
+    for (k, &(first, q)) in flat.iter().enumerate() {
+        if first {
+            if k > 0 {
+                out.close_path();
+            }
             if let Some(m) = map(q) {
                 out.move_to(m);
             }
+        } else {
+            // Short steps along x so the shape bends with the path.
+            let n = (((q.x - last.x).abs() * steps as f64).ceil() as usize).clamp(1, steps);
+            for i in 1..=n {
+                if let Some(m) = map(last.lerp(q, i as f64 / n as f64)) {
+                    out.line_to(m);
+                }
+            }
         }
-        PathEl::LineTo(q) => {
-            line_to(out, last, q);
-            last = q;
-        }
-        PathEl::ClosePath => {
-            // The closing edge bends with the path too (a polygon's last side is often only implied).
-            line_to(out, last, start);
-            last = start;
-            out.close_path();
-        }
-        _ => {}
-    });
+        last = q;
+    }
+    if !flat.is_empty() {
+        out.close_path();
+    }
 }
 
 /// Copies of `unit` along `lines`, `brush.spacing` weights apart, jittered. Reversed, they are laid

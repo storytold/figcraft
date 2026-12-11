@@ -480,7 +480,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "stroke.saveBrush",
             "Save as brush",
-            "{ids? (one layer with a closed outline: a shape, or a vector with filled areas), name? (default the layer's name), scatter? (default false: stretched along the path; true: copies scattered along it)} → {name, scatter}  kept in the file and listed after the built-in brushes; a brush with the same name is replaced",
+            "{ids? (one layer with a closed outline: a shape, or a vector with filled areas), name? (default the layer's name, numbered past those already saved: Star, Star 2…), replace? (default false: a `name` already saved is refused; true replaces that brush), scatter? (default false: stretched along the path; true: copies scattered along it)} → {name, scatter}  kept in the file and listed after the built-in brushes",
             true,
             save_brush
         ),

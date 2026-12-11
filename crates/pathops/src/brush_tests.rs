@@ -305,6 +305,30 @@ fn a_segment_with_no_length_before_a_bend_keeps_its_join() {
     assert!(reach(&joined, corner, out) > reach(&plain, corner, out) + 0.5);
 }
 
+/// A detailed stretch outline (a saw of 500 teeth, each crossing the whole length) stays within the
+/// stretch budget over one subpath and over many.
+#[test]
+fn a_detailed_stretch_brush_stays_within_its_budget() {
+    use crate::brush::MAX_STRETCH_POINTS;
+    use figcraft_doc::BrushShape;
+    let mut saw = String::from("M0 0");
+    for i in 0..500 {
+        saw.push_str(&format!(" L100 {} L0 {}", 2 * i + 1, 2 * i + 2));
+    }
+    saw.push_str(" L-10 500 Z");
+    let b = Brush { custom: Some(Box::new(BrushShape { name: "Saw".into(), scatter: false, path: saw })), ..brush("Saw") };
+    let mut many = BezPath::new();
+    for k in 0..300 {
+        many.move_to((0.0, f64::from(k) * 20.0));
+        many.line_to((200.0, f64::from(k) * 20.0));
+    }
+    for path in [line(200.0), many] {
+        let out = outline(&path, 10.0, &props(10.0, &b), &b).unwrap();
+        assert!(!out.elements().is_empty());
+        assert!(out.elements().len() <= 2 * MAX_STRETCH_POINTS, "{} elements", out.elements().len());
+    }
+}
+
 /// A closed outline becomes a brush shape fitted to brush units; an open, flat or overly detailed
 /// one doesn't, and a stroke carrying a shape that isn't one draws no brush.
 #[test]

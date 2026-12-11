@@ -82,21 +82,44 @@ fn width_profile_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], profile: Opt
 }
 
 /// A brush drawn along a short line across `rect`, as outlines (egui fills only convex shapes).
+/// Its outlines are kept between frames, by brush and size: a detailed saved brush is outlined
+/// once, not every frame its menu is open.
 pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col: Color32) {
     use figcraft_geom::kurbo::{self, PathEl};
-    let mut line = figcraft_geom::BezPath::new();
-    line.move_to((0.0, 0.0));
-    line.line_to((f64::from(rect.width()), 0.0));
-    let props = StrokeProps { weight: f64::from(rect.height()), align: StrokeAlign::Center, brush: Some(brush.clone()), ..Default::default() };
-    let Some(out) = figcraft_pathops::brush::outline(&line, props.weight, &props, brush) else { return };
-    for sub in figcraft_geom::split_subpaths(&out) {
-        let mut pts = Vec::new();
-        kurbo::flatten(sub.iter(), 0.25, |el| {
-            if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
-                pts.push(pos2(rect.min.x + p.x as f32, rect.center().y + p.y as f32));
-            }
-        });
-        painter.add(egui::Shape::closed_line(pts, Stroke::new(1.0, col)));
+    let b = brush;
+    let key = egui::Id::unique((
+        "brush_art",
+        &b.preset,
+        b.custom.as_ref().map(|c| (&c.path, c.scatter)),
+        (b.spacing.to_bits(), b.size_jitter.to_bits(), b.rotation_jitter.to_bits(), b.scatter.to_bits(), b.seed, b.reversed),
+        (rect.width().to_bits(), rect.height().to_bits()),
+    ));
+    let outlines = painter.ctx().memory_mut(|m| m.data.get_temp::<std::sync::Arc<Vec<Vec<egui::Vec2>>>>(key));
+    let outlines = outlines.unwrap_or_else(|| {
+        let mut line = figcraft_geom::BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((f64::from(rect.width()), 0.0));
+        let props = StrokeProps { weight: f64::from(rect.height()), align: StrokeAlign::Center, brush: Some(brush.clone()), ..Default::default() };
+        let out = figcraft_pathops::brush::outline(&line, props.weight, &props, brush).unwrap_or_default();
+        let subs: Vec<Vec<egui::Vec2>> = figcraft_geom::split_subpaths(&out)
+            .iter()
+            .map(|sub| {
+                let mut pts = Vec::new();
+                kurbo::flatten(sub.iter(), 0.25, |el| {
+                    if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
+                        pts.push(egui::vec2(p.x as f32, p.y as f32));
+                    }
+                });
+                pts
+            })
+            .collect();
+        let subs = std::sync::Arc::new(subs);
+        painter.ctx().memory_mut(|m| m.data.insert_temp(key, subs.clone()));
+        subs
+    });
+    let origin = pos2(rect.min.x, rect.center().y);
+    for sub in outlines.iter() {
+        painter.add(egui::Shape::closed_line(sub.iter().map(|v| origin + *v).collect(), Stroke::new(1.0, col)));
     }
 }
 

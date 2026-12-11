@@ -409,23 +409,37 @@ const MAX_BRUSH_NAME: usize = 100;
 const MAX_BRUSHES: usize = 200;
 
 /// `stroke.saveBrush`: one layer's closed outline, fitted to brush units, kept in the file under a
-/// name (the same name replaces it).
+/// name: the one given (a saved brush of that name is replaced only with `replace`), else the
+/// layer's, numbered past the names already taken.
 pub(super) fn save_brush(s: &mut Session, p: &Value) -> Result<Value> {
     use figcraft_pathops::brush::{BrushKind, normalized, preset};
     let cmd = "stroke.saveBrush";
     let [id] = req_targets(cmd, s, p)?[..] else { return Err(bad(cmd, "select one layer")) };
     let scatter = boolean(p, "scatter").unwrap_or(false);
+    let replace = boolean(p, "replace").unwrap_or(false);
     let doc = s.doc_mut()?;
     let n = doc.get(id)?;
     if !crate::cmd::props::can_be_brush(n) {
         return Err(bad(cmd, "a brush is made of a rectangle, ellipse, polygon, star or a vector with filled areas"));
     }
-    let name = string(p, "name").unwrap_or_else(|| n.name.clone()).trim().to_string();
+    let taken = |name: &str| preset(name).is_some() || doc.brushes.iter().any(|x| x.name == name);
+    let name = match string(p, "name") {
+        Some(name) => name.trim().to_string(),
+        None => {
+            let base: String = n.name.trim().chars().take(MAX_BRUSH_NAME - 6).collect();
+            let base = if base.is_empty() { "Brush".to_string() } else { base };
+            // A new brush every time: "Star", then "Star 2", "Star 3"…
+            std::iter::once(base.clone()).chain((2..).map(|k| format!("{base} {k}"))).find(|x| !taken(x)).unwrap_or(base)
+        }
+    };
     if name.is_empty() || name.chars().count() > MAX_BRUSH_NAME {
         return Err(bad(cmd, format!("name: 1–{MAX_BRUSH_NAME} characters")));
     }
     if preset(&name).is_some() {
         return Err(bad(cmd, format!("`{name}` is a built-in brush")));
+    }
+    if !replace && doc.brushes.iter().any(|x| x.name == name) {
+        return Err(bad(cmd, format!("a brush named `{name}` is saved already: pass replace: true to replace it")));
     }
     let kind = if scatter { BrushKind::Scatter } else { BrushKind::Stretch };
     let path = crate::cmd::props::brush_outline(n).and_then(|path| normalized(&path, kind)).ok_or_else(|| {
