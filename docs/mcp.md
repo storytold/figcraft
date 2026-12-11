@@ -1327,9 +1327,14 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   name path in every other variant of its set: the same names from the variant down, and the same
   place among layers of the same name beside it. Variants without one are left alone. Only the
   fields the edit changed go over (a stroke weight leaves the stroke's alignment and dashes alone, a
-  font size the letter spacing), and only those the matching layer has, whatever its type. A fill
-  set this way takes the matching layer's fill off its variable and reaches every one of its
-  characters. A move or turn goes to each layer from where it is, along the parent's axes. It is
+  font size the letter spacing, a variable bound to one field the other bindings), and only those
+  the matching layer has, whatever its type (auto layout only to frames, corner radii only where
+  corners round). A colour goes over whole; a fill or stroke list unlike the edited layer's (another
+  length, a gradient where a colour was edited) takes the edited layer's list. A fill set this way
+  takes the matching layer's fill off its variable and reaches every one of its characters. A move
+  or turn goes to each layer from where it is, along the parent's axes; a new size resizes each
+  layer's own box (a vector's path scales with it). New text leaves each text its own size and
+  place, laid out from its own settings. It is
   the same undo step as the edit, for commands, canvas drags and resizes, and text typed on the
   canvas (the other variants take the text when the edit ends). A layer inside an instance takes
   only what an instance overrides (its fill, not its place). What changes the tree stays in its

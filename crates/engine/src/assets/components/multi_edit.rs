@@ -4,13 +4,14 @@
 use figcraft_geom::{Affine, Point, Vec2};
 use serde_json::{Map, Value};
 
-use super::{BTreeSet, Document, Node, NodeId, owning_component, refused_override, variant_set};
+use super::{BTreeSet, Document, Node, NodeId, NodeKind, owning_component, refused_override, variant_set};
 use crate::cmd::{lists, styles};
 
 /// Fields an edit never carries to another layer: its type, identity and place in the tree; what
 /// ties it to a main component (the main layer it mirrors, its overrides, property bindings, an
 /// instance's main and property values: a swap or a detach is structural); a vector's own path;
-/// and data attached to the layer. The transform goes over as a move ([`Move`]).
+/// and data attached to the layer. The transform goes over as a move ([`Move`]), the size through
+/// `set_size` (a vector's path scales with its box).
 const OWN: &[&str] = &[
     "type",
     "id",
@@ -36,6 +37,8 @@ const OWN: &[&str] = &[
     "board",
     "markdown",
     "transform",
+    "width",
+    "height",
 ];
 
 /// A text's characters and what is laid over their ranges: copied whole when the characters
@@ -44,6 +47,10 @@ const TEXT_CONTENT: &[&str] = &["characters", "runs", "paragraphs"];
 
 /// What places a layer, which a layer inside an instance takes from its main.
 const PLACING: &[&str] = &["constraints", "child_layout", "layout"];
+
+/// Lists whose items an edit changes field by field when the counterpart's list is like the edited
+/// layer's (as long, each changed item of the same kind); otherwise the list goes over whole.
+const LISTS: &[&str] = &["fills", "strokes", "effects", "grids"];
 
 /// One step of a path into a layer's JSON.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,7 +66,27 @@ struct Change {
     value: Option<Value>,
     /// A text style field the edit set on the whole text: the counterpart's ranges take it too.
     runs: bool,
+    /// In an item of a [`LISTS`] list: the list's length and the item's kind before the edit, and
+    /// the whole list after it, written instead where the counterpart's list differs.
+    list: Option<(usize, Option<Value>, Value)>,
 }
+
+impl Change {
+    fn new(path: Vec<Seg>, value: Option<Value>) -> Self {
+        Self { path, value, runs: false, list: None }
+    }
+
+    fn key(&self) -> &str {
+        match self.path.first() {
+            Some(Seg::Key(k)) => k,
+            _ => "",
+        }
+    }
+}
+
+/// A layer's new width and height where the edit changed them (`None`: the counterpart keeps its own).
+#[derive(Clone, Copy, Debug)]
+struct Size(Option<f64>, Option<f64>);
 
 /// How a layer moved in its parent's space: turned (scaled, flipped) about its centre by `turn`,
 /// its centre moved by `by`.
@@ -86,6 +113,10 @@ impl Move {
     }
 }
 
+/// What goes to one counterpart: the changed fields, the move, the new size, and whether the
+/// edit set the layer's fills (its characters' own fills go).
+type Plan = (NodeId, Vec<Change>, Option<Move>, Size, bool);
+
 /// Carry the property edits made to layers inside variants since `before` to their counterparts:
 /// the layers at the same name path ([`name_path`]) in each other variant of the set, whatever
 /// their type. Each changed field goes over on its own, and only where the counterpart has such a
@@ -98,17 +129,35 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
     // a real variant edit ever goes past it.
     let Some(changed) = doc.changed_ids(before, 10_000) else { return };
     let edited: BTreeSet<NodeId> = changed.iter().copied().collect();
-    let mut plans: Vec<(NodeId, Vec<Change>, Option<Move>, bool)> = Vec::new();
+    // Layers the edit added, removed, moved in the tree or changed into another type (a detach):
+    // what it changed inside them is part of that, not an edit of their own.
+    let structural: BTreeSet<NodeId> = changed
+        .iter()
+        .copied()
+        .filter(|i| match (before.node(*i), doc.node(*i)) {
+            (Some(old), Some(new)) => old.parent != new.parent || old.kind.type_name() != new.kind.type_name(),
+            _ => true,
+        })
+        .collect();
+    let mut plans: Vec<Plan> = Vec::new();
     for id in changed.iter().filter(|i| text.is_none_or(|t| t == **i)) {
-        let (Some(old), Some(new)) = (before.node(*id), doc.node(*id)) else { continue };
-        if old.parent != new.parent || old.kind.type_name() != new.kind.type_name() {
+        if structural.contains(id) || before.ancestors(*id).iter().any(|a| structural.contains(a)) {
             continue;
         }
+        let (Some(old), Some(new)) = (before.node(*id), doc.node(*id)) else { continue };
         let Some(variant) = owning_component(before, *id).filter(|v| v != id) else { continue };
         let Some(set) = variant_set(before, variant) else { continue };
         let changes = changes(old, new);
-        let moved = if text.is_some() { None } else { Move::of(old, new) };
-        if changes.is_empty() && moved.is_none() {
+        // New characters lay a text out anew: its size and place follow from them, and each
+        // counterpart lays its own text out.
+        let typed = old.kind.text().map(|t| &t.characters) != new.kind.text().map(|t| &t.characters);
+        let moved = if text.is_some() || typed { None } else { Move::of(old, new) };
+        let size = if typed {
+            Size(None, None)
+        } else {
+            Size((old.width != new.width).then_some(new.width), (old.height != new.height).then_some(new.height))
+        };
+        if changes.is_empty() && moved.is_none() && size.0.is_none() && size.1.is_none() {
             continue;
         }
         let Some(path) = name_path(before, variant, *id) else { continue };
@@ -119,18 +168,17 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
                 continue;
             }
             if let Some(twin) = find(before, *other, &path).filter(|t| !edited.contains(t)) {
-                plans.push((twin, changes.clone(), moved, fills));
+                plans.push((twin, changes.clone(), moved, size, fills));
             }
         }
     }
     let twins: Vec<NodeId> = plans.iter().map(|p| p.0).collect();
     let bound = styles::bound_before(doc, &twins);
-    for (twin, changes, moved, fills) in plans {
+    for (twin, changes, moved, size, fills) in plans {
         let Some(orig) = doc.node_arc(twin).cloned() else { continue };
         // A counterpart inside an instance takes only what an instance overrides: the edit without
         // the move and placing, or nothing.
-        let unplaced: Vec<Change> =
-            changes.iter().filter(|c| !matches!(c.path.first(), Some(Seg::Key(k)) if PLACING.contains(&k.as_str()))).cloned().collect();
+        let unplaced: Vec<Change> = changes.iter().filter(|c| !PLACING.contains(&c.key())).cloned().collect();
         let taken = [(changes, moved), (unplaced, None)].into_iter().any(|(changes, moved)| {
             let mut n = apply(&orig, &changes, fills);
             if let Some(m) = moved {
@@ -139,6 +187,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
             if let Some(slot) = doc.node_mut(twin) {
                 *slot = n;
             }
+            figcraft_layout::set_size(doc, twin, size.0.unwrap_or(orig.width), size.1.unwrap_or(orig.height));
             refused_override(before, doc, twin).is_none()
         });
         if !taken && let Some(slot) = doc.node_mut(twin) {
@@ -158,9 +207,23 @@ fn changes(old: &Node, new: &Node) -> Vec<Change> {
     for k in keys.into_iter().filter(|k| !OWN.contains(&k.as_str()) && a.get(*k) != b.get(*k)) {
         let path = vec![Seg::Key(k.clone())];
         match (text, TEXT_CONTENT.contains(&k.as_str())) {
-            (true, true) => out.push(Change { path, value: b.get(k).cloned(), runs: false }),
+            (true, true) => out.push(Change::new(path, b.get(k).cloned())),
             (false, true) if k == "runs" => {}
-            _ => diff(path, a.get(k), b.get(k), &mut out),
+            _ => {
+                let from = out.len();
+                diff(path, a.get(k), b.get(k), &mut out);
+                if let (true, Some(Value::Array(x)), Some(Value::Array(y))) = (LISTS.contains(&k.as_str()), a.get(k), b.get(k))
+                    && x.len() == y.len()
+                {
+                    for c in &mut out[from..] {
+                        let kind = match c.path.get(1) {
+                            Some(Seg::Index(i)) => x.get(*i).and_then(|item| item.get("type")).cloned(),
+                            _ => None,
+                        };
+                        c.list = Some((x.len(), kind, Value::Array(y.clone())));
+                    }
+                }
+            }
         }
     }
     if !text {
@@ -181,7 +244,8 @@ fn diff(path: Vec<Seg>, a: Option<&Value>, b: Option<&Value>, out: &mut Vec<Chan
         p
     };
     match (a, b) {
-        (Some(Value::Object(x)), Some(Value::Object(y))) => {
+        // A colour is one value: its channels don't go over one by one.
+        (Some(Value::Object(x)), Some(Value::Object(y))) if !is_color(x) && !is_color(y) => {
             let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
             for k in keys.into_iter().filter(|k| x.get(*k) != y.get(*k)) {
                 diff(deeper(Seg::Key(k.clone())), x.get(k), y.get(k), out);
@@ -192,7 +256,21 @@ fn diff(path: Vec<Seg>, a: Option<&Value>, b: Option<&Value>, out: &mut Vec<Chan
                 diff(deeper(Seg::Index(i)), Some(p), Some(q), out);
             }
         }
-        _ => out.push(Change { path, value: b.cloned(), runs: false }),
+        _ => out.push(Change::new(path, b.cloned())),
+    }
+}
+
+fn is_color(m: &Map<String, Value>) -> bool {
+    ["r", "g", "b"].iter().all(|k| m.contains_key(*k)) && m.keys().all(|k| matches!(k.as_str(), "r" | "g" | "b" | "a"))
+}
+
+/// Whether a layer of kind `kind` takes field `key`, as `node.set` decides: auto layout, clipping,
+/// layout grids and scrolling on frame-like layers, corner radii where corners round.
+fn takes(kind: &NodeKind, key: &str) -> bool {
+    match key {
+        "layout" | "clip" | "grids" | "overflow" | "scroll_position" => kind.is_frame_like(),
+        "corners" => kind.has_corner_radius(),
+        _ => true,
     }
 }
 
@@ -205,7 +283,23 @@ fn apply(twin: &Node, changes: &[Change], fills: bool) -> Node {
     }
     let Some(mut v) = json(&base) else { return base };
     let runs = v.get("runs").and_then(Value::as_array).map_or(0, Vec::len);
-    for c in changes {
+    for c in changes.iter().filter(|c| takes(&twin.kind, c.key())) {
+        // An item of a list unlike the edited layer's: the list goes over whole.
+        let c = match &c.list {
+            Some((len, kind, whole)) => {
+                let list = v.get(c.key()).and_then(Value::as_array);
+                let item = match c.path.get(1) {
+                    Some(Seg::Index(i)) => list.and_then(|l| l.get(*i)),
+                    _ => None,
+                };
+                if list.map(Vec::len) == Some(*len) && item.is_some_and(|it| it.get("type") == kind.as_ref()) {
+                    c.clone()
+                } else {
+                    Change::new(vec![Seg::Key(c.key().to_string())], Some(whole.clone()))
+                }
+            }
+            None => c.clone(),
+        };
         let ranges = if c.runs { runs } else { 0 };
         let at_runs = (0..ranges).map(|j| [vec![Seg::Key("runs".into()), Seg::Index(j)], c.path.clone()].concat());
         for path in std::iter::once(c.path.clone()).chain(at_runs) {
@@ -235,6 +329,8 @@ fn json(n: &Node) -> Option<Value> {
         ("constraints", serde_json::to_value(n.constraints)),
         ("child_layout", serde_json::to_value(&n.child_layout)),
         ("styles", serde_json::to_value(&n.styles)),
+        ("bound", serde_json::to_value(&n.bound)),
+        ("var_modes", serde_json::to_value(&n.var_modes)),
     ];
     for (k, f) in full {
         m.insert(k.into(), f.ok()?);

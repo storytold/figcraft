@@ -217,6 +217,144 @@ fn detaching_an_instance_stays_in_its_variant() {
     healthy(&s);
 }
 
+/// "Size=S" and "Size=L", each with what `build` puts in it (given the variant frame and its
+/// index) before the frames become variants of one set.
+fn set_of(s: &mut Session, build: impl Fn(&mut Session, NodeId, usize)) -> [NodeId; 2] {
+    let mut variants = Vec::new();
+    for (k, size) in ["S", "L"].into_iter().enumerate() {
+        let v = idv(&ex(s, "frame.create", json!({"x": k as f64 * 300.0, "y": 0, "width": 200, "height": 100, "name": format!("Size={size}")})));
+        build(s, v, k);
+        variants.push(idv(&ex(s, "component.create", json!({"ids": [v]}))));
+    }
+    ex(s, "component.combineVariants", json!({"ids": variants.clone()}));
+    [variants[0], variants[1]]
+}
+
+#[test]
+fn detaching_a_scaled_instance_leaves_the_other_variants_bindings_alone() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "Round", "type": "number", "value": 4}));
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 300, "width": 20, "height": 20, "name": "Icon"})));
+    let glyph = idv(&ex(&mut s, "shape.rectangle", json!({"x": 2, "y": 2, "width": 16, "height": 16, "parent": f, "props": {"name": "Glyph"}})));
+    ex(&mut s, "variable.bind", json!({"ids": [glyph], "field": "cornerRadius", "variable": "Round"}));
+    let icon = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let [small, large] = set_of(&mut s, |s, v, _| {
+        let i = idv(&ex(s, "instance.create", json!({"component": icon, "x": 0, "y": 0, "parent": v})));
+        ex(s, "transform.scale", json!({"ids": [i], "factor": 0.5}));
+    });
+    let glyph_l = layer(&s, layer(&s, large, "Icon"), "Glyph");
+    assert!(node(&s, glyph_l).bound.contains_key("cornerRadius"));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    let icon_s = layer(&s, small, "Icon");
+    ex(&mut s, "component.detach", json!({"ids": [icon_s]}));
+    assert!(node(&s, layer(&s, layer(&s, small, "Icon"), "Glyph")).bound.is_empty(), "the detached copy baked its radius");
+    assert!(node(&s, glyph_l).bound.contains_key("cornerRadius"), "the other variant's instance keeps its binding");
+    healthy(&s);
+}
+
+#[test]
+fn a_new_colour_replaces_the_counterparts_whatever_it_was() {
+    let mut s = Session::new();
+    let [small, large, xl] = set(&mut s);
+    let (bg_s, bg_l, bg_xl) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"), layer(&s, xl, "Bg"));
+    ex(&mut s, "node.set", json!({"id": bg_s, "props": {"fill": "#000000"}}));
+    ex(&mut s, "node.set", json!({"id": bg_l, "props": {"fill": "#00ff00"}}));
+    ex(&mut s, "node.set", json!({"id": bg_xl, "props": {"fills": []}}));
+    let small_label = layer(&s, small, "Label");
+    let large_label = layer(&s, large, "Label");
+    {
+        use figcraft_color::{Color, Gradient, GradientKind, Paint};
+        let gradient = Paint::gradient(Gradient::default_for(GradientKind::Linear, Color::from_hex("#00ff00").unwrap()));
+        s.ds_mut().unwrap().doc_mut().node_mut(large_label).unwrap().fills = vec![gradient];
+    }
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+
+    ex(&mut s, "node.set", json!({"id": bg_s, "props": {"fill": "#ff0000"}}));
+    assert_eq!(fill(&s, bg_l), "FF0000", "green becomes red, not yellow");
+    assert_eq!(fill(&s, bg_xl), "FF0000", "a layer without a fill takes the new one");
+
+    ex(&mut s, "node.set", json!({"id": small_label, "props": {"fill": "#0000ff"}}));
+    assert_eq!(fill(&s, large_label), "0000FF", "a gradient gives way to the new colour");
+}
+
+#[test]
+fn bindings_go_over_one_by_one() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "ink", "type": "color", "value": "#111111"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "Wide", "type": "number", "value": 120}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": "ink"}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_l], "field": "width", "variable": "Wide"}));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+
+    // The edited layer's last binding goes: the counterpart's other bindings stay.
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": null}));
+    assert!(node(&s, bg_s).bound.is_empty());
+    assert!(node(&s, bg_l).bound.contains_key("width"), "{:?}", node(&s, bg_l).bound);
+    // Its first binding again: added to the counterpart's, not in place of them.
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "height", "variable": "Wide"}));
+    let bound = node(&s, bg_l).bound;
+    assert!(bound.contains_key("width") && bound.contains_key("height"), "{bound:?}");
+}
+
+#[test]
+fn typing_leaves_a_fixed_width_counterpart_its_width() {
+    // The source's width comes from measuring its text.
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    ex(&mut s, "node.set", json!({"id": label_l, "props": {"textAutoResize": "height", "width": 100}}));
+    let width = node(&s, label_l).width;
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::textedit::begin(&mut s, label_s, None, false).unwrap();
+    crate::canvas::textedit::insert(&mut s, "A much longer label").unwrap();
+    crate::canvas::textedit::end(&mut s).unwrap();
+    assert_eq!(text(&s, label_l).characters, "A much longer label");
+    assert!(node(&s, label_s).width > width, "the auto-width source grew: {} {width}", node(&s, label_s).width);
+    assert_eq!(node(&s, label_l).width, width, "the fixed-width counterpart kept its width");
+}
+
+#[test]
+fn auto_layout_goes_only_to_counterparts_that_can_have_it() {
+    let mut s = Session::new();
+    let [small, large] = set_of(&mut s, |s, v, k| {
+        let props = json!({"name": "Box"});
+        if k == 0 {
+            ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50, "parent": v, "name": "Box"}));
+        } else {
+            ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50, "parent": v, "props": props}));
+        }
+    });
+    let (box_s, box_l) = (layer(&s, small, "Box"), layer(&s, large, "Box"));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "node.set", json!({"id": box_s, "props": {"layout": "horizontal", "fill": "#ff0000"}}));
+    assert!(node(&s, box_l).layout.is_none(), "a rectangle has no auto layout");
+    assert_eq!(fill(&s, box_l), "FF0000", "it takes what it has");
+}
+
+#[test]
+fn a_resized_vector_counterpart_scales_its_path() {
+    let mut s = Session::new();
+    let [small, large] = set_of(&mut s, |s, v, k| {
+        let x = 10.0 + 20.0 * k as f64;
+        ex(s, "vector.create", json!({"points": [[x, 10.0], [x + 40.0, 10.0], [x + 20.0, 50.0]], "closed": true, "parent": v, "name": "Icon"}));
+    });
+    let (icon_s, icon_l) = (layer(&s, small, "Icon"), layer(&s, large, "Icon"));
+    let path_width = |s: &Session, id| match &node(s, id).kind {
+        figcraft_doc::NodeKind::Vector { network } => network.bounds().unwrap().width(),
+        _ => panic!("not a vector"),
+    };
+    let before = (node(&s, icon_l).width, path_width(&s, icon_l));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "node.set", json!({"id": icon_s, "props": {"width": before.0 * 2.0}}));
+    assert_eq!(node(&s, icon_l).width, before.0 * 2.0);
+    assert!((path_width(&s, icon_l) - before.1 * 2.0).abs() < 1e-6, "the path scaled with its box");
+}
+
 #[test]
 fn a_counterpart_inside_an_instance_takes_the_fill_but_not_the_move() {
     let mut s = Session::new();
