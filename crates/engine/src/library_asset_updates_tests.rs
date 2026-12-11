@@ -562,6 +562,44 @@ fn a_variable_a_prototype_action_sets_is_on_the_page() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A component and the paint style it links both change: accepting the component alone keeps the
+/// style's version, so its layers keep the style's look and link, and the style stays offered
+/// until it is accepted too.
+#[test]
+fn accepting_a_component_keeps_the_older_style_it_links() {
+    let d = dir("kept-style");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    ex(&mut lib, "style.create", json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#ff0000"}]}));
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    ex(&mut lib, "style.apply", json!({"ids": [f], "style": "Brand"}));
+    let button = idv(&ex(&mut lib, "component.create", json!({"ids": [f]})));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let placed = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0})));
+    ex(&mut lib, "style.update", json!({"style": "Brand", "value": [{"type": "solid", "color": "#00ff00"}]}));
+    ex(&mut lib, "node.set", json!({"id": button, "props": {"opacity": 0.5}}));
+    republish(&mut lib);
+    let (comp, style) = (rows(&mut s, json!({}), "components"), rows(&mut s, json!({}), "styles"));
+    assert_eq!((comp.len(), style.len()), (1, 1), "{comp:?} {style:?}");
+
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [comp[0]["asset"]]}));
+    assert!(s.doc().unwrap().node(placed).unwrap().opacity < 1.0, "the component's change came in");
+    assert_eq!(fill(&s, placed), "FF0000", "the style's older look stays");
+    let linked = |s: &Session| s.doc().unwrap().node(placed).unwrap().styles.fill.clone();
+    assert!(linked(&s).is_some(), "and its link");
+    assert_eq!(rows(&mut s, json!({}), "styles").len(), 1, "the style stays offered");
+
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [style[0]["asset"]]}));
+    assert_eq!(fill(&s, placed), "00FF00", "the style's update reaches the layer");
+    assert!(linked(&s).is_some());
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0);
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The page uses a library variable through a style's binding and another through an alias: both
 /// count as used on the page.
 #[test]
