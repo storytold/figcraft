@@ -764,7 +764,8 @@ impl W<'_> {
 
     /// The visible strokes of `n` as filled outline paths.
     fn stroke_paths(&mut self, n: &Node, xf: Affine, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool, paint_clip: Option<&str>) {
-        let areas = stroke_areas(n, outline, closed);
+        let (areas, offset) = stroke_areas(n, outline, closed);
+        let xf = xf * offset;
         let even = n.stroke.sides.is_some() || (n.stroke.dashes.is_empty() && closed && n.stroke.align != figcraft_doc::StrokeAlign::Center);
         let fr = even.then_some("evenodd");
         let paints: Vec<PaintAttrs> = n.strokes.iter().filter_map(|p| self.paint_attr(p, n.width, n.height)).collect();
@@ -1382,17 +1383,19 @@ fn style_paths(layout: &figcraft_text::TextLayout) -> std::collections::BTreeMap
     by_style
 }
 
-/// The areas `n`'s strokes paint, in layer space. Text is stroked a style at a time in its
-/// layout's own space and moved down after, as the canvas and PDF stroke it, so a wobble or a
-/// brush seeded along the outlines draws the same; a boolean group strokes its `outline`.
-fn stroke_areas(n: &Node, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool) -> Vec<std::sync::Arc<BezPath>> {
+/// The areas `n`'s strokes paint, with what moves them (and their paints) into layer space. Text
+/// is stroked a style at a time in its layout's own space and moved down, outline and paint
+/// together, as the canvas and PDF stroke it, so a wobble or a brush seeded along the outlines
+/// draws the same; a boolean group strokes its `outline`.
+fn stroke_areas(n: &Node, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool) -> (Vec<std::sync::Arc<BezPath>>, Affine) {
     use figcraft_render::draw::stroke_area;
     match &n.kind {
-        NodeKind::Text(_) => figcraft_text::layout_node(n).map_or_else(Vec::new, |(layout, dy)| {
-            style_paths(&layout).values().map(|g| std::sync::Arc::new(Affine::translate((0.0, dy)) * (*stroke_area(n, g, closed)).clone())).collect()
-        }),
-        NodeKind::BooleanOp { .. } => outline.map(|(p, _)| stroke_area(n, p, closed)).into_iter().collect(),
-        _ => figcraft_doc::geometry::stroke_geometry(n).map(|g| stroke_area(n, &g, closed)).into_iter().collect(),
+        NodeKind::Text(_) => figcraft_text::layout_node(n).map_or_else(
+            || (Vec::new(), Affine::IDENTITY),
+            |(layout, dy)| (style_paths(&layout).values().map(|g| stroke_area(n, g, closed)).collect(), Affine::translate((0.0, dy))),
+        ),
+        NodeKind::BooleanOp { .. } => (outline.map(|(p, _)| stroke_area(n, p, closed)).into_iter().collect(), Affine::IDENTITY),
+        _ => (figcraft_doc::geometry::stroke_geometry(n).map(|g| stroke_area(n, &g, closed)).into_iter().collect(), Affine::IDENTITY),
     }
 }
 

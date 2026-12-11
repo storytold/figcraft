@@ -54,3 +54,22 @@ fn a_dynamic_stroke_wobbles_off_its_path_and_survives_a_reopen() {
     s.execute("node.set", &json!({"id": v, "props": {"dynamicStroke": null}})).unwrap();
     assert_eq!(gaps(&s), 0, "off: the stroke follows its path again");
 }
+
+#[test]
+fn a_dynamic_line_is_picked_where_its_wobble_draws_it() {
+    let mut s = Session::new();
+    let line = id(s.execute("shape.line", &json!({"x": 0, "y": 100, "width": 200})).unwrap());
+    s.execute(
+        "node.set",
+        &json!({"id": line, "props": {"strokes": ["#000000"], "strokeWeight": 2, "dynamicStroke": {"frequency": 5, "wiggle": 20}}}),
+    )
+    .unwrap();
+    // A point the stroke paints well away from the straight line (past its weight and the tolerance).
+    let far = (0..200)
+        .flat_map(|x| (8..22).flat_map(move |dy| [(x, 100 + dy), (x, 100 - dy)]))
+        .find(|(x, y)| alpha(&s, f64::from(*x), f64::from(*y)) > 200)
+        .expect("the wobble strays from the line");
+    let doc = s.doc().unwrap();
+    let at = figcraft_geom::kurbo::Point::new(f64::from(far.0), f64::from(far.1));
+    assert_eq!(figcraft_doc::geometry::hit_leaf(doc, s.page().unwrap(), at, 1.0, None), Some(line), "picked at {far:?}");
+}
