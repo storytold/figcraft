@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 /// A "Card" component (300×200 at the origin) with a "Title" text and a "Content" slot (280×140 at
 /// 10,50) holding a default "Placeholder" rectangle. Returns (card, title, content, placeholder).
-fn slot_card(s: &mut Session) -> (NodeId, NodeId, NodeId, NodeId) {
+pub(crate) fn slot_card(s: &mut Session) -> (NodeId, NodeId, NodeId, NodeId) {
     let f = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Card"})));
     let title = idv(&ex(s, "text.create", json!({"text": "Title", "x": 10, "y": 10, "parent": f, "props": {"name": "Title"}})));
     let content = idv(&ex(s, "frame.create", json!({"x": 10, "y": 50, "width": 280, "height": 140, "parent": f, "name": "Content"})));
@@ -24,20 +24,20 @@ fn slot_card(s: &mut Session) -> (NodeId, NodeId, NodeId, NodeId) {
 }
 
 /// A 40×20 "Chip" component at (0, 400) with a red "Dot". Returns (chip, dot).
-fn chip(s: &mut Session) -> (NodeId, NodeId) {
+pub(crate) fn chip(s: &mut Session) -> (NodeId, NodeId) {
     let f = idv(&ex(s, "frame.create", json!({"x": 0, "y": 400, "width": 40, "height": 20, "name": "Chip"})));
     let dot =
         idv(&ex(s, "shape.ellipse", json!({"x": 2, "y": 2, "width": 16, "height": 16, "parent": f, "props": {"name": "Dot", "fill": "#ff0000"}})));
     (idv(&ex(s, "component.create", json!({"ids": [f]}))), dot)
 }
 
-fn refused(s: &mut Session, cmd: &str, p: Value) {
+pub(crate) fn refused(s: &mut Session, cmd: &str, p: Value) {
     let before = s.doc().unwrap().clone();
     assert!(s.execute(cmd, &p).is_err(), "{cmd} {p} should be refused");
     assert_eq!(*s.doc().unwrap(), before, "{cmd} rolled back");
 }
 
-fn props_of(s: &mut Session, id: NodeId) -> Vec<Value> {
+pub(crate) fn props_of(s: &mut Session, id: NodeId) -> Vec<Value> {
     ex(s, "component.properties", json!({"id": id}))["properties"].as_array().cloned().unwrap_or_default()
 }
 

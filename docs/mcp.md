@@ -1984,6 +1984,16 @@ remove and reorder layers there, unlike the rest of an instance). It is a compon
   detach, and instances placed there stand alone (their own overrides, properties and detach).
 - **Reset**: `instance.resetSlot {id}` (or `component.resetOverride {id, group: "slot"}`, or
   `component.resetInstance`) brings back the main's default content.
+- **Settings** (on the main): `component.editProperty {name, minItems?, maxItems?, preferredOnly?,
+  showEmpty?, fillItems?}`; `component.properties` reports the same keys. In an instance's slot, an
+  edit that adds a layer past `maxItems`, removes one below `minItems`, or (with `preferredOnly`)
+  puts in or swaps in anything but an instance of a preferred component or of a variant of a
+  preferred set (with none picked, anything) is refused and rolled back, with the reason (insert,
+  paste, drag, drawing, reparent and swap alike). A limit of 0 or `null` is none, and the minimum can't exceed the maximum. The
+  main's own slot (its default content) isn't limited, and an instance still showing that content
+  follows it. `showEmpty` outlines the empty slots of instances on the canvas without a selection;
+  `fillItems` gives layers put into a slot with auto layout Fill across its direction (the width in a
+  column, the height in a row; nothing in a grid).
 
 `get_node` shows `"slot": "<property>"` on slot layers.
 

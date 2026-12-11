@@ -64,7 +64,37 @@ pub enum PropDef {
     Slot {
         #[serde(default)]
         preferred: Vec<NodeId>,
+        #[serde(default, skip_serializing_if = "SlotSettings::is_default")]
+        settings: SlotSettings,
     },
+}
+
+/// What a slot takes and how it shows in instances ([`PropDef::Slot`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotSettings {
+    /// The fewest layers an instance's slot content may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<u32>,
+    /// The most layers an instance's slot content may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u32>,
+    /// Only instances of the preferred components (or of variants of preferred sets) may be put in
+    /// (with none picked, nothing may).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preferred_only: bool,
+    /// Instances outline the slot while it is empty, not only when selected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_empty: bool,
+    /// Layers put in fill the slot across its auto layout direction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fill_items: bool,
+}
+
+impl SlotSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A component's properties in the order they show: the names in `order` first (as they were
