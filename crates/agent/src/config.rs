@@ -322,9 +322,6 @@ pub struct CliPreset {
     pub install: &'static str,
     /// How to install it on Windows, when that differs ([`CliPreset::install_command`]).
     pub install_windows: Option<&'static str>,
-    /// How to repair a Windows install whose check failed, when reinstalling isn't enough
-    /// ([`CliPreset::repair_command`]).
-    pub repair_windows: Option<&'static str>,
     /// How to sign in, shown when it is installed but signed out.
     pub login: &'static str,
     /// Models offered before the program is asked for its own list (empty: its default only).
@@ -338,7 +335,6 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         blurb: "Use your Claude Pro or Max plan",
         install: "curl -fsSL https://claude.ai/install.sh | bash",
         install_windows: None,
-        repair_windows: None,
         login: "claude auth login",
         models: &["sonnet", "opus", "haiku"],
     },
@@ -348,7 +344,6 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         blurb: "Use your ChatGPT plan",
         install: "brew install codex",
         install_windows: Some(r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#),
-        repair_windows: None,
         login: "codex login",
         models: &[],
     },
@@ -357,12 +352,10 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         kind: ApiKind::OpenCode,
         blurb: "Use the providers OpenCode is signed in to",
         install: "curl -fsSL https://opencode.ai/install | bash",
-        // npm 12 runs a global package's install script (which fetches OpenCode itself) only when
-        // allowed; older npm takes the option and runs it anyway.
-        install_windows: Some("npm install -g --allow-scripts=opencode-ai opencode-ai"),
-        // An install whose script was skipped stays as it is when installed again: npm leaves an
-        // unchanged package alone, so the script is run again by rebuilding it.
-        repair_windows: Some("npm rebuild -g --allow-scripts=opencode-ai opencode-ai"),
+        // OpenCode 2's package. npm 12 runs a global package's install script (which puts
+        // OpenCode's own program in place) only when allowed; older npm takes the option and runs
+        // it anyway.
+        install_windows: Some("npm install -g --allow-scripts=@opencode/cli @opencode/cli"),
         login: "opencode auth login",
         models: &[],
     },
@@ -372,12 +365,6 @@ impl CliPreset {
     /// How to install it on this computer: on Windows when `windows`, else on macOS or Linux.
     pub fn install_command(&self, windows: bool) -> &'static str {
         if windows { self.install_windows.unwrap_or(self.install) } else { self.install }
-    }
-
-    /// How to repair it on this computer when asking it whether it is signed in failed: the
-    /// Windows repair command where there is one, else the install command.
-    pub fn repair_command(&self, windows: bool) -> &'static str {
-        self.repair_windows.filter(|_| windows).unwrap_or_else(|| self.install_command(windows))
     }
 }
 
@@ -548,10 +535,6 @@ mod tests {
         assert!(!windows.contains("brew"));
         let claude = SUBSCRIPTIONS.iter().find(|s| s.kind == ApiKind::ClaudeCode).expect("Claude Code");
         assert_eq!(claude.install_command(true), claude.install, "no Windows command of its own");
-        let opencode = SUBSCRIPTIONS.iter().find(|s| s.kind == ApiKind::OpenCode).expect("OpenCode");
-        assert_ne!(opencode.repair_command(true), opencode.install_command(true), "a broken npm install is rebuilt, not installed again");
-        assert_eq!(opencode.repair_command(false), opencode.install_command(false), "elsewhere the installer repairs it");
-        assert_eq!(codex.repair_command(true), codex.install_command(true), "no repair command of its own");
     }
 
     #[test]

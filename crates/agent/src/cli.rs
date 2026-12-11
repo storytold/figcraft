@@ -29,8 +29,9 @@ pub enum Status {
     /// Installed and signed in (or the program could not tell; the first turn will).
     Ready(PathBuf),
     /// Installed, but asking it whether it is signed in failed: it didn't start, exited with an
-    /// error or took too long. Reinstalling it usually helps.
-    Failed(PathBuf),
+    /// error or took too long. `repair` rebuilds the npm package that owns `program`, when one does
+    /// ([`npm_repair`]); otherwise reinstalling it usually helps.
+    Failed { program: PathBuf, repair: Option<String> },
 }
 
 /// Find the program: the `PATH` the app was started with, then the folders installers use (an app
@@ -161,11 +162,11 @@ fn checked(kind: ApiKind, path: PathBuf) -> Status {
             serde_json::from_str::<Value>(&o).ok().and_then(|v| v.get("loggedIn").and_then(Value::as_bool)).unwrap_or(!o.contains("Not logged in"))
         }),
         ApiKind::Codex => output(&path, &["login", "status"]).map(|o| !o.to_ascii_lowercase().contains("not logged in")),
-        // A launcher left without its program (npm skipped OpenCode's install script) exits with
-        // an error, which is no list of sign-ins.
-        ApiKind::OpenCode => match finished(&path, &["auth", "list"], None) {
-            Some((true, o)) => Some(opencode_signed_in(&o)),
-            _ => return Status::Failed(path),
+        ApiKind::OpenCode => match opencode_auth_list(&path) {
+            Some(o) => Some(opencode_signed_in(&o)),
+            // A launcher left without its program (npm skipped OpenCode's install script) exits
+            // with an error, which is no list of sign-ins.
+            None => return Status::Failed { repair: npm_repair(&path), program: path },
         },
         ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => None,
     };
@@ -175,10 +176,41 @@ fn checked(kind: ApiKind, path: PathBuf) -> Status {
     }
 }
 
-/// Whether `opencode auth list` shows a sign-in: OpenCode 2 ends each one's row with its type,
-/// `stored` or `environment`; OpenCode 1 ends its saved ones with a summary line (`1 credentials`)
-/// and its environment keys with another (`1 environment variable`).
+/// What `opencode auth list` printed: as JSON (OpenCode 2), or as text when the program refused
+/// `--format` (OpenCode 1). `None` when it couldn't answer.
+fn opencode_auth_list(program: &Path) -> Option<String> {
+    match finished(program, &["auth", "list", "--format", "json"], None)? {
+        (true, o) => Some(o),
+        _ => finished(program, &["auth", "list"], None).filter(|(ok, _)| *ok).map(|(_, o)| o),
+    }
+}
+
+/// The command that runs the install script of the npm package `program` is a launcher of again,
+/// for an install that skipped it (npm 12 does unless allowed). Installing the same version again
+/// would leave the package as it is.
+fn npm_repair(program: &Path) -> Option<String> {
+    // On Windows npm writes a `.cmd` launcher naming the package's folder; elsewhere a link to it.
+    let target = if is_batch(program) {
+        String::from_utf8_lossy(&std::fs::read(program).ok()?).into_owned()
+    } else {
+        std::fs::canonicalize(program).ok()?.to_string_lossy().into_owned()
+    };
+    let target = target.replace('\\', "/");
+    ["@opencode/cli", "opencode-ai"]
+        .into_iter()
+        .find(|p| target.contains(&format!("node_modules/{p}/")))
+        .map(|p| format!("npm rebuild -g --allow-scripts={p} {p}"))
+}
+
+/// Whether `opencode auth list` shows a sign-in. OpenCode 2 prints a JSON list of the integrations
+/// with a connection (`--format json`); as text, each row ends with its type, `stored` or
+/// `environment`, right after a source column that a long label fills. OpenCode 1 ends its saved
+/// ones with a summary line (`1 credentials`) and its environment keys with another
+/// (`1 environment variable`).
 fn opencode_signed_in(out: &str) -> bool {
+    if let Some(Ok(Value::Array(integrations))) = serde_json::Deserializer::from_str(out.trim_start()).into_iter::<Value>().next() {
+        return !integrations.is_empty();
+    }
     out.lines().map(plain).any(|l| {
         // Without the box-drawing marks the prompts draw around each line.
         let words: Vec<&str> = l.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).collect();
@@ -186,8 +218,8 @@ fn opencode_signed_in(out: &str) -> bool {
             [n, "credentials"] | [n, "environment", "variable" | "variables"] => n.parse::<u32>().is_ok_and(|n| n > 0),
             // OpenCode 1's heading names the credentials file, whose path may hold any word.
             ["Credentials", ..] => false,
-            [.., "stored" | "environment"] => true,
-            _ => false,
+            [.., last] => last.ends_with("stored") || last.ends_with("environment"),
+            [] => false,
         }
     })
 }
@@ -1123,19 +1155,45 @@ $w = [N.W]::GetConsoleWindow()
         let counted_path = format!("┌  Credentials {dim}D:/Team 1 environment files/opencode/auth.json\n│\n└  0 credentials\n");
         assert!(!opencode_signed_in(&counted_path), "a count in the path is no summary line");
         assert!(!opencode_signed_in(&format!("●  Stored notes {dim}oauth\n")), "the type ends the row, not a name");
+        // OpenCode 2 pads the source to 28 characters; a longer label runs into the type.
+        assert!(opencode_signed_in("OpenCode Go  Production team OpenCode accountstored\n"), "OpenCode 2, a long label");
+        assert!(!opencode_signed_in("No authenticated integrations\n"), "OpenCode 2, signed out");
+        let json = r#"[{ "id": "opencode-go", "name": "OpenCode Go", "connections": [{ "type": "credential", "label": "work" }] }]"#;
+        assert!(opencode_signed_in(&format!("{json}\n\n")), "OpenCode 2 as JSON, signed in");
+        assert!(!opencode_signed_in("[]\n\n"), "OpenCode 2 as JSON, signed out");
     }
 
     #[test]
     fn an_opencode_that_cannot_answer_is_reported_as_failed() {
         let missing = std::env::temp_dir().join("figcraft-cli-no-such-opencode").join("opencode.exe");
-        assert_eq!(checked(ApiKind::OpenCode, missing.clone()), Status::Failed(missing), "it couldn't start");
+        assert_eq!(checked(ApiKind::OpenCode, missing.clone()), Status::Failed { program: missing, repair: None }, "it couldn't start");
         #[cfg(windows)]
         {
-            // npm's launcher when OpenCode's install script was skipped: an error, no list.
-            let stub = launcher_named("opencode-stub", "opencode.cmd", "@echo Error: the postinstall script was not run. 1>&2\n@exit /b 1\n");
-            assert_eq!(checked(ApiKind::OpenCode, stub.clone()), Status::Failed(stub.clone()), "it exited with an error");
+            // npm's launcher for OpenCode 2 when its install script was skipped: an error, no list.
+            let body = "@rem \"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\"\n@echo Error: the postinstall script was not run. 1>&2\n@exit /b 1\n";
+            let stub = launcher_named("opencode-stub", "opencode.cmd", body);
+            let repair = Some("npm rebuild -g --allow-scripts=@opencode/cli @opencode/cli".to_string());
+            assert_eq!(checked(ApiKind::OpenCode, stub.clone()), Status::Failed { program: stub.clone(), repair }, "it exited with an error");
             let _ = std::fs::remove_dir_all(stub.parent().expect("dir"));
         }
+    }
+
+    #[test]
+    fn the_repair_rebuilds_the_npm_package_that_owns_the_launcher() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let shim = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).expect("write");
+            p
+        };
+        let v1 = shim("v1.cmd", "\"%dp0%\\node_modules\\opencode-ai\\bin\\opencode.exe\" %*");
+        assert_eq!(npm_repair(&v1).as_deref(), Some("npm rebuild -g --allow-scripts=opencode-ai opencode-ai"), "OpenCode 1");
+        let v2 = shim("v2.cmd", "\"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" %*");
+        assert_eq!(npm_repair(&v2).as_deref(), Some("npm rebuild -g --allow-scripts=@opencode/cli @opencode/cli"), "OpenCode 2");
+        let other = shim("other.cmd", "\"%dp0%\\..\\apps\\opencode\\opencode.exe\" %*");
+        assert_eq!(npm_repair(&other), None, "not npm's: no package to rebuild");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

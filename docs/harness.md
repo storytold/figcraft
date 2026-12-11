@@ -174,17 +174,20 @@ again**: npm (`%APPDATA%\npm`), pnpm (`%PNPM_HOME%` and `%LOCALAPPDATA%\pnpm`, e
 `%ProgramFiles%\WinGet\Links`). There it takes the
 `.exe`, or for Codex and OpenCode also the `.cmd` launcher pnpm and npm install; a batch launcher
 can't pass a line break in an argument, so those two then get the request on standard input
-(Codex: `-` as the prompt). OpenCode counts as signed in when `opencode auth list` shows a saved
-account or a key in the environment; when that question fails (OpenCode didn't start, exited with
-an error or took too long) the card says it didn't answer and shows the command that repairs it
-(`CliPreset::repair_command`). A card then shows **Connect**, or the install or sign-in command
-with a Copy button; the install command is the one for the platform
-(`CliPreset::install_command`; Codex on Windows: its PowerShell installer; OpenCode on Windows:
-`npm install -g --allow-scripts=opencode-ai opencode-ai`, since npm 12 skips the install script
-that fetches OpenCode unless it is allowed). The repair command is the install command, except
-for OpenCode on Windows: `npm rebuild -g --allow-scripts=opencode-ai opencode-ai`, which runs that
-script again for an install that skipped it (installing the same version again leaves it as it
-is).
+(Codex: `-` as the prompt). OpenCode counts as signed in when `opencode auth list --format json`
+lists an integration (OpenCode 2), or, from an OpenCode that refuses `--format`, when the text of
+`opencode auth list` shows a saved account or a key in the environment (OpenCode 1's summary
+lines; OpenCode 2's rows, which end with the type `stored` or `environment`). When that question
+fails (OpenCode didn't start, exited with an error or took too long) the card says it didn't
+answer. If the program is a launcher npm wrote for `@opencode/cli` (OpenCode 2) or `opencode-ai`
+(OpenCode 1), the card shows the command that runs that package's install script again, such as
+`npm rebuild -g --allow-scripts=@opencode/cli @opencode/cli` (installing the same version again
+would leave it as it is); otherwise it asks the person to reinstall OpenCode and check again. A
+card then shows **Connect**, or the install or sign-in command with a Copy button; the install
+command is the one for the platform (`CliPreset::install_command`; Codex on Windows: its
+PowerShell installer; OpenCode on Windows: `npm install -g --allow-scripts=@opencode/cli
+@opencode/cli`, since npm 12 skips the install script that puts OpenCode's program in place
+unless it is allowed).
 
 A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,
