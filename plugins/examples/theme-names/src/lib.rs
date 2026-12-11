@@ -6,9 +6,9 @@
 //! groups itself and slice names are its own numbered file names, so this only keeps
 //! our layers recognisable before export. Checking only logs the findings, returns
 //! them and remembers the checked layers; fixing renames just the layers with a known
-//! suggested name — and only from that last checked scope, whatever is selected by
-//! then (one undo step, since one run is one undo step) — and leaves the rest for
-//! manual naming.
+//! suggested name — and only from that last checked scope, in the document it was
+//! checked in, whatever is selected by then (one undo step, since one run is one undo
+//! step) — and leaves the rest for manual naming.
 
 use figcraft_plugin_sdk::{Event, Input, Result, Value, call, close_ui, delete_setting, entry, json, log, notify, set_setting, setting, show_ui};
 use std::collections::{HashMap, HashSet};
@@ -120,6 +120,8 @@ struct Scan {
     /// Every layer looked at, flattened, with the name it had at the Check: a Check
     /// remembers these as the scope its Fix may touch.
     views: Vec<(u64, String)>,
+    /// The document the scan ran in (see [`active_document`]), if it answered.
+    document: Option<u64>,
 }
 
 /// The layers one Check looked at, with the name each had then: the only layers a later
@@ -130,6 +132,10 @@ struct Scope {
     views: Vec<(u64, String)>,
     whole_page: bool,
     truncated: bool,
+    /// The document the Check ran in: a Fix in any other document renames nothing, even
+    /// where ids and names happen to match (`None`: checked before a document id could
+    /// be bound, bound to no document at all).
+    document: Option<u64>,
 }
 
 /// The last Check's scope while this module stays loaded (a panel session); a scope too
@@ -177,6 +183,7 @@ fn scope_value(scope: &Scope) -> Value {
         "names": scope.views.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>(),
         "wholePage": scope.whole_page,
         "truncated": scope.truncated,
+        "document": scope.document,
     })
 }
 
@@ -201,6 +208,7 @@ fn scope_from_value(value: &Value) -> Option<Scope> {
         views,
         whole_page: value.get("wholePage").and_then(Value::as_bool).unwrap_or(false),
         truncated: value.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        document: value.get("document").and_then(Value::as_u64),
     })
 }
 
@@ -209,7 +217,7 @@ fn scope_from_value(value: &Value) -> Option<Scope> {
 /// setting is dropped when it does not, so a later Fix can never fall back to a stale
 /// scope). Returns whether the setting was stored.
 fn remember_scope(scan: &Scan) -> bool {
-    let scope = Scope { views: scan.views.clone(), whole_page: scan.whole_page, truncated: scan.truncated };
+    let scope = Scope { views: scan.views.clone(), whole_page: scan.whole_page, truncated: scan.truncated, document: scan.document };
     let stored = scope_value(&scope);
     let persisted = stored.to_string().len() <= MAX_SETTING_BYTES && set_setting(SETTING_SCOPE, &stored).is_ok();
     if !persisted {
@@ -232,6 +240,22 @@ fn remembered_scope() -> Option<Scope> {
         return Some(scope);
     }
     setting(SETTING_SCOPE).and_then(|v| scope_from_value(&v))
+}
+
+/// The id of the document active for this run, from `doc.list` — the read-only command
+/// the manifest asks permission for exactly to learn which open document a checked
+/// scope belongs to (a plugin gets each document's id and `active`, never its path).
+/// The id is unique among the session's open documents. `None` when no document answers.
+fn active_document() -> Option<u64> {
+    let docs = call("doc.list", &json!({})).ok()?;
+    docs.as_array()?.iter().find(|d| d["active"].as_bool().unwrap_or(false)).and_then(|d| d["id"].as_u64())
+}
+
+/// Whether a Fix running against `active` may rename anything from `scope` at all: the
+/// scope belongs only to the document it was checked in. An unbound scope (checked by a
+/// build with no document id to bind) belongs to no document, this one included.
+fn scope_belongs(scope: &Scope, active: Option<u64>) -> bool {
+    scope.document.is_some() && scope.document == active
 }
 
 /// `name` as lower snake_case ASCII, with no trailing "copy" left by duplicating.
@@ -386,6 +410,7 @@ fn analyze(name: &str) -> Option<(String, Option<String>)> {
 
 /// Every layer in scope (the selection, or the whole page), depth first, with its name.
 fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
+    let document = active_document();
     let whole_page = force_page || selection.is_empty();
     let mut layers: Vec<(u64, String)> = Vec::new();
     let mut truncated = false;
@@ -427,7 +452,7 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
     let views = layers.clone();
     let findings =
         layers.into_iter().filter_map(|(id, name)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
-    Ok(Scan { checked, findings, truncated, whole_page, views })
+    Ok(Scan { checked, findings, truncated, whole_page, views, document })
 }
 
 /// The layers of `scope` still present in `current` under the name the Check saw, with
@@ -463,7 +488,7 @@ fn scan_ids(scope: &Scope) -> Result<(Scan, usize, usize)> {
     let views = layers.clone();
     let findings =
         layers.into_iter().filter_map(|(id, name)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
-    Ok((Scan { checked, findings, truncated: scope.truncated, whole_page: scope.whole_page, views }, missing, changed))
+    Ok((Scan { checked, findings, truncated: scope.truncated, whole_page: scope.whole_page, views, document: scope.document }, missing, changed))
 }
 
 /// One finding as a log line, with its names cut short (see [`short`]).
@@ -476,17 +501,39 @@ fn finding_line(finding: &Finding) -> String {
     }
 }
 
+/// The byte length `text` takes inside a JSON string, as serde_json writes it: `"` and
+/// `\` double, the short control escapes are two bytes, other control characters are
+/// `\u00XX` (six), and everything else is its raw UTF-8.
+fn escaped_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum()
+}
+
+/// The bytes one finding takes in the returned JSON, budgeted: its texts JSON-escaped
+/// ([`escaped_len`]) plus a fixed allowance for the object's keys, punctuation, the id
+/// and the separating comma — an upper bound on its serialized size.
+fn finding_bytes(finding: &Finding) -> usize {
+    escaped_len(&finding.name) + finding.suggested.as_ref().map_or(4, |s| escaped_len(s) + 2) + escaped_len(&finding.problem) + 96
+}
+
 /// How many findings a run details, in log and returned JSON alike: at most
-/// [`MAX_REPORTED`], and only while their names and suggestions fit
-/// [`MAX_FINDINGS_BYTES`] bytes between them (whichever cap fills first).
+/// [`MAX_REPORTED`], and only while their [`finding_bytes`] fit [`MAX_FINDINGS_BYTES`]
+/// (whichever cap fills first; the two spare bytes are the findings array's brackets).
+/// The first finding gets no exemption: one too large for the budget is omitted whole
+/// (and counted in the omitted), never shown over budget.
 fn reported_count(scan: &Scan) -> usize {
     let (mut shown, mut bytes) = (0, 0);
     for finding in &scan.findings {
         if shown >= MAX_REPORTED {
             break;
         }
-        let entry = finding.name.len() + finding.suggested.as_ref().map_or(0, |s| s.len());
-        if shown > 0 && bytes + entry > MAX_FINDINGS_BYTES {
+        let entry = finding_bytes(finding);
+        if bytes + entry > MAX_FINDINGS_BYTES - 2 {
             break;
         }
         bytes += entry;
@@ -544,12 +591,13 @@ fn summary(scan: &Scan) -> String {
 /// name-byte caps), with whatever is past them counted as omitted.
 fn findings_json(scan: &Scan) -> Value {
     let shown = reported_count(scan);
-    let bytes: usize = scan.findings.iter().take(shown).map(|f| f.name.len() + f.suggested.as_ref().map_or(0, |s| s.len())).sum();
+    let bytes: usize = scan.findings.iter().take(shown).map(finding_bytes).sum();
     json!({
         "checked": scan.checked,
         "wholePage": scan.whole_page,
         "truncated": scan.truncated,
         "incompleteScan": scan.truncated,
+        "document": scan.document,
         "totalFindings": scan.findings.len(),
         "findingsOmitted": scan.findings.len() - shown,
         "findingsBytes": bytes,
@@ -577,10 +625,11 @@ fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value
 
 /// Fix: rename the layers with a suggestion from the last Check's scope — never from
 /// the current selection or page, which may have changed or emptied since — and only
-/// while each layer still carries the name the Check saw, so another document reusing
-/// its ids is never renamed from (one undo step for the run). Each rename is logged
-/// within the same budget as the findings; the rest is reported but untouched.
-/// Without a previous Check it renames nothing.
+/// in the document the Check ran in, while each layer still carries the name the Check
+/// saw, so another document reusing its ids and names is never renamed from (one undo
+/// step for the run). Each rename is logged within the same budget as the findings;
+/// the rest is reported but untouched. Without a previous Check, or in another
+/// document, it renames nothing.
 fn do_fix() -> Result<Value> {
     let Some(scope) = remembered_scope() else {
         log("theme-names: Fix skipped — run Check first; Fix only renames layers from the last checked scope");
@@ -589,6 +638,13 @@ fn do_fix() -> Result<Value> {
             json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": true, "truncated": false, "incompleteScan": false}),
         );
     };
+    if !scope_belongs(&scope, active_document()) {
+        log("theme-names: Fix skipped — checked in another document — run Check again in this document");
+        notify("Checked in another document — run Check again here; nothing renamed");
+        return Ok(
+            json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": false, "wrongDocument": true, "truncated": false, "incompleteScan": false}),
+        );
+    }
     let (scan, missing, changed) = scan_ids(&scope)?;
     let mut budget = LogBudget::new();
     report(&scan, missing, changed, &mut budget);
@@ -658,6 +714,8 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
             let result = do_fix()?;
             let note = if result["needsCheck"].as_bool().unwrap_or(false) {
                 "Nothing renamed: run Check first — Fix only renames layers from the last checked scope.".to_string()
+            } else if result["wrongDocument"].as_bool().unwrap_or(false) {
+                "Nothing renamed: checked in another document — run Check again in this document.".to_string()
             } else {
                 format!(
                     "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}",
@@ -692,7 +750,7 @@ fn run(input: Input) -> Result<Value> {
     }
     match input.command.as_str() {
         "panel" => panel(
-            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered with their names. Fix then renames only suggested layers from that checked scope whose name is unchanged since the Check (even if the selection changes), in one undo step. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
+            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered with their names, in this document. Fix then renames only suggested layers from that checked scope whose name is unchanged since the Check (even if the selection changes), in one undo step; in another document it renames nothing. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
             &Value::Null,
         ),
         "fix" => do_fix(),
@@ -705,8 +763,8 @@ entry!(run);
 #[cfg(test)]
 mod tests {
     use super::{
-        Finding, LogBudget, Scan, Scope, analyze, finding_line, findings_json, partition_current, remember_scope, remembered_scope, reported_count,
-        scope_from_value, scope_value, short, slugify,
+        Finding, LogBudget, Scan, Scope, analyze, escaped_len, finding_line, findings_json, partition_current, remember_scope, remembered_scope,
+        reported_count, scope_belongs, scope_from_value, scope_value, short, slugify,
     };
 
     /// What `name` would be renamed to, if anything (the fix's suggestion).
@@ -799,16 +857,21 @@ mod tests {
 
     #[test]
     fn a_scope_value_round_trips_its_views_once_each() {
-        let scope = Scope { views: vec![(3, "steps".into()), (1, "BG Dial".into()), (2, "heart".into())], whole_page: true, truncated: true };
+        let scope = Scope {
+            views: vec![(3, "steps".into()), (1, "BG Dial".into()), (2, "heart".into())],
+            whole_page: true,
+            truncated: true,
+            document: Some(7),
+        };
         let parsed = scope_from_value(&scope_value(&scope));
-        assert_eq!(parsed, Some(scope), "ids, expected names and both flags survive the setting");
+        assert_eq!(parsed, Some(scope), "ids, expected names, both flags and the document survive the setting");
         let Some(deduped) =
             scope_from_value(&figcraft_plugin_sdk::json!({"ids": [3, 1, 3, "x", 2], "names": ["a", "b", "dup", "bad", "c"], "wholePage": true}))
         else {
             panic!("a scope object should parse");
         };
         assert_eq!(deduped.views, [(3, "a".into()), (1, "b".into()), (2, "c".into())]);
-        assert!(deduped.whole_page && !deduped.truncated);
+        assert!(deduped.whole_page && !deduped.truncated && deduped.document.is_none());
         // The older ids-only shape has no expected names to bind a Fix to: not a scope.
         assert!(scope_from_value(&figcraft_plugin_sdk::json!({"ids": [1, 2], "wholePage": true})).is_none());
         assert!(scope_from_value(&figcraft_plugin_sdk::json!([1, 2])).is_none());
@@ -817,19 +880,31 @@ mod tests {
 
     #[test]
     fn a_truncated_scan_carries_its_flag_into_the_remembered_scope() {
-        let scan =
-            Scan { checked: 2, findings: Vec::new(), truncated: true, whole_page: true, views: vec![(7, "steps".into()), (9, "heart".into())] };
+        let scan = Scan {
+            checked: 2,
+            findings: Vec::new(),
+            truncated: true,
+            whole_page: true,
+            views: vec![(7, "steps".into()), (9, "heart".into())],
+            document: Some(7),
+        };
         remember_scope(&scan);
         let Some(scope) = remembered_scope() else {
             panic!("the checked scope should be remembered");
         };
         assert!(scope.truncated, "Fix must be able to warn about its incomplete scan");
+        assert_eq!(scope.document, Some(7), "Fix must be able to tell this document from another");
         assert_eq!(scope.views, scan.views);
     }
 
     #[test]
     fn a_layer_whose_name_changed_since_the_check_is_skipped() {
-        let scope = Scope { views: vec![(1, "steps".into()), (2, "BG Dial".into()), (3, "heart".into())], whole_page: false, truncated: false };
+        let scope = Scope {
+            views: vec![(1, "steps".into()), (2, "BG Dial".into()), (3, "heart".into())],
+            whole_page: false,
+            truncated: false,
+            document: Some(7),
+        };
         // Id 1 unchanged, id 2 now carries another layer's name (another document?), id 3 gone.
         let current = vec![(1, "steps".into()), (2, "comp_weather".into())];
         let (kept, missing, changed) = partition_current(&scope, &current);
@@ -846,6 +921,7 @@ mod tests {
             truncated: false,
             whole_page: true,
             views: (0..300).map(|i| (i, "x".into())).collect(),
+            document: None,
         };
         let json = findings_json(&scan);
         assert_eq!(json["totalFindings"].as_u64(), Some(300));
@@ -862,11 +938,45 @@ mod tests {
             truncated: false,
             whole_page: true,
             views: (0..5).map(|i| (i, "x".into())).collect(),
+            document: None,
         };
         assert_eq!(reported_count(&scan), 2);
         let json = findings_json(&scan);
         assert_eq!(json["findings"].as_array().map_or(0, |a| a.len()), 2);
         assert_eq!(json["findingsOmitted"].as_u64(), Some(3));
-        assert_eq!(json["findingsBytes"].as_u64(), Some(200_000));
+        // Per finding: 100,000 name bytes + `null` + "p" + the fixed per-entry allowance.
+        assert_eq!(json["findingsBytes"].as_u64(), Some(2 * (100_000 + 4 + 1 + 96)));
+    }
+
+    #[test]
+    fn a_scope_from_another_document_blocks_fix() {
+        let scope = Scope { views: vec![(1, "steps".into())], whole_page: false, truncated: false, document: Some(7) };
+        assert!(scope_belongs(&scope, Some(7)));
+        assert!(!scope_belongs(&scope, Some(9)), "the same id and name in another document must not rename");
+        assert!(!scope_belongs(&scope, None));
+        let unbound = Scope { document: None, ..scope.clone() };
+        assert!(!scope_belongs(&unbound, Some(7)), "a scope with no document bound belongs nowhere");
+    }
+
+    #[test]
+    fn a_single_giant_finding_is_omitted_instead_of_overflowing_the_budget() {
+        // Escaped lengths: a quote or backslash doubles, a newline is two, \u{1} is six,
+        // and non-ASCII letters stay at their UTF-8 width.
+        assert_eq!(escaped_len("a\"b\nc\\d\u{1}gün"), 20);
+        // Backslashes double when JSON-escaped: 200k of them alone bust the 256 KiB budget,
+        // first finding included — it is omitted whole, never shown over budget.
+        let scan = Scan {
+            checked: 1,
+            findings: vec![Finding { id: 1, name: "\\".repeat(200_000), problem: "p".into(), suggested: None }],
+            truncated: false,
+            whole_page: true,
+            views: vec![(1, "x".into())],
+            document: None,
+        };
+        assert_eq!(reported_count(&scan), 0);
+        let json = findings_json(&scan);
+        assert_eq!(json["findings"].as_array().map_or(99, |a| a.len()), 0);
+        assert_eq!(json["findingsOmitted"].as_u64(), Some(1));
+        assert_eq!(json["findingsBytes"].as_u64(), Some(0));
     }
 }

@@ -7,7 +7,7 @@
   "api": 2,
   "permissions": {
     "access": "write",
-    "commands": ["node.get", "node.find", "object.rename"]
+    "commands": ["node.get", "node.find", "object.rename", "doc.list"]
   },
   "commands": [
     { "id": "panel", "label": "Watchface layer names…" },
