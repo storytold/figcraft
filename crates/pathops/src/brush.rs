@@ -118,7 +118,7 @@ fn band(p: &mut BezPath, f: impl Fn(f64) -> (f64, f64)) {
 }
 
 /// A repeatable pseudo-random number in 0..1 for copy `i`, channel `k` (splitmix64).
-fn rand(seed: u32, i: u64, k: u64) -> f64 {
+pub(crate) fn rand(seed: u32, i: u64, k: u64) -> f64 {
     let mut z = u64::from(seed) ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);

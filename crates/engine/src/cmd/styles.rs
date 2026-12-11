@@ -176,14 +176,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.create",
             "Create variable",
-            "{collection, name, type: color|number|string|boolean, value (default mode) | values {modeName: value}, description?}  a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly), each alone in its object",
+            "{collection, name, type: color|number|string|boolean|easing, value (default mode) | values {modeName: value}, description?}  an easing value is written as an interaction's easing (linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}; proto.interaction.bind binds one to an interaction); a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly), each alone in its object",
             true,
             var_create
         ),
         spec!(
             "variable.set",
             "Set variable value",
-            "{variable, mode? (name or id; default first), value | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops)}",
+            "{variable, mode? (name or id; default first), value (an easing variable's as in variable.create) | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops)}",
             true,
             var_set
         ),
@@ -1282,6 +1282,8 @@ fn var_value(cmd: &str, vars: &Variables, kind: VariableType, for_id: Option<&Va
         VariableType::Number => VariableValue::Number(f64_of(v).ok_or_else(|| bad(cmd, "invalid value"))?),
         VariableType::String => VariableValue::String(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())),
         VariableType::Boolean => VariableValue::Boolean(v.as_bool().ok_or_else(|| bad(cmd, "invalid value"))?),
+        // As an interaction's `easing` is written: a preset name or a custom curve.
+        VariableType::Easing => VariableValue::Easing(serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "invalid value: an easing"))?),
     })
 }
 
@@ -1298,7 +1300,8 @@ fn var_create(s: &mut Session, p: &Value) -> Result<Value> {
         "number" | "float" => VariableType::Number,
         "string" => VariableType::String,
         "boolean" | "bool" => VariableType::Boolean,
-        _ => return Err(bad(cmd, "type: color|number|string|boolean")),
+        "easing" => VariableType::Easing,
+        _ => return Err(bad(cmd, "type: color|number|string|boolean|easing")),
     };
     let doc = s.doc_mut()?;
     let coll = doc.variables.collection(&c).cloned().ok_or_else(|| bad(cmd, "no such collection"))?;
@@ -1397,6 +1400,29 @@ pub fn apply_bindings(doc: &mut Document) {
 pub fn apply_bindings_to(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
     apply_bindings_matching(doc, only, |field| field != "background");
     apply_page_backgrounds(doc, only);
+    apply_interaction_bindings(doc, only);
+}
+
+/// Interactions whose duration, delay or easing is bound to a variable take its value in the modes
+/// of the layer that holds them (a prototype's mode change re-times its animations).
+pub(crate) fn apply_interaction_bindings(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
+    let has = |n: &Node| n.interactions.iter().any(|it| !it.bound.is_empty());
+    let bound: Vec<NodeId> = match only {
+        Some(ids) => ids.iter().copied().filter(|i| doc.node(*i).is_some_and(has)).collect(),
+        None => doc.nodes().filter(|n| has(n)).map(|n| n.id).collect(),
+    };
+    for id in bound {
+        let modes = doc.modes_for(id);
+        let Some(mut its) = doc.node(id).map(|n| n.interactions.clone()) else { continue };
+        let mut changed = false;
+        for it in &mut its {
+            changed |= it.resolve_bound(&doc.variables, &modes);
+        }
+        // Only a change is written: the layer stays shared with the undo snapshots otherwise.
+        if changed && let Ok(n) = doc.get_mut(id) {
+            n.interactions = its;
+        }
+    }
 }
 
 /// Pages whose background is bound to a colour variable (#2343) show its value in the page's own
@@ -1797,8 +1823,8 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
                 VariableValue::Number(x) => json!(x),
                 VariableValue::String(x) => json!(x),
                 VariableValue::Boolean(b) => json!(b),
-                // Resolved values are plain, so these never occur here.
-                VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
+                // Resolved values are plain, so these never occur here; no layer field takes an easing.
+                VariableValue::Easing(_) | VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
             };
             sets.insert(field, jv);
         }

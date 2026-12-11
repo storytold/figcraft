@@ -300,6 +300,13 @@ fn resample(line: &Polyline, max_step: f64, budget: &mut usize) -> Option<(Vec<P
     Some((pts, lens, at))
 }
 
+/// Whether a width profile's outliner can sample every subpath of `path` within its budget.
+pub(crate) fn resamples_within_budget(path: &BezPath) -> bool {
+    let mut budget = MAX_WIDTH_SAMPLES;
+    polylines(path)
+        .is_some_and(|lines| lines.iter().filter(|l| l.length() > 1e-9).all(|l| resample(l, l.length() / SAMPLES_PER_SUBPATH, &mut budget).is_some()))
+}
+
 /// The filled outline of a stroke of `width` along `path` whose width follows `profile` (its
 /// scales multiply `width`). `None` when the path is invalid or too long (the caller strokes it
 /// uniformly instead).

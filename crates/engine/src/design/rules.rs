@@ -65,7 +65,12 @@ pub(crate) const RULES: &[Rule] = &[
     Rule { id: "type.italic", severity: Severity::Low, fixable: true, description: "Interface text is italic" },
     Rule { id: "type.too-small", severity: Severity::Medium, fixable: false, description: "Body text is smaller than 11px" },
     Rule { id: "type.negative-tracking", severity: Severity::Low, fixable: true, description: "Small text has negative letter spacing" },
-    Rule { id: "color.gradient", severity: Severity::Medium, fixable: false, description: "A shape is filled or stroked with a gradient" },
+    Rule {
+        id: "color.gradient",
+        severity: Severity::Medium,
+        fixable: false,
+        description: "A shape is filled or stroked with a gradient that changes hue",
+    },
     Rule { id: "color.gradient-text", severity: Severity::High, fixable: false, description: "Text is painted with a gradient" },
     Rule {
         id: "color.glow",

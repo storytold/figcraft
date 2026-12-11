@@ -231,6 +231,21 @@ fn variables_export_and_import_round_trip() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Easing variables have no form outside FigCraft files: every export that leaves one out says so.
+#[test]
+fn exports_name_the_easing_variables_they_leave_out() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Motion"}));
+    ex(&mut s, "variable.create", json!({"collection": "Motion", "name": "curve", "type": "easing", "value": "linear"}));
+    ex(&mut s, "variable.create", json!({"collection": "Motion", "name": "speed", "type": "number", "value": 300}));
+    for format in ["json", "css", "tailwind", "dart", "uno", "dtcg"] {
+        let r = ex(&mut s, "variable.export", json!({"format": format}));
+        assert!(r["text"].as_str().unwrap().to_lowercase().contains("speed"), "{format}: the rest is written");
+        let warnings = r["warnings"].as_array().map(|w| w.iter().filter(|w| w.as_str().unwrap_or_default().contains("`curve`")).count());
+        assert_eq!(warnings, Some(1), "{format}: {r}");
+    }
+}
+
 #[test]
 fn stored_variable_ids_keep_remapped_import_aliases() {
     let mut s = Session::new();

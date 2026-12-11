@@ -171,7 +171,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     // Guides (under the rulers).
     crate::guides::draw(app, painter);
     // Rulers.
-    if view.rulers {
+    if view.rulers_shown() {
         rulers(app, painter, t, &doc, &sel);
     }
     labels

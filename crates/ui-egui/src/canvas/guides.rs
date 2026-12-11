@@ -12,10 +12,9 @@ use figcraft_geom::Point;
 use serde_json::json;
 
 use crate::FigApp;
+use crate::canvas::RULER;
 use crate::theme::semibold;
 
-/// Ruler thickness (matches the canvas rulers).
-const RULER: f32 = 20.0;
 const GUIDE: Color32 = Color32::from_rgb(0xF2, 0x48, 0x22);
 
 #[derive(Clone, Copy, Debug)]
@@ -134,7 +133,7 @@ fn owned(owner: NodeId, page: Option<NodeId>, mut params: serde_json::Value) -> 
 }
 
 fn rulers_on(app: &FigApp) -> bool {
-    app.session.ds().is_ok_and(|d| d.view.rulers)
+    app.session.ds().is_ok_and(|d| d.view.rulers_shown())
 }
 
 /// The guide's line on screen: a page guide across the canvas `r`, a frame guide across its frame.

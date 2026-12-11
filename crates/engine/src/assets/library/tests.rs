@@ -868,6 +868,33 @@ fn a_refusal_names_a_renamed_asset_by_its_current_name() {
     assert_eq!((r["components"].as_u64(), r["styles"].as_u64()), (Some(1), Some(1)), "{r}");
 }
 
+/// A component's interaction timing bound to a library variable stays bound once placed, to the
+/// copy of that variable the file takes along.
+#[test]
+fn interaction_timing_bindings_follow_a_placed_component() {
+    let d = dir("interaction-vars");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Motion"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Motion", "name": "speed", "type": "number", "value": 640}));
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50, "name": "Fade"})));
+    ex(&mut lib, "proto.interaction.add", json!({"id": f, "action": {"type": "back"}}));
+    ex(&mut lib, "proto.interaction.bind", json!({"id": f, "index": 0, "field": "duration", "variable": "speed"}));
+    ex(&mut lib, "component.create", json!({"ids": [f]}));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Fade", "x": 0, "y": 0})));
+    let doc = s.doc().unwrap();
+    let NodeKind::Instance { component, .. } = node(&s, inst).kind else { panic!("not an instance") };
+    let it = &doc.node(component).unwrap().interactions[0];
+    let var = it.bound.get("duration").and_then(|v| doc.variables.get_by_id(v));
+    assert_eq!(var.map(|v| v.name.as_str()), Some("speed"), "bound to the file's copy: {:?}", it.bound);
+    assert_eq!(it.duration_ms, 640);
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn a_code_shader_in_an_effect_style_carries_through_a_library() {
     let d = dir("shader-style");

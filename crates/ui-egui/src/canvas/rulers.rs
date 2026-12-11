@@ -46,9 +46,12 @@ pub(crate) fn status_badge(painter: &egui::Painter, n: &figcraft_doc::Node, at: 
     Some(r)
 }
 
+/// How thick the rulers are along the canvas's top and left edges (screen points).
+pub(crate) const RULER: f32 = 20.0;
+
 pub(super) fn rulers(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Document, sel: &[NodeId]) {
     let r = app.canvas.rect;
-    let size = 20.0;
+    let size = RULER;
     painter.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), size)), CornerRadius::ZERO, t.panel);
     painter.rect_filled(Rect::from_min_size(r.min, vec2(size, r.height())), CornerRadius::ZERO, t.panel);
     let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
@@ -76,11 +79,17 @@ pub(super) fn rulers(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Do
         painter.text(pos2(s + 2.0, r.min.y + 3.0), Align2::LEFT_TOP, fmt(x), regular(9.0), t.text_secondary);
         x += step;
     }
+    // The left ruler's labels stay out of the corner the top ruler covers.
+    let left =
+        painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(pos2(r.min.x, r.min.y + size), pos2(r.min.x + size, r.max.y))));
     let mut y = (p0.y / step).floor() * step;
     while y <= p1.y {
         let s = app.to_screen(0.0, y).y;
         painter.line_segment([pos2(r.min.x + size - 6.0, s), pos2(r.min.x + size, s)], stroke(t.text_tertiary, 1.0));
-        painter.text(pos2(r.min.x + 3.0, s + 2.0), Align2::LEFT_TOP, fmt(y), regular(9.0), t.text_secondary);
+        // Turned a quarter left, reading upward from just above its tick, as the top ruler's
+        // labels read rightward from just past theirs.
+        let galley = painter.layout_no_wrap(fmt(y), regular(9.0), t.text_secondary);
+        left.add(egui::epaint::TextShape::new(pos2(r.min.x + 3.0, s - 2.0), galley, t.text_secondary).with_angle(-std::f32::consts::FRAC_PI_2));
         y += step;
     }
     painter.line_segment([pos2(r.min.x, r.min.y + size), pos2(r.max.x, r.min.y + size)], stroke(t.border, 1.0));

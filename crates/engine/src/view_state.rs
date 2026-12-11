@@ -147,6 +147,11 @@ impl ViewState {
     pub fn pixel_grid_shown(&self) -> bool {
         self.pixel_grid && self.zoom >= Self::PIXEL_GRID_ZOOM - 1e-9
     }
+    /// Whether the rulers draw: they're on and the interface isn't hidden (Cmd/Ctrl+\ hides them
+    /// with the rest of the UI; showing the UI again brings them back).
+    pub fn rulers_shown(&self) -> bool {
+        self.rulers && !self.ui_hidden
+    }
     /// Pixel preview's resolution (rendered pixels per page pixel) when it's on and zoomed in past
     /// it; below that the canvas is already coarser than the preview.
     pub fn pixel_preview_scale(&self) -> Option<f64> {
