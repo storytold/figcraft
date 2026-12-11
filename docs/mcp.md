@@ -1454,6 +1454,51 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   given, are or are in; default the selection) out of the library the file publishes, or let them
   back in (`on: false`; without `on` it toggles). The sign of it is the name: hiding puts a `.`
   before it, showing takes the leading `.` and `_` away. Returns `{ids, hidden}`; one undo step.
+- `component.multiEditVariants {on?}` → `{on}` (Alt+Shift+Cmd/Ctrl+M): edit matching layers in
+  all variants. While on, an edit to a layer inside a variant also goes to the layer at the same
+  name path in every other variant of its set: the same names from the variant down, and the same
+  place among layers of the same name beside it. Variants without one are left alone. Only the
+  fields the edit changed go over (a stroke weight leaves the stroke's alignment and dashes alone, a
+  font size the letter spacing, a variable bound to one field the other bindings), and only those
+  the matching layer has, whatever its type (auto layout only to frames, corner radii only where
+  corners round, a corner style and one corner's radius only to rectangular layers; a radius rounds
+  a vector's points; the radius field sets every corner, one corner's field or canvas handle leaves the others). A
+  colour goes over whole, and so does a fill or stroke changed into another kind (a colour into a
+  gradient); a fill or stroke list unlike the edited layer's (another length, a gradient where a
+  colour was edited) takes the edited layer's list. A fill set this way takes the matching layer's
+  fill off its variable and reaches every one of its characters. A variable bound or unbound goes
+  to the same field, whichever name the matching layer binds it by, and each paint keeps its own
+  opacity (a text's own character fills included). A variable bound again goes over too, though
+  the edited layer had it already, and so does an unbinding where it had none; a binding goes only
+  from the layers the command named, not from layers a new layer's `props` or a resize touched. A
+  style applied to whole layers (`style.apply`, `library.applyStyle`, or a style property such as
+  `fillStyle` set with `node.set`, `null` unlinking) is applied to each matching layer, its paints
+  and what it unbinds included; a text style goes only from the text layers that took it whole, not
+  from other layers in the selection. Styling characters or paragraphs stays in its variant: a
+  `start`/`end` range (`text.style`, `style.apply`, `style.detach`, `node.set`), the selected
+  characters of the text being edited (even all of them), or the paragraphs a list, direction or
+  wrap command edits while editing; a text style applied so stays whole, paragraph spacing
+  included, as do the variables such styling lets go of, and other commands' layer-wide fields
+  still go over. Of text edited on the canvas or through `text.edit.*` only the typing goes over,
+  into each matching text's own styled text: each changed span is replaced on its own, the new
+  characters styled as where they land, and the characters both keep keep their styling and
+  variables (only a variable bound to the text itself lets go). A library's style or variable
+  counts once per layer that takes it, and a library variable unbound counts once per layer it
+  leaves. A move or turn goes to each
+  layer from where it is, along the parent's axes; a new size resizes each layer as the W and H
+  fields do (an auto-width text or a hugging frame becomes fixed, a vector's path scales, children
+  move by their constraints). Size and place that follow from something else stay each layer's
+  own: new text, a vector's points edited (vector edit mode, path commands, a new `path`), a
+  parent's resize,
+  hugging or filling. It is
+  the same undo step as the edit, for commands, canvas drags and resizes, and text typed on the
+  canvas (the other variants take the text when the edit ends). A layer inside an instance takes
+  only what an instance overrides (its fill, not its place). What changes the tree stays in its
+  variant: adding, removing or reordering layers, detaching or swapping an instance, changing a
+  layer's type, a vector's path, and file, version, branch, live-session and library commands
+  (applying a library's style or variable to a layer, `library.applyStyle` and
+  `library.bindVariable`, is an edit like any other and goes over). A
+  mode of the file's window, never saved; without `on` it toggles.
 - New files and pages: `file.new` gives its page the colour `#F5F5F5`. Only the app with its dark
   theme showing makes it `#1E1E1E`; headless sessions (the CLI, this server) have no theme.
   `page.add` gives the new page the current page's colour, wherever it runs. Text made with `text.create` or `node.create` is black whatever the page here; in the
