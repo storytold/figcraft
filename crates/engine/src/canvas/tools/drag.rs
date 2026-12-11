@@ -757,7 +757,7 @@ impl Session {
         self.preview(|doc, _| {
             if single {
                 let Some((id, world, _, _)) = nodes.first() else { return Ok(()) };
-                let kept = if keeps(doc, *id) { crate::cmd::props::children_worlds(doc, *id) } else { Vec::new() };
+                let keep = keeps(doc, *id);
                 let t = dragged_box(*world, (nx0, ny0));
                 // Text reflow and auto layout can recompute this box after the preview (a size bound
                 // to a variable lets go of it: the resize is an explicit edit). A text keeps its
@@ -770,15 +770,7 @@ impl Session {
                     let fills = cropped_image_fills(doc, n, *world, t, (nw, nh));
                     doc.get_mut(*id)?.fills = fills;
                 }
-                doc.set_world_transform(*id, t)?;
-                if kept.is_empty() {
-                    crate::cmd::props::resize_node(doc, *id, nw.max(0.01), nh.max(0.01))?;
-                } else {
-                    let old = doc.get(*id).map(|n| (n.width, n.height))?;
-                    figcraft_layout::set_size(doc, *id, nw.max(0.01), nh.max(0.01));
-                    crate::cmd::props::give_size(doc, *id, old, (nw.max(0.01), nh.max(0.01)));
-                    crate::cmd::props::restore_worlds(doc, &kept)?;
-                }
+                place_box(doc, *id, t, (nw.max(0.01), nh.max(0.01)), keep)?;
                 let n = doc.get_mut(*id)?;
                 if matches!(handle, Handle::Corner(_) | Handle::Edge(1) | Handle::Edge(3)) {
                     n.child_layout.sizing_h = Sizing::Fixed;
@@ -957,6 +949,20 @@ fn only_shifted(doc: &Document, moving: &[NodeId]) -> bool {
         }
         !in_flow && !nested
     })
+}
+
+/// Puts layer `id` at world transform `t`, `w` × `h`; with `keep`, what's in it stays where it is
+/// on the page instead of following its constraints.
+pub(crate) fn place_box(doc: &mut Document, id: NodeId, t: Affine, (w, h): (f64, f64), keep: bool) -> Result<()> {
+    let kept = if keep { crate::cmd::props::children_worlds(doc, id) } else { Vec::new() };
+    doc.set_world_transform(id, t)?;
+    if kept.is_empty() {
+        return crate::cmd::props::resize_node(doc, id, w, h);
+    }
+    let old = doc.get(id).map(|n| (n.width, n.height))?;
+    figcraft_layout::set_size(doc, id, w, h);
+    crate::cmd::props::give_size(doc, id, old, (w, h));
+    crate::cmd::props::restore_worlds(doc, &kept)
 }
 
 /// `before`'s fills (from the snapshot `doc`) with each image cropped to the box `dragged` (the

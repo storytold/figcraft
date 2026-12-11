@@ -144,6 +144,8 @@ mod comments_tests;
 #[cfg(test)]
 mod component_conflicts_tests;
 #[cfg(test)]
+mod component_docs_link_tests;
+#[cfg(test)]
 mod component_header_tests;
 #[cfg(test)]
 mod component_props_reorder_tests;
@@ -365,6 +367,8 @@ mod perf_tests;
 #[cfg(test)]
 mod pixel_grid_tests;
 #[cfg(test)]
+mod place_queue_tests;
+#[cfg(test)]
 mod plugin_import_tests;
 #[cfg(test)]
 mod plugin_panel_tests;
@@ -543,6 +547,7 @@ pub use canvas::handles;
 pub use canvas::live_text;
 pub use canvas::measure_overlay;
 pub use canvas::mind_handles;
+pub use canvas::place_queue;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
@@ -620,8 +625,8 @@ pub(crate) use clock::repaint_in;
 pub use clock::{AUTO_SAVE_SECS, AUTOSAVE_SECS, FrameClock, ToastClock};
 pub(crate) use open::{drop_overlay, dropped_bytes, is_document, opens};
 pub use services::{
-    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, NoServices, ReadFuture, Services, TextFuture, browser_can_read, browser_stopped,
-    egui_copy_png, egui_copy_text, save_forgotten_on_open, save_unconfirmed, unreadable,
+    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, ManyContentsFuture, ManyFuture, NoServices, ReadFuture, Services, TextFuture,
+    ThumbnailFuture, browser_can_read, browser_stopped, egui_copy_png, egui_copy_text, save_forgotten_on_open, save_unconfirmed, unreadable,
 };
 use services::{DialogDone, PickFuture, Picked, RepaintWaker};
 pub use state::{
@@ -769,6 +774,10 @@ pub struct UiState {
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
+    /// The aspect ratio chosen in crop mode's bar (`image.cropRatio`) and the box's width over
+    /// height when it took it, which resizing the layer then keeps; `None` is Free, as it becomes
+    /// once the box has another shape (an undo).
+    pub crop_ratio: Option<(&'static str, f64)>,
     /// The fill picker's preview of a video fill (play, pause, scrub), drawn on the canvas only.
     pub(crate) video_preview: Option<widgets::video_fill::VideoPreview>,
     /// The colour picker's popover while it is open (its place survives a drag).
@@ -1022,6 +1031,7 @@ impl Default for UiState {
             picker: None,
             picker_context: None,
             crop: None,
+            crop_ratio: None,
             video_preview: None,
             picker_popover: None,
             picker_button: None,

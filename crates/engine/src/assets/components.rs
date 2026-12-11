@@ -275,6 +275,29 @@ pub fn variant_set(doc: &Document, component: NodeId) -> Option<NodeId> {
     doc.node(component).and_then(|c| c.parent).filter(|p| doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. })))
 }
 
+/// The description and documentation link shown for `id` (trimmed, empty when none): a component's
+/// or set's own, an instance's main component's. A variant without one takes its set's, each on
+/// its own.
+pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
+    let main = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => *component,
+        _ => id,
+    };
+    let (mut description, mut url) = (String::new(), String::new());
+    let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
+    for c in [Some(main), set].into_iter().flatten() {
+        let Some(n) = doc.node(c) else { continue };
+        let (NodeKind::Component { description: d, .. } | NodeKind::ComponentSet { description: d }) = &n.kind else { continue };
+        if description.is_empty() {
+            description = d.trim().to_string();
+        }
+        if url.is_empty() {
+            url = n.docs_url().trim().to_string();
+        }
+    }
+    (description, url)
+}
+
 /// The layer name a fresh instance of `component` gets: the set's name for variants.
 pub fn default_instance_name(doc: &Document, component: NodeId) -> String {
     let set = variant_set(doc, component).and_then(|s| doc.node(s));

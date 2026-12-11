@@ -117,6 +117,7 @@ delta_fields! {
         Board(Option<BoardItem>) => board via eq_opt_exact,
         ShowMask(bool) => show_mask via eq_plain,
         Markdown(Option<Shared<String>>) => markdown via eq_plain,
+        DocsUrl(Option<Shared<String>>) => docs_url via eq_plain,
     ]
 }
 
@@ -170,6 +171,7 @@ fn every_node_field_visited(n: &Node) {
         plugin_data: _,
         annotations: _,
         code_links: _,
+        docs_url: _,
         dev_resources: _,
         measurements: _,
         board: _,
