@@ -5,8 +5,8 @@ use super::spacing::{SpacingField, commit_spacing, parse_letter_spacing, parse_l
 use super::{
     Arc, DecorationLength, Document, FEATURES, FIELD_H, FieldEdit, FigApp, Icon, Id, Lead, LeadingTrim, ListStyle, MIXED, NodeId, SIZES, Sense, TABS,
     TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextDirection, TextStyle, Tokens, Ui, Value, VariableType, WordBreak,
-    common, field_row, icons, json, live, menu_item, menu_popup, more_features, regular, row, semibold, text_style_params, tr, tr_noop, trf,
-    trim_num, uniform, vec2, widgets,
+    common, field_row, icons, json, layer_fonts, live, menu_item, menu_popup, more_features, regular, row, semibold, text_style_params, tr, tr_noop,
+    trf, trim_num, uniform, vec2, widgets,
 };
 
 /// The font rows: family, style and size, line height and letter spacing.
@@ -477,11 +477,8 @@ fn type_settings(
         position_row(app, ui, doc, ids, apply_style, w);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             let state_of = |tag: &str| common(doc, ids, |n| n.kind.text().map(|t| t.features.get(tag).copied())).flatten();
-            // Every font in the selection; None when one isn't available.
-            let mut names: Vec<_> = styles.iter().map(|s| (s.font_family.as_str(), s.font_style.as_str())).collect();
-            names.sort_unstable();
-            names.dedup();
-            let fonts: Option<Vec<_>> = names.into_iter().map(|(f, s)| figcraft_text::find_face(f, s)).collect();
+            // Every font of the layers the features change; None when one isn't available.
+            let fonts: Option<Vec<_>> = layer_fonts(doc, ids).iter().map(|(f, s)| figcraft_text::find_face(f, s)).collect();
             let has = |tag: &str| fonts.as_ref().map(|fs| <[u8; 4]>::try_from(tag.as_bytes()).is_ok_and(|t| fs.iter().all(|f| f.has_feature(&t))));
             let core = FEATURES.iter().map(|&(tag, label, on)| (vec![tag.to_owned()], tr(label).to_owned(), on));
             // The rest only where every selected font has them.

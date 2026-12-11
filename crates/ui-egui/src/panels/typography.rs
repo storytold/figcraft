@@ -65,6 +65,20 @@ const MORE_FEATURES: [(&[&str], &str, bool); 9] = [
     (&["ordn"], tr_noop("Ordinals"), false),
 ];
 
+/// Every (family, style) any run of the text layers `ids` uses, once each. `text.setFeatures`
+/// changes whole layers, so a feature is offered only when all of these fonts have it, even while
+/// a range is selected.
+fn layer_fonts(doc: &Document, ids: &[NodeId]) -> Vec<(String, String)> {
+    let mut fonts: Vec<_> = ids
+        .iter()
+        .filter_map(|id| doc.node(*id)?.kind.text())
+        .flat_map(|t| t.spans().into_iter().map(|(_, _, s)| (s.font_family.clone(), s.font_style.clone())))
+        .collect();
+    fonts.sort_unstable();
+    fonts.dedup();
+    fonts
+}
+
 /// One Details toggle: the tags it sets together, its label, and whether fonts apply it by default.
 type FeatureRow = (Vec<String>, String, bool);
 
@@ -518,5 +532,21 @@ mod feature_tests {
         assert_eq!(tags(&["smcp", "c2sc"]), ["smcp c2sc"]);
         let rows = more_features(|tag| tag == "ss12");
         assert!(rows.iter().all(|r| !r.1.contains('{')), "numbered labels are filled in: {rows:?}");
+    }
+
+    /// Features change whole layers: the fonts that decide what is offered are every run's of every
+    /// selected layer, whatever range is selected, and follow a font change.
+    #[test]
+    fn offered_features_come_from_every_run_of_the_layers() {
+        let mut s = figcraft_engine::Session::new();
+        let id = |v: Value| NodeId(v["id"].as_u64().unwrap());
+        let mixed = id(s.execute("text.create", &json!({"text": "Hello world", "props": {"fontFamily": "Face A"}})).unwrap());
+        s.execute("text.style", &json!({"id": mixed.0, "start": 0, "end": 5, "fontFamily": "Face B"})).unwrap();
+        let other = id(s.execute("text.create", &json!({"text": "Other", "props": {"fontFamily": "Face C"}})).unwrap());
+        let families = |s: &figcraft_engine::Session, ids: &[NodeId]| layer_fonts(s.doc().unwrap(), ids).into_iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(families(&s, &[mixed]), ["Face A", "Face B"]);
+        assert_eq!(families(&s, &[mixed, other]), ["Face A", "Face B", "Face C"]);
+        s.execute("node.set", &json!({"ids": [other.0], "props": {"fontFamily": "Face D"}})).unwrap();
+        assert_eq!(families(&s, &[other]), ["Face D"], "a font change replaces the font offered from");
     }
 }
