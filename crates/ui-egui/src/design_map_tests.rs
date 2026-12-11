@@ -49,9 +49,16 @@ fn the_map_lists_nesting_and_missing_documentation_and_selects_a_row() {
 
 #[test]
 fn the_actions_palette_offers_the_map_first_and_opens_it() {
-    let mut u = Ui::new(Session::new());
-    let first = crate::menus::command_sections("design system map").into_iter().flat_map(|(_, rows)| rows).next().expect("a match");
-    assert_eq!(first.key, "command:designSystem.open");
-    crate::menus::run_action(&mut u.app, &first.key);
-    assert!(u.app.ui.design_map, "the map opens");
+    for q in ["design system map", "component dependencies", "component.map"] {
+        let mut u = Ui::new(Session::new());
+        let keys: Vec<String> = crate::menus::command_sections(q).into_iter().flat_map(|(_, rows)| rows).map(|r| r.key).collect();
+        // The data-only command would close the palette and show nothing.
+        assert!(!keys.contains(&"command:component.map".to_string()), "{q}: {keys:?}");
+        if q == "component.map" {
+            continue;
+        }
+        assert_eq!(keys.first().map(String::as_str), Some("command:designSystem.open"), "{q}: {keys:?}");
+        crate::menus::run_action(&mut u.app, &keys[0]);
+        assert!(u.app.ui.design_map, "{q}: the map opens");
+    }
 }
