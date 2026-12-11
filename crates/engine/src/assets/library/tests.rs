@@ -915,3 +915,25 @@ fn guideline_documents_go_with_the_library() {
     assert_eq!(docs[0]["markdown"], "Short sentences. No jargon.");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Confined to automation roots, a team library's server isn't asked for a newer version, but the
+/// guidelines of the version this file already has are still read.
+#[test]
+fn a_cached_team_library_gives_its_guidelines_when_confined() {
+    let mut lib = Session::new();
+    kit(&mut lib);
+    ex(&mut lib, "node.create", json!({"type": "document", "name": "Voice", "markdown": "Short sentences."}));
+    ex(&mut lib, "library.publish", json!({}));
+    let published = lib.doc().unwrap().published.clone().unwrap();
+    let link = "figcraft://library.test/guidelines";
+    let mut s = Session::new();
+    s.libraries.insert(link, Ok(published));
+    ex(&mut s, "library.add", json!({"path": link}));
+    let d = dir("guidelines-confined");
+    let roots = Arc::new(crate::file_access::Roots::new(&[], &[path_str(&d)]).unwrap());
+    let l = crate::file_access::confined(Some(&roots), || ex(&mut s, "library.list", json!({"documents": true})));
+    let entry = &l["libraries"][0];
+    assert!(entry["error"].as_str().is_some_and(|e| e.contains(crate::file_access::NETWORK_REFUSED)), "{l}");
+    assert_eq!(entry["documents"], json!([{"name": "Voice", "markdown": "Short sentences."}]), "{l}");
+    let _ = std::fs::remove_dir_all(&d);
+}

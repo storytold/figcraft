@@ -1344,8 +1344,11 @@ resource per document in `resources/list`. The in-app agent is sent them with ev
 A library carries its file's documents as guidelines: `library.publish` takes every document with
 text along (but those whose name starts with `.` or `_`), and an edit of one alone is a change to
 publish. In a file that enables the library, `design_documents` lists them after the file's own,
-each as `{library, name, markdown}` with the library's name; `library.list {documents: true}`
-gives each enabled library's `documents: [{name, markdown}]`.
+each as `{library, name, markdown}` with the library's name, and `unavailable: [{library, error}]`
+names a library whose guidelines couldn't be read. `library.list {documents: true}` gives each
+enabled library's `documents: [{name, markdown}]`; when a team library's server can't be asked
+(confined to automation roots, offline) they come from the version the file already has. The
+Assets panel's publish form lists the documents that go along under Guidelines.
 
 ### Sections, handoff and arrow keys
 
