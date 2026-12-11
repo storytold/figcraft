@@ -397,12 +397,18 @@ fn pxms(track_x: f32, right: f32, duration_ms: u32) -> f32 {
     ((right - track_x - TIME_PAD - 16.0).max(40.0)) / duration_ms.max(1) as f32
 }
 
+/// The length the ruler and lanes are scaled to: while an audio track is dragged, the length the
+/// drag began at, so the track stays under the pointer as the timeline grows to hold it.
+fn drawn_duration(app: &FigApp, settings: &TimelineSettings) -> u32 {
+    app.ui.motion.audio_drag.as_ref().map_or(settings.duration_ms, |d| d.duration_ms)
+}
+
 /// The time ruler: the top-right band beside the header controls (same height as the header).
 fn ruler(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings: &TimelineSettings) -> Vec<Act> {
     let track_x = header.left() + LEFT_W;
     let ruler = Rect::from_min_max(pos2(track_x, header.top()), pos2(header.right(), header.bottom()));
     let dur = settings.duration_ms.max(1) as f64;
-    let scale = pxms(track_x, header.right(), settings.duration_ms);
+    let scale = pxms(track_x, header.right(), drawn_duration(app, settings));
     let scroll = app.ui.motion.scroll_x;
     let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
     let step = tick_step(dur).max(1.0);
@@ -485,7 +491,7 @@ fn duration_handle(app: &mut FigApp, ui: &mut Ui, body: Rect, settings: &Timelin
     if ui.interact(lane, ui.scope_id().with("motion_lane"), Sense::click()).clicked() {
         acts.push(Act::ClearSelection);
     }
-    let scale = pxms(track_x, track_right, settings.duration_ms);
+    let scale = pxms(track_x, track_right, drawn_duration(app, settings));
     // The duration edge sets a new length, so it may pass the current one (up to the model's cap):
     // clamping to `dur` here is what stopped the drag dead at the current length.
     let snap_dur = |time: f64| settings.snap_to_frame(time.clamp(0.0, TimelineSettings::MAX_DURATION_MS as f64) as f32) as f64;
@@ -557,7 +563,7 @@ fn draw_rows(
     let shift = ui.input(|i| i.modifiers.shift);
     let track_x = body.min.x + LEFT_W;
     let track_right = body.max.x;
-    let scale = pxms(track_x, track_right, settings.duration_ms);
+    let scale = pxms(track_x, track_right, drawn_duration(app, settings));
     // Read the scroll *after* the duration drag updated it, so the rows and the ruler (drawn next)
     // agree: one frame of lag between them is what made the ruler stutter while the edge was held out.
     let scroll = app.ui.motion.scroll_x;
@@ -1081,7 +1087,7 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
     if resp.drag_started()
         && let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
     {
-        app.ui.motion.audio_drag = Some(AudioDrag { page, edge: hit(p.x), origin_x: p.x, scale, orig: track.clone() });
+        app.ui.motion.audio_drag = Some(AudioDrag { page, edge: hit(p.x), origin_x: p.x, duration_ms: f.settings.duration_ms, orig: track.clone() });
         if !selected {
             acts.push(Act::Click(item, shift));
         }
@@ -1090,7 +1096,7 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
     if resp.dragged()
         && let (Some(drag), Some(p)) = (app.ui.motion.audio_drag.clone(), resp.interact_pointer_pos())
     {
-        let dx_ms = ((p.x - drag.origin_x) / drag.scale) as i64;
+        let dx_ms = ((p.x - drag.origin_x) / scale) as i64;
         acts.push(Act::AudioDrag { page: drag.page, edge: drag.edge, orig: drag.orig, dx_ms });
     }
     if resp.drag_stopped() {

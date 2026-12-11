@@ -51,20 +51,20 @@ fn bar(u: &Ui) -> Rect {
 }
 
 fn drag(u: &mut Ui, from: Pos2, to: Pos2) {
-    drag_holding(u, from, to, 0);
+    press_and_move(u, from, to);
+    release(u, to);
 }
 
-/// A drag that holds the pointer still at `to` for `hold` frames before letting go.
-fn drag_holding(u: &mut Ui, from: Pos2, to: Pos2, hold: usize) {
+fn press_and_move(u: &mut Ui, from: Pos2, to: Pos2) {
     u.frame(vec![Event::PointerMoved(from)]);
     u.frame(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
     for i in 1..=6 {
         u.frame(vec![Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]);
     }
-    for _ in 0..hold {
-        u.frame(vec![Event::PointerMoved(to)]);
-    }
-    u.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+}
+
+fn release(u: &mut Ui, at: Pos2) {
+    u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
     u.frame(vec![]);
 }
 
@@ -107,16 +107,29 @@ fn the_middle_slides_a_track_and_its_ends_trim_the_file() {
     assert!(cut.trim_out_ms < trimmed.trim_out_ms && cut.start_ms == trimmed.start_ms, "the end trims, the start stays: {trimmed:?} -> {cut:?}");
 }
 
-/// A track slid past the timeline's end lengthens it, and moves by the pointer's movement at the
-/// scale the drag began with: a pointer held still keeps it still.
+/// A track slid past the timeline's end lengthens it, and the part grabbed stays under the
+/// pointer, held still there, while the timeline grows.
 #[test]
 fn a_track_slid_past_the_end_follows_the_pointer_and_holds_still_with_it() {
     let mut u = with_track();
+    u.ctx.enable_accesskit();
     let (_, x_of) = lane();
     let px_per_ms = x_of(1.0) - x_of(0.0);
     let r = bar(&u);
     let (from, to) = (r.center(), pos2(r.center().x + 600.0, r.center().y));
-    drag_holding(&mut u, from, to, 6);
+    press_and_move(&mut u, from, to);
+    for _ in 0..6 {
+        let nodes = u.frame_output(vec![Event::PointerMoved(to)]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let shown = nodes
+            .iter()
+            .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+            .find(|(label, b)| *label == "Tune.wav" && b.x0 > f64::from(x_of(0.0)) - 2.0)
+            .map(|(_, b)| b)
+            .expect("the track's bar");
+        let centre = (shown.x0 + shown.x1) / 2.0;
+        assert!((centre - f64::from(to.x)).abs() < 3.0, "the grabbed middle stays under the pointer: {centre} vs {}", to.x);
+    }
+    release(&mut u, to);
     let moved = tracks(&u)[0].clone();
     let expected = (600.0 / px_per_ms) as u32;
     assert!(moved.start_ms.abs_diff(expected) <= 20, "moved by the pointer: {} vs {expected}", moved.start_ms);
