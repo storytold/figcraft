@@ -513,15 +513,75 @@ impl figcraft_layout::Measure for Lines {
     }
 }
 
-#[test]
-fn a_text_layer_sized_unlike_its_style_keeps_its_size_and_the_layout_it_drives() {
-    // A mobile heading linked to a desktop style (24/32) at 18/20, first in a fixed-height stack.
+/// Headings linked to the desktop style "Heading" (Inter Bold 24/32) at their own size and line
+/// height, each first in a fixed-height stack above a "… link" box, laid out with [`Lines`].
+const RESPONSIVE: [(&str, f64, f64); 4] =
+    [("Mobile", 18.0, 20.0), ("Tablet", 21.0, 26.0), ("Size only", 18.0, 32.0), ("Line height only", 24.0, 20.0)];
+const STACK_HEIGHT: f64 = 140.0;
+
+/// [`styled`] with the [`RESPONSIVE`] headings.
+fn responsive() -> Document {
     let mut doc = styled();
     let page = doc.first_page().unwrap();
-    let stack = add(&mut doc, page, NodeKind::Frame, "Stack", (500.0, 0.0), (350.0, 120.0), &|n| {
-        n.layout = Some(AutoLayout { mode: figcraft_doc::LayoutMode::Vertical, ..AutoLayout::default() });
-    });
-    let mut td = TextData::new("Mobile\nheading\nhere");
+    for (i, (name, size, line)) in RESPONSIVE.into_iter().enumerate() {
+        let stack = add(&mut doc, page, NodeKind::Frame, &format!("{name} stack"), (500.0 + 400.0 * i as f64, 0.0), (350.0, STACK_HEIGHT), &|n| {
+            n.layout = Some(AutoLayout { mode: figcraft_doc::LayoutMode::Vertical, ..AutoLayout::default() });
+        });
+        let mut td = TextData::new("Responsive\nheading\nhere");
+        td.style = TextStyle {
+            font_family: "Inter".into(),
+            font_style: "Bold".into(),
+            font_size: size,
+            line_height: LineHeight::Pixels(line),
+            ..TextStyle::default()
+        };
+        td.auto_resize = figcraft_doc::TextAutoResize::Height;
+        let title = format!("{name} title");
+        add(&mut doc, stack, NodeKind::Text(td.into()), &title, (0.0, 0.0), (330.0, 60.0), &|n| n.styles.text = Some("s-text".into()));
+        add(&mut doc, stack, NodeKind::Rectangle, &format!("{name} link"), (0.0, 0.0), (100.0, 20.0), &|_| {});
+    }
+    figcraft_layout::layout_page(&mut doc, page, &Lines);
+    doc
+}
+
+/// The font size and line height of the text layer `name`.
+fn typography(doc: &Document, name: &str) -> (f64, LineHeight) {
+    let text = doc.nodes().find(|n| n.name == name).unwrap_or_else(|| panic!("no {name}")).kind.text().unwrap();
+    (text.style.font_size, text.style.line_height)
+}
+
+#[test]
+fn text_layers_sized_unlike_their_style_keep_their_size_and_the_layout_they_drive() {
+    let doc = responsive();
+    let link_y = |d: &Document, name: &str| d.nodes().find(|n| n.name == format!("{name} link")).unwrap().transform.translation().y;
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    let (mut back, _) = import(&bytes, "x").unwrap();
+    let page = back.first_page().unwrap();
+    figcraft_layout::layout_page(&mut back, page, &Lines);
+    for (name, size, line) in RESPONSIVE {
+        assert_eq!(typography(&back, &format!("{name} title")), (size, LineHeight::Pixels(line)), "{name}");
+        let after = link_y(&back, name);
+        assert_eq!(after, link_y(&doc, name), "{name}: the link below the heading stays where it was");
+        assert!(after + 20.0 <= STACK_HEIGHT, "{name}: and inside its fixed-height parent");
+    }
+
+    // The links a reader would resolve to the style's size are left out, and said so.
+    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+    let nodes = written(&doc);
+    for (name, ..) in RESPONSIVE {
+        assert!(named(&nodes, &format!("{name} title")).get("styleIdForText").is_none(), "{name}");
+    }
+    // The desktop layer that shows its style as it is stays linked.
+    assert_eq!(named(&nodes, "Title")["styleIdForText"]["guid"], named(&nodes, "Heading")["guid"]);
+}
+
+#[test]
+fn an_unchanged_instance_does_not_link_what_its_main_left_unlinked() {
+    let mut doc = styled();
+    let page = doc.first_page().unwrap();
+    let component = NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    let main = add(&mut doc, page, component, "Hero", (0.0, 400.0), (350.0, 100.0), &|_| {});
+    let mut td = TextData::new("Mobile hero");
     td.style = TextStyle {
         font_family: "Inter".into(),
         font_style: "Bold".into(),
@@ -529,29 +589,19 @@ fn a_text_layer_sized_unlike_its_style_keeps_its_size_and_the_layout_it_drives()
         line_height: LineHeight::Pixels(20.0),
         ..TextStyle::default()
     };
-    td.auto_resize = figcraft_doc::TextAutoResize::Height;
-    add(&mut doc, stack, NodeKind::Text(td.into()), "Mobile title", (0.0, 0.0), (330.0, 60.0), &|n| n.styles.text = Some("s-text".into()));
-    add(&mut doc, stack, NodeKind::Rectangle, "Link", (0.0, 0.0), (100.0, 20.0), &|_| {});
-    figcraft_layout::layout_page(&mut doc, page, &Lines);
-    let link_y = |d: &Document| d.nodes().find(|n| n.name == "Link").unwrap().transform.translation().y;
-    let before = link_y(&doc);
+    add(&mut doc, main, NodeKind::Text(td.into()), "Hero title", (0.0, 0.0), (330.0, 20.0), &|n| n.styles.text = Some("s-text".into()));
+    let mut g = Gen { r: Lcg(1), doc, image: String::new(), frames: Vec::new(), layers: Vec::new() };
+    let inst = g.instance(main, page, BTreeMap::new());
+    let mut doc = g.doc;
+    doc.node_mut(inst).unwrap().name = "Hero copy".into();
 
-    let (bytes, warnings) = export(&doc, None).unwrap();
-    let (mut back, _) = import(&bytes, "x").unwrap();
-    let title = back.nodes().find(|n| n.name == "Mobile title").unwrap().kind.text().unwrap();
-    assert_eq!((title.style.font_size, title.style.line_height), (18.0, LineHeight::Pixels(20.0)));
-    let page = back.first_page().unwrap();
-    figcraft_layout::layout_page(&mut back, page, &Lines);
-    let after = link_y(&back);
-    assert_eq!(after, before, "the link below the heading stays where it was");
-    assert!(after + 20.0 <= 120.0, "and inside its fixed-height parent");
-
-    // The link a reader would resolve to the style's size is left out, and said so.
-    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
     let nodes = written(&doc);
-    assert!(named(&nodes, "Mobile title").get("styleIdForText").is_none());
-    // The desktop layer that shows its style as it is stays linked.
-    assert_eq!(named(&nodes, "Title")["styleIdForText"]["guid"], named(&nodes, "Heading")["guid"]);
+    let (overridden, _) = overrides(named(&nodes, "Hero copy"));
+    assert!(overridden.values().flatten().all(|k| k != "styleIdForText"), "{overridden:?}");
+    let (back, _) = import(&export(&doc, None).unwrap().0, "x").unwrap();
+    let copy = back.nodes().find(|n| n.name == "Hero copy").unwrap().children[0];
+    let NodeKind::Text(td) = &back.node(copy).unwrap().kind else { panic!("the instance's title") };
+    assert_eq!((td.style.font_size, td.style.line_height), (18.0, LineHeight::Pixels(20.0)));
 }
 
 #[test]

@@ -355,11 +355,21 @@ impl<'d> Exporter<'d> {
     /// The text style link to write for `n`. A linked style's typography wins over the layer's
     /// own copy on open, so a layer that changes it on top of its style (a mobile size of a
     /// desktop heading, #3491) keeps its values unlinked. Case and decoration set on the layer
-    /// are kept beside the link, and a layer inside an instance carries its changes in override
-    /// rows, which beat it.
+    /// are kept beside the link. A layer inside an instance follows its main's layer, so an
+    /// instance doesn't link again what its main left unlinked; its own changes on top go in
+    /// override rows, which beat the link.
     fn text_style_link<'n>(&mut self, n: &'n Node) -> &'n Option<String> {
-        let restyled = match (&n.kind, n.styles.text.as_deref().and_then(|id| self.doc.style(id))) {
-            (NodeKind::Text(td), Some(def)) if !self.in_instance(n) => match &def.kind {
+        let mut origin = n;
+        for _ in 0..MAX_DEPTH {
+            match origin.source.and_then(|s| self.doc.node(s)) {
+                Some(src) if self.in_instance(origin) => origin = src,
+                _ => break,
+            }
+        }
+        // An instance that links its layer to another style than its main's keeps that link.
+        let same_link = origin.styles.text == n.styles.text;
+        let restyled = match (&origin.kind, origin.styles.text.as_deref().and_then(|id| self.doc.style(id))) {
+            (NodeKind::Text(td), Some(def)) if same_link && !self.in_instance(origin) => match &def.kind {
                 StyleKind::Text { style, .. } => {
                     td.style.text_style_changes(style).iter().any(|c| !matches!(*c, "case" | "decoration" | "decorationLook"))
                 }
