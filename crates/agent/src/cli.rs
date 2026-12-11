@@ -50,13 +50,23 @@ pub fn locate(kind: ApiKind) -> Option<PathBuf> {
     find_in(dirs, &names)
 }
 
-/// The folders Windows package managers put programs in: npm, pnpm, Scoop and Chocolatey, from the
-/// environment variables `var` reads (each skipped when its variable is unset).
+/// The folders Windows package managers put programs in: npm, pnpm (`bin` from pnpm 11, the folder
+/// itself before), Scoop and Chocolatey, from the environment variables `var` reads (each skipped
+/// when its variable is unset).
 fn windows_dirs(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
-    [("APPDATA", "npm"), ("LOCALAPPDATA", "pnpm"), ("SCOOP", "shims"), ("ChocolateyInstall", "bin"), ("ProgramData", "chocolatey/bin")]
-        .into_iter()
-        .filter_map(|(v, d)| var(v).map(|root| PathBuf::from(root).join(d)))
-        .collect()
+    [
+        ("APPDATA", "npm"),
+        ("PNPM_HOME", "bin"),
+        ("PNPM_HOME", ""),
+        ("LOCALAPPDATA", "pnpm/bin"),
+        ("LOCALAPPDATA", "pnpm"),
+        ("SCOOP", "shims"),
+        ("ChocolateyInstall", "bin"),
+        ("ProgramData", "chocolatey/bin"),
+    ]
+    .into_iter()
+    .filter_map(|(v, d)| var(v).map(|root| PathBuf::from(root).join(d)))
+    .collect()
 }
 
 /// The file names the program may have. On Windows, npm and pnpm install a `.cmd` launcher and no
@@ -142,13 +152,25 @@ pub fn status(kind: ApiKind) -> Status {
             serde_json::from_str::<Value>(&o).ok().and_then(|v| v.get("loggedIn").and_then(Value::as_bool)).unwrap_or(!o.contains("Not logged in"))
         }),
         ApiKind::Codex => output(&path, &["login", "status"]).map(|o| !o.to_ascii_lowercase().contains("not logged in")),
-        ApiKind::OpenCode => output(&path, &["auth", "list"]).map(|o| o.lines().any(|l| l.contains("stored") || l.contains("environment"))),
+        ApiKind::OpenCode => output(&path, &["auth", "list"]).map(|o| opencode_signed_in(&o)),
         ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => None,
     };
     match signed_in {
         Some(false) => Status::SignedOut(path),
         _ => Status::Ready(path),
     }
+}
+
+/// Whether `opencode auth list` shows a sign-in: OpenCode 2 marks each one `stored` or
+/// `environment`; OpenCode 1 ends its saved ones with a count (`1 credentials`) and lists
+/// environment keys under an `Environment` heading that ends with `1 environment variable`.
+fn opencode_signed_in(out: &str) -> bool {
+    out.lines().any(|l| {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        l.contains("stored")
+            || l.contains("environment")
+            || words.windows(2).any(|w| w[1] == "credentials" && w[0].parse::<u32>().is_ok_and(|n| n > 0))
+    })
 }
 
 /// The models the program offers, when it can list them (OpenCode); `None` keeps the preset's.
@@ -1035,7 +1057,27 @@ $w = [N.W]::GetConsoleWindow()
         let dirs = windows_dirs(|v| (v == "APPDATA").then(|| appdata.clone().into_os_string()));
         assert_eq!(find_in(dirs, &file_names(ApiKind::OpenCode, true)), Some(appdata.join("npm").join("opencode.cmd")));
         assert!(windows_dirs(|_| None).is_empty(), "an unset variable adds no folder");
+        // pnpm 11 puts its launchers in `bin` under its home, by default `%LOCALAPPDATA%\pnpm`.
+        let bin = appdata.join("pnpm").join("bin");
+        std::fs::create_dir_all(&bin).expect("dir");
+        std::fs::write(bin.join("codex.cmd"), "").expect("write");
+        let dirs = windows_dirs(|v| (v == "LOCALAPPDATA").then(|| appdata.clone().into_os_string()));
+        assert_eq!(find_in(dirs, &file_names(ApiKind::Codex, true)), Some(bin.join("codex.cmd")), "pnpm 11's default folder");
+        let dirs = windows_dirs(|v| (v == "PNPM_HOME").then(|| appdata.join("pnpm").into_os_string()));
+        assert_eq!(find_in(dirs, &file_names(ApiKind::Codex, true)), Some(bin.join("codex.cmd")), "pnpm 11 with its home set");
         let _ = std::fs::remove_dir_all(&appdata);
+    }
+
+    #[test]
+    fn opencode_sign_ins_are_read_from_either_version() {
+        let dim = "\u{1b}[90m";
+        let v1_saved = format!("┌  Credentials {dim}~/.local/share/opencode/auth.json\n│\n●  Anthropic {dim}oauth\n│\n└  1 credentials\n");
+        assert!(opencode_signed_in(&v1_saved), "OpenCode 1, signed in");
+        let v1_none = format!("┌  Credentials {dim}~/.local/share/opencode/auth.json\n│\n└  0 credentials\n");
+        assert!(!opencode_signed_in(&v1_none), "OpenCode 1, signed out");
+        let v1_env = format!("{v1_none}\n┌  Environment\n│\n●  Anthropic {dim}ANTHROPIC_API_KEY\n│\n└  1 environment variable\n");
+        assert!(opencode_signed_in(&v1_env), "OpenCode 1, a key in the environment");
+        assert!(opencode_signed_in("OpenCode Go  api  stored\n"), "OpenCode 2, a saved account");
     }
 
     #[test]
