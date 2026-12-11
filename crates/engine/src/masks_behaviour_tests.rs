@@ -84,20 +84,23 @@ fn use_as_mask_groups_the_layers_over_the_bottom_one() {
 
 #[test]
 fn release_mask_on_a_mask_group_gives_the_layers_back() {
-    // #3317. A renamed group is the user's own: its mask comes off and it stays.
-    for renamed in [false, true] {
+    // #3317. A group the user changed is their own: its mask comes off and it stays.
+    let changes =
+        [None, Some(("name", json!("Avatar"))), Some(("opacity", json!(0.5))), Some(("blendMode", json!("normal"))), Some(("visible", json!(false)))];
+    for change in changes {
+        let changed = change.is_some();
         let mut s = Session::new();
         let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
         let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
         let page = s.page().unwrap();
         let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
-        if renamed {
-            ex(&mut s, "node.set", json!({"id": g, "props": {"name": "Avatar"}}));
+        if let Some((property, value)) = &change {
+            ex(&mut s, "node.set", json!({"id": g, "props": {*property: value}}));
         }
         ex(&mut s, "object.releaseMask", json!({"ids": [g]}));
         let doc = s.doc().unwrap();
-        assert!(!doc.node(a).unwrap().is_mask, "renamed {renamed}");
-        if renamed {
+        assert!(!doc.node(a).unwrap().is_mask, "{change:?}");
+        if changed {
             assert_eq!(doc.node(g).unwrap().children, vec![a, b]);
         } else {
             assert_eq!(doc.node(page).unwrap().children, vec![a, b]);
@@ -105,8 +108,24 @@ fn release_mask_on_a_mask_group_gives_the_layers_back() {
         }
         // One step back to the mask group.
         s.undo().unwrap();
-        assert!(s.doc().unwrap().node(a).unwrap().is_mask, "renamed {renamed}");
-        assert_eq!(s.doc().unwrap().node(a).unwrap().parent, Some(g), "renamed {renamed}");
+        assert!(s.doc().unwrap().node(a).unwrap().is_mask, "{change:?}");
+        assert_eq!(s.doc().unwrap().node(a).unwrap().parent, Some(g), "{change:?}");
+    }
+}
+
+#[test]
+fn release_mask_does_the_same_whichever_target_comes_first() {
+    for group_first in [false, true] {
+        let mut s = Session::new();
+        let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+        let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+        let page = s.page().unwrap();
+        let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+        let ids = if group_first { [g, a] } else { [a, g] };
+        ex(&mut s, "object.releaseMask", json!({"ids": ids}));
+        let doc = s.doc().unwrap();
+        assert!(!doc.node(a).unwrap().is_mask, "group first {group_first}");
+        assert_eq!(doc.node(page).unwrap().children, vec![a, b], "group first {group_first}");
     }
 }
 

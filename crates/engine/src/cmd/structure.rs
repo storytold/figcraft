@@ -480,35 +480,57 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The masks among `ids` become plain layers. So do the masks in a group named in `ids` (#3317),
-/// and a group that Use as mask made, still under that name and with no look of its own, is
-/// ungrouped: one step back to the layers it was made from.
+/// and a group that Use as mask made and nobody has since changed is ungrouped: one step back to
+/// the layers it was made from.
 fn release_mask(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("object.releaseMask", s, p)?;
     let doc = s.doc_mut()?;
+    // Read everything before changing anything, so the order of the targets doesn't matter.
+    let mut unmask = Vec::new();
     let mut spent = Vec::new();
     for i in ids {
-        let n = doc.get_mut(i)?;
+        let n = doc.get(i)?;
         if n.is_mask {
-            n.is_mask = false;
+            unmask.push(i);
             continue;
         }
         if !matches!(n.kind, NodeKind::Group) {
             continue;
         }
-        let made_by_masking = n.name == MASK_GROUP && n.effects.is_empty() && matches!(n.blend, BlendMode::PassThrough | BlendMode::Normal);
-        let children = n.children.clone();
-        let masks: Vec<NodeId> = children.into_iter().filter(|c| doc.node(*c).is_some_and(|c| c.is_mask)).collect();
-        for c in &masks {
-            doc.get_mut(*c)?.is_mask = false;
-        }
-        if made_by_masking && !masks.is_empty() {
+        let masks: Vec<NodeId> = n.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|c| c.is_mask)).collect();
+        if !masks.is_empty() && as_masking_made_it(n) && !spent.contains(&i) {
             spent.push(i);
         }
+        unmask.extend(masks);
+    }
+    for i in unmask {
+        doc.get_mut(i)?.is_mask = false;
     }
     if !spent.is_empty() {
         ungroup(s, &json!({"ids": spent}))?;
     }
     ok()
+}
+
+/// Whether group `n` is still as Use as mask made it, so that ungrouping it loses nothing: its
+/// name, and no property of its own that its layers would be drawn or laid out without.
+fn as_masking_made_it(n: &Node) -> bool {
+    n.name == MASK_GROUP
+        && n.visible
+        && !n.locked
+        && n.opacity >= 1.0
+        // A Normal group blends its layers among themselves first; a new one passes through.
+        && n.blend == BlendMode::PassThrough
+        && n.effects.is_empty()
+        && n.fills.is_empty()
+        && n.strokes.is_empty()
+        && n.exports.is_empty()
+        && n.interactions.is_empty()
+        && n.bound.is_empty()
+        && n.var_modes.is_empty()
+        && n.styles == Default::default()
+        && n.child_layout == Default::default()
+        && n.motion == Default::default()
 }
 
 /// The name Use as mask gives the group it makes.
