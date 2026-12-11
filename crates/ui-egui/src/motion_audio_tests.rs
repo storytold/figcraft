@@ -51,10 +51,18 @@ fn bar(u: &Ui) -> Rect {
 }
 
 fn drag(u: &mut Ui, from: Pos2, to: Pos2) {
+    drag_holding(u, from, to, 0);
+}
+
+/// A drag that holds the pointer still at `to` for `hold` frames before letting go.
+fn drag_holding(u: &mut Ui, from: Pos2, to: Pos2, hold: usize) {
     u.frame(vec![Event::PointerMoved(from)]);
     u.frame(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
     for i in 1..=6 {
         u.frame(vec![Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]);
+    }
+    for _ in 0..hold {
+        u.frame(vec![Event::PointerMoved(to)]);
     }
     u.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
     u.frame(vec![]);
@@ -97,6 +105,24 @@ fn the_middle_slides_a_track_and_its_ends_trim_the_file() {
     drag(&mut u, pos2(r.right() - 2.0, r.center().y), pos2(r.right() - 60.0, r.center().y));
     let cut = tracks(&u)[0].clone();
     assert!(cut.trim_out_ms < trimmed.trim_out_ms && cut.start_ms == trimmed.start_ms, "the end trims, the start stays: {trimmed:?} -> {cut:?}");
+}
+
+/// A track slid past the timeline's end lengthens it, and moves by the pointer's movement at the
+/// scale the drag began with: a pointer held still keeps it still.
+#[test]
+fn a_track_slid_past_the_end_follows_the_pointer_and_holds_still_with_it() {
+    let mut u = with_track();
+    let (_, x_of) = lane();
+    let px_per_ms = x_of(1.0) - x_of(0.0);
+    let r = bar(&u);
+    let (from, to) = (r.center(), pos2(r.center().x + 600.0, r.center().y));
+    drag_holding(&mut u, from, to, 6);
+    let moved = tracks(&u)[0].clone();
+    let expected = (600.0 / px_per_ms) as u32;
+    assert!(moved.start_ms.abs_diff(expected) <= 20, "moved by the pointer: {} vs {expected}", moved.start_ms);
+    let page = u.app.session.page().unwrap();
+    let duration = u.app.session.doc().unwrap().timelines.get(&page).map_or(0, |t| t.duration_ms);
+    assert!(duration >= moved.end_ms() && duration > 2000, "the timeline grew to hold it: {duration}");
 }
 
 /// With the canvas holding the keyboard, as it does after a click on it, Delete still goes to the

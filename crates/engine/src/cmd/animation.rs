@@ -155,7 +155,8 @@ fn audio_add(s: &mut Session, p: &Value) -> Result<Value> {
 /// A track's `id`: a whole number a track can have (no casting -1 or 0.5 to 0, which is a track).
 fn track_id(cmd: &str, p: &Value) -> Result<u32> {
     let id = req_num(cmd, p, "id")?;
-    if !(0.0..=f64::from(u32::MAX)).contains(&id) || id.fract() != 0.0 {
+    // `req_num` reads `false` and `true` as 0 and 1.
+    if p["id"].is_boolean() || !(0.0..=f64::from(u32::MAX)).contains(&id) || id.fract() != 0.0 {
         return Err(bad(cmd, "`id` must be a whole number from 0"));
     }
     Ok(id as u32)
@@ -1118,7 +1119,7 @@ mod tests {
             (figcraft_doc::anim::motion::audio_of(doc.node(page).expect("page")).to_vec(), doc.images.len())
         };
         let before = kept(&s);
-        for id in [json!(-1), json!(0.5), json!(1e12)] {
+        for id in [json!(-1), json!(0.5), json!(1e12), json!(false), json!(true)] {
             assert!(s.execute("motion.audioUpdate", &json!({"id": id, "start": 300})).is_err(), "update {id}");
             assert!(s.execute("motion.audioDelete", &json!({"id": id})).is_err(), "delete {id}");
         }

@@ -179,6 +179,9 @@ pub struct AudioDrag {
     pub page: NodeId,
     pub edge: ClipEdge,
     pub origin_x: f32,
+    /// Pixels per ms when the drag began: a track dragged past the end lengthens the timeline,
+    /// which must not change how far a pointer movement moves it.
+    pub scale: f32,
     pub orig: figcraft_doc::anim::motion::AudioTrack,
 }
 

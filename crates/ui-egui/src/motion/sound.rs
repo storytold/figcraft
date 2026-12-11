@@ -369,14 +369,16 @@ impl Sound {
         }
         let seek = self.synced != Some(playhead.to_bits());
         let mut m = locked(&self.mix);
-        if seek || !m.playing {
+        // Ended since the timeline read the clock: it reads the end next, instead of a replay.
+        let finished = m.ended && !seek;
+        if !finished && (seek || !m.playing) {
             m.clock_ms = playhead;
             m.ended = false;
         }
         m.voices = voices;
         m.looping = settings.looping;
         m.duration_ms = f64::from(settings.duration_ms);
-        m.playing = true;
+        m.playing = !finished;
         drop(m);
         self.synced = Some(playhead.to_bits());
     }
@@ -474,6 +476,26 @@ mod tests {
         }
         assert_eq!(s.clock_ms(), Some(100.0), "the end, though the output has stopped");
         assert_eq!(s.clock_ms(), None, "then the timeline's own clock");
+    }
+
+    /// The output reaching the end after the timeline read the clock, and before it hands over the
+    /// frame, still ends there: the hand-over does not rewind it to replay the end.
+    #[test]
+    fn the_end_reached_before_the_hand_over_is_not_replayed() {
+        let (session, page, sources) = with_tracks(&[100]);
+        let doc = session.doc().unwrap();
+        let settings = TimelineSettings { duration_ms: 100, looping: false, ..TimelineSettings::default() };
+        let mut s = Sound::default();
+        s.out = Some(Ok(super::output::Output::detached()));
+        decoded(&mut s, doc, &sources[0]).unwrap();
+        s.sync(doc, page, &settings, true, 90.0);
+        let read = s.clock_ms().unwrap();
+        for _ in 0..20 {
+            locked(&s.mix).next_frame(1000);
+        }
+        s.sync(doc, page, &settings, true, read);
+        assert!(!s.playing(), "not started again");
+        assert_eq!(s.clock_ms(), Some(100.0), "the timeline reads the end");
     }
 
     #[test]

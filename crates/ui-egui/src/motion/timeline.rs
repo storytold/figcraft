@@ -1081,7 +1081,7 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
     if resp.drag_started()
         && let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
     {
-        app.ui.motion.audio_drag = Some(AudioDrag { page, edge: hit(p.x), origin_x: p.x, orig: track.clone() });
+        app.ui.motion.audio_drag = Some(AudioDrag { page, edge: hit(p.x), origin_x: p.x, scale, orig: track.clone() });
         if !selected {
             acts.push(Act::Click(item, shift));
         }
@@ -1090,7 +1090,7 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
     if resp.dragged()
         && let (Some(drag), Some(p)) = (app.ui.motion.audio_drag.clone(), resp.interact_pointer_pos())
     {
-        let dx_ms = ((p.x - drag.origin_x) / scale) as i64;
+        let dx_ms = ((p.x - drag.origin_x) / drag.scale) as i64;
         acts.push(Act::AudioDrag { page: drag.page, edge: drag.edge, orig: drag.orig, dx_ms });
     }
     if resp.drag_stopped() {
