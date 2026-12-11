@@ -703,10 +703,12 @@ fn a_nested_instance_relinked_back_keeps_the_size_it_sets_on_top() {
     assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
 }
 
-#[test]
-fn a_text_style_bound_to_variables_stays_linked_in_every_mode() {
-    // "Heading"'s size follows a variable: 24 in Desktop, 18 in Mobile. A title in each mode shows
-    // its mode's size; a third, in Mobile, sets 14 on top.
+/// "Heading" (Inter Bold 24/32) with its `field` bound to a variable of a Screen collection (the
+/// `desktop` value in Desktop, `mobile` in Mobile), and per title a frame in `mode` holding a
+/// "<name> title" linked to the style that shows `style` changed by `set`.
+type Title<'a> = (&'a str, &'a str, fn(&mut TextStyle));
+
+fn screens(field: &str, desktop: VariableValue, mobile: VariableValue, titles: &[Title]) -> Document {
     let mut doc = styled();
     let page = doc.first_page().unwrap();
     let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
@@ -716,26 +718,37 @@ fn a_text_style_bound_to_variables_stays_linked_in_every_mode() {
         modes: vec![mode("m-desk", "Desktop"), mode("m-mob", "Mobile")],
         extends: None,
     }];
-    let sizes = [("m-desk", VariableValue::Number(24.0)), ("m-mob", VariableValue::Number(18.0))];
-    doc.variables.variables = vec![var("v-size", "heading/size", "c-screen", VariableType::Number, &sizes)];
-    doc.styles[0].bound.insert("fontSize".into(), "v-size".into());
-    let heading = TextStyle {
-        font_family: "Inter".into(),
-        font_style: "Bold".into(),
-        font_size: 24.0,
-        line_height: LineHeight::Pixels(32.0),
-        ..TextStyle::default()
+    let kind = if matches!(desktop, VariableValue::Number(_)) { VariableType::Number } else { VariableType::String };
+    doc.variables.variables = vec![var("v-screen", "heading/value", "c-screen", kind, &[("m-desk", desktop), ("m-mob", mobile)])];
+    doc.styles[0].bound.insert(field.into(), "v-screen".into());
+    let heading = match &doc.styles[0].kind {
+        StyleKind::Text { style, .. } => style.clone(),
+        k => panic!("{k:?}"),
     };
-    for (i, (name, mode, size)) in [("Desktop", "m-desk", 24.0), ("Mobile", "m-mob", 18.0), ("Smaller", "m-mob", 14.0)].into_iter().enumerate() {
+    for (i, (name, mode, set)) in titles.iter().enumerate() {
         let frame = add(&mut doc, page, NodeKind::Frame, &format!("{name} screen"), (500.0 + 400.0 * i as f64, 0.0), (350.0, 100.0), &|n| {
-            n.var_modes.insert("c-screen".into(), mode.into());
+            n.var_modes.insert("c-screen".into(), (*mode).into());
         });
         let mut td = TextData::new("Heading");
-        td.style = TextStyle { font_size: size, ..heading.clone() };
+        td.style = heading.clone();
+        set(&mut td.style);
         add(&mut doc, frame, NodeKind::Text(td.into()), &format!("{name} title"), (0.0, 0.0), (330.0, 32.0), &|n| {
             n.styles.text = Some("s-text".into())
         });
     }
+    doc
+}
+
+#[test]
+fn a_text_style_bound_to_variables_stays_linked_in_every_mode() {
+    // "Heading"'s size follows a variable: 24 in Desktop, 18 in Mobile. A title in each mode shows
+    // its mode's size; a third, in Mobile, sets 14 on top.
+    let doc = screens(
+        "fontSize",
+        VariableValue::Number(24.0),
+        VariableValue::Number(18.0),
+        &[("Desktop", "m-desk", |_| {}), ("Mobile", "m-mob", |s| s.font_size = 18.0), ("Smaller", "m-mob", |s| s.font_size = 14.0)],
+    );
 
     let nodes = written(&doc);
     for (name, linked) in [("Desktop", true), ("Mobile", true), ("Smaller", false)] {
@@ -755,6 +768,28 @@ fn a_text_style_bound_to_variables_stays_linked_in_every_mode() {
         } else {
             assert_eq!(typography(&back, &n.name).0, size, "{name}");
         }
+    }
+}
+
+#[test]
+fn a_text_style_whose_weight_follows_a_variable_is_left_off_layers_in_another_weight() {
+    // "Heading"'s weight follows a variable: Bold in Desktop, Regular in Mobile. The file can't
+    // carry a weight binding, so the style reads back Bold everywhere: the Mobile title keeps its
+    // Regular face unlinked, with the warning.
+    let doc = screens(
+        "fontWeight",
+        VariableValue::Number(700.0),
+        VariableValue::Number(400.0),
+        &[("Desktop", "m-desk", |_| {}), ("Mobile", "m-mob", |s| s.set_font_style("Regular"))],
+    );
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    let heading = back.styles.iter().find(|s| s.name == "Heading").unwrap();
+    for (name, face, linked) in [("Desktop", "Bold", true), ("Mobile", "Regular", false)] {
+        let n = back.nodes().find(|n| n.name == format!("{name} title")).unwrap();
+        assert_eq!(n.styles.text.as_deref() == Some(heading.id.as_str()), linked, "{name}");
+        assert_eq!(n.kind.text().unwrap().style.font_style, face, "{name}");
     }
 }
 

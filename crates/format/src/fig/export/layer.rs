@@ -379,12 +379,13 @@ impl<'d> Exporter<'d> {
 
     /// Whether text layer `n` shows typography its linked text style would replace on open: the
     /// style as `n` sees it, its fields bound to variables resolved in `n`'s modes (the style
-    /// stores the default modes' values, and the variable bindings are written with it).
+    /// stores the default modes' values, and the variable bindings are written with it). A bound
+    /// font weight is not written, so the style's stored face and axes are what a reader shows.
     fn unlike_text_style(&self, n: &Node) -> bool {
+        const FREE: [&str; 3] = ["case", "decoration", "decorationLook"];
         let (NodeKind::Text(td), Some(def)) = (&n.kind, n.styles.text.as_deref().and_then(|id| self.doc.style(id))) else { return false };
         let StyleKind::Text { style, .. } = &def.kind else { return false };
         let mut style = style.clone();
-        let mut free: Vec<&str> = vec!["case", "decoration", "decorationLook"];
         let modes = if def.bound.is_empty() { Default::default() } else { self.doc.modes_for(n.id) };
         for (key, var) in &def.bound {
             match (key.as_str(), self.doc.variables.resolve(var, &modes)) {
@@ -393,12 +394,10 @@ impl<'d> Exporter<'d> {
                 ("letterSpacing", Some(VariableValue::Number(x))) => style.letter_spacing = LetterSpacing::Pixels(x),
                 ("fontFamily", Some(VariableValue::String(f))) => style.font_family = f,
                 ("fontStyle", Some(VariableValue::String(f))) => style.set_font_style(f),
-                // A bound weight picks a face by name and axis value as the editor resolves it.
-                ("fontWeight", _) => free.extend(["fontStyle", "variations"]),
                 _ => {}
             }
         }
-        td.style.text_style_changes(&style).iter().any(|c| !free.contains(c))
+        td.style.text_style_changes(&style).iter().any(|c| !FREE.contains(c))
     }
 
     /// The variable modes layer (or page) `n` sets for what is in it.
