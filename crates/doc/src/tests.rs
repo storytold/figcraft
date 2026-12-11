@@ -1225,4 +1225,11 @@ fn a_one_sided_border_is_hit_across_its_width() {
         assert_eq!(outlined(60.0), Some(r), "{align:?}");
         assert_eq!(outlined(50.0), None, "{align:?}");
     }
+    // A rounded corner paints nothing in the square corner of the box.
+    let n = d.get_mut(r).unwrap();
+    n.stroke.align = StrokeAlign::Inside;
+    n.corners.radii = [30.0; 4];
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+    assert_eq!(hit(50.0, 50.0), Some(r));
+    assert_eq!(hit(1.0, 59.0), None);
 }

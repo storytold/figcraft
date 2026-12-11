@@ -105,10 +105,10 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
         // Outline mode shows no border widths, so there only the outline counts.
-        _ => {
-            (!outline && hits_side_strokes(n, lp, tol_l))
-                || shape_path(n).is_some_and(|path| hits_path(n, &path, lp, tol_l, !outline && is_closed(n) && fills_point(n, &path, lp), image))
-        }
+        _ => shape_path(n).is_some_and(|path| {
+            (!outline && hits_side_strokes(n, &path, lp, tol_l))
+                || hits_path(n, &path, lp, tol_l, !outline && is_closed(n) && fills_point(n, &path, lp), image)
+        }),
     }
 }
 
@@ -138,9 +138,9 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     near_path(path, lp, reach)
 }
 
-/// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Rounded corners count
-/// as square here.
-fn hits_side_strokes(n: &Node, lp: Point, tol: f64) -> bool {
+/// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Where corners are
+/// rounded, `lp` must also be on the shape `path`, or as near it as the borders reach outside.
+fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
     let Some(sides) = n.stroke.sides.filter(|_| n.kind.has_independent_corners() && n.has_visible_stroke()) else { return false };
     let [t, r, b, l] = sides.map(|w| w.max(0.0));
     // How much of each width lies outside the box.
@@ -158,6 +158,7 @@ fn hits_side_strokes(n: &Node, lp: Point, tol: f64) -> bool {
             || (b > 0.0 && lp.y >= y1 - b - tol)
             || (l > 0.0 && lp.x <= x0 + l + tol)
             || (r > 0.0 && lp.x >= x1 - r - tol))
+        && (n.corners.uniform() == Some(0.0) || path.winding(lp) != 0 || near_path(path, lp, tol + out * t.max(r).max(b).max(l)))
 }
 
 /// Whether a visible fill of `n` covers local point `lp`: an image fill only where its pixels show.
