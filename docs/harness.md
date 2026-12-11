@@ -169,17 +169,22 @@ so their own plan pays for it and FigCraft never holds that login:
 `~/.opencode/bin`, Homebrew, …) and asks it whether it is signed in. On Windows it also searches
 the package managers' folders, so a program installed while FigCraft runs is found on **Check
 again**: npm (`%APPDATA%\npm`), pnpm (`%PNPM_HOME%` and `%LOCALAPPDATA%\pnpm`, each with its
-`bin` folder), Scoop (`%SCOOP%\shims`, `~\scoop\shims`) and Chocolatey (`%ChocolateyInstall%\bin`,
-`%ProgramData%\chocolatey\bin`). There it takes the
+`bin` folder), Scoop (`%SCOOP%\shims`, `~\scoop\shims`), Chocolatey (`%ChocolateyInstall%\bin`,
+`%ProgramData%\chocolatey\bin`) and WinGet (`%LOCALAPPDATA%\Microsoft\WinGet\Links`,
+`%ProgramFiles%\WinGet\Links`). There it takes the
 `.exe`, or for Codex and OpenCode also the `.cmd` launcher pnpm and npm install; a batch launcher
 can't pass a line break in an argument, so those two then get the request on standard input
 (Codex: `-` as the prompt). OpenCode counts as signed in when `opencode auth list` shows a saved
 account or a key in the environment; when that question fails (OpenCode didn't start, exited with
-an error or took too long) the card says it didn't answer and shows the install command to repair
-it. A card then shows **Connect**, or the install or sign-in command with a Copy button; the
-install command is the one for the platform (`CliPreset::install_command`; Codex on Windows: its
-PowerShell installer; OpenCode on Windows: `npm install -g --allow-scripts=opencode-ai
-opencode-ai`, since npm 12 skips the install script that fetches OpenCode unless it is allowed).
+an error or took too long) the card says it didn't answer and shows the command that repairs it
+(`CliPreset::repair_command`). A card then shows **Connect**, or the install or sign-in command
+with a Copy button; the install command is the one for the platform
+(`CliPreset::install_command`; Codex on Windows: its PowerShell installer; OpenCode on Windows:
+`npm install -g --allow-scripts=opencode-ai opencode-ai`, since npm 12 skips the install script
+that fetches OpenCode unless it is allowed). The repair command is the install command, except
+for OpenCode on Windows: `npm rebuild -g --allow-scripts=opencode-ai opencode-ai`, which runs that
+script again for an install that skipped it (installing the same version again leaves it as it
+is).
 
 A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,

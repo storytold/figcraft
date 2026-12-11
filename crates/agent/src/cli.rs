@@ -54,10 +54,12 @@ pub fn locate(kind: ApiKind) -> Option<PathBuf> {
 }
 
 /// The folders Windows package managers put programs in: npm, pnpm (`bin` from pnpm 11, the folder
-/// itself before), Scoop and Chocolatey, from the environment variables `var` reads (each skipped
-/// when its variable is unset).
+/// itself before), Scoop, Chocolatey and WinGet (its links for one user, then for everyone), from the
+/// environment variables `var` reads (each skipped when its variable is unset).
 fn windows_dirs(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
     [
+        ("LOCALAPPDATA", "Microsoft/WinGet/Links"),
+        ("ProgramFiles", "WinGet/Links"),
         ("APPDATA", "npm"),
         ("PNPM_HOME", "bin"),
         ("PNPM_HOME", ""),
@@ -173,17 +175,20 @@ fn checked(kind: ApiKind, path: PathBuf) -> Status {
     }
 }
 
-/// Whether `opencode auth list` shows a sign-in: OpenCode 2 gives each one the type `stored` or
-/// `environment`; OpenCode 1 ends its saved ones with a count (`1 credentials`) and its environment
-/// keys with another (`1 environment variable`).
+/// Whether `opencode auth list` shows a sign-in: OpenCode 2 ends each one's row with its type,
+/// `stored` or `environment`; OpenCode 1 ends its saved ones with a summary line (`1 credentials`)
+/// and its environment keys with another (`1 environment variable`).
 fn opencode_signed_in(out: &str) -> bool {
     out.lines().map(plain).any(|l| {
-        let words: Vec<&str> = l.split_whitespace().collect();
-        if let Some(w) = words.windows(2).find(|w| matches!(w[1], "credentials" | "environment") && w[0].parse::<u32>().is_ok()) {
-            return w[0] != "0";
+        // Without the box-drawing marks the prompts draw around each line.
+        let words: Vec<&str> = l.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).collect();
+        match words.as_slice() {
+            [n, "credentials"] | [n, "environment", "variable" | "variables"] => n.parse::<u32>().is_ok_and(|n| n > 0),
+            // OpenCode 1's heading names the credentials file, whose path may hold any word.
+            ["Credentials", ..] => false,
+            [.., "stored" | "environment"] => true,
+            _ => false,
         }
-        // OpenCode 1's heading names the credentials file, whose path may hold any word.
-        !words.contains(&"Credentials") && words.iter().any(|w| matches!(*w, "stored" | "environment"))
     })
 }
 
@@ -1085,6 +1090,13 @@ $w = [N.W]::GetConsoleWindow()
         let dirs = windows_dirs(|v| (v == "APPDATA").then(|| appdata.clone().into_os_string()));
         assert_eq!(find_in(dirs, &file_names(ApiKind::OpenCode, true)), Some(appdata.join("npm").join("opencode.cmd")));
         assert!(windows_dirs(|_| None).is_empty(), "an unset variable adds no folder");
+        // WinGet links a portable install into a folder of its own, for one user or for everyone.
+        for (var, links) in [("LOCALAPPDATA", appdata.join("Microsoft/WinGet/Links")), ("ProgramFiles", appdata.join("WinGet/Links"))] {
+            std::fs::create_dir_all(&links).expect("dir");
+            std::fs::write(links.join("opencode.exe"), "").expect("write");
+            let dirs = windows_dirs(|v| (v == var).then(|| appdata.clone().into_os_string()));
+            assert_eq!(find_in(dirs, &file_names(ApiKind::OpenCode, true)), Some(links.join("opencode.exe")), "WinGet through {var}");
+        }
         // pnpm 11 puts its launchers in `bin` under its home, by default `%LOCALAPPDATA%\pnpm`.
         let bin = appdata.join("pnpm").join("bin");
         std::fs::create_dir_all(&bin).expect("dir");
@@ -1108,6 +1120,9 @@ $w = [N.W]::GetConsoleWindow()
         assert!(opencode_signed_in(&format!("OpenCode Go  {dim}stored\n")), "OpenCode 2, a saved account");
         let odd_path = format!("┌  Credentials {dim}D:/stored environment/opencode/auth.json\n│\n└  0 credentials\n");
         assert!(!opencode_signed_in(&odd_path), "words in the credentials file's path are no sign-in");
+        let counted_path = format!("┌  Credentials {dim}D:/Team 1 environment files/opencode/auth.json\n│\n└  0 credentials\n");
+        assert!(!opencode_signed_in(&counted_path), "a count in the path is no summary line");
+        assert!(!opencode_signed_in(&format!("●  Stored notes {dim}oauth\n")), "the type ends the row, not a name");
     }
 
     #[test]

@@ -1916,7 +1916,7 @@ impl Chat {
                     Some(CliStatus::Missing) => command_hint(ui, t, tr("Not installed. Install it with:"), s.install_command(cfg!(windows))),
                     Some(CliStatus::SignedOut(_)) => command_hint(ui, t, tr("Installed, not signed in. Sign in with:"), s.login),
                     Some(CliStatus::Failed(_)) => {
-                        command_hint(ui, t, tr("Installed, but it didn't answer. Reinstall it with:"), s.install_command(cfg!(windows)))
+                        command_hint(ui, t, tr("Installed, but it didn't answer. Repair it with:"), s.repair_command(cfg!(windows)))
                     }
                     _ => {}
                 }
