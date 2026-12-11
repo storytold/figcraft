@@ -352,7 +352,9 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         kind: ApiKind::OpenCode,
         blurb: "Use the providers OpenCode is signed in to",
         install: "curl -fsSL https://opencode.ai/install | bash",
-        install_windows: Some("npm install -g opencode-ai"),
+        // npm 12 runs a global package's install script (which fetches OpenCode itself) only when
+        // allowed; older npm takes the option and runs it anyway.
+        install_windows: Some("npm install -g --allow-scripts=opencode-ai opencode-ai"),
         login: "opencode auth login",
         models: &[],
     },

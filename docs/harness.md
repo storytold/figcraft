@@ -174,10 +174,12 @@ again**: npm (`%APPDATA%\npm`), pnpm (`%PNPM_HOME%` and `%LOCALAPPDATA%\pnpm`, e
 `.exe`, or for Codex and OpenCode also the `.cmd` launcher pnpm and npm install; a batch launcher
 can't pass a line break in an argument, so those two then get the request on standard input
 (Codex: `-` as the prompt). OpenCode counts as signed in when `opencode auth list` shows a saved
-account or a key in the environment. A card then shows **Connect**, or the install or sign-in
-command with a Copy button; the install command is the one for the platform
-(`CliPreset::install_command`; Codex on Windows: its PowerShell installer; OpenCode on Windows:
-`npm install -g opencode-ai`).
+account or a key in the environment; when that question fails (OpenCode didn't start, exited with
+an error or took too long) the card says it didn't answer and shows the install command to repair
+it. A card then shows **Connect**, or the install or sign-in command with a Copy button; the
+install command is the one for the platform (`CliPreset::install_command`; Codex on Windows: its
+PowerShell installer; OpenCode on Windows: `npm install -g --allow-scripts=opencode-ai
+opencode-ai`, since npm 12 skips the install script that fetches OpenCode unless it is allowed).
 
 A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,

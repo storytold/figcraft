@@ -28,6 +28,9 @@ pub enum Status {
     SignedOut(PathBuf),
     /// Installed and signed in (or the program could not tell; the first turn will).
     Ready(PathBuf),
+    /// Installed, but asking it whether it is signed in failed: it didn't start, exited with an
+    /// error or took too long. Reinstalling it usually helps.
+    Failed(PathBuf),
 }
 
 /// Find the program: the `PATH` the app was started with, then the folders installers use (an app
@@ -146,13 +149,22 @@ fn home() -> Option<PathBuf> {
 
 /// Whether the program is there and signed in. Runs it briefly, so call it off the UI thread.
 pub fn status(kind: ApiKind) -> Status {
-    let Some(path) = locate(kind) else { return Status::Missing };
+    locate(kind).map_or(Status::Missing, |path| checked(kind, path))
+}
+
+/// Whether the program at `path` is signed in.
+fn checked(kind: ApiKind, path: PathBuf) -> Status {
     let signed_in = match kind {
         ApiKind::ClaudeCode => output(&path, &["auth", "status"]).map(|o| {
             serde_json::from_str::<Value>(&o).ok().and_then(|v| v.get("loggedIn").and_then(Value::as_bool)).unwrap_or(!o.contains("Not logged in"))
         }),
         ApiKind::Codex => output(&path, &["login", "status"]).map(|o| !o.to_ascii_lowercase().contains("not logged in")),
-        ApiKind::OpenCode => output(&path, &["auth", "list"]).map(|o| opencode_signed_in(&o)),
+        // A launcher left without its program (npm skipped OpenCode's install script) exits with
+        // an error, which is no list of sign-ins.
+        ApiKind::OpenCode => match finished(&path, &["auth", "list"], None) {
+            Some((true, o)) => Some(opencode_signed_in(&o)),
+            _ => return Status::Failed(path),
+        },
         ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => None,
     };
     match signed_in {
@@ -161,16 +173,32 @@ pub fn status(kind: ApiKind) -> Status {
     }
 }
 
-/// Whether `opencode auth list` shows a sign-in: OpenCode 2 marks each one `stored` or
-/// `environment`; OpenCode 1 ends its saved ones with a count (`1 credentials`) and lists
-/// environment keys under an `Environment` heading that ends with `1 environment variable`.
+/// Whether `opencode auth list` shows a sign-in: OpenCode 2 gives each one the type `stored` or
+/// `environment`; OpenCode 1 ends its saved ones with a count (`1 credentials`) and its environment
+/// keys with another (`1 environment variable`).
 fn opencode_signed_in(out: &str) -> bool {
-    out.lines().any(|l| {
+    out.lines().map(plain).any(|l| {
         let words: Vec<&str> = l.split_whitespace().collect();
-        l.contains("stored")
-            || l.contains("environment")
-            || words.windows(2).any(|w| w[1] == "credentials" && w[0].parse::<u32>().is_ok_and(|n| n > 0))
+        if let Some(w) = words.windows(2).find(|w| matches!(w[1], "credentials" | "environment") && w[0].parse::<u32>().is_ok()) {
+            return w[0] != "0";
+        }
+        // OpenCode 1's heading names the credentials file, whose path may hold any word.
+        !words.contains(&"Credentials") && words.iter().any(|w| matches!(*w, "stored" | "environment"))
     })
+}
+
+/// `line` without its terminal colour codes (`ESC [ … m`).
+fn plain(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The models the program offers, when it can list them (OpenCode); `None` keeps the preset's.
@@ -1077,7 +1105,22 @@ $w = [N.W]::GetConsoleWindow()
         assert!(!opencode_signed_in(&v1_none), "OpenCode 1, signed out");
         let v1_env = format!("{v1_none}\n┌  Environment\n│\n●  Anthropic {dim}ANTHROPIC_API_KEY\n│\n└  1 environment variable\n");
         assert!(opencode_signed_in(&v1_env), "OpenCode 1, a key in the environment");
-        assert!(opencode_signed_in("OpenCode Go  api  stored\n"), "OpenCode 2, a saved account");
+        assert!(opencode_signed_in(&format!("OpenCode Go  {dim}stored\n")), "OpenCode 2, a saved account");
+        let odd_path = format!("┌  Credentials {dim}D:/stored environment/opencode/auth.json\n│\n└  0 credentials\n");
+        assert!(!opencode_signed_in(&odd_path), "words in the credentials file's path are no sign-in");
+    }
+
+    #[test]
+    fn an_opencode_that_cannot_answer_is_reported_as_failed() {
+        let missing = std::env::temp_dir().join("figcraft-cli-no-such-opencode").join("opencode.exe");
+        assert_eq!(checked(ApiKind::OpenCode, missing.clone()), Status::Failed(missing), "it couldn't start");
+        #[cfg(windows)]
+        {
+            // npm's launcher when OpenCode's install script was skipped: an error, no list.
+            let stub = launcher_named("opencode-stub", "opencode.cmd", "@echo Error: the postinstall script was not run. 1>&2\n@exit /b 1\n");
+            assert_eq!(checked(ApiKind::OpenCode, stub.clone()), Status::Failed(stub.clone()), "it exited with an error");
+            let _ = std::fs::remove_dir_all(stub.parent().expect("dir"));
+        }
     }
 
     #[test]
