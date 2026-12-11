@@ -156,6 +156,19 @@ fn an_edge_measurement_whose_sides_come_to_line_up_stays_as_a_marker() {
     ok(&mut s, "node.set", json!({"id": b, "props": {"x": 90}}));
     ok(&mut s, "devMode.editMeasurement", json!({"from": a, "index": 0, "label": null}));
     assert_eq!(labels(&mut s, Some(a)), [vec!["20"]]);
+    ok(&mut s, "devMode.removeMeasurement", json!({"from": a}));
+    // From a's bottom to b's top, moved 10 to the right of where it measures: its marker stays
+    // there when the sides line up, and so does the line when they part again.
+    ok(&mut s, "devMode.addMeasurement", json!({"from": a, "side": "bottom", "to": b, "toSide": "top", "offset": 10}));
+    let x = first_line(&mut s, a).0["x0"].as_f64().unwrap();
+    for y in [60.0, 90.0] {
+        ok(&mut s, "node.set", json!({"id": b, "props": {"y": y}}));
+        let line = first_line(&mut s, a).0;
+        assert_eq!(line["x0"].as_f64(), Some(x), "at b's y {y}: {line}");
+        assert_eq!(line["x0"], line["x1"]);
+    }
+    ok(&mut s, "node.set", json!({"id": b, "props": {"y": 60}}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["0"]]);
 }
 
 #[test]

@@ -344,6 +344,15 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let moving = app.canvas.dragging && app.session.tool.moves_layers();
     app.canvas.space_pan = space && !moving;
     app.canvas.space_keep = space_keep && moving;
+    // A callout or kept measurement being dragged has the pointer until it is let go, over a
+    // spacing handle, a comment pin or anything else on the canvas.
+    if !app.canvas.dragging
+        && crate::dev_mode::pressing(app)
+        && let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p))
+        && crate::dev_mode::input(app, &ctx, pos)
+    {
+        return false;
+    }
     if !app.canvas.dragging && crate::selection_spacing::input(app, &ctx, hover_pos, resp.hovered(), app.canvas.space_pan) {
         return false;
     }
@@ -382,11 +391,6 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     }
     if resp.hovered() {
         zoom_or_scroll(app, pos, zoom_delta, scroll, mods.shift);
-    }
-    // A callout or kept measurement being dragged has the pointer until it is let go, over a comment
-    // pin or anything else on the canvas.
-    if !app.canvas.dragging && crate::dev_mode::pressing(app) && crate::dev_mode::input(app, &ctx, pos) {
-        return false;
     }
     if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
         return true;

@@ -438,27 +438,74 @@ fn two_notes_alike_stay_apart_and_delete_never_falls_through_to_the_layer() {
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
     let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
     let mut u = Ui::new(s);
-    // The same note twice on b, in two places.
-    for y in [0.0, 120.0] {
-        u.run("annotation.add", json!({"id": b, "label": "Same", "position": {"x": 40.0, "y": y}}));
+    let places = [0.0, 120.0];
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let callout = |u: &Ui, k: usize| u.app.to_screen(bounds.x1 + 40.0, bounds.y0 + places[k]) + egui::vec2(10.0, 10.0);
+    // One of the same note twice on b, in two places, picked (b selected with it), then one of
+    // them removed elsewhere, before it or itself: Delete takes neither the other note nor b.
+    for (picked, removed) in [(1, 1), (0, 0), (1, 0), (0, 1)] {
+        for y in places {
+            u.run("annotation.add", json!({"id": b, "label": "Same", "position": {"x": 40.0, "y": y}}));
+        }
+        u.frames(2, Vec::new);
+        u.button(callout(&u, picked), true);
+        u.button(callout(&u, picked), false);
+        assert_eq!(u.app.session.selection(), [b]);
+        u.run("annotation.remove", json!({"id": b, "index": removed}));
+        u.frame(vec![]);
+        u.key(callout(&u, picked), egui::Key::Delete);
+        let doc = u.app.session.doc().unwrap();
+        assert!(doc.contains(b), "the layer stays ({picked}, {removed})");
+        assert_eq!(doc.node(b).unwrap().annotations.len(), 1, "the other note stays ({picked}, {removed})");
+        u.run("annotation.remove", json!({"id": b, "index": 0}));
     }
+    // That one Delete was the canvas's: the next one deletes the selected layer as usual.
+    u.key(callout(&u, 0), egui::Key::Delete);
+    assert!(!u.app.session.doc().unwrap().contains(b));
+}
+
+#[test]
+fn a_callout_the_category_filter_hides_is_not_deleted() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("annotation.addCategory", json!({"name": "Spec"}));
+    u.run("annotation.add", json!({"id": b, "label": "Padding 16", "category": "Spec", "position": {"x": 40.0, "y": 0.0}}));
     u.frames(2, Vec::new);
     let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
-    let second = u.app.to_screen(bounds.x1 + 40.0, bounds.y0 + 120.0) + egui::vec2(10.0, 10.0);
-    // The second picked (b selected with it), then removed elsewhere: Delete takes neither the
-    // first note nor b.
-    u.button(second, true);
-    u.button(second, false);
+    let callout = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
+    u.button(callout, true);
+    u.button(callout, false);
     assert_eq!(u.app.session.selection(), [b]);
-    u.run("annotation.remove", json!({"id": b, "index": 1}));
+    // The Inspect tab's filter now shows only notes without a category: Delete takes neither.
+    u.app.ui.dev.categories = crate::dev_mode::CategoryFilter::Uncategorized;
     u.frame(vec![]);
-    u.key(second, egui::Key::Delete);
+    u.key(callout, egui::Key::Delete);
     let doc = u.app.session.doc().unwrap();
-    assert!(doc.contains(b), "the layer stays");
-    assert_eq!(doc.node(b).unwrap().annotations.len(), 1, "the other note stays");
-    // That one Delete was the canvas's: the next one deletes the selected layer as usual.
-    u.key(second, egui::Key::Delete);
-    assert!(!u.app.session.doc().unwrap().contains(b));
+    assert!(doc.contains(b));
+    assert_eq!(doc.node(b).unwrap().annotations.len(), 1);
+}
+
+#[test]
+fn a_drag_let_go_over_a_spacing_handle_lands_there() {
+    let mut s = Session::new();
+    let ids: Vec<_> =
+        (0..3).map(|i| id(&s.execute("shape.rectangle", &json!({"x": 100 + i * 80, "y": 100, "width": 50, "height": 60})).unwrap())).collect();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Design;
+    u.run("devMode.addMeasurement", json!({"from": ids[0], "side": "bottom"}));
+    u.frames(2, Vec::new);
+    let zoom = u.app.session.ds().unwrap().view.zoom;
+    let line = kept_line(&u, |_| true);
+    // The spacing handle in the gap between the first two layers.
+    let handle = u.app.to_screen(165.0, 130.0);
+    drag(&mut u, line, handle);
+    let m = &u.app.session.doc().unwrap().node(ids[0]).unwrap().measurements[0];
+    let up = f64::from(line.y - handle.y) / zoom;
+    assert!((m.offset + up).abs() <= 1.0, "dropped where let go: {} at zoom {zoom}", m.offset);
+    assert!(!crate::dev_mode::pressing(&u.app));
 }
 
 #[test]

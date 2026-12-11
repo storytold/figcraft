@@ -159,8 +159,11 @@ impl Picked {
     pub fn annotation(id: NodeId, index: usize, list: &[Annotation]) -> Option<Self> {
         let what = |a: &Annotation| (a.label.clone(), a.properties.clone(), a.category.clone());
         let a = what(list.get(index)?);
+        // Which of the notes alike it is, and how many there are: removing or adding one of them
+        // changes every one's print, so a pick on any lets go rather than land on a twin.
         let nth = list[..index].iter().filter(|b| what(b) == a).count();
-        Some(Self::Annotation(id, index, print((a, nth))))
+        let alike = nth + list[index..].iter().filter(|b| what(b) == a).count();
+        Some(Self::Annotation(id, index, print((a, nth, alike))))
     }
 
     /// Measurement `index` from layer `from`, which is `m`.
@@ -214,26 +217,36 @@ struct Press {
 
 /// Keep what the canvas holds (the picked callout or measurement, a press, its menu, the label
 /// being edited) on the same item when an edit elsewhere moved it in its list, and let it go once
-/// it is gone or another document shows, so nothing acts on another item that took its index.
+/// it is gone, hidden (View ▸ Annotations or Measurements, or the category filter) or another
+/// document shows, so nothing acts on an item that isn't there to see.
 fn follow(app: &mut FigApp) {
     refresh_measurements(app);
+    let shows = (shows_annotations(app), shows_measurements(app));
     let Ok(ds) = app.session.ds() else { return };
     let (doc, dev) = (&ds.doc, &mut app.ui.dev);
     if dev.held_in.replace(ds.uid).is_some_and(|uid| uid != ds.uid) {
         (dev.picked, dev.press, dev.menu, dev.label_edit, dev.gone) = (None, None, None, None, None);
     }
-    if let Some((w, sel)) = dev.picked.take() {
-        match w.find(doc) {
-            Some(w) => dev.picked = Some((w, sel)),
-            None => dev.gone = Some(sel),
-        }
+    let filter = &dev.categories;
+    let find = |w: Picked| {
+        w.find(doc).filter(|w| match *w {
+            Picked::Annotation(id, k, _) => shows.0 && doc.node(id).and_then(|n| n.annotations.get(k)).is_some_and(|a| filter.shows(doc, a)),
+            Picked::Measurement(..) => shows.1,
+        })
+    };
+    let picked = dev.picked.take().map(|(w, sel)| (find(w), sel));
+    let press = dev.press.take().and_then(|p| Some(Press { what: find(p.what)?, ..p }));
+    let menu = dev.menu.take().and_then(|(at, w, line, frame)| Some((at, find(w)?, line, frame)));
+    let label_edit = dev.label_edit.take().and_then(|(w, line, text, focused)| Some((find(w)?, line, text, focused)));
+    match picked {
+        Some((Some(w), sel)) => dev.picked = Some((w, sel)),
+        Some((None, sel)) => dev.gone = Some(sel),
+        None => {}
     }
-    dev.press = dev.press.take().and_then(|p| Some(Press { what: p.what.find(doc)?, ..p }));
+    (dev.press, dev.menu, dev.label_edit) = (press, menu, label_edit);
     if dev.press.is_none() {
         dev.preview.clear();
     }
-    dev.menu = dev.menu.take().and_then(|(at, w, line, frame)| Some((at, w.find(doc)?, line, frame)));
-    dev.label_edit = dev.label_edit.take().and_then(|(w, line, text, focused)| Some((w.find(doc)?, line, text, focused)));
 }
 
 /// How far a press moves before it drags (screen px).
@@ -395,19 +408,18 @@ fn measurement_shown(ds: &figcraft_engine::DocState, m: &Placed) -> bool {
 /// and which of its lines it is.
 pub fn saved_lines(app: &FigApp) -> impl Iterator<Item = (LineOf, &Guide)> {
     let ds = app.session.ds().ok().filter(|_| shows_measurements(app));
-    let pressed = app.ui.dev.press.map(|p| p.what);
-    let dragged = app.ui.dev.press.filter(|p| p.moved).map(|p| p.what);
-    fn line_of(what: Picked, (line, g): (usize, &Guide)) -> (LineOf, &Guide) {
-        (LineOf { what, line, across: across(g) }, g)
+    let dev = &app.ui.dev;
+    // The preview's lines are the pressed measurement's.
+    let pressed = dev.press.and_then(|p| dev.measured.iter().find(|m| placed_pick(m) == p.what)).filter(|_| ds.is_some());
+    let dragged = dev.press.filter(|p| p.moved).map(|p| p.what);
+    fn line_of<'a>(m: &Placed, (line, g): (usize, &'a Guide)) -> (LineOf, &'a Guide) {
+        (LineOf { what: placed_pick(m), line, across: across(&m.measurement, g) }, g)
     }
-    app.ui
-        .dev
-        .measured
+    dev.measured
         .iter()
-        .map(|m| (m, placed_pick(m)))
-        .filter(move |(m, what)| ds.is_some_and(|ds| measurement_shown(ds, m)) && dragged != Some(*what))
-        .flat_map(move |(m, what)| m.lines.iter().enumerate().map(move |l| line_of(what, l)))
-        .chain(app.ui.dev.preview.iter().enumerate().filter_map(move |l| Some(line_of(pressed.filter(|_| ds.is_some())?, l))))
+        .filter(move |m| ds.is_some_and(|ds| measurement_shown(ds, m)) && dragged != Some(placed_pick(m)))
+        .flat_map(|m| m.lines.iter().enumerate().map(move |l| line_of(m, l)))
+        .chain(dev.preview.iter().enumerate().filter_map(move |l| Some(line_of(pressed?, l))))
 }
 
 /// The measurement `m` is.
@@ -421,9 +433,9 @@ pub fn labels_drawn(app: &FigApp, labels: Vec<(Rect, LineOf)>) {
     *app.ui.dev.labels.borrow_mut() = labels;
 }
 
-/// The way line `g` moves across itself, on screen.
-pub fn across(g: &Guide) -> Vec2 {
-    let n = dev_measurements::across(g);
+/// The way line `g` of measurement `m` moves across itself, on screen.
+fn across(m: &Measurement, g: &Guide) -> Vec2 {
+    let n = dev_measurements::across_in(m, g);
     vec2(n.x as f32, n.y as f32)
 }
 
@@ -473,7 +485,7 @@ fn hit(app: &FigApp, pos: Pos2) -> Option<(LineOf, Pos2)> {
             .enumerate()
             .filter(|(_, g)| g.label.is_some())
             .find(|(_, g)| near_segment(pos, app.to_screen(g.x0, g.y0), app.to_screen(g.x1, g.y1), 5.0))?;
-        Some((LineOf { what: placed_pick(m), line, across: across(g) }, pos))
+        Some((LineOf { what: placed_pick(m), line, across: across(&m.measurement, g) }, pos))
     })
 }
 
@@ -623,12 +635,9 @@ pub fn key(app: &mut FigApp, key: Key) -> bool {
         }
         app.ui.dev.gone = Some(sel);
     }
+    // `follow` let it go if it no longer shows.
     let Some((what, sel)) = app.ui.dev.picked.take() else { return false };
-    let shown = match what {
-        Picked::Annotation(..) => shows_annotations(app),
-        Picked::Measurement(..) => shows_measurements(app),
-    };
-    if !shown || sel != app.session.selection() {
+    if sel != app.session.selection() {
         return false;
     }
     match key {

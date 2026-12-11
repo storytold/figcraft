@@ -132,10 +132,21 @@ pub fn across(g: &Guide) -> Vec2 {
     if n.y < -1e-9 || (n.y.abs() <= 1e-9 && n.x < 0.0) { -n } else { n }
 }
 
-/// Lines `lines` with their distances moved `offset` across themselves (dashed lines lead from where
-/// they were) and labelled `label` instead, when given.
-fn adjusted(lines: Vec<Guide>, offset: f64, label: Option<&str>) -> Vec<Guide> {
-    if offset == 0.0 && label.is_none() {
+/// The way line `g` of measurement `m` moves across itself: as [`across`], except that the marker
+/// of an edge measurement whose top or bottom sides line up moves right, as its upright distance
+/// line does once they part.
+pub fn across_in(m: &Measurement, g: &Guide) -> Vec2 {
+    let marker = g.x0 == g.x1 && g.y0 == g.y1;
+    if marker && m.to_side.is_some() && m.side.is_some_and(|s| matches!(s, Side::Top | Side::Bottom)) {
+        return Vec2::new(1.0, 0.0);
+    }
+    across(g)
+}
+
+/// Lines `lines` of measurement `m` with their distances moved its `offset` across themselves
+/// (dashed lines lead from where they were) and labelled with its `label` instead, when it has one.
+fn adjusted(lines: Vec<Guide>, m: &Measurement) -> Vec<Guide> {
+    if m.offset == 0.0 && m.label.is_none() {
         return lines;
     }
     let mut out = Vec::with_capacity(lines.len() * 3);
@@ -144,11 +155,11 @@ fn adjusted(lines: Vec<Guide>, offset: f64, label: Option<&str>) -> Vec<Guide> {
             out.push(g);
             continue;
         }
-        let d = across(&g) * offset;
+        let d = across_in(m, &g) * m.offset;
         let (p, q) = (Point::new(g.x0, g.y0), Point::new(g.x1, g.y1));
         extension(&mut out, p, p + d);
         extension(&mut out, q, q + d);
-        out.push(Guide { label: label.map(str::to_string).or(g.label), ..Guide::new(p + d, q + d) });
+        out.push(Guide { label: m.label.clone().or(g.label), ..Guide::new(p + d, q + d) });
     }
     out
 }
@@ -162,7 +173,7 @@ pub fn lines(doc: &Document, from: NodeId, m: &Measurement) -> Vec<Guide> {
         (None, Some(side), _) => side_line(a, side),
         (None, None, _) => Vec::new(),
     };
-    adjusted(base, m.offset, m.label.as_deref())
+    adjusted(base, m)
 }
 
 /// The measurements on `page` whose layers are both there, in layer order (bounded).
