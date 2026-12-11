@@ -9,8 +9,10 @@ on:
     branches: [release]
   # Publishing the draft (in the UI) pushes its staged Flatpak OCI images: nothing reaches
   # ghcr.io/storytold/figcraft, and stable-<arch> does not move, while the release is a draft.
+  # prereleased and released together fire once per publication; released also fires when a
+  # prerelease is promoted to a release, which published does not.
   release:
-    types: [published]
+    types: [prereleased, released]
   workflow_dispatch:
     inputs:
       version:
