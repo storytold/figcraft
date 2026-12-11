@@ -1,20 +1,42 @@
-//! Theme Studio names: checks layer names against the Huawei Theme Studio prefixes
-//! (`bg_` background, `time_` clock, `date_`, `comp_` complications, `hand_` hands,
-//! `aod_` always-on-display, `label_` free label) on the selection — or on the whole
-//! current page when nothing is selected. Checking only logs the findings and returns
-//! them; fixing renames just the layers with a known suggested name (one undo step,
-//! since one run is one undo step) and leaves the rest for manual naming.
+//! Theme Studio names: checks layer names against our team's naming convention for a
+//! Theme Studio handoff (`bg_` background, `time_` clock, `date_`, `comp_`
+//! complications, `hand_` hands, `aod_` always-on-display, `label_` free label) on the
+//! selection — or on the whole current page when nothing is selected. The prefixes are
+//! our design-organisation convention, not a Huawei rule: Theme Studio assigns its
+//! groups itself and slice names are its own numbered file names, so this only keeps
+//! our layers recognisable before export. Checking only logs the findings, returns
+//! them and remembers the checked layers; fixing renames just the layers with a known
+//! suggested name — and only from that last checked scope, whatever is selected by
+//! then (one undo step, since one run is one undo step) — and leaves the rest for
+//! manual naming.
 
-use figcraft_plugin_sdk::{Event, Input, Result, Value, call, close_ui, entry, json, log, notify, show_ui};
+use figcraft_plugin_sdk::{Event, Input, Result, Value, call, close_ui, delete_setting, entry, json, log, notify, set_setting, setting, show_ui};
 use std::collections::HashSet;
+use std::sync::Mutex;
 
 /// Layers looked at in one run, at most (the `tidy-names` limit).
 const MAX_LAYERS: usize = 10_000;
 
-/// Findings logged per run, at most (a run logs at most 1,000 lines).
-const MAX_REPORTED: usize = 900;
+/// Findings detailed per run, at most: the same number caps the finding log lines, the
+/// rename log lines and the findings in the returned JSON, so a run stays far below
+/// the host's 1,000-log-line limit (a Fix run logs both findings and renames).
+const MAX_REPORTED: usize = 200;
 
-/// The prefixes a Theme Studio name may start with.
+/// Hard backstop for one run's log, whatever is logged: lines and UTF-8 bytes (the host
+/// allows 1,000 lines and 1 MiB; names in a line are also cut short, see [`short`]).
+const MAX_LOG_LINES: usize = 450;
+const MAX_LOG_BYTES: usize = 512 * 1024;
+
+/// A name in a log line is cut at this many characters (plus an ellipsis) when longer.
+const MAX_LOG_NAME_CHARS: usize = 60;
+
+/// The checked-scope setting, at most: settings are capped at 64 KB per plugin, so a
+/// scope whose JSON does not fit is kept only while this module stays loaded (see
+/// [`remember_scope`]).
+const MAX_SETTING_BYTES: usize = 60_000;
+const SETTING_SCOPE: &str = "checkedScope";
+
+/// The prefixes a name in our Theme Studio handoff convention may start with.
 const VALID_PREFIXES: &[&str] = &["bg_", "time_", "date_", "comp_", "hand_", "aod_", "label_"];
 
 /// Whole-name corrections: the cleaned-up name on the left becomes the right one.
@@ -91,6 +113,92 @@ struct Scan {
     findings: Vec<Finding>,
     truncated: bool,
     whole_page: bool,
+    /// Every layer looked at, flattened, in the order seen: a Check remembers these as
+    /// the scope its Fix may touch.
+    ids: Vec<u64>,
+}
+
+/// The layers one Check looked at, flattened: the only layers a later Fix may touch.
+#[derive(Clone)]
+struct Scope {
+    ids: Vec<u64>,
+    whole_page: bool,
+}
+
+/// The last Check's scope while this module stays loaded (a panel session); a scope too
+/// large for the settings is remembered here only (see [`remember_scope`]). The guest is
+/// single-threaded, so this lock is never contended.
+static CHECKED: Mutex<Option<Scope>> = Mutex::new(None);
+
+/// One run's log budget: [`LogBudget::emit`] stops logging past the line/byte caps, so
+/// reporting never pushes a run over the host's log limits and rolls its edits back.
+struct LogBudget {
+    lines: usize,
+    bytes: usize,
+}
+
+impl LogBudget {
+    fn new() -> Self {
+        LogBudget { lines: 0, bytes: 0 }
+    }
+
+    fn emit(&mut self, line: &str) {
+        if self.lines >= MAX_LOG_LINES || self.bytes + line.len() > MAX_LOG_BYTES {
+            return;
+        }
+        self.lines += 1;
+        self.bytes += line.len();
+        log(line);
+    }
+}
+
+/// `text` cut to [`MAX_LOG_NAME_CHARS`] characters plus an ellipsis, when it is longer:
+/// keeps one log line's bytes bounded even for very long layer names.
+fn short(text: &str) -> String {
+    if text.chars().count() <= MAX_LOG_NAME_CHARS {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(MAX_LOG_NAME_CHARS).collect::<String>())
+    }
+}
+
+/// The scope a settings value holds, if it is one: its layer ids (once each, in order)
+/// and whether they were the whole page.
+fn scope_from_value(value: &Value) -> Option<Scope> {
+    let ids = value.get("ids")?.as_array()?;
+    let mut seen = HashSet::new();
+    let ids = ids.iter().filter_map(Value::as_u64).filter(|id| seen.insert(*id)).collect();
+    Some(Scope { ids, whole_page: value.get("wholePage").and_then(Value::as_bool).unwrap_or(false) })
+}
+
+/// Remember `scan`'s layers as the scope Fix may touch: in this module while it stays
+/// loaded, and as a setting for later runs when it fits in the settings budget (an older
+/// setting is dropped when it does not, so a later Fix can never fall back to a stale
+/// scope). Returns whether the setting was stored.
+fn remember_scope(scan: &Scan) -> bool {
+    let scope = Scope { ids: scan.ids.clone(), whole_page: scan.whole_page };
+    let stored = json!({"ids": scope.ids, "wholePage": scope.whole_page});
+    let persisted = stored.to_string().len() <= MAX_SETTING_BYTES && set_setting(SETTING_SCOPE, &stored).is_ok();
+    if !persisted {
+        delete_setting(SETTING_SCOPE);
+    }
+    match CHECKED.lock() {
+        Ok(mut slot) => *slot = Some(scope),
+        Err(poisoned) => *poisoned.into_inner() = Some(scope),
+    }
+    persisted
+}
+
+/// The last checked scope: this session's first, then the remembered setting.
+fn remembered_scope() -> Option<Scope> {
+    let current = match CHECKED.lock() {
+        Ok(slot) => slot.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    if let Some(scope) = current {
+        return Some(scope);
+    }
+    setting(SETTING_SCOPE).and_then(|v| scope_from_value(&v))
 }
 
 /// `name` as lower snake_case ASCII, with no trailing "copy" left by duplicating.
@@ -231,7 +339,7 @@ fn analyze(name: &str) -> Option<(String, Option<String>)> {
     let valid = has_valid_prefix(&slug);
     let mut problems = Vec::new();
     if !valid {
-        problems.push("no valid prefix (bg_/time_/date_/comp_/hand_/aod_/label_)");
+        problems.push("no convention prefix (bg_/time_/date_/comp_/hand_/aod_/label_)");
     }
     if name != slug {
         problems.push("not lower snake_case (spaces, capitals, special chars, or a `copy` suffix)");
@@ -258,7 +366,8 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
                 truncated = true;
                 break;
             }
-            let node = call("node.get", &json!({"id": id}))?;
+            // Only the name is read: `node.find` already returned just the ids.
+            let node = call("node.get", &json!({"id": id, "fields": ["name"]}))?;
             layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
         }
     } else {
@@ -273,7 +382,8 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
                 truncated = true;
                 break;
             }
-            let node = call("node.get", &json!({"id": id}))?;
+            // Only the name and the children ids (to walk into) are read.
+            let node = call("node.get", &json!({"id": id, "fields": ["name", "children"]}))?;
             if children && let Some(children) = node["children"].as_array() {
                 stack.extend(children.iter().rev().filter_map(|c| c["id"].as_u64()));
             }
@@ -281,45 +391,80 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
         }
     }
     let checked = layers.len();
+    let ids: Vec<u64> = layers.iter().map(|(id, _)| *id).collect();
     let findings =
         layers.into_iter().filter_map(|(id, name)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
-    Ok(Scan { checked, findings, truncated, whole_page })
+    Ok(Scan { checked, findings, truncated, whole_page, ids })
 }
 
-/// The findings, one log line each (details stop at [`MAX_REPORTED`]).
-fn report(scan: &Scan) {
-    log(&format!(
+/// The checked layers in `scope` that still exist, as a scan: Fix re-reads only these
+/// ids (never the current selection or page); layers deleted since the Check come back
+/// as the missing count and are skipped.
+fn scan_ids(scope: &Scope) -> Result<(Scan, usize)> {
+    let mut layers: Vec<(u64, String)> = Vec::new();
+    let mut missing = 0;
+    for &id in &scope.ids {
+        let node = call("node.get", &json!({"id": id, "fields": ["name"]}))?;
+        if node["id"].as_u64() == Some(id) {
+            layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
+        } else {
+            missing += 1;
+        }
+    }
+    let checked = layers.len();
+    let ids: Vec<u64> = layers.iter().map(|(id, _)| *id).collect();
+    let findings =
+        layers.into_iter().filter_map(|(id, name)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
+    Ok((Scan { checked, findings, truncated: false, whole_page: scope.whole_page, ids }, missing))
+}
+
+/// One finding as a log line, with its names cut short (see [`short`]).
+fn finding_line(finding: &Finding) -> String {
+    match &finding.suggested {
+        Some(suggested) => {
+            format!("theme-names: id {} {:?} -> {:?} ({})", finding.id, short(&finding.name), short(suggested), finding.problem)
+        }
+        None => format!("theme-names: id {} {:?}: {} (no suggestion)", finding.id, short(&finding.name), finding.problem),
+    }
+}
+
+/// The scan's heading, its findings one log line each (details stop at
+/// [`MAX_REPORTED`], the same cap as the returned JSON), and how many of the checked
+/// layers no longer exist. Every line goes through `budget`.
+fn report(scan: &Scan, missing: usize, budget: &mut LogBudget) {
+    budget.emit(&format!(
         "theme-names: scope={} checked={} findings={}{}",
         if scan.whole_page { "page" } else { "selection" },
         scan.checked,
         scan.findings.len(),
         if scan.truncated { " (truncated)" } else { "" }
     ));
-    for finding in scan.findings.iter().take(MAX_REPORTED) {
-        match &finding.suggested {
-            Some(suggested) => {
-                log(&format!("theme-names: id {} {name:?} -> {suggested:?} ({problem})", finding.id, name = finding.name, problem = finding.problem))
-            }
-            None => {
-                log(&format!("theme-names: id {} {name:?}: {problem} (no suggestion)", finding.id, name = finding.name, problem = finding.problem))
-            }
-        }
+    if missing > 0 {
+        budget.emit(&format!("theme-names: {missing} checked layer(s) no longer exist and were skipped"));
     }
-    if scan.findings.len() > MAX_REPORTED {
-        log(&format!("theme-names: …and {} more findings (see the returned JSON)", scan.findings.len() - MAX_REPORTED));
+    for finding in scan.findings.iter().take(MAX_REPORTED) {
+        budget.emit(&finding_line(finding));
+    }
+    let omitted = scan.findings.len().saturating_sub(MAX_REPORTED);
+    if omitted > 0 {
+        budget.emit(&format!(
+            "theme-names: …and {omitted} more finding(s) not shown here or in the returned JSON ({MAX_REPORTED} shown) — narrow the scope and run Check again to see the rest"
+        ));
     }
 }
 
 /// One line on a scan: how much was checked, how much is wrong, how much can be fixed.
 fn summary(scan: &Scan) -> String {
     let fixable = scan.findings.iter().filter(|f| f.suggested.is_some()).count();
+    let omitted = scan.findings.len().saturating_sub(MAX_REPORTED);
     format!(
-        "Checked {} layer(s) on the {}: {} problem(s), {} with a suggestion{}",
+        "Checked {} layer(s) on the {}: {} problem(s), {} with a suggestion{}{}",
         scan.checked,
         if scan.whole_page { "page" } else { "selection" },
         scan.findings.len(),
         fixable,
-        if scan.truncated { " (truncated at 10,000 layers)" } else { "" }
+        if scan.truncated { " (truncated at 10,000 layers)".to_string() } else { String::new() },
+        if omitted > 0 { format!("; {omitted} more finding(s) not listed — narrow the scope to see them") } else { String::new() }
     )
 }
 
@@ -330,6 +475,7 @@ fn findings_json(scan: &Scan) -> Value {
         "wholePage": scan.whole_page,
         "truncated": scan.truncated,
         "totalFindings": scan.findings.len(),
+        "findingsOmitted": scan.findings.len().saturating_sub(MAX_REPORTED),
         "findings": scan.findings.iter().take(MAX_REPORTED).map(|f| json!({
             "id": f.id,
             "name": f.name,
@@ -339,30 +485,48 @@ fn findings_json(scan: &Scan) -> Value {
     })
 }
 
-/// Check only: log and return the findings, rename nothing.
+/// Check only: log and return the findings, rename nothing, and remember the checked
+/// layers as the scope a later Fix may touch.
 fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value> {
     let scan = scan(selection, children, whole_page)?;
-    report(&scan);
+    let mut budget = LogBudget::new();
+    report(&scan, 0, &mut budget);
+    if !remember_scope(&scan) {
+        budget.emit("theme-names: the checked scope is too large to remember between runs; Fix works from it only while this panel stays open");
+    }
     notify(&format!("{} — nothing renamed", summary(&scan)));
     Ok(findings_json(&scan))
 }
 
-/// Fix: rename the layers with a suggestion (one undo step for the run), log each
-/// rename, and leave the rest reported but untouched.
-fn do_fix(selection: &[u64], children: bool, whole_page: bool) -> Result<Value> {
-    let scan = scan(selection, children, whole_page)?;
-    report(&scan);
+/// Fix: rename the layers with a suggestion from the last Check's scope — never from
+/// the current selection or page, which may have changed or emptied since (one undo
+/// step for the run) — log each rename within the same budget as the findings, and
+/// leave the rest reported but untouched. Without a previous Check it renames nothing.
+fn do_fix() -> Result<Value> {
+    let Some(scope) = remembered_scope() else {
+        log("theme-names: Fix skipped — run Check first; Fix only renames layers from the last checked scope");
+        notify("Run Check first — Fix renames only layers from the last Check");
+        return Ok(json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "needsCheck": true, "truncated": false}));
+    };
+    let (scan, missing) = scan_ids(&scope)?;
+    let mut budget = LogBudget::new();
+    report(&scan, missing, &mut budget);
     let mut renamed = 0;
     for finding in &scan.findings {
         if let Some(suggested) = &finding.suggested {
             call("object.rename", &json!({"ids": [finding.id], "name": suggested}))?;
-            log(&format!("theme-names: renamed id {} {name:?} -> {suggested:?}", finding.id, name = finding.name));
             renamed += 1;
+            if renamed <= MAX_REPORTED {
+                budget.emit(&format!("theme-names: renamed id {} {:?} -> {:?}", finding.id, short(&finding.name), short(suggested)));
+            }
         }
+    }
+    if renamed > MAX_REPORTED {
+        budget.emit(&format!("theme-names: …and {} more rename(s) not shown ({MAX_REPORTED} shown)", renamed - MAX_REPORTED));
     }
     let unresolved = scan.findings.len() - renamed;
     notify(&format!("Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name"));
-    Ok(json!({"checked": scan.checked, "renamed": renamed, "unresolved": unresolved, "truncated": scan.truncated}))
+    Ok(json!({"checked": scan.checked, "renamed": renamed, "unresolved": unresolved, "missing": missing, "truncated": scan.truncated}))
 }
 
 /// Show the panel with `note` at the top and the other fields as in `values` (null: defaults).
@@ -378,28 +542,42 @@ fn panel(note: &str, values: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// A button pressed in the panel. Check shows its summary in the panel before Fix can
-/// rename anything; neither button acts without the user's press.
+/// A button pressed in the panel. Check shows its summary in the panel and remembers
+/// its scope before Fix can rename anything in it; neither button acts without the
+/// user's press, and Fix ignores the current selection and fields.
 fn on_event(selection: &[u64], event: Event) -> Result<Value> {
     let children = event.values["children"].as_bool().unwrap_or(true);
     let whole_page = event.values["wholePage"].as_bool().unwrap_or(false);
     match event.control.as_str() {
         "check" => {
             let scan = scan(selection, children, whole_page)?;
-            report(&scan);
-            panel(&format!("{} Nothing renamed yet — see the plugin log. Fix applies only the suggestions.", summary(&scan)), &event.values)?;
-            Ok(findings_json(&scan))
-        }
-        "fix" => {
-            let result = do_fix(selection, children, whole_page)?;
+            let mut budget = LogBudget::new();
+            report(&scan, 0, &mut budget);
+            if !remember_scope(&scan) {
+                budget
+                    .emit("theme-names: the checked scope is too large to remember between runs; Fix works from it only while this panel stays open");
+            }
             panel(
                 &format!(
-                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names. See the plugin log.",
-                    result["renamed"].as_u64().unwrap_or(0),
-                    result["unresolved"].as_u64().unwrap_or(0)
+                    "{} Nothing renamed yet — see the plugin log. Fix renames only within this checked scope, even if the selection changes.",
+                    summary(&scan)
                 ),
                 &event.values,
             )?;
+            Ok(findings_json(&scan))
+        }
+        "fix" => {
+            let result = do_fix()?;
+            let note = if result["needsCheck"].as_bool().unwrap_or(false) {
+                "Nothing renamed: run Check first — Fix only renames layers from the last checked scope.".to_string()
+            } else {
+                format!(
+                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names. See the plugin log.",
+                    result["renamed"].as_u64().unwrap_or(0),
+                    result["unresolved"].as_u64().unwrap_or(0)
+                )
+            };
+            panel(&note, &event.values)?;
             Ok(result)
         }
         "close" => {
@@ -416,10 +594,10 @@ fn run(input: Input) -> Result<Value> {
     }
     match input.command.as_str() {
         "panel" => panel(
-            "Check first: findings go to the plugin log and nothing is renamed. Fix then renames only layers with a known suggestion, in one undo step. No selection means the whole current page.",
+            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered. Fix then renames only suggested layers from that checked scope (even if the selection changes), in one undo step. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
             &Value::Null,
         ),
-        "fix" => do_fix(&input.selection, input.bool("children").unwrap_or(true), input.bool("wholePage").unwrap_or(false)),
+        "fix" => do_fix(),
         _ => do_check(&input.selection, input.bool("children").unwrap_or(true), input.bool("wholePage").unwrap_or(false)),
     }
 }
@@ -428,7 +606,7 @@ entry!(run);
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze, slugify};
+    use super::{Finding, LogBudget, Scan, analyze, finding_line, findings_json, scope_from_value, short, slugify};
 
     /// What `name` would be renamed to, if anything (the fix's suggestion).
     fn fix(name: &str) -> Option<String> {
@@ -489,10 +667,58 @@ mod tests {
         assert_eq!(fix(""), None);
         assert_eq!(fix("   "), None);
         let (problem, _) = analyze("Rectangle 12").unwrap_or_default();
-        assert!(problem.contains("no valid prefix"), "{problem}");
+        assert!(problem.contains("no convention prefix"), "{problem}");
         assert_eq!(slugify("  BG   Dial copy 2 "), "bg_dial");
         assert_eq!(slugify("adım sayısı"), "adim_sayisi");
         assert_eq!(slugify("Battery %"), "battery");
         assert_eq!(slugify("copy"), "copy", "a name that is only `copy` stays");
+    }
+
+    #[test]
+    fn log_lines_cut_long_names() {
+        assert_eq!(short(&"x".repeat(61)), format!("{}…", "x".repeat(60)));
+        assert_eq!(short(&"x".repeat(60)), "x".repeat(60));
+        assert_eq!(short("günaydın"), "günaydın");
+        let line = finding_line(&Finding { id: 1, name: "y".repeat(500), problem: "p".into(), suggested: Some("z".repeat(500)) });
+        assert!(line.contains('…'), "{line}");
+        assert!(line.len() < 400, "{}", line.len());
+    }
+
+    #[test]
+    fn the_log_budget_stops_at_its_caps() {
+        let mut budget = LogBudget::new();
+        for _ in 0..super::MAX_LOG_LINES + 10 {
+            budget.emit("theme-names: x");
+        }
+        assert_eq!(budget.lines, super::MAX_LOG_LINES);
+        let mut bytes = LogBudget::new();
+        bytes.emit(&"x".repeat(super::MAX_LOG_BYTES + 1));
+        assert_eq!(bytes.lines, 0, "a line over the byte budget is not logged");
+    }
+
+    #[test]
+    fn a_scope_value_round_trips_its_ids_once_each() {
+        let Some(scope) = scope_from_value(&figcraft_plugin_sdk::json!({"ids": [3, 1, 3, "x", 2], "wholePage": true})) else {
+            panic!("a scope object should parse");
+        };
+        assert_eq!(scope.ids, [3, 1, 2]);
+        assert!(scope.whole_page);
+        assert!(scope_from_value(&figcraft_plugin_sdk::json!([1, 2])).is_none());
+        assert!(scope_from_value(&figcraft_plugin_sdk::Value::Null).is_none());
+    }
+
+    #[test]
+    fn the_json_cap_matches_the_log_cap() {
+        let scan = Scan {
+            checked: 300,
+            findings: (0..300).map(|i| Finding { id: i, name: "x".into(), problem: "p".into(), suggested: None }).collect(),
+            truncated: false,
+            whole_page: true,
+            ids: (0..300).collect(),
+        };
+        let json = findings_json(&scan);
+        assert_eq!(json["totalFindings"].as_u64(), Some(300));
+        assert_eq!(json["findings"].as_array().map_or(0, |a| a.len()), super::MAX_REPORTED);
+        assert_eq!(json["findingsOmitted"].as_u64(), Some(300 - super::MAX_REPORTED as u64));
     }
 }
