@@ -352,7 +352,7 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         kind: ApiKind::OpenCode,
         blurb: "Use the providers OpenCode is signed in to",
         install: "curl -fsSL https://opencode.ai/install | bash",
-        install_windows: None,
+        install_windows: Some("npm install -g opencode-ai"),
         login: "opencode auth login",
         models: &[],
     },

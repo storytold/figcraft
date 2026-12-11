@@ -31,19 +31,32 @@ pub enum Status {
 }
 
 /// Find the program: the `PATH` the app was started with, then the folders installers use (an app
-/// opened from the Finder gets a short `PATH`).
+/// opened from the Finder gets a short `PATH`, and on Windows a program installed while FigCraft
+/// runs is on a `PATH` this process never sees).
 pub fn locate(kind: ApiKind) -> Option<PathBuf> {
     let names = file_names(kind, cfg!(windows));
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     if let Some(home) = home() {
-        for d in [".local/bin", ".opencode/bin", ".bun/bin", ".npm-global/bin", ".claude/local", ".cargo/bin", "bin"] {
+        for d in [".local/bin", ".opencode/bin", ".bun/bin", ".npm-global/bin", ".claude/local", ".cargo/bin", "bin", "scoop/shims"] {
             dirs.push(home.join(d));
         }
+    }
+    if cfg!(windows) {
+        dirs.extend(windows_dirs(|v| std::env::var_os(v)));
     }
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         dirs.push(PathBuf::from(d));
     }
     find_in(dirs, &names)
+}
+
+/// The folders Windows package managers put programs in: npm, pnpm, Scoop and Chocolatey, from the
+/// environment variables `var` reads (each skipped when its variable is unset).
+fn windows_dirs(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    [("APPDATA", "npm"), ("LOCALAPPDATA", "pnpm"), ("SCOOP", "shims"), ("ChocolateyInstall", "bin"), ("ProgramData", "chocolatey/bin")]
+        .into_iter()
+        .filter_map(|(v, d)| var(v).map(|root| PathBuf::from(root).join(d)))
+        .collect()
 }
 
 /// The file names the program may have. On Windows, npm and pnpm install a `.cmd` launcher and no
@@ -1011,6 +1024,18 @@ $w = [N.W]::GetConsoleWindow()
         assert!(file_names(ApiKind::OpenCode, false).iter().all(|n| !n.contains('.')), "no extension elsewhere");
         assert!(file_names(ApiKind::Codex, false).iter().all(|n| !n.contains('.')), "no extension elsewhere");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_package_manager_folder_off_the_path_is_searched_on_windows() {
+        // npm's global folder, as when OpenCode was installed after FigCraft started.
+        let appdata = std::env::temp_dir().join(format!("figcraft-cli-appdata-{}", std::process::id()));
+        std::fs::create_dir_all(appdata.join("npm")).expect("dir");
+        std::fs::write(appdata.join("npm").join("opencode.cmd"), "").expect("write");
+        let dirs = windows_dirs(|v| (v == "APPDATA").then(|| appdata.clone().into_os_string()));
+        assert_eq!(find_in(dirs, &file_names(ApiKind::OpenCode, true)), Some(appdata.join("npm").join("opencode.cmd")));
+        assert!(windows_dirs(|_| None).is_empty(), "an unset variable adds no folder");
+        let _ = std::fs::remove_dir_all(&appdata);
     }
 
     #[test]
