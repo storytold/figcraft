@@ -170,6 +170,14 @@ fn is_line_break(c: char) -> bool {
     c == '\n' || c == LINE_SEPARATOR
 }
 
+/// The fallback Arabic letters are drawn with.
+const ARABIC_FALLBACK: &str = "Noto Sans Arabic";
+
+/// The Arabic blocks, presentation forms included.
+fn is_arabic(c: char) -> bool {
+    matches!(c, '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' | '\u{08A0}'..='\u{08FF}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
+}
+
 /// Opening punctuation, which hangs outside a line's start.
 fn opens(c: char) -> bool {
     matches!(c, '"' | '\'' | '\u{201C}' | '\u{2018}' | '\u{201E}' | '\u{201A}' | '\u{00AB}' | '\u{2039}' | '(' | '[' | '{' | '\u{00BF}' | '\u{00A1}')
@@ -577,10 +585,20 @@ fn shape_text(text: &TextData) -> ShapedText {
                 order
             });
         }
+        // Arabic letters come from the Arabic face the app ships with, ahead of the system's own, so
+        // they are as wide on every system and in the files exported from here (#2524).
+        let arabic_order = span_fallbacks.iter().position(|f| f.family == ARABIC_FALLBACK).map(|i| {
+            let mut order = span_fallbacks.to_vec();
+            order.get_mut(..=i).into_iter().for_each(|s| s.rotate_right(1));
+            order
+        });
         // The face for the grapheme cluster starting at `i` (clipped to the span).
         let face_at = |i: usize| {
             let to = (i + 1..*end).find(|&j| cluster_start.get(j).copied().unwrap_or(true)).unwrap_or(*end);
-            let order = first_face.get(i - start).copied().flatten().and_then(|k| orders.get(&k)).map_or(span_fallbacks, Vec::as_slice);
+            let order = match &arabic_order {
+                Some(order) if chars.get(i).copied().is_some_and(is_arabic) => order.as_slice(),
+                _ => first_face.get(i - start).copied().flatten().and_then(|k| orders.get(&k)).map_or(span_fallbacks, Vec::as_slice),
+            };
             cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, order)
         };
         // Segment by face.
