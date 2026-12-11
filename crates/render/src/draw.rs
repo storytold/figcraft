@@ -294,10 +294,10 @@ fn side_strokes(n: &Node) -> Option<Arc<BezPath>> {
     }))
 }
 
-/// A plain stroke: no dashes, width profile or brush.
+/// A plain stroke: no dashes, width profile, brush or wobble.
 fn plain_stroke(n: &Node) -> bool {
     let props = &n.stroke;
-    props.dashes.is_empty() && props.profile().is_none() && props.brush.is_none()
+    props.dashes.is_empty() && props.profile().is_none() && props.brush.is_none() && props.dynamic.is_none()
 }
 
 /// Whether a closed node's inside/outside stroke is an even-odd ring of two outlines ([`ring`]).
@@ -492,6 +492,9 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
     }
     if let Some(b) = &props.brush {
         (&b.preset, b.spacing.to_bits(), b.size_jitter.to_bits(), b.rotation_jitter.to_bits(), b.scatter.to_bits(), b.seed).hash(&mut h);
+    }
+    if let Some(d) = &props.dynamic {
+        ("dynamic", d.frequency.to_bits(), d.wiggle.to_bits(), d.smoothing.to_bits()).hash(&mut h);
     }
     let key = h.finish();
     if let Some(p) = locked(stroke_cache()).get(key) {

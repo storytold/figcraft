@@ -37,6 +37,7 @@ pub const NODE_KEYS: &[&str] = &[
     "devNote",
     "devResources",
     "devStatus",
+    "dynamicStroke",
     "effects",
     "endCap",
     "exports",
@@ -313,6 +314,9 @@ fn paint_props(n: &Node, o: &mut serde_json::Map<String, Value>, options: &Inspe
         }
         if let Some(b) = &n.stroke.brush {
             insert_prop(o, options, "brush", || camel(serde_json::to_value(b).unwrap_or(Value::Null)));
+        }
+        if let Some(d) = &n.stroke.dynamic {
+            insert_prop(o, options, "dynamicStroke", || json!(d));
         }
     }
     if !n.effects.is_empty() {

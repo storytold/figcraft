@@ -727,6 +727,7 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
         "strokeJoin": n.stroke.join, "miterLimit": n.stroke.miter_limit, "dashes": n.stroke.dashes,
         "dashCap": n.stroke.dash_cap,
         "widthProfile": super::super::props::width_points_json(n.stroke.width_profile.as_ref()), "brush": n.stroke.brush,
+        "dynamicStroke": n.stroke.dynamic,
         "effects": n.effects, "opacity": n.opacity, "blend": n.blend,
     });
     // A vector rounds each anchor on its own (`vector.edit.cornerRadius` keeps the radii in the

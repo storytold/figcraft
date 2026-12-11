@@ -417,7 +417,7 @@ fn eq_stroke(a: &StrokeProps, b: &StrokeProps) -> bool {
         (Some(x), Some(y)) => x.iter().zip(&y).all(|(l, r)| eq_f64(l, r)),
         _ => false,
     };
-    sides_ok && eq_opt_exact(&a.width_profile, &b.width_profile) && eq_opt_exact(&a.brush, &b.brush)
+    sides_ok && eq_opt_exact(&a.width_profile, &b.width_profile) && eq_opt_exact(&a.brush, &b.brush) && eq_opt_exact(&a.dynamic, &b.dynamic)
 }
 
 fn eq_json<T: Serialize + ?Sized>(a: &T, b: &T) -> bool {

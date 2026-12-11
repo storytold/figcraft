@@ -3,7 +3,8 @@
 //! - [`boolean`]: Union, Subtract, Intersect and Exclude over any number of closed paths (robust
 //!   sweep-line topology from `linesweeper`); results use the even-odd rule.
 //! - [`stroke_outline`]: a stroke as a fill, with Figma's Inside / Center / Outside alignment,
-//!   dashes, caps, joins, arrowheads, variable width profiles ([`width`]) and brushes ([`brush`]).
+//!   dashes, caps, joins, arrowheads, variable width profiles ([`width`]), brushes ([`brush`]) and
+//!   hand-drawn wobbles ([`dynamic`]).
 //! - [`round_corners`]: a corner radius (and smoothing) on every corner still sharp in a closed path,
 //!   as a boolean group draws its result.
 //!
@@ -25,6 +26,9 @@ mod dash_ends_tests;
 mod dash_points_tests;
 #[cfg(test)]
 mod dot_dash_tests;
+pub mod dynamic;
+#[cfg(test)]
+mod dynamic_tests;
 mod loose;
 #[cfg(test)]
 mod loose_tests;
@@ -462,6 +466,21 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     };
     let w = props.weight;
     let align = if closed_shape { props.align } else { StrokeAlign::Center };
+    // Inside/Outside clip against the shape's own fill, so an even-odd shape's holes stay holes.
+    let even_odd = net.is_some_and(|n| n.regions.iter().any(|r| r.winding == WindingRule::EvenOdd));
+    let fill = path;
+    // A dynamic stroke follows its path wobbled, joined round as a pen draws (mitres would spike
+    // at every step of the wobble); the points' own styles no longer sit on it, and Inside/Outside
+    // still clip against the unwobbled fill.
+    let wobbled = props.dynamic.as_deref().and_then(|d| dynamic::wobble(path, d));
+    let round;
+    let (path, net, props) = match &wobbled {
+        Some(p) => {
+            round = StrokeProps { join: StrokeJoin::Round, ..props.clone() };
+            (p, None, &round)
+        }
+        None => (path, net, props),
+    };
     // A brush draws the points' own caps and joins itself, an arrow cap of a point's own on any
     // open run (also in a network with filled areas, which strokes as a closed shape).
     let marks = net.filter(|_| props.brush.is_some()).and_then(brush::Marks::new);
@@ -481,9 +500,7 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     }
     // Centred at `width` (twice the weight for Inside/Outside, which clip half of it away).
     let centred = |width: f64| centred(path, styled.as_ref(), marks.as_ref(), width, props);
-    // Inside/Outside clip against the shape's own fill, so an even-odd shape's holes stay holes.
-    let even_odd = net.is_some_and(|n| n.regions.iter().any(|r| r.winding == WindingRule::EvenOdd));
-    let clip = |s: BezPath, op: linesweeper::BinaryOp| clip(s, path, even_odd, op);
+    let clip = |s: BezPath, op: linesweeper::BinaryOp| clip(s, fill, even_odd, op);
     let mut out = match align {
         StrokeAlign::Center => centred(w),
         StrokeAlign::Inside => clip(centred(w * 2.0), linesweeper::BinaryOp::Intersection),

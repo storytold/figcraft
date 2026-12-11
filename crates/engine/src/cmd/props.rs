@@ -2,8 +2,8 @@
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
-    AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight, ListStyle,
-    MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Sizing, StrokeCap, StrokeProps, TextAutoResize, TextCase, TextData, TextDecoration,
+    AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, DynamicStroke, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight,
+    ListStyle, MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Sizing, StrokeCap, StrokeProps, TextAutoResize, TextCase, TextData, TextDecoration,
     TextPosition, WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
 };
 use figcraft_geom::{Affine, Point};
@@ -18,7 +18,7 @@ pub const STROKE_SIDES: [&str; 4] = ["strokeTopWeight", "strokeRightWeight", "st
 /// Keys `node.set` understands (documented for agents).
 pub const KEYS: &str = "name, visible, locked, opacity (0-1 or \"50%\"), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page: the layer's angle plus its parents', what the Design panel's field shows; one of the two per call), \
 fills (paints or colours; gradients as {type: linearGradient|radialGradient|angularGradient|diamondGradient, stops: [\"#hex\", ...], from?, to?} too), fill (colour, {$var: variable id or name}, or \"none\"/null: no fill), strokes, stroke (colour, {$var: variable id or name}, or \"none\"/null: no stroke), strokeWeight, strokeAlign (inside|center|outside), strokeSides [t,r,b,l], strokeTopWeight / strokeRightWeight / strokeBottomWeight / strokeLeftWeight (one side; turns on individual strokes), \
-strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed} or null), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), effects, \
+strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed} or null), dynamicStroke (a hand-drawn wobble: {frequency? (turns per 100 px, 0.1-100), wiggle? (px, 0-100), smoothing? (0-1)}, true for the defaults, or null/false), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), effects, \
 clip, isMask, maskType (alpha|vector|luminance), showMask (the mask draws as a layer too, under what it masks), layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
 mainAlign (min|center|max, or the auto gaps spaceBetween|spaceAround|spaceEvenly), crossAlign (min|center|max|baseline: first text baselines, horizontal layouts), contentAlign (wrapped lines: auto = packed where crossAlign says | spaceBetween), wrap (rows of a horizontal layout, columns of a vertical one), strokesIncluded (the frame's inside stroke takes up space), reverseZ (canvas stacking: true = first on top), \
 columnGap / rowGap (aliases of gap / crossGap), gridColumns, gridRows, columnTracks / rowTracks ([120 | \"1fr\" | \"auto\" | {sizing, value}]), \
@@ -243,6 +243,19 @@ pub fn brush_of(v: &Value) -> Option<Option<Brush>> {
         _ => return None,
     };
     figcraft_pathops::brush::preset(&b.preset).map(|_| Some(b.sanitized()))
+}
+
+pub(crate) const DYNAMIC_HELP: &str = "dynamicStroke: {frequency? (turns per 100 px of path, 0.1-100), wiggle? (how far the line strays, px, 0-100), smoothing? (0-1: sharp to round turns)}, true (the defaults), or null/false (follows the path)";
+
+/// A dynamic stroke from `{frequency?, wiggle?, smoothing?}`, true (the defaults), or null/false.
+/// `Some(None)` = none; `None` = not a dynamic stroke.
+pub fn dynamic_of(v: &Value) -> Option<Option<DynamicStroke>> {
+    match v {
+        Value::Null | Value::Bool(false) => Some(None),
+        Value::Bool(true) => Some(Some(DynamicStroke::default())),
+        Value::Object(_) => serde_json::from_value::<DynamicStroke>(v.clone()).ok().map(|d| Some(d.sanitized())),
+        _ => None,
+    }
 }
 
 /// A width profile from a preset name, points (`[[t, scale] | [t, left, right], ...]` or
@@ -712,6 +725,7 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
         }
         "widthProfile" => doc.get_mut(id)?.stroke.width_profile = width_profile_of(v).ok_or_else(|| bad(cmd, WIDTH_PROFILE_HELP))?,
         "brush" | "strokeBrush" => doc.get_mut(id)?.stroke.brush = brush_of(v).ok_or_else(|| bad(cmd, BRUSH_HELP))?,
+        "dynamicStroke" => doc.get_mut(id)?.stroke.dynamic = dynamic_of(v).ok_or_else(|| bad(cmd, DYNAMIC_HELP))?.map(Box::new),
         _ => return Ok(false),
     }
     Ok(true)
@@ -1325,7 +1339,7 @@ pub fn override_group(k: &str) -> &'static str {
         "fills" | "fill" => "fills",
         "strokes" | "stroke" | "strokeWeight" | "strokeAlign" | "dashes" | "dashCap" | "strokeCap" | "startCap" | "endCap" | "strokeJoin"
         | "strokeSides" | "strokeTopWeight" | "strokeRightWeight" | "strokeBottomWeight" | "strokeLeftWeight" | "miterLimit" | "miterAngle"
-        | "widthProfile" | "brush" | "strokeBrush" => "strokes",
+        | "widthProfile" | "brush" | "strokeBrush" | "dynamicStroke" => "strokes",
         "effects" => "effects",
         "opacity" | "blend" | "blendMode" => "opacity",
         "visible" => "visible",

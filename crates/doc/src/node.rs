@@ -1198,11 +1198,11 @@ impl Node {
 
     /// Whether a spread grows this node by exactly the spread: its outline mitres end on its box
     /// (see [`Node::outline_mitres_end_on_its_box`]), and so does its stroke. A dashed stroke is
-    /// cut into dashes with corners wherever they fall round the outline, and a width profile or a
-    /// brush can give the stroke corners of its own, which the spread mitres out.
+    /// cut into dashes with corners wherever they fall round the outline, and a width profile, a
+    /// brush or a dynamic stroke can give the stroke corners of its own, which the spread mitres out.
     fn grows_by_exactly_its_spread(&self) -> bool {
         let s = &self.stroke;
-        let cornered = self.has_visible_stroke() && (!s.dashes.is_empty() || s.profile().is_some() || s.brush.is_some());
+        let cornered = self.has_visible_stroke() && (!s.dashes.is_empty() || s.profile().is_some() || s.brush.is_some() || s.dynamic.is_some());
         !cornered && self.outline_mitres_end_on_its_box()
     }
 

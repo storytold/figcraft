@@ -79,6 +79,9 @@ fn limits(n: &Node) -> Vec<Value> {
         if n.stroke.brush.is_some() {
             limit(&mut out, "brush", "CSS has no brush strokes");
         }
+        if n.stroke.dynamic.is_some() {
+            limit(&mut out, "dynamicStroke", "CSS has no hand-drawn strokes");
+        }
     }
     for p in n.fills.iter().chain(&n.strokes) {
         match &p.kind {
