@@ -1032,9 +1032,13 @@ fn pick_outline(app: &FigApp, painter: &egui::Painter, doc: &Document) {
 }
 
 /// Shift held on Select matching: the layers it would select, outlined as a hovered layer is.
-fn match_outlines(app: &FigApp, painter: &egui::Painter, doc: &Document, page: NodeId, sel: &[NodeId]) {
+fn match_outlines(app: &FigApp, painter: &egui::Painter, doc: &Arc<Document>, page: NodeId, sel: &[NodeId]) {
     if app.ui.match_preview {
-        for id in figcraft_engine::cmd::edit::matching_layers(doc, page, sel) {
+        // Kept while the document, page and selection stay the same: the match walks the whole page.
+        let ids = crate::selection_cache::cached(painter.ctx(), "matching", doc, sel, &[page.0], || {
+            figcraft_engine::cmd::edit::matching_layers(doc, page, sel)
+        });
+        for id in ids {
             draw_outline(app, painter, doc, id, stroke(outline_colour(doc, id, accent(painter)), 1.5));
         }
     }
