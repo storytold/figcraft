@@ -14,6 +14,36 @@ use crate::theme::{Tokens, regular};
 use crate::{FigApp, TitleBar};
 
 pub const HEIGHT: f32 = 40.0;
+
+/// The tab bar's height and the room its content leaves at the start for the window's own buttons.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    pub height: f32,
+    pub inset: f32,
+}
+
+impl Default for Fit {
+    fn default() -> Self {
+        Self { height: HEIGHT, inset: 0.0 }
+    }
+}
+
+/// The bar for the traffic lights AppKit drew (macOS inset windows): as tall as the band the lights
+/// are centred in and starting where they end, the Craft apps' convention. Without lights (full
+/// screen, other systems) the usual height and no inset.
+pub fn fit(lights: Option<craft_window::policy::MacInset>) -> Fit {
+    lights.map_or_else(Fit::default, |l| Fit { height: 2.0 * l.centre_from_top, inset: l.leading })
+}
+
+/// This window's [`Fit`]: measured on macOS in an inset window, [`Fit::default`] elsewhere.
+fn measure_fit(app: &mut FigApp, ctx: &egui::Context) -> Fit {
+    if !cfg!(target_os = "macos") || app.ui.title_bar != TitleBar::Inset {
+        return Fit::default();
+    }
+    let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+    use craft_window::mac;
+    fit(app.ui.mac_lights.inset(ctx.pixels_per_point(), fullscreen, mac::os_default, mac::measure))
+}
 const MIN_TAB_WIDTH: f32 = 96.0;
 const OVERFLOW_WIDTH: f32 = 32.0;
 /// Size of the Home, new tab and theme icons, and of a tab's file, live and play marks and the
@@ -113,7 +143,9 @@ fn tab_drop_position(visible: &[(usize, Rect)], from: usize, pointer_x: f32) -> 
 /// open/close/reorder animation and tab closing, pausing the presenter when going Home.
 pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    egui::Panel::top("tab_bar").exact_size(HEIGHT).frame(egui::Frame::NONE.fill(t.tab_bar)).show(ui, |ui| {
+    let bar = measure_fit(app, ui.ctx());
+    app.ui.tab_bar = bar;
+    egui::Panel::top("tab_bar").exact_size(bar.height).frame(egui::Frame::NONE.fill(t.tab_bar)).show(ui, |ui| {
         let rect = ui.max_rect();
         let (left_w, buttons_w) = if app.ui.title_bar == TitleBar::Custom { window_buttons(app, ui, rect) } else { (0.0, 0.0) };
         // The strip is laid out from its start, its left, and mirrored across the bar in a
@@ -122,7 +154,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let rtl = app.ui.mirrored;
         let flip = |r: Rect| crate::widgets::flip_rect(rtl, rect, r);
         let fx = |x: f32| crate::widgets::flip_x(rtl, rect, x);
-        let inset = if app.ui.title_bar == TitleBar::Inset { 68.0 } else { 0.0 };
+        let inset = bar.inset;
         let (start_w, end_w) = if rtl { (buttons_w, left_w + inset) } else { (left_w + inset, buttons_w) };
         let mut x = rect.min.x + start_w + 8.0;
         x += home_tab(app, ui, &t, x, rect);
@@ -155,7 +187,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let mut tab_rects = Vec::with_capacity(layout.widths.len());
         let mut tab_x = x;
         for &width in &layout.widths {
-            tab_rects.push(Rect::from_min_size(pos2(tab_x, rect.min.y), vec2(width, HEIGHT)));
+            tab_rects.push(Rect::from_min_size(pos2(tab_x, rect.min.y), vec2(width, bar.height)));
             tab_x += width;
         }
         let mut switch = None;
@@ -185,7 +217,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             let resp = ui.interact(body_r, ui.scope_id().with(("tab", d.uid)), Sense::click_and_drag());
             let cresp = ui.interact(close_r, ui.scope_id().with(("tabclose", d.uid)), Sense::click()).tip(tr("Close tab"));
             // Drops are placed among the tabs in their order, read from the strip's start.
-            match tab_gesture(ui, &resp, rect, several) {
+            match tab_gesture(ui, &resp, rect, several, bar.height) {
                 Some(TabGesture::Detach(p)) => detach = Some((i, Some(p))),
                 Some(TabGesture::Drop(x)) => dropped = Some((i, fx(x))),
                 Some(TabGesture::Drag(p)) => dragging = Some((i, p)),
@@ -244,7 +276,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             let resp = overflow_button(
                 ui,
                 &t,
-                flip(Rect::from_min_size(pos2(x, rect.min.y), vec2(OVERFLOW_WIDTH, HEIGHT))),
+                flip(Rect::from_min_size(pos2(x, rect.min.y), vec2(OVERFLOW_WIDTH, bar.height))),
                 "tab_overflow",
                 tr("Open files"),
             );
@@ -256,11 +288,11 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let mut to_present = None;
         let mut close_present_tab = None;
         // On screen: mirrored with the strip in a right-to-left window.
-        let strip = flip(Rect::from_min_size(pos2(x, rect.min.y), vec2(present_used, HEIGHT)));
+        let strip = flip(Rect::from_min_size(pos2(x, rect.min.y), vec2(present_used, bar.height)));
         note_field_at_press(app, ui, present_on.is_some(), strip);
         for (tab, &w) in app.ui.presents.iter().skip(present_layout.first).zip(&present_layout.widths) {
             let active = present_on == Some(tab.id);
-            let (clicked, closed) = present_tab(ui, &t, tab, Rect::from_min_size(pos2(x, rect.min.y), vec2(w, HEIGHT)), active, (rect, rtl));
+            let (clicked, closed) = present_tab(ui, &t, tab, Rect::from_min_size(pos2(x, rect.min.y), vec2(w, bar.height)), active, (rect, rtl));
             if clicked && !active {
                 to_present = Some(tab.id);
             }
@@ -271,7 +303,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             ui.painter().line_segment([pos2(fx(x), rect.min.y + 10.0), pos2(fx(x), rect.max.y - 10.0)], Stroke::new(1.0, t.border));
         }
         if present_layout.overflow {
-            let r = flip(Rect::from_min_size(pos2(x, rect.min.y), vec2(OVERFLOW_WIDTH, HEIGHT)));
+            let r = flip(Rect::from_min_size(pos2(x, rect.min.y), vec2(OVERFLOW_WIDTH, bar.height)));
             let resp = overflow_button(ui, &t, r, "present_overflow", tr("Open presentations"));
             to_present = present_overflow_menu(app, &resp, present_on).or(to_present);
             x += OVERFLOW_WIDTH;
@@ -487,7 +519,7 @@ fn close_tab(app: &mut FigApp, ui: &Ui, i: usize) {
 fn home_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens, x: f32, rect: Rect) -> f32 {
     // Window buttons at the left end push Home past the rail, so it keeps its own width there.
     let w = if app.ui.title_bar == TitleBar::Inset || app.ui.mirrored { 44.0 } else { (rect.min.x + crate::layers::RAIL_WIDTH - x).max(44.0) };
-    let hr = crate::widgets::flip_rect(app.ui.mirrored, rect, Rect::from_min_size(pos2(x, rect.min.y), vec2(w, HEIGHT)));
+    let hr = crate::widgets::flip_rect(app.ui.mirrored, rect, Rect::from_min_size(pos2(x, rect.min.y), vec2(w, app.ui.tab_bar.height)));
     let hresp = ui.interact(hr, ui.scope_id().with("home"), Sense::click()).tip(tr("Home"));
     let home_active = (app.ui.home || !app.has_files()) && app.ui.present.is_none();
     crate::a11y::tab(&hresp, tr("Home"), home_active);
@@ -534,7 +566,7 @@ enum TabGesture {
 }
 
 /// The drag on a tab body `resp` in the tab bar `rect`, if any.
-fn tab_gesture(ui: &Ui, resp: &egui::Response, rect: Rect, several: bool) -> Option<TabGesture> {
+fn tab_gesture(ui: &Ui, resp: &egui::Response, rect: Rect, several: bool, bar_height: f32) -> Option<TabGesture> {
     if !(resp.dragged() || resp.drag_stopped()) {
         return None;
     }
@@ -542,7 +574,7 @@ fn tab_gesture(ui: &Ui, resp: &egui::Response, rect: Rect, several: bool) -> Opt
     if !resp.drag_stopped() {
         return Some(TabGesture::Drag(p));
     }
-    if several && (p.y - rect.center().y).abs() > HEIGHT * 2.0 {
+    if several && (p.y - rect.center().y).abs() > bar_height * 2.0 {
         Some(TabGesture::Detach(p))
     } else if (rect.min.y - 12.0..=rect.max.y + 12.0).contains(&p.y) {
         Some(TabGesture::Drop(p.x))
@@ -599,7 +631,7 @@ fn detach_tab(app: &mut FigApp, ui: &Ui, i: usize, at: Option<egui::Pos2>, tabs_
         // The new window is placed by its outer corner: its title bar and borders, as this
         // window's, come before the inside that holds the tab.
         let frame = outer.map_or(Vec2::ZERO, |o| inner.min - o.min);
-        inner.min + p.to_vec2() - grab_offset(inner.width(), rtl, tabs_from_start) - frame
+        inner.min + p.to_vec2() - grab_offset(inner.width(), rtl, tabs_from_start, app.ui.tab_bar.height) - frame
     });
     if let Err(e) = crate::windows::open(app, ui.ctx(), Some(i), None, at) {
         app.toast(e);
@@ -610,11 +642,11 @@ fn detach_tab(app: &mut FigApp, ui: &Ui, i: usize, at: Option<egui::Pos2>, tabs_
 /// from its top left: just inside the window's one file tab, `tabs_from_start` from the strip's
 /// start edge (past the window buttons at that end and Home), from its left edge or, mirrored, its
 /// right edge.
-fn grab_offset(width: f32, rtl: bool, tabs_from_start: f32) -> Vec2 {
+fn grab_offset(width: f32, rtl: bool, tabs_from_start: f32, bar_height: f32) -> Vec2 {
     /// How far inside the tab the pointer holds it.
     const IN: f32 = 4.0;
     let from_start = tabs_from_start + IN;
-    vec2(if rtl { width - from_start } else { from_start }, HEIGHT / 2.0)
+    vec2(if rtl { width - from_start } else { from_start }, bar_height / 2.0)
 }
 
 /// How wide document tab `i` wants to be: its name, the live mark and the unsaved dot.
@@ -1058,11 +1090,11 @@ mod layout_tests {
     #[test]
     fn a_detached_tab_holds_its_window_at_the_strips_start() {
         // Home's 48 after the strip's 8-point margin, as in a window with no window buttons there.
-        assert_eq!(grab_offset(800.0, false, 56.0).x, 60.0);
-        assert_eq!(grab_offset(800.0, true, 56.0).x, 740.0);
+        assert_eq!(grab_offset(800.0, false, 56.0, super::HEIGHT).x, 60.0);
+        assert_eq!(grab_offset(800.0, true, 56.0, super::HEIGHT).x, 740.0);
         // Window buttons 138 wide at the strip's start push the tab, and the grab, along.
-        assert_eq!(grab_offset(800.0, true, 194.0).x, 602.0);
-        assert_eq!(grab_offset(800.0, true, 56.0).y, grab_offset(800.0, false, 56.0).y);
+        assert_eq!(grab_offset(800.0, true, 194.0, super::HEIGHT).x, 602.0);
+        assert_eq!(grab_offset(800.0, true, 56.0, super::HEIGHT).y, grab_offset(800.0, false, 56.0, super::HEIGHT).y);
     }
 
     #[test]
@@ -1077,5 +1109,21 @@ mod layout_tests {
         assert!(motion.opening.is_empty(), "the animation ends");
         motion.begin_frame([1, 2, 3].into_iter(), 2.0, true);
         assert!(motion.opening.is_empty(), "Reduce motion opens tabs at once");
+    }
+
+    /// The bar fits the lights AppKit drew: they sit on its centre line and the content starts
+    /// past them. Without lights (full screen, other systems) it is the usual bar with no inset.
+    #[test]
+    fn the_bar_follows_the_measured_lights() {
+        use craft_window::policy::MacInset;
+        for centre in [14.0, 16.0] {
+            let lights = MacInset { leading: 70.0 + centre, centre_from_top: centre, lights_right: false };
+            let fit = super::fit(Some(lights));
+            assert_eq!(fit.height / 2.0, centre, "the lights' centre is the bar's centre");
+            assert!(fit.inset >= 70.0, "the content starts past the buttons");
+        }
+        let none = super::fit(None);
+        assert_eq!((none.height, none.inset), (super::HEIGHT, 0.0));
+        assert!(super::fit(Some(MacInset::default())).height < none.height, "the macOS bar is the shorter one");
     }
 }
