@@ -22,8 +22,10 @@ fn a_misspelt_parameter_is_refused_and_named() {
     let e = err(&mut s, "comment.list", json!({"filterr": "open"}));
     assert!(e.contains("unknown parameter `filterr`") && e.contains("it takes page, filter, sort"), "{e}");
     assert_eq!(s.execute("comment.list", &json!({"filter": "open"})).unwrap()["comments"].as_array().map(Vec::len), Some(0));
-    let e = err(&mut s, "edit.undo", json!({"steps": 2, "stepz": 1}));
+    let e = err(&mut s, "page.list", json!({"steps": 2, "stepz": 1}));
     assert!(e.contains("unknown parameters `steps`, `stepz` (it takes none)"), "{e}");
+    let e = err(&mut s, "edit.undo", json!({"steps": 2}));
+    assert!(e.contains("unknown parameter `steps` (it takes scope)"), "{e}");
 }
 
 /// `ids` and `id` name the layers a command acts on, documented or not (`params::targets` reads

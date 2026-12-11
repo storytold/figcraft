@@ -116,10 +116,32 @@ fn node_find(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"ids": ids, "total": total}))
 }
 
+const HISTORY_PARAMS: &str = "{scope? (\"page\" default: the newest step that changed layers on the page shown (a page deleted while it showed counts there), or only the file (a style, a variable, a setting), taken back on its own when steps on other pages came after it; the page stays shown | \"file\": the file's next step, on whichever page, going there)} → {undone | redone, elsewhere? {id, name, after} (when the page shown has nothing to take back: the page the file's next step is on; after: true when the page's own step waits for a later step on that page: one that changed the same layers, or any later step when it changed styles, variables or settings)}";
+
+/// `edit.undo` / `edit.redo` (`redo`): by default only steps of the page shown (#3421).
+fn travel(s: &mut Session, p: &Value, redo: bool) -> Result<Value> {
+    let cmd = if redo { "edit.redo" } else { "edit.undo" };
+    let page_only = match string(p, "scope").as_deref() {
+        None | Some("page") => true,
+        Some("file") => false,
+        Some(other) => return Err(bad(cmd, format!("unknown scope `{other}` (page|file)"))),
+    };
+    let done = if redo { s.redo_scoped(page_only)? } else { s.undo_scoped(page_only)? };
+    let mut out = if redo { json!({"redone": done}) } else { json!({"undone": done}) };
+    if !done
+        && page_only
+        && let Some((page, after)) = s.page_history_refusal(redo)
+    {
+        let name = s.doc()?.node(page).map(|n| n.name.clone()).unwrap_or_default();
+        out["elsewhere"] = json!({"id": page, "name": name, "after": after});
+    }
+    Ok(out)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!("edit.undo", "Undo", "{}", false, |s, _| Ok(json!({"undone": s.undo()?}))),
-        spec!("edit.redo", "Redo", "{}", false, |s, _| Ok(json!({"redone": s.redo()?}))),
+        spec!("edit.undo", "Undo", HISTORY_PARAMS, false, |s, p| travel(s, p, false)),
+        spec!("edit.redo", "Redo", HISTORY_PARAMS, false, |s, p| travel(s, p, true)),
         spec!("edit.delete", "Delete", "{ids?} → {deleted, hidden, orphaned? (surviving instances that lost their main)}", true, delete),
         spec!(
             "edit.duplicate",
