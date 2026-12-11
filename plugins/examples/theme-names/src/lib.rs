@@ -1,4 +1,4 @@
-//! Theme Studio names: checks layer names against our team's naming convention for a
+//! Watchface layer names: checks layer names against our team's naming convention for a
 //! Theme Studio handoff (`bg_` background, `time_` clock, `date_`, `comp_`
 //! complications, `hand_` hands, `aod_` always-on-display, `label_` free label) on the
 //! selection — or on the whole current page when nothing is selected. The prefixes are
@@ -11,7 +11,7 @@
 //! manual naming.
 
 use figcraft_plugin_sdk::{Event, Input, Result, Value, call, close_ui, delete_setting, entry, json, log, notify, set_setting, setting, show_ui};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Layers looked at in one run, at most (the `tidy-names` limit).
@@ -21,6 +21,10 @@ const MAX_LAYERS: usize = 10_000;
 /// rename log lines and the findings in the returned JSON, so a run stays far below
 /// the host's 1,000-log-line limit (a Fix run logs both findings and renames).
 const MAX_REPORTED: usize = 200;
+
+/// Names (plus suggestions) detailed in the returned JSON, at most, in UTF-8 bytes:
+/// [`reported_count`] stops at this before the count cap when names are long.
+const MAX_FINDINGS_BYTES: usize = 256 * 1024;
 
 /// Hard backstop for one run's log, whatever is logged: lines and UTF-8 bytes (the host
 /// allows 1,000 lines and 1 MiB; names in a line are also cut short, see [`short`]).
@@ -113,16 +117,19 @@ struct Scan {
     findings: Vec<Finding>,
     truncated: bool,
     whole_page: bool,
-    /// Every layer looked at, flattened, in the order seen: a Check remembers these as
-    /// the scope its Fix may touch.
-    ids: Vec<u64>,
+    /// Every layer looked at, flattened, with the name it had at the Check: a Check
+    /// remembers these as the scope its Fix may touch.
+    views: Vec<(u64, String)>,
 }
 
-/// The layers one Check looked at, flattened: the only layers a later Fix may touch.
-#[derive(Clone)]
+/// The layers one Check looked at, with the name each had then: the only layers a later
+/// Fix may touch, and only while they still carry that name — ids restart per document,
+/// so the expected name is what binds the scope to the document it was checked in.
+#[derive(Clone, Debug, PartialEq)]
 struct Scope {
-    ids: Vec<u64>,
+    views: Vec<(u64, String)>,
     whole_page: bool,
+    truncated: bool,
 }
 
 /// The last Check's scope while this module stays loaded (a panel session); a scope too
@@ -162,13 +169,39 @@ fn short(text: &str) -> String {
     }
 }
 
-/// The scope a settings value holds, if it is one: its layer ids (once each, in order)
-/// and whether they were the whole page.
+/// `scope` as its settings value: the layer ids and the name each had at the Check,
+/// paired by position, plus how the scope was taken.
+fn scope_value(scope: &Scope) -> Value {
+    json!({
+        "ids": scope.views.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        "names": scope.views.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>(),
+        "wholePage": scope.whole_page,
+        "truncated": scope.truncated,
+    })
+}
+
+/// The scope a settings value holds, if it is one: its (id, expected name) pairs — once
+/// each, in order — and whether they were the whole page, truncated at the layer limit.
+/// A value without paired names (the older ids-only shape) is not a scope: without the
+/// expected names a Fix could not tell this document's layers from another's.
 fn scope_from_value(value: &Value) -> Option<Scope> {
     let ids = value.get("ids")?.as_array()?;
+    let names = value.get("names")?.as_array()?;
     let mut seen = HashSet::new();
-    let ids = ids.iter().filter_map(Value::as_u64).filter(|id| seen.insert(*id)).collect();
-    Some(Scope { ids, whole_page: value.get("wholePage").and_then(Value::as_bool).unwrap_or(false) })
+    let mut views = Vec::new();
+    for (id, name) in ids.iter().zip(names.iter()) {
+        let (Some(id), Some(name)) = (id.as_u64(), name.as_str()) else {
+            continue;
+        };
+        if seen.insert(id) {
+            views.push((id, name.to_string()));
+        }
+    }
+    Some(Scope {
+        views,
+        whole_page: value.get("wholePage").and_then(Value::as_bool).unwrap_or(false),
+        truncated: value.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+    })
 }
 
 /// Remember `scan`'s layers as the scope Fix may touch: in this module while it stays
@@ -176,8 +209,8 @@ fn scope_from_value(value: &Value) -> Option<Scope> {
 /// setting is dropped when it does not, so a later Fix can never fall back to a stale
 /// scope). Returns whether the setting was stored.
 fn remember_scope(scan: &Scan) -> bool {
-    let scope = Scope { ids: scan.ids.clone(), whole_page: scan.whole_page };
-    let stored = json!({"ids": scope.ids, "wholePage": scope.whole_page});
+    let scope = Scope { views: scan.views.clone(), whole_page: scan.whole_page, truncated: scan.truncated };
+    let stored = scope_value(&scope);
     let persisted = stored.to_string().len() <= MAX_SETTING_BYTES && set_setting(SETTING_SCOPE, &stored).is_ok();
     if !persisted {
         delete_setting(SETTING_SCOPE);
@@ -391,31 +424,46 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
         }
     }
     let checked = layers.len();
-    let ids: Vec<u64> = layers.iter().map(|(id, _)| *id).collect();
+    let views = layers.clone();
     let findings =
         layers.into_iter().filter_map(|(id, name)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
-    Ok(Scan { checked, findings, truncated, whole_page, ids })
+    Ok(Scan { checked, findings, truncated, whole_page, views })
 }
 
-/// The checked layers in `scope` that still exist, as a scan: Fix re-reads only these
-/// ids (never the current selection or page); layers deleted since the Check come back
-/// as the missing count and are skipped.
-fn scan_ids(scope: &Scope) -> Result<(Scan, usize)> {
-    let mut layers: Vec<(u64, String)> = Vec::new();
-    let mut missing = 0;
-    for &id in &scope.ids {
-        let node = call("node.get", &json!({"id": id, "fields": ["name"]}))?;
-        if node["id"].as_u64() == Some(id) {
-            layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
-        } else {
-            missing += 1;
+/// The layers of `scope` still present in `current` under the name the Check saw, with
+/// the missing and changed-since-check counts: Fix renames only these, so a layer of
+/// another document reusing an id (its name differs) is never touched.
+fn partition_current(scope: &Scope, current: &[(u64, String)]) -> (Vec<(u64, String)>, usize, usize) {
+    let current: HashMap<u64, &str> = current.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    let (mut kept, mut missing, mut changed) = (Vec::new(), 0, 0);
+    for (id, expected) in &scope.views {
+        match current.get(id) {
+            None => missing += 1,
+            Some(&name) if name == expected.as_str() => kept.push((*id, name.to_string())),
+            Some(_) => changed += 1,
         }
     }
+    (kept, missing, changed)
+}
+
+/// The checked layers in `scope` that still exist under their checked name, as a scan
+/// (with the Check's truncation flag carried over): Fix re-reads only these ids (never
+/// the current selection or page); layers deleted since the Check come back missing,
+/// layers renamed or replaced since it come back changed, and both are skipped.
+fn scan_ids(scope: &Scope) -> Result<(Scan, usize, usize)> {
+    let mut current: Vec<(u64, String)> = Vec::new();
+    for (id, _) in &scope.views {
+        let node = call("node.get", &json!({"id": id, "fields": ["name"]}))?;
+        if node["id"].as_u64() == Some(*id) {
+            current.push((*id, node["name"].as_str().unwrap_or_default().to_string()));
+        }
+    }
+    let (layers, missing, changed) = partition_current(scope, &current);
     let checked = layers.len();
-    let ids: Vec<u64> = layers.iter().map(|(id, _)| *id).collect();
+    let views = layers.clone();
     let findings =
         layers.into_iter().filter_map(|(id, name)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
-    Ok((Scan { checked, findings, truncated: false, whole_page: scope.whole_page, ids }, missing))
+    Ok((Scan { checked, findings, truncated: scope.truncated, whole_page: scope.whole_page, views }, missing, changed))
 }
 
 /// One finding as a log line, with its names cut short (see [`short`]).
@@ -428,10 +476,30 @@ fn finding_line(finding: &Finding) -> String {
     }
 }
 
+/// How many findings a run details, in log and returned JSON alike: at most
+/// [`MAX_REPORTED`], and only while their names and suggestions fit
+/// [`MAX_FINDINGS_BYTES`] bytes between them (whichever cap fills first).
+fn reported_count(scan: &Scan) -> usize {
+    let (mut shown, mut bytes) = (0, 0);
+    for finding in &scan.findings {
+        if shown >= MAX_REPORTED {
+            break;
+        }
+        let entry = finding.name.len() + finding.suggested.as_ref().map_or(0, |s| s.len());
+        if shown > 0 && bytes + entry > MAX_FINDINGS_BYTES {
+            break;
+        }
+        bytes += entry;
+        shown += 1;
+    }
+    shown
+}
+
 /// The scan's heading, its findings one log line each (details stop at
-/// [`MAX_REPORTED`], the same cap as the returned JSON), and how many of the checked
-/// layers no longer exist. Every line goes through `budget`.
-fn report(scan: &Scan, missing: usize, budget: &mut LogBudget) {
+/// [`reported_count`], the same cap as the returned JSON), how many checked layers no
+/// longer exist or changed since the Check, and any findings past the cap. Every line
+/// goes through `budget`.
+fn report(scan: &Scan, missing: usize, changed: usize, budget: &mut LogBudget) {
     budget.emit(&format!(
         "theme-names: scope={} checked={} findings={}{}",
         if scan.whole_page { "page" } else { "selection" },
@@ -442,13 +510,17 @@ fn report(scan: &Scan, missing: usize, budget: &mut LogBudget) {
     if missing > 0 {
         budget.emit(&format!("theme-names: {missing} checked layer(s) no longer exist and were skipped"));
     }
-    for finding in scan.findings.iter().take(MAX_REPORTED) {
+    if changed > 0 {
+        budget.emit(&format!("theme-names: {changed} checked layer(s) changed since check and were skipped"));
+    }
+    let shown = reported_count(scan);
+    for finding in scan.findings.iter().take(shown) {
         budget.emit(&finding_line(finding));
     }
-    let omitted = scan.findings.len().saturating_sub(MAX_REPORTED);
+    let omitted = scan.findings.len() - shown;
     if omitted > 0 {
         budget.emit(&format!(
-            "theme-names: …and {omitted} more finding(s) not shown here or in the returned JSON ({MAX_REPORTED} shown) — narrow the scope and run Check again to see the rest"
+            "theme-names: …and {omitted} more finding(s) not shown here or in the returned JSON ({shown} shown) — narrow the scope and run Check again to see the rest"
         ));
     }
 }
@@ -456,27 +528,32 @@ fn report(scan: &Scan, missing: usize, budget: &mut LogBudget) {
 /// One line on a scan: how much was checked, how much is wrong, how much can be fixed.
 fn summary(scan: &Scan) -> String {
     let fixable = scan.findings.iter().filter(|f| f.suggested.is_some()).count();
-    let omitted = scan.findings.len().saturating_sub(MAX_REPORTED);
+    let omitted = scan.findings.len() - reported_count(scan);
     format!(
         "Checked {} layer(s) on the {}: {} problem(s), {} with a suggestion{}{}",
         scan.checked,
         if scan.whole_page { "page" } else { "selection" },
         scan.findings.len(),
         fixable,
-        if scan.truncated { " (truncated at 10,000 layers)".to_string() } else { String::new() },
+        if scan.truncated { " (incomplete scan: truncated at 10,000 layers)".to_string() } else { String::new() },
         if omitted > 0 { format!("; {omitted} more finding(s) not listed — narrow the scope to see them") } else { String::new() }
     )
 }
 
-/// The findings as the run's result.
+/// The findings as the run's result: detailed up to [`reported_count`] (the count and
+/// name-byte caps), with whatever is past them counted as omitted.
 fn findings_json(scan: &Scan) -> Value {
+    let shown = reported_count(scan);
+    let bytes: usize = scan.findings.iter().take(shown).map(|f| f.name.len() + f.suggested.as_ref().map_or(0, |s| s.len())).sum();
     json!({
         "checked": scan.checked,
         "wholePage": scan.whole_page,
         "truncated": scan.truncated,
+        "incompleteScan": scan.truncated,
         "totalFindings": scan.findings.len(),
-        "findingsOmitted": scan.findings.len().saturating_sub(MAX_REPORTED),
-        "findings": scan.findings.iter().take(MAX_REPORTED).map(|f| json!({
+        "findingsOmitted": scan.findings.len() - shown,
+        "findingsBytes": bytes,
+        "findings": scan.findings.iter().take(shown).map(|f| json!({
             "id": f.id,
             "name": f.name,
             "problem": f.problem,
@@ -490,7 +567,7 @@ fn findings_json(scan: &Scan) -> Value {
 fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value> {
     let scan = scan(selection, children, whole_page)?;
     let mut budget = LogBudget::new();
-    report(&scan, 0, &mut budget);
+    report(&scan, 0, 0, &mut budget);
     if !remember_scope(&scan) {
         budget.emit("theme-names: the checked scope is too large to remember between runs; Fix works from it only while this panel stays open");
     }
@@ -499,18 +576,22 @@ fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value
 }
 
 /// Fix: rename the layers with a suggestion from the last Check's scope — never from
-/// the current selection or page, which may have changed or emptied since (one undo
-/// step for the run) — log each rename within the same budget as the findings, and
-/// leave the rest reported but untouched. Without a previous Check it renames nothing.
+/// the current selection or page, which may have changed or emptied since — and only
+/// while each layer still carries the name the Check saw, so another document reusing
+/// its ids is never renamed from (one undo step for the run). Each rename is logged
+/// within the same budget as the findings; the rest is reported but untouched.
+/// Without a previous Check it renames nothing.
 fn do_fix() -> Result<Value> {
     let Some(scope) = remembered_scope() else {
         log("theme-names: Fix skipped — run Check first; Fix only renames layers from the last checked scope");
         notify("Run Check first — Fix renames only layers from the last Check");
-        return Ok(json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "needsCheck": true, "truncated": false}));
+        return Ok(
+            json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": true, "truncated": false, "incompleteScan": false}),
+        );
     };
-    let (scan, missing) = scan_ids(&scope)?;
+    let (scan, missing, changed) = scan_ids(&scope)?;
     let mut budget = LogBudget::new();
-    report(&scan, missing, &mut budget);
+    report(&scan, missing, changed, &mut budget);
     let mut renamed = 0;
     for finding in &scan.findings {
         if let Some(suggested) = &finding.suggested {
@@ -525,13 +606,20 @@ fn do_fix() -> Result<Value> {
         budget.emit(&format!("theme-names: …and {} more rename(s) not shown ({MAX_REPORTED} shown)", renamed - MAX_REPORTED));
     }
     let unresolved = scan.findings.len() - renamed;
-    notify(&format!("Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name"));
-    Ok(json!({"checked": scan.checked, "renamed": renamed, "unresolved": unresolved, "missing": missing, "truncated": scan.truncated}))
+    let incomplete = if scan.truncated {
+        "; incomplete scan (truncated at 10,000 layers) — layers beyond the limit were not checked or fixed".to_string()
+    } else {
+        String::new()
+    };
+    notify(&format!("Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{incomplete}"));
+    Ok(
+        json!({"checked": scan.checked, "renamed": renamed, "unresolved": unresolved, "missing": missing, "changed": changed, "truncated": scan.truncated, "incompleteScan": scan.truncated}),
+    )
 }
 
 /// Show the panel with `note` at the top and the other fields as in `values` (null: defaults).
 fn panel(note: &str, values: &Value) -> Result<Value> {
-    show_ui(&json!({"title": "Theme Studio names", "controls": [
+    show_ui(&json!({"title": "Watchface layer names", "controls": [
         {"type": "note", "label": note},
         {"type": "boolean", "name": "children", "label": "Include layers inside the selection", "value": values["children"].as_bool().unwrap_or(true)},
         {"type": "boolean", "name": "wholePage", "label": "Whole current page (not just the selection)", "value": values["wholePage"].as_bool().unwrap_or(false)},
@@ -552,7 +640,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
         "check" => {
             let scan = scan(selection, children, whole_page)?;
             let mut budget = LogBudget::new();
-            report(&scan, 0, &mut budget);
+            report(&scan, 0, 0, &mut budget);
             if !remember_scope(&scan) {
                 budget
                     .emit("theme-names: the checked scope is too large to remember between runs; Fix works from it only while this panel stays open");
@@ -572,9 +660,19 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                 "Nothing renamed: run Check first — Fix only renames layers from the last checked scope.".to_string()
             } else {
                 format!(
-                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names. See the plugin log.",
+                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}",
                     result["renamed"].as_u64().unwrap_or(0),
-                    result["unresolved"].as_u64().unwrap_or(0)
+                    result["unresolved"].as_u64().unwrap_or(0),
+                    if result["changed"].as_u64().unwrap_or(0) > 0 {
+                        format!(" {} layer(s) changed since check and were skipped.", result["changed"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    if result["incompleteScan"].as_bool().unwrap_or(false) {
+                        " Incomplete scan: the Check was truncated at 10,000 layers, so layers beyond the limit were not checked or fixed."
+                    } else {
+                        ""
+                    }
                 )
             };
             panel(&note, &event.values)?;
@@ -594,7 +692,7 @@ fn run(input: Input) -> Result<Value> {
     }
     match input.command.as_str() {
         "panel" => panel(
-            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered. Fix then renames only suggested layers from that checked scope (even if the selection changes), in one undo step. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
+            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered with their names. Fix then renames only suggested layers from that checked scope whose name is unchanged since the Check (even if the selection changes), in one undo step. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
             &Value::Null,
         ),
         "fix" => do_fix(),
@@ -606,7 +704,10 @@ entry!(run);
 
 #[cfg(test)]
 mod tests {
-    use super::{Finding, LogBudget, Scan, analyze, finding_line, findings_json, scope_from_value, short, slugify};
+    use super::{
+        Finding, LogBudget, Scan, Scope, analyze, finding_line, findings_json, partition_current, remember_scope, remembered_scope, reported_count,
+        scope_from_value, scope_value, short, slugify,
+    };
 
     /// What `name` would be renamed to, if anything (the fix's suggestion).
     fn fix(name: &str) -> Option<String> {
@@ -697,14 +798,44 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_value_round_trips_its_ids_once_each() {
-        let Some(scope) = scope_from_value(&figcraft_plugin_sdk::json!({"ids": [3, 1, 3, "x", 2], "wholePage": true})) else {
+    fn a_scope_value_round_trips_its_views_once_each() {
+        let scope = Scope { views: vec![(3, "steps".into()), (1, "BG Dial".into()), (2, "heart".into())], whole_page: true, truncated: true };
+        let parsed = scope_from_value(&scope_value(&scope));
+        assert_eq!(parsed, Some(scope), "ids, expected names and both flags survive the setting");
+        let Some(deduped) =
+            scope_from_value(&figcraft_plugin_sdk::json!({"ids": [3, 1, 3, "x", 2], "names": ["a", "b", "dup", "bad", "c"], "wholePage": true}))
+        else {
             panic!("a scope object should parse");
         };
-        assert_eq!(scope.ids, [3, 1, 2]);
-        assert!(scope.whole_page);
+        assert_eq!(deduped.views, [(3, "a".into()), (1, "b".into()), (2, "c".into())]);
+        assert!(deduped.whole_page && !deduped.truncated);
+        // The older ids-only shape has no expected names to bind a Fix to: not a scope.
+        assert!(scope_from_value(&figcraft_plugin_sdk::json!({"ids": [1, 2], "wholePage": true})).is_none());
         assert!(scope_from_value(&figcraft_plugin_sdk::json!([1, 2])).is_none());
         assert!(scope_from_value(&figcraft_plugin_sdk::Value::Null).is_none());
+    }
+
+    #[test]
+    fn a_truncated_scan_carries_its_flag_into_the_remembered_scope() {
+        let scan =
+            Scan { checked: 2, findings: Vec::new(), truncated: true, whole_page: true, views: vec![(7, "steps".into()), (9, "heart".into())] };
+        remember_scope(&scan);
+        let Some(scope) = remembered_scope() else {
+            panic!("the checked scope should be remembered");
+        };
+        assert!(scope.truncated, "Fix must be able to warn about its incomplete scan");
+        assert_eq!(scope.views, scan.views);
+    }
+
+    #[test]
+    fn a_layer_whose_name_changed_since_the_check_is_skipped() {
+        let scope = Scope { views: vec![(1, "steps".into()), (2, "BG Dial".into()), (3, "heart".into())], whole_page: false, truncated: false };
+        // Id 1 unchanged, id 2 now carries another layer's name (another document?), id 3 gone.
+        let current = vec![(1, "steps".into()), (2, "comp_weather".into())];
+        let (kept, missing, changed) = partition_current(&scope, &current);
+        assert_eq!(kept, [(1, "steps".into())]);
+        assert_eq!(missing, 1);
+        assert_eq!(changed, 1);
     }
 
     #[test]
@@ -714,11 +845,28 @@ mod tests {
             findings: (0..300).map(|i| Finding { id: i, name: "x".into(), problem: "p".into(), suggested: None }).collect(),
             truncated: false,
             whole_page: true,
-            ids: (0..300).collect(),
+            views: (0..300).map(|i| (i, "x".into())).collect(),
         };
         let json = findings_json(&scan);
         assert_eq!(json["totalFindings"].as_u64(), Some(300));
         assert_eq!(json["findings"].as_array().map_or(0, |a| a.len()), super::MAX_REPORTED);
         assert_eq!(json["findingsOmitted"].as_u64(), Some(300 - super::MAX_REPORTED as u64));
+    }
+
+    #[test]
+    fn the_name_byte_cap_cuts_the_json_before_the_count_cap() {
+        // Five findings with 100 KB names: two fit the 256 KiB byte cap, the rest are omitted.
+        let scan = Scan {
+            checked: 5,
+            findings: (0..5).map(|i| Finding { id: i, name: "x".repeat(100_000), problem: "p".into(), suggested: None }).collect(),
+            truncated: false,
+            whole_page: true,
+            views: (0..5).map(|i| (i, "x".into())).collect(),
+        };
+        assert_eq!(reported_count(&scan), 2);
+        let json = findings_json(&scan);
+        assert_eq!(json["findings"].as_array().map_or(0, |a| a.len()), 2);
+        assert_eq!(json["findingsOmitted"].as_u64(), Some(3));
+        assert_eq!(json["findingsBytes"].as_u64(), Some(200_000));
     }
 }

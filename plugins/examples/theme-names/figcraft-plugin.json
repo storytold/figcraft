@@ -1,6 +1,6 @@
 {
   "id": "org.figcraft.examples.theme-names",
-  "name": "Theme Studio names",
+  "name": "Watchface layer names",
   "version": "1.0.0",
   "description": "Checks layer names against our team's naming convention for a Theme Studio handoff (bg_/time_/date_/comp_/hand_/aod_/label_) on the selection or the whole page. Check logs the findings and remembers the checked scope; Fix renames only the suggested layers from that scope, in one undo step.",
   "main": "theme_names.wasm",
@@ -10,7 +10,7 @@
     "commands": ["node.get", "node.find", "object.rename"]
   },
   "commands": [
-    { "id": "panel", "label": "Theme Studio names…" },
+    { "id": "panel", "label": "Watchface layer names…" },
     {
       "id": "check",
       "label": "Check names (rename nothing)",
@@ -21,11 +21,7 @@
     },
     {
       "id": "fix",
-      "label": "Fix suggested names…",
-      "params": [
-        { "name": "children", "label": "Include layers inside", "type": "boolean", "default": true },
-        { "name": "wholePage", "label": "Whole current page", "type": "boolean", "default": false }
-      ]
+      "label": "Fix suggested names"
     }
   ]
 }

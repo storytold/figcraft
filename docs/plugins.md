@@ -838,11 +838,11 @@ again from each call back.
   listing each layer's intended slice file, its Theme Studio role by naming prefix, frame-relative
   bounds, centre offset and a pivot candidate for hands. Read-only: it exports no PNGs and renames
   nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
-- **Theme names** (`theme-names`, API 2): checks the selected layers' names (or the whole page's)
-  against our team's naming convention for a Theme Studio handoff — the
+- **Watchface layer names** (`theme-names`, API 2): checks the selected layers' names (or the
+  whole page's) against our team's naming convention for a Theme Studio handoff — the
   `bg_`/`time_`/`date_`/`comp_`/`hand_`/`aod_`/`label_` prefixes. Check logs the findings and
-  remembers the checked scope; Fix renames only the suggested layers in that scope, in one undo
-  step.
+  remembers the checked scope with each layer's name; Fix renames only the suggested layers in
+  that scope still carrying that name, in one undo step.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and
