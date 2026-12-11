@@ -1,4 +1,4 @@
-use super::{Align2, Context, FigApp, NodeId, RichText, Tokens, json, tr, trn, vec2};
+use super::{Align2, Context, FigApp, NodeId, RichText, Tokens, json, regular, tr, trn, vec2};
 
 /// One match of the last search, as `edit.findReplace` lists it.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
@@ -11,12 +11,35 @@ pub struct FindResult {
     pub field: String,
     /// The matched text with a little context.
     pub text: String,
+    /// Where the match starts in `text` (a char index).
+    #[serde(default)]
+    pub at: usize,
+}
+
+impl FindResult {
+    /// What a screen reader and the tooltip say for the row: the matched text, the layer, the page.
+    pub fn describe(&self) -> String {
+        format!("{} · {} · {}", self.text, self.name, self.page_name)
+    }
+}
+
+/// `text` elided to `max_w`; when it doesn't fit, the context before the match goes first, so the
+/// match stays in view.
+fn shown_excerpt(ui: &egui::Ui, text: &str, at: usize, max_w: f32) -> String {
+    let whole = crate::widgets::elide(ui, text, max_w);
+    if whole == text || at <= 1 {
+        return whole;
+    }
+    crate::widgets::elide(ui, &format!("…{}", text.chars().skip(at).collect::<String>()), max_w)
 }
 
 /// The Find and replace window's fields and its results list.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FindUi {
     pub find: String,
+    /// The query `results` are for: editing Find drops them, so Replace never acts on picks made
+    /// for another query.
+    pub searched: String,
     pub replace: String,
     pub results: Vec<FindResult>,
     /// The results Replace changes.
@@ -28,7 +51,19 @@ pub struct FindUi {
 impl FindUi {
     /// The picked results whose text matched: the ones Replace (text only, like Replace all) changes.
     pub fn picked_text(&self) -> Vec<NodeId> {
+        if self.find != self.searched {
+            return Vec::new();
+        }
         self.results.iter().filter(|r| r.field == "text" && self.picked.contains(&r.id)).map(|r| r.id).collect()
+    }
+
+    /// Drop the results, picks and current result when Find no longer says what they were found for.
+    fn forget_stale(&mut self) {
+        if self.find != self.searched {
+            self.results.clear();
+            self.picked.clear();
+            self.current = None;
+        }
     }
 }
 
@@ -45,6 +80,7 @@ fn toggle(picked: &mut Vec<NodeId>, id: NodeId) {
 pub(crate) fn search(app: &mut FigApp, f: &mut FindUi, select: bool) {
     let Some(v) = app.run("edit.findReplace", json!({"find": f.find, "layerNames": true, "select": select})) else { return };
     f.results = serde_json::from_value(v["results"].clone()).unwrap_or_default();
+    f.searched = f.find.clone();
     f.picked.retain(|i| f.results.iter().any(|r| r.id == *i));
     f.current = None;
 }
@@ -72,6 +108,7 @@ pub(crate) fn replace_picked(app: &mut FigApp, f: &mut FindUi) {
 /// text match.
 pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
     let Some(mut f) = app.ui.find.clone() else { return };
+    f.forget_stale();
     let t = Tokens::get(ctx);
     let n = f.results.len();
     let mut open = true;
@@ -99,36 +136,44 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
             ui.label(RichText::new(trn("{n} matches", n, &[])).color(t.text_secondary));
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 for (k, r) in f.results.iter().enumerate() {
+                    // First line: the box that picks a text result for Replace (a name match has
+                    // nothing to replace) with the layer name, and the page in its own space.
                     ui.horizontal(|ui| {
-                        // The box picks a text result for Replace (a name match has nothing to
-                        // replace); the row steps to the result.
-                        let name = crate::widgets::elide(ui, &r.name, 84.0);
-                        ui.allocate_ui(vec2(110.0, crate::widgets::FIELD_H), |ui| {
+                        const PAGE_W: f32 = 90.0;
+                        let name_w = ui.available_width() - PAGE_W;
+                        let name = crate::widgets::elide(ui, &r.name, name_w - 30.0);
+                        ui.allocate_ui(vec2(name_w, crate::widgets::FIELD_H), |ui| {
                             if r.field != "text" {
                                 crate::widgets::label(ui, &name, t.text_secondary);
                             } else if crate::widgets::checkbox(ui, f.picked.contains(&r.id), &name) {
                                 toggle(&mut f.picked, r.id);
                             }
                         });
-                        let full = format!("{} · {}", r.text, r.page_name);
-                        let row = ui.selectable_label(f.current == Some(k), crate::widgets::elide(ui, &full, ui.available_width() - 12.0));
-                        crate::a11y::list_item(&row, &full, f.current == Some(k));
-                        if row.clicked() {
-                            go = Some(k);
-                        }
+                        crate::widgets::label(ui, &crate::widgets::elide(ui, &r.page_name, PAGE_W), t.text_secondary);
                     });
+                    // Second line: the matched text, which steps to the result.
+                    let full = r.describe();
+                    let shown = shown_excerpt(ui, &r.text, r.at, ui.available_width() - 12.0);
+                    let row = ui.selectable_label(f.current == Some(k), RichText::new(shown).font(regular(11.0))).on_hover_text(&full);
+                    crate::a11y::list_item(&row, &full, f.current == Some(k));
+                    if row.clicked() {
+                        go = Some(k);
+                    }
                 }
             });
             ui.horizontal(|ui| {
-                if ui.button(tr("Previous match")).clicked() {
+                if crate::widgets::button(ui, tr("Previous match"), false, true).clicked() {
                     step = -1;
                 }
-                if ui.button(tr("Next match")).clicked() {
+                if crate::widgets::button(ui, tr("Next match"), false, true).clicked() {
                     step = 1;
                 }
                 replace = crate::widgets::button(ui, tr("Replace"), true, !f.picked_text().is_empty()).clicked();
             });
         });
+    // Typed into Find this frame: the old results go before anything acts on them.
+    f.forget_stale();
+    let n = f.results.len();
     if find && !f.find.is_empty() {
         search(app, &mut f, true);
         app.toast(trn("{n} matches", f.results.len(), &[]));

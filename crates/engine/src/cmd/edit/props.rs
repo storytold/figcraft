@@ -30,8 +30,9 @@ fn find_ci(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
         .find(|&i| hay.get(i..i + needle.len()).is_some_and(|w| w.iter().zip(needle).all(|(a, b)| a == b || a.to_lowercase().eq(b.to_lowercase()))))
 }
 
-/// The first match in `hay` with a little context on each side, on one line, for a results list.
-fn match_excerpt(hay: &[char], at: usize, len: usize) -> String {
+/// The first match in `hay` with a little context on each side, on one line, for a results list,
+/// and the char index where the match starts in it.
+fn match_excerpt(hay: &[char], at: usize, len: usize) -> (String, usize) {
     let start = at.saturating_sub(16);
     let end = (at + len + 32).min(hay.len());
     let mut out = String::new();
@@ -42,7 +43,7 @@ fn match_excerpt(hay: &[char], at: usize, len: usize) -> String {
     if end < hay.len() {
         out.push('…');
     }
-    out
+    (out, at - start + usize::from(start > 0))
 }
 
 pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
@@ -75,11 +76,11 @@ pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
         if (text_at.is_none() && name_at.is_none()) || n.is_page() {
             continue;
         }
-        let (field, excerpt) = match (text_at, &text) {
+        let (field, (excerpt, at)) = match (text_at, &text) {
             (Some(at), Some(c)) => ("text", match_excerpt(c, at, needle.len())),
             _ => ("name", match_excerpt(&name, name_at.unwrap_or_default(), needle.len())),
         };
-        results.push(json!({"id": i, "name": n.name, "page": page, "pageName": page_name, "field": field, "text": excerpt}));
+        results.push(json!({"id": i, "name": n.name, "page": page, "pageName": page_name, "field": field, "text": excerpt, "at": at}));
         found.push((i, text, name_at.is_some()));
     }
     let hits: Vec<NodeId> = found.iter().map(|(i, ..)| *i).collect();

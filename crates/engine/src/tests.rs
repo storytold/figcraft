@@ -718,6 +718,19 @@ fn find_replace_lists_results_and_replaces_only_the_picked_ones_in_one_undo_step
 }
 
 #[test]
+fn find_results_say_where_the_match_is_in_their_excerpt() {
+    let mut s = sess();
+    let long = format!("{} Cat {}", "word ".repeat(30), "more ".repeat(30));
+    s.execute("text.create", &json!({"text": long, "x": 0, "y": 0})).unwrap();
+    let r = s.execute("edit.findReplace", &json!({"find": "cat"})).unwrap();
+    let e = &r["results"][0];
+    let text: Vec<char> = e["text"].as_str().unwrap().chars().collect();
+    assert!(text.len() < long.chars().count(), "the excerpt is shorter than the text");
+    let at = e["at"].as_u64().unwrap() as usize;
+    assert_eq!(text[at..at + 3].iter().collect::<String>(), "Cat");
+}
+
+#[test]
 fn find_without_replace_is_no_undo_step() {
     let mut s = sess();
     let t = id(&s.execute("text.create", &json!({"text": "cat", "x": 0, "y": 0})).unwrap());

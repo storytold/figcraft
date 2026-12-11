@@ -66,17 +66,8 @@ fn stepping_selects_each_match_and_replace_changes_only_the_picked_ones() {
 #[test]
 fn the_results_list_works_by_keyboard() {
     let (mut u, ids) = five();
-    let row = {
-        let r = &u.app.ui.find.as_ref().unwrap().results[2];
-        format!("{} · {}", r.text, r.page_name)
-    };
-    for _ in 0..200 {
-        if focused_name(&u.ctx) == row {
-            break;
-        }
-        press(&mut u, Key::Tab, Modifiers::NONE);
-    }
-    assert_eq!(focused_name(&u.ctx), row, "Tab reaches the third result");
+    let row = u.app.ui.find.as_ref().unwrap().results[2].describe();
+    tab_to(&mut u, &row);
     press(&mut u, Key::Enter, Modifiers::NONE);
     u.frame(vec![]);
     assert_eq!(selection(&u), vec![ids[2]], "Enter steps to the result");
@@ -85,4 +76,63 @@ fn the_results_list_works_by_keyboard() {
     press(&mut u, Key::Space, Modifiers::NONE);
     u.frame(vec![]);
     assert_eq!(u.app.ui.find.as_ref().unwrap().picked, vec![ids[2]], "Space on the row's box picks it");
+}
+
+/// Tab until the control named `name` has the keyboard.
+fn tab_to(u: &mut Ui, name: &str) {
+    for _ in 0..200 {
+        if focused_name(&u.ctx) == name {
+            return;
+        }
+        press(u, Key::Tab, Modifiers::NONE);
+    }
+    panic!("Tab never reaches {name}");
+}
+
+fn view(u: &Ui) -> (f64, f64, f64) {
+    let v = &u.app.session.ds().unwrap().view;
+    (v.cx, v.cy, v.zoom)
+}
+
+#[test]
+fn next_and_previous_step_through_the_matches_framing_each() {
+    let (mut u, ids) = five();
+    tab_to(&mut u, "Next match");
+    let mut last = view(&u);
+    // Five presses walk the matches in order, the sixth wraps to the first.
+    for k in [0, 1, 2, 3, 4, 0] {
+        press(&mut u, Key::Enter, Modifiers::NONE);
+        u.frame(vec![]);
+        assert_eq!(selection(&u), vec![ids[k]], "Next selects match {k}");
+        let now = view(&u);
+        assert_ne!(now, last, "the view moves to match {k}");
+        u.app.session.execute("view.zoomSelection", &json!({})).unwrap();
+        assert_eq!(view(&u), now, "the view frames match {k}");
+        last = now;
+    }
+    press(&mut u, Key::Tab, Modifiers::SHIFT);
+    assert_eq!(focused_name(&u.ctx), "Previous match");
+    for k in [4, 3] {
+        press(&mut u, Key::Enter, Modifiers::NONE);
+        u.frame(vec![]);
+        assert_eq!(selection(&u), vec![ids[k]], "Previous wraps back to match {k}");
+    }
+}
+
+#[test]
+fn editing_the_query_drops_the_results_and_picks_of_the_old_one() {
+    for query in ["ca", ""] {
+        let (mut u, ids) = five();
+        let f = u.app.ui.find.as_mut().unwrap();
+        f.picked = vec![ids[1]];
+        f.replace = "dog".into();
+        // "ca" still matches every layer: Replace must not act on picks made for "cat".
+        f.find = query.into();
+        let mut stale = f.clone();
+        replace_picked(&mut u.app, &mut stale);
+        assert!(ids.iter().all(|i| chars(&u, *i).starts_with("cat")), "{query:?}: Replace changes nothing");
+        u.frame(vec![]);
+        let f = u.app.ui.find.as_ref().unwrap();
+        assert!(f.results.is_empty() && f.picked.is_empty() && f.current.is_none(), "{query:?}: the old results are gone");
+    }
 }
