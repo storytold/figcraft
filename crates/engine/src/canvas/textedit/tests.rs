@@ -771,6 +771,53 @@ fn list_indent_reports_a_change_in_any_edited_layer() {
     assert_eq!(data(&s, ids[1]).para_list(0).indent, 1);
 }
 
+/// A batch that ends a running edit takes it back from where the session began.
+#[test]
+fn a_batch_ending_the_edit_undoes_the_whole_session() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    s.execute("command.batch", &json!({"commands": [{"command": "text.edit.end", "params": {}}]})).unwrap();
+    assert_eq!(data(&s, ids[1]).characters, "Two!");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
+/// An IME's byte-counted delete takes the same number of characters from every layer: one
+/// two-byte character in the first is one character in the others.
+#[test]
+fn ime_byte_delete_takes_the_same_characters_from_every_layer() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["Café", "Cafe"]);
+    begin_many(&mut s, &ids).unwrap();
+    key(&mut s, "End", false, false, false).unwrap();
+    assert!(delete_surrounding_bytes(&mut s, 2, 0).unwrap());
+    assert_eq!(data(&s, ids[0]).characters, "Caf");
+    assert_eq!(data(&s, ids[1]).characters, "Caf");
+}
+
+/// Starting a session while a new, still empty text is edited ends that edit first: the new
+/// layer goes, and the session's edits stay undoable.
+#[test]
+fn a_session_started_from_an_empty_new_text_keeps_its_edits_undoable() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["Hi", "Second"]);
+    begin(&mut s, ids[0], Some(0), true).unwrap();
+    key(&mut s, "SelectAll", false, false, false).unwrap();
+    key(&mut s, "Delete", false, false, false).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    assert!(s.doc().unwrap().node(ids[0]).is_none(), "the empty new layer went");
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Backspace"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    assert_eq!(data(&s, ids[1]).characters, "Secon");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[1]).characters, "Second");
+}
+
 /// A command that ends the edit and then changes the document keeps its own step: undo takes back
 /// the calculation, then the typing.
 #[test]

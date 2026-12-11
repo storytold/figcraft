@@ -16,6 +16,9 @@ struct GroupDocCheckpoint {
     group_step: Option<usize>,
     /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
     image_edits: Vec<cmd::image::ImageEdit>,
+    /// The document and selection a gesture open at the start (a text edit) began from: when the
+    /// group finishes it, its step goes back to there, not to the gesture's middle.
+    gesture: Option<(Arc<Document>, Vec<NodeId>)>,
 }
 
 struct GroupCheckpoint {
@@ -365,11 +368,16 @@ impl Session {
                 ds.history.limit = saved.limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
-                    if !Arc::ptr_eq(&saved.doc, &ds.doc) && ds.interaction.is_none() {
-                        let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
+                    // A gesture the group finished is taken back with it, from where it began.
+                    let (base, selection) = match &saved.gesture {
+                        Some((doc, selection)) if ds.interaction.is_none() => (doc, selection),
+                        _ => (&saved.doc, &saved.selection),
+                    };
+                    if !Arc::ptr_eq(base, &ds.doc) && ds.interaction.is_none() {
+                        let doc = crate::fonts::fitted(base, &stand_ins);
                         // Text refit to a changed stand-in alone is no edit: no step of its own.
                         if stand_ins.is_empty() || *doc != *ds.doc {
-                            changed.push((saved.uid, doc, saved.selection.clone(), saved.page));
+                            changed.push((saved.uid, doc, selection.clone(), saved.page));
                         }
                     }
                     ds.history.undo.truncate(saved.undo_len);
@@ -416,6 +424,7 @@ impl Session {
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
                 image_edits: ds.image_edits.clone(),
+                gesture: ds.interaction.as_ref().map(|it| (it.doc.clone(), it.selection.clone())),
             })
             .collect();
         let before = GroupCheckpoint {

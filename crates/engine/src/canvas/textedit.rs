@@ -146,6 +146,9 @@ pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -
 /// undo step. The first is the layer the IME and the panels follow. Layers that aren't text, a
 /// board object's text and a widget's field are left out (an error when none is left).
 pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
+    // A running edit ends first, a step of its own: a new layer it made, left empty, goes with
+    // it, and nothing of it carries into this session's step.
+    end(s)?;
     let doc = s.doc()?;
     let mut texts: Vec<NodeId> = Vec::new();
     for &id in ids {
@@ -380,7 +383,9 @@ fn edit(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit)) -> Result
 fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool) -> Result<bool> {
     let ds = s.ds_mut()?;
     let Some(mut te) = ds.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
-    let before = ds.doc.clone();
+    // Deferred, the step normalises against its own baseline: holding one here would make every
+    // layer's edit copy the whole document.
+    let before = (!DEFER_NORMALIZE.get()).then(|| ds.doc.clone());
     let doc = ds.doc_mut();
     let n = doc.get_mut(te.id)?;
     let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::Other("not a text layer".into())) };
@@ -402,8 +407,8 @@ fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool
     if n.source.is_some() {
         n.overrides.insert("characters".into());
     }
-    if !DEFER_NORMALIZE.get() {
-        crate::normalize(doc, &before);
+    if let Some(before) = &before {
+        crate::normalize(doc, before);
     }
     ds.text_edit = Some(te);
     ds.revision += 1;
@@ -939,12 +944,9 @@ fn select(s: &mut Session, anchor: usize, caret: usize) -> Result<()> {
 /// starts and `after_bytes` start where it ends. As in stock `TextEdit`, the selected text itself
 /// is kept for the paired `Commit`; only whole characters covered by the byte counts beyond the
 /// selection are removed (a character the range only partly covers stays). Returns whether
-/// anything was deleted.
+/// anything was deleted. The byte counts describe the first edited layer's text: the characters
+/// they cover there are deleted around every edited layer's caret, the same step in each.
 pub fn delete_surrounding_bytes(s: &mut Session, before_bytes: usize, after_bytes: usize) -> Result<bool> {
-    each_layer(s, |s| delete_surrounding_bytes_one(s, before_bytes, after_bytes))
-}
-
-fn delete_surrounding_bytes_one(s: &mut Session, before_bytes: usize, after_bytes: usize) -> Result<bool> {
     let Some(te) = s.ds()?.text_edit.clone() else { return Ok(false) };
     let t = text_of(s, te.id)?;
     let (a, b) = range(&te);
@@ -952,24 +954,7 @@ fn delete_surrounding_bytes_one(s: &mut Session, before_bytes: usize, after_byte
     if before == 0 && after == 0 {
         return Ok(false);
     }
-    edit_if(s, |t, te| {
-        let (a, b) = range(te);
-        let (before, after) = surrounding_chars(&t.characters, a, b, before_bytes, after_bytes);
-        if before == 0 && after == 0 {
-            return false;
-        }
-        // Delete after the selection first so the before range's indices stay valid.
-        if after > 0 {
-            t.replace_range(b, b + after, "");
-        }
-        if before > 0 {
-            t.replace_range(a - before, a, "");
-        }
-        // Keep the selection: both ends move left by the deleted prefix, reversed or not.
-        te.caret = te.caret.saturating_sub(before);
-        te.anchor = te.anchor.saturating_sub(before);
-        true
-    })
+    delete_surrounding_chars(s, before, after)
 }
 
 /// Delete surrounding text counted in characters (the older `DeleteSurrounding` event). The
