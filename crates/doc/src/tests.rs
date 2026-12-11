@@ -164,6 +164,22 @@ fn a_frames_border_corners_are_hit_as_drawn() {
 }
 
 #[test]
+fn a_frames_border_outside_smoothed_corners_is_hit_where_it_is_painted() {
+    for sides in [None, Some([100.0; 4])] {
+        let mut d = Document::new("x");
+        let p = page(&d);
+        let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 2000.0, 2000.0).unwrap();
+        let n = d.get_mut(f).unwrap();
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+        (n.stroke.weight, n.stroke.sides, n.stroke.align) = (100.0, sides, StrokeAlign::Outside);
+        (n.corners.radii, n.corners.smoothing) = ([400.0; 4], 1.0);
+        let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 1.0, None);
+        assert_eq!(hit(-50.0, 1000.0), Some(f), "{sides:?}");
+        assert_eq!(hit(-90.0, 350.0), None, "{sides:?}");
+    }
+}
+
+#[test]
 fn a_vector_mask_frame_masks_with_its_box_not_its_border() {
     let mut d = Document::new("x");
     let p = page(&d);

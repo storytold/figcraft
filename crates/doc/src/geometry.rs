@@ -134,7 +134,7 @@ fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
     // Round corner style with miter joins: square corners stay square, rounded ones grow.
     if sides.is_none() && n.corners.style.is_round() && n.stroke.join == crate::StrokeJoin::Miter && n.stroke.miter_limit >= std::f64::consts::SQRT_2
     {
-        return figcraft_geom::border_edges(n.width, n.height, n.corners.radii, [widest; 4], out).covers(lp, tol);
+        return shape_path(n).is_some_and(|path| round_border_covers(n, &path, [widest; 4], out, lp, tol));
     }
     shape_path(n).is_some_and(|path| match sides {
         Some(_) => hits_side_strokes(n, &path, lp, tol),
