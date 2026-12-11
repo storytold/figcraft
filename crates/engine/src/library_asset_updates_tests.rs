@@ -316,6 +316,49 @@ fn accepting_a_collection_that_lost_a_mode_takes_layers_off_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// An existing variable that now aliases a new one, and a component that now binds a new one:
+/// each names the new variable it brings, and is accepted only together with it.
+#[test]
+fn existing_assets_that_bring_new_variables_are_accepted_only_with_them() {
+    let d = dir("brings");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#ff0000"}));
+    let b = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    let button = idv(&ex(&mut lib, "component.create", json!({"ids": [b]})));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    ex(&mut s, "library.extendCollection", json!({"library": lid, "collection": "Theme", "name": "Mine"}));
+    let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 100, "width": 40, "height": 40})));
+    ex(&mut s, "library.bindVariable", json!({"library": lid, "variable": "accent", "field": "fill", "ids": [r]}));
+    ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "brand", "type": "color", "value": "#00ff00"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "tint", "type": "color", "value": "#0000ff"}));
+    ex(&mut lib, "variable.set", json!({"variable": "accent", "value": {"alias": "brand"}}));
+    ex(&mut lib, "variable.bind", json!({"ids": [button], "field": "fill", "variable": "tint"}));
+    republish(&mut lib);
+    let vars = rows(&mut s, json!({}), "variables");
+    let asset = |name: &str| vars.iter().find(|r| r["name"] == name).unwrap()["asset"].clone();
+    let (accent, brand, tint) = (asset("accent"), asset("brand"), asset("tint"));
+    let accent_row = vars.iter().find(|r| r["name"] == "accent").unwrap();
+    assert_eq!(accent_row["requires"], json!([brand]), "the alias's new target");
+    let comp = rows(&mut s, json!({}), "components").remove(0);
+    assert_eq!(comp["requires"], json!([tint]), "the variable the component now binds");
+
+    for (alone, with) in [(&accent, &brand), (&comp["asset"], &tint)] {
+        let before = rows(&mut s, json!({}), "variables").len();
+        assert!(s.execute("library.acceptUpdates", &json!({"assets": [alone]})).is_err(), "{alone} not without {with}");
+        assert_eq!(rows(&mut s, json!({}), "variables").len(), before, "nothing was accepted");
+        ex(&mut s, "library.acceptUpdates", json!({"assets": [alone, with]}));
+    }
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0);
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The publisher replaces a collection's only mode with another one: accepting the collection
 /// alone leaves the kept variable its value (in the new mode), still offered.
 #[test]
@@ -349,9 +392,9 @@ fn accepting_a_collection_whose_only_mode_was_replaced_keeps_the_values() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A Card holds two Buttons, one at the Button's size and one the publisher made wider. A new
-/// version widens only the Button's main: accepting the Card alone keeps the first at this file's
-/// Button size (no size of its own) and the second at its own width.
+/// A Card holds two Buttons: one at the Button's size with no size of its own, one the publisher
+/// resized to 80. A new version widens the Button's main to 80 too: accepting the Card alone keeps
+/// the first at this file's Button size and the second at the size the publisher gave it.
 #[test]
 fn a_held_instance_takes_the_kept_mains_size_and_keeps_its_own() {
     let d = dir("held-size");
@@ -360,7 +403,7 @@ fn a_held_instance_takes_the_kept_mains_size_and_keeps_its_own() {
     let b = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
     let button = idv(&ex(&mut lib, "component.create", json!({"ids": [b]})));
     let c = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 100, "width": 200, "height": 60, "name": "Card"})));
-    ex(&mut lib, "instance.create", json!({"component": button, "x": 10, "y": 10, "parent": c}));
+    let plain = idv(&ex(&mut lib, "instance.create", json!({"component": button, "x": 10, "y": 10, "parent": c})));
     let wide = idv(&ex(&mut lib, "instance.create", json!({"component": button, "x": 10, "y": 35, "parent": c})));
     ex(&mut lib, "node.set", json!({"id": wide, "props": {"width": 80}}));
     let card = idv(&ex(&mut lib, "component.create", json!({"ids": [c]})));
@@ -369,8 +412,11 @@ fn a_held_instance_takes_the_kept_mains_size_and_keeps_its_own() {
     let mut s = Session::new();
     ex(&mut s, "library.add", json!({"path": path}));
     let card_inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Card", "x": 0, "y": 0})));
-    ex(&mut lib, "node.set", json!({"id": button, "props": {"width": 60}}));
+    ex(&mut lib, "node.set", json!({"id": button, "props": {"width": 80}}));
     ex(&mut lib, "node.set", json!({"id": card, "props": {"fill": "#0000ff"}}));
+    // The first only follows its main: published without a size of its own.
+    lib.doc_mut().unwrap().node_mut(plain).unwrap().overrides.remove("size");
+    assert!(lib.doc().unwrap().node(wide).unwrap().overrides.contains("size"));
     republish(&mut lib);
     let width = |s: &Session, id: NodeId| s.doc().unwrap().node(id).unwrap().width;
     let held = |s: &Session| s.doc().unwrap().node(card_inst).unwrap().children.clone();
@@ -383,7 +429,7 @@ fn a_held_instance_takes_the_kept_mains_size_and_keeps_its_own() {
     let button_asset = rows(&mut s, json!({}), "components")[0]["asset"].clone();
     ex(&mut s, "library.acceptUpdates", json!({"assets": [button_asset]}));
     let h = held(&s);
-    assert_eq!((width(&s, h[0]), width(&s, h[1])), (60.0, 80.0), "the Button's new size follows; the set one stays");
+    assert_eq!((width(&s, h[0]), width(&s, h[1])), (80.0, 80.0), "the Button's new size follows; the set one stays");
     healthy(&s);
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -1793,9 +1793,10 @@ name and sets them this way);
   With `assets` (each row's `asset` from `library.updates`) only those assets are pulled in;
   everything else, what they use included, keeps its version and stays offered (an accepted
   component shows the components it holds as this file has them, at their sizes here unless the
-  publisher sized them). A variable new to an extended collection lists in `requires` the new
-  variables it reads, which come in with it: it is refused unless they are named too (the Assets
-  panel shows them on its row, and its Accept takes them). A collection that lost a mode loses it
+  publisher sized them). Each row lists in `requires` the variables new to an extended collection
+  that accepting it brings in (that it reads, binds, or that the component copies it writes
+  bind): it is refused unless they are named too (the Assets panel shows them on its row, and its
+  Accept takes them). A collection that lost a mode loses it
   from all its variables (one left with no value keeps the one it showed, in the new default
   mode), and layers set to it go back to the default.
 - **Paste between files**: instances copied from another open file (`edit.copy` there, `edit.paste`

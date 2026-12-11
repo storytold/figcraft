@@ -1267,26 +1267,21 @@ pub fn import<'a>(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], u
 /// Instance `inst` (copied from `src`'s `theirs`) is about to be rebuilt from a main kept at an
 /// older version: on an axis where it had its library main's size, it takes the kept main's, so a
 /// size the publisher gave only the main isn't kept as the instance's own. A size the publisher
-/// gave the instance itself stays.
+/// gave the instance itself (its `size` override) stays, whatever its main's size.
 fn kept_main_size(doc: &mut Document, src: &Document, inst: NodeId, theirs: Option<NodeId>) {
     let main_of = |d: &Document, id: NodeId| match d.node(id).map(|n| &n.kind) {
         Some(NodeKind::Instance { component, .. }) => d.node(*component).map(|m| (m.width, m.height)),
         _ => None,
     };
-    let Some(t) = theirs.and_then(|t| src.node(t)) else { return };
+    let Some(t) = theirs.and_then(|t| src.node(t)).filter(|t| !t.overrides.contains("size")) else { return };
     let (Some(published), Some(kept)) = (main_of(src, t.id), main_of(doc, inst)) else { return };
     let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
-    let (w, h) = (same(t.width, published.0), same(t.height, published.1));
     if let Some(n) = doc.node_mut(inst) {
-        if w {
+        if same(t.width, published.0) {
             n.width = kept.0;
         }
-        if h {
+        if same(t.height, published.1) {
             n.height = kept.1;
-        }
-        // At its main's size on both axes it has no size of its own: it follows its main's.
-        if w && h {
-            n.overrides.remove("size");
         }
     }
 }
@@ -1353,14 +1348,38 @@ pub fn asset_id(r: &ImportedRecord) -> String {
     if r.local.is_empty() { format!("{}:{}", r.library, r.key) } else { r.local.clone() }
 }
 
-/// The asset ids of the other variables new to an extended collection (in `p`, `lib`'s pending
-/// updates) that new variable `r` reads: they come in with it, so they are accepted together.
-pub fn requires(lib: &PublishedLibrary, p: &Pending, r: &ImportedRecord) -> Vec<String> {
-    if !r.local.is_empty() {
+/// The asset ids of the variables new to an extended collection (in `p`, all of `lib`'s pending
+/// updates) that accepting `asset` alone brings in, as [`accept_pending`]'s imports reach them:
+/// what a variable reads, what an accepted style binds, and what the component copies an accepted
+/// component writes (with their styles) bind. They are accepted together or not at all.
+pub fn requires(doc: &Document, lib: &PublishedLibrary, p: &Pending, asset: &str) -> Vec<String> {
+    let new: Vec<&ImportedRecord> = p.variables.iter().filter(|x| x.local.is_empty() && x.library == lib.manifest.id).collect();
+    if new.is_empty() {
         return Vec::new();
     }
-    let reads = alias_closure(&lib.doc.variables, [r.key.clone()]);
-    p.variables.iter().filter(|x| x.local.is_empty() && x.library == r.library && x.key != r.key && reads.contains(&x.key)).map(asset_id).collect()
+    let src = lib.doc.as_ref();
+    let lid = &lib.manifest.id;
+    // A copy this file has is written only when it is the one accepted.
+    let copied_style = |key: &str| record_of(&doc.libraries.styles, lid, key, |l| doc.styles.iter().any(|s| s.id == l)).is_some();
+    let style_binds = |keys: &mut dyn Iterator<Item = &String>| -> Vec<VariableId> {
+        keys.filter_map(|k| src.styles.iter().find(|s| s.id == *k)).flat_map(|s| s.bound.values().cloned()).collect()
+    };
+    let seeds: Vec<VariableId> = if let Some(r) = p.components.iter().find(|r| r.root.0.to_string() == asset) {
+        let copied = |u: NodeId| doc.libraries.components.iter().any(|x| x.library == *lid && x.key == u && doc.contains(x.root));
+        let written: Vec<NodeId> = closure(src, &[r.key]).into_iter().filter(|u| *u == r.key || !copied(*u)).collect();
+        let styles = linked_styles(src, &written);
+        let mut seeds: Vec<VariableId> = used_variables(src, &written).0.into_iter().collect();
+        seeds.extend(style_binds(&mut styles.iter().filter(|k| !copied_style(k))));
+        seeds
+    } else if let Some(r) = p.styles.iter().find(|r| asset_id(r) == asset) {
+        style_binds(&mut std::iter::once(&r.key))
+    } else if let Some(r) = p.variables.iter().find(|r| asset_id(r) == asset) {
+        vec![r.key.clone()]
+    } else {
+        Vec::new()
+    };
+    let reads = alias_closure(&src.variables, seeds);
+    new.into_iter().filter(|x| asset_id(x) != asset && reads.contains(&x.key)).map(asset_id).collect()
 }
 
 /// The asset ids (as [`Pending::ids`]) of the library copies layers of `page` use: the components

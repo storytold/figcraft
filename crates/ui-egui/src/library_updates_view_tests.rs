@@ -139,6 +139,39 @@ fn gradient_and_grid_alignment_updates_show_their_values() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Two effects swapped, nothing else changed, and a gradient stop moved by a fraction of a
+/// percent: both show what changed.
+#[test]
+fn effect_order_and_fractional_stop_updates_show() {
+    let (d, path) = library_path("order");
+    let mut lib = Session::new();
+    let blur = json!({"type": "layerBlur", "radius": 4});
+    let noise = json!({"type": "noise"});
+    ex(&mut lib, "style.create", json!({"type": "effect", "name": "Grain", "value": [blur, noise]}));
+    let gradient = |at: f64| {
+        json!([{"type": "gradient", "kind": "linear", "from": [0, 0.5], "to": [1, 0.5], "width": [0, 0],
+            "stops": [{"position": 0, "color": "#ff0000"}, {"position": at, "color": "#0000ff"}]}])
+    };
+    ex(&mut lib, "style.create", json!({"type": "paint", "name": "Sunset", "value": gradient(0.5)}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].clone();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let f = ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200}))["id"].clone();
+    ex(&mut s, "select.set", json!({"ids": [f]}));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Grain"}));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Sunset"}));
+    ex(&mut lib, "style.update", json!({"style": "Grain", "value": [noise, blur]}));
+    ex(&mut lib, "style.update", json!({"style": "Sunset", "value": gradient(0.50125)}));
+    republish(&mut lib);
+
+    let mut u = review(s);
+    let s = shapes(&mut u);
+    assert!(has_text(&s, "Order") && has_text(&s, "Layer blur, Noise") && has_text(&s, "Noise, Layer blur"), "the order, here and in the library");
+    assert!(has_text(&s, "Gradient: FF0000 0%, 0000FF 50%") && has_text(&s, "Gradient: FF0000 0%, 0000FF 50.125%"), "the stop, to its fraction");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A new variable that reads another new one says on its row that it brings it.
 #[test]
 fn a_new_alias_row_names_the_new_variable_it_brings() {

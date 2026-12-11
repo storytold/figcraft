@@ -1046,8 +1046,21 @@ pub(crate) fn style_shown(kind: &StyleKind) -> (Option<figcraft_color::Color>, S
 /// style compare line by line, so each line names its effect or grid too ("Drop shadow · Blur").
 pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraft_color::Color>, String))> {
     type Props = Vec<(String, (Option<figcraft_color::Color>, String))>;
+    // Two decimals where they say it all, else up to six: values that differ read differently.
+    fn exact(v: f64) -> String {
+        let short = trim_num(v);
+        if short.parse::<f64>().is_ok_and(|s| (s - v).abs() <= 1e-9 * v.abs().max(1.0)) {
+            return short;
+        }
+        format!("{v:.6}").trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+    // A stop's position as a percentage, with the fewest decimals that still give it back exactly.
+    fn percent(p: f32) -> String {
+        let at = |d: usize| format!("{:.*}", d, f64::from(p) * 100.0);
+        (0..=6).map(at).find(|t| t.parse::<f64>().is_ok_and(|v| (v / 100.0) as f32 == p)).unwrap_or_else(|| at(6))
+    }
     fn num(out: &mut Props, label: String, v: f64) {
-        out.push((label, (None, trim_num(v))));
+        out.push((label, (None, exact(v))));
     }
     fn colour(out: &mut Props, label: String, c: figcraft_color::Color) {
         out.push((label, (Some(c), widgets::paint_name(&Paint::solid(c)))));
@@ -1088,11 +1101,8 @@ pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraf
                 // A gradient by its stops ("Gradient: 1E88E5 0%, 000000 100%"), its first one's swatch.
                 let shown = match &p.kind {
                     PaintKind::Gradient(g) => {
-                        let stops: Vec<String> = g
-                            .stops
-                            .iter()
-                            .map(|s| format!("{} {}%", widgets::paint_name(&Paint::solid(s.color)), (s.position * 100.0).round()))
-                            .collect();
+                        let stops: Vec<String> =
+                            g.stops.iter().map(|s| format!("{} {}%", widgets::paint_name(&Paint::solid(s.color)), percent(s.position))).collect();
                         (g.stops.first().map(|s| s.color), format!("{}: {}", tr("Gradient"), stops.join(", ")))
                     }
                     _ => (p.solid_color(), widgets::paint_name(p)),
@@ -1113,6 +1123,9 @@ pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraf
             rest(&mut out, "", paragraph, &["paragraph_spacing", "paragraph_indent"]);
         }
         StyleKind::Effect { effects } => {
+            // They draw in list order: a reordering changes the look though each one is the same.
+            let order: Vec<&str> = effects.iter().map(|fx| tr(fx.label())).collect();
+            out.push((tr("Order").to_string(), (None, order.join(", "))));
             for (fx, name) in effects.iter().zip(names(effects.iter().map(|fx| fx.label()).collect())) {
                 out.push((name.clone(), (None, tr(if fx.visible { "Visible" } else { "Hidden" }).to_string())));
                 let shown: &[&str] = match &fx.kind {
@@ -1126,7 +1139,7 @@ pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraf
                 match &fx.kind {
                     EffectKind::DropShadow(s) | EffectKind::InnerShadow(s) => {
                         colour(&mut out, of(&name, "Color"), s.color);
-                        out.push((of(&name, "Offset"), (None, format!("{}, {}", trim_num(s.offset.0), trim_num(s.offset.1)))));
+                        out.push((of(&name, "Offset"), (None, format!("{}, {}", exact(s.offset.0), exact(s.offset.1)))));
                         num(&mut out, of(&name, "Blur"), s.radius);
                         num(&mut out, of(&name, "Spread"), s.spread);
                     }

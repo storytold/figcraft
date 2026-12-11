@@ -186,15 +186,21 @@ struct UpdateRow {
     preview: Preview,
     /// Layers of the current page use it.
     on_page: bool,
-    /// The updates that come in with it, so its Accept takes them too (a new variable's new
-    /// variables it reads), by asset id.
+    /// The updates that come in with it, so its Accept takes them too (new variables it reads or
+    /// binds), by asset id, and their names.
     with: Vec<String>,
+    also: String,
 }
 
 impl UpdateRow {
     /// What its Accept takes: it, and what comes in with it.
     fn assets(&self) -> impl Iterator<Item = String> + '_ {
         std::iter::once(self.asset.clone()).chain(self.with.iter().cloned())
+    }
+
+    /// The line naming what comes in with it, when something does.
+    fn also_line(&self) -> Option<Line> {
+        (!self.with.is_empty()).then(|| Line { label: tr("Also accepts").to_string(), old: None, new: Some((None, self.also.clone())) })
     }
 }
 
@@ -355,6 +361,7 @@ fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, 
         versions,
         preview,
         with: Vec::new(),
+        also: String::new(),
     };
     let modes = |d: &Document, id: &str| {
         d.variables.collection_by_id(id).map(|c| (None, c.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")))
@@ -377,17 +384,14 @@ fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, 
     }));
     out.extend(p.variables.iter().filter_map(|r| {
         let v = m.variable(&r.key)?;
-        let mut lines = variable_lines(doc, &r.local, &lib.doc, &r.key);
-        // A new variable reading other new ones brings them in: its row says so before Accept.
-        let with = library::requires(lib, p, r);
-        if !with.is_empty() {
-            let name =
-                |id: &String| p.variables.iter().find(|x| library::asset_id(x) == *id).and_then(|x| m.variable(&x.key)).map(|x| x.name.clone());
-            let names: Vec<String> = with.iter().filter_map(name).collect();
-            lines.push(Line { label: tr("Also accepts").to_string(), old: None, new: Some((None, names.join(", "))) });
-        }
-        Some(UpdateRow { with, ..row(library::asset_id(r), v.name.clone(), (r.version, v.version), Preview::Lines(lines)) })
+        Some(row(library::asset_id(r), v.name.clone(), (r.version, v.version), Preview::Lines(variable_lines(doc, &r.local, &lib.doc, &r.key))))
     }));
+    // New variables an asset brings in are named on its row before Accept, which takes them too.
+    let name = |id: &String| p.variables.iter().find(|x| library::asset_id(x) == *id).and_then(|x| m.variable(&x.key)).map(|x| x.name.clone());
+    for row in &mut out {
+        row.with = library::requires(doc, lib, p, &row.asset);
+        row.also = row.with.iter().filter_map(name).collect::<Vec<_>>().join(", ");
+    }
     out
 }
 
@@ -640,7 +644,8 @@ fn update_list(
             title(ui, w, name);
         }
         let cell_h = row.preview.height();
-        let (all, _) = ui.allocate_exact_size(vec2(w, 28.0 + cell_h + 26.0), Sense::hover());
+        let also = row.also_line();
+        let (all, _) = ui.allocate_exact_size(vec2(w, 28.0 + cell_h + 26.0 + also.as_ref().map_or(0.0, line_height)), Sense::hover());
         // As with the tiles, only rows in (or a row from) the view are drawn and ask for thumbnails.
         if !ui.is_rect_visible(all.expand2(vec2(0.0, all.height()))) {
             continue;
@@ -664,6 +669,31 @@ fn update_list(
         let side = |k: usize, r: Rect| {
             flip_rect(rtl, cells, Rect::from_min_size(pos2(cells.min.x + PAD + k as f32 * (cell_w + TILE_GAP), r.min.y), vec2(cell_w, r.height())))
         };
+        // Lines from `y` down, each its label over its two cells; `salt` keeps their ids apart.
+        let paint_lines = |ui: &mut Ui, lines: &[Line], mut y: f32, salt: usize| {
+            for (i, l) in lines.iter().enumerate() {
+                if !l.label.is_empty() {
+                    let at = pos2(flip_x(rtl, cells, cells.min.x + PAD), y + 7.0);
+                    crate::bidi::paint_name_from(ui.painter(), at, rtl, &l.label, regular(10.0), t.text_secondary, w - PAD * 2.0);
+                    y += 14.0;
+                }
+                let line = Rect::from_min_size(pos2(cells.min.x, y), vec2(w, 28.0));
+                for (k, shown) in [&l.old, &l.new].into_iter().enumerate() {
+                    let r = side(k, line);
+                    match shown {
+                        Some((swatch, text)) => {
+                            crate::variables_panel::read_only_cell(ui, r, *swatch, text.clone(), false);
+                            // A long value is cut off in the cell: all of it on hover.
+                            ui.interact(r, Id::unique(("asset_update_cell", &row.asset, salt + i, k)), Sense::hover()).tip(text);
+                        }
+                        None => {
+                            ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
+                        }
+                    }
+                }
+                y += 32.0;
+            }
+        };
         match &row.preview {
             Preview::Component(here, there) => {
                 let keys = [(Source::Local, *here), (Source::Library(row.library.clone()), *there)];
@@ -674,31 +704,11 @@ fn update_list(
                     wanted.push(key);
                 }
             }
-            Preview::Lines(lines) => {
-                let mut y = cells.min.y;
-                for (i, l) in lines.iter().enumerate() {
-                    if !l.label.is_empty() {
-                        let at = pos2(flip_x(rtl, cells, cells.min.x + PAD), y + 7.0);
-                        crate::bidi::paint_name_from(ui.painter(), at, rtl, &l.label, regular(10.0), t.text_secondary, w - PAD * 2.0);
-                        y += 14.0;
-                    }
-                    let line = Rect::from_min_size(pos2(cells.min.x, y), vec2(w, 28.0));
-                    for (k, shown) in [&l.old, &l.new].into_iter().enumerate() {
-                        let r = side(k, line);
-                        match shown {
-                            Some((swatch, text)) => {
-                                crate::variables_panel::read_only_cell(ui, r, *swatch, text.clone(), false);
-                                // A long value is cut off in the cell: all of it on hover.
-                                ui.interact(r, Id::unique(("asset_update_cell", &row.asset, i, k)), Sense::hover()).tip(text);
-                            }
-                            None => {
-                                ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
-                            }
-                        }
-                    }
-                    y += 32.0;
-                }
-            }
+            Preview::Lines(lines) => paint_lines(ui, lines, cells.min.y, 0),
+        }
+        // Below the captions: what comes in with it.
+        if let Some(also) = also {
+            paint_lines(ui, &[also], cells.max.y + 26.0, usize::MAX / 2);
         }
         let old = (row.versions.0 > 0).then(|| trf("This file · v{v}", &[("v", &row.versions.0)]));
         let captions = [old.unwrap_or_else(|| tr("Not in this file yet").to_string()), trf("Library · v{v}", &[("v", &row.versions.1)])];
