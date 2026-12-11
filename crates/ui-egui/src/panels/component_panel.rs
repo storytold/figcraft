@@ -164,14 +164,14 @@ fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, nam
     row(ui, 32.0, |ui| {
         prop_label(ui, name, Icon::Slot);
         let w = ui.available_width().max(60.0);
-        slot_fill(app, ui, doc, slot, preferred, fill_choices(&comps, preferred, only_preferred), w);
+        slot_fill(app, ui, doc, slot, preferred, fill_choices(&comps, only_preferred), w);
     });
 }
 
 /// The components a slot's fill menu lists after its preferred ones: none when it takes only
-/// preferred components (and has some), else every local component `comps`.
-fn fill_choices<'a>(comps: &'a [(NodeId, String)], preferred: &[NodeId], only_preferred: bool) -> &'a [(NodeId, String)] {
-    if only_preferred && !preferred.is_empty() { &[] } else { comps }
+/// preferred components, else every local component `comps`.
+fn fill_choices(comps: &[(NodeId, String)], only_preferred: bool) -> &[(NodeId, String)] {
+    if only_preferred { &[] } else { comps }
 }
 
 /// The fill menu of slot `slot` inside an instance: its preferred components first, then every
@@ -530,22 +530,26 @@ fn slot_settings_ui(ui: &mut Ui, owner: NodeId, name: &str, preferred: &[NodeId]
     let t = Tokens::get(ui.ctx());
     let mut out = None;
     ui.add_space(4.0);
-    widgets::label(ui, tr("Layers (minimum and maximum)"), t.text_secondary);
-    ui.horizontal(|ui| {
-        let half = (w - ui.spacing().item_spacing.x) / 2.0;
-        for (key, value, empty) in [("minItems", s.min_items, tr("No minimum")), ("maxItems", s.max_items, tr("No maximum"))] {
-            let id = Id::unique(("prop_edit_slot_limit", owner, name, key));
-            if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) = widgets::number_field_or(ui, id, value.map(f64::from), empty, half, 1.0) {
-                out = Some(json!({key: v.round().clamp(0.0, 10_000.0) as u64}));
-            }
-        }
-    });
+    // Each limit keeps its label beside it, and the field is named after it for screen readers.
+    for (key, label, value) in [("minItems", tr("Minimum layers"), s.min_items), ("maxItems", tr("Maximum layers"), s.max_items)] {
+        ui.allocate_ui_with_layout(vec2(w, widgets::FIELD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            widgets::label(ui, label, t.text_secondary);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let id = Id::unique(("prop_edit_slot_limit", owner, name, key));
+                let empty = widgets::Empty::Text(tr("None"));
+                let edit = widgets::number_field_bindable(ui, id, widgets::Lead::Named(label), value.map(f64::from), "", 80.0, 1.0, None, empty).0;
+                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) = edit.and_then(widgets::Edit::settled) {
+                    out = Some(json!({key: v.round().clamp(0.0, 10_000.0) as u64}));
+                }
+            });
+        });
+    }
     ui.add_space(4.0);
     let only = widgets::checkbox(ui, s.preferred_only, tr("Only preferred components"));
     let only = only.then(|| json!({"preferredOnly": !s.preferred_only}));
     if preferred.is_empty() && s.preferred_only {
-        // Without preferred components the slot takes anything: say so.
-        widgets::label(ui, tr("No preferred components yet"), t.text_secondary);
+        // With none picked the slot takes nothing: say so.
+        widgets::label(ui, tr("Nothing can go in until one is picked"), t.text_secondary);
     }
     let empty = widgets::checkbox(ui, s.show_empty, tr("Outline empty slots in instances")).then(|| json!({"showEmpty": !s.show_empty}));
     let fill = widgets::checkbox(ui, s.fill_items, tr("Layers put in fill the slot")).then(|| json!({"fillItems": !s.fill_items}));
@@ -656,7 +660,9 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
                 if let PropDef::Slot { preferred, .. } | PropDef::InstanceSwap { preferred, .. } = def {
                     ui.add_space(4.0);
                     widgets::label(ui, tr("Preferred components"), t.text_secondary);
-                    let tip = if matches!(def, PropDef::Slot { .. }) {
+                    let tip = if matches!(def, PropDef::Slot { settings, .. } if settings.preferred_only) {
+                        tr("Only these components can go into the slot")
+                    } else if matches!(def, PropDef::Slot { .. }) {
                         tr("Offered first when filling the slot (any content is allowed)")
                     } else {
                         tr("Offered first when swapping the instance (any component is allowed)")
@@ -1202,7 +1208,7 @@ fn instance_props(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId],
                 PropDef::Variant { .. } => {}
                 PropDef::Slot { preferred, settings } => {
                     if let Some((slot, _)) = slots.iter().find(|(_, name)| *name == k) {
-                        slot_fill(app, ui, doc, *slot, &preferred, fill_choices(comps, &preferred, settings.preferred_only), w);
+                        slot_fill(app, ui, doc, *slot, &preferred, fill_choices(comps, settings.preferred_only), w);
                     }
                 }
             }

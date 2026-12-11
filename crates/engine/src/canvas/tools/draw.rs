@@ -135,6 +135,21 @@ impl Session {
         Ok(())
     }
 
+    /// Commit what was drawn, unless it went into an instance's slot (or is a frame drawn around
+    /// some of its layers) whose settings refuse it, like a drop: then it is undone and the reason
+    /// returned.
+    fn commit_drawn(&mut self) -> Result<Option<String>> {
+        let drawn = self.selection();
+        let enclosed: Vec<NodeId> = drawn.iter().filter_map(|d| self.doc().ok()?.node(*d)).flat_map(|n| n.children.clone()).collect();
+        let refusal = self.slot_refused(&[drawn, enclosed].concat());
+        if refusal.is_some() {
+            self.cancel_interaction()?;
+        } else {
+            self.commit_interaction()?;
+        }
+        Ok(refusal)
+    }
+
     /// A mind map node's drag shows the node where it is let go, which may be past the last move:
     /// whether it leaves its map is read from there.
     fn mind_drag_to_release(&mut self, ev: &PointerEvent) -> Result<()> {
@@ -272,7 +287,7 @@ impl Session {
                     take_enclosed(ds.doc_mut(), drawn)?;
                     crate::normalize(ds.doc_mut(), &before);
                 }
-                self.commit_interaction()?;
+                refusal = self.commit_drawn()?;
                 // A placement by the pointer takes the placement crosshair with it, as Enter does.
                 self.tool.place_at = None;
                 if !self.prefs.keep_tool {

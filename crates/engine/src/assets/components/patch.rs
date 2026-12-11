@@ -1,7 +1,7 @@
 use super::diff::{
     binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups, variable_groups,
 };
-use super::guard::{follows_main, own_slot_content, relink_copy};
+use super::guard::{own_slot_content, put_in, relink_copy};
 use super::instances::{copy_group, drawn_scale, field_group, sync_instance_from};
 use super::sync::insert_linked;
 use super::{
@@ -112,7 +112,7 @@ fn adopt_slot_content(doc: &mut Document, before: &Document, changed: &[NodeId])
         {
             own_slot_content(doc, slot);
         }
-        if slot_scope(doc, id) == Some(id) && !follows_main(before, doc, id) {
+        if slot_scope(doc, id) == Some(id) {
             fill_slot_items(doc, before, id);
         }
     }
@@ -132,7 +132,8 @@ fn fill_slot_items(doc: &mut Document, before: &Document, slot: NodeId) {
     let Some(n) = doc.node(slot) else { return };
     let Some(mode) = n.layout.as_ref().map(|l| l.mode) else { return };
     let was = before.node(slot).map(|b| b.children.clone()).unwrap_or_default();
-    let added: Vec<NodeId> = n.children.iter().copied().filter(|c| !was.contains(c)).collect();
+    // New layers only: one swapped in place keeps its resizing.
+    let added = put_in(before, doc, slot).unwrap_or_default().into_iter().filter(|c| !was.contains(c));
     for c in added {
         let Some(l) = doc.node_mut(c).map(|x| &mut x.child_layout).filter(|l| !l.absolute) else { continue };
         match mode {

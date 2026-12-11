@@ -84,12 +84,41 @@ fn a_slot_for_preferred_components_refuses_others_and_says_why() {
     assert!(err.contains("\"Content\"") && err.contains("preferred"), "{err}");
     assert_eq!(node(&s, rect).parent, Some(s.page().unwrap()));
     assert_eq!(node(&s, rect).transform.as_coeffs()[4], 1000.0, "back where it was");
+    // Swapping the chip already in it for another component: by command, or an Alt-drop.
+    refused(&mut s, "instance.swap", json!({"ids": [ichip], "component": badge}));
+    let at = s.doc().unwrap().world_bounds(ichip).unwrap().center();
+    refused(&mut s, "instance.swapAt", json!({"component": badge, "x": at.x, "y": at.y}));
+    // Drawing a shape inside it: undone, saying why.
+    let held = kids(&s, islot);
+    s.set_tool(ToolId::Rectangle);
+    s.pointer(&PointerEvent::at(PointerKind::Down, 600.0, 120.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 630.0, 140.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 660.0, 160.0, 1.0)).unwrap();
+    let err = s.pointer(&PointerEvent::at(PointerKind::Up, 660.0, 160.0, 1.0)).unwrap_err().to_string();
+    assert!(err.contains("\"Content\"") && err.contains("preferred"), "{err}");
+    assert_eq!(kids(&s, islot), held);
     // The main's own slot is the designer's: it takes anything.
     ex(&mut s, "node.reparent", json!({"ids": [rect], "parent": content}));
     healthy(&s);
+    // Moving a layer of the main's slot into the instance's own copy of it is putting it in.
+    refused(&mut s, "node.reparent", json!({"ids": [rect], "parent": islot}));
     // Without the setting, anything goes in.
     set(&mut s, c, json!({"preferredOnly": false}));
     ex(&mut s, "instance.slotInsert", json!({"id": islot, "component": badge}));
+}
+
+#[test]
+fn a_slot_for_preferred_components_with_none_picked_takes_nothing() {
+    let mut s = Session::new();
+    let (c, _, content, _) = slot_card(&mut s);
+    let (chip, _) = chip(&mut s);
+    set(&mut s, c, json!({"preferredOnly": true}));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let islot = copy_of(&s, i, content);
+    let err = s.execute("instance.slotInsert", &json!({"id": islot, "component": chip})).unwrap_err().to_string();
+    assert!(err.contains("\"Content\"") && err.contains("none are picked"), "{err}");
+    set(&mut s, c, json!({"preferred": [chip]}));
+    ex(&mut s, "instance.slotInsert", json!({"id": islot, "component": chip}));
 }
 
 #[test]

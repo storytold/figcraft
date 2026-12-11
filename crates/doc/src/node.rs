@@ -80,7 +80,7 @@ pub struct SlotSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_items: Option<u32>,
     /// Only instances of the preferred components (or of variants of preferred sets) may be put in
-    /// (while there are preferred components).
+    /// (with none picked, nothing may).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preferred_only: bool,
     /// Instances outline the slot while it is empty, not only when selected.

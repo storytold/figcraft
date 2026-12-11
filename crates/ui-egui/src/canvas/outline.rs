@@ -118,10 +118,16 @@ fn slots_shown(doc: &Document, sel: &[NodeId], drop: Option<NodeId>, page: Optio
     {
         slots.push((d, name));
     }
-    // Only an instance's copy of a slot has a source; cheap tests first, the walk is per edit.
-    for d in page.map(|p| doc.subtree(p)).unwrap_or_default() {
-        let Some(n) = doc.node(d) else { continue };
-        if !matches!(n.kind, NodeKind::Frame) || !n.visible || !n.children.is_empty() || n.source.is_none() || slots.iter().any(|(s, _)| *s == d) {
+    // What shows on the page: hidden layers and the contents of sections that hide them are passed
+    // over with everything in them. Only an instance's copy of a slot has a source; cheap tests
+    // first, the walk is per edit.
+    let mut stack: Vec<NodeId> = page.and_then(|p| doc.node(p)).map(|p| p.children.clone()).unwrap_or_default();
+    while let Some(d) = stack.pop() {
+        let Some(n) = doc.node(d).filter(|n| n.visible) else { continue };
+        if !n.hides_contents() {
+            stack.extend(n.children.iter().copied());
+        }
+        if !matches!(n.kind, NodeKind::Frame) || !n.children.is_empty() || n.source.is_none() || slots.iter().any(|(s, _)| *s == d) {
             continue;
         }
         if let Some((name, ..)) = slot_def(doc, d).filter(|(_, _, s)| s.show_empty)
@@ -279,6 +285,11 @@ mod slot_outline_tests {
         s.execute("component.editProperty", &json!({"id": c, "name": "Content", "showEmpty": true})).unwrap();
         let (islot, on) = shown(&s);
         assert_eq!(on, vec![islot], "the instance's empty slot, not the main's");
+        // Hiding the instance hides its slot's outline, though the slot itself stays visible.
+        s.execute("node.set", &json!({"id": i, "props": {"visible": false}})).unwrap();
+        assert!(s.doc().unwrap().node(islot).unwrap().visible);
+        assert!(shown(&s).1.is_empty(), "nothing shows for a hidden instance");
+        s.execute("node.set", &json!({"id": i, "props": {"visible": true}})).unwrap();
         s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": islot})).unwrap();
         assert!(shown(&s).1.is_empty(), "a slot holding a layer isn't empty");
     }
