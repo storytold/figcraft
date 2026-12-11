@@ -34,3 +34,4 @@ jobs:
       # #369 and #364).
       platforms: '["windows-x86_64","linux-x86_64","macos-aarch64"]'
       linux-package-formats: '["deb","rpm","appimage","flatpak","oci","arch"]'
+      web-packages: true
