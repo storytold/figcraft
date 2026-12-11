@@ -846,7 +846,9 @@ again from each call back.
   panel/session and renames only the suggested layers in that scope still carrying that name,
   in one undo step. At most 200 findings are logged and returned in detail (the rest are
   counted as omitted, in the log and the result); Fix can still rename omitted ones — narrow
-  the scope and Check again to see the rest.
+  the scope and Check again to see the rest. A single finding whose own details exceed the
+  256 KiB byte budget stays omitted even then — narrowing the scope cannot display it, only
+  the counts still show it.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and
