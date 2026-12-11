@@ -127,8 +127,7 @@ pub fn slot_refusal(before: &Document, after: &Document, id: NodeId) -> Option<S
     let layers = |k: usize| if k == 1 { "1 layer".to_string() } else { format!("{k} layers") };
     match (settings.min_items.map(|m| m as usize), settings.max_items.map(|m| m as usize)) {
         (_, Some(max)) if count > max && count > was && !added.is_empty() => Some(format!("the slot \"{name}\" holds at most {}", layers(max))),
-        // Only a slot still showing the main's default content loses layers as the main does.
-        (Some(min), _) if count < min && count < was && (slot_edited(before, id) || !main_slot_changed(before, after, id)) => {
+        (Some(min), _) if count < min && count < was && taken_out(before, after, id) => {
             Some(format!("the slot \"{name}\" needs at least {}", layers(min)))
         }
         _ => None,
@@ -168,6 +167,22 @@ pub(super) fn put_in(before: &Document, after: &Document, id: NodeId) -> Option<
             })
             .collect(),
     )
+}
+
+/// Whether an edit took layers out of instance slot `id` itself, rather than the slot, still
+/// showing its main's default content, dropping its copies of layers its main's slot lost. A layer
+/// moved elsewhere (into the main's slot too) was taken out, as was a copy deleted while what it
+/// mirrors stays in the main's slot with no other copy of it in the slot.
+fn taken_out(before: &Document, after: &Document, id: NodeId) -> bool {
+    let (Some(n), Some(b)) = (after.node(id), before.node(id)) else { return false };
+    if slot_edited(before, id) {
+        return true;
+    }
+    let main = n.source.and_then(|s| after.node(s)).map(|m| m.children.as_slice()).unwrap_or_default();
+    let source = |d: &Document, c: NodeId| d.node(c).and_then(|x| x.source);
+    b.children.iter().filter(|c| !n.children.contains(c)).any(|&c| {
+        after.contains(c) || source(before, c).is_none_or(|s| main.contains(&s) && !n.children.iter().any(|&k| source(after, k) == Some(s)))
+    })
 }
 
 /// Whether the main slot instance slot `id` mirrors gained, lost or reordered layers in an edit.

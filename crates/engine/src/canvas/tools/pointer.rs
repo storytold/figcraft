@@ -110,11 +110,12 @@ impl Session {
     pub fn set_tool(&mut self, t: ToolId) {
         // A held stroke's shape (#2641) goes with the stroke it belonged to.
         self.tool.ink_hold = Default::default();
+        // A path refused where it was drawn (an instance's slot) says why.
         if self.tool.tool == ToolId::Pen
             && t != ToolId::Pen
             && let Err(e) = self.pen_finish()
         {
-            log::warn!("finishing the pen path on tool switch: {e}");
+            self.message = Some(e.to_string());
         }
         if !matches!(t, ToolId::Move | ToolId::Scale | ToolId::Hand) && self.ds().is_ok_and(|d| d.vector_edit.is_some()) {
             let _ = crate::vectoredit::end(self);

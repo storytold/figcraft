@@ -164,6 +164,13 @@ fn a_slot_at_its_maximum_refuses_more_and_at_its_minimum_keeps_its_layers() {
     let err = s.execute("node.reparent", &json!({"ids": [only], "parent": content})).unwrap_err().to_string();
     assert!(err.contains("at least 1 layer"), "{err}");
     assert_eq!(kids(&s, islot), vec![only]);
+    // Nor can an instance still showing the main's default content give its last layer away.
+    let k = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 600})));
+    let kslot = copy_of(&s, k, content);
+    let err = s.execute("node.reparent", &json!({"ids": kids(&s, kslot), "parent": content})).unwrap_err().to_string();
+    assert!(err.contains("at least 1 layer"), "{err}");
+    assert_eq!(kids(&s, kslot).len(), 1);
+    ex(&mut s, "edit.delete", json!({"ids": [k]}));
     // The main's default content isn't limited, and an instance still showing it follows.
     let j = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 300})));
     let jslot = copy_of(&s, j, content);
@@ -172,6 +179,77 @@ fn a_slot_at_its_maximum_refuses_more_and_at_its_minimum_keeps_its_layers() {
     }
     assert_eq!(kids(&s, content).len(), 3);
     assert_eq!(kids(&s, jslot).len(), 3, "the instance follows its main past the maximum");
+    healthy(&s);
+}
+
+/// A point inside instance slot `slot`, right of its default content.
+fn in_slot(s: &Session, slot: NodeId) -> (f64, f64) {
+    let b = s.doc().unwrap().world_bounds(slot).unwrap();
+    (b.x1 - 30.0, b.center().y)
+}
+
+#[test]
+fn pen_and_text_layers_drawn_in_a_slot_become_its_content_and_fill_it() {
+    let mut s = Session::new();
+    let (c, _, content, ph) = slot_card(&mut s);
+    ex(&mut s, "layout.add", json!({"ids": [content], "direction": "vertical"}));
+    set(&mut s, c, json!({"fillItems": true}));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let islot = copy_of(&s, i, content);
+    let held = kids(&s, islot);
+    let (x, y) = in_slot(&s, islot);
+    s.set_tool(ToolId::Pen);
+    for (x, y) in [(x - 10.0, y - 5.0), (x + 10.0, y + 5.0)] {
+        s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    }
+    s.pen_finish().unwrap();
+    let (x, y) = in_slot(&s, islot);
+    s.set_tool(ToolId::Text);
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    crate::textedit::insert(&mut s, "Hi").unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    let put: Vec<NodeId> = kids(&s, islot).into_iter().filter(|k| !held.contains(k)).collect();
+    assert_eq!(put.len(), 2, "the path and the text went into the slot");
+    for id in &put {
+        assert_eq!(node(&s, *id).child_layout.sizing_h, Sizing::Fill, "{:?}", node(&s, *id).kind);
+    }
+    // They are the instance's own: a change of the main's slot leaves them there.
+    ex(&mut s, "edit.duplicate", json!({"ids": [ph]}));
+    assert!(put.iter().all(|p| kids(&s, islot).contains(p)), "{:?}", kids(&s, islot));
+    healthy(&s);
+}
+
+#[test]
+fn emptying_the_last_text_a_slot_needs_keeps_it_and_says_why() {
+    let mut s = Session::new();
+    let (c, _, content, _) = slot_card(&mut s);
+    set(&mut s, c, json!({"minItems": 1}));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let islot = copy_of(&s, i, content);
+    let (x, y) = in_slot(&s, islot);
+    s.set_tool(ToolId::Text);
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    crate::textedit::insert(&mut s, "Hi").unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    let held = kids(&s, islot);
+    ex(&mut s, "edit.delete", json!({"ids": [held[0]]}));
+    let text = kids(&s, islot)[0];
+    assert!(matches!(node(&s, text).kind, NodeKind::Text(_)));
+    crate::textedit::begin(&mut s, text, None, false).unwrap();
+    crate::textedit::key(&mut s, "Backspace", false, false, false).unwrap();
+    s.message = None;
+    crate::textedit::end(&mut s).unwrap();
+    assert_eq!(kids(&s, islot), vec![text], "the emptied text stays");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("at least 1 layer")), "{:?}", s.message);
+    // A new text box left empty in the slot just goes.
+    s.set_tool(ToolId::Text);
+    s.pointer(&PointerEvent::at(PointerKind::Down, x - 100.0, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, x - 100.0, y, 1.0)).unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    assert_eq!(kids(&s, islot), vec![text]);
     healthy(&s);
 }
 

@@ -268,13 +268,15 @@ impl Session {
 
     pub(super) fn text_down(&mut self, ev: &PointerEvent) -> Result<()> {
         let ds = self.ds()?;
-        let (doc, page) = (ds.doc.clone(), ds.page);
         if let Some(te) = ds.text_edit.clone() {
-            if doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
+            if ds.doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
                 return self.text_click(te.id, ev, ev.shift);
             }
             textedit::end(self)?;
         }
+        // Read after the edit before ended: it may have taken an empty text box away.
+        let ds = self.ds()?;
+        let (doc, page) = (ds.doc.clone(), ds.page);
         // Clicking existing text edits it.
         if let Some(leaf) = self.hit(&doc, page, ev.p(), ev.tol() * 2.0)
             && doc.node(leaf).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
@@ -287,6 +289,12 @@ impl Session {
         // New text at the click (Figma puts the baseline-ish top-left there).
         let parent = frame_at(&doc, page, ev.p(), &[]).unwrap_or(page);
         let defaults = self.default_props.text.clone();
+        // Text put into an instance's slot is part of the step, as the slot takes it as its own
+        // content: an empty one left behind then puts the slot back as it was.
+        let in_slot = crate::components::slot_scope(&doc, parent).is_some_and(|s| crate::components::owning_instance(&doc, s).is_some());
+        if in_slot {
+            self.begin_interaction(ToolId::Text.label())?;
+        }
         let ds = self.ds_mut()?;
         let d = ds.doc_mut();
         let id = d.alloc_id();
@@ -299,11 +307,17 @@ impl Session {
             n.fills = fills;
         }
         d.insert(n, parent, None)?;
-        // Text put into an instance's slot goes in like a drop: its settings may refuse it.
-        if let Some(why) = crate::components::slot_refusal(&doc, d, parent) {
-            ds.doc = doc;
-            return Err(crate::EngineError::Disabled(ToolId::Text.label().into(), why));
+        if in_slot {
+            // Goes in like a drop: the slot adopts it (filling with it, when set to), or its
+            // settings refuse it.
+            crate::normalize(d, &doc);
+            if let Some(why) = crate::components::slot_refusal(&doc, d, parent) {
+                self.cancel_interaction()?;
+                return Err(crate::EngineError::Disabled(ToolId::Text.label().into(), why));
+            }
         }
+        let ds = self.ds_mut()?;
+        let d = ds.doc_mut();
         // Edit ▸ Set default properties from a text layer: its fills and font (best effort).
         if let Some(defaults) = &defaults
             && let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults)
