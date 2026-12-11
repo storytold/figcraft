@@ -1200,6 +1200,30 @@ fn zero_weight_stroke_is_visible_only_with_side_weights() {
 /// A click inside a wide one-sided border of an unfilled rectangle hits it, whatever the overall
 /// stroke weight; the unpainted middle stays hollow (#3572).
 #[test]
+fn a_border_round_a_large_corner_is_hit_where_it_is_painted() {
+    // (box, radius, bottom width, alignment, point, painted)
+    for (size, radius, bottom, align, (x, y), painted) in [
+        // The inside edge curves above the straight band.
+        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Inside, (40.0, 153.0), true),
+        // The outside corner grows more down than across: no circle round the box's own corner.
+        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Outside, (20.0, 280.0), false),
+        ((100.0, 60.0), 30.0, 20.0, StrokeAlign::Outside, (2.0, 70.0), false),
+        ((100.0, 60.0), 30.0, 20.0, StrokeAlign::Outside, (50.0, 70.0), true),
+    ] {
+        let mut d = Document::new("x");
+        let p = page(&d);
+        let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, size.0, size.1).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills.clear();
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+        (n.stroke.weight, n.stroke.sides, n.stroke.align) = (0.0, Some([0.0, 0.0, bottom, 0.0]), align);
+        n.corners.radii = [radius; 4];
+        let hit = crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+        assert_eq!(hit, painted.then_some(r), "{align:?} radius {radius} at ({x}, {y})");
+    }
+}
+
+#[test]
 fn a_one_sided_border_is_hit_across_its_width() {
     let mut d = Document::new("x");
     let p = page(&d);

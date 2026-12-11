@@ -665,25 +665,17 @@ pub fn rounded_side_strokes(w: f64, h: f64, radii: [f64; 4], smoothing: f64, sid
         StrokeAlign::Center => 0.5,
         StrokeAlign::Outside => 1.0,
     };
+    let edges = figcraft_geom::border_edges(w, h, radii, sides, f);
     // Fitted like the fill.
-    let radii = figcraft_geom::fit_radii(w, h, radii);
-    // Each corner's radius with the weights across and down it, clockwise from the top-left.
-    let corners = [(radii[0], l, t), (radii[1], r, t), (radii[2], r, b), (radii[3], l, b)];
     let outer = if align == StrokeAlign::Inside {
-        figcraft_geom::rounded_rect(w, h, radii, smoothing)
+        figcraft_geom::rounded_rect(w, h, figcraft_geom::fit_radii(w, h, radii), smoothing)
     } else {
-        let grown = corners.map(|(rr, x, y)| if rr > 0.0 { (rr + x * f, rr + y * f) } else { (0.0, 0.0) });
-        corner_rect(figcraft_geom::Rect::new(-l * f, -t * f, w + r * f, h + b * f), grown, smoothing)
+        corner_rect(edges.outer, edges.outer_radii, smoothing)
     };
-    let k = 1.0 - f;
-    let inner = figcraft_geom::Rect::new(l * k, t * k, w - r * k, h - b * k);
-    if inner.width() <= 0.0 || inner.height() <= 0.0 {
-        return outer;
-    }
-    let (inset, fit) = fit_corners(inner, corners.map(|(rr, x, y)| ((rr - x * k).max(0.0), (rr - y * k).max(0.0))));
+    let Some(inner) = edges.inner else { return outer };
     // The hole's corners sit on the outer ones, inside them, unless they were shrunk to fit or
     // smoothed: then it may leave the outer edge.
-    ring(outer, &corner_rect(inner, inset, smoothing), fit < 1.0 || smoothing > 0.0)
+    ring(outer, &corner_rect(inner, edges.inner_radii, smoothing), edges.inner_fit < 1.0 || smoothing > 0.0)
 }
 
 /// Rectangle `r` with `(rx, ry)` corners, smoothed like `figcraft_geom::rounded_rect` where every
@@ -708,16 +700,6 @@ fn ring(outer: BezPath, hole: &BezPath, cut: bool) -> BezPath {
     let mut p = outer;
     p.extend(hole.reverse_subpaths().elements().iter().copied());
     p
-}
-
-/// Corner radii `(rx, ry)` for the inner box `inner`, square where either is 0, all shrunk by one
-/// factor (returned too) where two on an edge add up to more than it, as CSS shrinks radii.
-fn fit_corners(inner: figcraft_geom::Rect, corners: [(f64, f64); 4]) -> ([(f64, f64); 4], f64) {
-    let c = corners.map(|(rx, ry)| if rx > 0.0 && ry > 0.0 { (rx, ry) } else { (0.0, 0.0) });
-    let [tl, tr, br, bl] = c;
-    let edges = [(inner.width(), tl.0 + tr.0), (inner.width(), bl.0 + br.0), (inner.height(), tl.1 + bl.1), (inner.height(), tr.1 + br.1)];
-    let fit = edges.iter().filter(|(_, sum)| *sum > 0.0).fold(1.0_f64, |m, (len, sum)| m.min(len / sum));
-    (c.map(|(rx, ry)| (rx * fit, ry * fit)), fit)
 }
 
 /// Rectangle `r` with an `(rx, ry)` quarter ellipse at each corner `[tl, tr, br, bl]`, drawn like
