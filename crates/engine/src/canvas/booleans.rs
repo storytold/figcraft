@@ -180,9 +180,6 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
         let made = wrap_boolean(s, &json!({"ids": [item, tool]}), cmd, op)?;
         let g = id_of(&made["id"]).ok_or_else(|| bad(cmd, "no boolean group was made"))?;
         let doc = s.doc_mut()?;
-        if laid_out {
-            frame_cutter(doc, g, item, tool)?;
-        }
         let look = doc.get(item)?.clone();
         let n = doc.get_mut(g)?;
         take_look(n, &look);
@@ -195,6 +192,11 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
             let c = doc.get_mut(c)?;
             (c.bool_op, c.is_mask) = (None, false);
         }
+        if laid_out {
+            frame_cutter(doc, g, item, tool)?;
+        }
+        // The box is final only now that no operand masks the others, and images are cropped to it.
+        doc.fit_to_children(g)?;
         keep_images_in_place(doc, g, item)?;
         groups.push(g);
     }
@@ -244,7 +246,6 @@ fn frame_cutter(doc: &mut Document, g: NodeId, item: NodeId, tool: NodeId) -> Re
     doc.insert(frame, g, index)?;
     doc.reparent(tool, fid, None)?;
     doc.get_mut(tool)?.constraints = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
-    doc.fit_to_children(g)?;
     Ok(())
 }
 
