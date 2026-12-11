@@ -179,12 +179,14 @@ lists an integration (OpenCode 2), or, from an OpenCode that refuses `--format`,
 `opencode auth list` shows a saved account or a key in the environment (OpenCode 1's summary
 lines; OpenCode 2's rows, which end with the type `stored` or `environment`). When that question
 fails (OpenCode didn't start, exited with an error or took too long) the card says it didn't
-answer. If the program is a launcher npm wrote for `@opencode/cli` (OpenCode 2) or `opencode-ai`
-(OpenCode 1), the card shows the command that runs that package's install script again, such as
-`npm rebuild -g --allow-scripts=@opencode/cli @opencode/cli` (installing the same version again
-would leave it as it is); otherwise it asks the person to reinstall OpenCode and check again. A
-card then shows **Connect**, or the install or sign-in command with a Copy button; the install
-command is the one for the platform (`CliPreset::install_command`; Codex on Windows: its
+answer. If the program is a launcher for `@opencode/cli` (OpenCode 2) or `opencode-ai` (OpenCode
+1) in the global folder `npm prefix -g` names, with the package in that folder's `node_modules`,
+the card shows the command that runs that package's install script again, such as `npm rebuild -g
+--allow-scripts=@opencode/cli @opencode/cli` (installing the same version again would leave it as
+it is). Otherwise, as for a launcher pnpm wrote, it asks the person to reinstall OpenCode and check
+again. A card then shows **Connect**, or the install or sign-in command with a Copy button; the
+install command is the one for the platform (`CliPreset::install_command`; OpenCode on macOS and
+Linux: OpenCode 2's install script, `https://opencode.ai/v2/install`; Codex on Windows: its
 PowerShell installer; OpenCode on Windows: `npm install -g --allow-scripts=@opencode/cli
 @opencode/cli`, since npm 12 skips the install script that puts OpenCode's program in place
 unless it is allowed).

@@ -166,7 +166,7 @@ fn checked(kind: ApiKind, path: PathBuf) -> Status {
             Some(o) => Some(opencode_signed_in(&o)),
             // A launcher left without its program (npm skipped OpenCode's install script) exits
             // with an error, which is no list of sign-ins.
-            None => return Status::Failed { repair: npm_repair(&path), program: path },
+            None => return Status::Failed { repair: npm_repair(&path, npm_global_prefix), program: path },
         },
         ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => None,
     };
@@ -185,10 +185,12 @@ fn opencode_auth_list(program: &Path) -> Option<String> {
     }
 }
 
-/// The command that runs the install script of the npm package `program` is a launcher of again,
-/// for an install that skipped it (npm 12 does unless allowed). Installing the same version again
-/// would leave the package as it is.
-fn npm_repair(program: &Path) -> Option<String> {
+/// The command that runs the install script of the OpenCode package `program` is a launcher of
+/// again, for an install that skipped it (npm 12 does unless allowed); installing the same version
+/// again would leave the package as it is. Only for a launcher in the global folder `npm_prefix`
+/// names, the one `npm rebuild -g` works on: other package managers (pnpm, for one) also write
+/// launchers that lead into a `node_modules`, and npm wouldn't find their package.
+fn npm_repair(program: &Path, npm_prefix: impl FnOnce() -> Option<PathBuf>) -> Option<String> {
     // On Windows npm writes a `.cmd` launcher naming the package's folder; elsewhere a link to it.
     let target = if is_batch(program) {
         String::from_utf8_lossy(&std::fs::read(program).ok()?).into_owned()
@@ -196,10 +198,21 @@ fn npm_repair(program: &Path) -> Option<String> {
         std::fs::canonicalize(program).ok()?.to_string_lossy().into_owned()
     };
     let target = target.replace('\\', "/");
-    ["@opencode/cli", "opencode-ai"]
-        .into_iter()
-        .find(|p| target.contains(&format!("node_modules/{p}/")))
-        .map(|p| format!("npm rebuild -g --allow-scripts={p} {p}"))
+    let package = ["@opencode/cli", "opencode-ai"].into_iter().find(|p| target.contains(&format!("node_modules/{p}/")))?;
+    // npm's global layout: launchers in the prefix and packages in `node_modules` on Windows,
+    // elsewhere in `bin` and `lib/node_modules`.
+    let prefix = npm_prefix()?;
+    let (bin, modules) =
+        if cfg!(windows) { (prefix.clone(), prefix.join("node_modules")) } else { (prefix.join("bin"), prefix.join("lib/node_modules")) };
+    let same = |a: &Path, b: &Path| std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b));
+    (same(program.parent()?, &bin) && modules.join(package).is_dir()).then(|| format!("npm rebuild -g --allow-scripts={package} {package}"))
+}
+
+/// The global folder npm installs into (`npm prefix -g`), from the npm on `PATH`.
+fn npm_global_prefix() -> Option<PathBuf> {
+    let npm = find_in(std::env::split_paths(&std::env::var_os("PATH")?), &[if cfg!(windows) { "npm.cmd" } else { "npm" }.to_string()])?;
+    let (ok, out) = finished(&npm, &["prefix", "-g"], None)?;
+    ok.then(|| out.lines().map(str::trim).find(|l| !l.is_empty()).map(PathBuf::from))?
 }
 
 /// Whether `opencode auth list` shows a sign-in. OpenCode 2 prints a JSON list of the integrations
@@ -1169,31 +1182,42 @@ $w = [N.W]::GetConsoleWindow()
         assert_eq!(checked(ApiKind::OpenCode, missing.clone()), Status::Failed { program: missing, repair: None }, "it couldn't start");
         #[cfg(windows)]
         {
-            // npm's launcher for OpenCode 2 when its install script was skipped: an error, no list.
+            // A launcher for OpenCode 2 whose install script was skipped: an error, no list. It is
+            // outside npm's global folder, so no npm command is offered.
             let body = "@rem \"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\"\n@echo Error: the postinstall script was not run. 1>&2\n@exit /b 1\n";
             let stub = launcher_named("opencode-stub", "opencode.cmd", body);
-            let repair = Some("npm rebuild -g --allow-scripts=@opencode/cli @opencode/cli".to_string());
-            assert_eq!(checked(ApiKind::OpenCode, stub.clone()), Status::Failed { program: stub.clone(), repair }, "it exited with an error");
+            assert_eq!(checked(ApiKind::OpenCode, stub.clone()), Status::Failed { program: stub.clone(), repair: None }, "it exited with an error");
             let _ = std::fs::remove_dir_all(stub.parent().expect("dir"));
         }
     }
 
+    /// npm's and pnpm's global layouts on Windows: a `.cmd` launcher per program, leading into the
+    /// package's folder.
+    #[cfg(windows)]
     #[test]
     fn the_repair_rebuilds_the_npm_package_that_owns_the_launcher() {
-        let dir = std::env::temp_dir().join(format!("figcraft-cli-repair-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let shim = |name: &str, body: &str| {
+        let root = std::env::temp_dir().join(format!("figcraft-cli-repair-{}", std::process::id()));
+        let (npm, pnpm) = (root.join("npm"), root.join("pnpm"));
+        let shim = |dir: &Path, name: &str, package: &str| {
+            std::fs::create_dir_all(dir.join(package.replace('/', "\\"))).expect("dir");
             let p = dir.join(name);
-            std::fs::write(&p, body).expect("write");
+            std::fs::write(&p, format!("\"%dp0%\\{}\\bin\\opencode.exe\" %*", package.replace('/', "\\"))).expect("write");
             p
         };
-        let v1 = shim("v1.cmd", "\"%dp0%\\node_modules\\opencode-ai\\bin\\opencode.exe\" %*");
-        assert_eq!(npm_repair(&v1).as_deref(), Some("npm rebuild -g --allow-scripts=opencode-ai opencode-ai"), "OpenCode 1");
-        let v2 = shim("v2.cmd", "\"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" %*");
-        assert_eq!(npm_repair(&v2).as_deref(), Some("npm rebuild -g --allow-scripts=@opencode/cli @opencode/cli"), "OpenCode 2");
-        let other = shim("other.cmd", "\"%dp0%\\..\\apps\\opencode\\opencode.exe\" %*");
-        assert_eq!(npm_repair(&other), None, "not npm's: no package to rebuild");
-        let _ = std::fs::remove_dir_all(&dir);
+        let in_npm = || Some(npm.clone());
+        let v1 = shim(&npm, "v1.cmd", "node_modules/opencode-ai");
+        assert_eq!(npm_repair(&v1, in_npm).as_deref(), Some("npm rebuild -g --allow-scripts=opencode-ai opencode-ai"), "OpenCode 1");
+        let v2 = shim(&npm, "v2.cmd", "node_modules/@opencode/cli");
+        assert_eq!(npm_repair(&v2, in_npm).as_deref(), Some("npm rebuild -g --allow-scripts=@opencode/cli @opencode/cli"), "OpenCode 2");
+        assert_eq!(npm_repair(&v2, || None), None, "no npm to ask");
+        assert_eq!(npm_repair(&v2, || Some(pnpm.clone())), None, "another npm prefix wouldn't find it");
+        let other = shim(&npm, "other.cmd", "apps/opencode");
+        assert_eq!(npm_repair(&other, in_npm), None, "not an OpenCode package");
+        // pnpm keeps global packages in a store of its own, which `npm rebuild -g` never sees.
+        let by_pnpm = shim(&pnpm, "opencode.cmd", "global/5/node_modules/@opencode/cli");
+        assert_eq!(npm_repair(&by_pnpm, in_npm), None, "pnpm's launcher, npm's prefix");
+        assert_eq!(npm_repair(&by_pnpm, || Some(pnpm.clone())), None, "pnpm's launcher, npm prefix set to pnpm's folder");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

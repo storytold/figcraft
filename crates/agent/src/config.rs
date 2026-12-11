@@ -351,7 +351,7 @@ pub const SUBSCRIPTIONS: &[CliPreset] = &[
         name: "OpenCode",
         kind: ApiKind::OpenCode,
         blurb: "Use the providers OpenCode is signed in to",
-        install: "curl -fsSL https://opencode.ai/install | bash",
+        install: "curl -fsSL https://opencode.ai/v2/install | bash",
         // OpenCode 2's package. npm 12 runs a global package's install script (which puts
         // OpenCode's own program in place) only when allowed; older npm takes the option and runs
         // it anyway.
