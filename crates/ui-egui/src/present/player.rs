@@ -90,6 +90,9 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         painter.rect_filled(l.screen, CornerRadius::ZERO, bg);
     }
     draw(p, &painter, &ctx, &l, now);
+    if crate::a11y::active(&ctx) {
+        alt_texts(ui, &l, p.current, painter.clip_rect());
+    }
     if p.view.inspect && !chrome.pane {
         inspect_hover(p, &painter, &ctx, &l, area);
     }
@@ -183,6 +186,14 @@ fn field_editor(p: &mut Presenter, ui: &mut Ui, l: &Layout) {
     if resp.lost_focus() {
         p.end_field_edit();
     }
+}
+
+/// Screen readers read each image shown on the screen (the top overlay, else the frame) by its alt
+/// text ([`crate::a11y::image_alts`]), within the player's own area (`shown_area`: a device bigger
+/// than it).
+fn alt_texts(ui: &Ui, l: &Layout, current: figcraft_doc::NodeId, shown_area: Rect) {
+    let (root, place, clip) = l.active(current);
+    crate::a11y::image_alts(ui, &l.disp, root, clip.intersect(shown_area), |b| place.rect(b));
 }
 
 /// Inspecting: the layer under the pointer becomes the inspected one; it is outlined.

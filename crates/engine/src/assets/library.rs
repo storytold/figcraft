@@ -1101,6 +1101,7 @@ fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles
     if let Some(vars) = vars {
         n.bound = std::mem::take(&mut n.bound).into_iter().filter_map(|(f, v)| vars.variables.get(&v).map(|l| (f, l.clone()))).collect();
         n.map_region_links(|s| Some(s.to_string()), |v| vars.variables.get(v).cloned());
+        n.map_interaction_variables(|v| vars.variables.get(v).cloned());
         n.var_modes = std::mem::take(&mut n.var_modes).into_iter().filter_map(|(c, m)| vars.collections.get(&c).map(|l| (l.clone(), m))).collect();
     }
     n.plugin_data.remove("figcraft.thumbnail");

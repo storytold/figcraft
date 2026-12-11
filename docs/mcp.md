@@ -504,6 +504,15 @@ whatever FigCraft's settings say, as above.
   the original file, never re-encoded. Plugins with read access may call it.
   `image.savePreset {name, filters?}` saves the current (or given) adjustments in the file,
   `image.deletePreset {name}` removes one and `image.presets` lists both kinds.
+  `image.altText {ids?, index?, alt?}` sets the alt text of the layers' image fills (every one, or
+  fill `index`; GIFs and videos included), trimmed, at most 1000 characters; `""` removes it. Without
+  `alt` it reads the first one's, as `{alt}`. A text's fills are the ones its characters show, as the
+  Fill section lists them. A presented prototype names each image fill that shows (not hidden, not
+  fully transparent, not a mask that only masks, not cut away by a clipping frame or the edge of
+  the player; on a text, the fills its characters show) by its alt text for screen readers, one node
+  per fill; an image without any is decoration and isn't read. A board, which isn't presented, is
+  read the same way on its canvas, for the images in view. The Design panel
+  shows it as the Alt text field under an image fill's row.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode
   on the canvas. The crop itself is the paint's `crop` transform (`fill.set`). Crop mode's bar runs
@@ -1789,6 +1798,19 @@ a variable) or `{op: {op, args}}` with `add` (text joins when a string is involv
 of its collection whichever mode is chosen, and `{mode: {collection}}` gives the name of the mode a
 collection is in where the interaction runs (as text; it follows set variable mode actions).
 Variables, collections and modes may be given by name; they are stored by id.
+An interaction's timing can come from variables: `proto.interaction.bind {id?, index, field, variable}`
+binds `duration` or `delay` (the delay or hold time) to a number variable, in milliseconds, or
+`easing` to an easing variable (`variable.create {type: "easing"}`, values written as an
+interaction's `easing`); `variable: null` unbinds. The interaction takes the variable's value in the
+modes of the layer that holds it, an instance's inherited interactions in the instance's, so a mode
+chosen on a frame or switched by a set variable mode action re-times the animation the player plays.
+A duration, delay or easing given to `proto.interaction.set` replaces its variable, and deleting or
+unbinding a variable keeps the value it gave. In the app, the interaction editor's easing menu,
+duration and delay fields take a variable from the variable button that shows on hover; the bound
+variable's chip stands in for the field (click it to pick another or detach it). `.fig`, Penpot and
+HTML prototype exports write the values of the current modes and say so (Penpot names, per field,
+whether it was written, approximated or left out); `variable.export` leaves easing variables out in
+every format and names each in `warnings`.
 `proto.evaluate {expression | expr, id?}` computes an expression without changing anything, with
 variables in the modes where layer `id`'s interaction would run (default: the default modes) →
 `{value, type, text}`; it fails with what's wrong, like the interaction commands. Expressions can also

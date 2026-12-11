@@ -454,7 +454,8 @@ fn a_mirror_of_a_mirror_decodes_within_the_budget_it_was_encoded_for() {
             transition: Default::default(),
             duration_ms: 0,
             easing: Default::default(),
-            delay_ms: 0
+            delay_ms: 0,
+            bound: Default::default()
         };
         8
     ];
