@@ -183,14 +183,15 @@ impl Session {
             .and_then(|v| self.check_preview(id, &before).map(|()| v))
             .and_then(|v| self.check_live_access(id, &before).map(|()| v))
             .and_then(|v| self.check_finite_geometry(id, &before).map(|()| v))
-            .and_then(|v| self.check_repeats(id, &before).map(|()| v))
             // Normalising is part of the command: a panic in it rolls the edit back too (#1085).
             .and_then(|mut v| {
                 guard::run(id, || {
                     self.normalize_edit(spec, &before, &mut v);
                     Ok(v)
                 })
-            });
+            })
+            // After normalising, which refits boxes and carries main components to their instances.
+            .and_then(|v| self.check_repeats(id, &before).map(|()| v));
         match &result {
             Ok(_) => {
                 let tab_before = before.as_ref().map(|b| b.3);
@@ -285,8 +286,17 @@ impl Session {
     fn check_repeats(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
         let Some((bdoc, _, _, uid)) = before else { return Ok(()) };
         let Some(ds) = self.docs.iter().find(|d| d.uid == *uid) else { return Ok(()) };
-        if Arc::ptr_eq(&ds.doc, bdoc) {
+        // Undo and Redo bring back a state the document had (and move the history, which a
+        // refusal would not put back).
+        if Arc::ptr_eq(&ds.doc, bdoc) || matches!(id, "edit.undo" | "edit.redo") {
             return Ok(());
+        }
+        let effective = match (&self.last_command, id) {
+            (Some((last, _)), "edit.repeat") => last.as_str(),
+            _ => id,
+        };
+        if effective == "object.applyRepeat" {
+            cmd::structure::repeat::check_cells(id, bdoc, &ds.doc)?;
         }
         let doc = &ds.doc;
         let repeated = |i: NodeId| std::iter::successors(doc.node(i), |n| n.parent.and_then(|p| doc.node(p))).any(|n| n.repeat_shown().is_some());

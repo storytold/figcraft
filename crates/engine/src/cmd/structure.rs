@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
 
-pub(super) mod repeat;
+pub(crate) mod repeat;
 mod suggest;
 use crate::params::{f64_of, get, id_of, num_or, req_id, req_index, req_num, req_targets, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -510,6 +510,10 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("vector.flatten", s, p)?;
     let doc = s.doc_mut()?;
     let ids = z_sorted(doc, &roots(doc, &ids));
+    // The copies of a repeat aren't layers to trace: flattening would keep only the originals.
+    if let Some(n) = ids.iter().flat_map(|i| doc.subtree(*i)).filter_map(|i| doc.node(i)).find(|n| doc.shown_repeat(n).is_some()) {
+        return Err(bad("vector.flatten", format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
+    }
     let top = *ids.last().ok_or_else(|| bad("vector.flatten", "nothing selected"))?;
     let parent = doc.get(top)?.parent.ok_or_else(|| bad("vector.flatten", "can't flatten a page"))?;
     let index = doc.index_in_parent(top).map(|i| i + 1);

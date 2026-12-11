@@ -757,12 +757,16 @@ fn apply_corners(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) 
             if r.is_some_and(|r| !(1..=Repeat::MAX_COUNT).contains(&r.count) || !r.offset.is_finite()) {
                 return Err(bad(cmd, format!("repeat: count 1-{} and a finite offset", Repeat::MAX_COUNT)));
             }
+            // An instance's layers are rebuilt from its main component, which keeps no repeat of theirs.
+            if crate::components::inside_instance(doc, id) {
+                let name = &doc.get(id)?.name;
+                return Err(bad(cmd, format!("repeat: \"{name}\" is inside an instance: edit its main component, or detach the instance")));
+            }
             let n = doc.get_mut(id)?;
             if r.is_some() && !matches!(n.kind, NodeKind::Group) {
                 return Err(bad(cmd, "repeat: only groups repeat"));
             }
             n.repeat = r.map(Box::new);
-            super::structure::repeat::check_drawn(cmd, doc, id)?;
         }
         "devStatus" => {
             let st = if v.is_null() {

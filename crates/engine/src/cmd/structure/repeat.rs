@@ -4,7 +4,6 @@ use std::collections::HashSet;
 
 use figcraft_color::PaintKind;
 use figcraft_doc::{Document, MAX_APPLIED_LAYERS, NodeId};
-use figcraft_geom::Affine;
 use serde_json::{Value, json};
 
 use crate::params::req_targets;
@@ -23,16 +22,6 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // An outer group's copies take the repeats in it along, so it goes first.
     groups.sort_by_key(|g| doc.ancestors(*g).len());
-    // A layer a pattern tiles is the pattern's cell: its box and what is drawn in it.
-    let sources: HashSet<NodeId> = doc
-        .nodes()
-        .flat_map(|n| {
-            n.paints().filter_map(|p| match &p.kind {
-                PaintKind::Pattern(pt) => Some(NodeId(pt.source)),
-                _ => None,
-            })
-        })
-        .collect();
     let mut made = 0;
     for &g in &groups {
         if let Some(around) = repeated_around(doc, g) {
@@ -45,52 +34,45 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         if doc.node(g).is_some_and(|n| doc.shown_repeat(n).is_none()) {
             return Err(bad(CMD, "the repeats around this one multiply past what is drawn: lower a count first"));
         }
-        let cells = |doc: &Document| tiled_boxes(doc, g, &sources);
-        let before = cells(doc);
         made += doc.apply_repeat(g, MAX_APPLIED_LAYERS - made).map_err(|e| bad(CMD, e.to_string()))?;
-        let after = cells(doc);
-        if let Some((id, ..)) = before.iter().zip(&after).find(|(a, b)| !same_cell(a, b)).map(|(a, _)| a) {
-            let name = doc.node(*id).map(|n| n.name.clone()).unwrap_or_default();
-            return Err(bad(
-                CMD,
-                format!("\"{name}\" is tiled by a pattern, and holding the copies would change its box, so the pattern's tiles would change"),
-            ));
-        }
     }
     s.set_selection(groups.clone());
     Ok(json!({"ids": groups}))
 }
 
-/// For `g` and each group around it that a pattern tiles (`sources`): its size, and where `g`'s
-/// first layer sits in it (which stays put while Apply refits the boxes around it).
-fn tiled_boxes(doc: &Document, g: NodeId, sources: &HashSet<NodeId>) -> Vec<(NodeId, (f64, f64), Affine)> {
-    let Some(first) = doc.node(g).and_then(|n| n.children.first().copied()) else { return Vec::new() };
-    let at = doc.world_transform(first);
-    std::iter::once(g)
-        .chain(doc.ancestors(g))
-        .filter(|i| sources.contains(i))
-        .filter_map(|i| doc.node(i).map(|n| (i, (n.width, n.height), doc.world_transform(i).inverse() * at)))
-        .collect()
-}
-
-/// Whether a tiled box keeps its size and what is drawn where in it.
-fn same_cell(a: &(NodeId, (f64, f64), Affine), b: &(NodeId, (f64, f64), Affine)) -> bool {
-    let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
-    let (ca, cb) = (a.2.as_coeffs(), b.2.as_coeffs());
-    near(a.1.0, b.1.0) && near(a.1.1, b.1.1) && ca.iter().zip(cb).all(|(x, y)| near(*x, y))
+/// Refuses an Apply (`before` → `doc`, normalised: auto layout has run) that changed a layer a
+/// pattern tiles, its cell: its size, or where in it the layers of a group it applied sit. Each
+/// applied group's first layer stays put (it is the first copy), so it marks where they sit.
+pub(crate) fn check_cells(cmd: &str, before: &Document, doc: &Document) -> Result<()> {
+    let sources: HashSet<NodeId> = before
+        .nodes()
+        .flat_map(|n| {
+            n.paints().filter_map(|p| match &p.kind {
+                PaintKind::Pattern(pt) => Some(NodeId(pt.source)),
+                _ => None,
+            })
+        })
+        .collect();
+    let applied = before.nodes().filter(|n| n.repeat_shown().is_some() && doc.node(n.id).is_some_and(|m| m.repeat_shown().is_none()));
+    for g in applied {
+        let Some(first) = g.children.first().copied().filter(|f| doc.contains(*f)) else { continue };
+        for s in std::iter::once(g.id).chain(before.ancestors(g.id)).filter(|i| sources.contains(i)) {
+            let (Some(a), Some(b)) = (before.node(s), doc.node(s)) else { continue };
+            let at = |d: &Document| d.world_transform(s).inverse() * d.world_transform(first);
+            let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
+            let moved = at(before).as_coeffs().iter().zip(at(doc).as_coeffs()).any(|(x, y)| !near(*x, y));
+            if moved || !near(a.width, b.width) || !near(a.height, b.height) {
+                return Err(bad(
+                    cmd,
+                    format!("\"{}\" is tiled by a pattern, and holding the copies would change its box, so the pattern's tiles would change", a.name),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The nearest group around `id` that draws a repeat.
 fn repeated_around(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|n| doc.shown_repeat(n).is_some()))
-}
-
-/// Refuses a repeat on `id` (already set) that the repeats around or inside it would multiply
-/// past what is drawn, so no copy goes missing without a word.
-pub(crate) fn check_drawn(cmd: &str, doc: &Document, id: NodeId) -> Result<()> {
-    let capped = doc.subtree(id).into_iter().filter_map(|i| doc.node(i)).any(|n| n.repeat_shown().is_some() && doc.shown_repeat(n).is_none());
-    if capped {
-        return Err(bad(cmd, format!("repeat: repeats inside repeats draw at most {} copies together", figcraft_doc::MAX_REPEAT_LOAD)));
-    }
-    Ok(())
 }

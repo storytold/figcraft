@@ -65,7 +65,7 @@ pub use markdown::*;
 pub use node::*;
 pub use plugin_store::PluginStore;
 pub use props::*;
-pub use repeat::{MAX_APPLIED_LAYERS, MAX_REPEAT_LOAD, Repeat, RepeatKind, each_repeat};
+pub use repeat::{MAX_APPLIED_LAYERS, MAX_PATTERN_DEPTH, MAX_REPEAT_LOAD, Repeat, RepeatKind, each_repeat};
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
 pub use shader_code::*;
 pub use shared::Shared;

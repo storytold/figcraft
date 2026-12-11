@@ -674,6 +674,15 @@ pub(crate) fn local_paint_bounds(doc: &Document, n: &Node, to_page: Affine, dept
     bounds_within(doc, n, to_page, depth, greek_scale, None).0
 }
 
+/// Whether `m` scales evenly in every direction (turning, mirroring and moving aside), so a reach
+/// on the page is as far in the layer whichever way the layer turns.
+fn keeps_shape(m: Affine) -> bool {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    let (x, y) = (a * a + b * b, c * c + d * d);
+    let tol = 1e-9 * (x + y);
+    (x - y).abs() <= tol && (a * c + b * d).abs() <= tol
+}
+
 /// How far `reach` page units go in a layer's local units along x and y, under `to_page` (its
 /// local → page map): effects are drawn at their size in page units however the layer is scaled,
 /// so they reach further in a layer scaled down. A page square of half-size `reach` comes back as
@@ -730,8 +739,21 @@ pub(crate) fn bounds_within<'a>(
         if depth < MAX_BOUNDS_DEPTH {
             let mut below = Some(0);
             let mut kids: Option<Rect> = None;
+            // Effects reach as far on the page whichever way a copy turns, unless the page map
+            // stretches unevenly: then each turned copy is measured where it is drawn (and not
+            // kept, as it is a map of its own).
+            let turned = doc.shown_repeat(n).is_some_and(|r| r.kind == figcraft_doc::RepeatKind::Radial) && !keeps_shape(to_page);
             for c in n.children.iter().filter_map(|c| memo.map_or_else(|| doc.node(*c), |m| m.node(doc, *c))) {
                 if !c.visible {
+                    continue;
+                }
+                if turned {
+                    figcraft_doc::each_repeat(doc, n, |t| {
+                        let (cb, c_levels) = bounds_within(doc, c, to_page * t * c.transform, depth + 1, greek_scale, None);
+                        below = below.zip(c_levels).map(|(b, l)| b.max(l));
+                        let cb = figcraft_geom::transform_rect_bbox(t * c.transform, cb);
+                        kids = Some(kids.map_or(cb, |k| k.union(cb)));
+                    });
                     continue;
                 }
                 let (cb, c_levels) = bounds_within(doc, c, to_page * c.transform, depth + 1, greek_scale, memo);

@@ -2,7 +2,7 @@
 //! setting on the group (its layers stay the only real ones) until it is applied.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use figcraft_color::PaintKind;
@@ -94,6 +94,10 @@ impl Node {
 /// layers only, so a file can't make one render draw without end. Drawing, bounds, hit testing,
 /// Apply and export all go by [`Document::shown_repeat`], so they agree on which repeats show.
 pub const MAX_REPEAT_LOAD: u64 = 10_000;
+
+/// How deep patterns nest (a source filled with a pattern, whose source is filled with one):
+/// deeper sources aren't drawn. The renderers and the export copy of the repeats go by it.
+pub const MAX_PATTERN_DEPTH: u32 = 2;
 
 /// The most layers one Apply, or the expansion of a file's repeats for an export, makes.
 pub const MAX_APPLIED_LAYERS: usize = 100_000;
@@ -206,11 +210,12 @@ impl Document {
     }
 
     /// This document with the repeats an export of `roots` draws expanded as drawn, for writers
-    /// that draw each layer from its place in the document: those in the visible layers of
-    /// `roots`, and of the sources their visible pattern paints tile (drawn hidden or not, as a
-    /// root is). The copies are made as [`Document::apply_repeat`] makes them, but no box is
-    /// fitted, so the grain and pattern cells of the groups stay as drawn. Itself when there are
-    /// none. Refuses to make more than [`MAX_APPLIED_LAYERS`] layers.
+    /// that draw each layer from its place in the document: those in the drawn layers of `roots`
+    /// (shown, and not fully transparent unless a mask), and of the sources their showing pattern
+    /// paints tile (drawn hidden or not, as a root is) as deep as patterns nest
+    /// ([`MAX_PATTERN_DEPTH`]). The copies are made as [`Document::apply_repeat`] makes them, but
+    /// no box is fitted, so the grain and pattern cells of the groups stay as drawn. Itself when
+    /// there are none. Refuses to make more than [`MAX_APPLIED_LAYERS`] layers.
     pub fn with_repeats_applied(&self, roots: &[NodeId]) -> DocResult<Cow<'_, Document>> {
         self.with_repeats_applied_to(roots, false)
     }
@@ -218,55 +223,75 @@ impl Document {
     /// [`Document::with_repeats_applied`] for writers that also keep the hidden layers (to show
     /// later) when `with_hidden`: those are kept and expanded too.
     pub fn with_repeats_applied_to(&self, roots: &[NodeId], with_hidden: bool) -> DocResult<Cow<'_, Document>> {
-        let shown = |i: &NodeId| self.node(*i).is_some_and(|n| with_hidden || n.visible);
-        // The layers drawn and the tops they are drawn from, and the hidden layers among them.
-        let (mut drawn, mut hidden) = (HashSet::new(), Vec::new());
-        let (mut todo, mut tops) = (roots.to_vec(), Vec::new());
-        while let Some(r) = todo.pop() {
-            if drawn.contains(&r) || self.node(r).is_none() {
-                continue;
-            }
-            tops.push(r);
-            let mut walk = vec![r];
-            while let Some(n) = walk.pop().and_then(|i| self.node(i)) {
-                if !drawn.insert(n.id) {
+        // What the writers draw: no hidden or fully transparent layer (a mask still masks).
+        let shown =
+            |d: &Document, i: &NodeId| d.node(*i).is_some_and(|n| with_hidden || n.visible && (n.is_mask || n.opacity > 0.0 || n.opacity.is_nan()));
+        // The layers drawn, the tops they are drawn from (and how deep in patterns), and the layers
+        // left out among their children. Level by level, so a source counts as deep as it is drawn.
+        let (mut drawn, mut hidden, mut tops) = (HashSet::new(), Vec::new(), Vec::new());
+        let mut level: Vec<NodeId> = roots.iter().filter(|r| shown(self, r)).copied().collect();
+        for depth in 0..=MAX_PATTERN_DEPTH {
+            let mut next = Vec::new();
+            for r in level {
+                if drawn.contains(&r) || self.node(r).is_none() {
                     continue;
                 }
-                todo.extend(drawn_sources(self, n));
-                walk.extend(n.children.iter().filter(|c| shown(c)));
-                hidden.extend(n.children.iter().filter(|c| !shown(c)));
+                tops.push((r, depth));
+                let mut walk = vec![r];
+                while let Some(n) = walk.pop().and_then(|i| self.node(i)) {
+                    if !drawn.insert(n.id) {
+                        continue;
+                    }
+                    next.extend(drawn_sources(self, n));
+                    walk.extend(n.children.iter().filter(|c| shown(self, c)));
+                    hidden.extend(n.children.iter().filter(|c| !shown(self, c)).map(|c| (*c, true)));
+                }
             }
+            level = next;
         }
         if !drawn.iter().filter_map(|i| self.node(*i)).any(|n| n.repeat_shown().is_some()) {
             return Ok(Cow::Borrowed(self));
         }
         let mut d = self.clone();
-        // Hidden layers aren't drawn, so they aren't copied either: left out (but for a source
-        // drawn from one of them, and a hidden mask, which still ends the run of the mask below).
-        let keep: HashSet<NodeId> = tops.iter().flat_map(|t| std::iter::once(*t).chain(self.ancestors(*t))).collect();
-        let mask = |h: &NodeId| self.node(*h).is_some_and(|n| n.is_mask);
-        for h in hidden.into_iter().filter(|h| !keep.contains(h) && !drawn.contains(h) && !mask(h)) {
-            if d.node(h).is_some() {
-                d.remove(h)?;
+        // Layers left out aren't copied (nor counted) either: removed, but for the way down to a
+        // source drawn from inside one, and a mask left out among drawn layers, which still ends
+        // the run of the mask below (its own layers go).
+        let keep: HashSet<NodeId> = tops.iter().flat_map(|(t, _)| std::iter::once(*t).chain(self.ancestors(*t))).collect();
+        while let Some((h, among_drawn)) = hidden.pop() {
+            let Some(n) = self.node(h).filter(|_| !drawn.contains(&h)) else { continue };
+            let gone: Vec<NodeId> = if keep.contains(&h) {
+                hidden.extend(n.children.iter().map(|c| (*c, false)));
+                Vec::new()
+            } else if n.is_mask && among_drawn {
+                n.children.clone()
+            } else {
+                vec![h]
+            };
+            for g in gone {
+                if d.node(g).is_some() {
+                    d.remove(g)?;
+                }
             }
         }
         // Outer tops first; one inside another top's copies is expanded with them. In each, outer
         // repeats first, then down into their copies, which take the inner repeats along, and on
         // to the sources their patterns tile: a copied layer tiles the copy of a source copied
-        // with it.
-        tops.sort_by_key(|t| std::cmp::Reverse(self.ancestors(*t).len()));
-        let (mut made, mut done) = (0, HashSet::new());
+        // with it. A layer reached again less deep in patterns goes on to the sources below it.
+        tops.sort_by_key(|(t, _)| std::cmp::Reverse(self.ancestors(*t).len()));
+        let (mut made, mut done) = (0, HashMap::new());
         while let Some(top) = tops.pop() {
             let mut walk = vec![top];
-            while let Some(id) = walk.pop() {
-                if !done.insert(id) {
+            while let Some((id, depth)) = walk.pop() {
+                if done.get(&id).is_some_and(|k| *k <= depth) {
                     continue;
                 }
+                done.insert(id, depth);
                 made += d.expand_repeat(id, MAX_APPLIED_LAYERS - made)?;
                 let Some(n) = d.node(id) else { continue };
-                let next: Vec<NodeId> =
-                    n.children.iter().copied().filter(|c| d.node(*c).is_some_and(|c| with_hidden || c.visible)).chain(drawn_sources(&d, n)).collect();
-                walk.extend(next);
+                walk.extend(n.children.iter().filter(|c| shown(&d, c)).map(|c| (*c, depth)));
+                if depth < MAX_PATTERN_DEPTH {
+                    walk.extend(drawn_sources(&d, n).map(|s| (s, depth + 1)));
+                }
             }
         }
         Ok(Cow::Owned(d))

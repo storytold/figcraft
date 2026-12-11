@@ -61,6 +61,26 @@ fn a_click_on_a_copy_hits_its_layer() {
 }
 
 #[test]
+fn the_layers_under_a_point_come_from_every_copy_that_covers_it() {
+    let mut d = Document::new("repeat");
+    let page = d.first_page().unwrap();
+    // Two copies 20 apart of a group holding A (0..10) and B (20..30): the second copy's A lies on B.
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 0.0, 30.0, 10.0).unwrap();
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 2, offset: -10.0 }));
+    let inner = d.create(g, NodeKind::Group, "S", 0.0, 0.0, 30.0, 10.0).unwrap();
+    let [a, b] = [0.0, 20.0].map(|x| {
+        let r = d.create(inner, NodeKind::Rectangle, "R", x, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(r).unwrap().fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+        r
+    });
+    let listed: Vec<NodeId> = crate::geometry::layers_at(&d, page, Point::new(25.0, 5.0), 0.0, None).into_iter().map(|(i, _)| i).collect();
+    let at = |i: NodeId| listed.iter().position(|x| *x == i);
+    assert!(at(a).is_some() && at(b).is_some(), "both copies' layers: {listed:?}");
+    assert!(at(a) < at(b), "the top copy's layer first: {listed:?}");
+    assert_eq!(listed.iter().filter(|i| **i == inner).count(), 1, "{listed:?}");
+}
+
+#[test]
 fn apply_keeps_each_copys_layers_together_and_refuses_past_its_budget() {
     let (mut d, groups, _) = nested(4, 1);
     let g = groups[0];
@@ -197,4 +217,54 @@ fn hidden_repeats_are_expanded_only_for_writers_that_keep_hidden_layers() {
     let hidden = kept.node(groups[0]).unwrap();
     assert_eq!((hidden.repeat_shown(), hidden.children.len(), hidden.visible), (None, 3, false), "expanded, still hidden");
     assert!(d.with_repeats_applied(&[page]).unwrap().node(groups[0]).is_none());
+}
+
+/// A rectangle under `parent` filled with a pattern of `source`.
+fn filled(d: &mut Document, parent: NodeId, source: NodeId) -> NodeId {
+    let r = d.create(parent, NodeKind::Rectangle, "Filled", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![pattern(source, true)];
+    r
+}
+
+/// The export copy leaves out what the writers don't draw (a hidden root, a fully transparent
+/// group, what a hidden mask holds, a source past the pattern nesting), and keeps it for a writer
+/// that keeps hidden layers.
+#[test]
+fn an_export_copy_leaves_out_what_is_not_drawn() {
+    let mut d = Document::new("export");
+    let page = d.first_page().unwrap();
+    let hidden = oversized(&mut d, page);
+    d.get_mut(hidden).unwrap().visible = false;
+    let clear = oversized(&mut d, page);
+    d.get_mut(clear).unwrap().opacity = 0.0;
+    assert!(d.with_repeats_applied(&[hidden, clear]).is_ok());
+    assert!(d.with_repeats_applied(&[page]).is_ok());
+    assert!(d.with_repeats_applied_to(&[page], true).is_err(), "kept to show later, they are copied");
+
+    // A hidden mask in a repeated group still ends the run of the mask below, but what it holds
+    // isn't copied.
+    let mut d = Document::new("mask");
+    let page = d.first_page().unwrap();
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let mask = oversized(&mut d, g);
+    let m = d.get_mut(mask).unwrap();
+    (m.repeat, m.is_mask, m.visible) = (None, true, false);
+    d.create(g, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 1000, offset: 100.0 }));
+    let applied = d.with_repeats_applied(&[g]).unwrap();
+    assert!(applied.node(mask).is_some_and(|m| m.is_mask && m.children.is_empty()), "the mask stays, without its layers");
+    assert_eq!(applied.nodes().filter(|n| n.is_mask).count(), 1000, "in each copy");
+
+    // Patterns nest two deep: a source three patterns down isn't drawn, but the same source two
+    // down by another way is.
+    let mut d = Document::new("nesting");
+    let page = d.first_page().unwrap();
+    let deep = oversized(&mut d, page);
+    let [one, two] = ["One", "Two"].map(|name| d.create(page, NodeKind::Group, name, 0.0, 0.0, 10.0, 10.0).unwrap());
+    filled(&mut d, two, deep);
+    filled(&mut d, one, two);
+    let far = filled(&mut d, page, one);
+    assert!(d.with_repeats_applied(&[far]).is_ok());
+    let near = filled(&mut d, page, two);
+    assert!(d.with_repeats_applied(&[far, near]).is_err());
 }

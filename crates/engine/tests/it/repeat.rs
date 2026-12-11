@@ -305,4 +305,125 @@ fn apply_keeps_the_cell_of_a_pattern_the_group_is_the_source_of() {
     let doc = s.doc().unwrap().clone();
     assert!(s.execute("object.applyRepeat", &json!({"ids": [source]})).is_err());
     assert_eq!(s.doc().unwrap().node(source), doc.node(source));
+
+    // The cell is measured by where the group's own first layer stays, not by the group made to
+    // hold its copies (here the dot's, which takes the square's box).
+    let mut s = Session::new();
+    let dot = shape(&mut s, "shape.rectangle", (304, 4, 8, 8), json!({"fill": "#3030E0"}));
+    let square = shape(&mut s, "shape.rectangle", (300, 0, 40, 40), json!({"fill": "#E03030"}));
+    let source = group(&mut s, &[dot, square], json!({"kind": "radial", "count": 4, "offset": 0}));
+    assert_eq!(s.doc().unwrap().node(source).unwrap().children.first(), Some(&dot));
+    let filled = shape(&mut s, "shape.rectangle", (0, 0, 200, 200), json!({"fill": "#FFFFFF"}));
+    s.doc_mut().unwrap().get_mut(filled).unwrap().fills = vec![figcraft_color::Paint::pattern(source.0)];
+    run(&mut s, "object.applyRepeat", json!({"ids": [source]}));
+
+    // An auto layout frame hugging the group's height, as the source: laid out again around the
+    // copies, it would grow. Refused, nothing changed.
+    let mut s = Session::new();
+    let square = shape(&mut s, "shape.rectangle", (300, 0, 40, 40), json!({"fill": "#E03030"}));
+    let g = group(&mut s, &[square], json!({"kind": "vertical", "count": 3, "offset": 4}));
+    let mark = shape(&mut s, "shape.rectangle", (300, 50, 10, 10), json!({"fill": "#3030E0"}));
+    run(&mut s, "layout.add", json!({"ids": [g, mark]}));
+    let frame = s.doc().unwrap().node(g).unwrap().parent.unwrap();
+    let filled = shape(&mut s, "shape.rectangle", (0, 0, 200, 200), json!({"fill": "#FFFFFF"}));
+    s.doc_mut().unwrap().get_mut(filled).unwrap().fills = vec![figcraft_color::Paint::pattern(frame.0)];
+    let doc = s.doc().unwrap().clone();
+    assert!(s.execute("object.applyRepeat", &json!({"ids": [g]})).is_err());
+    assert_eq!(s.doc().unwrap().node(frame), doc.node(frame));
+    assert_eq!(s.doc().unwrap().node(g), doc.node(g));
+}
+
+/// Commands that would treat a repeated group's own layers as all there is refuse it until the
+/// repeat is applied: they would drop the copies, or repeat what they add.
+#[test]
+fn commands_that_would_drop_the_copies_ask_for_apply_first() {
+    let (mut s, g) = repeated(json!({"kind": "radial", "count": 8, "offset": 60}));
+    let cutter = shape(&mut s, "shape.rectangle", (80, 0, 40, 40), json!({"fill": "#00FF00"}));
+    let doc = s.doc().unwrap().clone();
+    for (command, ids) in [
+        ("vector.flatten", vec![g]),
+        ("component.create", vec![g]),
+        ("component.createMultiple", vec![g]),
+        ("bool.subtractEach", vec![g, cutter]),
+        ("bool.intersectEach", vec![g, cutter]),
+    ] {
+        assert!(s.execute(command, &json!({"ids": ids})).is_err(), "{command}");
+        assert_eq!(s.doc().unwrap().node(g), doc.node(g), "{command} left the group as it was");
+        assert_eq!(s.doc().unwrap().node(g).unwrap().children, doc.node(g).unwrap().children);
+    }
+    // Applied, the copies are layers like any other: Flatten traces all 8.
+    run(&mut s, "object.applyRepeat", json!({"ids": [g]}));
+    let applied = png(s.doc().unwrap(), g);
+    let v = id(&run(&mut s, "vector.flatten", json!({"ids": [g]}))["id"]);
+    let b = s.doc().unwrap().world_bounds(v).unwrap();
+    let near = |px: u32, len: f64| (f64::from(px) - len).abs() < 2.0;
+    assert!(near(applied.0, b.width()) && near(applied.1, b.height()), "{b:?} {:?}", (applied.0, applied.1));
+}
+
+/// A main component with a group in it, and an instance of it inside a group repeated 20 times.
+/// Returns the main's group, the instance and the instance's copy of the group.
+fn main_and_instance(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let petal = shape(s, "shape.rectangle", (0, 0, 10, 10), json!({"fill": "#FF0000"}));
+    let g = id(&run(s, "object.group", json!({"ids": [petal]}))["id"]);
+    let frame = id(&run(s, "object.frameSelection", json!({"ids": [g]}))["id"]);
+    let main = id(&run(s, "component.create", json!({"ids": [frame]}))["id"]);
+    let instance = id(&run(s, "instance.create", json!({"component": main, "x": 300, "y": 0}))["id"]);
+    group(s, &[instance], json!({"count": 20}));
+    let copy = s.doc().unwrap().node(instance).unwrap().children[0];
+    (g, instance, copy)
+}
+
+#[test]
+fn repeats_in_instances_follow_their_main_component() {
+    let mut s = Session::new();
+    let (g, _, copy) = main_and_instance(&mut s);
+    // An instance's group takes no repeat of its own: it is rebuilt from the main's.
+    assert!(s.execute("node.set", &json!({"ids": [copy], "props": {"repeat": {"count": 3}}})).is_err());
+    run(&mut s, "node.set", json!({"ids": [g], "props": {"repeat": {"count": 3}}}));
+    assert_eq!(s.doc().unwrap().node(copy).unwrap().repeat_shown().map(|r| r.count), Some(3), "the instance follows the main");
+
+    // The main draws 1000 copies, but the instance, repeated 20 times, would draw past the cap:
+    // refused, main and instance as they were.
+    let mut s = Session::new();
+    let (g, _, copy) = main_and_instance(&mut s);
+    let doc = s.doc().unwrap().clone();
+    assert!(s.execute("node.set", &json!({"ids": [g], "props": {"repeat": {"count": 1000}}})).is_err());
+    assert_eq!(s.doc().unwrap().node(g), doc.node(g));
+    assert_eq!(s.doc().unwrap().node(copy), doc.node(copy));
+}
+
+/// A file whose repeats are past the cap already (counts 100, 200 and 1000, nested): one rect.
+fn capped_file() -> (Session, [NodeId; 3]) {
+    use figcraft_doc::{NodeKind, Repeat, RepeatKind};
+    let mut d = Document::new("capped");
+    let mut parent = d.first_page().unwrap();
+    let mut groups = [NodeId(0); 3];
+    for (k, count) in [100, 200, 1000].into_iter().enumerate() {
+        parent = d.create(parent, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(parent).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count, offset: 2.0 }));
+        groups[k] = parent;
+    }
+    d.create(parent, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    (Session::with_document(d), groups)
+}
+
+#[test]
+fn a_repeat_capped_in_a_file_stays_editable_and_undoable() {
+    let (mut s, [_, middle, inner]) = capped_file();
+    let capped = |s: &Session, i: NodeId| s.doc().unwrap().shown_repeat(s.doc().unwrap().node(i).unwrap()).is_none();
+    assert!(capped(&s, inner));
+    // Taking the middle repeat off leaves the inner one capped as it was: not refused.
+    run(&mut s, "node.set", json!({"ids": [middle], "props": {"repeat": null}}));
+    assert!(capped(&s, inner));
+    // Lowering the inner count brings it under the cap; Undo brings the capped one back, and Redo
+    // takes it away again.
+    run(&mut s, "node.set", json!({"ids": [inner], "props": {"repeat": {"count": 5}}}));
+    assert!(!capped(&s, inner));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(capped(&s, inner));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(!capped(&s, inner));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().node(middle).unwrap().repeat.is_some(), "back to the file as it opened");
 }

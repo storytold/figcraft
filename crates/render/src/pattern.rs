@@ -16,7 +16,7 @@ use crate::paint::Prepared;
 const MAX_CELL_PX: f64 = 2048.0;
 /// How deep patterns nest (a source filled with a pattern); deeper ones, and a source filled
 /// with its own pattern, draw nothing.
-pub const MAX_DEPTH: u32 = 2;
+pub const MAX_DEPTH: u32 = figcraft_doc::MAX_PATTERN_DEPTH;
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };

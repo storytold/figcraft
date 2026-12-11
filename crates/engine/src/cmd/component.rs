@@ -527,6 +527,11 @@ fn create_refusal(doc: &Document, ids: &[NodeId]) -> Option<&'static str> {
         && doc.node(*only).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }))
     {
         Some("the layer already is a component")
+    } else if let [only] = roots(doc, &distinct).as_slice()
+        && doc.node(*only).is_some_and(|n| n.repeat_shown().is_some())
+    {
+        // The group itself would become the component, and components draw no repeat.
+        Some("the group has a repeat: apply it or take it off first")
     } else {
         None
     }

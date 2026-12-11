@@ -417,17 +417,23 @@ pub fn layers_at_opts(
             }
             return;
         }
-        // A repeated group's copies are hit as its layers: each listed once, where a copy is hit.
+        // A repeated group's copies are hit as its layers, top copy first: each layer listed once,
+        // in the topmost copy that hits it.
         let copies = n.repeat_shown().map(|_| doc.repeat_points(n, pt));
-        for c in n.paint_order().rev() {
-            for &p in copies.as_deref().unwrap_or(std::slice::from_ref(&pt)) {
+        for &p in copies.as_deref().unwrap_or(std::slice::from_ref(&pt)) {
+            for c in n.paint_order().rev() {
                 let before = out.len();
                 rec(doc, c, p, tol, depth + 1, result, opts, image, out);
                 if out.len() > before && masked_out(doc, n, c, p) {
                     out.truncate(before);
                 }
-                if out.len() > before {
-                    break;
+                let mut k = before;
+                while k < out.len() {
+                    if out[at..before].iter().any(|(i, _)| *i == out[k].0) {
+                        out.remove(k);
+                    } else {
+                        k += 1;
+                    }
                 }
             }
         }

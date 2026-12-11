@@ -160,6 +160,11 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
     for r in roots {
         layers_to_cut(doc, r, &mut items);
     }
+    // A cut inside a repeated group would be repeated with its cutter.
+    let repeated = items.iter().chain([&cutter]).flat_map(|i| doc.ancestors(*i)).find_map(|a| doc.node(a).filter(|n| doc.shown_repeat(n).is_some()));
+    if let Some(n) = repeated {
+        return Err(bad(cmd, format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
+    }
     let last = items.len().saturating_sub(1);
     let mut groups = Vec::with_capacity(items.len());
     for (k, item) in items.into_iter().enumerate() {
