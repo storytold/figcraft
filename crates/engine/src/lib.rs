@@ -621,6 +621,8 @@ mod motion_svg_tests;
 #[cfg(test)]
 mod motion_video_tests;
 #[cfg(test)]
+mod motion_webm_tests;
+#[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
 mod moved_by_tests;

@@ -51,7 +51,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (page, ids) = exported(s, p)?;
     let doc = s.doc()?;
-    let mut setting = export_setting(p)?;
+    let mut setting = export_setting(p, "svg")?;
     setting.format = ExportFormat::Svg;
     let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
     let out = animated_svg(doc, page, &ids, &setting, timeline)?;
@@ -92,11 +92,11 @@ pub(super) fn exported(s: &Session, p: &Value) -> Result<(NodeId, Vec<NodeId>)> 
     Ok((page, ids))
 }
 
-/// `file.export`'s SVG options, read the way it reads them.
-fn export_setting(p: &Value) -> Result<ExportSetting> {
+/// `file.export`'s options for `format` (an image format), read the way it reads them.
+pub(super) fn export_setting(p: &Value, format: &str) -> Result<ExportSetting> {
     let mut q = p.clone();
     if let Some(o) = q.as_object_mut() {
-        o.insert("format".into(), json!("svg"));
+        o.insert("format".into(), json!(format));
     }
     super::super::file::export_setting(CMD, ExportSetting::default(), &q)
 }
