@@ -381,6 +381,21 @@ impl Session {
         let parent = frame_at(doc, page, p, &[]).unwrap_or(page);
         Ok(super::handles::pencil_color(doc, parent))
     }
+
+    /// Cmd/Ctrl-click with the Pencil: the stroke under the pointer gives the Pencil its colour
+    /// (when the top visible stroke paint is solid), weight and brush (none for a plain stroke).
+    /// False when no layer with a visible stroke is there.
+    pub(super) fn pencil_pick_up(&mut self, ev: &PointerEvent) -> Result<bool> {
+        let page = self.page()?;
+        let doc = self.doc()?;
+        let Some(n) = self.hit_pick(doc, page, ev.p(), ev.tol() * 2.0, true).and_then(|id| doc.node(id)) else { return Ok(false) };
+        let Some(paint) = n.strokes.iter().rev().find(|p| p.visible).filter(|_| n.stroke.weight > 0.0) else { return Ok(false) };
+        let weight = n.stroke.weight.clamp(*crate::board::INK_WEIGHTS.start(), *crate::board::INK_WEIGHTS.end());
+        let (color, brush) = (paint.solid_color().or(self.tool.pencil_ink.color), n.stroke.brush.clone());
+        self.tool.pencil_ink = super::Ink { color, weight };
+        self.tool.pencil_brush = brush;
+        Ok(true)
+    }
 }
 
 /// How far apart, in screen pixels, the samples of an ink stroke are kept before it is smoothed.

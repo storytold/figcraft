@@ -108,6 +108,43 @@ fn the_pencil_records_pressure_and_its_brush() {
     assert!(last.stroke.profile().is_none() && last.stroke.brush.is_none());
 }
 
+/// Cmd/Ctrl-click with the Pencil on a stroke picks up its colour, weight and brush instead of
+/// drawing, so the next stroke matches it; a plain stroke clears the brush.
+#[test]
+fn a_cmd_click_with_the_pencil_picks_up_a_strokes_style() {
+    let mut s = Session::new();
+    let v = line(&mut s);
+    s.execute("node.set", &json!({"id": v, "props": {"strokes": ["#FF0000"], "strokeWeight": 6}})).unwrap();
+    s.execute("stroke.brush", &json!({"ids": [v], "preset": "ink"})).unwrap();
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let cmd = |kind, x, y| PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    let before = s.doc().unwrap().nodes().count();
+    s.pointer(&cmd(PointerKind::Down, 100.0, 1.0)).unwrap();
+    s.pointer(&cmd(PointerKind::Up, 100.0, 1.0)).unwrap();
+    assert_eq!(s.doc().unwrap().nodes().count(), before, "the pickup draws nothing");
+    // The next stroke, drawn without Cmd, has the picked-up style.
+    let draw = |s: &mut Session, y: f64| {
+        for (kind, x) in [(PointerKind::Down, 0.0), (PointerKind::Move, 50.0), (PointerKind::Move, 100.0), (PointerKind::Up, 100.0)] {
+            s.pointer(&PointerEvent::at(kind, x, y + x / 5.0, 1.0)).unwrap();
+        }
+        s.doc().unwrap().nodes().filter(|n| matches!(n.kind, NodeKind::Vector { .. })).max_by_key(|n| n.id).unwrap().clone()
+    };
+    let drawn = draw(&mut s, 200.0);
+    assert_ne!(drawn.id, v);
+    assert_eq!(drawn.strokes.first().and_then(|p| p.solid_color()).map(|c| c.to_hex()), Some("FF0000".into()));
+    assert_eq!(drawn.stroke.weight, 6.0);
+    assert_eq!(drawn.stroke.brush.as_ref().map(|b| b.preset.as_str()), Some("ink"));
+    // Picking up a plain stroke clears the brush.
+    s.pointer(&cmd(PointerKind::Down, 50.0, 210.0)).unwrap();
+    s.pointer(&cmd(PointerKind::Up, 50.0, 210.0)).unwrap();
+    assert!(s.tool.pencil_brush.is_some(), "a brushed stroke keeps the brush");
+    s.execute("stroke.brush", &json!({"ids": [drawn.id], "preset": null})).unwrap();
+    s.pointer(&cmd(PointerKind::Down, 50.0, 210.0)).unwrap();
+    s.pointer(&cmd(PointerKind::Up, 50.0, 210.0)).unwrap();
+    assert!(s.tool.pencil_brush.is_none(), "a plain stroke clears the brush");
+    assert!(draw(&mut s, 600.0).stroke.brush.is_none());
+}
+
 /// The Pencil draws black on a light page and white on a dark page or inside a dark frame, the
 /// rule new text follows (#1741; Figma: "in black, unless you're sketching on a dark canvas or
 /// frame"), and the stroke in progress previews in that colour.
