@@ -28,7 +28,7 @@ pub use select_layer::open_select_layer;
 use select_layer::{SELECT_LAYER, select_layer_ask_id, select_layer_menu};
 #[cfg(test)]
 pub(crate) use tree::{AIM_REST, HOVER_DELAY, heading_for, in_triangle};
-use tree::{At, SubmenuOptions, menu_frame, plain_row_hover, set_open, submenu_at};
+use tree::{At, SubmenuOptions, item_row, menu_frame, plain_row_hover, set_open, submenu_at};
 pub(crate) use tree::{forget_tree, item, popup_submenu, separator, submenu};
 
 /// Commands the UI layer implements itself (dialogs and platform actions).
@@ -200,7 +200,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 copy_file_id(app, uid);
             }
         }
-        "edit.findReplace" => app.ui.find = Some((String::new(), String::new())),
+        "edit.findReplace" => app.ui.find = Some(Default::default()),
         // The Actions palette invokes commands without parameters. These values are edited in
         // Preferences; sending an empty object would either fail or silently reset a preference.
         "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" => {
@@ -332,7 +332,15 @@ fn is_plugin_command(id: &str) -> bool {
     id.starts_with("plugins.") || id.starts_with("plugin.")
 }
 
-/// Draw one level of the main menu: `prefix` is the menu path ("File", "Edit/Copy as").
+/// Command `id`'s row is highlighted: with Shift held on Select matching, the canvas outlines the
+/// layers it would select.
+fn preview_matching(app: &mut FigApp, ctx: &egui::Context, id: &str) {
+    if id == "select.matching" && ctx.input(|i| i.modifiers.shift) {
+        app.ui.match_preview = true;
+    }
+}
+
+/// Draw one level of the main menu:`prefix` is the menu path ("File", "Edit/Copy as").
 fn menu_level(app: &mut FigApp, ui: &mut Ui, prefix: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     // The installed plugins head the Plugins menu.
@@ -364,8 +372,13 @@ fn menu_level(app: &mut FigApp, ui: &mut Ui, prefix: &str) -> bool {
             // One window in the browser.
             let enabled = available(m.id) && !(m.id == "window.new" && ui.ctx().embed_viewports());
             let checked = figcraft_engine::cmd::view::checked(&app.session, m.id).unwrap_or(false);
-            if item(ui, &i18n::menu_item(m.id, m.label), crate::shortcuts::shortcut(m.id).unwrap_or(""), enabled, checked, &t) && enabled {
+            let (hit, highlighted) =
+                item_row(ui, &i18n::menu_item(m.id, m.label), crate::shortcuts::shortcut(m.id).unwrap_or(""), enabled, checked, &t);
+            if hit && enabled {
                 clicked = Some(m.id);
+            }
+            if highlighted {
+                preview_matching(app, ui.ctx(), m.id);
             }
         } else if let Some(rest) = m.menu.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) {
             let sub = rest.split('/').next().unwrap_or(rest).to_string();
@@ -455,6 +468,9 @@ const TOP_MENUS: &[&str] = &[
 /// colour picker and palette popups.
 pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
+    // Set again below while Shift is held on Select matching; the canvas drew before the menus,
+    // so a change repaints it.
+    let previewed = std::mem::take(&mut app.ui.match_preview);
     // A closed menu forgets its open submenus (and a context menu opened somewhere else starts
     // afresh), so neither reopens with a stale submenu showing.
     if !app.ui.main_menu {
@@ -736,6 +752,9 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
     }
     crate::colorpicker::show(app, ctx);
     palette(app, ctx);
+    if app.ui.match_preview != previewed {
+        ctx.request_repaint();
+    }
 }
 
 /// The context menu's Copy as submenu: its key in the tree, and the marker row in the entries.

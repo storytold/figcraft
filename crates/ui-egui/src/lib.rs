@@ -91,6 +91,8 @@ mod emoji_font_tests;
 #[cfg(test)]
 mod eraser_bar_tests;
 #[cfg(test)]
+mod find_results_tests;
+#[cfg(test)]
 mod image_double_click_tests;
 #[cfg(test)]
 mod ink_bar_pens_tests;
@@ -292,6 +294,8 @@ mod make_slot_naming_tests;
 #[cfg(test)]
 mod markdown_panel_tests;
 #[cfg(test)]
+mod match_preview_tests;
+#[cfg(test)]
 mod measure_nudge_tests;
 #[cfg(test)]
 mod menu_aim_tests;
@@ -315,6 +319,8 @@ mod mirror_tests;
 mod missing_fonts_tests;
 #[cfg(test)]
 mod motion_animation_tests;
+#[cfg(test)]
+mod motion_audio_tests;
 #[cfg(test)]
 mod motion_timeline_tests;
 #[cfg(test)]
@@ -694,6 +700,9 @@ pub struct UiState {
     pub palette_hi: usize,
     /// The palette ignores one outside click after opening (the click that opened it).
     pub palette_armed: bool,
+    /// Shift is held on Select matching (a menu row or the palette's highlighted row): the canvas
+    /// outlines the layers it would select. Set by the menus, drawn by the canvas a frame later.
+    pub match_preview: bool,
     /// The context menu has been drawn at least once (its opening frame's press is spared).
     pub context_menu_shown: bool,
     /// This frame's Actions toolbar button rect: presses on it toggle, never dismiss.
@@ -859,7 +868,8 @@ pub struct UiState {
     /// The Design panel's Export section shows its preview.
     pub export_thumb: bool,
     pub zoom_menu: bool,
-    pub find: Option<(String, String)>,
+    /// The Find and replace window, while open.
+    pub find: Option<dialogs::FindUi>,
     /// The Rename layers dialog (several layers), while open.
     pub batch_rename: Option<dialogs::BatchRenameUi>,
     pub left_collapsed: bool,
@@ -971,6 +981,7 @@ impl Default for UiState {
             palette_tab: menus::PaletteTab::All,
             palette_hi: 0,
             palette_armed: false,
+            match_preview: false,
             context_menu_shown: false,
             actions_rect: None,
             variables: None,

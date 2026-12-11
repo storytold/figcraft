@@ -930,7 +930,12 @@ pub fn align_row(app: &mut FigApp, ui: &mut Ui, target: AlignTarget, can_align: 
         };
         picked.response.on_disabled_hover_text(why);
         if let Some(i) = picked.inner {
-            app.run(cmds[i], params());
+            // Shift aligns each layer to its own parent frame.
+            let mut p = params();
+            if !points && ui.input(|i| i.modifiers.shift) {
+                p["perParent"] = json!(true);
+            }
+            app.run(cmds[i], p);
         }
         if count > 2 {
             let more = icons::button(ui, Icon::DistributeH, 24.0, false, tr("Distribute and tidy"));

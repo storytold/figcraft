@@ -154,6 +154,10 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                         });
                     }
                 });
+                let pending = sections.iter().flat_map(|(_, rows)| rows).nth(app.ui.palette_hi);
+                if let Some(id) = pending.and_then(|row| row.key.strip_prefix("command:")) {
+                    super::preview_matching(app, ui.ctx(), id);
+                }
                 if run.is_none() && !menu_open && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     run = sections.iter().flat_map(|(_, rows)| rows).nth(hi).map(|row| row.key.clone());
                 }

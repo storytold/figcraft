@@ -1318,6 +1318,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-audio"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=31eba2aca48c77f0cfbba05ad3acabdca0286f42#31eba2aca48c77f0cfbba05ad3acabdca0286f42"
+dependencies = [
+ "craft-media",
+ "craft-xml",
+ "log",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-automation"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=31eba2aca48c77f0cfbba05ad3acabdca0286f42#31eba2aca48c77f0cfbba05ad3acabdca0286f42"
@@ -3204,6 +3215,7 @@ dependencies = [
 name = "figcraft-format"
 version = "0.20.0"
 dependencies = [
+ "craft-audio",
  "craft-color",
  "craft-color-transform",
  "craft-crop-geom",
@@ -3398,6 +3410,7 @@ dependencies = [
  "brotli 9.1.3",
  "brotli-decompressor 6.3.2",
  "chrono",
+ "cpal",
  "craft-automation",
  "craft-control",
  "craft-host",
