@@ -586,3 +586,32 @@ fn a_raster_export_past_the_side_limit_names_the_limit_and_the_size() {
         assert!(s.execute("file.export", &json!({"ids": [f], "format": format})).is_ok(), "{format} has no side limit");
     }
 }
+
+/// A frame fill with "show in exports" off stays on the canvas, but every exporter leaves it out:
+/// the export is transparent where it was, while the frame's contents still export. The flag is
+/// set through `node.set` and `fill.set` and survives a save and reopen.
+#[test]
+fn a_fill_hidden_from_exports_shows_on_the_canvas_only() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 40.0, 40.0, true);
+    set(&mut s, &[f], json!({"fills": [{"type": "solid", "color": "#FF0000", "showInExport": false}]}));
+    rect(&mut s, 10.0, 10.0, 20.0, 20.0, "#0000FF", Some(f));
+    let (exported, canvas) = export_vs_canvas(s.doc().unwrap(), &[f]);
+    assert_eq!(canvas.get_pixel(2, 2).0, [255, 0, 0, 255], "the canvas draws the fill");
+    assert_eq!(exported.get_pixel(2, 2).0[3], 0, "the export is transparent where the fill was");
+    assert_eq!(exported.get_pixel(20, 20).0, canvas.get_pixel(20, 20).0, "the frame's contents still export");
+    let vectors = |s: &mut Session| ["svg", "pdf"].map(|format| export(s, json!({"ids": [f], "format": format})));
+    let hidden = vectors(&mut s);
+    assert!(!text(&hidden[0]).to_ascii_lowercase().contains("ff0000"), "the SVG leaves the fill out");
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let (back, _) = figcraft_format::load_bytes(&bytes).unwrap();
+    assert!(!back.node(f).unwrap().fills[0].show_in_export, "the flag survives a save and reopen");
+    ex(&mut s, "fill.set", json!({"ids": [f], "index": 0, "showInExport": true, "visible": false}));
+    assert_eq!(vectors(&mut s)[1], hidden[1], "the PDF is the one of a frame with its fill hidden");
+    ex(&mut s, "fill.set", json!({"ids": [f], "index": 0, "visible": true}));
+    let (exported, _) = export_vs_canvas(s.doc().unwrap(), &[f]);
+    assert_eq!(exported.get_pixel(2, 2).0, [255, 0, 0, 255], "turned back on, the fill exports");
+    let shown = vectors(&mut s);
+    assert!(text(&shown[0]).to_ascii_lowercase().contains("ff0000"), "turned back on, the SVG has the fill");
+    assert_ne!(shown[1], hidden[1], "turned back on, the PDF has the fill");
+}

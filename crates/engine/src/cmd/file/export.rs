@@ -76,6 +76,7 @@ pub fn export_bytes_with(doc: &Document, ids: &[NodeId], setting: &ExportSetting
 /// What Copy as PNG puts on the clipboard: the layers together, at 2x (in the document's colour
 /// profile; the clipboard wants sRGB).
 pub fn copy_png(doc: &Document, ids: &[NodeId]) -> Option<figcraft_render::Pixmap> {
+    let doc = &*doc.for_export();
     let area = export_area(doc, ids, &ExportSetting::default())?;
     figcraft_render::render_area(doc, &crate::cmd::edit::z_sorted(doc, ids), area, 2.0)
 }
@@ -479,7 +480,7 @@ pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result
         return Err(EngineError::Disabled("file.exportFramesPdf".into(), "the page has no visible frames".into()));
     }
     let groups: Vec<Vec<NodeId>> = frames.iter().map(|f| vec![*f]).collect();
-    Ok((pdf_bytes(&doc.in_srgb(), &groups, print, None)?, frames.len()))
+    Ok((pdf_bytes(&doc.for_export().in_srgb(), &groups, print, None)?, frames.len()))
 }
 
 /// Every top-level frame of a page (reading order), one PDF page each.

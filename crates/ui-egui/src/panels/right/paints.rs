@@ -421,6 +421,24 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             }
         }
     }
+    // A frame's fills can stay on the canvas but out of its exports (each paint's own flag).
+    if fills
+        && !region
+        && let Some(l) = list.as_ref().filter(|l| !l.is_empty())
+        && crate::selection_cache::every(doc, sel, |n| n.kind.is_frame_like())
+    {
+        let on = l.iter().filter(|p| p.show_in_export).count();
+        let shown = (on == 0 || on == l.len()).then_some(on > 0);
+        row(ui, 32.0, |ui| {
+            if widgets::checkbox_tri(ui, shown, tr("Show in exports")) {
+                let _ = app.session.begin_interaction("Show in exports");
+                for i in 0..l.len() {
+                    let _ = app.session.execute("fill.set", &json!({"ids": ids, "index": i, "showInExport": shown != Some(true)}));
+                }
+                let _ = app.session.commit_interaction();
+            }
+        });
+    }
     if !fills && !empty {
         let weight = common(doc, sel, |n| n.stroke.weight);
         let align = common(doc, sel, |n| n.stroke.align);

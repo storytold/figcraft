@@ -288,3 +288,27 @@ fn page_colour_picker_closes_on_an_outside_press_and_reopens_at_its_control() {
     assert!((rect.max.x - (u.app.ui.right_panel_rect.unwrap().min.x - 8.0)).abs() < 1.0);
     assert!((rect.min.y - u.app.ui.picker_button.unwrap().min.y).abs() < 1.0);
 }
+
+/// A frame's "Show in exports" checkbox keeps every one of its fills out of exports, in one undo
+/// step, and puts them back.
+#[test]
+fn show_in_exports_toggles_every_frame_fill_in_one_step() {
+    let mut s = Session::new();
+    let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    s.execute("fill.add", &json!({"ids": [f], "color": "#00FF00"})).unwrap();
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let exported = |u: &Ui| u.app.session.doc().unwrap().node(f).unwrap().fills.iter().map(|p| p.show_in_export).collect::<Vec<_>>();
+    assert_eq!(exported(&u), [true, true]);
+    let b = button(&mut u, "Show in exports");
+    click(&mut u, b);
+    assert_eq!(exported(&u), [false, false]);
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(exported(&u), [true, true], "one undo step");
+    for want in [false, true] {
+        let b = button(&mut u, "Show in exports");
+        click(&mut u, b);
+        assert_eq!(exported(&u), [want, want], "each click flips every fill");
+    }
+}

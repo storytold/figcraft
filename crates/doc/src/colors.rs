@@ -153,4 +153,21 @@ impl Document {
         d.set_color_profile(ColorProfile::Srgb, true);
         std::borrow::Cow::Owned(d)
     }
+
+    /// This document as the exporters draw it: fills hidden from exports
+    /// ([`figcraft_color::Paint::show_in_export`] off) turned off (a copy only when there are any).
+    pub fn for_export(&self) -> std::borrow::Cow<'_, Document> {
+        let hidden = |n: &Node| n.fills.iter().any(|p| !p.show_in_export);
+        if !self.ids().any(|i| self.node(i).is_some_and(hidden)) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut d = self.clone();
+        let ids: Vec<_> = d.ids().collect();
+        for i in ids {
+            if let Some(n) = d.node_mut(i) {
+                n.fills.iter_mut().filter(|p| !p.show_in_export).for_each(|p| p.visible = false);
+            }
+        }
+        std::borrow::Cow::Owned(d)
+    }
 }

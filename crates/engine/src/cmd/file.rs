@@ -394,6 +394,7 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
     if ids.is_empty() {
         return Err(nothing());
     }
+    let doc = &*doc.for_export();
     let drawn = drawn_layers(doc, ids, setting);
     if setting.format.is_vector() {
         figcraft_render::check_export_depth(doc, &drawn).map_err(|e| EngineError::Other(e.to_string()))?;

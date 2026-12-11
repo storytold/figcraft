@@ -232,7 +232,12 @@ fn eq_opt_exact<T: Serialize + PartialEq>(a: &Option<T>, b: &Option<T>) -> bool 
 }
 
 fn eq_paint(a: &Paint, b: &Paint) -> bool {
-    if a.visible != b.visible || a.blend != b.blend || !eq_f32(&a.opacity, &b.opacity) || !eq_f32(&a.color_alpha, &b.color_alpha) {
+    if a.visible != b.visible
+        || a.show_in_export != b.show_in_export
+        || a.blend != b.blend
+        || !eq_f32(&a.opacity, &b.opacity)
+        || !eq_f32(&a.color_alpha, &b.color_alpha)
+    {
         return false;
     }
     match (&a.kind, &b.kind) {

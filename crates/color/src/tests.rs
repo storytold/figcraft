@@ -355,3 +355,15 @@ fn a_turned_and_mirrored_crop_is_kept_and_stays_mirrored() {
     assert!(!ImagePaint::is_upright(folded), "still mirrored: {folded:?}");
     assert_eq!(ImagePaint::image_bounds(folded), covered, "the picture covers the same part of the box");
 }
+
+#[test]
+fn show_in_export_defaults_on_and_is_written_only_when_off() {
+    let on = Paint::solid(Color::BLACK);
+    let v = serde_json::to_value(&on).unwrap();
+    assert!(v.get("showInExport").is_none(), "older files and readers see no new key");
+    assert!(serde_json::from_value::<Paint>(v).unwrap().show_in_export, "a paint without the key exports");
+    let off = Paint { show_in_export: false, ..on.clone() };
+    let back: Paint = serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap();
+    assert!(!back.show_in_export);
+    assert_ne!(back, on, "the flag is part of what a paint is");
+}

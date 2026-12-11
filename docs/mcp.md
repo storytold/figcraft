@@ -460,6 +460,11 @@ whatever FigCraft's settings say, as above.
   `isolation:isolate`, a PDF isolated group). Plus darker is exact in renders and pixel exports;
   PDF has no such mode (multiply) and SVG writes the CSS `plus-darker` keyword. Inspecting a layer
   reports a paint's `blend` when it isn't normal.
+- **Fills hidden from exports**: a fill with `showInExport: false` (`fill.set {index,
+  showInExport}`, or in a paint passed to `node.set {fills}`) still draws on the canvas, but the
+  PNG, JPG, WebP, SVG, PDF and Vector Drawable exports and Copy as PNG leave it out, so an export of
+  a frame is transparent where that fill was. The Fill section shows it as the "Show in exports"
+  checkbox under a frame's fills.
 - **Drop shadows** hide behind what their layer covers, its fills (translucent and 0% ones too)
   and strokes, unless the effect has `showBehind: true`; groups, and layers whose pixels a layer
   blur or texture moves, hide them behind their pixels instead. SVG exports cut them out the same
