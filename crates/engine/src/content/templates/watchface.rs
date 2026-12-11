@@ -46,7 +46,7 @@ pub fn build(kit: &mut Kit) -> Result<()> {
 
     // Active face: fumé gradient dial, minute track, applied indices, hands at
     // the 10:08:36 preview time and a row of complications.
-    let face = kit.frame(page, "Watch face", [0.0, 0.0, 466.0, 466.0], json!({"fill": "Dial/Background"}))?;
+    let face = kit.frame(page, "Watch face", [0.0, 0.0, 466.0, 466.0], json!({"fill": "Dial/Background", "cornerRadius": 233.0, "clip": true}))?;
     kit.ellipse(face, "bg_outer_ring", [8.0, 8.0, 450.0, 450.0], json!({"fills": [], "stroke": "#1E293B", "strokeWeight": 1.5}))?;
     kit.ellipse(
         face,
@@ -84,8 +84,8 @@ pub fn build(kit: &mut Kit) -> Result<()> {
         )?;
     }
 
-    hand(kit, face, "hand_hour", 133.0, 24.0, 11.0, 304.0, "Dial/Text")?;
-    hand(kit, face, "hand_minute", 195.0, 28.0, 7.0, 48.0, "Dial/Text")?;
+    hand(kit, face, "hand_hour", 133.0, 24.0, 11.0, 304.3, "Dial/Text")?;
+    hand(kit, face, "hand_minute", 195.0, 28.0, 7.0, 51.6, "Dial/Text")?;
     hand(kit, face, "hand_second", 200.0, 48.0, 2.5, 216.0, "Dial/Accent")?;
     kit.ellipse(face, "hand_cap", [225.0, 225.0, 16.0, 16.0], json!({"fill": "Dial/Accent"}))?;
 
@@ -102,7 +102,7 @@ pub fn build(kit: &mut Kit) -> Result<()> {
 
     // AOD twin: same layout language at a fraction of the brightness — grey
     // hands and cardinal indices only, no second hand, no complications row.
-    let aod = kit.frame(page, "Watch face AOD", [506.0, 0.0, 466.0, 466.0], json!({"fill": "#000000"}))?;
+    let aod = kit.frame(page, "Watch face AOD", [506.0, 0.0, 466.0, 466.0], json!({"fill": "#000000", "cornerRadius": 233.0, "clip": true}))?;
     kit.ellipse(aod, "bg_dial_aod", [23.0, 23.0, 420.0, 420.0], json!({"fills": [], "stroke": "#52525B", "strokeWeight": 1.5}))?;
     for i in [0, 3, 6, 9] {
         let a = i as f64 * 30.0;
@@ -114,8 +114,8 @@ pub fn build(kit: &mut Kit) -> Result<()> {
             json!({"fill": "#52525B", "rotation": -a}),
         )?;
     }
-    hand(kit, aod, "hand_hour_aod", 133.0, 24.0, 11.0, 304.0, "#D4D4D8")?;
-    hand(kit, aod, "hand_minute_aod", 195.0, 28.0, 7.0, 48.0, "#D4D4D8")?;
+    hand(kit, aod, "hand_hour_aod", 133.0, 24.0, 11.0, 304.3, "#D4D4D8")?;
+    hand(kit, aod, "hand_minute_aod", 195.0, 28.0, 7.0, 51.6, "#D4D4D8")?;
     kit.ellipse(aod, "hand_cap_aod", [225.0, 225.0, 16.0, 16.0], json!({"fill": "#71717A"}))?;
     text_at(kit, aod, "comp_date_aod", "18 OCT", "Time/Date", "Dial/Muted", 0.0, 308.0, 466.0)?;
 
