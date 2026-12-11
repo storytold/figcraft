@@ -16,7 +16,10 @@ use crate::theme::Tokens;
 /// How far the "+" sits right of the frame, from its edge to its centre (screen points).
 const REACH: f32 = 20.0;
 
-/// The frame the "+" was last shown for, kept while the pointer crosses over to it.
+/// The frame the "+" was last shown for: its document's uid, its page and its id.
+type Shown = (u64, NodeId, NodeId);
+
+/// Where [`Shown`] is kept while the pointer crosses over to the "+".
 fn shown_id() -> Id {
     Id::unique("frame_add")
 }
@@ -59,19 +62,22 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         && !app.session.doc().is_ok_and(figcraft_engine::board::is_board)
         && app.session.ds().is_ok_and(|ds| ds.text_edit.is_none());
     let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|p| idle && app.canvas.rect.contains(*p));
-    let was: Option<NodeId> = ctx.data(|d| d.get_temp(shown_id()));
+    // Ids are per document: the frame is remembered with its document and page.
+    let Ok(here) = app.session.ds().map(|ds| (ds.uid, ds.page)) else { return };
+    let was: Option<Shown> = ctx.data(|d| d.get_temp(shown_id()));
     // The frame last shown keeps its "+" while the pointer is on it, its "+" or the room between.
-    let kept = was.filter(|w| {
+    let kept = was.filter(|w| (w.0, w.1) == here).map(|w| w.2).filter(|w| {
         pointer.zip(place(app, *w)).is_some_and(|(p, (r, c))| r.union(Rect::from_center_size(c, vec2(2.0, 2.0) * RADIUS)).expand(2.0).contains(p))
             && eligible(app, *w)
     });
     let target = kept.or_else(|| pointer.and_then(|p| frame_at(app, p)));
-    if target != was {
+    let now = target.map(|t| (here.0, here.1, t));
+    if now != was {
         ctx.data_mut(|d| {
-            if let Some(t) = target {
+            if let Some(t) = now {
                 d.insert_temp(shown_id(), t);
             } else {
-                d.remove::<NodeId>(shown_id());
+                d.remove::<Shown>(shown_id());
             }
         });
     }

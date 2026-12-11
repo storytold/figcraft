@@ -79,6 +79,31 @@ fn a_hidden_frame_loses_its_plus() {
     assert!(find(&mut u, Role::Button, "Add a copy beside").is_empty());
 }
 
+/// Ids are per document: in another file, a frame with the shown one's id doesn't keep the "+"
+/// (here a layer on top covers it, so a fresh hover finds no frame).
+#[test]
+fn another_document_doesnt_keep_the_plus() {
+    let (mut u, a, _) = two_frames();
+    assert!(!find(&mut u, Role::Button, "Add a copy beside").is_empty());
+    let s = &mut u.app.session;
+    s.execute("file.new", &json!({})).unwrap();
+    let mut made = None;
+    // Make frames until one takes the shown frame's id in this document.
+    for _ in 0..8 {
+        let f = NodeId(s.execute("frame.create", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap()["id"].as_u64().unwrap());
+        if f == a {
+            made = Some(f);
+            break;
+        }
+    }
+    assert!(made.is_some(), "a frame with the same id in the other document");
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let over = u.app.to_screen(200.0, 150.0);
+    u.frame(vec![Event::PointerMoved(over)]);
+    assert!(find(&mut u, Role::Button, "Add a copy beside").is_empty());
+}
+
 #[test]
 fn with_alt_the_plus_adds_an_empty_frame() {
     let (mut u, a, _) = two_frames();

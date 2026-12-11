@@ -171,17 +171,25 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
         .or_else(|| row.iter().filter_map(|(_, r)| (r.x1 <= b.x0).then_some(b.x0 - r.x1)).min_by(f64::total_cmp))
         .unwrap_or(100.0);
     let step = b.width() + gap;
+    // A layer that stays (it starts left of the frame's right edge) but reaches into the new
+    // frame's place would end up under it.
+    if row.iter().any(|(c, r)| !right.contains(c) && r.x0 < b.x1 + step && r.x1 > b.x0 + step) {
+        return Err(EngineError::Disabled(CMD.into(), "a layer reaching past its right edge is in the way".into()));
+    }
     let index = doc.index_in_parent(id).map(|i| i + 1);
+    let (w, h, transform) = (n.width, n.height, n.transform);
     let empty = boolean(p, "empty") == Some(true);
     let doc = s.doc_mut()?;
     for c in &right {
         super::arrange::move_world(doc, *c, step, 0.0)?;
     }
     // Run in this command, not through `execute`, so the push and the new frame are one undo step.
-    // The empty frame fills the box the push made room for (a turned frame's bounds, unturned).
     let made = if empty {
-        frame_create(s, &json!({"x": b.x0 + step, "y": b.y0, "width": b.width(), "height": b.height(), "parent": page, "index": index}))?["id"]
-            .clone()
+        let made = frame_create(s, &json!({"x": 0, "y": 0, "width": w, "height": h, "parent": page, "index": index}))?["id"].clone();
+        // The frame's size and turn, where a copy would go.
+        let nid = crate::params::id_of(&made).ok_or_else(|| bad(CMD, "no frame made"))?;
+        s.doc_mut()?.get_mut(nid)?.transform = figcraft_geom::Affine::translate((step, 0.0)) * transform;
+        made
     } else {
         super::edit::duplicate(s, &json!({"ids": [id], "dx": step, "dy": 0}))?["ids"][0].clone()
     };

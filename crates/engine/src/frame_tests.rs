@@ -109,20 +109,36 @@ fn add_beside_leaves_hidden_and_locked_layers_alone() {
     assert_eq!((count(&s), left(&s, copy), left(&s, locked)), (n, at, 1000.0), "refused, nothing made or moved");
 }
 
-/// With Alt beside a turned frame, the empty frame fills the room its bounds made: it doesn't
+/// With Alt beside a turned frame, the empty frame has the frame's size and turn, and doesn't
 /// overlap the pushed neighbour.
 #[test]
-fn add_beside_empty_fits_the_room_beside_a_turned_frame() {
+fn add_beside_empty_keeps_a_turned_frames_size_and_turn() {
     let mut s = Session::new();
     let a = frame(&mut s, 0.0, 0.0);
     s.execute("node.set", &json!({"ids": [a], "props": {"rotation": 90}})).unwrap();
     let ba = s.doc().unwrap().world_bounds(a).unwrap();
     let next = frame(&mut s, ba.x1 + 40.0, ba.y0);
     let made = id_of(&s.execute("frame.addBeside", &json!({"id": a, "empty": true})).unwrap()["id"]).unwrap();
-    let (bm, bn) = (s.doc().unwrap().world_bounds(made).unwrap(), s.doc().unwrap().world_bounds(next).unwrap());
-    assert_eq!((bm.width(), bm.height()), (ba.width(), ba.height()), "its box is the turned frame's");
+    let doc = s.doc().unwrap();
+    let (na, nm) = (doc.node(a).unwrap(), doc.node(made).unwrap());
+    assert_eq!((nm.width, nm.height), (na.width, na.height), "the frame's own size");
+    let (bm, bn) = (doc.world_bounds(made).unwrap(), doc.world_bounds(next).unwrap());
+    assert_eq!((bm.width(), bm.height(), bm.y0), (ba.width(), ba.height(), ba.y0), "and its turn");
     assert_eq!(bm.x0 - ba.x1, 40.0);
     assert_eq!(bn.x0 - bm.x1, 40.0, "the neighbour sits the gap past it");
+}
+
+/// A layer that starts beside the frame but reaches into the new frame's place stays, so the
+/// "+" is refused instead of putting a frame over it.
+#[test]
+fn add_beside_refuses_when_a_staying_layer_reaches_into_the_place() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    let wide = id_of(&s.execute("shape.rectangle", &json!({"x": 150, "y": 20, "width": 200, "height": 20})).unwrap()["id"]).unwrap();
+    let n = s.doc().unwrap().node(s.ds().unwrap().page).unwrap().children.len();
+    assert!(s.execute("frame.addBeside", &json!({"id": a})).is_err());
+    assert_eq!(s.doc().unwrap().node(s.ds().unwrap().page).unwrap().children.len(), n);
+    assert_eq!(left(&s, wide), 150.0);
 }
 
 /// #1691: the iPhone 17 family is there, and a preset named like a prototype device has its size.
