@@ -16,9 +16,10 @@ struct GroupDocCheckpoint {
     group_step: Option<usize>,
     /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
     image_edits: Vec<cmd::image::ImageEdit>,
-    /// The document and selection a gesture open at the start (a text edit) began from: when the
-    /// group finishes it, its step goes back to there, not to the gesture's middle.
-    gesture: Option<(Arc<Document>, Vec<NodeId>)>,
+    /// The gesture (a text edit) open at the start: a failed group brings it back, and one the
+    /// group finishes is taken back with the group's step, from where it began.
+    interaction: Option<Interaction>,
+    text_edit: Option<crate::TextEdit>,
 }
 
 struct GroupCheckpoint {
@@ -368,16 +369,24 @@ impl Session {
                 ds.history.limit = saved.limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
-                    // A gesture the group finished is taken back with it, from where it began.
-                    let (base, selection) = match &saved.gesture {
-                        Some((doc, selection)) if ds.interaction.is_none() => (doc, selection),
-                        _ => (&saved.doc, &saved.selection),
+                    // A gesture still open at the end is not in the step: it becomes one of its own.
+                    let open = ds.interaction.as_ref().map(|it| it.doc.clone());
+                    let base = match &saved.interaction {
+                        // The gesture open at the start goes on: nothing of the group is its own.
+                        Some(it) if open.as_ref().is_some_and(|o| Arc::ptr_eq(o, &it.doc)) => None,
+                        // Finished inside, it's taken back from where its own step began (no step
+                        // when it changed nothing), not from its middle.
+                        Some(_) => ds.history.undo.get(saved.undo_len).map(|e| (e.doc.clone(), e.selection.clone())),
+                        None => Some((saved.doc.clone(), saved.selection.clone())),
                     };
-                    if !Arc::ptr_eq(base, &ds.doc) && ds.interaction.is_none() {
-                        let doc = crate::fonts::fitted(base, &stand_ins);
+                    let after = open.unwrap_or_else(|| ds.doc.clone());
+                    if let Some((base, selection)) = base
+                        && !Arc::ptr_eq(&base, &after)
+                    {
+                        let doc = crate::fonts::fitted(&base, &stand_ins);
                         // Text refit to a changed stand-in alone is no edit: no step of its own.
-                        if stand_ins.is_empty() || *doc != *ds.doc {
-                            changed.push((saved.uid, doc, selection.clone(), saved.page));
+                        if stand_ins.is_empty() || *doc != *after {
+                            changed.push((saved.uid, doc, selection, saved.page));
                         }
                     }
                     ds.history.undo.truncate(saved.undo_len);
@@ -424,7 +433,8 @@ impl Session {
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
                 image_edits: ds.image_edits.clone(),
-                gesture: ds.interaction.as_ref().map(|it| (it.doc.clone(), it.selection.clone())),
+                interaction: ds.interaction.clone(),
+                text_edit: ds.text_edit.clone(),
             })
             .collect();
         let before = GroupCheckpoint {
@@ -473,6 +483,8 @@ impl Session {
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
                 ds.image_edits = saved.image_edits;
+                ds.interaction = saved.interaction;
+                ds.text_edit = saved.text_edit;
                 cmd::image::forget_own_writes(ds);
             }
         }

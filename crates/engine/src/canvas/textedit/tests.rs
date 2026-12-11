@@ -786,6 +786,75 @@ fn a_batch_ending_the_edit_undoes_the_whole_session() {
     assert_eq!(data(&s, ids[1]).characters, "Two");
 }
 
+/// A batch that starts another session, left open, keeps the step of the one it ended: two undos
+/// take back the second session, then the first.
+#[test]
+fn a_batch_starting_another_session_keeps_the_first_ones_step() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    s.execute("command.batch", &json!({"commands": [{"command": "text.edit.begin", "params": {"ids": ids}}]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "?"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[1]).characters, "Two!");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
+/// A batch ending the edit of a new text left empty adds no step that would bring it back.
+#[test]
+fn a_batch_ending_an_unused_new_text_adds_no_step() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["Hi"]);
+    begin(&mut s, ids[0], Some(0), true).unwrap();
+    key(&mut s, "SelectAll", false, false, false).unwrap();
+    key(&mut s, "Delete", false, false, false).unwrap();
+    let depth = s.ds().unwrap().history.undo.len();
+    s.execute("command.batch", &json!({"commands": [{"command": "text.edit.end", "params": {}}]})).unwrap();
+    assert!(s.doc().unwrap().node(ids[0]).is_none());
+    assert_eq!(s.ds().unwrap().history.undo.len(), depth);
+}
+
+/// A batch that fails after ending the edit brings the session back, still undoable as one step.
+#[test]
+fn a_failed_batch_brings_back_the_running_session() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    let commands = json!({"commands": [{"command": "text.edit.end", "params": {}}, {"command": "no.such.command", "params": {}}]});
+    assert!(s.execute("command.batch", &commands).is_err());
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.others.len()), Some(1));
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
+/// A request to edit no text layer is refused without ending the running session.
+#[test]
+fn a_refused_begin_keeps_the_running_session() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    let frame = crate::params::id_of(&s.execute("frame.create", &json!({"x": 0, "y": 400, "width": 50, "height": 50})).unwrap()["id"]).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "X"})).unwrap();
+    let depth = s.ds().unwrap().history.undo.len();
+    assert!(s.execute("text.edit.begin", &json!({"ids": [frame]})).is_err());
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.others.len()), Some(1));
+    assert_eq!(s.ds().unwrap().history.undo.len(), depth);
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
 /// An IME's byte-counted delete takes the same number of characters from every layer: one
 /// two-byte character in the first is one character in the others.
 #[test]

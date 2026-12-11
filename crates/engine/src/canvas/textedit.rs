@@ -146,17 +146,24 @@ pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -
 /// undo step. The first is the layer the IME and the panels follow. Layers that aren't text, a
 /// board object's text and a widget's field are left out (an error when none is left).
 pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
-    // A running edit ends first, a step of its own: a new layer it made, left empty, goes with
-    // it, and nothing of it carries into this session's step.
-    end(s)?;
     let doc = s.doc()?;
+    // Layers the running edit removes when it ends (left empty) aren't there to edit next.
+    let gone = s.ds()?.text_edit.as_ref().map(|te| removed_on_end(doc, te)).unwrap_or_default();
     let mut texts: Vec<NodeId> = Vec::new();
     for &id in ids {
-        if !texts.contains(&id) && doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) && tabs_between_texts(doc, id) {
+        if !texts.contains(&id)
+            && !gone.contains(&id)
+            && doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
+            && tabs_between_texts(doc, id)
+        {
             texts.push(id);
         }
     }
     let Some((&first, rest)) = texts.split_first() else { return Err(EngineError::Other("select text layers to edit".into())) };
+    // Only a valid request ends the running edit, a step of its own: a new layer it made, left
+    // empty, goes with it, and nothing of it carries into this session's step.
+    end(s)?;
+    let doc = s.doc()?;
     let others = rest
         .iter()
         .map(|&id| {
@@ -334,6 +341,13 @@ pub fn end(s: &mut Session) -> Result<()> {
 fn emptied(doc: &Document, id: NodeId) -> bool {
     let Some(n) = doc.node(id) else { return false };
     n.kind.text().is_some_and(|t| t.characters.trim().is_empty()) && !n.parent.is_some_and(|p| crate::components::structure_locked(doc, p))
+}
+
+/// The layers of edit `te` that [`end`] removes: those left empty, but not a widget's field or a
+/// board object's text in the first place.
+fn removed_on_end(doc: &Document, te: &TextEdit) -> Vec<NodeId> {
+    let first_goes = crate::widgets::field_of(doc, te.id).is_none() && crate::board::owner_of_text(doc, te.id).is_none();
+    edited(te).filter(|&id| (id != te.id || first_goes) && emptied(doc, id)).collect()
 }
 
 /// Remove the layers of `ids` left empty ([`emptied`]) and drop the removed ones from the selection.
