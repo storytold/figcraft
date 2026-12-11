@@ -78,10 +78,80 @@ pub fn spreadsheet_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
     if !text.contains('\t') {
         return None;
     }
+    let (rows, _) = split_cells(text, '\t');
+    if !rows.iter().any(|r| r.len() > 1) {
+        return None;
+    }
+    Some(capped(rows))
+}
+
+/// Comma-separated text as `board.table`'s `cells`: a row per line and a comma between cells, a
+/// cell holding a comma, a line break or a quote quoted (`""` for a quote), the spaces around an
+/// unquoted cell dropped. Only two or more lines of the same number of cells (at least two) make a
+/// table, so prose with a stray comma, ragged lines and an unclosed quote stay text (`None`).
+/// Capped as [`spreadsheet_cells`] is.
+pub fn csv_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
+    if !text.contains(',') {
+        return None;
+    }
+    let (rows, closed) = split_cells(text, ',');
+    let columns = rows.first().map_or(0, Vec::len);
+    if !closed || rows.len() < 2 || columns < 2 || rows.iter().any(|r| r.len() != columns) {
+        return None;
+    }
+    Some(capped(rows))
+}
+
+/// Text pasted on a board as a table's cells: spreadsheet (tab-separated) cells, else
+/// comma-separated ones ([`spreadsheet_cells`], [`csv_cells`]). Comma-separated cells whose
+/// every tab is inside a quoted cell are read as such, not split on those tabs.
+pub fn pasted_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
+    if text.contains('\t')
+        && !tab_outside_csv_quotes(text)
+        && let Some(cells) = csv_cells(text)
+    {
+        return Some(cells);
+    }
+    spreadsheet_cells(text).or_else(|| csv_cells(text))
+}
+
+/// Whether `text` has a tab outside the quoted cells of comma-separated text.
+fn tab_outside_csv_quotes(text: &str) -> bool {
+    let (mut quoted, mut cell_start) = (false, true);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                }
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' if cell_start => quoted = true,
+            '\t' => return true,
+            _ => {}
+        }
+        cell_start = matches!(c, ',' | '\n' | '\r') || (cell_start && c == ' ');
+    }
+    false
+}
+
+/// `text` split into rows on line breaks and into cells on `sep`, honouring quoted cells, and
+/// whether every quote was closed. Comma-separated cells drop the spaces around them.
+fn split_cells(text: &str, sep: char) -> (Vec<Vec<String>>, bool) {
     // A spreadsheet ends its copy with a line break: no empty row after the last.
     let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\n', '\r'])).unwrap_or(text);
+    let trim = sep == ',';
+    let end_cell = |cell: &mut String, was_quoted: bool| {
+        let c = std::mem::take(cell);
+        if trim && !was_quoted { c.trim_matches(' ').to_string() } else { c }
+    };
     let (mut rows, mut row, mut cell) = (Vec::new(), Vec::new(), String::new());
-    let (mut quoted, mut cell_start) = (false, true);
+    let (mut quoted, mut cell_start, mut was_quoted) = (false, true, false);
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if quoted {
@@ -96,28 +166,36 @@ pub fn spreadsheet_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
             continue;
         }
         match c {
-            '"' if cell_start => quoted = true,
-            '\t' => row.push(std::mem::take(&mut cell)),
+            '"' if cell_start => {
+                // Spaces before a comma-separated cell's opening quote aren't part of it.
+                cell.clear();
+                (quoted, was_quoted) = (true, true);
+            }
+            // Nor are spaces after its closing quote.
+            ' ' if trim && was_quoted => {}
+            c if c == sep => row.push(end_cell(&mut cell, std::mem::take(&mut was_quoted))),
             '\r' if chars.peek() == Some(&'\n') => continue,
             '\n' | '\r' => {
-                row.push(std::mem::take(&mut cell));
+                row.push(end_cell(&mut cell, std::mem::take(&mut was_quoted)));
                 rows.push(std::mem::take(&mut row));
             }
             c => cell.push(c),
         }
-        cell_start = matches!(c, '\t' | '\n' | '\r');
+        cell_start = c == sep || matches!(c, '\n' | '\r') || (trim && cell_start && c == ' ');
     }
-    row.push(cell);
+    row.push(end_cell(&mut cell, was_quoted));
     rows.push(row);
-    if !rows.iter().any(|r| r.len() > 1) {
-        return None;
-    }
+    (rows, !quoted)
+}
+
+/// At most [`MAX_ROWS`] × [`MAX_COLUMNS`] of `rows`, and whether there were more.
+fn capped(mut rows: Vec<Vec<String>>) -> (Vec<Vec<String>>, bool) {
     let more = rows.len() > MAX_ROWS || rows.iter().any(|r| r.len() > MAX_COLUMNS);
     rows.truncate(MAX_ROWS);
     for r in &mut rows {
         r.truncate(MAX_COLUMNS);
     }
-    Some((rows, more))
+    (rows, more)
 }
 
 /// A count from 1 to `max` (`default` when missing).

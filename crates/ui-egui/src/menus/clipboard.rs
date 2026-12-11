@@ -231,8 +231,8 @@ fn is_clipboard_marker(text: &str) -> bool {
 
 /// Paste text from another app at `(cx, cy)` (`center`: centred there): a comment's link opens its
 /// thread, a prototype's link presents it, SVG imports (on a board too, even when tab-indented),
-/// spreadsheet cells on a board make a table, a web address on a board makes a link card,
-/// anything else becomes a text layer.
+/// spreadsheet or comma-separated cells on a board make a table, a web address on a board makes a
+/// link card, anything else becomes a text layer.
 fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     if text.trim().starts_with("figcraft://comment/") {
@@ -286,10 +286,10 @@ fn import_svg_text(app: &mut FigApp, svg: &str, (cx, cy): (f64, f64), center: bo
     app.try_run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}))
 }
 
-/// On a board, spreadsheet cells make a table and a web address makes a link card. False when
-/// `text` is neither (nothing was pasted).
+/// On a board, spreadsheet or comma-separated cells make a table and a web address makes a link
+/// card. False when `text` is neither (nothing was pasted).
 fn paste_on_board(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) -> bool {
-    if let Some((cells, more)) = figcraft_engine::board_table::spreadsheet_cells(text) {
+    if let Some((cells, more)) = figcraft_engine::board_table::pasted_cells(text) {
         // Centred in the view, or (Paste here) its top-left at the point.
         let mut params = json!({"cells": cells});
         if !center {
