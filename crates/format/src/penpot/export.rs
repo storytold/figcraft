@@ -1067,6 +1067,9 @@ impl<'a> Exporter<'a> {
         if props.sides.is_some() && !strokes.is_empty() {
             self.warn("Per-side stroke widths have no Penpot equivalent; exported with one width");
         }
+        if props.dynamic.is_some() && !strokes.is_empty() {
+            self.warn("Dynamic strokes have no Penpot equivalent; exported as plain strokes");
+        }
         strokes
     }
 

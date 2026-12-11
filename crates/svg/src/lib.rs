@@ -806,20 +806,16 @@ impl W<'_> {
 
     /// The visible strokes of `n` as filled outline paths.
     fn stroke_paths(&mut self, n: &Node, xf: Affine, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool, paint_clip: Option<&str>) {
-        let geom = match &n.kind {
-            NodeKind::BooleanOp { .. } | NodeKind::Text(_) => outline.map(|(p, _)| p.clone()),
-            _ => figcraft_doc::geometry::stroke_geometry(n),
-        };
-        if let Some(g) = geom {
-            let area = figcraft_render::draw::stroke_area(n, &g, closed);
-            let even = n.stroke.sides.is_some() || (n.stroke.dashes.is_empty() && closed && n.stroke.align != figcraft_doc::StrokeAlign::Center);
-            let fr = even.then_some("evenodd");
-            for p in &n.strokes {
-                if let Some(a) = self.paint_attr(p, n.width, n.height) {
-                    self.open_clip(paint_clip);
-                    a.apply_fill(self.body.tag("path").attr("transform", matrix(xf)).attr("d", path_d(&area))).attr_opt("fill-rule", fr).empty();
-                    self.close_clip(paint_clip);
-                }
+        let (areas, offset) = stroke_areas(n, outline, closed);
+        let xf = xf * offset;
+        let even = n.stroke.sides.is_some() || (n.stroke.dashes.is_empty() && closed && n.stroke.align != figcraft_doc::StrokeAlign::Center);
+        let fr = even.then_some("evenodd");
+        let paints: Vec<PaintAttrs> = n.strokes.iter().filter_map(|p| self.paint_attr(p, n.width, n.height)).collect();
+        for area in &areas {
+            for a in &paints {
+                self.open_clip(paint_clip);
+                a.apply_fill(self.body.tag("path").attr("transform", matrix(xf)).attr("d", path_d(area))).attr_opt("fill-rule", fr).empty();
+                self.close_clip(paint_clip);
             }
         }
     }
@@ -947,6 +943,7 @@ impl W<'_> {
         if k.sides.is_some()
             || k.profile().is_some()
             || k.brush.is_some()
+            || k.dynamic.is_some()
             || k.cap_start.is_arrow()
             || k.cap_end.is_arrow()
             || matches!(&n.kind, NodeKind::Vector { network } if network.has_point_styles(k.join))
@@ -1449,6 +1446,20 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     Ok(svg)
 }
 
+/// The areas `n`'s strokes paint, with what moves them (and their paints) into layer space. Text
+/// is stroked a style at a time in its layout's own space and moved down, outline and paint
+/// together (see [`figcraft_render::draw::text_stroke_areas`]); a boolean group strokes its
+/// `outline`.
+fn stroke_areas(n: &Node, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool) -> (Vec<std::sync::Arc<BezPath>>, Affine) {
+    use figcraft_render::draw::stroke_area;
+    match &n.kind {
+        NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(n)
+            .map_or_else(|| (Vec::new(), Affine::IDENTITY), |(areas, dy)| (areas, Affine::translate((0.0, dy)))),
+        NodeKind::BooleanOp { .. } => (outline.map(|(p, _)| stroke_area(n, p, closed)).into_iter().collect(), Affine::IDENTITY),
+        _ => (figcraft_doc::geometry::stroke_geometry(n).map(|g| stroke_area(n, &g, closed)).into_iter().collect(), Affine::IDENTITY),
+    }
+}
+
 /// Text layer `n`'s glyph outlines grouped by style, each with the fills it paints in (its own, else
 /// the layer's), in layer space. `None` unless some character range has fills of its own.
 fn text_run_paths(n: &Node) -> Option<Vec<(BezPath, Vec<Paint>)>> {
@@ -1457,15 +1468,8 @@ fn text_run_paths(n: &Node) -> Option<Vec<(BezPath, Vec<Paint>)>> {
     if !layout.styles.iter().any(|s| s.fills.is_some()) {
         return None;
     }
-    let mut by_style: std::collections::BTreeMap<usize, BezPath> = std::collections::BTreeMap::new();
-    for g in &layout.glyphs {
-        by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
-    }
-    for d in &layout.decorations {
-        by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
-    }
     Some(
-        by_style
+        figcraft_render::draw::text_style_paths(&layout)
             .into_iter()
             .map(|(k, mut path)| {
                 path.apply_affine(Affine::translate((0.0, dy)));
