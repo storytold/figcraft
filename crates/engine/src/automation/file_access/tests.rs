@@ -201,10 +201,10 @@ fn links_that_lead_out_of_a_root_are_outside() {
 fn writing_creates_the_missing_parents_inside_a_root() {
     let f = Fixture::new("make-parents");
     confined(Some(&Arc::new(f.rw())), || {
-        super::write(&f.p("root/a/b/c.png"), b"png").unwrap();
+        super::write(f.p("root/a/b/c.png"), b"png").unwrap();
         assert_eq!(std::fs::read(f.p("root/a/b/c.png")).unwrap(), b"png");
         // Writing the same confined file again replaces it whole.
-        super::write(&f.p("root/a/b/c.png"), b"png2").unwrap();
+        super::write(f.p("root/a/b/c.png"), b"png2").unwrap();
         assert_eq!(std::fs::read(f.p("root/a/b/c.png")).unwrap(), b"png2");
         super::create_dir_all(f.p("root/x/y")).unwrap();
         assert!(f.0.join("root/x/y").is_dir());
@@ -213,7 +213,7 @@ fn writing_creates_the_missing_parents_inside_a_root() {
         // A file in the way of a folder stays an error, and nothing is created past it.
         std::fs::write(f.0.join("root/blocker"), b"file").unwrap();
         assert!(super::create_dir_all(f.p("root/blocker/sub")).is_err());
-        assert!(super::write(&f.p("root/blocker/x.png"), b"x").is_err());
+        assert!(super::write(f.p("root/blocker/x.png"), b"x").is_err());
         assert!(!f.0.join("root/blocker/sub").exists());
     });
 }
@@ -229,7 +229,7 @@ fn writing_through_a_link_that_stays_inside_the_root_still_works() {
         // The link sits between the root and missing folders: resolution lands
         // inside the root, the folders are made there, and no link component
         // is created through.
-        super::write(&f.p("root/alias/new/deep.png"), b"png").unwrap();
+        super::write(f.p("root/alias/new/deep.png"), b"png").unwrap();
         assert_eq!(std::fs::read(f.p("root/sub/new/deep.png")).unwrap(), b"png");
     });
 }
@@ -248,7 +248,7 @@ fn writing_through_a_file_link_outside_the_root_to_a_target_inside_it() {
         return;
     }
     confined(Some(&Arc::new(f.rw())), || {
-        super::write(&f.p("outside/link.png"), b"new").unwrap();
+        super::write(f.p("outside/link.png"), b"new").unwrap();
         assert_eq!(std::fs::read(f.p("root/target.png")).unwrap(), b"new");
         // Nothing but the link itself exists outside.
         assert_eq!(std::fs::read_dir(f.p("outside")).unwrap().count(), 2, "secret.txt and the link");
@@ -339,6 +339,19 @@ fn the_unc_anchored_write_creates_deep_parents_and_refuses_escape() {
         assert!(super::ensure_dir_anchored(dir, &root, Path::new("escape2/sub")).is_err());
         assert!(!f.0.join("outside/sub").exists());
     }
+    // Replacement failure path: the destination is an existing folder, so the
+    // rename must fail and the staging file be cleaned up through the handle.
+    let as_dir = root.join("x/y/z.txt");
+    std::fs::create_dir_all(&as_dir).unwrap();
+    assert!(super::write_anchored_unc(&root, dir, &as_dir, b"x").is_err());
+    let leftovers: Vec<_> =
+        std::fs::read_dir(root.join("x/y")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft")).collect();
+    assert!(leftovers.is_empty(), "staging file was cleaned up after the failed replacement: {leftovers:?}");
+    assert!(as_dir.is_dir());
+    // A regular file on the way is not a folder component, however it is opened.
+    std::fs::write(root.join("afile"), b"x").unwrap();
+    assert!(super::ensure_dir_anchored(dir, &root, Path::new("afile/sub")).is_err());
+    assert!(!root.join("afile").is_dir());
 }
 
 #[cfg(windows)]
