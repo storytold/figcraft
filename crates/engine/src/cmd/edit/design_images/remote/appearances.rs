@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use figcraft_color::ImageFilters;
 use serde_json::Value;
 
-use super::{API, DEADLINE, INDEX_LIMIT, client, get};
+use super::{API, DEADLINE, INDEX_LIMIT, Transfer, budgeted, client, get};
 use crate::cmd::edit::{
-    design_images::{MAX_TOTAL, valid_file_key, valid_node_id},
+    design_images::{valid_file_key, valid_node_id},
     source_renditions::cache_name,
 };
 
@@ -57,10 +57,11 @@ pub fn fetch_appearances(
     ids: &[String],
     token: &str,
     wanted: &[(String, ImageFilters)],
+    budget: &mut usize,
     consume: impl FnMut(Vec<u8>, &ExportedImagePaint),
 ) {
     let agent = client();
-    resolve(file, ids, token, wanted, |url, t, cap, timeout| get(&agent, url, t, cap, timeout), consume);
+    resolve(file, ids, token, wanted, budget, |url, t, cap, timeout| get(&agent, url, t, cap, timeout), consume);
 }
 
 fn resolve(
@@ -68,7 +69,8 @@ fn resolve(
     ids: &[String],
     token: &str,
     wanted: &[(String, ImageFilters)],
-    mut request: impl FnMut(&str, Option<&str>, usize, Duration) -> Result<Vec<u8>, &'static str>,
+    budget: &mut usize,
+    mut request: impl FnMut(&str, Option<&str>, usize, Duration) -> Transfer,
     mut consume: impl FnMut(Vec<u8>, &ExportedImagePaint),
 ) {
     if token.is_empty() || !valid_file_key(file) || ids.is_empty() || ids.len() > 4 || !ids.iter().all(|id| valid_node_id(id)) || wanted.is_empty() {
@@ -77,7 +79,11 @@ fn resolve(
     let start = Instant::now();
     let wanted_keys = wanted.iter().filter_map(|(r, f)| cache_name(r, *f)).collect();
     let selection = ids.join(",");
-    let Ok(metadata) = request(&format!("{API}/{file}/nodes?ids={selection}"), Some(token), INDEX_LIMIT, Duration::from_secs(12)) else { return };
+    let Ok(metadata) =
+        budgeted(budget, INDEX_LIMIT, |cap| request(&format!("{API}/{file}/nodes?ids={selection}"), Some(token), cap, Duration::from_secs(12)))
+    else {
+        return;
+    };
     let Ok(meta) = serde_json::from_slice::<Value>(&metadata) else { return };
     let Some(version) = meta["version"].as_str().filter(|v| valid_file_key(v)) else { return };
     let mut verified = BTreeMap::new();
@@ -93,22 +99,16 @@ fn resolve(
     }
     let ids = verified.keys().copied().collect::<Vec<_>>().join(",");
     let url = format!("https://api.figma.com/v1/images/{file}?ids={ids}&format=svg&version={version}");
-    let Ok(manifest) = request(&url, Some(token), INDEX_LIMIT, Duration::from_secs(15)) else { return };
+    let Ok(manifest) = budgeted(budget, INDEX_LIMIT, |cap| request(&url, Some(token), cap, Duration::from_secs(15))) else { return };
     let Ok(index) = serde_json::from_slice::<Value>(&manifest) else { return };
-    let mut remaining = MAX_TOTAL.min(figcraft_svg::svg_input_byte_limit());
     for (id, keys) in verified {
         let Some(url) = index["images"][id].as_str().filter(|s| s.len() <= 16384 && valid_storage(s)) else { continue };
         let Some(time) = DEADLINE.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else { break };
-        if remaining == 0 {
+        if *budget == 0 {
             break;
         }
-        if let Ok(svg) = request(url, None, remaining, time.min(Duration::from_secs(25)))
-            && svg.len() <= remaining
-        {
-            remaining -= svg.len();
+        if let Ok(svg) = budgeted(budget, figcraft_svg::svg_input_byte_limit(), |cap| request(url, None, cap, time.min(Duration::from_secs(25)))) {
             consume(svg, &keys);
-        } else {
-            break; // A failed transfer may have consumed its entire allowance.
         }
     }
 }
@@ -116,11 +116,13 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::edit::design_images::MAX_TOTAL;
     use serde_json::json;
     const REF: &str = "1111111111111111111111111111111111111111";
     const STORAGE: &str = "https://figma-alpha-api.s3.us-west-2.amazonaws.com/images/synthetic.svg";
 
-    fn run(current: f32, destination: &str, wanted: ImageFilters) -> (Vec<(String, bool)>, Vec<String>) {
+    fn run(current: f32, destination: &str, wanted: ImageFilters, allowance: usize) -> (Vec<(String, bool)>, Vec<String>) {
+        let mut budget = allowance;
         let mut requests = Vec::new();
         let mut accepted = Vec::new();
         resolve(
@@ -128,6 +130,7 @@ mod tests {
             &["7:14".into()],
             "configured-token",
             &[(REF.into(), wanted)],
+            &mut budget,
             |url, token, limit, timeout| {
                 assert!(timeout <= DEADLINE && limit <= MAX_TOTAL);
                 requests.push((url.to_owned(), token == Some("configured-token")));
@@ -144,7 +147,16 @@ mod tests {
                 accepted.push(keys.key().to_owned());
             },
         );
+        assert!(budget < allowance);
         (requests, accepted)
+    }
+
+    #[test]
+    fn source_appearances_use_only_the_remaining_transfer_allowance() {
+        let filters = ImageFilters { contrast: 0.15, ..Default::default() };
+        let (calls, accepted) = run(0.5, STORAGE, filters, 1);
+        assert_eq!(calls.len(), 1);
+        assert!(accepted.is_empty());
     }
 
     #[test]
@@ -161,7 +173,7 @@ mod tests {
     #[test]
     fn selection_render_is_revision_pinned_and_storage_has_no_credential() {
         let filters = ImageFilters { contrast: 0.15, ..Default::default() };
-        let (calls, accepted) = run(0.5, STORAGE, filters);
+        let (calls, accepted) = run(0.5, STORAGE, filters, MAX_TOTAL);
         assert_eq!(
             calls,
             [
@@ -176,10 +188,10 @@ mod tests {
     #[test]
     fn changed_source_settings_and_untrusted_delivery_are_skipped() {
         let wanted = ImageFilters { contrast: 0.15, ..Default::default() };
-        let (calls, accepted) = run(0.4, STORAGE, wanted);
+        let (calls, accepted) = run(0.4, STORAGE, wanted, MAX_TOTAL);
         assert_eq!(calls.len(), 1);
         assert!(accepted.is_empty());
-        let (calls, accepted) = run(0.5, "https://example.invalid/image.svg", wanted);
+        let (calls, accepted) = run(0.5, "https://example.invalid/image.svg", wanted, MAX_TOTAL);
         assert_eq!(calls.len(), 2);
         assert!(accepted.is_empty());
         for url in [

@@ -171,7 +171,7 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
         problem = problem.or(Some("The paste reached its download limit."));
     } else if !absent.is_empty() {
         if let Some(t) = token {
-            let (images, note) = design_images::fetch(&source.file, &absent, t, budget);
+            let (images, note) = design_images::fetch(&source.file, &absent, t, &mut budget);
             problem = problem.or(note);
             for (key, bytes) in images {
                 accept(key, bytes);
@@ -181,7 +181,7 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
         }
     }
     if let (Some(dir), Some(token)) = (dir, token) {
-        super::remote_appearances::complete(dir, source, token, &mut doc, &map, &mut renditions);
+        super::remote_appearances::complete(dir, source, token, &mut doc, &map, &mut renditions, &mut budget);
     }
     (Value::Object(map), renditions, problem)
 }

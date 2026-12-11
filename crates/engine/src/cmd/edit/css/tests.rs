@@ -161,6 +161,10 @@ fn css_visibility_and_overridden_effects_use_the_final_declarations() {
 #[test]
 fn pasted_css_preserves_names_text_and_winning_backgrounds() {
     assert!(has_design_css_prefix("WIDTH:20px;"));
+    for first in ["text-align:center", "letter-spacing:1px"] {
+        let css = format!("/* A */\nwidth:20px;\n/* B */\n{first}; width:30px;");
+        assert_eq!(blocks::read(&css).unwrap().iter().map(|b| b.name).collect::<Vec<_>>(), ["A", "B"]);
+    }
     assert!(looks_like_design_css(".title { content: 'Hello'; }"));
     let blocks = blocks::read("/* A */\nwidth:20px;\n/* B */\ncolor:#123; width:30px;").unwrap();
     assert_eq!(blocks.iter().map(|b| b.name).collect::<Vec<_>>(), ["A", "B"]);

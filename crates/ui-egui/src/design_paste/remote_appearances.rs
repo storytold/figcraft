@@ -21,8 +21,9 @@ pub(super) fn complete(
     doc: &mut Document,
     originals: &Map<String, Value>,
     cached: &mut Value,
+    budget: &mut usize,
 ) {
-    if source.selected_nodes.is_empty() {
+    if *budget == 0 || source.selected_nodes.is_empty() {
         return;
     }
     let wanted = source_renditions::requested(doc);
@@ -53,7 +54,7 @@ pub(super) fn complete(
             .sum::<usize>()
             .min(design_images::MAX_TOTAL.div_ceil(3) * 4);
     let left = design_images::MAX_COUNT.saturating_sub(present.len());
-    design_images::fetch_appearances(&source.file, &source.selected_nodes, token, &wanted, |svg, verified| {
+    design_images::fetch_appearances(&source.file, &source.selected_nodes, token, &wanted, budget, |svg, verified| {
         let Ok(matched) = source_renditions::match_rows(doc, &svg, Some(verified)) else { return };
         for row in matched.rows {
             let Some(key) = row_key(&row).filter(|k| verified.key() == k && missing.contains(k)) else { continue };
