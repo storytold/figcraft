@@ -81,7 +81,13 @@ fn prune(dir: &Path, newest: Option<&Path>, now: SystemTime) {
 }
 
 pub(super) fn prune_old_copies() {
-    prune(&cache(), None, SystemTime::now());
+    let board = NSPasteboard::generalPasteboard();
+    let current = board
+        .stringForType(&NSString::from_str("public.file-url"))
+        .and_then(|s| NSURL::URLWithString(&s))
+        .filter(|url| url.isFileURL())
+        .and_then(|url| url.to_file_path());
+    prune(&cache(), current.as_deref(), SystemTime::now());
 }
 
 fn store(dir: &Path, svg: &str, name: &str) -> io::Result<PathBuf> {
@@ -106,7 +112,6 @@ fn store(dir: &Path, svg: &str, name: &str) -> io::Result<PathBuf> {
     // Transfer ownership to the cache. A reader can open this version after the app quits or
     // another copy reuses the same suggested name.
     let _ = copy.keep();
-    prune(dir, Some(&path), SystemTime::now());
     Ok(path)
 }
 
@@ -124,7 +129,10 @@ fn write_item(board: &NSPasteboard, path: &Path, svg: &str) -> bool {
 }
 
 pub(super) fn publish(svg: &str, name: &str) -> bool {
-    store(&cache(), svg, name).is_ok_and(|file| write_item(&NSPasteboard::generalPasteboard(), &file, svg))
+    let Ok(file) = store(&cache(), svg, name) else { return false };
+    let written = write_item(&NSPasteboard::generalPasteboard(), &file, svg);
+    prune_old_copies();
+    written
 }
 
 #[cfg(test)]
@@ -162,7 +170,8 @@ mod tests {
         let dir = temp.path().join("cache");
         let first = store(&dir, "<svg/>", "Selection").unwrap();
         for _ in 0..MAX_COPIES {
-            store(&dir, "<svg/>", "Selection").unwrap();
+            let current = store(&dir, "<svg/>", "Selection").unwrap();
+            prune(&dir, Some(&current), SystemTime::now());
         }
         assert!(!first.exists());
         let external = temp.path().join("keep.svg");

@@ -24,6 +24,18 @@ pub fn valid_reference(key: &str) -> bool {
 
 /// Use the renderer's guarded decoder to reject truncated or unsupported pixels. A successful
 /// decode is cached under the same content hash that the importer and canvas use later.
+pub const MAX_RENDITION_PIXELS: u64 = 96_000_000;
+
+/// Bounds a set of previously verified still PNGs without decoding it a second time.
+pub fn rendition_pixels(bytes: &[u8]) -> Option<u64> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    Some(u64::from(width) * u64::from(height))
+}
+
 pub fn readable(bytes: &[u8]) -> bool {
     let mut scratch = figcraft_doc::Document::new("Image");
     if bytes.len() > MAX_BYTES {

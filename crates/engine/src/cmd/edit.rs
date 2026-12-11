@@ -188,7 +188,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.pasteDesignLayers",
             "Paste design layers",
-            "{html (the clipboard's HTML) | data (base64 of the clipboard's design data, at most 256 MB), fileKey? (the Figma file the copy came from, with `data`; `html` carries it in its metadata; without one only a shared library key matches across pastes), imageData? (original imageRef to base64 raster bytes, up to 128 images, 32 MiB each and 96 MiB total), imageRenditions? (source-rendered still PNGs as [{imageRef, filters, data}], keyed by the original SHA-1 and seven REST image filters, same limits as imageData), parent?, x?, y?}  layers copied from another design app (a .fig canvas in the clipboard's HTML), read like a .fig file (best effort, with `warnings`), pasted as edit.paste pastes; supplied main components stay editable on the Components page and link to earlier instances by source identity; `missingImages`: the names of pasted layers whose image the clipboard didn't carry (they show the missing-image placeholder)",
+            "{html (the clipboard's HTML) | data (base64 of the clipboard's design data, at most 256 MB), fileKey? (the Figma file the copy came from, with `data`; `html` carries it in its metadata; without one only a shared library key matches across pastes), imageData? (original imageRef to base64 raster bytes, up to 128 images, 32 MiB each and 96 MiB total), imageRenditions? (source-rendered still PNGs as [{imageRef, filters, data}], keyed by the original SHA-1 and seven archive filter values (source tint and archive contrast units), same limits as imageData), parent?, x?, y?}  layers copied from another design app (a .fig canvas in the clipboard's HTML), read like a .fig file (best effort, with `warnings`), pasted as edit.paste pastes; supplied main components stay editable on the Components page and link to earlier instances by source identity; `missingImages`: the names of pasted layers whose image the clipboard didn't carry (they show the missing-image placeholder)",
             true,
             paste_design_layers
         ),
@@ -203,7 +203,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.matchSourceRenditions",
             "Import source image appearances",
-            "{path | data (base64 SVG), includeData? (return matched imageRenditions)} → {matched, applied, unmatched}",
+            "{path | data (base64 SVG), includeData? (return matched imageRenditions)} → {matched, applied, unmatched, warnings}",
             true,
             source_renditions::run
         ),

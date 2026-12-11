@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.adjust",
             "Adjust image",
-            "{ids?, target? (fill|stroke, default fill), index? (default every image paint), preset? (vivid|muted|warm|cool|blackAndWhite|fade|reset, or the name of a preset saved in the file), filters? ({exposure, contrast, saturation, temperature, tint, highlights, shadows}: each -1..1, applied over the preset)}  sets the adjustments of the layers' image paints; returns {changed}",
+            "{ids?, target? (fill|stroke, default fill), index? (default every image paint), preset? (vivid|muted|warm|cool|blackAndWhite|fade|reset, or the name of a preset saved in the file), filters? ({exposure, contrast, saturation, temperature, tint, highlights, shadows}: each -1..1, applied over the preset; optional model uses the stored contrast units of a returned preset)}  sets the adjustments of the layers' image paints; returns {changed}",
             true,
             adjust
         ),
@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.savePreset",
             "Save image preset",
-            "{name, filters? (default the adjustments of the first image paint of `ids`/the selection), ids?, target?, index?}  saved in the file; a preset with the same name is replaced",
+            "{name, filters? (accepts a filters object returned by image.presets, including its model; default the adjustments of the first image paint of `ids`/the selection), ids?, target?, index?}  saved in the file; a preset with the same name is replaced",
             true,
             save_preset
         ),
@@ -129,10 +129,15 @@ pub fn find_preset(doc: &Document, name: &str) -> Option<ImageFilters> {
 /// `base` with the adjustments `v` names (an object of -1..1 numbers) set.
 fn with_values(cmd: &str, base: ImageFilters, v: &Value) -> Result<ImageFilters> {
     let Value::Object(m) = v else { return Err(bad(cmd, "filters: an object of adjustments")) };
-    let mut f = base;
+    let model =
+        m.get("model").map(|v| serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "filters.model: unknown adjustment model"))).transpose()?;
+    let mut f = model.map_or(base, |model| base.in_model(model));
     for (k, val) in m {
+        if k == "model" {
+            continue;
+        }
         let x = f64_of(val).ok_or_else(|| bad(cmd, format!("filters.{k}: a number")))? as f32;
-        let x = if k == "contrast" { f.model.from_panel_contrast(x.clamp(-1., 1.)) } else { x };
+        let x = if k == "contrast" && model.is_none() { f.model.from_panel_contrast(x.clamp(-1., 1.)) } else { x };
         let slot = match k.as_str() {
             "exposure" => &mut f.exposure,
             "contrast" => &mut f.contrast,

@@ -147,20 +147,19 @@ pub fn relink(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, No
 /// Resolve frames and previously unlinked instances against genuine definitions in this document.
 pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>) -> usize {
     let mut linked = BTreeSet::new();
+    let mut graph = crate::components::RelinkGraph::default();
     for (frame, main) in pairs {
-        if crate::components::would_contain_itself(doc, main, frame) {
-            continue;
-        }
         let props = match doc.node(frame).map(|n| &n.kind) {
             Some(NodeKind::Instance { props, .. }) => props.clone(),
             _ => props_for(doc, frame, main),
         };
-        let published_key = doc.node(main).and_then(|n| n.plugin_data.get("fig.key")).cloned();
+        if !graph.accept(doc, frame, main, &props) {
+            continue;
+        }
+        let published_key = doc.node(main).filter(|_| !doc.is_remote(main)).and_then(|n| n.plugin_data.get("fig.key")).cloned();
         let Some(n) = doc.node_mut(frame) else { continue };
         n.kind = NodeKind::Instance { component: main, props };
-        if n.plugin_data.contains_key("fig.main")
-            && let Some(key) = published_key
-        {
+        if let Some(key) = published_key {
             n.plugin_data.insert(FIGMA_MAIN_KEY.into(), key);
         } else {
             n.plugin_data.remove(FIGMA_MAIN_KEY);

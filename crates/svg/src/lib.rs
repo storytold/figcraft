@@ -353,7 +353,12 @@ impl W<'_> {
     fn pattern_tiles(&mut self, pt: &figcraft_color::PatternPaint, w: f64, h: f64) -> Option<(String, figcraft_color::PatternCell)> {
         let doc = self.doc;
         let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
-        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.shows())) {
+        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| {
+            n.effects.iter().any(|e| e.shows())
+                || (self.opts.clipboard_name.is_some()
+                    && n.children.is_empty()
+                    && n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))))
+        }) {
             let (pix, cell, _) = figcraft_render::pattern::cell_pixmap(doc, pt, w, h, RASTER_SCALE, 0.0, 0.0)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(figcraft_render::encode_png(&pix).ok()?);
             let mut img = SvgWriter::fragment();
@@ -697,7 +702,14 @@ impl W<'_> {
         }
         // A path-sized mask around every child becomes a frame-sized selectable object
         // in SVG editors. Keep one clip around the siblings that share it on the clipboard.
-        let group_clip = self.opts.clipboard_name.is_some() && kid_clip.is_some();
+        let group_clip = self.opts.clipboard_name.is_some()
+            && kid_clip.is_some()
+            && !n.children.iter().filter_map(|id| self.doc.node(*id)).any(|child| {
+                blend_css(child.blend).is_some()
+                    || (!child.isolates_children()
+                        && !child.children.is_empty()
+                        && self.doc.subtree(child.id).iter().filter_map(|id| self.doc.node(*id)).any(|n| blend_css(n.blend).is_some()))
+            });
         if group_clip {
             self.open_clip(kid_clip.as_deref());
             kid_clip = None;

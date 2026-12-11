@@ -64,6 +64,14 @@ fn supplied_pixels_follow_the_source_paint_and_undo_with_the_layers() {
     let key = figcraft_format::fig::image_reference(&image);
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut s = Session::new();
+    let mut wrong = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut wrong), image::ImageFormat::Png)
+        .unwrap();
+    let unmatched = Session::new()
+        .execute("edit.pasteDesignLayers", &json!({"data": b64.encode(canvas_only(&fig)), "imageData": {(&key): b64.encode(wrong)}}))
+        .unwrap();
+    assert_eq!(unmatched["missingImages"], json!(["Photo"]));
     let result =
         s.execute("edit.pasteDesignLayers", &json!({"data": b64.encode(canvas_only(&fig)), "imageData": {(&key): b64.encode(&image)}})).unwrap();
     assert!(result.get("missingImages").is_none(), "{result}");

@@ -16,7 +16,12 @@ pub(super) fn apply(text: &mut TextData, key: &str, value: &str) -> Option<()> {
             }
             text.characters = content.into();
         }
-        "font-family" => style.font_family = quoted(parts(value, b',').next()?).to_owned(),
+        "font-family" => {
+            let mut families = parts(value, b',').map(quoted);
+            let first = families.next()?;
+            style.font_family =
+                if figcraft_text::has_family(first) { first } else { families.find(|f| figcraft_text::has_family(f)).unwrap_or(first) }.to_owned();
+        }
         "font-size" => style.font_size = px(value).filter(|n| *n > 0.0)?,
         "font-style" => {
             let regular = style.font_style.trim_end_matches(" Italic").trim_end_matches("Italic").trim();

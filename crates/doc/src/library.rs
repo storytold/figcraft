@@ -374,7 +374,7 @@ impl Document {
             && r.original == img.image
             && r.filters == img.filters
             && let Some(original) = self.images.get(&img.image)
-            && self.images.get(&r.image).is_some_and(|data| (data.width, data.height) == (original.width, original.height))
+            && self.images.get(&r.image).is_some_and(|data| (data.width, data.height) == (original.width, original.height) && data.bytes().is_some())
         {
             (&r.image, &crate::color::ImageFilters::NONE)
         } else {

@@ -114,19 +114,68 @@ fn paints(doc: &Document) -> impl Iterator<Item = (&ImagePaint, Geometry)> {
     })
 }
 
+// For an unlabelled SVG, establish a pixel-for-pixel derivation independently of
+// the sampling signature. Accept exact renderer output or a single RGB offset
+// that accounts for every nontransparent pixel in the entire source.
+fn derived_pixels(data: &ImageData, filters: ImageFilters, candidate: &ImageData) -> bool {
+    let Some(mut original) = data.bytes().and_then(|b| figcraft_render::images::decode(&b)) else { return false };
+    let Some(rendered) = candidate.bytes().and_then(|b| figcraft_render::images::decode(&b)) else { return false };
+    if original.width() != rendered.width() || original.height() != rendered.height() {
+        return false;
+    }
+    let mut offset = None;
+    let uniform = original.data().chunks_exact(4).zip(rendered.data().chunks_exact(4)).all(|(a, b)| {
+        if a[3] != b[3] {
+            return false;
+        }
+        if a[3] == 0 {
+            return true;
+        }
+        // An exact additive model is demonstrable on opaque pixels. For partial alpha
+        // use the actual filter renderer, which handles premultiplication and rounding.
+        if a[3] != 255 {
+            return false;
+        }
+        let delta: [i16; 3] = std::array::from_fn(|i| i16::from(b[i]) - i16::from(a[i]));
+        *offset.get_or_insert(delta) == delta
+    });
+    if uniform && offset.is_some() {
+        return true;
+    }
+    figcraft_render::images::apply_filters(&mut original, &filters);
+    original.data() == rendered.data()
+}
+
 struct Original {
+    asset: String,
     key: String,
     signature: Signature,
     uses: Vec<(ImageFilters, Geometry)>,
 }
 
-pub fn match_rows(doc: &Document, svg: &[u8]) -> std::result::Result<(Vec<Value>, usize), String> {
+pub struct MatchedRows {
+    pub rows: Vec<Value>,
+    pub unmatched: usize,
+    pub notes: Vec<String>,
+}
+
+/// A version-pinned source export may identify a single adjusted paint independently of pixels.
+/// For a manually supplied SVG the image can carry the source digest as its element ID.
+pub fn match_rows(doc: &Document, svg: &[u8], verified: Option<&BTreeSet<String>>) -> std::result::Result<MatchedRows, String> {
     if svg.len() > figcraft_svg::svg_input_byte_limit() {
         return Err("source SVG exceeds the import size limit".into());
     }
     let mut rendered = Document::new("Source SVG");
     let page = rendered.first_open_page().ok_or("could not create the source SVG page")?;
-    figcraft_svg::import_svg(&mut rendered, svg, page, 0.0, 0.0, "Source SVG").map_err(|e| e.to_string())?;
+    let imported = figcraft_svg::import_svg_with_notes(&mut rendered, svg, page, 0.0, 0.0, "Source SVG").map_err(|e| e.to_string())?;
+    let mut labels = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for n in rendered.nodes() {
+        for paint in super::clipboard::layer_paints(n) {
+            if let PaintKind::Image(image) = &paint.kind {
+                labels.entry(&image.image).or_default().insert(&n.name);
+            }
+        }
+    }
     let mut original_uses: BTreeMap<&str, Vec<(ImageFilters, Geometry)>> = BTreeMap::new();
     for (i, g) in paints(doc) {
         original_uses.entry(&i.image).or_default().push((i.filters, g));
@@ -154,6 +203,7 @@ pub fn match_rows(doc: &Document, svg: &[u8]) -> std::result::Result<(Vec<Value>
         }
         if let (Some(bytes), Some(signature)) = (data.bytes(), Signature::of(data)) {
             originals.entry((data.width, data.height)).or_default().push(Original {
+                asset: hash.to_owned(),
                 key: figcraft_format::fig::image_reference(&bytes),
                 signature,
                 uses,
@@ -164,6 +214,9 @@ pub fn match_rows(doc: &Document, svg: &[u8]) -> std::result::Result<(Vec<Value>
     let mut conflicting = BTreeSet::new();
     let mut skipped = 0;
     let mut budget = 0;
+    let singleton = export_uses.len() == 1 && imported.notes.is_empty();
+    let mut comparisons = 1_000_000usize;
+    let mut output_pixels = super::design_images::MAX_RENDITION_PIXELS;
     for (hash, uses) in export_uses {
         let Some(data) = rendered.images.get(hash) else { continue };
         let Some(candidates) = originals.get(&(data.width, data.height)) else {
@@ -192,6 +245,10 @@ pub fn match_rows(doc: &Document, svg: &[u8]) -> std::result::Result<(Vec<Value>
         // A competing original with no adjusted paints still makes source identity ambiguous.
         // Geometry may resolve that ambiguity, but a matching set of sliders cannot.
         let mut sources: Vec<_> = candidates.iter().filter(|c| c.signature.matches(&sig)).collect();
+        // Both ambiguity resolution and filter selection can compare every placement pair.
+        let placements: usize = sources.iter().map(|s| s.uses.len()).sum();
+        let work = placements.saturating_mul(uses.len()).saturating_mul(2);
+        comparisons = comparisons.checked_sub(work).ok_or("source artwork exceeds the geometry matching budget")?;
         if sources.len() > 1 {
             sources.retain(|c| c.uses.iter().any(|(_, shape)| uses.iter().any(|g| shape.same(g))));
         }
@@ -212,7 +269,7 @@ pub fn match_rows(doc: &Document, svg: &[u8]) -> std::result::Result<(Vec<Value>
                 if uses.iter().any(|g| shape.same(g)) {
                     geometry.insert(key.clone());
                 }
-                valid.insert(key, (c.key.clone(), external));
+                valid.insert(key, (c, *filters, external));
             }
         }
         if valid.len() > 1 {
@@ -222,9 +279,16 @@ pub fn match_rows(doc: &Document, svg: &[u8]) -> std::result::Result<(Vec<Value>
             skipped += 1;
             continue;
         }
-        let Some((key, (source, filters))) = valid.into_iter().next() else {
+        let Some((key, (original, actual, filters))) = valid.into_iter().next() else {
             continue;
         };
+        let source = original.key.clone();
+        let identified = labels.get(hash).is_some_and(|names| names.contains(source.as_str()))
+            || (singleton && verified.is_some_and(|keys| keys.len() == 1 && keys.contains(&key)));
+        if !identified && !doc.images.get(&original.asset).is_some_and(|original| derived_pixels(original, actual, data)) {
+            skipped += 1;
+            continue;
+        }
         if conflicting.contains(&key) {
             continue;
         }
@@ -236,19 +300,25 @@ pub fn match_rows(doc: &Document, svg: &[u8]) -> std::result::Result<(Vec<Value>
             }
             continue;
         }
+        if pixels(data) > output_pixels {
+            skipped += 1;
+            continue;
+        }
+        output_pixels -= pixels(data);
         budget += bytes.len();
         if matched.len() >= MAX_COUNT || budget > MAX_TOTAL {
             return Err("matched appearance data exceeds the clipboard image budget".into());
         }
         matched.insert(key, (source, filters, bytes));
     }
-    Ok((
-        matched
+    Ok(MatchedRows {
+        rows: matched
             .into_values()
             .map(|(image_ref, filters, bytes)| json!({"imageRef":image_ref,"filters":filters,"data":STANDARD.encode(bytes.as_slice())}))
             .collect(),
-        skipped,
-    ))
+        unmatched: skipped,
+        notes: imported.notes,
+    })
 }
 
 /// Unique source-image and filter keys present on a paste, including hidden paints. Pasted
@@ -285,11 +355,11 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(CMD, "pass the source SVG as path or base64 data"));
     };
-    let (rows, skipped) = match_rows(s.doc()?, &bytes).map_err(|m| bad(CMD, m))?;
+    let MatchedRows { rows, unmatched: skipped, notes } = match_rows(s.doc()?, &bytes, None).map_err(|m| bad(CMD, m))?;
     let matched = rows.len();
     let rows = Value::Array(rows);
     let applied = if matched > 0 { super::design_images::apply_renditions(s.doc_mut()?, &rows).map_err(|m| bad(CMD, m))? } else { 0 };
-    let mut result = json!({"matched":matched,"applied":applied,"unmatched":skipped});
+    let mut result = json!({"matched":matched,"applied":applied,"unmatched":skipped,"warnings":notes});
     if p["includeData"].as_bool() == Some(true) {
         result["imageRenditions"] = rows;
     }
@@ -340,12 +410,24 @@ mod tests {
         hidden.id = doc.alloc_id();
         hidden.visible = false;
         doc.insert(hidden, doc.pages[0], None).unwrap();
-        let (rows, skipped) = match_rows(&doc, svg.as_bytes()).unwrap();
+        let MatchedRows { rows, unmatched: skipped, .. } = match_rows(&doc, svg.as_bytes(), None).unwrap();
         assert_eq!((rows.len(), skipped), (1, 0));
         assert_eq!(rows[0]["imageRef"], key);
         assert!((rows[0]["filters"]["tint"].as_f64().unwrap() + 0.1).abs() < 1.0e-5);
         assert_eq!(STANDARD.decode(rows[0]["data"].as_str().unwrap()).unwrap(), png(30));
         assert_eq!(super::super::design_images::apply_renditions(&mut doc, &Value::Array(rows)).unwrap(), 2);
+    }
+    #[test]
+    fn visual_correlation_alone_cannot_bind_a_rendition() {
+        let (doc, _, svg) = fixture();
+        let mut other = image::load_from_memory(&png(30)).unwrap().into_rgba8();
+        other.put_pixel(8, 6, image::Rgba([0, 200, 0, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        other.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        let svg = svg.replace(&STANDARD.encode(png(30)), &STANDARD.encode(bytes.get_ref()));
+        let result = match_rows(&doc, svg.as_bytes(), None).unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.unmatched, 1);
     }
     #[test]
     fn ambiguous_variants_stay_unassigned() {
@@ -357,7 +439,7 @@ mod tests {
             i.filters.exposure = 0.7;
         }
         doc.insert(second, doc.pages[0], None).unwrap();
-        let (rows, skipped) = match_rows(&doc, svg.as_bytes()).unwrap();
+        let MatchedRows { rows, unmatched: skipped, .. } = match_rows(&doc, svg.as_bytes(), None).unwrap();
         assert!(rows.is_empty());
         assert_eq!(skipped, 1);
     }

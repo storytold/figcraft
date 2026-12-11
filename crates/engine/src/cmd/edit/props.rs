@@ -712,7 +712,7 @@ pub(super) fn paint_copy(s: &mut Session, p: &Value, fills: bool) -> Result<Valu
     let ids = targets(s, p);
     let id = ids.first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
     let at = opt_index(cmd, p, "index")?;
-    let (paint, stroke) = {
+    let (mut paint, stroke) = {
         let doc = s.doc()?;
         let n = doc.get(id)?;
         // Regions selected in vector edit mode (in any of the edited layers): their own fills, as
@@ -731,11 +731,16 @@ pub(super) fn paint_copy(s: &mut Session, p: &Value, fills: bool) -> Result<Valu
     // An image paint names its data by key: take the data along, so a paste into another file has
     // it too. A pattern names a layer in this file, so the file is recorded with the copy.
     let mut images = std::collections::BTreeMap::new();
-    if let figcraft_color::PaintKind::Image(img) = &paint.kind {
-        for hash in img.assets() {
-            if let Some(d) = s.doc()?.images.get(hash) {
-                let pinned = d.materialize().ok_or_else(|| bad(cmd, "copied image data is unavailable"))?;
-                images.insert(hash.to_owned(), pinned);
+    if let figcraft_color::PaintKind::Image(img) = &mut paint.kind {
+        let doc = s.doc()?;
+        if let Some(data) = doc.images.get(&img.image) {
+            images.insert(img.image.clone(), data.materialize().ok_or_else(|| bad(cmd, "copied image data is unavailable"))?);
+        }
+        if let Some(r) = &img.rendition {
+            if let Some(data) = doc.images.get(&r.image).and_then(|d| d.materialize()) {
+                images.insert(r.image.clone(), data);
+            } else {
+                img.rendition = None;
             }
         }
     }

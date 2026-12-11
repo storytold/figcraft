@@ -47,7 +47,7 @@ pub(super) fn start(
     if source.images.is_empty()
         && dir
             .as_ref()
-            .is_none_or(|d| !d.join(CACHE).join(&source.file).is_dir() && !d.join(TOKEN).is_file() && !d.join(CACHE).join("renditions").is_dir())
+            .is_none_or(|d| !d.join(CACHE).join(&source.file).is_dir() && !d.join(TOKEN).is_file() && !super::appearances::folder(d).is_dir())
     {
         return finish(app, params, text, Some(SETUP));
     }

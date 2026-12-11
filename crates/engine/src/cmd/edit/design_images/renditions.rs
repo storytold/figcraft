@@ -12,7 +12,7 @@ pub(in crate::cmd::edit) fn renditions(rows: Option<&Value>) -> Result<SourceRen
     let Some(rows) = rows else { return Ok(variants) };
     let rows = rows.as_array().filter(|a| a.len() <= MAX_COUNT).ok_or("imageRenditions must contain at most 128 entries")?;
     let mut budget = MAX_TOTAL;
-    let mut pixels = 96_000_000_u64;
+    let mut pixels = super::MAX_RENDITION_PIXELS;
     let mut scratch = Document::new("Renditions");
     for row in rows {
         let original = row["imageRef"].as_str().filter(|s| valid_reference(s)).ok_or("imageRenditions needs the original SHA-1 imageRef")?;
@@ -55,6 +55,9 @@ pub(in crate::cmd::edit) fn renditions(rows: Option<&Value>) -> Result<SourceRen
 /// vector regions, text runs and styles. All rows are validated before changing the document.
 pub fn apply_renditions(doc: &mut Document, rows: &Value) -> Result<usize, &'static str> {
     let variants = renditions(Some(rows))?;
+    if rows.as_array().is_some_and(Vec::is_empty) {
+        return Ok(0);
+    }
     let mut originals = BTreeMap::new();
     for (key, data) in &doc.images {
         let Some(raw) = data.bytes() else { continue };

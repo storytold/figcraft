@@ -49,7 +49,20 @@ fn get(agent: &ureq::Agent, url: &str, token: Option<&str>, limit: usize, timeou
     if !response.status().is_success() {
         return Err("The image service refused the request or returned a redirect.");
     }
-    response.body_mut().with_config().limit(limit as u64).read_to_vec().map_err(|_| "The image download was incomplete or exceeded its size limit.")
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .with_config()
+        .limit(limit as u64)
+        .reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "The image download was incomplete or exceeded its size limit.")?;
+    if bytes.len() > limit {
+        return Err("The image download exceeded its size limit.");
+    }
+    Ok(bytes)
 }
 
 /// Download at most one manifest, then only missing references from this paste. A partial result
@@ -132,7 +145,7 @@ fn download<'a>(
         // entire allowance before the reader detected truncation or a too-large response.
         remaining = remaining.saturating_sub(result.as_ref().map_or(limit, Vec::len));
         match result {
-            Ok(bytes) if signed && figcraft_format::fig::image_reference(&bytes) != *key => {
+            Ok(bytes) if !figcraft_format::fig::image_reference(&bytes).eq_ignore_ascii_case(key) => {
                 problem.get_or_insert("The downloaded image did not match its clipboard reference.");
             }
             Ok(bytes) if bytes.len() <= limit && readable(&bytes) => {

@@ -52,6 +52,7 @@ mod rebase;
 mod sync;
 mod variants;
 
+pub(crate) use cycles::RelinkGraph;
 pub use cycles::{
     break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, would_contain_itself,
 };

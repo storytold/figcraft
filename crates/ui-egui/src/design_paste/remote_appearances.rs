@@ -54,8 +54,8 @@ pub(super) fn complete(
             .min(design_images::MAX_TOTAL.div_ceil(3) * 4);
     let left = design_images::MAX_COUNT.saturating_sub(present.len());
     design_images::fetch_appearances(&source.file, &source.selected_nodes, token, &wanted, |svg, verified| {
-        let Ok((matched, _)) = source_renditions::match_rows(doc, &svg) else { return };
-        for row in matched {
+        let Ok(matched) = source_renditions::match_rows(doc, &svg, Some(verified)) else { return };
+        for row in matched.rows {
             let Some(key) = row_key(&row).filter(|k| verified.contains(k) && missing.contains(k)) else { continue };
             if let Some(prior) = discovered.get_mut(&key) {
                 if prior.as_ref().is_some_and(|r| r != &row) {
@@ -70,7 +70,22 @@ pub(super) fn complete(
             }
         }
     });
-    let mut new: Vec<_> = discovered.into_values().flatten().collect();
+    let pixels = |r: &Value| {
+        // The first 24 bytes contain the complete PNG dimensions.
+        let prefix = STANDARD.decode(r["data"].as_str()?.get(..32)?).ok()?;
+        design_images::rendition_pixels(&prefix)
+    };
+    let used: u64 = cached.as_array().into_iter().flatten().filter_map(pixels).sum();
+    let mut available = design_images::MAX_RENDITION_PIXELS.saturating_sub(used);
+    let mut new: Vec<_> = discovered
+        .into_values()
+        .flatten()
+        .filter(|r| {
+            let Some(count) = pixels(r).filter(|count| *count <= available) else { return false };
+            available -= count;
+            true
+        })
+        .collect();
     if new.is_empty() {
         return;
     }

@@ -7,7 +7,7 @@ use egui::{Context, Event, RawInput, Ui, ViewportIdMap};
 #[derive(Default)]
 pub(super) struct CanvasPaste {
     // (byte length of the event after the character limit, original document), in input order.
-    documents: ViewportIdMap<Vec<(usize, String)>>,
+    documents: ViewportIdMap<Vec<(String, Option<String>)>>,
 }
 
 impl egui::Plugin for CanvasPaste {
@@ -17,16 +17,19 @@ impl egui::Plugin for CanvasPaste {
 
     fn input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
         for event in &mut input.events {
-            if let Event::Paste(text) = event
-                && text.len() > INPUT_TEXT_LIMIT
-                && (figcraft_engine::looks_like_svg(text) || figcraft_engine::cmd::edit::has_design_css_prefix(text))
-                && let Some((end, _)) = text.char_indices().nth(INPUT_TEXT_LIMIT)
-            {
-                // Move the original out of the field's event; leave exactly what the runtime
-                // would give the field, including when the cutoff falls after non-ASCII text.
-                let prefix = text[..end].to_owned();
-                self.documents.entry(input.viewport_id).or_default().push((end, std::mem::replace(text, prefix)));
+            let Event::Paste(text) = event else { continue };
+            if text.len() < INPUT_TEXT_LIMIT {
+                continue;
             }
+            let Some((end, _)) = text.char_indices().nth(INPUT_TEXT_LIMIT) else {
+                // Record exact-length events too: a later document may have the same prefix.
+                self.documents.entry(input.viewport_id).or_default().push((text.clone(), None));
+                continue;
+            };
+            let capture = figcraft_engine::looks_like_svg(text) || figcraft_engine::cmd::edit::has_design_css_prefix(text);
+            let prefix = text[..end].to_owned();
+            let original = capture.then(|| std::mem::replace(text, prefix.clone()));
+            self.documents.entry(input.viewport_id).or_default().push((prefix, original));
         }
     }
 
@@ -36,20 +39,23 @@ impl egui::Plugin for CanvasPaste {
 }
 
 /// Called only for a paste event that actually reached the canvas shortcut handler.
-pub(crate) fn full_canvas_event(app: &crate::FigApp, ctx: &Context, text: &str) -> Option<String> {
-    if text.len() < INPUT_TEXT_LIMIT {
-        return None;
-    }
-    let plugin = ctx.plugin_opt::<CanvasPaste>()?;
-    let mut plugin = plugin.lock();
-    let documents = plugin.documents.get_mut(&ctx.viewport_id())?;
-    let at = documents.iter().position(|(end, full)| *end == text.len() && full.starts_with(text))?;
-    let original = documents.remove(at).1;
-    if figcraft_engine::looks_like_svg(text)
+pub(crate) fn full_canvas_event(app: &crate::FigApp, ctx: &Context, text: &str) -> (Option<String>, bool) {
+    let recover = || {
+        if text.len() < INPUT_TEXT_LIMIT {
+            return None;
+        }
+        let plugin = ctx.plugin_opt::<CanvasPaste>()?;
+        let mut plugin = plugin.lock();
+        let documents = plugin.documents.get_mut(&ctx.viewport_id())?;
+        let at = documents.iter().position(|(prefix, _)| prefix == text)?;
+        documents.remove(at).1
+    };
+    let Some(original) = recover() else { return (None, true) };
+    if figcraft_engine::looks_like_svg(&original)
         || (!app.session.doc().is_ok_and(figcraft_engine::board::is_board) && figcraft_engine::cmd::edit::looks_like_design_css(&original))
     {
-        Some(original)
+        (Some(original), true)
     } else {
-        None
+        (None, false)
     }
 }

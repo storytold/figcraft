@@ -1922,7 +1922,7 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
             save |= widgets::button(ui, tr("Save"), true, !name.trim().is_empty()).clicked();
         });
         if save && !name.trim().is_empty() {
-            app.run("image.savePreset", json!({"name": name.trim(), "filters": filters.in_model(figcraft_color::ImageFilterModel::Native)}));
+            app.run("image.savePreset", json!({"name": name.trim(), "filters": filters}));
             naming = None;
         }
     }

@@ -19,6 +19,7 @@ mod select_layer;
 mod tree;
 
 pub use clipboard::paste;
+pub(crate) use clipboard::paste_event;
 use clipboard::text_layers_text;
 pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
@@ -272,6 +273,10 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             let plain = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids));
             let name = doc.map_or("Selection", |d| clipboard_selection_name(d, &ids)).to_owned();
             let svg = doc.filter(|_| !partial && plain.is_none()).and_then(|d| copy_svg(d, &ids));
+            if id == "edit.cut" && !app.control_synthetic && !partial && !ids.is_empty() && plain.is_none() && svg.is_none() {
+                app.toast(tr("Could not copy the selection as SVG. The selection is still on the canvas."));
+                return;
+            }
             let ran = app.run(id, json!({}));
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
             let refused = partial && ran.is_none();

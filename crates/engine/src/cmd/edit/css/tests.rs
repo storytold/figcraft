@@ -138,3 +138,22 @@ fn styled_box_applies_text_shadow_to_the_glyphs_and_blends_the_box() {
     assert!(matches!(&child.effects[0].kind,EffectKind::DropShadow(shadow) if shadow.offset == (1.0,2.0) && shadow.radius == 3.0));
     assert!(r["warnings"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn css_visibility_and_overridden_effects_use_the_final_declarations() {
+    for (css, visible) in [
+        ("visibility: hidden; display: flex;", false),
+        ("display: none; visibility: visible;", false),
+        ("visibility: hidden; visibility: visible;", true),
+    ] {
+        let mut s = Session::new();
+        let css = format!("width: 20px; {css} filter: blur(2px); filter: none; box-shadow: 0 2px 4px black; box-shadow: none;");
+        let out = s.execute("edit.pasteCss", &json!({"css":css})).unwrap();
+        let n = s.doc().unwrap().get(crate::params::id_of(&out["ids"][0]).unwrap()).unwrap();
+        assert_eq!(n.visible, visible);
+        assert!(n.effects.is_empty());
+    }
+    assert!(looks_like_design_css("padding: 8px;"));
+    assert!(!looks_like_design_css("padding: leave room here;"));
+    assert!(!looks_like_design_css(&format!("width: 1px;{}", " ".repeat(blocks::MAX_BYTES))));
+}

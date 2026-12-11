@@ -48,6 +48,20 @@ pub fn has_design_css_prefix(text: &str) -> bool {
                 | "background-image"
                 | "font-family"
                 | "font-size"
+                | "opacity"
+                | "font-weight"
+                | "padding"
+                | "padding-top"
+                | "padding-right"
+                | "padding-bottom"
+                | "padding-left"
+                | "filter"
+                | "backdrop-filter"
+                | "box-shadow"
+                | "visibility"
+                | "row-gap"
+                | "column-gap"
+                | "line-height"
                 | "box-sizing"
                 | "border"
                 | "border-radius"
@@ -58,7 +72,7 @@ pub fn has_design_css_prefix(text: &str) -> bool {
 
 /// Recognise a CSS design snippet before a canvas paste would turn it into a text layer.
 pub fn looks_like_design_css(text: &str) -> bool {
-    if text.len() > blocks::MAX_BYTES { has_design_css_prefix(text) } else { blocks::read(text).is_some() }
+    blocks::read(text).is_some()
 }
 
 fn number(value: &str) -> Option<f64> {
@@ -352,7 +366,17 @@ fn apply_declarations(
     let mut text_shadows = Vec::new();
     let mut background_color = None;
     let mut images = Vec::new();
-    for (key, v) in &block.props {
+    node.visible = get("display") != Some("none") && get("visibility") != Some("hidden");
+    let mut last_effect = BTreeMap::new();
+    for (index, (key, _)) in block.props.iter().enumerate() {
+        if matches!(key.as_str(), "filter" | "backdrop-filter" | "text-shadow" | "box-shadow") {
+            last_effect.insert(key, index);
+        }
+    }
+    for (index, (key, v)) in block.props.iter().enumerate() {
+        if last_effect.get(key).is_some_and(|last| *last != index) {
+            continue;
+        }
         let k = key.as_str();
         let v = *v;
         if (typography::is_typography(k) && k != "text-shadow")
@@ -376,7 +400,6 @@ fn apply_declarations(
             }
             "color" => css_color(v).is_some(),
             "display" => {
-                node.visible = v != "none";
                 matches!(v, "none" | "block" | "inline" | "inline-block" | "flex" | "inline-flex")
             }
             "overflow" => {
@@ -384,9 +407,6 @@ fn apply_declarations(
                 node.clip || v == "visible"
             }
             "visibility" => {
-                if v == "hidden" {
-                    node.visible = false;
-                }
                 matches!(v, "visible" | "hidden")
             }
             "isolation" | "mix-blend-mode" => apply_compositing(node, k, v, &props),
@@ -509,6 +529,9 @@ fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64,
     let inset_h = padding[0] + padding[2] + border_width * 2.0;
     if get("box-sizing") != Some("border-box") || width.is_none() {
         node.width += inset_w;
+    }
+    if wrapped && height.is_none() && width.is_some() && get("box-sizing") == Some("border-box") {
+        node.height = figcraft_text::layout_cached(&text, Some((node.width - inset_w).max(0.0)), None).height;
     }
     if get("box-sizing") != Some("border-box") || height.is_none() {
         node.height += inset_h;

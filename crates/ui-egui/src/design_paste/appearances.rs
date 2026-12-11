@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-const FOLDER: &str = "renditions";
-fn folder(dir: &Path) -> PathBuf {
+// Previous cache entries were selected by sampled similarity alone.
+const FOLDER: &str = "renditions-v2";
+pub(super) fn folder(dir: &Path) -> PathBuf {
     dir.join(CACHE).join(FOLDER)
 }
 
@@ -51,6 +52,7 @@ pub(super) fn read(dir: Option<&Path>, doc: &figcraft_doc::Document) -> Value {
     };
     let mut rows = Vec::new();
     let mut budget = design_images::MAX_TOTAL;
+    let mut pixels = design_images::MAX_RENDITION_PIXELS;
     for (key, filters) in source_renditions::requested(doc) {
         if rows.len() >= design_images::MAX_COUNT || budget == 0 {
             break;
@@ -64,9 +66,11 @@ pub(super) fn read(dir: Option<&Path>, doc: &figcraft_doc::Document) -> Value {
         }
         if let Ok(bytes) = figcraft_engine::file_access::read_capped(path, budget.min(design_images::MAX_BYTES) as u64)
             && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            && let Some(count) = design_images::rendition_pixels(&bytes).filter(|count| *count <= pixels)
             && design_images::readable(&bytes)
         {
             budget -= bytes.len();
+            pixels -= count;
             rows.push(json!({"imageRef":key,"filters":filters,"data":STANDARD.encode(bytes)}));
         }
     }
@@ -123,6 +127,7 @@ struct MatchedAppearances {
     rows: Vec<Value>,
     saved: usize,
     skipped: usize,
+    notes: Vec<String>,
 }
 
 pub(super) struct Pending {
@@ -158,9 +163,9 @@ fn start(app: &mut FigApp, file: Value) {
             } else {
                 return Err("The source SVG exceeds the import limit.".to_owned());
             };
-            let (rows, skipped) = source_renditions::match_rows(&doc, &bytes)?;
+            let source_renditions::MatchedRows { rows, unmatched: skipped, notes } = source_renditions::match_rows(&doc, &bytes, None)?;
             let saved = dir.as_deref().map_or(0, |dir| save(dir, &rows));
-            Ok(MatchedAppearances { rows, saved, skipped })
+            Ok(MatchedAppearances { rows, saved, skipped, notes })
         })();
         let _ = tx.send(task);
         if let Some(ctx) = ctx {
@@ -195,9 +200,15 @@ pub(super) fn poll(app: &mut FigApp) {
         return;
     };
     match result {
-        Ok(MatchedAppearances { rows, saved, skipped }) => {
+        Ok(MatchedAppearances { rows, saved, skipped, notes }) => {
+            let with_notes = |message: String| {
+                if notes.is_empty() { message } else { format!("{message} {}", notes.join(" · ")) }
+            };
             if rows.is_empty() {
-                app.toast(tr("No matching adjusted image fills were found. Paste the original design layers first, then choose their source SVG."));
+                app.toast(with_notes(
+                    tr("No matching adjusted image fills were found. Paste the original design layers first, then choose their source SVG.")
+                        .to_string(),
+                ));
                 return;
             }
             let n = rows.len();
@@ -207,10 +218,10 @@ pub(super) fn poll(app: &mut FigApp) {
             }
             if let Some(r) = app.run_user("image.applySourceRenditions", json!({"imageRenditions":rows})) {
                 let applied = r["applied"].as_u64().unwrap_or(0);
-                app.toast(trf(
+                app.toast(with_notes(trf(
                     "Matched {n} appearances across {applied} paints. Saved {saved} for future pastes. Unmatched SVG images: {skipped}.",
                     &[("n", &n.to_string()), ("applied", &applied.to_string()), ("saved", &saved.to_string()), ("skipped", &skipped.to_string())],
-                ));
+                )));
             }
         }
         Err(e) => app.show_error(e),

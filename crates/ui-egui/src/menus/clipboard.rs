@@ -11,6 +11,10 @@ use crate::i18n::trf;
 /// point to paste at (Paste here); `None` pastes in the middle of the view.
 /// In Dev Mode only a comment's link pastes (it opens the thread); everything else would edit.
 pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>) {
+    paste_event(app, event_text, at, true);
+}
+
+pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>, allow_css: bool) {
     // A gesture injected through the control channel pastes only our own copied layers: it must not
     // read (and so expose) the user's system clipboard.
     if app.control_synthetic {
@@ -118,7 +122,7 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
         // Our own marker for copied layers without a text/SVG mirror is never a text paste; when
         // the engine copy moved on it falls through to `edit.paste` (the only layers we still have).
         if let Some(text) = sys_text.filter(|t| !is_clipboard_marker(t)) {
-            return paste_text(app, &text, (cx, cy), at.is_none());
+            return paste_text(app, &text, (cx, cy), at.is_none(), allow_css);
         }
     }
     // Nothing newer from another app: a fill, stroke or effect copied from its row, when that was
@@ -230,7 +234,7 @@ fn is_clipboard_marker(text: &str) -> bool {
 /// thread, a prototype's link presents it,
 /// spreadsheet cells on a board make a table, a web address on a board makes a link card,
 /// anything else becomes a text layer.
-fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
+fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool, allow_css: bool) {
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     if text.trim().starts_with("figcraft://comment/") {
         app.run("comment.open", json!({"link": text.trim()}));
@@ -238,7 +242,7 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
         app.run("proto.present", json!({"link": text.trim()}));
     } else if dev_mode_refuses(app, "edit.paste") {
         // Dev Mode: the note says why nothing was pasted.
-    } else if !board && figcraft_engine::cmd::edit::looks_like_design_css(text) {
+    } else if allow_css && !board && figcraft_engine::cmd::edit::looks_like_design_css(text) {
         app.run_user("edit.pasteCss", json!({"css": text, "x": cx, "y": cy, "center": center}));
     } else if board && center && paste_mind_topics(app, text) {
         // A list with a mind map node selected: its lines became topics (ahead of the table, which

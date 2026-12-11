@@ -93,6 +93,19 @@ pub(crate) fn retain_design_mains(doc: &mut Document, src: &Document, pasted: &m
             trees.push((root, None, src.subtree(root)));
         }
     }
+    // Subtrees are in parent-before-child order. Stop at a definition already present
+    // locally, even if it is itself a component set nested in an unmatched definition.
+    for (root, _, ids) in &mut trees {
+        let mut included = BTreeSet::new();
+        ids.retain(|id| {
+            let keep = !matched.contains_key(id) && (*id == *root || src.node(*id).and_then(|n| n.parent).is_some_and(|p| included.contains(&p)));
+            if keep {
+                included.insert(*id);
+            }
+            keep
+        });
+    }
+    let mut changed_sets = BTreeSet::new();
     let page = trees.iter().any(|(_, parent, _)| parent.is_none()).then(|| components_page(doc));
     for (_, _, ids) in &trees {
         for id in ids {
@@ -109,9 +122,10 @@ pub(crate) fn retain_design_mains(doc: &mut Document, src: &Document, pasted: &m
         let Some(destination) = parent.or(page) else { continue };
         let mut nodes: Vec<_> = ids.into_iter().filter_map(|id| src.node(id).cloned()).collect();
         // A variant already placed independently remains there and is not also a child here.
-        if let Some(first) = nodes.first_mut() {
-            first.children.retain(|c| pasted.contains_key(c));
+        for n in &mut nodes {
+            n.children.retain(|c| pasted.contains_key(c));
         }
+        changed_sets.extend(parent);
         for n in &nodes {
             node_images(n, &mut hashes);
         }
@@ -130,6 +144,9 @@ pub(crate) fn retain_design_mains(doc: &mut Document, src: &Document, pasted: &m
             height = height.max(bounds.height());
         }
     }
+    for set in changed_sets {
+        crate::cmd::component::fit_set(doc, set);
+    }
     copy_images(doc, src, &hashes);
     // The ordinary paste remaps instance values. Definition defaults and preferred swaps also
     // carry source-document NodeIds, which must resolve through the complete dependency map.
@@ -141,6 +158,34 @@ pub(crate) fn retain_design_mains(doc: &mut Document, src: &Document, pasted: &m
         let NodeKind::Component { props, .. } = &mut doc.get_mut(*to)?.kind else { continue };
         super::remap_definition_props(props, &remap);
     }
+    Ok(())
+}
+
+/// Promote an explicitly supplied set without overwriting previously installed variants.
+pub(crate) fn complete_retained_set(
+    doc: &mut Document,
+    src: &Document,
+    root: NodeId,
+    set: NodeId,
+    pasted: &mut BTreeMap<NodeId, NodeId>,
+) -> Result<()> {
+    let variants = &src.get(root)?.children;
+    let mut matched = BTreeMap::new();
+    relink_by_identity(doc, src, &variants.iter().copied().collect(), pasted, &mut matched);
+    let missing: Vec<_> = variants.iter().copied().filter(|variant| !matched.contains_key(variant)).collect();
+    for variant in &missing {
+        for id in src.subtree(*variant) {
+            pasted.entry(id).or_insert_with(|| doc.alloc_id());
+        }
+    }
+    let mut remap = matched;
+    remap.extend(pasted.iter().map(|(from, to)| (*from, *to)));
+    remap.insert(root, set);
+    for variant in missing {
+        let nodes: Vec<_> = src.subtree(variant).into_iter().filter_map(|id| src.node(id).cloned()).collect();
+        doc.paste_nodes(&nodes, &remap, variant, set, None)?;
+    }
+    crate::cmd::component::fit_set(doc, set);
     Ok(())
 }
 
@@ -184,7 +229,7 @@ pub(crate) fn link_waiting_design_instances(doc: &mut Document) {
             learned.push((n.id, key.clone()));
         }
         let unresolved = match &n.kind {
-            NodeKind::Frame => n.plugin_data.contains_key("fig.main"),
+            NodeKind::Frame => n.plugin_data.contains_key("fig.main") || n.plugin_data.contains_key(FIGMA_MAIN_KEY),
             NodeKind::Instance { component, .. } => !doc.contains(*component),
             _ => false,
         };

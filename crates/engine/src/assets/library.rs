@@ -27,7 +27,7 @@ use crate::params::id_of;
 use crate::{EngineError, Result};
 
 mod design_paste;
-pub(crate) use design_paste::{link_waiting_design_instances, retain_design_mains, retained_main};
+pub(crate) use design_paste::{complete_retained_set, link_waiting_design_instances, retain_design_mains, retained_main};
 
 /// Largest library file read.
 pub const MAX_LIBRARY_FILE: u64 = 1024 * 1024 * 1024;

@@ -228,8 +228,8 @@ pub(crate) fn handle_input(
             }
             Event::Cut => cut(app, ctx.input(|i| i.modifiers)),
             Event::Paste(text) if !paste.drop_text => {
-                let full = crate::framework::full_canvas_event(app, ctx, text);
-                crate::menus::paste(app, Some(full.as_deref().unwrap_or(text)), None);
+                let (full, allow_css) = crate::framework::full_canvas_event(app, ctx, text);
+                crate::menus::paste_event(app, Some(full.as_deref().unwrap_or(text)), None, allow_css);
             }
             Event::Key { key, physical_key, pressed: true, modifiers, repeat }
                 if key_event(app, *key, *physical_key, *modifiers, *repeat, now, ctx) =>

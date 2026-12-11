@@ -1,6 +1,6 @@
 //! A design snippet is a list of declarations per layer, optionally wrapped in selector braces.
 //! This intentionally does not resolve a stylesheet against an HTML tree.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
@@ -70,6 +70,7 @@ fn annotation(text: &str) -> bool {
 struct Reader<'a> {
     blocks: Vec<Block<'a>>,
     current: Block<'a>,
+    keys: BTreeSet<String>,
     label: Option<&'a str>,
     in_rule: bool,
     declarations: usize,
@@ -80,6 +81,7 @@ impl<'a> Reader<'a> {
     fn finish(&mut self) {
         if !self.current.props.is_empty() {
             self.blocks.push(std::mem::take(&mut self.current));
+            self.keys.clear();
         }
     }
 
@@ -97,8 +99,7 @@ impl<'a> Reader<'a> {
             // Design notes between properties are common. A layer heading starts another box
             // when its first declaration describes geometry/layout or restarts a property.
             if !self.current.props.is_empty()
-                && (matches!(key.as_str(), "position" | "width" | "height" | "display" | "box-sizing" | "left" | "top")
-                    || self.current.props.iter().any(|(k, _)| k == &key))
+                && (matches!(key.as_str(), "position" | "width" | "height" | "display" | "box-sizing" | "left" | "top") || self.keys.contains(&key))
             {
                 self.finish();
             }
@@ -110,6 +111,7 @@ impl<'a> Reader<'a> {
         if self.declarations > 32768 || self.blocks.len() >= 2048 {
             return None;
         }
+        self.keys.insert(key.clone());
         self.current.props.push((key, value.trim()));
         Some(())
     }
@@ -119,7 +121,8 @@ pub(super) fn read(text: &str) -> Option<Vec<Block<'_>>> {
     if text.len() > MAX_BYTES || !text.contains([';', '{']) {
         return None;
     }
-    let mut r = Reader { blocks: Vec::new(), current: Block::default(), label: None, in_rule: false, declarations: 0, syntax: false };
+    let mut r =
+        Reader { blocks: Vec::new(), current: Block::default(), keys: BTreeSet::new(), label: None, in_rule: false, declarations: 0, syntax: false };
     let bytes = text.as_bytes();
     let (mut start, mut i) = (0, 0);
     let mut line_has_content = false;
@@ -199,6 +202,11 @@ pub(super) fn read(text: &str) -> Option<Vec<Block<'_>>> {
         "font-family" => v.starts_with(['\'', '"']) || r.declarations > 1,
         "font-weight" => matches!(v, "normal" | "bold") || v.parse::<u16>().is_ok_and(|n| (1..=1000).contains(&n)),
         "border" | "box-shadow" => parts(v, b' ').any(|token| super::px(token).is_some()),
+        "padding" => super::sides(v).is_some(),
+        "padding-left" | "padding-right" | "padding-top" | "padding-bottom" | "column-gap" | "row-gap" => super::px(v).is_some_and(|n| n >= 0.0),
+        "visibility" => matches!(v, "visible" | "hidden"),
+        "filter" | "backdrop-filter" => v == "none" || super::paint::function(v, "blur").and_then(super::px).is_some(),
+        "line-height" => v == "normal" || super::px(v).is_some() || super::number(v.trim_end_matches('%')).is_some(),
         "opacity" => super::number(v.trim_end_matches('%')).is_some(),
         _ => false,
     };

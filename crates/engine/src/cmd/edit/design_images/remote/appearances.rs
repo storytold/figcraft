@@ -121,6 +121,8 @@ fn resolve(
         {
             remaining -= svg.len();
             consume(svg, &keys);
+        } else {
+            break; // A failed transfer may have consumed its entire allowance.
         }
     }
 }

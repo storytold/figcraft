@@ -386,8 +386,14 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
             && let Some(original) = nodes.first()
             && let Some(main) = crate::library::retained_main(doc, original)
         {
-            doc.reparent(main, parent, None)?;
-            doc.get_mut(main)?.transform = doc.world_transform(parent).inverse() * shift * original.transform;
+            let destination = if parent == main || doc.is_ancestor(main, parent) { page } else { parent };
+            if matches!(original.kind, NodeKind::ComponentSet { .. })
+                && let Some(src) = foreign
+            {
+                crate::library::complete_retained_set(doc, src, *root, main, &mut all)?;
+            }
+            doc.reparent(main, destination, None)?;
+            doc.get_mut(main)?.transform = doc.world_transform(destination).inverse() * shift * original.transform;
             out.push(main);
             continue;
         }

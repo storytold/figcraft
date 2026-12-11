@@ -24,7 +24,7 @@ pub(super) fn fills(value: &str, doc: &mut Document, size: (f64, f64), notes: &m
             // size, repeat and/or a fallback colour.
             let mut tokens = parts(layer, b' ');
             let url = tokens.next().and_then(|t| function(t, "url")).map(quoted).unwrap_or("");
-            let rest: Vec<_> = tokens.collect();
+            let rest: Vec<_> = tokens.flat_map(|token| parts(token, b'/')).collect();
             let mode = if rest.contains(&"contain") { ImageScaleMode::Fit } else { ImageScaleMode::Fill };
             let image = url
                 .split_once(',')

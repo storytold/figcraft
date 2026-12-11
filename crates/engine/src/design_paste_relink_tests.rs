@@ -376,6 +376,32 @@ fn a_variant_instance_links_to_the_set_pasted_earlier() {
 }
 
 #[test]
+fn promoting_a_partial_set_adds_new_variants_and_keeps_edited_ones() {
+    let mut s = Session::new();
+    let mut first = page_nodes();
+    first.push(hidden_canvas());
+    first.push(instance_of(30, 21, 1, "!"));
+    first.extend(set_nodes(2, 20, 21, 23).into_iter().take(3));
+    let copy = ids(&paste(&mut s, html(first, "F1")))[0];
+    let default = instance_main(&s, copy);
+    let set = s.doc().unwrap().node(default).unwrap().parent.unwrap();
+    let face = s.doc().unwrap().node(default).unwrap().children[0];
+    s.execute("node.set", &json!({"ids":[face], "props":{"visible":false}})).unwrap();
+    let mut full = page_nodes();
+    full.extend(set_nodes(1, 20, 21, 23));
+    let promoted = ids(&paste(&mut s, html(full, "F1")));
+    assert_eq!(promoted, [set]);
+    let doc = s.doc().unwrap();
+    let children = &doc.node(set).unwrap().children;
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0], default);
+    assert!(!doc.node(face).unwrap().visible);
+    assert_eq!(doc.node(children[1]).unwrap().name, "State=Hover");
+    assert_eq!(doc.node(children[1]).unwrap().children.len(), 1);
+    assert_eq!(instance_main(&s, copy), default);
+}
+
+#[test]
 fn additional_cached_variants_join_the_existing_set() {
     let mut s = Session::new();
     let mut first = page_nodes();
@@ -610,6 +636,10 @@ fn the_first_main_with_a_library_key_takes_the_paste() {
 fn pasting_a_genuine_main_later_repairs_just_its_source_instances() {
     let mut s = Session::new();
     let copy = ids(&paste(&mut s, html(payload_instance(20, None, false), "F1")))[0];
+    let duplicate = ids(&s.execute("edit.duplicate", &json!({"ids":[copy]})).unwrap())[0];
+    s.execute("edit.copy", &json!({"ids":[copy]})).unwrap();
+    let parent = s.doc().unwrap().pages[0];
+    let pasted_copy = ids(&s.execute("edit.paste", &json!({"parent": parent})).unwrap())[0];
     let other = ids(&paste(&mut s, html(payload_instance(20, None, false), "F2")))[0];
     let main = ids(&paste(&mut s, html(payload_main(20, None), "F1")))[0];
     assert_eq!(instance_main(&s, copy), main);
@@ -620,7 +650,9 @@ fn pasting_a_genuine_main_later_repairs_just_its_source_instances() {
     assert_eq!(doc.node(face).unwrap().source, Some(original));
     let bytes = figcraft_format::save_bytes(doc, None).unwrap();
     let (reopened, _) = figcraft_format::load_bytes(&bytes).unwrap();
-    assert!(matches!(reopened.node(copy).unwrap().kind, NodeKind::Instance {component,..} if component==main));
+    for repaired in [copy, duplicate, pasted_copy] {
+        assert!(matches!(reopened.node(repaired).unwrap().kind, NodeKind::Instance {component,..} if component==main));
+    }
     assert_eq!(reopened.node(face).unwrap().source, Some(original));
     assert!(s.undo().unwrap());
     assert!(!s.doc().unwrap().contains(main));

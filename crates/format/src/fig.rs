@@ -232,7 +232,12 @@ fn import_inner(
             }
         }
     }
-    let fetch = |r: &str| archive.image(r).or_else(|| embedded.get(r).map(|b| b.to_vec())).or_else(|| external_image(r));
+    let fetch = |r: &str| {
+        archive
+            .image(r)
+            .or_else(|| embedded.get(r).map(|b| b.to_vec()))
+            .or_else(|| external_image(r).filter(|bytes| image_reference(bytes).eq_ignore_ascii_case(r)))
+    };
     // A video the file doesn't carry, or one the editor can't play (another codec, or the browser
     // version, which has no decoder), shows the still frame the file keeps with it. Whether it
     // plays is told by decoding its first frame: its container can describe a picture whose

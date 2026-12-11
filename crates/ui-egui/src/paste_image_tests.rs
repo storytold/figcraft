@@ -744,6 +744,28 @@ fn an_oversized_css_event_reaches_its_final_declaration_on_the_design_canvas() {
 }
 
 #[test]
+fn same_prefix_canvas_pastes_keep_their_own_full_document() {
+    let mut w = Win::new();
+    let limit = craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT;
+    let mut prefix = String::from("opacity: .5; width: 20px;");
+    prefix.push_str(&" ".repeat(limit - prefix.len()));
+    let full = format!("{prefix}height: 43px;");
+    w.frame(vec![Event::Paste(prefix), Event::Paste(full)]);
+    let mut heights: Vec<_> = w.app.session.doc().unwrap().nodes().filter(|n| n.name == "CSS layer").map(|n| n.height as u32).collect();
+    heights.sort();
+    assert_eq!(heights, [43, 100]);
+}
+
+#[test]
+fn invalid_css_beyond_the_field_limit_stays_text() {
+    let mut w = Win::new();
+    let padding = " ".repeat(craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT);
+    w.frame(vec![Event::Paste(format!("width: 20px;{padding}not-a-declaration"))]);
+    assert_eq!(w.named("CSS layer"), 0);
+    assert_eq!(w.texts(), 1);
+}
+
+#[test]
 fn an_oversized_svg_ignored_by_a_field_cannot_complete_a_later_paste() {
     let mut w = Win::new();
     let padding = " ".repeat(craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT);
