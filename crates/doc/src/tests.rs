@@ -1163,3 +1163,73 @@ fn remove_children_removes_every_subtree_and_keeps_the_parent() {
     assert!(!doc.contains(inner) && !doc.contains(leaf));
     assert!(doc.get(frame).unwrap().children.is_empty());
 }
+/// #3572: a per-side stroke weight makes the stroke show at a zero overall weight on the kinds that
+/// paint per-side strokes; on the other kinds a weight of 0 stays invisible.
+#[test]
+fn zero_weight_stroke_is_visible_only_with_side_weights() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let frame = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let line = d.create(p, NodeKind::Line, "L", 0.0, 0.0, 100.0, 0.0).unwrap();
+    let ellipse = d.create(p, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "E", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let paint = |d: &mut Document, id: NodeId| {
+        let n = d.get_mut(id).unwrap();
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::from_hex("FF0000").unwrap())];
+        n.stroke.weight = 0.0;
+    };
+    for id in [frame, line, ellipse] {
+        paint(&mut d, id);
+        assert!(!d.get(id).unwrap().has_visible_stroke(), "{id:?}: weight 0 with no sides");
+    }
+    // A side weight shows on a box-like kind at a zero overall weight.
+    d.get_mut(frame).unwrap().stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+    assert!(d.get(frame).unwrap().has_visible_stroke());
+    // The other kinds draw no per-side strokes: weight 0 stays invisible however the sides read.
+    for id in [line, ellipse] {
+        d.get_mut(id).unwrap().stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+        assert!(!d.get(id).unwrap().has_visible_stroke(), "{id:?}: sides are not drawn");
+    }
+    // All sides zero: nothing paints, even on a box-like kind.
+    d.get_mut(frame).unwrap().stroke.sides = Some([0.0; 4]);
+    assert!(!d.get(frame).unwrap().has_visible_stroke());
+    // An overall weight still shows on every kind.
+    d.get_mut(line).unwrap().stroke.weight = 2.0;
+    assert!(d.get(line).unwrap().has_visible_stroke());
+}
+
+/// A click inside a wide one-sided border of an unfilled rectangle hits it, whatever the overall
+/// stroke weight; the unpainted middle stays hollow (#3572).
+#[test]
+fn a_one_sided_border_is_hit_across_its_width() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills.clear();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    n.stroke.weight = 0.0;
+    n.stroke.sides = Some([0.0, 0.0, 20.0, 0.0]);
+    for (align, inside, outside) in [
+        (StrokeAlign::Inside, [41.0, 50.0, 59.0], 30.0),
+        (StrokeAlign::Center, [51.0, 60.0, 69.0], 40.0),
+        (StrokeAlign::Outside, [61.0, 70.0, 79.0], 40.0),
+    ] {
+        d.get_mut(r).unwrap().stroke.align = align;
+        let hit = |y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(50.0, y), 2.0, None);
+        for y in inside {
+            assert_eq!(hit(y), Some(r), "{align:?} y {y}");
+        }
+        assert_eq!(hit(outside), None, "{align:?} y {outside}");
+        // Outline mode draws no border widths: only the box's own outline is hit.
+        let outlined = |y: f64| crate::geometry::hit_outlines(&d, p, figcraft_geom::Point::new(50.0, y), 2.0, None, Default::default());
+        assert_eq!(outlined(60.0), Some(r), "{align:?}");
+        assert_eq!(outlined(50.0), None, "{align:?}");
+    }
+    // A rounded corner paints nothing in the square corner of the box.
+    let n = d.get_mut(r).unwrap();
+    n.stroke.align = StrokeAlign::Inside;
+    n.corners.radii = [30.0; 4];
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+    assert_eq!(hit(50.0, 50.0), Some(r));
+    assert_eq!(hit(1.0, 59.0), None);
+}

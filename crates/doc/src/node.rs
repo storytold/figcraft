@@ -991,7 +991,15 @@ impl Node {
 
     /// Whether painted strokes are present.
     pub fn has_visible_stroke(&self) -> bool {
-        self.strokes.iter().any(|p| p.visible) && self.stroke.weight > 0.0
+        if !self.strokes.iter().any(|p| p.visible) {
+            return false;
+        }
+        if self.stroke.weight > 0.0 {
+            return true;
+        }
+        // Per-side weights (#3572): box-like kinds paint them at any overall weight; the other
+        // kinds draw no per-side strokes, so their weight of 0 stays invisible.
+        self.kind.has_independent_corners() && self.stroke.sides.is_some_and(|sides| sides.iter().any(|&w| w > 0.0))
     }
 
     /// A frame that doesn't clip its content paints its strokes under its children, so a child

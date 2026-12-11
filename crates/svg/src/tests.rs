@@ -245,12 +245,16 @@ fn side_strokes_on_rounded_corners_export_as_their_area() {
     n.strokes = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
     n.stroke.align = figcraft_doc::StrokeAlign::Inside;
     n.stroke.sides = Some([0.0, 0.0, 0.0, 4.0]);
-    let svg = export_svg(&d, &[f], &SvgOptions::default()).unwrap();
-    let stroke = svg.split("<path").find(|e| e.contains("#FF0000")).unwrap();
-    assert!(stroke.contains("fill-rule=\"evenodd\""), "{stroke}");
-    let data = stroke.split("d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
-    let area = figcraft_geom::BezPath::from_svg(data).unwrap().area().abs();
-    assert!((area - 240.0).abs() < 0.01, "{area}");
+    // The side weight alone paints the bar, whatever the overall weight (#3572).
+    for weight in [1.0, 0.0] {
+        d.get_mut(f).unwrap().stroke.weight = weight;
+        let svg = export_svg(&d, &[f], &SvgOptions::default()).unwrap();
+        let stroke = svg.split("<path").find(|e| e.contains("#FF0000")).unwrap();
+        assert!(stroke.contains("fill-rule=\"evenodd\""), "{stroke}");
+        let data = stroke.split("d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let area = figcraft_geom::BezPath::from_svg(data).unwrap().area().abs();
+        assert!((area - 240.0).abs() < 0.01, "{area}");
+    }
 }
 
 #[test]
