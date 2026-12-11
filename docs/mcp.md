@@ -696,7 +696,8 @@ whatever FigCraft's settings say, as above.
   0 and nothing is written. Without `path` the CSS comes back as `text`.
 - **Motion as video**: `motion.export {format: "webm", page?, node?, scale? | size?, contentsOnly?,
   includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a `path` ending in
-  `.webm`, or File ▸ Export animation as WebM…) renders every frame of the page's timeline at its
+  `.webm`, or File ▸ Export animation as WebM…, or Motion timeline as WebM video in File ▸
+  Export…) renders every frame of the page's timeline at its
   frame rate, with every track played, and writes them as a VP9 video in a WebM file, BT.709,
   each frame lasting 1/fps so the file's duration counts the last one. A frame is the layer's
   export (the whole page's without `node`) as a PNG export draws it at `scale` (default 1), or at

@@ -325,9 +325,16 @@ fn folder_ids(doc: &Document, page: NodeId, target: Option<NodeId>) -> Vec<NodeI
 
 pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> {
     let layout = t.layout.as_deref().filter(|l| *l != "flat");
+    // `.webm`: the page's Motion timeline (or the layer's part in it) as a video.
+    let webm = t.format.as_deref().map_or(ext(out) == "webm", |f| f.eq_ignore_ascii_case("webm"));
+    if let Some(layout) = layout
+        && webm
+    {
+        return Err(CliError::Usage(format!("--layout {layout} writes a folder of images, not a webm video")));
+    }
     // A layout writes a folder: an image, `.fig`, `.jam` or `.penpot` file name would write something else.
     if let Some(layout) = layout
-        && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "jam" | "penpot" | "webm"))
+        && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "jam" | "penpot"))
     {
         return Err(CliError::Usage(format!("--layout {layout} writes a folder: give --out a folder, not {out}")));
     }
@@ -352,13 +359,13 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     let page = page_named(&doc, t.page.as_deref())?;
     let (scale, node, print) = (t.scale, t.node.as_deref(), &t.print);
     let target = node.map(|q| find_node(&doc, page, q)).transpose()?;
-    // `.webm`: the page's Motion timeline (or the layer's part in it) as a video.
-    if t.format.as_deref().map_or(ext(out) == "webm", |f| f.eq_ignore_ascii_case("webm")) {
-        let mut p = json!({"format": "webm", "page": page, "scale": scale, "path": out});
+    if webm {
+        let mut p = json!({"format": "webm", "page": page, "scale": scale});
         if let Some(id) = target {
             p["node"] = json!(id);
         }
-        Session::with_document(doc).execute("motion.export", &p).map_err(|e| CliError::Failed(e.to_string()))?;
+        let (bytes, _) = figcraft_engine::cmd::animation::webm(&Session::with_document(doc), &p).map_err(|e| CliError::Failed(e.to_string()))?;
+        write(out, &bytes)?;
         outln!(io, "{out}");
         return Ok(0);
     }
@@ -674,6 +681,44 @@ mod tests {
         std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
         assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
         assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `export --format webm` writes into a folder that doesn't exist yet, as every other format
+    /// does, and refuses a folder layout, whatever the output is named.
+    #[test]
+    fn a_webm_export_makes_its_folder_and_refuses_a_layout() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-webm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        for (time, x) in [(0, 0.0), (200, 30.0)] {
+            let key = json!({"ids": [id], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0.0}}});
+            s.execute("motion.keyframe", &key).unwrap();
+        }
+        s.execute("motion.timeline", &json!({"duration": 200, "fps": 10})).unwrap();
+        let file = dir.join("doc.figcraft");
+        let doc = s.doc().unwrap();
+        write_doc(doc, doc.first_page().unwrap(), file.to_str().unwrap(), false, io!()).unwrap();
+
+        let target = |format: Option<&str>, layout: Option<&str>| Target {
+            format: format.map(str::to_string),
+            scale: 1.0,
+            page: None,
+            node: None,
+            print: PrintSettings::default(),
+            vd_compat: VdCompat::default(),
+            strict: false,
+            layout: layout.map(str::to_string),
+        };
+        let out = dir.join("new").join("motion.webm");
+        assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &target(None, None), io!()).unwrap(), 0);
+        assert!(std::fs::read(&out).unwrap().starts_with(&[0x1a, 0x45, 0xdf, 0xa3]), "a Matroska file in the new folder");
+
+        let assets = dir.join("assets");
+        let refused = export(file.to_str().unwrap(), assets.to_str().unwrap(), &target(Some("webm"), Some("ios")), io!());
+        assert!(matches!(refused, Err(CliError::Usage(_))), "a layout and a video don't mix");
+        assert!(!assets.exists(), "nothing written");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -99,6 +99,24 @@ impl<'a> Frames<'a> {
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
+    let (bytes, mut r) = webm(s, p)?;
+    match string(p, "path") {
+        Some(path) => {
+            crate::file_access::write(&path, &bytes)?;
+            r["path"] = json!(path);
+            r["bytes"] = json!(bytes.len());
+        }
+        None => {
+            use base64::Engine as _;
+            r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        }
+    }
+    Ok(r)
+}
+
+/// `motion.export {format: "webm"}`'s file, without writing it (`path` is not read), and what the
+/// command answers about it: `{format, frames, fps, width, height}`.
+pub fn webm(s: &Session, p: &Value) -> Result<(Vec<u8>, Value)> {
     // A build without the encoder (the browser's) refuses before anything renders.
     if let Some(why) = figcraft_format::video::no_encoder() {
         return Err(EngineError::Disabled(CMD.into(), why.into()));
@@ -119,17 +137,6 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // The size encoded: an odd side is a pixel larger than the render.
     let (width, height) = out.size();
     let bytes = out.finish().map_err(encode_err)?;
-    let mut r = json!({"format": "webm", "frames": frames.count, "fps": timeline.fps.max(1), "width": width, "height": height});
-    match string(p, "path") {
-        Some(path) => {
-            crate::file_access::write(&path, &bytes)?;
-            r["path"] = json!(path);
-            r["bytes"] = json!(bytes.len());
-        }
-        None => {
-            use base64::Engine as _;
-            r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
-        }
-    }
-    Ok(r)
+    let r = json!({"format": "webm", "frames": frames.count, "fps": timeline.fps.max(1), "width": width, "height": height});
+    Ok((bytes, r))
 }

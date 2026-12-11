@@ -241,6 +241,25 @@ fn a_written_webm_lasts_as_long_as_all_its_frames() {
 }
 
 #[test]
+fn a_written_webm_plays_a_second_at_60_and_240_frames_a_second_to_its_last_frame() {
+    for fps in [60, 240] {
+        // A second of dark frames, the last one light.
+        let mut out = crate::video::WebmWriter::new(16, 16, fps).unwrap();
+        for i in 0..fps {
+            let grey = if i + 1 == fps { 220 } else { 30 };
+            out.push(&[grey, grey, grey, 255].repeat(16 * 16)).unwrap();
+        }
+        let mut p = Player::new(Clip::open(Arc::new(out.finish().unwrap())).unwrap()).unwrap();
+        let (secs, frame) = p.clip().timing();
+        assert!((secs - 1.0).abs() < 1e-6 && (frame * f64::from(fps) - 1.0).abs() < 1e-6, "{fps} fps: loops after {secs} s, {frame} s a frame");
+        // Halfway through the last frame it shows, not the first frame of the next loop.
+        let last = grey(&p.frame_at(1.0 - 0.5 / f64::from(fps)).unwrap());
+        let before = grey(&p.frame_at(1.0 - 1.5 / f64::from(fps)).unwrap());
+        assert!(last > before + 100, "{fps} fps: the last frame shows at its time: {before} then {last}");
+    }
+}
+
+#[test]
 fn a_written_webm_keeps_saturated_colours_in_a_small_picture() {
     // Below 720 lines, where a matrix the stream doesn't signal would shift these colours.
     let colours: [[u8; 3]; 4] = [[220, 30, 30], [30, 200, 40], [30, 50, 220], [240, 200, 20]];

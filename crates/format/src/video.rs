@@ -440,7 +440,9 @@ impl WebmWriter {
         spec.video_size = Some((w, h));
         // Every frame shows this long, the last one included, so the file's duration counts it.
         spec.default_duration_ns = Some(frame_ns);
-        let opts = matroska::MuxOptions { doc_type: "webm".into(), ..matroska::MuxOptions::default() };
+        // One tick a frame: millisecond ticks would round 1/60 or 1/240 s, and a reader adding the
+        // rounded frames up would loop early or late.
+        let opts = matroska::MuxOptions { doc_type: "webm".into(), timestamp_scale: frame_ns, ..matroska::MuxOptions::default() };
         let mux = matroska::MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![spec], opts).map_err(|e| e.to_string())?;
         Ok(WebmWriter { encoder, mux, drawn: (width as usize, height as usize), coded: (w, h), frame_ns, frames: 0 })
     }

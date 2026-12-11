@@ -89,6 +89,8 @@ mod json;
 mod smil;
 mod video;
 
+pub use video::webm;
+
 /// The properties [`from_states`] keys: what smart animate tweens, plus stroke and text.
 const STATE_PROPERTIES: [AnimProperty; 12] = [
     AnimProperty::Position,
