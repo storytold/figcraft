@@ -607,8 +607,39 @@ fn an_unchanged_instance_does_not_link_what_its_main_left_unlinked() {
 #[test]
 fn an_instance_relinked_to_another_style_keeps_the_size_it_sets_on_top() {
     // The main's title shows "Heading" (24/32) as it is; each instance links it to "Mobile" (18/20).
-    let mut doc = styled();
+    let (mut doc, heading, mobile) = heading_and_mobile();
     let page = doc.first_page().unwrap();
+    let component = NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    let main = add(&mut doc, page, component, "Hero", (0.0, 400.0), (350.0, 100.0), &|_| {});
+    let mut td = TextData::new("Hero");
+    td.style = heading;
+    add(&mut doc, main, NodeKind::Text(td.into()), "Hero title", (0.0, 0.0), (330.0, 32.0), &|n| n.styles.text = Some("s-text".into()));
+    let mut g = Gen { r: Lcg(1), doc, image: String::new(), frames: Vec::new(), layers: Vec::new() };
+    let insts = [(); 2].map(|_| g.instance(main, page, BTreeMap::new()));
+    let mut doc = g.doc;
+    // "As style" shows "Mobile" as it is; "Smaller" sets 16/18 on top of it.
+    for (inst, name, (size, line)) in [(insts[0], "As style", (18.0, 20.0)), (insts[1], "Smaller", (16.0, 18.0))] {
+        doc.node_mut(inst).unwrap().name = name.into();
+        let title = doc.node(inst).unwrap().children[0];
+        restyle(&mut doc, title, "s-mobile", TextStyle { font_size: size, line_height: LineHeight::Pixels(line), ..mobile.clone() });
+    }
+
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "x").unwrap();
+    let title = |name: &str| back.node(back.nodes().find(|n| n.name == name).unwrap().children[0]).unwrap();
+    for (name, size, line, linked) in [("As style", 18.0, 20.0, Some("Mobile")), ("Smaller", 16.0, 18.0, None)] {
+        let n = title(name);
+        let NodeKind::Text(td) = &n.kind else { panic!("{name}: the instance's title") };
+        assert_eq!((td.style.font_size, td.style.line_height), (size, LineHeight::Pixels(line)), "{name}");
+        let link = n.styles.text.as_deref().and_then(|id| back.style(id)).map(|s| s.name.as_str());
+        assert_eq!(link, linked, "{name}");
+    }
+    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+}
+
+/// [`styled`]'s "Heading" (Inter Bold 24/32) and a "Mobile" text style (18/20) beside it.
+fn heading_and_mobile() -> (Document, TextStyle, TextStyle) {
+    let mut doc = styled();
     let heading = TextStyle {
         font_family: "Inter".into(),
         font_style: "Bold".into(),
@@ -624,35 +655,107 @@ fn an_instance_relinked_to_another_style_keeps_the_size_it_sets_on_top() {
         kind: StyleKind::Text { style: mobile.clone(), paragraph: Default::default() },
         bound: Default::default(),
     });
-    let component = NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
-    let main = add(&mut doc, page, component, "Hero", (0.0, 400.0), (350.0, 100.0), &|_| {});
-    let mut td = TextData::new("Hero");
-    td.style = heading;
-    add(&mut doc, main, NodeKind::Text(td.into()), "Hero title", (0.0, 0.0), (330.0, 32.0), &|n| n.styles.text = Some("s-text".into()));
+    (doc, heading, mobile)
+}
+
+/// Link text layer `id` to style `style` showing `shown`.
+fn restyle(doc: &mut Document, id: NodeId, style: &str, shown: TextStyle) {
+    let n = doc.node_mut(id).unwrap();
+    n.styles.text = Some(style.into());
+    let NodeKind::Text(td) = &mut n.kind else { panic!("a text layer") };
+    td.style = shown;
+}
+
+#[test]
+fn a_nested_instance_relinked_back_keeps_the_size_it_sets_on_top() {
+    // A badge's title shows "Heading"; the card's badge links it to "Mobile"; an instance of the
+    // card links it back to "Heading" and sets 16 px on top.
+    let (mut doc, heading, mobile) = heading_and_mobile();
+    let page = doc.first_page().unwrap();
+    let component = || NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    let badge = add(&mut doc, page, component(), "Badge", (0.0, 400.0), (350.0, 40.0), &|_| {});
+    let mut td = TextData::new("Badge");
+    td.style = heading.clone();
+    add(&mut doc, badge, NodeKind::Text(td.into()), "Badge title", (0.0, 0.0), (330.0, 32.0), &|n| n.styles.text = Some("s-text".into()));
+    let card = add(&mut doc, page, component(), "Card", (0.0, 500.0), (350.0, 60.0), &|_| {});
     let mut g = Gen { r: Lcg(1), doc, image: String::new(), frames: Vec::new(), layers: Vec::new() };
-    let insts = [(); 2].map(|_| g.instance(main, page, BTreeMap::new()));
+    let nested = g.instance(badge, card, BTreeMap::new());
+    let outer = g.instance(card, page, BTreeMap::new());
     let mut doc = g.doc;
-    // "As style" shows "Mobile" as it is; "Smaller" sets 16/18 on top of it.
-    for (inst, name, (size, line)) in [(insts[0], "As style", (18.0, 20.0)), (insts[1], "Smaller", (16.0, 18.0))] {
-        doc.node_mut(inst).unwrap().name = name.into();
-        let title = doc.node(inst).unwrap().children[0];
-        let n = doc.node_mut(title).unwrap();
-        n.styles.text = Some("s-mobile".into());
-        let NodeKind::Text(td) = &mut n.kind else { panic!("the instance's title") };
-        td.style = TextStyle { font_size: size, line_height: LineHeight::Pixels(line), ..mobile.clone() };
-    }
+    let title_of = |doc: &Document, inst: NodeId| {
+        let mut id = inst;
+        while let Some(c) = doc.node(id).unwrap().children.first() {
+            id = *c;
+        }
+        id
+    };
+    let nested_title = title_of(&doc, nested);
+    restyle(&mut doc, nested_title, "s-mobile", mobile);
+    doc.node_mut(outer).unwrap().name = "Card copy".into();
+    let outer_title = title_of(&doc, outer);
+    restyle(&mut doc, outer_title, "s-text", TextStyle { font_size: 16.0, ..heading });
 
     let (bytes, warnings) = export(&doc, None).unwrap();
     let (back, _) = import(&bytes, "x").unwrap();
-    let title = |name: &str| back.node(back.nodes().find(|n| n.name == name).unwrap().children[0]).unwrap();
-    for (name, size, line, linked) in [("As style", 18.0, 20.0, Some("Mobile")), ("Smaller", 16.0, 18.0, None)] {
-        let n = title(name);
-        let NodeKind::Text(td) = &n.kind else { panic!("{name}: the instance's title") };
-        assert_eq!((td.style.font_size, td.style.line_height), (size, LineHeight::Pixels(line)), "{name}");
-        let link = n.styles.text.as_deref().and_then(|id| back.style(id)).map(|s| s.name.as_str());
-        assert_eq!(link, linked, "{name}");
-    }
+    let copy = back.nodes().find(|n| n.name == "Card copy").unwrap().id;
+    let NodeKind::Text(td) = &back.node(title_of(&back, copy)).unwrap().kind else { panic!("the card copy's title") };
+    assert_eq!((td.style.font_size, td.style.line_height), (16.0, LineHeight::Pixels(32.0)));
     assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+}
+
+#[test]
+fn a_text_style_bound_to_variables_stays_linked_in_every_mode() {
+    // "Heading"'s size follows a variable: 24 in Desktop, 18 in Mobile. A title in each mode shows
+    // its mode's size; a third, in Mobile, sets 14 on top.
+    let mut doc = styled();
+    let page = doc.first_page().unwrap();
+    let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
+    doc.variables.collections = vec![Collection {
+        id: "c-screen".into(),
+        name: "Screen".into(),
+        modes: vec![mode("m-desk", "Desktop"), mode("m-mob", "Mobile")],
+        extends: None,
+    }];
+    let sizes = [("m-desk", VariableValue::Number(24.0)), ("m-mob", VariableValue::Number(18.0))];
+    doc.variables.variables = vec![var("v-size", "heading/size", "c-screen", VariableType::Number, &sizes)];
+    doc.styles[0].bound.insert("fontSize".into(), "v-size".into());
+    let heading = TextStyle {
+        font_family: "Inter".into(),
+        font_style: "Bold".into(),
+        font_size: 24.0,
+        line_height: LineHeight::Pixels(32.0),
+        ..TextStyle::default()
+    };
+    for (i, (name, mode, size)) in [("Desktop", "m-desk", 24.0), ("Mobile", "m-mob", 18.0), ("Smaller", "m-mob", 14.0)].into_iter().enumerate() {
+        let frame = add(&mut doc, page, NodeKind::Frame, &format!("{name} screen"), (500.0 + 400.0 * i as f64, 0.0), (350.0, 100.0), &|n| {
+            n.var_modes.insert("c-screen".into(), mode.into());
+        });
+        let mut td = TextData::new("Heading");
+        td.style = TextStyle { font_size: size, ..heading.clone() };
+        add(&mut doc, frame, NodeKind::Text(td.into()), &format!("{name} title"), (0.0, 0.0), (330.0, 32.0), &|n| {
+            n.styles.text = Some("s-text".into())
+        });
+    }
+
+    let nodes = written(&doc);
+    for (name, linked) in [("Desktop", true), ("Mobile", true), ("Smaller", false)] {
+        assert_eq!(named(&nodes, &format!("{name} title")).get("styleIdForText").is_some(), linked, "{name}");
+    }
+    let (back, _) = import(&export(&doc, None).unwrap().0, "x").unwrap();
+    let heading = back.styles.iter().find(|s| s.name == "Heading").unwrap();
+    assert!(heading.bound.contains_key("fontSize"), "the style keeps its variable: {:?}", heading.bound);
+    for (name, size, linked) in [("Desktop", 24.0, true), ("Mobile", 18.0, true), ("Smaller", 14.0, false)] {
+        let n = back.nodes().find(|n| n.name == format!("{name} title")).unwrap();
+        assert_eq!(n.styles.text.as_deref() == Some(heading.id.as_str()), linked, "{name}");
+        if linked {
+            // A linked title shows the style's variable in its own mode (the editor resolves it on
+            // open, and again when the mode changes).
+            let bound = back.variables.resolve(&heading.bound["fontSize"], &back.modes_for(n.id));
+            assert_eq!(bound, Some(VariableValue::Number(size)), "{name}");
+        } else {
+            assert_eq!(typography(&back, &n.name).0, size, "{name}");
+        }
+    }
 }
 
 #[test]
