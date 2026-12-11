@@ -26,8 +26,10 @@ use tiny_skia::Pixmap;
 
 use crate::image_stats::{self, Step};
 
+mod design_adjustments;
+
 /// Image, filters, colour profile and the largest side it was decoded at.
-pub(crate) type Key = (String, [i32; 7], ColorProfile, u32);
+pub(crate) type Key = (String, [u32; 8], ColorProfile, u32);
 
 /// The largest side of a decoded image: larger images are scaled down to fit.
 const MAX_SIDE: u32 = 16_384;
@@ -50,10 +52,17 @@ pub const DISPLAY_SIDES: [u32; 6] = [256, 512, 1024, 2048, 4096, 8192];
 /// Decoded pixmaps by image, filters and profile, holding at most a byte budget of pixels: adding
 /// one past the budget (or past [`MAX_CACHED_IMAGES`]) drops the least recently used first, so
 /// the images on screen stay while they fit.
-#[derive(Default)]
-pub(crate) struct PixmapCache {
+pub(crate) trait PixelBytes {
+    fn pixel_bytes(&self) -> usize;
+}
+impl PixelBytes for Pixmap {
+    fn pixel_bytes(&self) -> usize {
+        self.data().len()
+    }
+}
+pub(crate) struct PixmapCache<P = Pixmap> {
     /// Each pixmap and when it was last used.
-    map: HashMap<Key, (Arc<Pixmap>, u64)>,
+    map: HashMap<Key, (Arc<P>, u64)>,
     /// The entries averaged down from a larger copy ([`Reuse::AnyLarger`]): not what decoding at
     /// their side gives, so exact requests pass them by.
     approx: HashSet<Key>,
@@ -61,16 +70,22 @@ pub(crate) struct PixmapCache {
     tick: u64,
 }
 
-impl PixmapCache {
+impl<P> Default for PixmapCache<P> {
+    fn default() -> Self {
+        Self { map: HashMap::new(), approx: HashSet::new(), bytes: 0, tick: 0 }
+    }
+}
+
+impl<P: PixelBytes> PixmapCache<P> {
     /// [`Self::get`], passing by an approximate entry unless `from` allows it.
-    fn get_for(&mut self, key: &Key, from: Reuse) -> Option<Arc<Pixmap>> {
+    fn get_for(&mut self, key: &Key, from: Reuse) -> Option<Arc<P>> {
         if from == Reuse::Full && self.approx.contains(key) {
             return None;
         }
         self.get(key)
     }
 
-    pub(crate) fn get(&mut self, key: &Key) -> Option<Arc<Pixmap>> {
+    pub(crate) fn get(&mut self, key: &Key) -> Option<Arc<P>> {
         self.tick += 1;
         let tick = self.tick;
         self.map.get_mut(key).map(|(p, used)| {
@@ -80,8 +95,8 @@ impl PixmapCache {
     }
 
     /// Add `p` under `key`, keeping the cache within `max_bytes` (or holding `p` alone).
-    pub(crate) fn insert(&mut self, key: Key, p: Arc<Pixmap>, max_bytes: u64) {
-        let size = p.data().len() as u64;
+    pub(crate) fn insert(&mut self, key: Key, p: Arc<P>, max_bytes: u64) {
+        let size = p.pixel_bytes() as u64;
         self.remove(&key);
         while self.bytes.saturating_add(size) > max_bytes || self.map.len() >= MAX_CACHED_IMAGES {
             let Some(oldest) = self.map.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone()) else { break };
@@ -94,7 +109,7 @@ impl PixmapCache {
 
     /// [`Self::insert`] within [`MAX_CACHED_BYTES`], marking `p` approximate when made for `from`
     /// [`Reuse::AnyLarger`] (the canvas).
-    fn insert_for(&mut self, key: Key, p: Arc<Pixmap>, from: Reuse) {
+    fn insert_for(&mut self, key: Key, p: Arc<P>, from: Reuse) {
         self.insert(key.clone(), p, MAX_CACHED_BYTES);
         if from == Reuse::AnyLarger {
             self.approx.insert(key);
@@ -104,10 +119,12 @@ impl PixmapCache {
     fn remove(&mut self, key: &Key) {
         self.approx.remove(key);
         if let Some((p, _)) = self.map.remove(key) {
-            self.bytes = self.bytes.saturating_sub(p.data().len() as u64);
+            self.bytes = self.bytes.saturating_sub(p.pixel_bytes() as u64);
         }
     }
+}
 
+impl PixmapCache {
     /// The smallest pixmap held of `key`'s image, filters and profile at a larger side than
     /// `key`'s that is the image decoded at `full` and scaled to that side (so its proportions
     /// are the ones a decode gives), that is at least `want` each way and that `from` allows.
@@ -170,9 +187,8 @@ fn cache() -> &'static Mutex<PixmapCache> {
     C.get_or_init(|| Mutex::new(PixmapCache::default()))
 }
 
-fn fkey(f: &ImageFilters) -> [i32; 7] {
-    let q = |v: f32| (v * 1000.0).round() as i32;
-    [q(f.exposure), q(f.contrast), q(f.saturation), q(f.temperature), q(f.tint), q(f.highlights), q(f.shadows)]
+fn fkey(f: &ImageFilters) -> [u32; 8] {
+    f.render_key()
 }
 
 /// Decode encoded image bytes into a premultiplied sRGB pixmap (scaled down to 16k per side).
@@ -191,11 +207,58 @@ fn decode_in(bytes: &[u8], target: ColorProfile) -> Option<(Pixmap, bool)> {
 /// from their header, before any pixels are decoded), scaled down to at most `max_side` wide and
 /// tall.
 pub(crate) fn decode_within(bytes: &[u8], target: ColorProfile, max_side: u32, max_bytes: u64) -> Option<(Pixmap, bool)> {
+    let raw = decode_straight(bytes, target, max_side, max_bytes)?;
+    Some((premultiplied_rgba(raw.w, raw.h, &raw.rgba)?, raw.srgb))
+}
+
+/// The source samples before alpha multiplication. Near transparent edges, multiplying first
+/// would discard colour levels that image adjustments can make visible.
+struct StraightImage {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    srgb: bool,
+}
+
+impl PixelBytes for StraightImage {
+    fn pixel_bytes(&self) -> usize {
+        self.rgba.len()
+    }
+}
+
+impl StraightImage {
+    fn paint(&self, f: &ImageFilters, profile: ColorProfile) -> Option<Pixmap> {
+        let design = !f.is_identity() && !f.model.is_native();
+        let mut pm = if design {
+            let mut bytes = self.rgba.clone();
+            let mut adjust = Adjust::new(f);
+            adjust.straight_input = true;
+            adjust_pixels(&mut bytes, &adjust);
+            Pixmap::from_vec(bytes, tiny_skia::IntSize::from_wh(self.w, self.h)?)?
+        } else {
+            let mut p = premultiplied_rgba(self.w, self.h, &self.rgba)?;
+            if !f.is_identity() {
+                apply_filters(&mut p, f);
+            }
+            p
+        };
+        if design || self.srgb {
+            ColorProfile::Srgb.conversion_to(profile).apply_pixels(pm.data_mut());
+        }
+        Some(pm)
+    }
+}
+
+fn decode_straight(bytes: &[u8], target: ColorProfile, max_side: u32, max_bytes: u64) -> Option<StraightImage> {
     if figcraft_format::jpeg::finer_than_first(bytes) {
         return None;
     }
     if let Some(p) = figcraft_format::video::poster(bytes) {
-        return Some((shrink(premultiplied_rgba(p.width, p.height, &p.rgba)?, max_side)?, true));
+        if p.width > MAX_SIDE || p.height > MAX_SIDE {
+            return None;
+        }
+        let (w, h) = thumbnail_size(p.width, p.height, max_side)?;
+        return Some(StraightImage { w, h, rgba: thumbnail_u8((p.width, p.height), (w, h), false, Arc::unwrap_or_clone(p.rgba))?, srgb: true });
     }
     let opts = craft_image_codecs::DecodeOptions {
         limits: craft_image_codecs::Limits::new(u32::MAX, u32::MAX, u64::MAX, max_bytes),
@@ -232,14 +295,11 @@ pub(crate) fn decode_within(bytes: &[u8], target: ColorProfile, max_side: u32, m
             let converted = img.converted(layout, SampleType::U8);
             thumbnail_u8(original, (w, h), is_gray, converted.into_owned().into_data())?
         };
-    if is_gray {
-        let rgba = source.convert_u8(w, h, true, &pixels, target)?;
-        return Some((premultiplied_rgba(w, h, &rgba)?, false));
-    }
-    match source.convert_u8(w, h, false, &pixels, target) {
-        Some(rgba) => Some((premultiplied_rgba(w, h, &rgba)?, false)),
-        None => Some((premultiplied_rgba(w, h, &pixels)?, true)),
-    }
+    let converted = source.convert_u8(w, h, is_gray, &pixels, target);
+    let srgb = converted.is_none();
+    // A managed greyscale decode needs conversion to four-channel RGBA before it can be used.
+    let rgba = if is_gray { converted? } else { converted.unwrap_or(pixels) };
+    Some(StraightImage { w, h, rgba, srgb })
 }
 
 /// Dimensions of a nonempty, aspect-fit thumbnail within the requested side limit.
@@ -608,24 +668,27 @@ fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profil
     // Each step of an adjustment being dragged is a new set of filters, and decoding the image
     // again at every step lagged (#3330): the image is decoded once and kept unadjusted, and each
     // step adjusts a copy of it, then averages it down, exactly as decoding it would.
+    // The source model operates on the image's sRGB components independent of document primaries.
+    let design = !filters.model.is_native() && !filters.is_identity();
+    let decode_profile = if design { ColorProfile::Srgb } else { profile };
     if !filters.is_identity()
-        && let Some((base, srgb)) = unadjusted(hash, data, profile)
+        && let Some(base) = unadjusted(hash, data, decode_profile)
     {
         let _adjusting = OneAtATime::begin(adjusting(), &key);
         if let Some(p) = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_for(&key, from) {
             return Some(p);
         }
-        let mut p = Pixmap::clone(&base);
-        image_stats::time(Step::Finish, || finish(&mut p, filters, if srgb { profile } else { ColorProfile::Srgb }));
+        let p = image_stats::time(Step::Finish, || base.paint(filters, profile))?;
         let p = Arc::new(image_stats::time(Step::Shrink, || shrink(p, max_side))?);
         cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, p.clone(), MAX_CACHED_BYTES);
         return Some(p);
     }
     let bytes = data?.bytes()?;
-    let (mut p, srgb) = image_stats::time(Step::Decode, || decode_within(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES))?;
+    let raw = image_stats::time(Step::Decode, || decode_straight(&bytes, decode_profile, MAX_SIDE, MAX_DECODED_BYTES))?;
     image_stats::decoded(hash);
     // Images with their own profile are in `profile` already (sRGB → sRGB is the identity).
-    image_stats::time(Step::Finish, || finish(&mut p, filters, if srgb { profile } else { ColorProfile::Srgb }));
+    let p = image_stats::time(Step::Finish, || raw.paint(filters, profile))?;
+    drop(raw);
     // A copy averages the finished pixels, as drawing the image smaller does: adjustments clamp,
     // and premultiplied colour keeps transparent pixels from darkening their neighbours.
     let p = Arc::new(image_stats::time(Step::Shrink, || shrink(p, max_side))?);
@@ -637,13 +700,9 @@ fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profil
 /// decode takes more is decoded again for each set of filters instead.
 const MAX_UNADJUSTED_BYTES: u64 = 256 << 20;
 
-/// Images decoded in full before their adjustments and colour conversion, and whether each one's
-/// sRGB → profile conversion is still to do (see [`decode_in`]), kept for the same entries.
-#[derive(Default)]
-struct Unadjusted {
-    pixmaps: PixmapCache,
-    srgb: HashMap<Key, bool>,
-}
+/// Bounded cache of unassociated source pixels. The processed pixmap cache holds only
+/// premultiplied output. Both use the same LRU and byte accounting.
+type Unadjusted = PixmapCache<StraightImage>;
 
 fn unadjusted_cache() -> &'static Mutex<Unadjusted> {
     static C: OnceLock<Mutex<Unadjusted>> = OnceLock::new();
@@ -653,18 +712,14 @@ fn unadjusted_cache() -> &'static Mutex<Unadjusted> {
 /// Image `hash` decoded in full in `profile` but not adjusted yet, and whether its sRGB →
 /// `profile` conversion is still to do: decoded once, by one thread while others wait for it, then
 /// cached. `None` when its decode would take more than [`MAX_UNADJUSTED_BYTES`].
-fn unadjusted(hash: &str, data: Option<&ImageData>, profile: ColorProfile) -> Option<(Arc<Pixmap>, bool)> {
+fn unadjusted(hash: &str, data: Option<&ImageData>, profile: ColorProfile) -> Option<Arc<StraightImage>> {
     let d = data?;
     let (w, h) = thumbnail_size(d.width, d.height, MAX_SIDE)?;
     if u64::from(w) * u64::from(h) * 4 > MAX_UNADJUSTED_BYTES {
         return None;
     }
     let key = (hash.to_string(), fkey(&ImageFilters::default()), profile, MAX_SIDE);
-    let cached = || {
-        let mut c = unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let srgb = c.srgb.get(&key).copied()?;
-        c.pixmaps.get(&key).map(|p| (p, srgb))
-    };
+    let cached = || unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key);
     if let Some(found) = cached() {
         return Some(found);
     }
@@ -673,15 +728,11 @@ fn unadjusted(hash: &str, data: Option<&ImageData>, profile: ColorProfile) -> Op
         return Some(found);
     }
     let bytes = d.bytes()?;
-    let (p, srgb) = image_stats::time(Step::Decode, || apart(|| decode_within(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES)))??;
+    let raw = image_stats::time(Step::Decode, || apart(|| decode_straight(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES)))??;
     image_stats::decoded(hash);
-    let p = Arc::new(p);
-    let mut c = unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Unadjusted { pixmaps, srgb: conversions } = &mut *c;
-    pixmaps.insert(key.clone(), p.clone(), MAX_UNADJUSTED_BYTES);
-    conversions.insert(key, srgb);
-    conversions.retain(|k, _| pixmaps.map.contains_key(k));
-    Some((p, srgb))
+    let p = Arc::new(raw);
+    unadjusted_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, p.clone(), MAX_UNADJUSTED_BYTES);
+    Some(p)
 }
 
 /// `f` on a thread of its own (`None` when it can't start or `f` panics). A decode may run rayon
@@ -835,7 +886,7 @@ pub fn decode_frames(bytes: &[u8]) -> Option<Vec<(Pixmap, f64)>> {
     Some(out)
 }
 
-type AnimKey = (String, [i32; 7], ColorProfile);
+type AnimKey = (String, [u32; 8], ColorProfile);
 type AnimCache = HashMap<AnimKey, Option<Arc<Animation>>>;
 
 fn anim_cache() -> &'static Mutex<AnimCache> {
@@ -1046,8 +1097,11 @@ impl ExposureCurve {
 /// other bands wait for its copy ([`OneAtATime`]), and waiting on rayon jobs runs other bands' work
 /// meanwhile, which could wait for this copy in turn.
 pub fn apply_filters(p: &mut Pixmap, f: &ImageFilters) {
-    let adjust = Adjust::new(f);
-    let pixels = p.data_mut().as_chunks_mut::<4>().0;
+    adjust_pixels(p.data_mut(), &Adjust::new(f));
+}
+
+fn adjust_pixels(rgba: &mut [u8], adjust: &Adjust) {
+    let pixels = rgba.as_chunks_mut::<4>().0;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let jobs = std::thread::available_parallelism().map_or(1, usize::from).min(pixels.len() / PIXELS_PER_JOB);
@@ -1101,6 +1155,8 @@ const PIXELS_PER_JOB: usize = MEMO_MIN_PIXELS;
 
 /// [`apply_filters`]'s adjustments, worked out for one set of filters.
 struct Adjust {
+    design: Option<design_adjustments::DesignAdjustments>,
+    straight_input: bool,
     /// `None` without exposure.
     exposure: Option<ExposureCurve>,
     contrast: f32,
@@ -1114,7 +1170,13 @@ struct Adjust {
 impl Adjust {
     fn new(f: &ImageFilters) -> Self {
         Self {
-            exposure: (f.exposure != 0.0).then(|| ExposureCurve::new(f.exposure)),
+            straight_input: false,
+            design: (!f.model.is_native()).then(|| {
+                design_adjustments::DesignAdjustments::new(
+                    [f.exposure, f.archive_contrast(), f.saturation, f.temperature, -f.tint, f.highlights, f.shadows].map(f64::from),
+                )
+            }),
+            exposure: (f.model.is_native() && f.exposure != 0.0).then(|| ExposureCurve::new(f.exposure)),
             contrast: 1.0 + f.contrast.clamp(-1.0, 1.0),
             sat: 1.0 + f.saturation.clamp(-1.0, 1.0),
             temp: f.temperature.clamp(-1.0, 1.0) * 0.15,
@@ -1155,6 +1217,12 @@ impl Adjust {
     /// The adjusted premultiplied colour of premultiplied pixel `px`; `None` for a transparent
     /// one (left as it is).
     fn pixel(&self, px: [u8; 4]) -> Option<[u8; 3]> {
+        if let Some(model) = &self.design {
+            if self.straight_input {
+                return Some(model.straight_pixel(px));
+            }
+            return model.pixel(px);
+        }
         let a = f32::from(px[3]) / 255.0;
         if a <= 0.0 {
             return None;

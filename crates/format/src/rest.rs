@@ -38,6 +38,8 @@ mod library_key_tests;
 #[cfg(test)]
 mod pattern_tests;
 pub(crate) mod props;
+mod renditions;
+pub use renditions::SourceRenditions;
 pub(crate) mod proto;
 #[cfg(test)]
 mod proto_variable_tests;
@@ -55,7 +57,7 @@ mod video_tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use figcraft_doc::color::{Paint, PaintKind};
+use figcraft_doc::color::{ImageFilterModel, Paint, PaintKind};
 use figcraft_doc::geom::{Affine, BezPath, Rect, Shape};
 use figcraft_doc::proto::Flow;
 use figcraft_doc::{
@@ -182,7 +184,7 @@ pub fn import(v: &Value, images: ImageResolver) -> Result<(Document, Vec<String>
 /// in the file JSON (a `meta` with `variableCollections`, or `variableCollections` and
 /// `variables` at the top level) are read too; the first definition of an id wins.
 pub fn import_with(v: &Value, variables: Option<&Value>, images: ImageResolver) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, variables, images, Vec::new(), MAX_NODES, false, false)
+    import_parts(v, variables, images, Vec::new(), MAX_NODES, ImageFilterModel::DesignApi, None)
 }
 
 /// Internal .fig JSON path: GUID provenance is not part of the public REST import contract.
@@ -201,7 +203,7 @@ pub(crate) fn import_with_networks(
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, true, false)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, None)
 }
 
 /// [`import_with_networks`] that also records each main's Figma identity in its plugin data
@@ -209,11 +211,12 @@ pub(crate) fn import_with_networks(
 /// for it: a file that is opened carries no identity.
 pub(crate) fn import_with_identity(
     v: &Value,
+    renditions: &SourceRenditions,
     images: ImageResolver,
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, true, true)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, Some(renditions))
 }
 
 /// [`import_with_networks`] for imports other than `.fig` (no `.fig` source identities): the
@@ -224,7 +227,7 @@ pub(crate) fn import_with_networks_plain(
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, false, false)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::Native, None)
 }
 
 fn import_parts(
@@ -233,8 +236,8 @@ fn import_parts(
     images: ImageResolver,
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
-    fig_sources: bool,
-    identity: bool,
+    filter_model: ImageFilterModel,
+    pasted: Option<&SourceRenditions>,
 ) -> Result<(Document, Vec<String>), FormatError> {
     let entries: Vec<&Value> = if is_document(v) { vec![v] } else { nodes_entries(v).collect() };
     if entries.is_empty() {
@@ -242,8 +245,11 @@ fn import_parts(
     }
     let name = text(v, "name").filter(|n| !n.trim().is_empty()).map_or("Imported file", clip_str);
     let mut cx = Ctx::new(Document::new(name), images);
+    let fig_sources = filter_model == ImageFilterModel::DesignArchive;
+    cx.filter_model = filter_model;
     cx.fig_sources = fig_sources.then(|| fig_sources::Sources::new(max_nodes));
-    cx.keep_identity = identity;
+    cx.keep_identity = pasted.is_some();
+    cx.renditions = pasted;
     let blank = cx.doc.first_page();
     let mut loose: Option<NodeId> = None;
     for e in &entries {
@@ -414,12 +420,15 @@ pub(crate) struct Ctx<'a> {
     images: ImageResolver<'a>,
     /// `imageRef` → key in `doc.images`.
     image_keys: BTreeMap<String, String>,
+    renditions: Option<&'a SourceRenditions>,
+    verified_rendition_sources: BTreeSet<String>,
     missing_images: usize,
     warnings: Warnings,
     count: usize,
     /// REST node id → imported node.
     ids: BTreeMap<String, NodeId>,
     fig_sources: Option<fig_sources::Sources<'a>>,
+    filter_model: ImageFilterModel,
     component_meta: BTreeMap<&'a str, &'a Value>,
     set_meta: BTreeMap<&'a str, &'a Value>,
     style_meta: BTreeMap<&'a str, &'a Value>,
@@ -469,11 +478,14 @@ impl<'a> Ctx<'a> {
             doc,
             images,
             image_keys: BTreeMap::new(),
+            renditions: None,
+            verified_rendition_sources: BTreeSet::new(),
             missing_images: 0,
             warnings: Warnings::default(),
             count: 0,
             ids: BTreeMap::new(),
             fig_sources: None,
+            filter_model: ImageFilterModel::Native,
             component_meta: BTreeMap::new(),
             set_meta: BTreeMap::new(),
             style_meta: BTreeMap::new(),
@@ -1015,7 +1027,15 @@ impl<'a> Ctx<'a> {
         };
         if let Some(net) = net {
             match net {
-                Some(network) => {
+                Some(mut network) => {
+                    if self.fig_sources.is_some()
+                        && n.is_mask
+                        && network.regions.is_empty()
+                        && (n.mask_type == figcraft_doc::MaskType::Vector || n.fills.iter().any(|p| p.visible))
+                        && let Some(contour) = closed_mask_contour(&network)
+                    {
+                        network.regions.push(figcraft_doc::Region { loops: vec![contour], ..Default::default() });
+                    }
                     n.kind = NodeKind::Vector { network: network.into() };
                     return false;
                 }
@@ -1240,6 +1260,11 @@ impl<'a> Ctx<'a> {
             return k.clone();
         }
         let resolved = if image_ref.is_empty() { None } else { (self.images)(image_ref) };
+        if self.renditions.is_some_and(|rs| rs.contains_source(image_ref))
+            && resolved.as_deref().is_some_and(|b| crate::fig::image_reference(b) == image_ref && ImageData::is_still_png_or_jpeg(b))
+        {
+            self.verified_rendition_sources.insert(image_ref.to_owned());
+        }
         let key = match resolved.and_then(|b| crate::add_image(&mut self.doc, b).ok()) {
             Some((hash, _, _)) => hash,
             None => {
@@ -1383,20 +1408,29 @@ impl<'a> Ctx<'a> {
     /// ([`figcraft_doc::FIGMA_MAIN_PROPS`]), so `library.relink` can make it an instance again.
     /// Whether the response gave the main a key.
     fn keep_main_key(&mut self, frame: NodeId, main: Option<&str>, j: &Value) -> bool {
-        if self.fig_sources.is_some() {
+        if self.fig_sources.is_some() && !self.keep_identity {
             return false;
         }
-        let Some(key) = main.and_then(|m| library_key(&self.component_meta, m)).map(str::to_string) else { return false };
+        let key = main.and_then(|m| library_key(&self.component_meta, m)).map(str::to_string);
+        let pasted_main = main.filter(|m| self.keep_identity && !m.is_empty() && m.len() <= 41);
+        if key.is_none() && pasted_main.is_none() {
+            return false;
+        }
         // Text and boolean values only: an instance swap value names a layer by its id in this
         // document, which a copy of the frame into another file would carry along unchanged.
         let props: serde_json::Map<String, Value> =
             self.instance_props(j).into_iter().filter(|(_, v)| matches!(v, Value::String(_) | Value::Bool(_))).collect();
         let Some(n) = self.doc.node_mut(frame) else { return false };
-        n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key);
+        if let Some(m) = pasted_main {
+            n.plugin_data.insert("fig.main".into(), m.into());
+        }
+        if let Some(key) = &key {
+            n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key.clone());
+        }
         if !props.is_empty() {
             n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_PROPS.into(), Value::Object(props).to_string());
         }
-        true
+        key.is_some()
     }
 
     /// Point each pattern paint at the layer it tiles ([`props::pattern`]); one whose layer
@@ -1511,7 +1545,11 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let props = self.instance_props(j);
+            let main_key = self.keep_identity.then(|| self.doc.node(c)?.plugin_data.get("fig.key").cloned()).flatten();
             if let Some(n) = self.doc.node_mut(inst) {
+                if let Some(k) = main_key {
+                    n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), k);
+                }
                 n.kind = NodeKind::Instance { component: c, props };
                 linked.push((inst, j));
             }
@@ -1814,6 +1852,29 @@ fn unrotated_size(b: Rect, rot: f64) -> (f64, f64) {
 fn local(parent: Affine, world: Affine) -> Affine {
     let l = if parent.determinant().abs() > 1e-12 { parent.inverse() * world } else { Affine::translate(world.translation() - parent.translation()) };
     if l.as_coeffs().iter().all(|c| c.is_finite()) { l } else { Affine::IDENTITY }
+}
+
+/// A native design mask can carry a single closed outline without declaring its interior as
+/// a region. Walk the original segment indices so curves and editable anchors survive. Open
+/// paths, branches and disconnected contours provide no unambiguous single region.
+fn closed_mask_contour(network: &VectorNetwork) -> Option<Vec<usize>> {
+    let first = network.segments.first()?;
+    let mut incident = vec![[None; 2]; network.vertices.len()];
+    for (i, edge) in network.segments.iter().enumerate() {
+        for vertex in [edge.a, edge.b] {
+            *incident.get_mut(vertex)?.iter_mut().find(|slot| slot.is_none())? = Some(i);
+        }
+    }
+    let mut contour = vec![0];
+    let (mut vertex, mut last) = (first.b, 0);
+    while vertex != first.a {
+        let [Some(a), Some(b)] = *incident.get(vertex)? else { return None };
+        last = if a == last { b } else { a };
+        let edge = network.segments.get(last)?;
+        vertex = if edge.a == vertex { edge.b } else { edge.a };
+        contour.push(last);
+    }
+    (contour.len() == network.segments.len()).then_some(contour)
 }
 
 /// Finite path data within the coordinate cap.

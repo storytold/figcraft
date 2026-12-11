@@ -3,11 +3,12 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::catalog::{MENU, SEP};
+use figcraft_engine::cmd::file::{clipboard_selection_name, copy_svg};
 use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::a11y;
-use crate::i18n::{self, tr, tr_noop, trn};
+use crate::i18n::{self, tr, tr_noop};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular};
 use crate::toolbar::pretty_shortcut;
@@ -18,7 +19,8 @@ mod select_layer;
 mod tree;
 
 pub use clipboard::paste;
-use clipboard::{figcraft_svg_export, text_layers_text};
+pub(crate) use clipboard::paste_event;
+use clipboard::text_layers_text;
 pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
 #[cfg(test)]
@@ -170,8 +172,11 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         "edit.copyAsSvg" => {
             let ids = app.session.selection();
-            if let Some(svg) = app.session.doc().ok().and_then(|d| figcraft_svg_export(d, &ids)) {
-                app.clipboard_set_text(&svg);
+            if let Ok(doc) = app.session.doc()
+                && let Some(svg) = copy_svg(doc, &ids)
+            {
+                let name = clipboard_selection_name(doc, &ids).to_owned();
+                app.clipboard_set_svg(&svg, &name);
                 app.toast(tr("Copied as SVG"));
             }
         }
@@ -265,18 +270,30 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 .and_then(|d| d.vector_edit.as_ref())
                 .is_some_and(|ve| ve.parts().iter().any(|p| !p.vertices.is_empty() || !p.segments.is_empty()));
             let rich = doc.filter(|_| !partial).and_then(|d| figcraft_engine::textedit::layers_rich_text(d, &ids));
-            let mirror = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids).or_else(|| figcraft_svg_export(d, &ids)));
+            let plain = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids));
+            let name = doc.map_or("Selection", |d| clipboard_selection_name(d, &ids)).to_owned();
+            let svg = doc.filter(|_| !partial && plain.is_none()).and_then(|d| copy_svg(d, &ids));
+            let native_cut_only = id == "edit.cut" && !app.control_synthetic && !partial && !ids.is_empty() && plain.is_none() && svg.is_none();
             let ran = app.run(id, json!({}));
+            if native_cut_only && ran.is_some() {
+                app.toast(tr("Cut to FigCraft’s clipboard. This selection could not be exported as SVG."));
+            }
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
             let refused = partial && ran.is_none();
-            let mirror = if partial { ran.and_then(|_| figcraft_engine::cmd::edit::clipboard_svg(&app.session)) } else { mirror };
+            let svg = if partial { ran.and_then(|_| figcraft_engine::cmd::edit::clipboard_svg(&app.session)) } else { svg };
             // Mirror to the system clipboard (text or SVG, else a marker) and remember it, so a
             // later paste knows whether the clipboard still holds our layers. Control-channel
             // gestures keep the engine's copy but never replace the user's clipboard; `run` then
             // invalidates the old mirror because it no longer describes the engine clipboard.
             if !app.control_synthetic && !refused {
-                let text = mirror.unwrap_or_else(|| format!("figcraft://clipboard/{}", ids.len()));
-                app.clipboard_set_text(&text);
+                let text = if let Some(svg) = svg {
+                    app.clipboard_set_svg(&svg, &name);
+                    svg
+                } else {
+                    let text = plain.unwrap_or_else(|| format!("figcraft://clipboard/{}", ids.len()));
+                    app.clipboard_set_text(&text);
+                    text
+                };
                 app.ui.last_copy = Some(text);
                 app.ui.last_copy_generation = app.session.clipboard.layers_generation;
                 app.ui.text_copy = rich;

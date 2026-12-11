@@ -79,6 +79,23 @@ pub fn export_bytes_with(doc: &Document, ids: &[NodeId], setting: &ExportSetting
     export_file(doc, ids, setting, scale).map(|(bytes, _)| bytes)
 }
 
+/// Name for the clipboard's outer SVG viewport and its suggested filename.
+pub fn clipboard_selection_name<'a>(doc: &'a Document, ids: &[NodeId]) -> &'a str {
+    match ids {
+        [id] => doc.node(*id).map_or("Selection", |n| n.name.as_str()),
+        _ => "Selection",
+    }
+}
+
+/// The selected layers as clipboard SVG, with their exact names and hidden state.
+pub fn copy_svg(doc: &Document, ids: &[NodeId]) -> Option<String> {
+    let setting = ExportSetting::default();
+    let area = export_area(doc, ids, &setting)?;
+    let name = clipboard_selection_name(doc, ids);
+    let opts = figcraft_svg::SvgOptions { bounds: Some(area), clipboard_name: Some(name.to_owned()), ..Default::default() };
+    figcraft_svg::export_svg(&doc.in_srgb(), &drawn_layers(doc, ids, &setting), &opts)
+}
+
 /// What Copy as PNG puts on the clipboard: the layers together, at 2x (in the document's colour
 /// profile; the clipboard wants sRGB).
 pub fn copy_png(doc: &Document, ids: &[NodeId]) -> Option<figcraft_render::Pixmap> {

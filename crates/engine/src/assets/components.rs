@@ -53,6 +53,7 @@ mod rebase;
 mod sync;
 mod variants;
 
+pub(crate) use cycles::RelinkGraph;
 pub use cycles::{
     break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, would_contain_itself,
 };
@@ -112,6 +113,14 @@ fn is_instance(doc: &Document, id: NodeId) -> bool {
 /// A slot (inside an instance) whose children are the instance's own content.
 pub(crate) fn holds_content(n: &Node) -> bool {
     n.overrides.contains(SLOT)
+}
+
+/// Detaching an instance is an explicit choice. Its frame must not be relinked by a later
+/// design paste or an enabled component library.
+pub(crate) fn forget_pasted_main(n: &mut Node) {
+    for key in ["fig.main", "fig.mainFile", figcraft_doc::FIGMA_MAIN_KEY, figcraft_doc::FIGMA_MAIN_PROPS] {
+        n.plugin_data.remove(key);
+    }
 }
 
 /// `id` and its ancestors, up to the nearest slot above it that holds an instance's own content:

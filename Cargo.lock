@@ -3040,6 +3040,7 @@ dependencies = [
  "fmv-macos-events",
  "image",
  "log",
+ "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster 1.0.1",
@@ -3047,6 +3048,7 @@ dependencies = [
  "rfd",
  "rustix 1.1.6",
  "serde_json",
+ "tempfile",
  "wat",
  "wayland-client",
  "webbrowser",
@@ -3370,6 +3372,7 @@ name = "figcraft-svg"
 version = "0.20.0"
 dependencies = [
  "base64 0.22.1",
+ "craft-image-codecs",
  "craft-svg",
  "craft-xml",
  "figcraft-color",

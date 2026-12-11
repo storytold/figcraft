@@ -38,12 +38,12 @@ impl Report {
     /// a native file's `repairs` are shown by the engine's own message, and an SVG opened without
     /// notes has nothing to report. `params` are the command's, for the file's name.
     pub fn from_result(command: &str, params: &Value, result: &Value) -> Option<Self> {
-        if !matches!(command, "file.open" | "file.openRecent" | "file.import" | "edit.pasteDesignLayers") {
+        if !matches!(command, "file.open" | "file.openRecent" | "file.import" | "edit.pasteDesignLayers" | "edit.pasteCss") {
             return None;
         }
         let warnings = result.get("warnings").and_then(Value::as_array)?;
         // A paste is reported when something was left out or changed, as an import into the page.
-        let pasted = command == "edit.pasteDesignLayers";
+        let pasted = matches!(command, "edit.pasteDesignLayers" | "edit.pasteCss");
         if pasted && warnings.is_empty() {
             return None;
         }

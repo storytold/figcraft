@@ -68,6 +68,7 @@ pub fn check_later(app: &mut FigApp, command: &str, result: Option<&Value>) {
         && matches!(command, "file.open" | "file.openRecent" | "file.reopenClosed" | "file.import")
         && result.is_some_and(|r| r.get("summary").is_some())
         && let Ok(ds) = app.session.ds()
+        && !app.ui.font_checks.contains(&ds.uid)
     {
         app.ui.font_checks.push(ds.uid);
     }
@@ -115,6 +116,16 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 /// changed (one loaded, a stand-in set) lists them again,
 /// and one whose file closed goes.
 fn list_when_known(app: &mut FigApp) {
+    // A restored background tab can queue a check before the foreground file opens.
+    // Show its picker when that tab is active so the edit and its undo belong to the same file.
+    let active = app.session.ds().ok().map(|ds| ds.uid);
+    if app.ui.missing_fonts.as_ref().is_some_and(|m| Some(m.uid) != active)
+        && let Some(previous) = app.ui.missing_fonts.take()
+        && !app.ui.font_checks.contains(&previous.uid)
+    {
+        app.ui.font_checks.push(previous.uid);
+    }
+    app.ui.font_checks.retain(|uid| app.session.docs.iter().any(|doc| doc.uid == *uid));
     let changed = app.ui.missing_fonts.as_ref().filter(|m| !m.indexing).and_then(|m| {
         let ds = app.session.docs.iter().find(|d| d.uid == m.uid)?;
         // The weak reference keeps the listed version's address from being reused.
@@ -125,19 +136,20 @@ fn list_when_known(app: &mut FigApp) {
     }
     // Whether the installed fonts are indexed is asked only while a list waits for it.
     let waiting = app.ui.missing_fonts.as_ref().filter(|m| m.indexing).map(|m| m.uid);
-    if (waiting.is_some() || !app.ui.font_checks.is_empty()) && figcraft_text::installed_fonts_known() {
+    let queued = app.ui.font_checks.iter().position(|uid| Some(*uid) == active);
+    if (waiting.is_some() || queued.is_some()) && figcraft_text::installed_fonts_known() {
         if let Some(uid) = waiting {
             list(app, uid);
         }
-        if !app.ui.font_checks.is_empty() && app.ui.import_report.is_none() && app.ui.missing_fonts.is_none() {
-            let uid = app.ui.font_checks.remove(0);
+        if let Some(index) = queued
+            && app.ui.import_report.is_none()
+            && app.ui.missing_fonts.is_none()
+        {
+            let uid = app.ui.font_checks.remove(index);
             if list(app, uid).is_some_and(|f| f.is_empty()) && app.ui.missing_fonts.as_ref().is_some_and(|m| m.other_versions.is_empty()) {
                 app.ui.missing_fonts = None;
             }
         }
-    }
-    if app.ui.missing_fonts.as_ref().is_some_and(|m| !app.session.docs.iter().any(|d| d.uid == m.uid)) {
-        app.ui.missing_fonts = None;
     }
 }
 

@@ -1,7 +1,7 @@
 //! Programmatic gestures never replace the user's system clipboard: keys and clicks injected
 //! through the control channel (`ui.input`, `ui.menu.invoke`, …) may copy inside FigCraft but the
-//! OS clipboard is the user's. Every copy command goes through `FigApp::clipboard_set_text` /
-//! `FigApp::clipboard_set_png`, which drop the write while the frame's input is synthetic.
+//! OS clipboard is the user's. The app's text, image and design clipboard setters drop writes
+//! while the frame's input is synthetic.
 
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +16,7 @@ use crate::{FigApp, Services};
 #[derive(Default)]
 struct Recorded {
     text: Vec<String>,
+    svg_names: Vec<String>,
     pngs: usize,
     /// What the system clipboard holds now (the last text written).
     last_text: Option<String>,
@@ -30,6 +31,10 @@ impl Services for Clipboard {
         let mut r = self.0.lock().unwrap();
         r.text.push(s.to_string());
         r.last_text = Some(s.to_string());
+    }
+    fn clipboard_set_svg(&mut self, svg: &str, name: &str) {
+        self.0.lock().unwrap().svg_names.push(name.into());
+        self.clipboard_set_text(svg);
     }
     /// Return the test system clipboard's last text.
     fn clipboard_get_text(&mut self) -> Option<String> {
@@ -265,4 +270,27 @@ fn a_synthetic_copy_for_ai_keeps_the_clipboard_then_a_user_copy_writes() {
     assert_eq!(w.writes(), (1, 0), "the user's copy writes once");
     let recorded = w.recorded.lock().unwrap();
     assert!(recorded.last_text.as_deref().is_some_and(|t| t.contains("Fix the padding")), "{:?}", recorded.last_text);
+}
+
+#[test]
+fn design_copies_offer_a_named_file_and_literal_svg_text_stays_plain() {
+    let mut w = Win::new();
+    let id = w.app.session.selection()[0];
+    w.app.session.doc_mut().unwrap().get_mut(id).unwrap().name = "Swatch / 雪".into();
+    w.app.control_synthetic = true;
+    crate::menus::invoke(&mut w.app, "edit.copyAsSvg");
+    w.app.control_synthetic = false;
+    assert!(w.recorded.lock().unwrap().svg_names.is_empty());
+    for cmd in ["edit.copy", "edit.copyAsSvg", "edit.cut"] {
+        crate::menus::invoke(&mut w.app, cmd);
+    }
+    assert_eq!(w.recorded.lock().unwrap().svg_names, ["Swatch / 雪"; 3]);
+    let literal = "<svg><circle/></svg>";
+    let t = w.app.session.execute("text.create", &json!({"text": literal})).unwrap();
+    w.app.session.execute("select.set", &json!({"ids": [t["id"]]})).unwrap();
+    for cmd in ["edit.copy", "edit.copyAsText", "edit.cut"] {
+        crate::menus::invoke(&mut w.app, cmd);
+        assert_eq!(w.app.services.clipboard_get_text().as_deref(), Some(literal));
+    }
+    assert_eq!(w.recorded.lock().unwrap().svg_names.len(), 3);
 }

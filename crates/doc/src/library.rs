@@ -368,6 +368,20 @@ impl Document {
         self.library_store().is_some_and(|s| self.page_of(id) == Some(s))
     }
 
+    /// Effective pixels and filters for display or export. Resolution and placement remain those of the original.
+    pub fn rendered_image<'a>(&self, img: &'a crate::color::ImagePaint) -> (&'a str, &'a crate::color::ImageFilters) {
+        if let Some(r) = &img.rendition
+            && r.original == img.image
+            && r.filters == img.filters
+            && let Some(original) = self.images.get(&img.image)
+            && self.images.get(&r.image).is_some_and(|data| (data.width, data.height) == (original.width, original.height) && data.bytes_available())
+        {
+            (&r.image, &crate::color::ImageFilters::NONE)
+        } else {
+            (&img.image, &img.filters)
+        }
+    }
+
     /// Mutable library data (copy-on-write).
     pub fn libraries_mut(&mut self) -> &mut Libraries {
         Arc::make_mut(&mut self.libraries)
@@ -384,7 +398,7 @@ impl Document {
 pub fn paint_images<'a>(paints: impl IntoIterator<Item = &'a Paint>, out: &mut BTreeSet<String>) {
     for p in paints {
         if let PaintKind::Image(img) = &p.kind {
-            out.insert(img.image.clone());
+            out.extend(img.assets().map(str::to_owned));
         }
     }
 }
@@ -414,8 +428,10 @@ pub fn used_images(doc: &Document) -> BTreeSet<String> {
         node_images(n, &mut out);
     }
     for s in &doc.styles {
-        if let StyleKind::Paint { paints } = &s.kind {
-            paint_images(paints, &mut out);
+        match &s.kind {
+            StyleKind::Paint { paints } => paint_images(paints, &mut out),
+            StyleKind::Text { style, .. } => paint_images(style.fills.iter().flatten(), &mut out),
+            _ => {}
         }
     }
     out

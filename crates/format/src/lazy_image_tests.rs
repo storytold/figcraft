@@ -213,6 +213,18 @@ fn streaming_save_in_place_reuses_lazy_store_without_polluting_lru_cache() {
     assert_eq!(store.cached_bytes(), 0);
     assert_eq!(store.disk_reads(), hashes.len() as u64);
 
+    // A decoded-image cache hit can check the same rendition again after encoded bytes
+    // have been evicted, without reading the entire archive member on every lookup.
+    let file = std::fs::File::open(&dest).unwrap();
+    let archive = craft_zip::SeekableArchive::open(file, image_store::SEEKABLE_ARCHIVE_LIMITS).unwrap();
+    let tiny = ZipImageStore::new(dest.clone(), archive, 0);
+    let (key, raw) = &hashes[0];
+    let handle = ImageData::lazy(key.clone(), raw.len() as u64, 4, 3, tiny.clone());
+    assert!(handle.bytes_available());
+    assert!(handle.bytes_available());
+    assert_eq!(tiny.cached_entries(), 0);
+    assert_eq!(tiny.disk_reads(), 1);
+
     let reopened = load_file_with_versions(&dest).unwrap();
     for (h, raw) in &hashes {
         assert_eq!(reopened.doc.images[h].bytes().as_deref().map(Vec::as_slice), Some(raw.as_slice()));

@@ -141,6 +141,7 @@ fn crop_defaults_to_fill_and_roundtrips() {
         crop: None,
         tile_transform: IDENTITY6,
         filters: ImageFilters::default(),
+        rendition: None,
         video: Default::default(),
     };
     // A 200×100 image in a 100×100 box: Fill scales to 100 tall, 200 wide, centred → x from -0.5 to 1.5.
@@ -317,6 +318,7 @@ fn a_quarter_turned_crop_folds_into_the_images_rotation() {
         crop: Some(turned),
         tile_transform: IDENTITY6,
         filters: ImageFilters::default(),
+        rendition: None,
         video: Default::default(),
     };
     assert!(!ImagePaint::is_upright(turned));
@@ -345,6 +347,7 @@ fn a_turned_and_mirrored_crop_is_kept_and_stays_mirrored() {
         crop: Some(transposed),
         tile_transform: IDENTITY6,
         filters: ImageFilters::default(),
+        rendition: None,
         video: Default::default(),
     };
     assert_eq!(img.effective_crop(200.0, 100.0, 100.0, 100.0), transposed, "an invertible crop holds");

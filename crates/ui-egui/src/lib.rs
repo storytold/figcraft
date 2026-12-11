@@ -27,6 +27,7 @@ mod combo_menu;
 pub mod control;
 #[cfg(not(target_arch = "wasm32"))]
 mod control_async;
+mod design_paste;
 pub mod dialogs;
 pub mod framework;
 pub mod home;
@@ -1148,6 +1149,8 @@ pub struct FigApp {
     pub ui: UiState,
     pub canvas: canvas::CanvasState,
     pub services: Box<dyn Services>,
+    #[cfg(not(target_arch = "wasm32"))]
+    design_paste: design_paste::State,
     worker: Option<render_worker::Worker>,
     fonts_installed: bool,
     /// System faces for scripts the built-in fonts lack were added (after the font scan), with

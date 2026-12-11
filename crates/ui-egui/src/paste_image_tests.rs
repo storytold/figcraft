@@ -30,6 +30,9 @@ const HELD: [Held; 3] = [Held::Ours, Held::Text, Held::Image];
 struct Clip {
     file: Option<std::path::PathBuf>,
     text: Option<String>,
+    html: Option<String>,
+    svg: Option<String>,
+    svg_reads: usize,
     image: Option<(u32, u32, Vec<u8>)>,
     png: Option<Vec<u8>>,
 }
@@ -43,6 +46,14 @@ impl Services for Desktop {
     }
     fn clipboard_get_text(&mut self) -> Option<String> {
         self.0.borrow().text.clone()
+    }
+    fn clipboard_get_html(&mut self) -> Option<String> {
+        self.0.borrow().html.clone()
+    }
+    fn clipboard_get_svg(&mut self, prefix: Option<&str>) -> Option<String> {
+        let mut clip = self.0.borrow_mut();
+        clip.svg_reads += 1;
+        clip.svg.as_ref().filter(|s| prefix.is_none_or(|p| s.len() > p.len() && s.starts_with(p))).cloned()
     }
     fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         self.0.borrow().image.clone()
@@ -201,7 +212,8 @@ fn cmd_v_pastes_an_image_copied_elsewhere() {
 fn a_copied_image_file_pastes_its_contents_even_when_the_clipboard_offers_a_filename_and_icon() {
     let mut w = Win::new();
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/app-icon/figcraft-48.png");
-    *w.clip.borrow_mut() = Clip { file: Some(file.clone()), text: Some("figcraft-48.png".into()), image: Some((2, 2, vec![255; 16])), png: None };
+    *w.clip.borrow_mut() =
+        Clip { file: Some(file.clone()), text: Some("figcraft-48.png".into()), image: Some((2, 2, vec![255; 16])), ..Clip::default() };
     w.cmd_v();
     let doc = w.app.session.doc().unwrap();
     assert_eq!(w.named("Pasted image"), 1);
@@ -276,6 +288,7 @@ fn an_image_layer_copied_in_figcraft_pastes_as_a_layer() {
     assert!(doc.contains(source));
     assert_eq!(doc.node(oval).unwrap().fills, fills);
     assert_ne!(w.app.session.selection(), vec![oval]);
+    assert_eq!(w.clip.borrow().svg_reads, 0, "FigCraft's copy stays in the layer clipboard");
 }
 
 #[test]
@@ -284,6 +297,7 @@ fn text_pastes_once_from_its_paste_event() {
     *w.clip.borrow_mut() = Clip { text: Some("hello from another app".into()), ..Clip::default() };
     w.cmd_v();
     assert_eq!(w.texts(), 1, "the paste event pasted the text once");
+    assert_eq!(w.clip.borrow().svg_reads, 0, "ordinary external text needs no SVG flavor");
     assert_eq!(w.rects(), 1);
 }
 
@@ -639,4 +653,163 @@ fn broken_tab_indented_svg_code_on_a_board_still_makes_a_table() {
     w.cmd_v();
     assert_eq!(tables(&w), 1, "the cells make a table when the code doesn't import");
     assert!(w.app.ui.last_error.is_none(), "no error for the code: {:?}", w.app.ui.last_error);
+}
+
+/// Generated here from an original deterministic pixel pattern. Its data URI crosses craft-ui's
+/// text-field limit in the middle of the image rather than in ignorable whitespace.
+#[test]
+fn a_multi_megabyte_svg_paste_keeps_the_raster_and_its_pattern_fill() {
+    use base64::Engine as _;
+    use figcraft_color::PaintKind;
+    let mut seed = 19u32;
+    let raster = image::RgbImage::from_fn(1024, 640, |_, _| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let [red, green, blue, _] = seed.to_le_bytes();
+        image::Rgb([red, green, blue])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    raster.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let data = base64::engine::general_purpose::STANDARD.encode(&png);
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="160" height="50">
+        <defs><image id="sample" width="1024" height="640" xlink:href="data:image/png;base64,{data}"/>
+        <pattern id="tile" width="1" height="1" patternContentUnits="objectBoundingBox">
+        <use xlink:href="#sample" transform="translate(-0.25,0) scale(0.001953125 0.0015625)"/></pattern></defs>
+        <use transform="scale(0.078125)" xlink:href="#sample"/>
+        <rect id="patterned" x="80" width="80" height="50" fill="url(#tile)"/></svg>"##
+    );
+    assert!(svg.len() > 2_500_000);
+    let mut w = Win::new();
+    // Only the OS event supplies the source. A second clipboard read cannot repair it.
+    w.frame(vec![Event::Paste(svg)]);
+    let doc = w.app.session.doc().unwrap();
+    let mut images = doc.nodes().flat_map(|n| &n.fills).filter_map(|p| match &p.kind {
+        PaintKind::Image(fill) => doc.images.get(&fill.image)?.bytes(),
+        _ => None,
+    });
+    assert_eq!(images.by_ref().filter(|bytes| bytes.as_slice() == png).count(), 2, "direct and pattern instances keep the original image");
+    let patterned = doc.nodes().find(|n| n.name == "patterned").expect("editable rectangle");
+    let PaintKind::Image(fill) = &patterned.fills[0].kind else { panic!("source image fill") };
+    let crop = fill.crop.expect("the tile crops its wider source");
+    assert!((crop[0] - 0.5).abs() < 1e-4 && (crop[4] - 0.125).abs() < 1e-4, "the source is cropped to its intended bounds: {crop:?}");
+    assert_eq!(w.clip.borrow().svg_reads, 0);
+}
+
+#[test]
+fn a_cut_off_external_svg_can_be_completed_from_its_native_or_html_flavor() {
+    let prefix = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12">
+<rect id="cut"#;
+    let full = format!("{prefix}out\" width=\"16\" height=\"12\"/></svg>");
+    let html_full = full.replace('\n', "\r\n");
+    for native in [false, true] {
+        let mut w = Win::new();
+        *w.clip.borrow_mut() = Clip {
+            text: Some(prefix.into()),
+            svg: native.then(|| full.clone()),
+            html: (!native).then(|| format!("<html><body><!--StartFragment-->{html_full}<!--EndFragment--></body></html>")),
+            image: Some((2, 2, vec![255; 16])),
+            ..Clip::default()
+        };
+        w.cmd_v();
+        assert_eq!(w.named("cutout"), 1);
+        assert_eq!(w.named("Pasted image"), 0);
+    }
+}
+
+#[test]
+fn incomplete_svg_does_not_take_an_unrelated_drawing_from_html() {
+    let mut w = Win::new();
+    *w.clip.borrow_mut() = Clip {
+        text: Some(BROKEN_SVG.into()),
+        html: Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect id="unrelated" width="8" height="8"/></svg>"#.into()),
+        image: Some((2, 2, vec![255; 16])),
+        ..Clip::default()
+    };
+    w.cmd_v();
+    assert_eq!(w.named("unrelated"), 0);
+    assert_eq!(w.named("Pasted image"), 1);
+}
+
+#[test]
+fn an_oversized_css_event_reaches_its_final_declaration_on_the_design_canvas() {
+    let mut w = Win::new();
+    let padding = " ".repeat(craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT);
+    let css = format!("/* Swatch */\nwidth: 93px;\n/*{padding}*/\nheight: 41px;\nbackground-color: #126341;");
+    w.frame(vec![Event::Paste(css)]);
+    let doc = w.app.session.doc().unwrap();
+    let swatch = doc.nodes().find(|n| n.name == "Swatch").expect("pasted CSS layer");
+    assert_eq!((swatch.width, swatch.height), (93.0, 41.0));
+    assert_eq!(w.texts(), 0);
+}
+
+#[test]
+fn same_prefix_canvas_pastes_keep_their_own_full_document() {
+    let mut w = Win::new();
+    let limit = craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT;
+    let mut prefix = String::from("opacity: .5; width: 20px;");
+    prefix.push_str(&" ".repeat(limit - prefix.len()));
+    let full = format!("{prefix}height: 43px;");
+    w.frame(vec![Event::Paste(prefix), Event::Paste(full)]);
+    let heights: Vec<_> = w.app.session.doc().unwrap().nodes().filter(|n| n.name == "CSS layer").map(|n| n.height as u32).collect();
+    assert_eq!(heights, [100, 43]);
+}
+
+#[test]
+fn invalid_css_beyond_the_field_limit_stays_text() {
+    let mut w = Win::new();
+    let padding = " ".repeat(craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT);
+    w.frame(vec![Event::Paste(format!("width: 20px;{padding}not-a-declaration"))]);
+    assert_eq!(w.named("CSS layer"), 0);
+    assert_eq!(w.texts(), 1);
+}
+
+#[test]
+fn an_oversized_svg_ignored_by_a_field_cannot_complete_a_later_paste() {
+    let mut w = Win::new();
+    let padding = " ".repeat(craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><!--{padding}--><rect id="deferred" width="16" height="12"/></svg>"#
+    );
+    let prefix = svg[..craft_ui::runtime::egui::input::INPUT_TEXT_LIMIT].to_owned();
+    w.app.field_focus = true;
+    w.frame(vec![Event::Paste(svg)]);
+    assert_eq!(w.named("deferred"), 0);
+    w.frame(vec![]);
+    w.frame(vec![Event::Paste(prefix)]);
+    assert_eq!(w.named("deferred"), 0, "the field's full source expired with its input pass");
+    assert!(w.app.ui.last_error.is_some(), "a later canvas paste sees only its own broken SVG");
+}
+
+#[test]
+fn a_damaged_svg_in_dev_mode_never_reads_the_repair_flavor() {
+    let mut w = Win::new();
+    w.app.ui.right_tab = crate::RightTab::Inspect;
+    w.frame(vec![Event::Paste(BROKEN_SVG.into())]);
+    assert_eq!(w.clip.borrow().svg_reads, 0);
+    assert!(w.app.ui.toast.as_ref().is_some_and(|(s, _)| s.contains("Developer Mode")));
+}
+
+#[test]
+fn native_cut_and_paste_preserves_a_tree_too_deep_for_svg() {
+    use figcraft_doc::{Node, NodeKind};
+    let mut w = Win::new();
+    let doc = w.app.session.doc_mut().unwrap();
+    let root = doc.alloc_id();
+    doc.insert(Node::new(root, NodeKind::Frame, "Deep cut", 4., 4.), doc.pages[0], None).unwrap();
+    let mut parent = root;
+    for _ in 0..=figcraft_render::MAX_EXPORT_DEPTH {
+        let id = doc.alloc_id();
+        doc.insert(Node::new(id, NodeKind::Frame, "Level", 4., 4.), parent, None).unwrap();
+        parent = id;
+    }
+    w.app.session.execute("select.set", &json!({"ids":[root.0]})).unwrap();
+    crate::menus::invoke(&mut w.app, "edit.cut");
+    assert!(!w.app.session.doc().unwrap().contains(root));
+    assert!(w.clip.borrow().text.as_deref().unwrap().starts_with("figcraft://clipboard/"));
+    w.cmd_v();
+    assert_eq!(w.named("Deep cut"), 1);
+    assert_eq!(w.named("Level"), figcraft_render::MAX_EXPORT_DEPTH + 1);
 }

@@ -983,7 +983,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
     let column = adjustment_label_width(ui, &adjustments);
     for (label, val) in [
         (tr_noop("Exposure"), img.filters.exposure),
-        (tr_noop("Contrast"), img.filters.contrast),
+        (tr_noop("Contrast"), img.filters.panel_contrast()),
         (tr_noop("Saturation"), img.filters.saturation),
         (tr_noop("Temperature"), img.filters.temperature),
         (tr_noop("Tint"), img.filters.tint),
@@ -1002,7 +1002,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                 let f = &mut img.filters;
                 match label {
                     "Exposure" => f.exposure = v,
-                    "Contrast" => f.contrast = v,
+                    "Contrast" => f.contrast = f.model.from_panel_contrast(v),
                     "Saturation" => f.saturation = v,
                     "Temperature" => f.temperature = v,
                     "Tint" => f.tint = v,
@@ -1875,7 +1875,7 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
         .clone()
         .map(|(_, label, f)| (tr(label).to_string(), *f))
         .chain(saved.iter().cloned())
-        .find(|(_, f)| *f == filters)
+        .find(|(_, f)| f.in_model(filters.model) == filters)
         .map(|(name, _)| name)
         .unwrap_or_else(|| if filters.is_identity() { tr("No preset").into() } else { tr("Custom").into() });
     let name_id = Id::unique("cp_preset_name");
@@ -1945,7 +1945,7 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
             _ => {
                 let preset = app.session.doc().ok().and_then(|d| figcraft_engine::cmd::image::find_preset(d, &name));
                 if let (Some(f), PaintKind::Image(img)) = (preset, &mut paint.kind) {
-                    img.filters = f;
+                    img.filters = f.in_model(img.filters.model);
                     write(app, target, paint, false);
                 }
             }
