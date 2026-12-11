@@ -114,6 +114,41 @@ fn release_mask_on_a_mask_group_gives_the_layers_back() {
 }
 
 #[test]
+fn release_mask_keeps_a_group_with_a_note_or_constraints() {
+    for constrained in [false, true] {
+        let mut s = Session::new();
+        let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+        let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+        let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+        if constrained {
+            ex(&mut s, "node.set", json!({"id": g, "props": {"constraints": {"horizontal": "right"}}}));
+        } else {
+            let note = figcraft_doc::Annotation { label: "Crop to the circle".into(), properties: Vec::new(), category: None };
+            s.doc_mut().unwrap().get_mut(g).unwrap().annotations.push(note);
+        }
+        ex(&mut s, "object.releaseMask", json!({"ids": [g]}));
+        let doc = s.doc().unwrap();
+        assert!(!doc.node(a).unwrap().is_mask, "constrained {constrained}");
+        assert_eq!(doc.node(a).unwrap().parent, Some(g), "constrained {constrained}");
+    }
+}
+
+#[test]
+fn release_mask_keeps_the_other_selected_layers_selected() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+    let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+    let c = rect(&mut s, 200.0, 0.0, 50.0, 50.0, "#00FF00", None);
+    let d = rect(&mut s, 210.0, 10.0, 50.0, 50.0, "#0000FF", None);
+    let plain = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+    let renamed = id(ex(&mut s, "object.mask", json!({"ids": [c, d]})));
+    ex(&mut s, "node.set", json!({"id": renamed, "props": {"name": "Avatar"}}));
+    ex(&mut s, "object.releaseMask", json!({"ids": [plain, renamed]}));
+    let selected = s.selection();
+    assert!(selected.contains(&renamed) && selected.contains(&a) && selected.contains(&b), "{selected:?}");
+}
+
+#[test]
 fn release_mask_does_the_same_whichever_target_comes_first() {
     for group_first in [false, true] {
         let mut s = Session::new();
