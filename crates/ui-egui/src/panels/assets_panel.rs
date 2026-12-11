@@ -1009,6 +1009,17 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             }
         }
     }
+    let guidelines: Vec<&str> = library::guideline_documents(doc).map(|(n, _)| n.name.as_str()).collect();
+    if !guidelines.is_empty() {
+        crate::widgets::sublabels(ui, tr("Guidelines"), None);
+        hint(
+            ui,
+            &trf(
+                "Published with the library, for agents in files that use it: {names}. A document whose name starts with . or _ stays out.",
+                &[("names", &guidelines.join(", "))],
+            ),
+        );
+    }
     ui.add_space(8.0);
     let description = form.description.clone().unwrap_or_else(|| m.map(|m| m.description.clone()).unwrap_or_default());
     start_row(ui, |ui| {
