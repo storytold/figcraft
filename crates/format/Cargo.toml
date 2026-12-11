@@ -10,8 +10,11 @@ workspace = true
 
 [features]
 # For other crates' tests: `video::test_clip` writes a small H.264 MP4, `video::test_webm` an AV1 WebM,
-# `video::test_vp9_webm` a VP9 one.
-test-support = ["craft-video/h264-encode", "craft-video/av1-encode", "craft-video/vp9-encode"]
+# `video::test_vp9_webm` a VP9 one, `audio::test_wav` a WAV tone.
+test-support = ["craft-video/h264-encode", "craft-video/av1-encode", "craft-video/vp9-encode", "craft-audio/pcm-encode"]
+# `video::Mp4Encoder`: H.264 MP4 writing (the Motion timeline's video export). Desktop only: the
+# browser build has no `video` codecs.
+mp4-encode = ["craft-video/h264-encode"]
 
 [dependencies]
 figcraft-doc = { workspace = true }
@@ -36,9 +39,12 @@ craft-image-codecs = { workspace = true }
 # Recognises camera raw files on every target; only native builds develop them (src/raw.rs).
 craft-raw = { workspace = true }
 
-# Camera raw development (src/raw.rs) and video fills (src/video.rs); the browser build leaves them out (#2720).
+# Camera raw development (src/raw.rs), video fills (src/video.rs) and timeline audio (src/audio.rs);
+# the browser build leaves them out (#2720).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-media = { workspace = true }
+# `decode-native`: WAV, AIFF, MP3, AAC and ALAC (M4A), Opus and Vorbis (Ogg) in pure Rust.
+craft-audio = { workspace = true, features = ["decode-native"] }
 # `vp9-decode`: WebM video fills whose track is VP9.
 craft-video = { workspace = true, features = ["vp9-decode"] }
 craft-color = { workspace = true }
@@ -52,3 +58,5 @@ craft-heif = { workspace = true }
 [dev-dependencies]
 # Tests make their own clips (`video::test_clip`).
 craft-video = { workspace = true, features = ["h264-decode", "h264-encode", "av1-encode", "vp9-decode", "vp9-encode"] }
+# Tests write their own sound files (`audio::test_wav`).
+craft-audio = { workspace = true, features = ["decode-native", "pcm-encode"] }

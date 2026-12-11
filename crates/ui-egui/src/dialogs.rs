@@ -609,3 +609,64 @@ fn interface_size(app: &mut FigApp, ui: &mut egui::Ui, chosen: f64) {
         crate::widgets::label(ui, &note, t.text_secondary);
     }
 }
+
+#[cfg(test)]
+mod find_window_tests {
+    use egui::accesskit::Role;
+    use egui::pos2;
+    use figcraft_doc::NodeId;
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    use crate::layers_drag_tests::Ui;
+
+    fn create(s: &mut Session, cmd: &str, p: serde_json::Value) -> NodeId {
+        NodeId(s.execute(cmd, &p).unwrap()["id"].as_u64().unwrap())
+    }
+
+    /// Clicks the button named `label`, found in the AccessKit tree.
+    fn click(u: &mut Ui, label: &str) {
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let b = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Button && n.label() == Some(label)).and_then(|n| n.bounds()).expect(label);
+        let p = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        u.button(p, true);
+        u.button(p, false);
+        u.frame(vec![]);
+    }
+
+    /// With a frame filter, Replace all renames the frames Find shows and leaves text layers alone.
+    #[test]
+    fn replace_all_changes_the_filtered_layers_find_shows() {
+        let mut s = Session::new();
+        let t = create(&mut s, "text.create", json!({"text": "Card", "x": 0, "y": 0}));
+        let f = create(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 50, "height": 50, "name": "Card"}));
+        let mut u = Ui::new(s);
+        u.app.ui.find = Some(super::FindUi { find: "card".into(), replace: "Tile".into(), kind: "frame", ..Default::default() });
+        click(&mut u, "Find");
+        assert_eq!(u.app.session.ds().unwrap().selection, vec![f], "Find shows the frame");
+        click(&mut u, "Replace all");
+        let doc = u.app.session.doc().unwrap();
+        assert_eq!(doc.node(f).unwrap().name, "Tile", "Replace all renames what Find showed");
+        assert_eq!(doc.node(t).unwrap().kind.text().unwrap().characters, "Card", "the filter keeps text layers out");
+    }
+
+    /// With All pages the list holds the matches of every page, and stepping to one goes to its page.
+    #[test]
+    fn all_pages_results_step_across_pages() {
+        let mut s = Session::new();
+        let a = create(&mut s, "text.create", json!({"text": "cat", "x": 0, "y": 0}));
+        s.execute("page.add", &json!({"name": "Two"})).unwrap();
+        let b = create(&mut s, "text.create", json!({"text": "a cat", "x": 0, "y": 0}));
+        let mut u = Ui::new(s);
+        let mut f = super::FindUi { find: "cat".into(), all_pages: true, ..Default::default() };
+        super::search(&mut u.app, &mut f, false);
+        assert_eq!(f.results.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a, b]);
+        for (k, i) in [a, b].into_iter().enumerate() {
+            super::step_to(&mut u.app, &mut f, k);
+            assert_eq!(u.app.session.ds().unwrap().selection, vec![i], "step {k} goes to its page and selects it");
+            assert_eq!(f.results.len(), 2, "the list outlives the page change");
+        }
+    }
+}

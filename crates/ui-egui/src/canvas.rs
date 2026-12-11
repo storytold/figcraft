@@ -42,6 +42,7 @@ pub mod board_facilitate;
 pub mod board_fit;
 pub mod comments;
 pub mod cursors;
+pub mod frame_add;
 pub mod frame_labels;
 pub mod frame_stats;
 pub mod guides;
@@ -598,9 +599,13 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     } else {
         tr("Drop to import")
     };
-    match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
-        Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
-        None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+    if let Some(rect) = crate::motion::timeline::audio_drop_target(app, &ctx) {
+        crate::drop_overlay(&ctx, rect, tr("Drop to add audio"));
+    } else {
+        match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
+            Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
+            None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+        }
     }
     crate::guides::end_released(app, &ctx);
     crate::live::track_pointer(app, &ctx);
@@ -711,6 +716,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);
     crate::variant_add::show(app, &ctx);
+    crate::frame_add::show(app, &ctx);
     crate::selection_spacing::draw(app, &painter);
     crate::comments::draw(app, &painter);
     crate::live_text::draw(app, &painter);

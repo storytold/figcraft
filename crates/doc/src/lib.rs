@@ -587,7 +587,13 @@ impl Document {
         let id = self.alloc_id();
         let node = Node::new(
             id,
-            NodeKind::Page { background: Color::DEFAULT_PAGE, flows: Vec::new(), prototype: Default::default(), opening: false },
+            NodeKind::Page {
+                background: Color::DEFAULT_PAGE,
+                flows: Vec::new(),
+                prototype: Default::default(),
+                opening: false,
+                audio: Default::default(),
+            },
             name,
             0.0,
             0.0,

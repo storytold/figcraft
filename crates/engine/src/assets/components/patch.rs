@@ -1,13 +1,14 @@
 use super::diff::{
     binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups, variable_groups,
 };
-use super::guard::{own_slot_content, relink_copy};
+use super::guard::{own_slot_content, put_in, relink_copy};
 use super::instances::{copy_group, drawn_scale, field_group, sync_instance_from};
 use super::sync::insert_linked;
 use super::{
-    BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeId, NodeKind, default_instance_name, holds_content, inside_instance, owning_component,
-    owning_instance, root_instance, scope, slot_edited, slot_scope,
+    BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance, owning_component,
+    owning_instance, root_instance, scope, slot_def, slot_edited, slot_scope,
 };
+use figcraft_doc::LayoutMode;
 
 type OverrideGroups = (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>);
 
@@ -111,10 +112,34 @@ fn adopt_slot_content(doc: &mut Document, before: &Document, changed: &[NodeId])
         {
             own_slot_content(doc, slot);
         }
+        if slot_scope(doc, id) == Some(id) {
+            fill_slot_items(doc, before, id);
+        }
     }
     for &id in changed {
         if !before.contains(id) {
             relink_copy(doc, id);
+        }
+    }
+}
+
+/// The layers newly put into instance slot `slot` fill it across its auto layout direction, when
+/// its settings say so (a grid has no single such axis: nothing changes there).
+fn fill_slot_items(doc: &mut Document, before: &Document, slot: NodeId) {
+    if !slot_def(doc, slot).is_some_and(|(_, _, s)| s.fill_items) {
+        return;
+    }
+    let Some(n) = doc.node(slot) else { return };
+    let Some(mode) = n.layout.as_ref().map(|l| l.mode) else { return };
+    let was = before.node(slot).map(|b| b.children.clone()).unwrap_or_default();
+    // New layers only: one swapped in place keeps its resizing.
+    let added = put_in(before, doc, slot).unwrap_or_default().into_iter().filter(|c| !was.contains(c));
+    for c in added {
+        let Some(l) = doc.node_mut(c).map(|x| &mut x.child_layout).filter(|l| !l.absolute) else { continue };
+        match mode {
+            LayoutMode::Horizontal => l.sizing_v = Sizing::Fill,
+            LayoutMode::Vertical => l.sizing_h = Sizing::Fill,
+            LayoutMode::Grid => {}
         }
     }
 }

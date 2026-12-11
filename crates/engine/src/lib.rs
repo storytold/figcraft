@@ -621,6 +621,8 @@ mod mind_map_handle_tests;
 #[cfg(test)]
 mod motion_svg_tests;
 #[cfg(test)]
+mod motion_video_tests;
+#[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
 mod moved_by_tests;
@@ -810,6 +812,8 @@ mod shift_double_click_tests;
 mod shortcut_parity_tests;
 #[cfg(test)]
 mod sketch_import_tests;
+#[cfg(test)]
+mod slot_settings_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]

@@ -486,7 +486,9 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
             app.ui.context_menu = None;
         }
         "edit.delete" if app.session.tool.pen.is_some() => {
-            let _ = app.session.pen_finish();
+            if let Err(e) = app.session.pen_finish() {
+                app.toast(e.to_string());
+            }
         }
         "edit.pickColor" if app.ui.picker.is_some() => {
             app.run("edit.pickColor", json!({"apply": false}));

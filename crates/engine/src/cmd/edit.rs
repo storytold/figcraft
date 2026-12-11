@@ -34,11 +34,11 @@ use props::{
     batch_rename, effect_add, effect_copy, effect_paste, effect_result, find_replace, paint_copy, paint_list, paint_paste, paint_set, pattern_fill,
     reparent, set, stroke_brush, width_profile,
 };
-pub use select::opacity_from_digits;
 use select::{
     hide_others, layers_at, nudge, nudge_size, opacity_keys, select_all, select_area, select_children, select_inverse, select_matching,
     select_parent, select_same, select_sibling, toggle, unlock_all,
 };
+pub use select::{matching_layers, opacity_from_digits};
 
 /// The layer types `node.find` takes, as `NodeKind::type_name` spells them.
 const LAYER_TYPES: [&str; 16] = [
@@ -198,7 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.findReplace",
             "Find and replace",
-            "{find, replace? (text layers), layerNames? (bool), picked? ([result ids]: replace in these results only), select? (default true)} → {matches, results: [{id, name, page, pageName, field: text|name, text (the match with context), at (char index of the match in text)}]}",
+            "{find, replace? (text layers), layerNames? (bool), scope? (page (default) | all: every page), type? (text | frame | group | section | component | instance | image | shape | vector: only layers of that type), picked? ([result ids]: replace in these results only), select? (default true: the matches on the current page)} → {matches, results: [{id, name, page, pageName, field: text|name, text (the match with context), at (char index of the match in text)}]}",
             true,
             find_replace
         ),
@@ -828,7 +828,7 @@ pub(super) fn mains_as_instances(cmd: &str, p: &Value) -> Result<bool> {
     }
 }
 
-fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let as_instances = mains_as_instances("edit.duplicate", p)?;
     duplicate_as("edit.duplicate", s, p, as_instances)
 }
