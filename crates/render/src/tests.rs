@@ -365,6 +365,26 @@ fn side_strokes_wobble_with_a_dynamic_stroke_and_keep_their_weights() {
     }
 }
 
+#[test]
+fn a_translucent_layers_wobbling_side_strokes_draw_past_their_weight() {
+    // A layer at half opacity draws in a layer of its own, as large as its strokes reach.
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 40.0, 40.0, 120.0, 60.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.opacity = 0.5;
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.sides = Some([2.0, 0.0, 2.0, 0.0]);
+    n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 5.0, wiggle: 10.0, smoothing: 0.5 }));
+    let pix = render_view(&d, p, &view(200, 140), &Options::default()).unwrap();
+    let page = px(&pix, 2, 2);
+    // Further from the edges than half the weight and the edge pixel's antialiasing.
+    let inked = |rows: std::ops::Range<u32>| rows.flat_map(|y| (40..160).map(move |x| (x, y))).filter(|(x, y)| px(&pix, *x, *y) != page).count();
+    assert!(inked(29..38) > 0, "the top wobbles out above its weight");
+    assert!(inked(103..112) > 0, "the bottom wobbles out below its weight");
+}
+
 /// #1351: a stroke on one side of a rectangle or frame with rounded corners stays on that side, for
 /// every alignment, with no stroke on the other edges.
 #[test]

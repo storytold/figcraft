@@ -764,26 +764,15 @@ impl W<'_> {
 
     /// The visible strokes of `n` as filled outline paths.
     fn stroke_paths(&mut self, n: &Node, xf: Affine, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool, paint_clip: Option<&str>) {
-        // A wobble is seeded where each outline starts, so text is stroked as the canvas and PDF
-        // stroke it: its glyphs in their layout's own space, moved down to the layer after.
-        let (geom, dy) = match &n.kind {
-            NodeKind::Text(_) if n.stroke.dynamic.is_some() => figcraft_text::layout_node(n).map_or((None, 0.0), |(l, dy)| (Some(l.to_path()), dy)),
-            NodeKind::BooleanOp { .. } | NodeKind::Text(_) => (outline.map(|(p, _)| p.clone()), 0.0),
-            _ => (figcraft_doc::geometry::stroke_geometry(n), 0.0),
-        };
-        if let Some(g) = geom {
-            let mut area = figcraft_render::draw::stroke_area(n, &g, closed);
-            if dy != 0.0 {
-                area = std::sync::Arc::new(Affine::translate((0.0, dy)) * (*area).clone());
-            }
-            let even = n.stroke.sides.is_some() || (n.stroke.dashes.is_empty() && closed && n.stroke.align != figcraft_doc::StrokeAlign::Center);
-            let fr = even.then_some("evenodd");
-            for p in &n.strokes {
-                if let Some(a) = self.paint_attr(p, n.width, n.height) {
-                    self.open_clip(paint_clip);
-                    a.apply_fill(self.body.tag("path").attr("transform", matrix(xf)).attr("d", path_d(&area))).attr_opt("fill-rule", fr).empty();
-                    self.close_clip(paint_clip);
-                }
+        let areas = stroke_areas(n, outline, closed);
+        let even = n.stroke.sides.is_some() || (n.stroke.dashes.is_empty() && closed && n.stroke.align != figcraft_doc::StrokeAlign::Center);
+        let fr = even.then_some("evenodd");
+        let paints: Vec<PaintAttrs> = n.strokes.iter().filter_map(|p| self.paint_attr(p, n.width, n.height)).collect();
+        for area in &areas {
+            for a in &paints {
+                self.open_clip(paint_clip);
+                a.apply_fill(self.body.tag("path").attr("transform", matrix(xf)).attr("d", path_d(area))).attr_opt("fill-rule", fr).empty();
+                self.close_clip(paint_clip);
             }
         }
     }
@@ -1380,6 +1369,33 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     Ok(svg)
 }
 
+/// A layout's glyph outlines grouped by style, in style order: each style's glyphs, then its
+/// decorations, in the layout's own space (as the canvas and PDF group them).
+fn style_paths(layout: &figcraft_text::TextLayout) -> std::collections::BTreeMap<usize, BezPath> {
+    let mut by_style: std::collections::BTreeMap<usize, BezPath> = std::collections::BTreeMap::new();
+    for g in &layout.glyphs {
+        by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
+    }
+    for d in &layout.decorations {
+        by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
+    }
+    by_style
+}
+
+/// The areas `n`'s strokes paint, in layer space. Text is stroked a style at a time in its
+/// layout's own space and moved down after, as the canvas and PDF stroke it, so a wobble or a
+/// brush seeded along the outlines draws the same; a boolean group strokes its `outline`.
+fn stroke_areas(n: &Node, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool) -> Vec<std::sync::Arc<BezPath>> {
+    use figcraft_render::draw::stroke_area;
+    match &n.kind {
+        NodeKind::Text(_) => figcraft_text::layout_node(n).map_or_else(Vec::new, |(layout, dy)| {
+            style_paths(&layout).values().map(|g| std::sync::Arc::new(Affine::translate((0.0, dy)) * (*stroke_area(n, g, closed)).clone())).collect()
+        }),
+        NodeKind::BooleanOp { .. } => outline.map(|(p, _)| stroke_area(n, p, closed)).into_iter().collect(),
+        _ => figcraft_doc::geometry::stroke_geometry(n).map(|g| stroke_area(n, &g, closed)).into_iter().collect(),
+    }
+}
+
 /// Text layer `n`'s glyph outlines grouped by style, each with the fills it paints in (its own, else
 /// the layer's), in layer space. `None` unless some character range has fills of its own.
 fn text_run_paths(n: &Node) -> Option<Vec<(BezPath, Vec<Paint>)>> {
@@ -1388,15 +1404,8 @@ fn text_run_paths(n: &Node) -> Option<Vec<(BezPath, Vec<Paint>)>> {
     if !layout.styles.iter().any(|s| s.fills.is_some()) {
         return None;
     }
-    let mut by_style: std::collections::BTreeMap<usize, BezPath> = std::collections::BTreeMap::new();
-    for g in &layout.glyphs {
-        by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
-    }
-    for d in &layout.decorations {
-        by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
-    }
     Some(
-        by_style
+        style_paths(&layout)
             .into_iter()
             .map(|(k, mut path)| {
                 path.apply_affine(Affine::translate((0.0, dy)));

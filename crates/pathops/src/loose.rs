@@ -137,7 +137,7 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
         }
         let path = net.stroke_path();
         // A dynamic stroke wobbles each part as it is, without the points' own styles.
-        if let Some(wobbled) = props.dynamic.as_deref().and_then(|d| crate::dynamic::wobble(&path, d)) {
+        if let Some(wobbled) = crate::dynamic::wobble(&path, props) {
             return crate::centred(&wobbled, None, None, width, props);
         }
         let styled = crate::points::Styled::new(net, props);

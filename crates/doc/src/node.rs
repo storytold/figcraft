@@ -1122,7 +1122,11 @@ impl Node {
     /// How far (local units) strokes and glyphs reach outside the box.
     pub fn outline_reach(&self) -> f64 {
         let stroke = if self.has_visible_stroke() {
-            let w = self.stroke.sides.map(|s| s.iter().copied().fold(0.0, f64::max)).unwrap_or_else(|| self.stroke.max_weight());
+            let w = self
+                .stroke
+                .sides
+                .map(|s| s.iter().copied().fold(0.0, f64::max) + self.stroke.wiggle_width())
+                .unwrap_or_else(|| self.stroke.max_weight());
             let base = match self.stroke.align {
                 StrokeAlign::Inside => 0.0,
                 StrokeAlign::Center => w / 2.0,

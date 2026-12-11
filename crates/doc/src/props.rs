@@ -234,8 +234,12 @@ impl StrokeProps {
     /// and widened by a brush's reach and, on both sides, a dynamic stroke's wiggle).
     pub fn max_weight(&self) -> f64 {
         let scale = self.profile().map_or(1.0, WidthProfile::max_scale);
-        let wiggle = self.dynamic.as_ref().map_or(0.0, |d| d.sanitized().wiggle);
-        self.weight * self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale)) + 2.0 * wiggle
+        self.weight * self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale)) + self.wiggle_width()
+    }
+
+    /// How much wider a dynamic stroke's wobble makes the band: its wiggle on both sides.
+    pub fn wiggle_width(&self) -> f64 {
+        2.0 * self.dynamic.as_ref().map_or(0.0, |d| d.sanitized().wiggle)
     }
 
     /// The miter limit as the angle (degrees) below which joins bevel: limit = 1 / sin(angle / 2),

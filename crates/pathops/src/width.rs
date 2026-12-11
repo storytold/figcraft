@@ -16,7 +16,7 @@ pub use figcraft_geom::measure::{Polyline, polylines};
 
 /// Every subpath gets at least this many width samples, so the width varies smoothly along long
 /// straight runs.
-const SAMPLES_PER_SUBPATH: f64 = 128.0;
+pub(crate) const SAMPLES_PER_SUBPATH: f64 = 128.0;
 /// The most dashes a dashed stroke makes ([`dashes_fit`]).
 const MAX_DASHES: usize = 20_000;
 

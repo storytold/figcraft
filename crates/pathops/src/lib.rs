@@ -472,7 +472,7 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     // A dynamic stroke follows its path wobbled, joined round as a pen draws (mitres would spike
     // at every step of the wobble); the points' own styles no longer sit on it, and Inside/Outside
     // still clip against the unwobbled fill.
-    let wobbled = props.dynamic.as_deref().and_then(|d| dynamic::wobble(path, d));
+    let wobbled = dynamic::wobble(path, props);
     let round;
     let (path, styles_net, props) = match &wobbled {
         Some(p) => {

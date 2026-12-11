@@ -6,8 +6,8 @@
 //! whether it is stroked whole or in parts, as text is stroked a style at a time.
 
 use crate::brush::rand;
-use crate::width::{MAX_WIDTH_SAMPLES, Polyline, polylines};
-use figcraft_doc::DynamicStroke;
+use crate::width::{MAX_WIDTH_SAMPLES, Polyline, SAMPLES_PER_SUBPATH, polylines};
+use figcraft_doc::{DynamicStroke, StrokeProps};
 use figcraft_geom::kurbo::{BezPath, Point, Vec2};
 
 /// The most knots one subpath wobbles through; a denser frequency spreads them out.
@@ -15,18 +15,21 @@ const MAX_KNOTS: usize = 5_000;
 /// Straight steps between two knots, so a smoothed wobble draws round.
 const STEPS_PER_KNOT: usize = 8;
 
-/// `path` wobbled by `dynamic`, as polylines no longer than the brush and width-profile passes
-/// measure. `None` when it stays as it is: no wiggle, or a path too long to measure or wobble.
-pub fn wobble(path: &BezPath, dynamic: &DynamicStroke) -> Option<BezPath> {
-    let d = dynamic.sanitized();
+/// `path` wobbled by `props`' dynamic stroke, as polylines no longer than the brush and
+/// width-profile passes that stroke it next can measure. `None` when it stays as it is: no
+/// wobble, or a path too long to measure or wobble.
+pub fn wobble(path: &BezPath, props: &StrokeProps) -> Option<BezPath> {
+    let d = props.dynamic.as_deref()?.sanitized();
     if d.wiggle <= 0.0 {
         return None;
     }
     let lines = polylines(path)?;
     let gap = 100.0 / d.frequency;
     let mut knots: Vec<usize> = lines.iter().map(|l| ((l.length() / gap).round() as usize).clamp(1, MAX_KNOTS)).collect();
-    // Every point of the path stays, and each subpath may close with one more segment.
-    let room = MAX_WIDTH_SAMPLES.saturating_sub(lines.iter().map(|l| l.points.len() + 1).sum::<usize>());
+    // Every point of the path stays, and each subpath may close with one more segment. A width
+    // profile then samples every subpath at least so often (with a point to spare for rounding).
+    let per_line = if props.profile().is_some() { SAMPLES_PER_SUBPATH as usize + 3 } else { 1 };
+    let room = MAX_WIDTH_SAMPLES.saturating_sub(lines.iter().map(|l| l.points.len() + per_line).sum::<usize>());
     let total: usize = knots.iter().sum();
     let steps = if total * STEPS_PER_KNOT <= room {
         STEPS_PER_KNOT

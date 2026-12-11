@@ -5,8 +5,12 @@
 use figcraft_doc::{DynamicStroke, StrokeAlign, StrokeProps};
 use figcraft_geom::kurbo::{BezPath, Circle, PathEl, Point, Rect, Shape};
 
-use crate::dynamic::wobble;
 use crate::stroke_outline;
+
+/// `p` wobbled by `d` alone.
+fn wobble(p: &BezPath, d: &DynamicStroke) -> Option<BezPath> {
+    crate::dynamic::wobble(p, &StrokeProps { dynamic: Some(Box::new(*d)), ..Default::default() })
+}
 
 fn line(len: f64) -> BezPath {
     let mut p = BezPath::new();
@@ -105,15 +109,26 @@ fn a_path_wobbles_the_same_whole_or_in_parts() {
 
 #[test]
 fn brushes_and_width_profiles_still_draw_on_a_long_dense_wobble() {
-    // The most knots a subpath takes: the wobble must stay short enough for them to measure.
-    let path = line(60_000.0);
+    // The most knots a subpath takes, beside short subpaths that a width profile still samples
+    // densely: the wobble must stay short enough for both passes to measure.
+    let mut path = line(60_000.0);
+    for i in 0..100 {
+        let y = 20.0 * f64::from(i + 1);
+        path.move_to((0.0, y));
+        path.line_to((10.0, y));
+    }
     let dynamic = Some(Box::new(wobbly(100.0, 2.0, 0.5)));
     let wobbled = StrokeProps { weight: 4.0, dynamic, ..Default::default() };
-    let plain = stroke_outline(&path, &wobbled, false);
+    // Each pass measures the wobble instead of falling back to a uniform stroke.
     let wedge = StrokeProps { width_profile: figcraft_doc::WidthPreset::Wedge.profile(), ..wobbled.clone() };
-    let brush = StrokeProps { brush: Some(figcraft_doc::Brush::new("ink")), ..wobbled.clone() };
-    for (name, props) in [("width profile", wedge), ("brush", brush)] {
-        assert_ne!(stroke_outline(&path, &props, false), plain, "the {name} draws");
+    let profile = wedge.profile().unwrap().clone();
+    let line = crate::dynamic::wobble(&path, &wedge).unwrap();
+    assert!(crate::width::variable_outline(&line, 4.0, &wedge, &profile).is_some(), "the width profile draws");
+    for preset in ["ink", "dots"] {
+        let brush = figcraft_doc::Brush::new(preset);
+        let props = StrokeProps { brush: Some(brush.clone()), ..wobbled.clone() };
+        let line = crate::dynamic::wobble(&path, &props).unwrap();
+        assert!(crate::brush::outline(&line, 4.0, &props, &brush).is_some(), "the {preset} brush draws");
     }
 }
 
