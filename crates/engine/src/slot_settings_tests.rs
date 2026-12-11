@@ -97,6 +97,24 @@ fn a_slot_for_preferred_components_refuses_others_and_says_why() {
     let err = s.pointer(&PointerEvent::at(PointerKind::Up, 660.0, 160.0, 1.0)).unwrap_err().to_string();
     assert!(err.contains("\"Content\"") && err.contains("preferred"), "{err}");
     assert_eq!(kids(&s, islot), held);
+    // A path drawn with the Pen, or text typed with the Text tool, inside it: the same.
+    s.set_tool(ToolId::Pen);
+    for (x, y) in [(600.0, 120.0), (660.0, 160.0)] {
+        s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    }
+    let err = s.pen_finish().unwrap_err().to_string();
+    assert!(err.contains("\"Content\"") && err.contains("preferred"), "{err}");
+    assert_eq!(kids(&s, islot), held);
+    s.set_tool(ToolId::Text);
+    let err = [PointerKind::Down, PointerKind::Up]
+        .into_iter()
+        .filter_map(|k| s.pointer(&PointerEvent::at(k, 600.0, 150.0, 1.0)).err())
+        .map(|e| e.to_string())
+        .collect::<String>();
+    assert!(err.contains("\"Content\"") && err.contains("preferred"), "{err}");
+    assert_eq!(kids(&s, islot), held);
+    s.set_tool(ToolId::Move);
     // The main's own slot is the designer's: it takes anything.
     ex(&mut s, "node.reparent", json!({"ids": [rect], "parent": content}));
     healthy(&s);
@@ -140,6 +158,10 @@ fn a_slot_at_its_maximum_refuses_more_and_at_its_minimum_keeps_its_layers() {
     assert_eq!(kids(&s, islot), vec![only]);
     // Its last layer can't go.
     let err = s.execute("edit.delete", &json!({"ids": [only]})).unwrap_err().to_string();
+    assert!(err.contains("at least 1 layer"), "{err}");
+    assert_eq!(kids(&s, islot), vec![only]);
+    // Nor go into the main's slot: that change of the main doesn't empty the instance's own content.
+    let err = s.execute("node.reparent", &json!({"ids": [only], "parent": content})).unwrap_err().to_string();
     assert!(err.contains("at least 1 layer"), "{err}");
     assert_eq!(kids(&s, islot), vec![only]);
     // The main's default content isn't limited, and an instance still showing it follows.

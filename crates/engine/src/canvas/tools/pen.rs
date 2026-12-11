@@ -303,7 +303,12 @@ impl Session {
         self.tool.overlay.rubber = None;
         self.tool.overlay.rubber_handle = None;
         self.tool.gesture = Gesture::None;
-        if pen.as_ref().is_some_and(|p| p.id.is_some()) {
+        if let Some(id) = pen.as_ref().and_then(|p| p.id) {
+            // A path drawn into an instance's slot is put in like a drop: its settings may refuse it.
+            if let Some(why) = self.slot_refused(&[id]) {
+                self.cancel_interaction()?;
+                return Err(crate::EngineError::Disabled(ToolId::Pen.label().into(), why));
+            }
             self.commit_interaction()?;
         }
         Ok(())

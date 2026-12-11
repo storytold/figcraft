@@ -299,6 +299,11 @@ impl Session {
             n.fills = fills;
         }
         d.insert(n, parent, None)?;
+        // Text put into an instance's slot goes in like a drop: its settings may refuse it.
+        if let Some(why) = crate::components::slot_refusal(&doc, d, parent) {
+            ds.doc = doc;
+            return Err(crate::EngineError::Disabled(ToolId::Text.label().into(), why));
+        }
         // Edit ▸ Set default properties from a text layer: its fills and font (best effort).
         if let Some(defaults) = &defaults
             && let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults)

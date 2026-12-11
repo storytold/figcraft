@@ -3,7 +3,7 @@ use super::rebase::rebase_instance;
 use super::variants::instance_issues;
 use super::{
     BTreeSet, ContentAlign, CrossAlign, Document, MainAlign, Node, NodeId, NodeKind, SLOT, Sizing, enclosing_instance, inside_instance, is_instance,
-    owning_instance, slot_def, structure_locked, variant_set,
+    owning_instance, slot_def, slot_edited, structure_locked, variant_set,
 };
 
 /// Slot `slot` (inside an instance) takes the instance's own content: the layers it shows (the
@@ -127,7 +127,8 @@ pub fn slot_refusal(before: &Document, after: &Document, id: NodeId) -> Option<S
     let layers = |k: usize| if k == 1 { "1 layer".to_string() } else { format!("{k} layers") };
     match (settings.min_items.map(|m| m as usize), settings.max_items.map(|m| m as usize)) {
         (_, Some(max)) if count > max && count > was && !added.is_empty() => Some(format!("the slot \"{name}\" holds at most {}", layers(max))),
-        (Some(min), _) if count < min && count < was && !main_slot_changed(before, after, id) => {
+        // Only a slot still showing the main's default content loses layers as the main does.
+        (Some(min), _) if count < min && count < was && (slot_edited(before, id) || !main_slot_changed(before, after, id)) => {
             Some(format!("the slot \"{name}\" needs at least {}", layers(min)))
         }
         _ => None,
