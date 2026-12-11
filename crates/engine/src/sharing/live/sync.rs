@@ -452,6 +452,19 @@ impl Session {
         }
     }
 
+    /// The canvas moved file `uid`'s view centre by (`dx`, `dy`) page units to keep the page in
+    /// place as panels opened or closed around it: not a move of the user's, so a follow of a
+    /// person or an agent in that file goes on (the view it last applied moves along).
+    pub fn view_kept_in_place(&mut self, uid: u64, dx: f64, dy: f64) {
+        for live in self.live.sessions.values_mut().filter(|l| l.tab == Some(uid)) {
+            if let Some(f) = live.followed.as_mut() {
+                f.cx += dx;
+                f.cy += dy;
+            }
+        }
+        self.agent_follow_shift(uid, dx, dy);
+    }
+
     /// Stop following in the active document's session (Escape, `collab.follow {}`). False when
     /// you weren't following anyone.
     pub fn live_unfollow(&mut self) -> bool {

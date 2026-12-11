@@ -352,6 +352,31 @@ fn clicking_an_avatar_follows_and_escape_stops() {
     assert_eq!(h.app.session.live().follow, None);
 }
 
+/// Hiding or showing the interface moves the view's centre to keep the page in place: no move of
+/// the user's, so following a person goes on; a pan afterwards still ends it.
+#[test]
+fn toggling_the_panels_keeps_following_a_person() {
+    let (mut h, _) = Harness::new();
+    h.frames(3);
+    h.joined();
+    let page = h.page();
+    h.send(vec![LiveEvent::Presence(1, Presence { viewport: Some((page, 1000.0, 1000.0, 600.0, 400.0)), ..Presence::default() })]);
+    h.frames(2);
+    h.app.session.execute("collab.follow", &json!({"client": 1})).unwrap();
+    h.frames(2);
+    for on in [true, false] {
+        let rect = h.app.canvas.rect;
+        h.app.run("view.toggleUi", json!({"on": on}));
+        h.frames(2);
+        assert_ne!(h.app.canvas.rect, rect, "the canvas changed");
+        assert_eq!(h.app.session.live().follow, Some(1), "hidden: {on}");
+    }
+    let cx = h.app.session.ds().unwrap().view.cx;
+    h.app.run("view.set", json!({"cx": cx + 200.0}));
+    h.frames(2);
+    assert_eq!(h.app.session.live().follow, None, "a pan ends it");
+}
+
 #[test]
 fn share_popover_and_join_dialog() {
     let (mut h, _) = Harness::new();

@@ -568,6 +568,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let key_box = app.ui.key_box;
     crate::a11y::canvas(&mut app.ui.nav, &resp, || key_box.map_or_else(|| describe(&app.session), describe_box));
     let shown_before = app.canvas.shown.take();
+    let mut kept_in_place = None;
     if let Ok(ds) = app.session.ds_mut() {
         // The same file and page as on the last pass: the old canvas showed this view.
         let same_view = shown_before == Some((ds.uid, ds.page));
@@ -601,9 +602,15 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             }
         }
         if in_place {
-            ds.view.cx += (dw / 2.0 + f64::from(rect.min.x - old_rect.min.x)) / z;
-            ds.view.cy += (dh / 2.0 + f64::from(rect.min.y - old_rect.min.y)) / z;
+            let (dx, dy) = ((dw / 2.0 + f64::from(rect.min.x - old_rect.min.x)) / z, (dh / 2.0 + f64::from(rect.min.y - old_rect.min.y)) / z);
+            ds.view.cx += dx;
+            ds.view.cy += dy;
+            kept_in_place = Some((ds.uid, dx, dy));
         }
+    }
+    // Not a move of the user's: following a person or an agent goes on.
+    if let Some((uid, dx, dy)) = kept_in_place {
+        app.session.view_kept_in_place(uid, dx, dy);
     }
     // A board is never presented: its images are read by their alt text on the canvas itself, at
     // the view as just sized and corrected.
