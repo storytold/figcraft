@@ -83,6 +83,34 @@ fn use_as_mask_groups_the_layers_over_the_bottom_one() {
 }
 
 #[test]
+fn release_mask_on_a_mask_group_gives_the_layers_back() {
+    // #3317. A renamed group is the user's own: its mask comes off and it stays.
+    for renamed in [false, true] {
+        let mut s = Session::new();
+        let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+        let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+        let page = s.page().unwrap();
+        let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+        if renamed {
+            ex(&mut s, "node.set", json!({"id": g, "props": {"name": "Avatar"}}));
+        }
+        ex(&mut s, "object.releaseMask", json!({"ids": [g]}));
+        let doc = s.doc().unwrap();
+        assert!(!doc.node(a).unwrap().is_mask, "renamed {renamed}");
+        if renamed {
+            assert_eq!(doc.node(g).unwrap().children, vec![a, b]);
+        } else {
+            assert_eq!(doc.node(page).unwrap().children, vec![a, b]);
+            assert_eq!(s.selection(), vec![a, b]);
+        }
+        // One step back to the mask group.
+        s.undo().unwrap();
+        assert!(s.doc().unwrap().node(a).unwrap().is_mask, "renamed {renamed}");
+        assert_eq!(s.doc().unwrap().node(a).unwrap().parent, Some(g), "renamed {renamed}");
+    }
+}
+
+#[test]
 fn the_mask_button_offers_release_mask_when_the_selection_is_masks() {
     // Parity: with a mask selected the mask button shows as on and reads Release mask; with
     // anything else selected (or a mask and a plain layer) it is Use as mask again.

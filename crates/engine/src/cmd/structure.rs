@@ -1,6 +1,6 @@
 //! Structure: groups, frames, masks, boolean groups, flatten, outline stroke, auto layout, pages.
 
-use figcraft_color::{Color, Paint};
+use figcraft_color::{BlendMode, Color, Paint};
 use figcraft_doc::{
     AutoLayout, BoolOp, Corners, Document, LayoutMode, MainAlign, Node, NodeId, NodeKind, Region, RegionPaintSpace, Segment, Sizing, StrokeAlign,
     StrokeJoin, StrokeProps, VectorNetwork, WindingRule, proto,
@@ -59,12 +59,13 @@ pub fn specs() -> Vec<CommandSpec> {
             resize_to_fit
         ),
         spec!("object.mask", "Use as mask", "{ids?}", true, mask),
-        spec!("object.releaseMask", "Release mask", "{ids?}", true, |s, p| {
-            for i in req_targets("object.releaseMask", s, p)? {
-                s.doc_mut()?.get_mut(i)?.is_mask = false;
-            }
-            ok()
-        }),
+        spec!(
+            "object.releaseMask",
+            "Release mask",
+            "{ids?} (masks, or groups with a mask in them: a \"Mask group\" is ungrouped too)",
+            true,
+            release_mask
+        ),
         spec!("bool.union", "Union selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.union", p, BoolOp::Union)),
         spec!("bool.subtract", "Subtract selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.subtract", p, BoolOp::Subtract)),
         spec!("bool.intersect", "Intersect selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.intersect", p, BoolOp::Intersect)),
@@ -469,7 +470,7 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     // Group, then the bottom-most child is the mask.
-    let r = wrap(s, &json!({"ids": ids, "name": "Mask group"}), "object.mask", Wrap::Group)?;
+    let r = wrap(s, &json!({"ids": ids, "name": MASK_GROUP}), "object.mask", Wrap::Group)?;
     let gid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("group failed".into()))?;
     let doc = s.doc_mut()?;
     if let Some(first) = doc.get(gid)?.children.first().copied() {
@@ -477,6 +478,41 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
     }
     Ok(r)
 }
+
+/// The masks among `ids` become plain layers. So do the masks in a group named in `ids` (#3317),
+/// and a group that Use as mask made, still under that name and with no look of its own, is
+/// ungrouped: one step back to the layers it was made from.
+fn release_mask(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = req_targets("object.releaseMask", s, p)?;
+    let doc = s.doc_mut()?;
+    let mut spent = Vec::new();
+    for i in ids {
+        let n = doc.get_mut(i)?;
+        if n.is_mask {
+            n.is_mask = false;
+            continue;
+        }
+        if !matches!(n.kind, NodeKind::Group) {
+            continue;
+        }
+        let made_by_masking = n.name == MASK_GROUP && n.effects.is_empty() && matches!(n.blend, BlendMode::PassThrough | BlendMode::Normal);
+        let children = n.children.clone();
+        let masks: Vec<NodeId> = children.into_iter().filter(|c| doc.node(*c).is_some_and(|c| c.is_mask)).collect();
+        for c in &masks {
+            doc.get_mut(*c)?.is_mask = false;
+        }
+        if made_by_masking && !masks.is_empty() {
+            spent.push(i);
+        }
+    }
+    if !spent.is_empty() {
+        ungroup(s, &json!({"ids": spent}))?;
+    }
+    ok()
+}
+
+/// The name Use as mask gives the group it makes.
+const MASK_GROUP: &str = "Mask group";
 
 /// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask
 /// already, so the button shows as on and takes the masks off instead of masking again.
