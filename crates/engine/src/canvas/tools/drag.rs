@@ -547,7 +547,7 @@ impl Session {
                 if handle == crate::shape_handles::ShapeHandle::FontSize {
                     self.preview(|doc, _| crate::shape_handles::scale_text(doc, id, start, ev.p(), ev.zoom))?;
                 } else if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
-                    self.preview(|doc, _| crate::cmd::props::apply("node.set", doc, id, &props))?;
+                    self.preview_props(id, &props)?;
                 }
                 self.tool.overlay.shape = shape_hint(self.doc()?, id, handle, ev.zoom);
                 self.tool.overlay.shape_hover = Some(handle);

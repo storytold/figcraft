@@ -137,6 +137,18 @@ pub struct VariantEdit<'a> {
     /// The `node.set` properties a command set: a new `path` is a path edit too, and
     /// `cornerRadius` sets every corner where one corner's field sets that corner.
     pub props: Option<&'a Map<String, Value>>,
+    /// The field a `variable.bind` bound or unbound.
+    pub bind: Option<&'a str>,
+}
+
+impl VariantEdit<'_> {
+    /// The bindings the command made, each with whether it first let go of the paint's other
+    /// names (a `{$var}` fill or stroke does).
+    fn bindings(&self) -> Vec<(&str, bool)> {
+        let props = self.props.into_iter().flatten();
+        let vars = props.filter(|(k, v)| crate::cmd::props::variable_prop("node.set", k, v).ok().flatten().is_some());
+        self.bind.map(|f| (f, false)).into_iter().chain(vars.map(|(k, _)| (k.as_str(), true))).collect()
+    }
 }
 
 /// Carry the property edits made to layers inside variants since `before` to their counterparts:
@@ -149,6 +161,7 @@ pub struct VariantEdit<'a> {
 pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: VariantEdit) {
     let text = edit.text;
     let paths = edit.paths || edit.props.is_some_and(|p| p.contains_key("path"));
+    let bindings = edit.bindings();
     // shortcut: an edit of more layers than this (a file replaced whole) isn't mirrored; raise it if
     // a real variant edit ever goes past it.
     let Some(changed) = doc.changed_ids(before, 10_000) else { return };
@@ -178,7 +191,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         binds.sort_by_key(|b| b.1.is_some());
         // What binding or unbinding did to a paint's opacity the binding does again to each
         // counterpart's own paint.
-        let changes = changes(&rebound(old, new), new);
+        let changes = changes(&rebound(before, old, new, &bindings), new);
         // Geometry that follows from something else stays each layer's own: new characters lay a
         // text out anew, an edited path refits a vector's box, a parent's resize places its
         // children by their constraints (the counterpart's own resize places its children).
@@ -261,7 +274,20 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
 /// ([`styles::bind_variable`]: a text's characters' own fills become the layer's before a fill is
 /// bound, a bound colour's alpha moves out of the opacity, an unbound one's back into it), so that
 /// is no edit of their own: each counterpart's binding does it to its own paints.
-fn rebound(old: &Node, new: &Node) -> Node {
+/// The bindings the command made (`binds`, [`VariantEdit::bindings`]) are done again, through
+/// the binding operation itself, even where the variable stays the same; other changed bindings
+/// are followed as that operation leaves a paint.
+fn rebound(before: &Document, old: &Node, new: &Node, binds: &[(&str, bool)]) -> Node {
+    if !binds.is_empty() {
+        let mut doc = before.clone();
+        for (field, alone) in binds {
+            if *alone && let Ok(n) = doc.get_mut(old.id) {
+                styles::unbind_slot(n, *field == "fill", 0);
+            }
+            let _ = styles::bind_variable("node.set", &mut doc, &[old.id], field, new.bound.get(*field).map(String::as_str));
+        }
+        return doc.node(old.id).cloned().unwrap_or_else(|| old.clone());
+    }
     let var = |n: &Node, fills: bool, i: usize| lists::paint_binding_key(n, fills, i).and_then(|k| n.bound.get(k)).cloned();
     let mut out = old.clone();
     if (0..new.fills.len()).any(|i| var(new, true, i).is_some_and(|v| var(old, true, i).as_ref() != Some(&v))) {

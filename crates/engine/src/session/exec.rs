@@ -286,15 +286,26 @@ impl Session {
     fn mirror_variant_edits(&mut self, spec: &CommandSpec, params: &Value, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
         const NOT_EDITS: &[&str] = &["file.", "version.", "branch.", "collab.", "library."];
         let Some((bdoc, _, _, uid)) = before else { return };
-        if !spec.history || NOT_EDITS.iter().any(|p| spec.id.starts_with(p)) {
+        // "Repeat" runs the repeated command with its parameters.
+        let (id, params) = match (&self.last_command, spec.id) {
+            (Some((last, p)), "edit.repeat") => (last.as_str(), p),
+            _ => (spec.id, params),
+        };
+        if !spec.history || NOT_EDITS.iter().any(|p| id.starts_with(p)) {
             return;
         }
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
         if ds.view.variant_multi_edit && !Arc::ptr_eq(&ds.doc, bdoc) {
             // Path commands and vector edit mode edit points: a vector's box follows from them.
-            let paths = ds.vector_edit.is_some() || spec.id.starts_with("vector.");
-            let props = params.get("props").and_then(Value::as_object);
-            components::mirror_variant_edits(ds.doc_mut(), bdoc, components::VariantEdit { text: None, paths, props });
+            let paths = ds.vector_edit.is_some() || id.starts_with("vector.");
+            // `node.set` takes its properties under `props` or flat beside the ids.
+            let props = match params.get("props") {
+                Some(Value::Object(m)) => Some(m),
+                _ if id == "node.set" => params.as_object(),
+                _ => None,
+            };
+            let bind = if id == "variable.bind" { params.get("field").and_then(Value::as_str) } else { None };
+            components::mirror_variant_edits(ds.doc_mut(), bdoc, components::VariantEdit { text: None, paths, props, bind });
         }
     }
 

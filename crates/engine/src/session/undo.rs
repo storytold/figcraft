@@ -77,6 +77,20 @@ impl Session {
 
     /// Replace the document with `f(snapshot)` for a live preview during a gesture.
     pub fn preview(&mut self, f: impl FnOnce(&mut Document, &mut Vec<NodeId>) -> Result<()>) -> Result<()> {
+        self.preview_with(f, None)
+    }
+
+    /// A [`preview`](Self::preview) that sets `node.set` properties `props` on layer `id` (a
+    /// handle drag): what they are tells the other variants which edit it is.
+    pub fn preview_props(&mut self, id: NodeId, props: &serde_json::Map<String, Value>) -> Result<()> {
+        self.preview_with(|doc, _| cmd::props::apply("node.set", doc, id, props), Some(props))
+    }
+
+    fn preview_with(
+        &mut self,
+        f: impl FnOnce(&mut Document, &mut Vec<NodeId>) -> Result<()>,
+        props: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<()> {
         let ds = self.ds_mut()?;
         let Some(it) = ds.interaction.clone() else { return Err(EngineError::NoGesture) };
         let mut doc = (*it.doc).clone();
@@ -87,7 +101,7 @@ impl Session {
         if res.is_ok() {
             cmd::styles::detach_edited(&mut doc, &before);
             if ds.view.variant_multi_edit {
-                let edit = components::VariantEdit { paths: ds.vector_edit.is_some(), ..Default::default() };
+                let edit = components::VariantEdit { paths: ds.vector_edit.is_some(), props, ..Default::default() };
                 components::mirror_variant_edits(&mut doc, &it.doc, edit);
             }
             normalize(&mut doc, &it.doc);
