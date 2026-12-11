@@ -152,3 +152,26 @@ fn a_long_property_name_stays_on_one_line() {
     assert!(rect.height() <= crate::widgets::FIELD_H, "one line, not {} tall", rect.height());
     assert_eq!(names(&mut u, inst), [long], "the name itself stays whole");
 }
+
+/// Hovering a value on a variant property's values line has the canvas outline the variants with
+/// that value (#3544); leaving the line clears it.
+#[test]
+fn hovering_a_variant_value_outlines_the_variants_with_it() {
+    let (mut u, set, _) = setup();
+    let texts = crate::export_name_tests::painted(&mut u);
+    let (_, line) = texts.iter().find(|(t, _)| t == "Small, Large").expect("Size's values line");
+    let kids = u.app.session.doc().unwrap().node(set).unwrap().children.clone();
+    let named = |u: &Ui, ids: &[NodeId]| -> Vec<String> {
+        let doc = u.app.session.doc().unwrap();
+        ids.iter().map(|i| doc.node(*i).unwrap().name.clone()).collect()
+    };
+    u.frame(vec![Event::PointerMoved(Pos2::new(line.min.x + 4.0, line.center().y))]);
+    let small = u.app.ui.variant_preview.clone();
+    assert_eq!(small.len(), 2, "{:?}", named(&u, &small));
+    assert!(named(&u, &small).iter().all(|n| n.contains("Size=Small")));
+    assert!(small.iter().all(|v| kids.contains(v)));
+    u.frame(vec![Event::PointerMoved(Pos2::new(line.max.x - 4.0, line.center().y))]);
+    assert_eq!(named(&u, &u.app.ui.variant_preview.clone()), ["Size=Large, State=Default"]);
+    u.frame(vec![Event::PointerMoved(Pos2::new(line.max.x + 40.0, line.center().y))]);
+    assert!(u.app.ui.variant_preview.is_empty(), "nothing outlined past the values");
+}

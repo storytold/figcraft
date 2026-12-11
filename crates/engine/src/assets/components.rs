@@ -66,7 +66,9 @@ pub(crate) use patch::{FULL_REBUILD, PATCHED};
 use rebase::RebaseSources;
 pub use rebase::{MainPaths, rebase_instance, rebase_instance_with};
 pub use sync::keep_text_overrides;
-pub use variants::{default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props};
+pub use variants::{
+    default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props, variants_with,
+};
 
 /// Nesting limit for instances inside instances.
 const MAX_DEPTH: usize = 16;

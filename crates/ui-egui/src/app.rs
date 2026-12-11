@@ -495,6 +495,7 @@ impl FigApp {
                 });
         }
         self.ui.right_panel_rect = None;
+        self.ui.variant_preview.clear();
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
         self.ui.stroke_settings_button = None;

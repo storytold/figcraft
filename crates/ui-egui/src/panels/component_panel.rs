@@ -17,7 +17,7 @@ use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, SlotSettings, Vari
 use figcraft_engine::cmd::component::{can_add_variant, can_combine_variants};
 use figcraft_engine::components::{
     PROP_BINDING, default_variant, inside_instance, instance_prop_list, owning_component, owning_instance, prop_list, slot_def, slot_edited,
-    slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set,
+    slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set, variants_with,
 };
 use serde_json::{Value, json};
 
@@ -455,13 +455,19 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
                 edit_button(app, ui, owner, k);
             });
         });
-        // Its values on a line under the name, as text: they are edited in the window.
+        // Its values on a line under the name, as text: they are edited in the window. The one under
+        // the pointer is marked, and the canvas outlines the variants that have it.
         row(ui, 18.0, |ui| {
             ui.add_space(INDENT);
             let values = vals.join(", ");
             let w = (ui.available_width() - widgets::PAD_RIGHT).max(0.0);
             let (r, resp) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
             let shown = widgets::elide(ui, &values, w);
+            if let Some((i, span)) = resp.hover_pos().and_then(|p| hovered_value(ui, vals, &shown, p.x - r.min.x)) {
+                let mark = egui::Rect::from_x_y_ranges(r.min.x + span.min - 2.0..=r.min.x + span.max + 2.0, r.y_range());
+                ui.painter().rect_filled(mark, egui::CornerRadius::same(3), t.hover);
+                app.ui.variant_preview = variants_with(doc, owner, k, &vals[i]);
+            }
             ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, &shown, crate::theme::regular(11.0), t.text_secondary);
             if shown != values {
                 resp.on_hover_text(&values);
@@ -527,6 +533,26 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
             }
         });
     }
+}
+
+/// Which of `vals`, drawn as `shown` (their list, maybe elided), lies under `x` from the line's
+/// start, and its span there: none over a separator, past the end or past the elision.
+fn hovered_value(ui: &Ui, vals: &[String], shown: &str, x: f32) -> Option<(usize, egui::Rangef)> {
+    let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), crate::theme::regular(11.0), egui::Color32::WHITE).size().x;
+    let end = width(shown);
+    let mut start = 0.0;
+    for i in 0..vals.len() {
+        let upto = vals[..=i].join(", ");
+        let stop = width(&upto).min(end);
+        if (start..=stop).contains(&x) {
+            return Some((i, egui::Rangef::new(start, stop)));
+        }
+        if stop >= end {
+            break;
+        }
+        start = width(&format!("{upto}, "));
+    }
+    None
 }
 
 /// The Edit property window of one property (#2345), opened from its row beside the Design panel:
