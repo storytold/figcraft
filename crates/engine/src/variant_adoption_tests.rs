@@ -111,3 +111,124 @@ fn a_layer_dragged_into_a_set_becomes_a_variant() {
     // The layer that was selected stays selected through its component.
     assert_eq!(s.selection(), vec![variant]);
 }
+
+fn named_set(s: &mut Session, names: &[&str]) -> NodeId {
+    let ids: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let c = id(&ex(s, "node.create", json!({"type": "component", "x": 0, "y": 60 * i, "width": 100, "height": 40})));
+            ex(s, "node.set", json!({"id": c, "props": {"name": name}}));
+            json!(c.0)
+        })
+        .collect();
+    id(&ex(s, "component.combineVariants", json!({"ids": ids})))
+}
+
+fn name_of(s: &Session, n: NodeId) -> String {
+    s.doc().unwrap().node(n).unwrap().name.clone()
+}
+
+#[test]
+fn a_component_named_like_a_variant_that_exists_is_told_apart() {
+    let mut s = Session::new();
+    let set = named_set(&mut s, &["Property 1=Default", "Property 1=Variant2"]);
+    let c = id(&ex(&mut s, "node.create", json!({"type": "component", "x": 400, "y": 0, "width": 100, "height": 40})));
+    ex(&mut s, "node.set", json!({"id": c, "props": {"name": "Property 1=Default"}}));
+    let moved = ex(&mut s, "node.reparent", json!({"ids": [c], "parent": set}));
+    assert_eq!(moved["ok"], true);
+    assert_ne!(name_of(&s, c), "Property 1=Default");
+    // An instance can be switched to each of them.
+    let instance = id(&ex(&mut s, "instance.create", json!({"component": set, "x": 600, "y": 0})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [instance], "properties": {"Property 1": "Variant2"}}));
+    let value = name_of(&s, c).trim_start_matches("Property 1=").to_string();
+    ex(&mut s, "instance.setProperties", json!({"ids": [instance], "properties": {"Property 1": value}}));
+    assert!(matches!(s.doc().unwrap().node(instance).unwrap().kind, NodeKind::Instance { component, .. } if component == c));
+}
+
+#[test]
+fn choosing_a_new_value_in_a_set_of_several_properties_shows_that_variant() {
+    let mut s = Session::new();
+    let set = named_set(&mut s, &["State=Default, Size=Small, Theme=Light", "State=Hover, Size=Large, Theme=Dark"]);
+    let rect = id(&ex(&mut s, "shape.rectangle", json!({"x": 400, "y": 0, "width": 80, "height": 20})));
+    ex(&mut s, "node.set", json!({"id": rect, "props": {"name": "Pill"}}));
+    ex(&mut s, "node.reparent", json!({"ids": [rect], "parent": set}));
+    let variant = s.doc().unwrap().node(rect).unwrap().parent.unwrap();
+    // An instance of the second variant (Hover, Large, Dark) is switched to the new option.
+    let hover = s.doc().unwrap().node(set).unwrap().children[1];
+    let instance = id(&ex(&mut s, "instance.create", json!({"component": hover, "x": 600, "y": 0})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [instance], "properties": {"State": "Pill"}}));
+    assert!(matches!(s.doc().unwrap().node(instance).unwrap().kind, NodeKind::Instance { component, .. } if component == variant));
+}
+
+#[test]
+fn a_named_component_arriving_in_a_set_gets_its_shared_properties() {
+    let mut s = Session::new();
+    let set = named_set(&mut s, &["State=Default", "State=Hover"]);
+    let first = s.doc().unwrap().node(set).unwrap().children[0];
+    let label = id(&ex(&mut s, "text.create", json!({"text": "Label", "parent": first})));
+    ex(&mut s, "component.addProperty", json!({"id": set, "name": "Label", "type": "text", "layer": label}));
+    let c = id(&ex(&mut s, "node.create", json!({"type": "component", "x": 400, "y": 0, "width": 100, "height": 40})));
+    ex(&mut s, "node.set", json!({"id": c, "props": {"name": "State=Pressed"}}));
+    ex(&mut s, "node.reparent", json!({"ids": [c], "parent": set}));
+    let doc = s.doc().unwrap();
+    let NodeKind::Component { props, .. } = &doc.node(c).unwrap().kind else { panic!("not a component") };
+    assert!(props.contains_key("Label"), "{:?}", props.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn reordering_inside_a_set_changes_no_layer() {
+    let mut s = Session::new();
+    let set = set(&mut s);
+    // A plain layer that is already a child of the set (drawn there, say) is not one that arrives.
+    let rect = id(&ex(&mut s, "shape.rectangle", json!({"parent": set, "x": 300, "y": 0, "width": 80, "height": 20})));
+    assert_eq!(s.doc().unwrap().node(rect).unwrap().parent, Some(set));
+    ex(&mut s, "node.reparent", json!({"ids": [rect], "parent": set, "index": 0}));
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.node(rect).unwrap().parent, Some(set));
+    assert!(!matches!(doc.node(rect).unwrap().kind, NodeKind::Component { .. }));
+}
+
+#[test]
+fn a_layer_that_filled_its_parent_still_fills_its_variant() {
+    let mut s = Session::new();
+    let set = set(&mut s);
+    ex(&mut s, "node.set", json!({"id": set, "props": {"layout": "horizontal", "padding": 0, "gap": 0, "width": 400}}));
+    let row = id(&ex(&mut s, "frame.create", json!({"x": 600, "y": 0, "width": 300, "height": 40})));
+    ex(&mut s, "node.set", json!({"id": row, "props": {"layout": "horizontal", "padding": 0, "gap": 0}}));
+    let rect = id(&ex(&mut s, "shape.rectangle", json!({"parent": row, "width": 50, "height": 20})));
+    ex(&mut s, "node.set", json!({"id": rect, "props": {"sizingH": "fill"}}));
+    ex(&mut s, "node.reparent", json!({"ids": [rect], "parent": set}));
+    let doc = s.doc().unwrap();
+    let wrapper = doc.node(rect).unwrap().parent.unwrap();
+    assert_eq!(doc.node(wrapper).unwrap().parent, Some(set));
+    let (w, r) = (doc.node(wrapper).unwrap().width, doc.node(rect).unwrap().width);
+    assert!((w - r).abs() < 0.5, "wrapper {w} wide, its layer {r}");
+}
+
+#[test]
+fn a_layer_wrapped_in_a_turned_set_keeps_its_size() {
+    let mut s = Session::new();
+    let set = set(&mut s);
+    ex(&mut s, "node.set", json!({"id": set, "props": {"rotation": 45}}));
+    let rect = id(&ex(&mut s, "shape.rectangle", json!({"x": 600, "y": 0, "width": 60, "height": 30})));
+    ex(&mut s, "node.set", json!({"id": rect, "props": {"rotation": 45}}));
+    ex(&mut s, "node.reparent", json!({"ids": [rect], "parent": set}));
+    let doc = s.doc().unwrap();
+    let wrapper = doc.node(doc.node(rect).unwrap().parent.unwrap()).unwrap();
+    assert!((wrapper.width - 60.0).abs() < 1.0 && (wrapper.height - 30.0).abs() < 1.0, "{} x {}", wrapper.width, wrapper.height);
+}
+
+#[test]
+fn pasting_a_set_as_instances_into_a_set_gives_the_instance() {
+    let mut s = Session::new();
+    let target = set(&mut s);
+    let other = set(&mut s);
+    ex(&mut s, "node.set", json!({"id": other, "props": {"x": 800}}));
+    ex(&mut s, "select.set", json!({"ids": [other]}));
+    ex(&mut s, "edit.copy", json!({}));
+    let pasted = ex(&mut s, "edit.paste", json!({"parent": target, "mains": "instances"}));
+    let pasted = NodeId(pasted["ids"][0].as_u64().unwrap());
+    let doc = s.doc().unwrap();
+    assert!(matches!(doc.node(pasted).unwrap().kind, NodeKind::Instance { .. }), "{:?}", doc.node(pasted).unwrap().kind);
+}

@@ -437,6 +437,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     if mains_as_instances && copy_local {
         for (copy, instance) in crate::components::mains_to_instances(doc, &all)? {
             out.iter_mut().filter(|c| **c == copy).for_each(|c| *c = instance);
+            linked.push(instance);
         }
         all.retain(|_, c| doc.contains(*c));
     }
@@ -461,7 +462,8 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     // Layers pasted into a component set become variants of it.
     if !into_set && doc.node(parent).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. })) {
         let layers: Vec<NodeId> = out.iter().copied().filter(|o| !linked.contains(o)).collect();
-        for (layer, component) in crate::cmd::component::adopt_into_sets(doc, &layers)? {
+        let arriving: Vec<(NodeId, Option<NodeId>)> = layers.iter().map(|l| (*l, None)).collect();
+        for (layer, component) in crate::cmd::component::adopt_into_sets(doc, &arriving)? {
             out.iter_mut().filter(|o| **o == layer).for_each(|o| *o = component);
         }
         crate::cmd::component::fit_set(doc, parent);

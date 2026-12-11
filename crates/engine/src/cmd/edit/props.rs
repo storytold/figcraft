@@ -417,18 +417,21 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
     // counted after the move, the way `node.reorder` counts it. The layers land together, keeping
     // their order, under the sibling that stays put and ends up just after them (none: on top).
     let above = index.and_then(|at| doc.get(parent).ok()?.children.iter().filter(|c| !ids.contains(c)).nth(at).copied());
+    let was: Vec<(NodeId, Option<NodeId>)> = ids.iter().map(|i| (*i, doc.node(*i).and_then(|n| n.parent))).collect();
     for i in &ids {
         // Counted with the layer still in place, as `reparent` expects.
         let at = above.and_then(|a| doc.node(parent)?.children.iter().position(|c| *c == a));
         doc.reparent(*i, parent, at)?;
     }
     // Into a component set: the layers become variants of it.
-    let wrapped = crate::cmd::component::adopt_into_sets(doc, &ids)?;
+    let wrapped = crate::cmd::component::adopt_into_sets(doc, &was)?;
     if wrapped.is_empty() {
         return ok();
     }
     s.select_instead(&wrapped);
-    Ok(json!({"variants": wrapped.iter().map(|(layer, component)| json!({"layer": layer.0, "component": component.0})).collect::<Vec<_>>()}))
+    Ok(
+        json!({"ok": true, "variants": wrapped.iter().map(|(layer, component)| json!({"layer": layer.0, "component": component.0})).collect::<Vec<_>>()}),
+    )
 }
 
 /// The regions of a vector whose own fill stacks a fill command edits instead of the layer's: the

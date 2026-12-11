@@ -197,6 +197,8 @@ impl Session {
                     let sources = if duplicate { ids.clone() } else { Vec::new() };
                     let moving = if duplicate { sel } else { ids };
                     let doc = self.doc()?.clone();
+                    // Each layer with the parent it had, for what arrives in a component set.
+                    let was: Vec<(NodeId, Option<NodeId>)> = moving.iter().map(|m| (*m, doc.node(*m).and_then(|n| n.parent))).collect();
                     let in_al =
                         moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
                     let target = drop_target.unwrap_or(page);
@@ -220,8 +222,11 @@ impl Session {
                         crate::normalize(ds.doc_mut(), &before);
                     }
                     // Layers let go in a component set become variants of it.
-                    let wrapped = crate::cmd::component::adopt_into_sets(self.ds_mut()?.doc_mut(), &moving)?;
+                    let wrapped = crate::cmd::component::adopt_into_sets(self.ds_mut()?.doc_mut(), &was)?;
+                    crate::normalize(self.ds_mut()?.doc_mut(), &doc);
                     self.select_instead(&wrapped);
+                    let moving: Vec<NodeId> =
+                        moving.iter().map(|m| wrapped.iter().find(|(layer, _)| layer == m).map_or(*m, |(_, component)| *component)).collect();
                     // Reordering or dragging layers out of an instance (outside its slots), or
                     // moving layers inside one, are edits only its main can make, and a slot takes
                     // only what its settings allow: the gesture is undone.

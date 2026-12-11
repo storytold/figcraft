@@ -9,7 +9,7 @@ use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
 use crate::components::{
     OVERRIDE_GROUPS, PROP_BINDING, SLOT, copy_group, create_instance, create_instance_at, default_props, default_variant, exposed_copies,
-    find_variant, inside_instance, instances_of, is_slot, keep_text_overrides, owning_component, owning_instance, prop_default_value,
+    find_variant_changing, inside_instance, instances_of, is_slot, keep_text_overrides, owning_component, owning_instance, prop_default_value,
     rebase_instance, root_instance, set_boolean_default, set_value_default, slot_edited, slot_name, slots_of, takes_value, unlink_layers,
     variant_conflicts, variant_name, variant_options, variant_props, variant_set,
 };

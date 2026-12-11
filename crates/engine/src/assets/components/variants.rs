@@ -76,6 +76,26 @@ pub fn variants_with(doc: &Document, set: NodeId, prop: &str, value: &str) -> Ve
         .collect()
 }
 
+/// [`find_variant`] for a change of the properties `changed`: without a variant matching all of
+/// `wanted`, one that has the new values of `changed` wins over one that keeps more of the others.
+pub fn find_variant_changing(doc: &Document, set: NodeId, wanted: &BTreeMap<String, String>, changed: &[String]) -> Option<NodeId> {
+    let s = doc.node(set)?;
+    let has = |c: &NodeId, wanted: &BTreeMap<String, String>| {
+        doc.node(*c).map(|n| variant_props(&n.name)).is_some_and(|p| wanted.iter().all(|(k, v)| p.get(k) == Some(v)))
+    };
+    if let Some(exact) = s.children.iter().copied().find(|c| has(c, wanted)) {
+        return Some(exact);
+    }
+    let asked: BTreeMap<String, String> = wanted.iter().filter(|(k, _)| changed.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let score = |c: &NodeId| doc.node(*c).map(|n| variant_props(&n.name)).map(|p| wanted.iter().filter(|(k, v)| p.get(*k) == Some(*v)).count());
+    s.children
+        .iter()
+        .copied()
+        .filter(|c| !asked.is_empty() && has(c, &asked))
+        .max_by_key(|c| score(c).unwrap_or(0))
+        .or_else(|| find_variant(doc, set, wanted))
+}
+
 /// The variant in `set` matching `wanted` best: all given properties equal, or else the most.
 pub fn find_variant(doc: &Document, set: NodeId, wanted: &BTreeMap<String, String>) -> Option<NodeId> {
     let s = doc.node(set)?;

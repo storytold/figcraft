@@ -4,7 +4,7 @@ use super::instance::preferred_arg;
 use super::variants::{fit_set, wrap_in_set};
 use super::{
     BTreeMap, Document, NodeId, NodeKind, PROP_BINDING, PropDef, Result, SLOT, Session, Value, VariableType, VariableValue, bad, boolean,
-    default_variant, find_variant, get, id, id_of, inside_instance, instances_of, json, main_of, ok, owning_component, prop_default_value,
+    default_variant, find_variant_changing, get, id, id_of, inside_instance, instances_of, json, main_of, ok, owning_component, prop_default_value,
     req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets, variant_conflicts,
     variant_name, variant_options, variant_props, variant_set,
 };
@@ -46,7 +46,8 @@ pub(crate) fn apply_prop_bindings(doc: &mut Document, id: NodeId, sets: &[(Strin
             }
         }
         if wanted != current
-            && let Some(target) = find_variant(doc, set, &wanted)
+            && let Some(target) =
+                find_variant_changing(doc, set, &wanted, &wanted.keys().filter(|k| current.get(*k) != wanted.get(*k)).cloned().collect::<Vec<_>>())
             && let Ok(n) = doc.get_mut(id)
             && let NodeKind::Instance { component: c, .. } = &mut n.kind
         {
@@ -126,7 +127,8 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(set) = set
             && wanted != doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default()
         {
-            target = find_variant(doc, set, &wanted).unwrap_or(component);
+            let changed: Vec<String> = props.iter().filter(|(k, _)| options.iter().any(|(o, _)| o == *k)).map(|(k, _)| k.clone()).collect();
+            target = find_variant_changing(doc, set, &wanted, &changed).unwrap_or(component);
         }
         let defs = match doc.node(target).map(|n| &n.kind) {
             Some(NodeKind::Component { props, .. }) => props.clone(),
