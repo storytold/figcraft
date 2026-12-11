@@ -1,7 +1,9 @@
 //! Link cards (#2205): a web address on a board as a card ([`BoardItem::Link`]) showing the page's
 //! title and site, and its picture once a preview is read. `board.link` makes the card from the
 //! address alone, so it works offline; `board.linkPreview` reads the page through the session's
-//! network link ([`NetRequest::Web`]) and fills the card in. Without the network (the browser
+//! network link ([`NetRequest::Web`]) and fills the card in: its title, a one-line description,
+//! its site and its picture. Run again (the bar's Refresh preview) it shows what the page says
+//! now. Without the network (the browser
 //! build, headless sessions) the preview fails with a reason and the card stays as it was made.
 
 use figcraft_color::{Color, ImageScaleMode, Paint};
@@ -19,10 +21,14 @@ const LINK_W: f64 = 320.0;
 const LINK_PAD: f64 = 12.0;
 const LINK_GAP: f64 = 4.0;
 const PICTURE_H: f64 = 160.0;
-/// The longest address a card takes, and how much of a page's title and site it shows.
+/// The longest address a card takes, and how much of a page's title, description and site it
+/// keeps.
 const MAX_URL: usize = 2048;
 const MAX_TITLE: usize = 300;
+const MAX_DESCRIPTION: usize = 300;
 const MAX_SITE: usize = 100;
+/// The name of a card's description layer: the one line between its title and its site.
+const DESCRIPTION: &str = "Description";
 /// How much of a page is searched for its title and picture (they are in its head).
 const MAX_HEAD: usize = 512 << 10;
 
@@ -83,16 +89,17 @@ pub(super) fn link_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": card, "url": url}))
 }
 
-/// What a page says about itself: its title, site name and picture.
+/// What a page says about itself: its title, description, site name and picture.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Meta {
     pub title: Option<String>,
+    pub description: Option<String>,
     pub site: Option<String>,
     pub image: Option<String>,
 }
 
-/// The title, site name and picture a page's head names: its sharing tags first, then its
-/// `<title>`. Values are unescaped, their spaces collapsed.
+/// The title, description, site name and picture a page's head names: its sharing tags first,
+/// then its `<title>` and its `description` meta tag. Values are unescaped, their spaces collapsed.
 pub(crate) fn meta(html: &str) -> Meta {
     let lower = html.to_ascii_lowercase();
     let end = lower.find("</head").unwrap_or(lower.len());
@@ -109,7 +116,8 @@ pub(crate) fn meta(html: &str) -> Meta {
         }
         at = start + close;
     }
-    let first = |keys: &[&str]| keys.iter().find_map(|k| tags.iter().find(|(n, v)| n == k && !v.trim().is_empty()).map(|(_, v)| clean(v)));
+    // A value that is empty once unescaped (`&#32;`, `&nbsp;`) gives way to the next key.
+    let first = |keys: &[&str]| keys.iter().find_map(|k| tags.iter().filter(|(n, _)| n == k).map(|(_, v)| clean(v)).find(|v| !v.is_empty()));
     let title_tag = lower.find("<title").and_then(|i| {
         let open = i + lower[i..].find('>')? + 1;
         let close = open + lower[open..].find("</title")?;
@@ -117,6 +125,7 @@ pub(crate) fn meta(html: &str) -> Meta {
     });
     Meta {
         title: first(&["og:title", "twitter:title"]).or(title_tag).map(|t| t.chars().take(MAX_TITLE).collect()),
+        description: first(&["og:description", "twitter:description", "description"]).map(|t| t.chars().take(MAX_DESCRIPTION).collect()),
         site: first(&["og:site_name", "application-name"]).map(|t| t.chars().take(MAX_SITE).collect()),
         image: first(&["og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"]),
     }
@@ -281,8 +290,9 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) if is_picture => Some(page.body),
         Some(src) => match read(s, &src) {
             Ok(p) => Some(p.body),
-            // A background preview that is still waiting is not a failure.
-            Err(EngineError::Waiting) => None,
+            // A background preview that is still waiting is not a failure: the card changes only
+            // once its picture has been read too.
+            Err(EngineError::Waiting) => return Err(EngineError::Waiting),
             Err(_) => {
                 // Only the host: the address and the network's error text may carry a path, a query or credentials.
                 log::warn!("link card picture from {} can't be read", site_of(&src));
@@ -294,10 +304,35 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc_mut()?;
     let texts: Vec<NodeId> = doc.get(id)?.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|n| n.kind.text().is_some())).collect();
     let (title, site) = (found.title.unwrap_or_else(|| url.clone()), found.site.unwrap_or_else(|| site_of(&page.url)));
-    for (text, value) in texts.iter().zip([&title, &site]) {
-        if let Some(NodeKind::Text(td)) = doc.node_mut(*text).map(|n| &mut n.kind) {
-            let len = td.char_count();
-            td.replace_range(0, len, value);
+    let title_text = texts.first().copied();
+    let site_text = texts.last().copied().filter(|_| texts.len() > 1);
+    // The description line sits between the title and the site: added when the page has one,
+    // taken out when a refresh finds it no longer does.
+    let old = texts.iter().copied().find(|c| Some(*c) != title_text && Some(*c) != site_text && doc.node(*c).is_some_and(|n| n.name == DESCRIPTION));
+    match (&found.description, old) {
+        (Some(description), Some(line)) => set_text(doc, line, description),
+        (Some(description), None) => {
+            let line = add_text(doc, id, description, 12.0, INK, TextAlignH::Left, LINK_W - 2.0 * LINK_PAD)?;
+            let n = doc.get_mut(line)?;
+            n.name = DESCRIPTION.into();
+            if let NodeKind::Text(td) = &mut n.kind {
+                // One line, ending in an ellipsis when the page says more.
+                td.max_lines = 1;
+            }
+            if let Some((w, h)) = figcraft_text::auto_size(doc.get(line)?) {
+                let n = doc.get_mut(line)?;
+                (n.width, n.height) = (w, h);
+            }
+            let children = &doc.get(id)?.children;
+            let below_title = title_text.and_then(|t| children.iter().position(|c| *c == t)).map_or(children.len().saturating_sub(1), |i| i + 1);
+            doc.reorder(line, below_title)?;
+        }
+        (None, Some(line)) => doc.remove(line)?,
+        (None, None) => {}
+    }
+    for (text, value) in [(title_text, &title), (site_text, &site)] {
+        if let Some(text) = text {
+            set_text(doc, text, value);
         }
     }
     let image = picture.and_then(|bytes| match crate::cmd::create::add_readable_image(doc, bytes) {
@@ -307,12 +342,16 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             None
         }
     });
-    if let Some(hash) = &image {
-        let first = doc.get(id)?.children.first().copied().filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Rectangle)));
-        let fill = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
-        match first {
-            Some(old) => doc.get_mut(old)?.fills = fill,
-            None => {
+    let first = doc.get(id)?.children.first().copied().filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Rectangle)));
+    match (&image, first) {
+        // A refreshed page that no longer has a picture (or one that can't be read) loses it.
+        (None, Some(old)) => doc.remove(old)?,
+        (None, None) => {}
+        (Some(hash), first) => {
+            let fill = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
+            if let Some(old) = first {
+                doc.get_mut(old)?.fills = fill;
+            } else {
                 let pic = add(doc, id, NodeKind::Rectangle, "Picture", (0.0, 0.0), (LINK_W - 2.0 * LINK_PAD, PICTURE_H), |n| {
                     n.fills = fill;
                     n.corners.radii = [4.0; 4];
@@ -322,5 +361,13 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"id": id, "title": title, "site": site, "picture": image.is_some()}))
+    Ok(json!({"id": id, "title": title, "description": found.description, "site": site, "picture": image.is_some()}))
+}
+
+/// Text layer `id` saying `value` instead.
+fn set_text(doc: &mut figcraft_doc::Document, id: NodeId, value: &str) {
+    if let Some(NodeKind::Text(td)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        let len = td.char_count();
+        td.replace_range(0, len, value);
+    }
 }

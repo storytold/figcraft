@@ -13,16 +13,21 @@ use serde_json::json;
 
 use crate::board::web_address;
 use crate::board_tests::{board, id, node};
-use crate::live::{Event, HostOptions, LiveLink, NO_WEB, NetRequest, Presence, SessionInfo, WebPage};
+use crate::live::{Event, HostOptions, LiveLink, NO_WEB, NetReply, NetRequest, Presence, SessionInfo, WebPage};
 use crate::{EngineError, Session};
 
-/// A scripted web: the pages it serves by address, and the addresses asked for.
+/// A scripted web: the pages it serves by address, and the addresses asked for. Requests sent in
+/// the background are held in `out` until the test answers them.
 #[derive(Default)]
 struct Web {
     pages: HashMap<String, WebPage>,
     asked: Vec<String>,
     /// An address whose request goes out in the background, as a command run there would send it.
     background: Option<String>,
+    /// Every request goes out in the background.
+    hold: bool,
+    out: Vec<(u64, NetRequest)>,
+    answers: Vec<Event>,
 }
 
 struct Link(Arc<Mutex<Web>>);
@@ -38,16 +43,34 @@ impl LiveLink for Link {
     fn presence(&mut self, _: u64, _: &Presence) {}
     fn send(&mut self, _: u64, _: ClientMsg) {}
     fn poll(&mut self) -> Vec<(u64, Event)> {
-        Vec::new()
-    }
-    fn background(&mut self, _: u64, req: NetRequest) -> bool {
-        matches!(req, NetRequest::Web { url } if self.0.lock().unwrap().background.as_deref() == Some(url.as_str()))
+        std::mem::take(&mut self.0.lock().unwrap().answers).into_iter().map(|e| (0, e)).collect()
     }
     fn web(&mut self, url: &str) -> Result<WebPage, String> {
         let mut w = self.0.lock().unwrap();
         w.asked.push(url.to_string());
         w.pages.get(url).cloned().ok_or_else(|| format!("couldn't reach {url}"))
     }
+    fn background(&mut self, job: u64, req: NetRequest) -> bool {
+        let mut w = self.0.lock().unwrap();
+        let held = w.hold || matches!(&req, NetRequest::Web { url } if w.background.as_deref() == Some(url.as_str()));
+        if held {
+            w.out.push((job, req));
+        }
+        held
+    }
+}
+
+/// Answer the background requests out from the scripted pages and let the session take the
+/// answers; how many there were.
+fn answer(s: &mut Session, web: &Arc<Mutex<Web>>) -> usize {
+    let out = std::mem::take(&mut web.lock().unwrap().out);
+    for (job, req) in &out {
+        let NetRequest::Web { url } = req else { panic!("only pages are read") };
+        let reply = Link(web.clone()).web(url);
+        web.lock().unwrap().answers.push(Event::Net { job: *job, reply: Box::new(NetReply::Web(reply)) });
+    }
+    s.live_poll();
+    out.len()
 }
 
 fn page(url: &str, content_type: &str, body: &[u8]) -> (String, WebPage) {
@@ -63,7 +86,7 @@ fn png() -> Vec<u8> {
 
 /// A board online to the scripted `pages`.
 fn online(pages: impl IntoIterator<Item = (String, WebPage)>) -> (Session, Arc<Mutex<Web>>) {
-    let web = Arc::new(Mutex::new(Web { pages: pages.into_iter().collect(), asked: Vec::new(), background: None }));
+    let web = Arc::new(Mutex::new(Web { pages: pages.into_iter().collect(), ..Web::default() }));
     let mut s = board();
     s.live.install(Box::new(Link(web.clone())));
     (s, web)
@@ -174,6 +197,145 @@ fn a_page_that_cant_be_reached_leaves_the_card_and_open_link_asks_the_window() {
     assert!(s.ui_requests.iter().any(|q| q.kind == "open.url" && q.data["url"] == "https://example.com/gone"));
     let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap(), "id");
     assert!(s.execute("board.openLink", &json!({"id": sticky})).is_err());
+}
+
+#[test]
+fn a_preview_shows_the_pages_description_as_one_line_under_the_title() {
+    let long = "A description that goes on and on about the page, far longer than one line of a link card can show. ".repeat(3);
+    let html = format!(
+        r#"<head><meta name="description" content="The plain one"><meta property="og:title" content="Post">
+        <meta property="og:description" content="{long}"></head>"#
+    );
+    let (mut s, _) = online([
+        page("https://example.com/shared", "text/html", html.as_bytes()),
+        page(
+            "https://example.com/plain",
+            "text/html",
+            // A sharing description that is blank once unescaped gives way to the meta one.
+            br#"<head><title>Plain</title><meta property="og:description" content="&#32;&nbsp;"><meta name="Description" content="Only  the &amp; meta one"></head>"#,
+        ),
+    ]);
+    let c = card(&mut s, "https://example.com/shared");
+    let r = s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    let (texts, _) = shown(&s, c);
+    assert_eq!(texts.len(), 3, "title, description, site");
+    assert_eq!((texts[0].as_str(), texts[2].as_str()), ("Post", "example.com"));
+    assert!(texts[1].starts_with("A description that goes on"), "the sharing description comes before the meta one: {}", texts[1]);
+    assert_eq!(r["description"], texts[1]);
+
+    // Drawn as one clipped line: no taller than the site's line under it, though its text wraps.
+    let kids = node(&s, c).children.clone();
+    let (line, site) = (node(&s, kids[1]), node(&s, kids[2]));
+    let NodeKind::Text(td) = &line.kind else { panic!("a text") };
+    assert!(td.truncates(), "it ends in an ellipsis when the page says more");
+    assert!(line.height <= site.height + 0.5, "{} > {}", line.height, site.height);
+    assert!(line.width <= node(&s, c).width, "inside the card");
+
+    let plain = card(&mut s, "https://example.com/plain");
+    s.execute("board.linkPreview", &json!({"id": plain})).unwrap();
+    assert_eq!(shown(&s, plain).0, ["Plain", "Only the & meta one", "example.com"]);
+}
+
+#[test]
+fn a_refreshed_preview_shows_what_the_page_says_now() {
+    let url = "https://example.com/news";
+    let (mut s, web) = online([page(url, "text/html", br#"<head><title>Old</title><meta name="description" content="Before"></head>"#)]);
+    let c = card(&mut s, url);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c).0, ["Old", "Before", "example.com"]);
+
+    // The page changes: a refresh updates the same card in place, one description line still.
+    web.lock().unwrap().pages.extend([page(url, "text/html", br#"<head><title>New</title><meta property="og:description" content="After"></head>"#)]);
+    let layers = node(&s, c).children.len();
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c).0, ["New", "After", "example.com"]);
+    assert_eq!(node(&s, c).children.len(), layers);
+
+    // A page that no longer describes itself loses the line; undo brings it back.
+    web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Bare</title></head>")]);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c).0, ["Bare", "example.com"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, c).0, ["New", "After", "example.com"]);
+    assert_eq!(web.lock().unwrap().asked.len(), 3, "each refresh reads the page again");
+}
+
+#[test]
+fn a_refreshed_page_without_a_picture_loses_the_cards_picture() {
+    let url = "https://example.com/gallery";
+    let (mut s, web) = online([
+        page(url, "text/html", br#"<head><title>Gallery</title><meta property="og:image" content="/cover.png"></head>"#),
+        page("https://example.com/cover.png", "image/png", &png()),
+    ]);
+    let c = card(&mut s, url);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert!(shown(&s, c).1);
+
+    web.lock().unwrap().pages.extend([page(url, "text/html", b"<head><title>Gallery, emptied</title></head>")]);
+    let r = s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(r["picture"], false);
+    assert_eq!(shown(&s, c), (vec!["Gallery, emptied".into(), "example.com".into()], false));
+    assert!(!node(&s, c).children.iter().any(|k| matches!(node(&s, *k).kind, NodeKind::Rectangle)), "no picture layer is left");
+}
+
+#[test]
+fn a_background_refresh_changes_the_card_once_its_picture_is_read() {
+    let url = "https://example.com/story";
+    let story =
+        |title: &str| page(url, "text/html", format!(r#"<head><title>{title}</title><meta property="og:image" content="/p.png"></head>"#).as_bytes());
+    let (mut s, web) = online([story("First"), page("https://example.com/p.png", "image/png", &png())]);
+    let c = card(&mut s, url);
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+    assert_eq!(shown(&s, c), (vec!["First".into(), "example.com".into()], true));
+
+    // Refreshed the way the bar does: the page, then its picture, each read in the background.
+    web.lock().unwrap().pages.extend([story("Second")]);
+    web.lock().unwrap().hold = true;
+    let (before, undo) = (node(&s, c), s.ds().unwrap().history.undo.len());
+    assert_eq!(s.start_background("board.linkPreview", json!({"id": c})).unwrap(), None);
+    assert_eq!(answer(&mut s, &web), 1, "the page");
+    assert_eq!(node(&s, c), before, "nothing changes while the picture downloads");
+    assert_eq!(s.ds().unwrap().history.undo.len(), undo);
+    assert_eq!(answer(&mut s, &web), 1, "the picture");
+    assert!(matches!(s.take_background_done(), Some((_, Ok(_)))));
+    assert_eq!(shown(&s, c), (vec!["Second".into(), "example.com".into()], true));
+    assert_eq!(s.ds().unwrap().history.undo.len(), undo + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, c), before);
+}
+
+#[test]
+fn refreshing_two_cards_at_once_updates_both() {
+    let (a, b) = ("https://example.com/a", "https://example.com/b");
+    let (mut s, web) = online([page(a, "text/html", b"<title>A old</title>"), page(b, "text/html", b"<title>B old</title>")]);
+    let (ca, cb) = (card(&mut s, a), card(&mut s, b));
+    web.lock().unwrap().pages.extend([page(a, "text/html", b"<title>A new</title>"), page(b, "text/html", b"<title>B new</title>")]);
+    web.lock().unwrap().hold = true;
+
+    // Both refreshes go out before either page answers; neither drops the other.
+    for c in [ca, cb] {
+        assert_eq!(s.start_background_each("board.linkPreview", json!({"id": c})).unwrap(), None);
+    }
+    assert!(s.waiting_for("board.linkPreview"));
+    assert_eq!(answer(&mut s, &web), 2, "one page read for each card");
+    let mut done = 0;
+    while let Some((cmd, r)) = s.take_background_done() {
+        assert_eq!(cmd, "board.linkPreview");
+        r.unwrap();
+        done += 1;
+    }
+    assert_eq!(done, 2);
+    assert_eq!(shown(&s, ca).0, ["A new", "example.com"]);
+    assert_eq!(shown(&s, cb).0, ["B new", "example.com"]);
+    assert!(!s.waiting_for("board.linkPreview"));
+
+    // The same card refreshed again while waiting replaces its own read, not the other card's.
+    s.start_background_each("board.linkPreview", json!({"id": ca})).unwrap();
+    s.start_background_each("board.linkPreview", json!({"id": cb})).unwrap();
+    s.start_background_each("board.linkPreview", json!({"id": ca})).unwrap();
+    assert_eq!(answer(&mut s, &web), 3, "three reads went out");
+    let finished = std::iter::from_fn(|| s.take_background_done()).count();
+    assert_eq!(finished, 2, "the first read of card A is dropped, card B's is kept");
 }
 
 /// Keeps what is logged, so a test can check what the engine lets out.

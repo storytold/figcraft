@@ -310,7 +310,8 @@ fn paste_on_board(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bo
             (params["x"], params["y"]) = (json!(cx), json!(cy));
         }
         if let Some(card) = app.run("board.link", params) {
-            let started = app.session.start_background("board.linkPreview", json!({"id": card["id"]}));
+            // Alongside any other card's preview still being read.
+            let started = app.session.start_background_each("board.linkPreview", json!({"id": card["id"]}));
             if let Err(e) = started {
                 app.failed("board.linkPreview", &e);
             }
