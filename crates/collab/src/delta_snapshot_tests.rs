@@ -432,6 +432,36 @@ fn server_falls_back_to_legacy_snapshot_when_delta_exceeds_decode_budget() {
     assert!(matches!(welcome, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(_), .. }));
 }
 
+/// A brush carrying a shape whose outline is `len` bytes of path data.
+fn big_brush(len: usize) -> figcraft_doc::Brush {
+    let shape = figcraft_doc::BrushShape { name: "Big".into(), scatter: false, path: "L".repeat(len) };
+    figcraft_doc::Brush { custom: Some(Box::new(shape)), ..figcraft_doc::Brush::new("Big") }
+}
+
+/// Mirrors of a layer whose brush carries a large shape count that shape each, as the decoder
+/// builds it: past the budget, while the same mirrors without it fit.
+#[test]
+fn brush_shapes_count_against_the_budget_once_per_mirror() {
+    let replica = |brush: Option<figcraft_doc::Brush>| {
+        let mut doc = Document::new("Brushes");
+        let page = doc.first_page().unwrap();
+        let src = doc.create(page, NodeKind::Rectangle, "Src", 0.0, 0.0, 100.0, 50.0).unwrap();
+        doc.node_mut(src).unwrap().stroke.brush = brush;
+        let snap = doc.node(src).unwrap().clone();
+        for _ in 0..200 {
+            let mut m = snap.clone();
+            m.id = doc.alloc_id();
+            m.parent = None;
+            m.source = Some(src);
+            doc.insert(m, page, None).unwrap();
+        }
+        doc.take_dirty();
+        Replica::new(doc)
+    };
+    assert!(encode_delta_snapshot_with_budget(&replica(None), 16 << 20).is_ok());
+    assert!(encode_delta_snapshot_with_budget(&replica(Some(big_brush(256 << 10))), 16 << 20).is_err());
+}
+
 #[test]
 fn a_mirror_of_a_mirror_decodes_within_the_budget_it_was_encoded_for() {
     use figcraft_doc::proto::Interaction;
@@ -461,6 +491,7 @@ fn a_mirror_of_a_mirror_decodes_within_the_budget_it_was_encoded_for() {
     ];
     first.dev_resources = vec![DevResource::default(); 8];
     first.measurements = vec![Measurement { to: None, side: None }; 8];
+    first.stroke.brush = Some(big_brush(64 << 10));
     let first_id = first.id;
     let snap = first.clone();
     doc.insert(first, page, None).unwrap();

@@ -312,6 +312,14 @@ fn a_closed_outline_becomes_a_brush_shape() {
         let reach = k.max_weight() / 2.0;
         assert!(bb.y0 >= -reach && bb.y1 <= reach && bb.x0 >= -reach && bb.x1 <= 200.0 + reach, "{bb:?}");
     }
+    // A side left implied by the close bends with the path too: along a U, the band hugs it rather
+    // than cutting across the U's mouth and filling it.
+    let band = BezPath::from_svg("M100 10 L100 0 L0 0 L0 10 Z").unwrap();
+    let b = Brush { custom: Some(Box::new(BrushShape { name: "Band".into(), scatter: false, path: band.to_svg() })), ..brush("Band") };
+    let u = BezPath::from_svg("M0 0 L0 100 L100 100 L100 0").unwrap();
+    let out = outline(&u, 10.0, &props(10.0, &b), &b).unwrap();
+    assert_ne!(out.winding(Point::new(50.0, 100.0)), 0, "on the path");
+    assert_eq!(out.winding(Point::new(50.0, 50.0)), 0, "inside the U, away from the path");
     let junk = Brush { custom: Some(Box::new(BrushShape { name: "x".into(), scatter: false, path: "M0 0 L1".into() })), ..brush("taper") };
     assert!(outline(&line(10.0), 1.0, &props(1.0, &junk), &junk).is_none(), "a carried shape wins over the preset name");
 }

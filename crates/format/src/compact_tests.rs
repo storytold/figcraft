@@ -92,6 +92,31 @@ fn build_component_instances_doc(instances: usize, layers_per_component: usize, 
     doc
 }
 
+/// A layer whose brush carries a large shape, mirrored by every instance, is charged that shape
+/// once per mirror while loading: past a budget the same file without it loads within.
+#[test]
+fn mirrored_brush_shapes_count_against_the_load_budget() {
+    let text = |brush: bool| {
+        let mut doc = build_component_instances_doc(50, 4, 4);
+        if brush {
+            let shape = figcraft_doc::BrushShape { name: "Big".into(), scatter: false, path: "L".repeat(100 << 10) };
+            let b = figcraft_doc::Brush { custom: Some(Box::new(shape)), ..figcraft_doc::Brush::new("Big") };
+            let ids: Vec<_> = doc.nodes().filter(|n| n.name == "L2").map(|n| n.id).collect();
+            for id in ids {
+                doc.get_mut(id).unwrap().stroke.brush = Some(b.clone());
+            }
+        }
+        let mut bytes = Vec::new();
+        write_json(&doc, &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let (plain, brushed) = (text(false), text(true));
+    assert!(brushed.len() < plain.len() + (200 << 10), "the mirrors don't repeat the shape");
+    let budget = 2 << 20;
+    assert!(compact::parse_compact_document_with_budget(&plain, budget).is_ok());
+    assert!(matches!(compact::parse_compact_document_with_budget(&brushed, budget), Err(FormatError::Corrupt(_))));
+}
+
 #[test]
 fn mirrored_layers_are_elided_and_roundtrip_deterministically() {
     let doc = build_component_instances_doc(128, 20, 32);

@@ -417,6 +417,9 @@ pub(super) fn save_brush(s: &mut Session, p: &Value) -> Result<Value> {
     let scatter = boolean(p, "scatter").unwrap_or(false);
     let doc = s.doc_mut()?;
     let n = doc.get(id)?;
+    if !crate::cmd::props::can_be_brush(n) {
+        return Err(bad(cmd, "a brush is made of a rectangle, ellipse, polygon, star or a vector with filled areas"));
+    }
     let name = string(p, "name").unwrap_or_else(|| n.name.clone()).trim().to_string();
     if name.is_empty() || name.chars().count() > MAX_BRUSH_NAME {
         return Err(bad(cmd, format!("name: 1–{MAX_BRUSH_NAME} characters")));
@@ -425,13 +428,9 @@ pub(super) fn save_brush(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{name}` is a built-in brush")));
     }
     let kind = if scatter { BrushKind::Scatter } else { BrushKind::Stretch };
-    let path = figcraft_doc::geometry::is_closed(n)
-        .then(|| figcraft_doc::geometry::shape_path(n))
-        .flatten()
-        .and_then(|path| normalized(&path, kind))
-        .ok_or_else(|| {
-            bad(cmd, format!("a brush needs one closed shape with area and at most {} path points", figcraft_pathops::brush::MAX_CUSTOM_ELEMENTS))
-        })?;
+    let path = crate::cmd::props::brush_outline(n).and_then(|path| normalized(&path, kind)).ok_or_else(|| {
+        bad(cmd, format!("a brush needs one closed shape with area and at most {} path points", figcraft_pathops::brush::MAX_CUSTOM_ELEMENTS))
+    })?;
     let shape = figcraft_doc::BrushShape { name: name.clone(), scatter, path: path.to_svg() };
     // Drawn as a stroke would draw it, so a saved brush always draws.
     if figcraft_pathops::brush::unit(&figcraft_doc::Brush { custom: Some(Box::new(shape.clone())), ..Default::default() }).is_none() {

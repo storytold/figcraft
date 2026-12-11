@@ -96,6 +96,7 @@ pub(super) fn est_node_bytes(n: &Node) -> usize {
         .saturating_add(n.dev_note.len())
         .saturating_add(n.fills.len().saturating_mul(size_of::<Paint>()))
         .saturating_add(n.strokes.len().saturating_mul(size_of::<Paint>()))
+        .saturating_add(n.stroke.brush.as_ref().map_or(0, figcraft_doc::Brush::heap_bytes))
         .saturating_add(n.effects.len().saturating_mul(size_of::<Effect>()))
         .saturating_add(n.grids.len().saturating_mul(size_of::<LayoutGrid>()))
         .saturating_add(n.guides.len().saturating_mul(size_of::<Guide>()))
@@ -125,6 +126,7 @@ pub(super) fn est_deltas_extra_bytes(deltas: &[FieldDelta], vector_sizes: &[usiz
             FieldDelta::Kind(k) => est_kind_bytes(k),
             FieldDelta::VectorRef(idx) => usize::try_from(*idx).ok().and_then(|i| vector_sizes.get(i).copied()).unwrap_or(0),
             FieldDelta::Fills(v) | FieldDelta::Strokes(v) => v.len().saturating_mul(size_of::<Paint>()),
+            FieldDelta::Stroke(s) => s.brush.as_ref().map_or(0, figcraft_doc::Brush::heap_bytes),
             FieldDelta::Effects(v) => v.len().saturating_mul(size_of::<Effect>()),
             FieldDelta::Grids(v) => v.len().saturating_mul(size_of::<LayoutGrid>()),
             FieldDelta::Guides(v) => v.len().saturating_mul(size_of::<Guide>()),
@@ -174,7 +176,7 @@ pub(super) fn est_meta_bytes(meta: &WireMeta) -> usize {
         .saturating_add(plugin_data)
         .saturating_add(meta.vote_history.len().saturating_mul(128))
         .saturating_add(meta.image_presets.len().saturating_mul(64))
-        .saturating_add(meta.brushes.iter().fold(0usize, |a, b| a.saturating_add(b.name.len()).saturating_add(b.path.len()).saturating_add(64)))
+        .saturating_add(meta.brushes.iter().fold(0usize, |a, b| a.saturating_add(b.heap_bytes())))
         .saturating_add(meta.document_colors.len().saturating_mul(32))
 }
 

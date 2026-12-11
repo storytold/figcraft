@@ -623,6 +623,8 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     !sel.is_empty() && sel.iter().all(|id| doc.node(*id).and_then(figcraft_engine::cmd::image::top_image_fill).is_some())
                 });
                 let crop = images && sel.len() == 1;
+                // One closed shape can be saved as a brush, whether or not it has a stroke yet.
+                let brush = matches!(sel.as_slice(), [id] if app.session.doc().ok().and_then(|doc| doc.node(*id)).is_some_and(figcraft_engine::cmd::props::can_be_brush));
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
                 let mut entries: Vec<(&str, &str)> = if has_sel {
                     vec![
@@ -686,6 +688,10 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                 {
                     entries.insert(at + 1, (label, "component.combineVariants"));
                 }
+                if brush && let Some(at) = entries.iter().position(|e| e.1 == "vector.outlineStroke") {
+                    entries.insert(at + 1, (tr("Save as scatter brush"), SCATTER_BRUSH));
+                    entries.insert(at + 1, (tr("Save as stretch brush"), "stroke.saveBrush"));
+                }
                 if images && let Some(at) = entries.iter().position(|e| e.1 == "object.mask") {
                     if crop && available("image.editInPhotoCraft") {
                         entries.insert(at + 1, (tr("Edit in PhotoCraft"), "image.editInPhotoCraft"));
@@ -743,10 +749,12 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         continue;
                     }
                     let sc = crate::shortcuts::shortcut(id).unwrap_or("");
-                    if item(ui, label, sc, available(id), false, &t) {
+                    if item(ui, label, sc, available(id) || *id == SCATTER_BRUSH, false, &t) {
                         if *id == "edit.paste" {
                             let p = app.to_page(pos);
                             paste(app, None, Some((p.x, p.y)));
+                        } else if *id == SCATTER_BRUSH {
+                            app.run("stroke.saveBrush", json!({"scatter": true}));
                         } else {
                             invoke(app, id);
                         }
@@ -774,6 +782,9 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
 
 /// The context menu's Copy as submenu: its key in the tree, and the marker row in the entries.
 const COPY_AS: &str = "Copy as";
+
+/// The context menu's Save as scatter brush row: `stroke.saveBrush` with `scatter`.
+const SCATTER_BRUSH: &str = "stroke.saveBrush scatter";
 
 #[cfg(test)]
 mod plugin_gate_tests {

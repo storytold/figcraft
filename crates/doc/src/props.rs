@@ -145,7 +145,19 @@ pub struct BrushShape {
     pub path: String,
 }
 
+impl BrushShape {
+    /// About what it takes in memory: for the budgets that bound what a file may expand to.
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.name.len()).saturating_add(self.path.len())
+    }
+}
+
 impl Brush {
+    /// About what it takes in memory beyond its own size (its name and a carried shape).
+    pub fn heap_bytes(&self) -> usize {
+        self.preset.len().saturating_add(self.custom.as_ref().map_or(0, |c| c.heap_bytes()))
+    }
+
     /// A brush of `preset` with default settings.
     pub fn new(preset: impl Into<String>) -> Self {
         Self { preset: preset.into(), ..Self::default() }

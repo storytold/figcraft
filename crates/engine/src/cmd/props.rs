@@ -233,6 +233,35 @@ pub(crate) const STROKE_CAP_HELP: &str = "none|round|square|lineArrow|triangleAr
 
 pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered) or the name of a brush saved in the file (stroke.saveBrush), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?}, or null (a plain stroke)";
 
+/// Whether a brush can be made of `n` (`stroke.saveBrush`): a closed shape (rectangle, ellipse,
+/// polygon, star) or a vector with filled areas. Text, containers and lines can't.
+pub fn can_be_brush(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } => true,
+        NodeKind::Vector { network } => !network.regions.is_empty(),
+        _ => false,
+    }
+}
+
+/// The outline a brush made of `n` draws, filled by the non-zero rule: the shape's own, or the
+/// silhouette of a vector's filled areas, each by its own fill rule (a hole an even-odd area
+/// leaves stays a hole). `None` for a layer [`can_be_brush`] refuses.
+pub fn brush_outline(n: &Node) -> Option<figcraft_geom::BezPath> {
+    if !can_be_brush(n) {
+        return None;
+    }
+    let NodeKind::Vector { network } = &n.kind else { return figcraft_doc::geometry::shape_path(n) };
+    let net = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
+    let mut areas = figcraft_geom::BezPath::new();
+    for (i, region) in net.regions.iter().enumerate() {
+        let Some(path) = net.region_path(i) else { continue };
+        let even_odd = region.winding == figcraft_doc::WindingRule::EvenOdd;
+        let path = figcraft_pathops::simplify_with_rule(&path, even_odd).ok()?;
+        areas.extend(path.elements().iter().copied());
+    }
+    figcraft_pathops::simplify(&areas).ok()
+}
+
 /// A brush from a preset id or the name of one of the `saved` brushes,
 /// `{preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}` (or a brush carrying its
 /// shape, as a stroke serializes it) or null. `Some(None)` = no brush; `None` = not a brush (an

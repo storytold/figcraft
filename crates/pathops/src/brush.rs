@@ -555,25 +555,33 @@ fn end_cap(
 /// width.
 fn stretch(out: &mut BezPath, unit: &BezPath, line: &Polyline, steps: usize, scale: &dyn Fn(f64) -> f64) {
     let map = |q: Point| line.at(q.x).map(|(p, n)| p + n * (q.y * scale(q.x)));
-    let mut last = Point::ZERO;
+    let (mut last, mut start) = (Point::ZERO, Point::ZERO);
+    // Short steps along x so the shape bends with the path.
+    let line_to = |out: &mut BezPath, last: Point, q: Point| {
+        let n = (((q.x - last.x).abs() * steps as f64).ceil() as usize).clamp(1, steps);
+        for k in 1..=n {
+            if let Some(m) = map(last.lerp(q, k as f64 / n as f64)) {
+                out.line_to(m);
+            }
+        }
+    };
     kurbo::flatten(unit.iter(), 0.002, |el| match el {
         PathEl::MoveTo(q) => {
-            last = q;
+            (last, start) = (q, q);
             if let Some(m) = map(q) {
                 out.move_to(m);
             }
         }
         PathEl::LineTo(q) => {
-            // Short steps along x so the shape bends with the path.
-            let n = (((q.x - last.x).abs() * steps as f64).ceil() as usize).clamp(1, steps);
-            for k in 1..=n {
-                if let Some(m) = map(last.lerp(q, k as f64 / n as f64)) {
-                    out.line_to(m);
-                }
-            }
+            line_to(out, last, q);
             last = q;
         }
-        PathEl::ClosePath => out.close_path(),
+        PathEl::ClosePath => {
+            // The closing edge bends with the path too (a polygon's last side is often only implied).
+            line_to(out, last, start);
+            last = start;
+            out.close_path();
+        }
         _ => {}
     });
 }

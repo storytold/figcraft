@@ -343,6 +343,39 @@ fn a_brush_from_a_star_draws_everywhere_and_survives_a_reopen() {
     assert_eq!(check(&back), before);
 }
 
+/// A vector's filled areas make the brush by their own fill rules: an even-odd square with a square
+/// inside keeps its hole. Text and lines make no brush.
+#[test]
+fn a_brush_keeps_the_holes_of_a_vectors_filled_areas() {
+    let mut s = Session::new();
+    let v = id(s
+        .execute("vector.create", &json!({"path": "M0 0 L100 0 L100 100 L0 100 Z M30 30 L70 30 L70 70 L30 70 Z", "x": 0, "y": 0, "name": "Ring"}))
+        .unwrap());
+    let shape = |s: &mut Session, even_odd: bool| {
+        let rule = if even_odd { figcraft_doc::WindingRule::EvenOdd } else { figcraft_doc::WindingRule::NonZero };
+        if let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().get_mut(v).unwrap().kind {
+            for r in &mut network.regions {
+                r.winding = rule;
+            }
+        }
+        s.execute("stroke.saveBrush", &json!({"ids": [v]})).unwrap();
+        let saved = s.doc().unwrap().brushes.iter().find(|b| b.name == "Ring").cloned().unwrap();
+        let brush = figcraft_doc::Brush { custom: Some(Box::new(saved)), ..figcraft_doc::Brush::new("Ring") };
+        figcraft_pathops::brush::unit(&brush).unwrap().1
+    };
+    // Brush units: the square spans x 0..1 and y -0.5..0.5, the inner one x 0.3..0.7 and y -0.2..0.2.
+    let (ring, solid) = (shape(&mut s, true), shape(&mut s, false));
+    assert_ne!(ring.winding(Point::new(0.1, 0.0)), 0);
+    assert_eq!(ring.winding(Point::new(0.5, 0.0)), 0, "the even-odd hole stays a hole");
+    assert_ne!(solid.winding(Point::new(0.5, 0.0)), 0, "non-zero fills it");
+
+    let text = id(s.execute("text.create", &json!({"x": 0, "y": 200, "text": "Brush"})).unwrap());
+    let line = id(s.execute("vector.create", &json!({"path": "M0 0 L100 0", "x": 0, "y": 300})).unwrap());
+    for layer in [text, line] {
+        assert!(s.execute("stroke.saveBrush", &json!({"ids": [layer], "name": "Nope"})).is_err());
+    }
+}
+
 /// A point's own cap and join on a stretch brush show on the canvas, in SVG and PDF (whose paths
 /// keep the layer's own coordinates), and after Outline stroke; without them none of it is drawn.
 #[test]

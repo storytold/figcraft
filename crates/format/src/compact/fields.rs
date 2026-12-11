@@ -335,6 +335,7 @@ pub(super) fn est_node_bytes(node: &Node) -> usize {
         .saturating_add(node.children.len().saturating_mul(8))
         .saturating_add(est_paint_slice_bytes(&node.fills))
         .saturating_add(est_paint_slice_bytes(&node.strokes))
+        .saturating_add(node.stroke.brush.as_ref().map_or(0, figcraft_doc::Brush::heap_bytes))
         .saturating_add(node.effects.len().saturating_mul(std::mem::size_of::<Effect>()))
         .saturating_add(node.overrides.iter().map(|s| s.len().saturating_add(32)).sum::<usize>())
         .saturating_add(bound_bytes)

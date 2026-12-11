@@ -101,9 +101,9 @@ pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col:
 }
 
 /// Stroke settings ▸ Brush: a plain stroke, a stretch brush or a scatter brush, each with its look
-/// (the built-in ones, then those `saved` in the file), saving the selected layer as a brush, and a
-/// scatter brush's spacing and jitter.
-fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option<Brush>>, saved: &[BrushShape]) {
+/// (the built-in ones, then those `saved` in the file), saving the selected layer (`savable`, when
+/// a brush can be made of it) as a brush, and a scatter brush's spacing and jitter.
+fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option<Brush>>, saved: &[BrushShape], savable: Option<NodeId>) {
     use figcraft_pathops::brush::{BrushKind, PRESETS, preset, unit};
     let t = Tokens::get(ui.ctx());
     let label = match &brush {
@@ -153,7 +153,7 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
                 }
             }
             // The selected layer's outline as a new brush, named after the layer.
-            if let [id] = ids {
+            if let Some(id) = savable {
                 ui.separator();
                 for (text, scatter) in [(tr("Save as stretch brush"), false), (tr("Save as scatter brush"), true)] {
                     if menu_item(ui, text, "") {
@@ -505,7 +505,11 @@ fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], 
     // Each row compares only its own setting, so layers that differ elsewhere don't read "Mixed".
     let profile = common(doc, sel, |n| n.stroke.profile().cloned());
     if *brush {
-        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()), &doc.brushes);
+        let savable = match sel {
+            [id] => doc.node(*id).filter(|n| figcraft_engine::cmd::props::can_be_brush(n)).map(|_| *id),
+            _ => None,
+        };
+        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()), &doc.brushes, savable);
         width_profile_row(app, ui, &ids, profile);
         return;
     }
