@@ -65,7 +65,7 @@ fn written(doc: &Document) -> (Written, Written, Vec<String>) {
 fn component_and_instance() -> (Document, NodeId) {
     let mut doc = Document::new("t");
     let p = doc.first_page().unwrap();
-    let kind = NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    let kind = NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() };
     let main = doc.create(p, kind, "Card", 0.0, 0.0, 200.0, 100.0).unwrap();
     let inner = doc.create(main, NodeKind::Frame, "Inner", 20.0, 30.0, 100.0, 50.0).unwrap();
     doc.node_mut(main).unwrap().guides = vec![vertical(24.0)];

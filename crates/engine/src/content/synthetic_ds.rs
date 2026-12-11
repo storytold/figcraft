@@ -118,7 +118,7 @@ fn var_id(name: &str) -> String {
 }
 
 fn component() -> NodeKind {
-    NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() }
+    NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() }
 }
 
 fn text(chars: &str) -> NodeKind {
@@ -261,7 +261,13 @@ fn component_set(
     mut make: impl FnMut(&mut Document, NodeId, &BTreeMap<&str, &str>) -> DocResult<()>,
 ) -> DocResult<(NodeId, usize)> {
     let set = doc.alloc_id();
-    let mut n = Node::new(set, NodeKind::ComponentSet { description: format!("Synthetic {name} component set") }, name, 100.0, 100.0);
+    let mut n = Node::new(
+        set,
+        NodeKind::ComponentSet { description: format!("Synthetic {name} component set"), docs_url: String::new() },
+        name,
+        100.0,
+        100.0,
+    );
     n.transform = figcraft_geom::Affine::translate((x, y));
     n.fills.clear();
     doc.insert(n, page, None)?;

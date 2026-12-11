@@ -18,7 +18,7 @@ fn large(screens: usize) -> Document {
     let button = d
         .create(
             page,
-            NodeKind::Component { description: "A button".into(), props: Default::default(), prop_order: Vec::new() },
+            NodeKind::Component { description: "A button".into(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
             "Button",
             0.0,
             -80.0,

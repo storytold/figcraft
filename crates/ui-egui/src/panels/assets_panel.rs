@@ -77,6 +77,9 @@ struct Tile {
     set: bool,
     /// Kept out of the library this file publishes (its name starts with `.` or `_`).
     hidden: bool,
+    /// Its description and documentation link (empty when none).
+    description: String,
+    docs_url: String,
 }
 
 impl Tile {
@@ -84,7 +87,8 @@ impl Tile {
     fn new(doc: &Document, id: NodeId, name: &str, set: bool) -> (String, Self) {
         let (folders, label) = library::asset_folder(doc, id);
         let label = if label.is_empty() { name.to_string() } else { label };
-        (folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name) })
+        let (description, docs_url) = figcraft_engine::components::component_docs(doc, id);
+        (folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url })
     }
 }
 
@@ -536,17 +540,29 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
             let name_colour = if own_hidden { t.text_secondary } else { t.text };
             let name_at = pos2(if rtl { r.max.x } else { x }, label.center().y);
             crate::bidi::paint_name_from(ui.painter(), name_at, rtl, &item.label, regular(11.0), name_colour, tile);
-            if *src == Source::Local {
+            let local = *src == Source::Local;
+            if local || !item.docs_url.is_empty() {
                 crate::right::context_popup(&resp).show(|ui| {
-                    if crate::right::menu_check(ui, item.hidden, tr("Hide when publishing"), "") {
+                    if local && crate::right::menu_check(ui, item.hidden, tr("Hide when publishing"), "") {
                         *act = Some(Act::Hide(item.id, !item.hidden));
+                        ui.close();
+                    }
+                    // Lined up with Hide when publishing when that shows.
+                    let view = |ui: &mut Ui| {
+                        let label = tr("View documentation");
+                        if local { crate::right::menu_item_beside_checks(ui, label, "") } else { crate::right::menu_item(ui, label, "") }
+                    };
+                    if !item.docs_url.is_empty() && view(ui) {
+                        crate::component_panel::open_docs(ui.ctx(), &item.docs_url);
                         ui.close();
                     }
                 });
             }
+            // The name heads the tooltip, with the description under it.
+            let heading = if item.description.is_empty() { item.name.clone() } else { format!("{}\n{}", item.name, item.description) };
             let resp = resp.on_hover_text(trf(
                 "{name}\nDrag onto the canvas, or click to place in the middle of the view.\nHold Alt (Option) while dropping onto an instance to swap it.",
-                &[("name", &item.name)],
+                &[("name", &heading)],
             ));
             if resp.drag_started() {
                 *act = Some(Act::Drag(AssetDrag { src: src.clone(), component: item.id, set: item.set }));

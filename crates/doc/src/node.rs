@@ -133,10 +133,16 @@ pub enum NodeKind {
         /// The order `props` show in, as they were made: see [`ordered_props`].
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         prop_order: Vec<String>,
+        /// A link to its documentation (an http or https URL; empty: none).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        docs_url: String,
     },
     ComponentSet {
         #[serde(default)]
         description: String,
+        /// A link to its documentation (an http or https URL; empty: none).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        docs_url: String,
     },
     Instance {
         component: NodeId,

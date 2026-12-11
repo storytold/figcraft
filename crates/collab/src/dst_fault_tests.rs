@@ -33,7 +33,7 @@ fn fixture() -> Document {
     let comp = d
         .create(
             parts,
-            NodeKind::Component { description: "Button".into(), props: BTreeMap::new(), prop_order: Vec::new() },
+            NodeKind::Component { description: "Button".into(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
             "Button",
             0.0,
             0.0,

@@ -410,7 +410,11 @@ impl Gen {
     /// A component with a boolean and a text property, a component set, and instances of both
     /// (with property values and overrides), and one nested two levels deep.
     fn components(&mut self, page: NodeId) {
-        let comp = self.node(page, NodeKind::Component { description: "A button".into(), props: BTreeMap::new(), prop_order: Vec::new() }, "Button");
+        let comp = self.node(
+            page,
+            NodeKind::Component { description: "A button".into(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
+            "Button",
+        );
         let icon = self.node(comp, NodeKind::Rectangle, "Icon");
         let label = self.node(comp, NodeKind::Text(TextData::new("Label").into()), "Label");
         {
@@ -449,7 +453,11 @@ impl Gen {
         }
         // A card holding an instance of the button, and an instance of the card overriding a layer of
         // the nested button.
-        let card = self.node(page, NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() }, "Card");
+        let card = self.node(
+            page,
+            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
+            "Card",
+        );
         // A grid whose second cell holds the nested button.
         self.doc.node_mut(card).unwrap().layout = Some(AutoLayout { mode: LayoutMode::Grid, grid_columns: 2, grid_rows: 1, ..AutoLayout::default() });
         let nested = self.instance(comp, card, BTreeMap::new());
@@ -462,10 +470,14 @@ impl Gen {
             n.overrides.insert("opacity".into());
         }
         // A component set with two variants and an instance of the second.
-        let set = self.node(page, NodeKind::ComponentSet { description: "States".into() }, "Toggle");
+        let set = self.node(page, NodeKind::ComponentSet { description: "States".into(), docs_url: String::new() }, "Toggle");
         let mut variants = Vec::new();
         for name in ["State=Off", "State=On"] {
-            let v = self.node(set, NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() }, name);
+            let v = self.node(
+                set,
+                NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
+                name,
+            );
             self.node(v, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Knob");
             variants.push(v);
         }
@@ -1256,7 +1268,7 @@ fn instance_grid_tracks_clear_the_mains_sizes() {
     let main = doc
         .create(
             page,
-            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
+            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
             "Main",
             0.0,
             0.0,
@@ -1493,7 +1505,7 @@ fn set_with_properties() -> (Document, NodeId) {
     let glyph = doc
         .create(
             page,
-            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
+            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
             "Glyph",
             400.0,
             0.0,
@@ -1502,7 +1514,8 @@ fn set_with_properties() -> (Document, NodeId) {
         )
         .unwrap();
     doc.create(glyph, NodeKind::Rectangle, "Shape", 0.0, 0.0, 16.0, 16.0).unwrap();
-    let set = doc.create(page, NodeKind::ComponentSet { description: String::new() }, "Button", 0.0, 0.0, 300.0, 120.0).unwrap();
+    let set =
+        doc.create(page, NodeKind::ComponentSet { description: String::new(), docs_url: String::new() }, "Button", 0.0, 0.0, 300.0, 120.0).unwrap();
     let mut variants = Vec::new();
     for (i, name) in ["Size=Small", "Size=Large"].into_iter().enumerate() {
         let props = BTreeMap::from([
@@ -1510,7 +1523,15 @@ fn set_with_properties() -> (Document, NodeId) {
             ("Show icon".to_string(), PropDef::Boolean { default: true }),
         ]);
         let v = doc
-            .create(set, NodeKind::Component { description: String::new(), props, prop_order: Vec::new() }, name, 0.0, 60.0 * i as f64, 120.0, 40.0)
+            .create(
+                set,
+                NodeKind::Component { description: String::new(), props, prop_order: Vec::new(), docs_url: String::new() },
+                name,
+                0.0,
+                60.0 * i as f64,
+                120.0,
+                40.0,
+            )
             .unwrap();
         let label = doc.create(v, NodeKind::Text(TextData::new("Button").into()), "Label", 0.0, 0.0, 60.0, 20.0).unwrap();
         doc.node_mut(label).unwrap().prop_refs.insert("characters".into(), "Label".into());
@@ -1687,7 +1708,7 @@ fn an_instance_without_its_mains_maximum_size_overrides_it_with_infinity() {
     let main = doc
         .create(
             page,
-            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
+            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
             "Box",
             0.0,
             0.0,

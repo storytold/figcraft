@@ -111,7 +111,7 @@ fn bench_cow_sharing() {
     let comp = doc
         .create(
             page,
-            NodeKind::Component { description: "Card".into(), props: Default::default(), prop_order: Vec::new() },
+            NodeKind::Component { description: "Card".into(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
             "Card",
             0.0,
             0.0,

@@ -469,7 +469,7 @@ fn components_file() -> Value {
 fn components_sets_instances_and_properties() {
     let (doc, warnings) = imp(&components_file());
     let set = named(&doc, "Button");
-    assert!(matches!(&set.kind, NodeKind::ComponentSet { description } if description == "Buttons"));
+    assert!(matches!(&set.kind, NodeKind::ComponentSet { description, .. } if description == "Buttons"));
     assert_eq!(set.stroke.dashes, vec![10.0, 5.0]);
     let def = named(&doc, "State=Default");
     let icon = named(&doc, "Icon");

@@ -81,9 +81,11 @@ fn est_kind_bytes(kind: &NodeKind) -> usize {
     match kind {
         NodeKind::Vector { network } => est_vector_bytes(network),
         NodeKind::Text(t) => t.characters.len().saturating_add(t.runs.len().saturating_mul(64)),
-        NodeKind::Component { description, props, prop_order } => {
-            description.len().saturating_add(props.len().saturating_mul(96)).saturating_add(prop_order.len().saturating_mul(32))
-        }
+        NodeKind::Component { description, props, prop_order, docs_url } => description
+            .len()
+            .saturating_add(docs_url.len())
+            .saturating_add(props.len().saturating_mul(96))
+            .saturating_add(prop_order.len().saturating_mul(32)),
         NodeKind::Instance { props, .. } => props.len().saturating_mul(96),
         _ => 0,
     }

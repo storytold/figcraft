@@ -71,7 +71,7 @@ fn a_run_at_its_named_instance_under_a_text_with_axis_values_says_so() {
 fn an_instance_that_clears_its_mains_axis_values_overrides_them_with_none() {
     let mut doc = Document::new("Instance reset");
     let page = doc.first_page().unwrap();
-    let component = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    let component = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() };
     let main = doc.create(page, component, "Card", 0.0, 0.0, 200.0, 40.0).unwrap();
     let mut text = TextData::new("Title");
     text.style.variations.insert("wght".into(), 330.0);

@@ -559,7 +559,7 @@ fn sized() -> (Document, [NodeId; 3]) {
     let main = add(
         &mut doc,
         page,
-        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
+        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
         "Card",
         (0.0, 0.0),
         (100.0, 60.0),
@@ -649,7 +649,8 @@ fn an_instance_named_after_its_set_has_no_name_of_its_own() {
     let (mut doc, insts) = sized();
     let page = doc.first_page().unwrap();
     let main = doc.nodes().find(|n| n.name == "Card").unwrap().id;
-    let set = doc.create(page, NodeKind::ComponentSet { description: String::new() }, "Chip", 0.0, 200.0, 300.0, 100.0).unwrap();
+    let set =
+        doc.create(page, NodeKind::ComponentSet { description: String::new(), docs_url: String::new() }, "Chip", 0.0, 200.0, 300.0, 100.0).unwrap();
     doc.reparent(main, set, None).unwrap();
     doc.node_mut(main).unwrap().name = "State=On".into();
     doc.node_mut(insts[0]).unwrap().name = "Chip".into();
@@ -668,7 +669,7 @@ fn layers_bound_like_their_mains_are_no_overrides_in_another_mode() {
     let main = add(
         &mut doc,
         page,
-        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
+        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
         "Chip",
         (0.0, 300.0),
         (80.0, 30.0),
@@ -711,7 +712,7 @@ fn layers_of_a_swapped_nested_instance_keep_what_they_change() {
     let other = add(
         &mut doc,
         page,
-        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
+        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
         "Other",
         (0.0, 400.0),
         (100.0, 60.0),
@@ -721,7 +722,7 @@ fn layers_of_a_swapped_nested_instance_keep_what_they_change() {
     let row = add(
         &mut doc,
         page,
-        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
+        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
         "Row",
         (0.0, 500.0),
         (300.0, 80.0),
@@ -1473,7 +1474,15 @@ fn glass_light_refraction_and_bevel_round_trip() {
 }
 
 fn component(doc: &mut Document, parent: NodeId, name: &str, at: (f64, f64), size: (f64, f64)) -> NodeId {
-    add(doc, parent, NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() }, name, at, size, &|_| {})
+    add(
+        doc,
+        parent,
+        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
+        name,
+        at,
+        size,
+        &|_| {},
+    )
 }
 
 fn nest_instance(doc: &mut Document, main: NodeId, parent: NodeId, name: &str, size: (f64, f64)) -> NodeId {
@@ -1524,7 +1533,8 @@ fn a_mode_binding_and_a_stretched_pane_round_trip() {
     ];
     let light = component(&mut doc, page, "Mode=Light", (0.0, 0.0), (48.0, 48.0));
     let dark = component(&mut doc, page, "Mode=Dark", (60.0, 0.0), (48.0, 48.0));
-    let set = doc.create(page, NodeKind::ComponentSet { description: String::new() }, "Glass", 0.0, 0.0, 120.0, 48.0).unwrap();
+    let set =
+        doc.create(page, NodeKind::ComponentSet { description: String::new(), docs_url: String::new() }, "Glass", 0.0, 0.0, 120.0, 48.0).unwrap();
     doc.reparent(light, set, None).unwrap();
     doc.reparent(dark, set, None).unwrap();
     let bar = component(&mut doc, page, "Tab Bar", (0.0, 80.0), (200.0, 44.0));

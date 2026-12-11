@@ -3014,8 +3014,12 @@ fn layer_kind(
     let mut path_box = None;
     let mut vector_source = None;
     let kind = match typ {
-        "frame" if is_master => NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
-        "frame" if v.get("isVariantContainer").and_then(Value::as_bool) == Some(true) => NodeKind::ComponentSet { description: String::new() },
+        "frame" if is_master => {
+            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() }
+        }
+        "frame" if v.get("isVariantContainer").and_then(Value::as_bool) == Some(true) => {
+            NodeKind::ComponentSet { description: String::new(), docs_url: String::new() }
+        }
         "frame" => NodeKind::Frame,
         "group" => NodeKind::Group,
         "bool" => NodeKind::BooleanOp {

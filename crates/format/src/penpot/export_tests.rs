@@ -481,7 +481,7 @@ fn components_instances_and_variants_round_trip() {
     let main = add(
         &mut doc,
         p,
-        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
+        NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
         "Button",
         0.0,
         0.0,
@@ -499,12 +499,12 @@ fn components_instances_and_variants_round_trip() {
         n.overrides.insert("fills".into());
     }
     doc.node_mut(copy).unwrap().source = Some(main);
-    let set = add(&mut doc, p, NodeKind::ComponentSet { description: String::new() }, "Size", 300.0, 0.0, 200.0, 100.0);
+    let set = add(&mut doc, p, NodeKind::ComponentSet { description: String::new(), docs_url: String::new() }, "Size", 300.0, 0.0, 200.0, 100.0);
     for (name, y) in [("size=small", 0.0), ("size=large", 50.0)] {
         add(
             &mut doc,
             set,
-            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() },
+            NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
             name,
             0.0,
             y,

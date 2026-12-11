@@ -298,9 +298,11 @@ pub(super) fn est_node_bytes(node: &Node) -> usize {
             .len()
             .saturating_add(t.runs.len().saturating_mul(std::mem::size_of::<figcraft_doc::StyleRun>()))
             .saturating_add(t.paragraphs.len().saturating_mul(16)),
-        NodeKind::Component { description, props, prop_order } => {
-            description.len().saturating_add(props.len().saturating_mul(64)).saturating_add(prop_order.len().saturating_mul(24))
-        }
+        NodeKind::Component { description, props, prop_order, docs_url } => description
+            .len()
+            .saturating_add(docs_url.len())
+            .saturating_add(props.len().saturating_mul(64))
+            .saturating_add(prop_order.len().saturating_mul(24)),
         NodeKind::Instance { props, .. } => props.len().saturating_mul(64),
         _ => 0,
     };

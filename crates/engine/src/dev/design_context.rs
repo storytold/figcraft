@@ -357,10 +357,12 @@ fn components_json(doc: &Document, ids: &BTreeSet<NodeId>) -> Value {
     for id in ids {
         let Some(n) = doc.node(*id) else { continue };
         let mut v = json!({"name": n.name, "type": n.kind.type_name(), "properties": describe_props(doc, *id)["properties"]});
-        if let NodeKind::Component { description, .. } = &n.kind
-            && !description.is_empty()
-        {
+        let (description, docs_url) = crate::components::component_docs(doc, *id);
+        if !description.is_empty() {
             v["description"] = json!(description);
+        }
+        if !docs_url.is_empty() {
+            v["docsUrl"] = json!(docs_url);
         }
         if !n.code_links.is_empty() {
             v["codeLinks"] = json!(n.code_links.iter().map(code_connect::link_fields).collect::<Vec<_>>());

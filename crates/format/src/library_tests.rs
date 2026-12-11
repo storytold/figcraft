@@ -22,7 +22,7 @@ fn published() -> (Document, figcraft_doc::NodeId, String) {
     let tile = d
         .create(
             p,
-            NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() },
+            NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
             "Tile",
             0.0,
             0.0,

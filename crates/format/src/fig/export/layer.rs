@@ -144,7 +144,7 @@ impl<'d> Exporter<'d> {
                     self.warn("boolean groups whose layers combine in different ways use the group's operation");
                 }
             }
-            NodeKind::Component { description, props, prop_order } if !nested => {
+            NodeKind::Component { description, props, prop_order, .. } if !nested => {
                 if let Some(set) = self.set_of(n.id) {
                     // A variant: its set holds the definitions; the variant has its own copy of
                     // each (pointing at the set's), and its values of the variant properties.
@@ -184,7 +184,7 @@ impl<'d> Exporter<'d> {
                     f.push(("symbolDescription", s(description)));
                 }
             }
-            NodeKind::ComponentSet { description } if !nested => {
+            NodeKind::ComponentSet { description, .. } if !nested => {
                 f.push(("isStateGroup", b(true)));
                 self.set_props(n, f);
                 if !description.is_empty() {

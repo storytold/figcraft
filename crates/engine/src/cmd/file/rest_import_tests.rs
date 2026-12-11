@@ -33,7 +33,7 @@ fn cached_import() -> Document {
     let main = doc
         .create(
             store,
-            NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() },
+            NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
             "Cached main",
             0.0,
             0.0,

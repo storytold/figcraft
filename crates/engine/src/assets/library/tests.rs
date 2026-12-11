@@ -710,7 +710,7 @@ fn library_links_follow_a_moved_folder() {
 /// A component with a layer, both carrying the identity a paste from a design app records.
 fn identified(d: &mut Document, name: &str, file: &str, main: &str, layer: &str, key: Option<&str>) -> (NodeId, NodeId) {
     let page = d.pages[0];
-    let kind = || NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    let kind = || NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() };
     let c = d.create(page, kind(), name, 0.0, 0.0, 40.0, 20.0).unwrap();
     let l = d.create(c, NodeKind::Frame, "Face", 0.0, 0.0, 40.0, 20.0).unwrap();
     for (id, guid) in [(c, main), (l, layer)] {

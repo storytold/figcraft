@@ -65,7 +65,7 @@ pub(crate) fn design_system_doc(num_instances: usize) -> (Document, NodeId, Vec<
     let comp = doc
         .create(
             page2,
-            NodeKind::Component { description: "Card".into(), props: BTreeMap::new(), prop_order: Vec::new() },
+            NodeKind::Component { description: "Card".into(), props: BTreeMap::new(), prop_order: Vec::new(), docs_url: String::new() },
             "Card",
             0.0,
             0.0,

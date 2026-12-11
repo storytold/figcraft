@@ -690,8 +690,13 @@ impl<'a> Ctx<'a> {
                 },
             },
             "TEXT" => NodeKind::Text(text::text_data(self, j).into()),
-            "COMPONENT" => NodeKind::Component { description: description(&self.component_meta, j), props: BTreeMap::new(), prop_order: Vec::new() },
-            "COMPONENT_SET" => NodeKind::ComponentSet { description: description(&self.set_meta, j) },
+            "COMPONENT" => NodeKind::Component {
+                description: description(&self.component_meta, j),
+                props: BTreeMap::new(),
+                prop_order: Vec::new(),
+                docs_url: String::new(),
+            },
+            "COMPONENT_SET" => NodeKind::ComponentSet { description: description(&self.set_meta, j), docs_url: String::new() },
             "SLICE" => NodeKind::Slice,
             _ => return None,
         })

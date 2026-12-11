@@ -34,7 +34,7 @@ fontVariations / variationSettings ({axis: number}, e.g. {\"wght\": 550, \"wdth\
 path (a vector's SVG path data: replaces its geometry, keeping the layer, its paints, styles and bindings; width/height in the same call scale it as \
 node.create does; its own box goes at the layer's x/y, or with x/y given, at x + its left edge and y + its top as node.create places it), pointCount, innerRadius, arcStart, arcSweep, \
 arcInner, booleanOperation (a boolean group's operation, or an operand's own; null: the group's), operandOperation (a layer in a boolean \
-group: how it combines with the operands below it; null: the group's), constrainProportions, description, markdown (a document's Markdown source), interactions, overflow, pluginData {k: v}";
+group: how it combines with the operands below it; null: the group's), constrainProportions, description, docsUrl (a component's or set's documentation link: https:// or http://; \"\" or null removes it), markdown (a document's Markdown source), interactions, overflow, pluginData {k: v}";
 
 /// CRLF, bare CR, U+2028 and U+2029 become LF, the only line ending text layout understands (editor insertion does the same).
 pub(crate) fn normalize_line_endings(s: &str) -> String {
@@ -1144,9 +1144,22 @@ fn apply_shape(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) ->
             }
         }
         "description" => match &mut doc.get_mut(id)?.kind {
-            NodeKind::Component { description, .. } | NodeKind::ComponentSet { description } => *description = string_val(v).unwrap_or_default(),
+            NodeKind::Component { description, .. } | NodeKind::ComponentSet { description, .. } => *description = string_val(v).unwrap_or_default(),
             _ => return Err(bad(cmd, "description applies to components")),
         },
+        "docsUrl" => {
+            // Empty or null clears it; anything else must be a web link.
+            let url = match v {
+                Value::Null => String::new(),
+                Value::String(s) if s.trim().is_empty() => String::new(),
+                Value::String(s) => crate::dev_resources::check_url(s).map_err(|e| bad(cmd, format!("docsUrl: {e}")))?,
+                _ => return Err(bad(cmd, "docsUrl is an https:// or http:// link")),
+            };
+            match &mut doc.get_mut(id)?.kind {
+                NodeKind::Component { docs_url, .. } | NodeKind::ComponentSet { docs_url, .. } => *docs_url = url,
+                _ => return Err(bad(cmd, "docsUrl applies to components")),
+            }
+        }
         "pluginData" => {
             let n = doc.get_mut(id)?;
             if let Some(o) = v.as_object() {
