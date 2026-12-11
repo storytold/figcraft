@@ -1180,6 +1180,77 @@ fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles
     n.interactions.retain(|it| !it.actions.is_empty());
 }
 
+/// Layers just written (local id, with the library layer it copies) show their styles as the
+/// library has them. Where this file keeps a style, or a variable it binds, at an older version,
+/// they take its values instead, as they resolve in each layer's modes: a layer showing other
+/// values than its style would count as edited and unlink. `styles` maps the library's style ids
+/// to their copies; no other layer is touched.
+fn follow_kept_styles(doc: &mut Document, src: &Document, styles: &BTreeMap<String, String>, written: &[(NodeId, NodeId)]) {
+    use crate::style_vars::kind_for;
+    let theirs = |local: &str| styles.iter().find(|(_, l)| *l == local).and_then(|(k, _)| src.style(k));
+    for &(id, from) in written {
+        let Some(n) = doc.node(id) else { continue };
+        let refs = n.styles.clone();
+        for (field, sid) in [("fillStyle", &refs.fill), ("strokeStyle", &refs.stroke), ("effectStyle", &refs.effect), ("gridStyle", &refs.grid)] {
+            let Some(sid) = sid.as_deref() else { continue };
+            let (Some(n), Some(st)) = (doc.node(id), doc.style(sid)) else { continue };
+            let differs = match (field, kind_for(doc, st, id).as_ref()) {
+                ("fillStyle", StyleKind::Paint { paints }) => n.fills != *paints,
+                ("strokeStyle", StyleKind::Paint { paints }) => n.strokes != *paints,
+                ("effectStyle", StyleKind::Effect { effects }) => n.effects != *effects,
+                ("gridStyle", StyleKind::Grid { grids }) => n.grids != *grids,
+                _ => false,
+            };
+            if differs {
+                let _ = crate::cmd::styles::apply_style_ref(doc, id, field, Some(sid));
+            }
+        }
+        crate::cmd::styles::follow_region_styles(doc, id, None);
+        // Text keeps its chars' own changes: what they set unlike the library's style stays.
+        let Some(n) = doc.node(id) else { continue };
+        let linked: BTreeSet<String> = n
+            .kind
+            .text()
+            .into_iter()
+            .flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)))
+            .filter_map(|s| s.style_id.clone())
+            .collect();
+        let mut texts = Vec::new();
+        for sid in &linked {
+            let (Some(st), Some(was)) = (doc.style(sid), theirs(sid)) else { continue };
+            if let (StyleKind::Text { style: def, paragraph }, StyleKind::Text { style: old, .. }) =
+                (kind_for(doc, st, id).into_owned(), kind_for(src, was, from).into_owned())
+                && def != old
+            {
+                texts.push((sid.clone(), old, def, paragraph));
+            }
+        }
+        // Clips follow their animation styles (no variables bind those).
+        let clips: Vec<(u32, figcraft_doc::anim::motion::ClipStyle)> = n
+            .motion
+            .clips
+            .iter()
+            .filter_map(|c| match &doc.style(c.style.as_deref()?)?.kind {
+                StyleKind::Animation { animation } if *animation != c.style_values() => Some((c.id, *animation)),
+                _ => None,
+            })
+            .collect();
+        if texts.is_empty() && clips.is_empty() {
+            continue;
+        }
+        let Ok(n) = doc.get_mut(id) else { continue };
+        if let NodeKind::Text(t) = &mut n.kind {
+            for (sid, old, def, paragraph) in &texts {
+                t.update_text_style(sid, Some(old), def);
+                t.update_paragraph_style(sid, paragraph);
+            }
+        }
+        for (clip, animation) in &clips {
+            n.motion.clips.iter_mut().filter(|c| c.id == *clip).for_each(|c| c.take_style(animation));
+        }
+    }
+}
+
 /// Copy library assets `keys` (any layer of an asset names it), with every asset and style they
 /// use, into `doc`'s library store. Copies the document already has are kept, or with `update`
 /// re-imported in place (same layer ids, so instances keep their overrides) when the library has
@@ -1249,15 +1320,8 @@ pub fn import<'a>(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], u
         }
     }
     copy_images(doc, src, &hashes);
-    // The layers written show their styles' library values. A style this file keeps at an older
-    // version passes its own values on to them, as to its other layers: a layer showing other
-    // values than its style would count as edited and unlink.
-    for (key, local) in &styles {
-        let theirs = src.styles.iter().find(|s| s.id == *key);
-        if doc.style(local).map(|s| &s.kind) != theirs.map(|s| &s.kind) {
-            crate::cmd::styles::propagate_style(doc, local, theirs);
-        }
-    }
+    let written: Vec<(NodeId, NodeId)> = write.iter().flat_map(|(_, sub)| sub.iter().filter_map(|i| map.get(i).map(|l| (*l, *i)))).collect();
+    follow_kept_styles(doc, src, &styles, &written);
     for (u, sub) in &write {
         let Some(root) = map.get(u).copied() else { continue };
         let ids = sub.iter().filter_map(|i| map.get(i).map(|l| (*i, *l))).collect();

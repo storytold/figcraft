@@ -600,6 +600,87 @@ fn accepting_a_component_keeps_the_older_style_it_links() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A paint style binds a variable whose Dark value changes, and a component in Dark mode uses the
+/// style: accepting the component alone keeps the variable's older value and the style's link,
+/// and accepting the variable then reaches the component.
+#[test]
+fn accepting_a_component_keeps_its_style_link_in_a_mode_whose_value_is_kept() {
+    let d = dir("kept-mode-style");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Theme", "modes": ["Light", "Dark"]}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "bg", "type": "color", "values": {"Light": "#ffffff", "Dark": "#000000"}}));
+    ex(&mut lib, "style.create", json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#ffffff"}]}));
+    ex(&mut lib, "style.bind", json!({"style": "Brand", "field": "fill", "variable": "bg"}));
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    ex(&mut lib, "variable.setMode", json!({"ids": [f], "collection": "Theme", "mode": "Dark"}));
+    ex(&mut lib, "style.apply", json!({"ids": [f], "style": "Brand"}));
+    let button = idv(&ex(&mut lib, "component.create", json!({"ids": [f]})));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let placed = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0})));
+    assert_eq!(fill(&s, placed), "000000");
+    ex(&mut lib, "variable.set", json!({"variable": "bg", "mode": "Dark", "value": "#333333"}));
+    ex(&mut lib, "node.set", json!({"id": button, "props": {"opacity": 0.5}}));
+    republish(&mut lib);
+    let (comp, vars) = (rows(&mut s, json!({}), "components"), rows(&mut s, json!({}), "variables"));
+    assert_eq!((comp.len(), vars.len()), (1, 1), "{comp:?} {vars:?}");
+
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [comp[0]["asset"]]}));
+    let linked = |s: &Session| s.doc().unwrap().node(placed).unwrap().styles.fill.clone();
+    assert_eq!(fill(&s, placed), "000000", "the variable's older Dark value stays");
+    assert!(linked(&s).is_some(), "and the style's link");
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [vars[0]["asset"]]}));
+    assert_eq!(fill(&s, placed), "333333", "the variable's update reaches the component");
+    assert!(linked(&s).is_some());
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0);
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A text style kept at its older size: the accepted component's text takes it, and a text layer
+/// elsewhere whose size is its own change on top of the style keeps that size.
+#[test]
+fn accepting_a_component_leaves_other_layers_text_changes_alone() {
+    let d = dir("kept-text-style");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 80, "height": 40, "name": "Button"})));
+    let t = idv(&ex(&mut lib, "text.create", json!({"text": "Go", "x": 0, "y": 0, "parent": f})));
+    ex(&mut lib, "node.set", json!({"id": t, "props": {"fontSize": 14}}));
+    ex(&mut lib, "style.create", json!({"type": "text", "name": "Body", "from": t}));
+    ex(&mut lib, "style.apply", json!({"ids": [t], "style": "Body"}));
+    let button = idv(&ex(&mut lib, "component.create", json!({"ids": [f]})));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let placed = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0})));
+    let mine = idv(&ex(&mut s, "text.create", json!({"text": "Mine", "x": 0, "y": 100})));
+    ex(&mut s, "select.set", json!({"ids": [mine]}));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Body"}));
+    ex(&mut s, "node.set", json!({"id": mine, "props": {"fontSize": 20}}));
+    // The library's Body grows to 20, and the Button changes too.
+    let big = idv(&ex(&mut lib, "text.create", json!({"text": "Big", "x": 0, "y": 100})));
+    ex(&mut lib, "node.set", json!({"id": big, "props": {"fontSize": 20}}));
+    ex(&mut lib, "style.update", json!({"style": "Body", "from": big}));
+    ex(&mut lib, "node.set", json!({"id": button, "props": {"opacity": 0.5}}));
+    republish(&mut lib);
+    let comp = rows(&mut s, json!({}), "components");
+    assert_eq!((comp.len(), rows(&mut s, json!({}), "styles").len()), (1, 1));
+
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [comp[0]["asset"]]}));
+    let doc = s.doc().unwrap();
+    let text = |id: NodeId| doc.node(id).and_then(|n| n.kind.text()).map(|t| (t.style.font_size, t.style.style_id.is_some()));
+    let go = doc.subtree(placed).into_iter().find_map(text);
+    assert_eq!(go, Some((14.0, true)), "the component's text keeps the style's older size and its link");
+    assert_eq!(text(mine), Some((20.0, true)), "a size changed on top of the style stays");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The page uses a library variable through a style's binding and another through an alias: both
 /// count as used on the page.
 #[test]
