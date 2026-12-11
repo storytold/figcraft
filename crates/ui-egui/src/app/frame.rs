@@ -232,6 +232,17 @@ impl FigApp {
         }
     }
 
+    /// The rows of the panel edge at `x`: all of `rows`, or where the toolbar reaches across it, down
+    /// to what the toolbar covers, so the edge doesn't take the toolbar's presses.
+    pub(super) fn edge_rows(&self, x: f32, rows: egui::Rangef) -> egui::Rangef {
+        match self.ui.toolbar_rect {
+            Some(bar) if bar.x_range().expand(8.0).contains(x) => {
+                egui::Rangef::new(rows.min, crate::toolbar::covered_top(self, self.canvas.rect).max(rows.min))
+            }
+            _ => rows,
+        }
+    }
+
     /// The edge between a side panel and the canvas, at `x` down `rows`: dragging it sizes the
     /// panel (`grows`: +1 for the left panel, whose edge is on its right, −1 for the right one), a
     /// double-click puts back the default width. Returns the width asked for, when it changed.

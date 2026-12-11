@@ -159,6 +159,43 @@ fn the_toolbar_runs_from_the_right_when_mirrored() {
     }
 }
 
+/// Between two open sidebars a canvas narrower than the toolbar doesn't shrink it: the pill keeps
+/// its width, reaching over the sidebars, and a tool drawn over a sidebar takes the click.
+#[test]
+fn the_toolbar_reaches_over_the_sidebars() {
+    for mirrored in [false, true] {
+        let mut u = design_file(mirrored);
+        u.screen = egui::vec2(800.0, 900.0);
+        u.frame(vec![]);
+        u.frame(vec![]);
+        let (bar, canvas) = (crate::toolbar::bar_width(&u.app), u.app.canvas.rect);
+        assert!(!u.app.ui.narrow && bar > canvas.width() && bar < u.screen.x, "a {bar} toolbar over a {canvas:?} canvas");
+        let labels = ["Move", "Frame", "Rectangle", "Pen", "Text", "Comment", "Actions", "Draw", "Design", "Inspect"];
+        let xs = tool_xs(&mut u, &labels);
+        let (first, last) = (xs.iter().copied().fold(f32::MAX, f32::min), xs.iter().copied().fold(f32::MIN, f32::max));
+        assert!(first < canvas.min.x && last > canvas.max.x, "mirrored: {mirrored}, tools {first}..{last} over the sidebars of {canvas:?}");
+        assert!(first > 0.0 && last < u.screen.x, "mirrored: {mirrored}, inside the window: {xs:?}");
+        // A tool over a sidebar, not the canvas, is picked by a click.
+        let (label, x) = labels
+            .iter()
+            .zip(&xs)
+            .find(|(l, x)| ["Frame", "Rectangle", "Pen", "Text"].contains(l) && !canvas.x_range().contains(**x))
+            .expect("a tool over a sidebar");
+        let at = pos2(*x, bounds(&mut u, Role::Button, label).center().y);
+        u.button(at, true);
+        u.button(at, false);
+        u.frame(vec![]);
+        assert_ne!(u.app.session.tool.tool, figcraft_engine::ToolId::Move, "mirrored: {mirrored}, the click on {label} at {at:?} picked it");
+        // The sidebar's edge stops above the pill: a drag across the pill there sizes no sidebar.
+        let widths = (u.app.ui.left_width, u.app.ui.right_width);
+        let edge = pos2(canvas.min.x, at.y);
+        u.drag_to(edge, edge + egui::vec2(40.0, 0.0));
+        u.button(edge + egui::vec2(40.0, 0.0), false);
+        u.frame(vec![]);
+        assert_eq!((u.app.ui.left_width, u.app.ui.right_width), widths, "mirrored: {mirrored}, a drag on the pill at the edge");
+    }
+}
+
 /// The Move tool's middle x after a trackpad scroll of `delta` over it, on a canvas too narrow
 /// for the toolbar.
 fn move_tool_after_scroll(mirrored: bool, delta: egui::Vec2) -> (f32, f32) {

@@ -499,6 +499,7 @@ impl FigApp {
                 });
         }
         self.ui.right_panel_rect = None;
+        self.ui.toolbar_rect = None;
         self.ui.variant_preview.clear();
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
@@ -538,6 +539,8 @@ impl FigApp {
             self.worker = Some(worker);
             if !hidden && mobile.is_none() {
                 ui.scope_builder(egui::UiBuilder::new().id_salt("toolbar"), |ui| {
+                    // Painted and pressed over the sidebars where the canvas is narrower than it.
+                    ui.set_clip_rect(ctx.content_rect());
                     a11y::container(ui, egui::accesskit::Role::Toolbar, i18n::tr("Tools"));
                     toolbar::show(self, ui);
                 });
@@ -553,8 +556,10 @@ impl FigApp {
             let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + 8.0 };
             self.expand_button(&ctx, egui::pos2(x, rows.min + 8.0));
         }
-        // The panels' edges, over the canvas and the panels (drawn after them: they take the press).
+        // The panels' edges, over the canvas and the panels (drawn after them: they take the press),
+        // stopping above the toolbar where it reaches across one.
         for (name, x, shown, grows) in edges {
+            let rows = self.edge_rows(x, rows);
             if let Some(w) = Self::panel_edge(ui, name, x, rows, shown, grows) {
                 let (l, r) = if name == "left" { (w, self.ui.right_width) } else { (self.ui.left_width, w) };
                 self.set_panel_widths(l, r);

@@ -5,11 +5,11 @@ use figcraft_engine::ToolId;
 use figcraft_engine::vectoredit::VTool;
 use serde_json::json;
 
-use crate::FigApp;
-use crate::a11y::{self, Nav, Region, Tip};
+use crate::a11y::{self, Region, Tip};
 use crate::i18n::{tr, tr_noop, trf};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular};
+use crate::{FigApp, UiState};
 
 /// Every mark in the toolbar row is painted in a box this size, so they share one optical size
 /// and one stroke width (#737, #738).
@@ -215,7 +215,7 @@ fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
 /// The top of what the toolbar covers on the canvas at `canvas`: the pill's top edge, or with the
 /// main toolbar's standing drawing tools shown (Draw mode), the top of the room they take above it.
 pub(crate) fn covered_top(app: &FigApp, canvas: Rect) -> f32 {
-    let pill = pill_rect(canvas, 0.0);
+    let pill = pill_rect(canvas, canvas, 0.0);
     // The main toolbar is shown unless the file is read only, or vector edit or the shape builder
     // swaps it for their own pills (see `show`).
     let main = app.session.active_read_only().is_none()
@@ -247,7 +247,7 @@ fn main_width(groups: &[Group], board: bool) -> f32 {
 fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: bool) {
     let groups = groups_for(app, board);
     let width = main_width(groups, board);
-    let rect = pill(ui, &mut app.ui.nav, canvas, width, t);
+    let rect = pill(ui, &mut app.ui, canvas, width, t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let scroll = pill_scroll(ui, rect, width, groups, row.rtl);
@@ -550,7 +550,7 @@ fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
     let text = ui.painter().layout_no_wrap(label.to_string(), crate::theme::semibold(11.5), t.text);
     let badge_w = 12.0 + 14.0 + 6.0 + text.size().x + 12.0;
     let width = PAD * 2.0 + tools.len() as f32 * (TOOL_CELL + GAP) + DIVIDER + GAP + badge_w;
-    let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, width, &t);
+    let rect = pill(ui, &mut app.ui, app.canvas.rect, width, &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -585,7 +585,7 @@ fn edit_toolbar(app: &mut FigApp, ui: &mut Ui, current: VTool) {
     let t = Tokens::get(ui.ctx());
     let canvas = app.canvas.rect;
     let width = VTool::ALL.len() as f32 * (TOOL_CELL + GAP) + PAD * 2.0 + DIVIDER + GAP + DONE_W;
-    let rect = pill(ui, &mut app.ui.nav, canvas, width, &t);
+    let rect = pill(ui, &mut app.ui, canvas, width, &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -638,7 +638,7 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
     };
     let galley = ui.painter().layout_no_wrap(hint, regular(12.0), t.text_secondary);
     let width = PAD * 2.0 + 2.0 * (TOOL_CELL + GAP) + 2.0 * (DIVIDER + GAP) + galley.size().x + GAP + DONE_W;
-    let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, width, &t);
+    let rect = pill(ui, &mut app.ui, app.canvas.rect, width, &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -664,11 +664,21 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
     }
 }
 
-/// Where a toolbar pill `width` wide sits: centred 12 px above the canvas's bottom edge.
-/// (Never wider than the canvas less a margin: on a phone the main toolbar scrolls inside it.)
-pub(crate) fn pill_rect(canvas: Rect, width: f32) -> Rect {
-    let width = width.min((canvas.width() - 16.0).max(0.0));
-    Rect::from_center_size(pos2(canvas.center().x, canvas.max.y - 12.0 - PILL_H / 2.0), vec2(width, PILL_H))
+/// Where a toolbar pill `width` wide sits: centred 12 px above the canvas's bottom edge. A canvas
+/// narrower than the pill doesn't shrink it: it reaches over the sidebars, moved along to stay 8 px
+/// inside the `window`. (Never wider than the window less that margin: on a phone the main toolbar
+/// scrolls inside it.)
+pub(crate) fn pill_rect(canvas: Rect, window: Rect, width: f32) -> Rect {
+    let width = width.min((window.width() - 16.0).max(0.0));
+    let half = width / 2.0;
+    // `max` then `min`, not `clamp`: a window under 16 px wide has its bounds crossed.
+    let x = canvas.center().x.max(window.min.x + 8.0 + half).min(window.max.x - 8.0 - half);
+    Rect::from_center_size(pos2(x, canvas.max.y - 12.0 - PILL_H / 2.0), vec2(width, PILL_H))
+}
+
+/// The main toolbar pill's rect for the active file in the window `ctx` shows.
+pub(crate) fn bar_rect(app: &FigApp, ctx: &egui::Context) -> Rect {
+    pill_rect(app.canvas.rect, ctx.content_rect(), bar_width(app))
 }
 
 /// The toolbar pill's height.
@@ -676,13 +686,14 @@ const PILL_H: f32 = 48.0;
 
 /// The floating pill (shadow, panel, border) `width` wide at the bottom centre of the canvas: the
 /// toolbar region keyboard navigation moves through.
-fn pill(ui: &Ui, nav: &mut Nav, canvas: Rect, width: f32, t: &Tokens) -> Rect {
-    let rect = pill_rect(canvas, width);
+fn pill(ui: &Ui, state: &mut UiState, canvas: Rect, width: f32, t: &Tokens) -> Rect {
+    let rect = pill_rect(canvas, ui.ctx().content_rect(), width);
+    state.toolbar_rect = Some(rect);
     // The pill takes the press and the drag over it: its buttons sense clicks only, and egui gives
     // a drag the canvas under them would sense to the canvas, so the pen placed an anchor there.
     // Not focusable: the keyboard walks the buttons, not the pill.
     ui.interact(rect, ui.scope_id().with("pill"), Sense::CLICK | Sense::DRAG);
-    a11y::area(nav, Region::Toolbar, rect);
+    a11y::area(&mut state.nav, Region::Toolbar, rect);
     a11y::container_bounds(ui, rect);
     let painter = ui.painter();
     for (i, a) in [(6.0, 10u8), (3.0, 16), (1.0, 24)] {
@@ -944,14 +955,33 @@ mod tests {
     fn pill_never_outgrows_a_phone_canvas() {
         let full = main_width(GROUPS, false);
         let phone = Rect::from_min_size(pos2(0.0, 0.0), vec2(375.0, 700.0));
-        let pill = pill_rect(phone, full);
+        let pill = pill_rect(phone, phone, full);
         assert!(pill.width() <= phone.width() - 16.0 && pill.min.x >= 8.0 && pill.max.x <= phone.max.x - 8.0, "{pill:?}");
         // Narrower than its items, so it scrolls under a drag or the wheel (#1209).
         assert!(full > pill.width(), "{full} in {}", pill.width());
         // A desktop canvas keeps the full width, and a degenerate one doesn't go negative.
         let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 800.0));
-        assert_eq!(pill_rect(wide, full).width(), full);
-        assert_eq!(pill_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(4.0, 4.0)), full).width(), 0.0);
+        assert_eq!(pill_rect(wide, wide, full).width(), full);
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(4.0, 4.0));
+        assert_eq!(pill_rect(tiny, tiny, full).width(), 0.0);
+    }
+
+    /// A canvas narrower than the pill between two sidebars doesn't shrink it: it reaches over
+    /// them, centred on the canvas, and is moved along only as far as keeps it inside the window.
+    #[test]
+    fn the_pill_reaches_over_the_sidebars() {
+        let full = main_width(GROUPS, false);
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(full + 100.0, 800.0));
+        let between = Rect::from_x_y_ranges(300.0..=full - 100.0, 40.0..=800.0);
+        assert!(between.width() < full, "the canvas is narrower than the pill");
+        let pill = pill_rect(between, window, full);
+        assert_eq!(pill.width(), full, "full width over the sidebars");
+        assert!(pill.min.x < between.min.x && pill.max.x > between.max.x, "{pill:?} over both sides of {between:?}");
+        assert!(window.shrink(8.0).x_range().contains(pill.min.x) && window.shrink(8.0).x_range().contains(pill.max.x), "{pill:?} inside the window");
+        // A canvas off to one side: the pill moves in rather than leaving the window.
+        let off = Rect::from_x_y_ranges(window.max.x - 200.0..=window.max.x, 40.0..=800.0);
+        let pill = pill_rect(off, window, full);
+        assert!(pill.max.x <= window.max.x - 8.0 && pill.center().x < off.center().x, "{pill:?}");
     }
 
     /// The width the pill asks for is the width its items take — the groups, Actions and the end (the mode switcher, or a board's two buttons), PAD in from either end and one
@@ -960,7 +990,7 @@ mod tests {
     fn the_pill_is_as_wide_as_its_items() {
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 800.0));
         for (groups, board) in [(GROUPS, false), (DEV_GROUPS, false), (BOARD_GROUPS, true)] {
-            let pill = pill_rect(canvas, main_width(groups, board));
+            let pill = pill_rect(canvas, canvas, main_width(groups, board));
             let mut x = pill.min.x + PAD;
             for g in groups {
                 x += TOOL_CELL + if g.has_flyout() { FLYOUT_GAP + FLYOUT_W } else { 0.0 } + GAP;

@@ -186,10 +186,10 @@ fn the_pencils_lead_shows_both_automatic_colours_or_the_chosen_one() {
 fn a_swipe_starting_on_a_standing_tool_scrolls_a_narrow_toolbar() {
     let mut u = Ui::new(Session::new());
     click(&mut u, "Draw");
-    u.screen = egui::vec2(800.0, 900.0);
+    u.screen = egui::vec2(420.0, 900.0);
     u.frame(vec![]);
     u.frame(vec![]);
-    assert!(crate::toolbar::bar_width(&u.app) > u.app.canvas.rect.width(), "the toolbar overflows the canvas");
+    assert!(crate::toolbar::bar_width(&u.app) > u.screen.x, "the toolbar overflows the window");
     let pen = find(&mut u, "Pen").expect("the Pen shows").0;
     let to = pen - egui::vec2(80.0, 0.0);
     u.drag_to(pen, to);
