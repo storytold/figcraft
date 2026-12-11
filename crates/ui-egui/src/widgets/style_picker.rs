@@ -1239,7 +1239,7 @@ fn text_property_fields(ui: &mut Ui, doc: &Document, style: &Style, def: &TextSt
 
 /// The font menu: Apply variable, then the installed fonts. Picking a font keeps its style when the
 /// family has one, else falls back to Regular or the first style.
-fn font_family_menu(ui: &Ui, id: &str, def: &TextStyle, family_resp: &Response, out: &mut Frame) {
+fn font_family_menu(ui: &Ui, doc: &Document, id: &str, def: &TextStyle, family_resp: &Response, out: &mut Frame) {
     let apply_variable = |ui: &mut Ui| {
         let picked = crate::right::menu_item(ui, tr("Apply variable"), "");
         if picked {
@@ -1250,7 +1250,8 @@ fn font_family_menu(ui: &Ui, id: &str, def: &TextStyle, family_resp: &Response, 
         }
         picked
     };
-    if let Some(f) = crate::typography::font_picker(ui, family_resp, Some(&def.font_family), 260.0, apply_variable).and_then(|p| p.picked) {
+    if let Some(f) = crate::typography::font_picker(ui, family_resp, Some(&def.font_family), 260.0, Some(doc), apply_variable).and_then(|p| p.picked)
+    {
         set_text(def, id, out, |d| {
             d.font_family = f.clone();
             let styles = figcraft_text::family_styles(&f);
@@ -1292,7 +1293,7 @@ fn text_properties(ui: &mut Ui, doc: &Document, style: &Style, def: &TextStyle, 
     // The dropdowns' menus open outside the dark scope (they're regular popups).
     let (family_resp, style_resp) = crate::theme::on_dark(ui, |ui| text_property_fields(ui, doc, style, def, out));
     if let Some(family_resp) = family_resp {
-        font_family_menu(ui, id, def, &family_resp, out);
+        font_family_menu(ui, doc, id, def, &family_resp, out);
     }
     if let Some(sr) = style_resp {
         font_style_menu(id, def, &sr, out);
