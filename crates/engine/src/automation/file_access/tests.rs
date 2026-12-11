@@ -339,6 +339,15 @@ fn the_unc_anchored_write_creates_deep_parents_and_refuses_escape() {
         assert!(super::ensure_dir_anchored(dir, &root, Path::new("escape2/sub")).is_err());
         assert!(!f.0.join("outside/sub").exists());
     }
+    // Replacement failure path: the destination is an existing folder, so the
+    // rename must fail and the staging file be cleaned up through the handle.
+    let as_dir = root.join("x/y/z.txt");
+    std::fs::create_dir_all(&as_dir).unwrap();
+    assert!(super::write_anchored_unc(&root, dir, &as_dir, b"x").is_err());
+    let leftovers: Vec<_> =
+        std::fs::read_dir(root.join("x/y")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft")).collect();
+    assert!(leftovers.is_empty(), "staging file was cleaned up after the failed replacement: {leftovers:?}");
+    assert!(as_dir.is_dir());
 }
 
 #[cfg(windows)]
