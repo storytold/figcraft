@@ -130,6 +130,17 @@ struct Scan {
 /// How many of a root's first layers (depth-first) a root print samples.
 const SENTINELS_PER_ROOT: usize = 8;
 
+/// A scope this large may approach the host's per-callback budget — 100,000 counted
+/// host calls and 1,000,000,000 fuel (`Limits` defaults in the plugin sandbox; every
+/// ABI import counts). Warned about at Check time already, so the user learns before
+/// pressing Fix that a run this size can be rolled back for budget.
+const LARGE_SCOPE_VIEWS: usize = 8000;
+const LARGE_SCOPE_ROOTS: usize = 2000;
+
+fn large_scope(layers: usize, roots: usize) -> bool {
+    layers > LARGE_SCOPE_VIEWS || roots > LARGE_SCOPE_ROOTS
+}
+
 /// At most this many sentinel names are read from layers outside the checked scope;
 /// names of checked layers themselves are already known and never cost a read.
 const SENTINEL_READ_BUDGET: usize = 256;
@@ -261,17 +272,19 @@ fn active_document() -> Option<(u64, Option<String>)> {
     Some((active["id"].as_u64()?, active["name"].as_str().map(|name| name.to_string())))
 }
 
-/// Whether a Fix running against `active` may rename anything from `scope` at all: the
-/// scope belongs only to the document it was checked in — same id, and the same name
-/// where both were recorded (a refresh from another file changes the name even when
-/// the id survives). An unbound scope (checked by a build with no document id to bind)
-/// belongs to no document, this one included. This gate stays batch-wide: document
-/// identity is about the whole scope, unlike the per-root fingerprint below.
-fn scope_belongs(scope: &Scope, active: Option<(u64, Option<String>)>) -> bool {
-    match (scope.document, active) {
-        (Some(want), Some((id, name))) => want == id && (scope.document_name.is_none() || name.is_none() || scope.document_name == name),
-        _ => false,
-    }
+/// Whether a Fix running against document `active` may rename anything from `scope`
+/// at all: the scope belongs only to the document it was checked in, by id alone. The
+/// document name is deliberately not gated on: a first save or Save As renames an
+/// untitled document to its file name under the same tab and id, and Fix must still
+/// run there (the name stays in the scope and the results as information only). An
+/// unbound scope (checked by a build with no document id to bind) belongs to no
+/// document, this one included. This gate stays batch-wide: document identity is
+/// about the whole scope, unlike the per-root fingerprint below. `doc.list`'s dirty
+/// flag cannot separate a refresh from a save (both end clean), so it gates nothing
+/// either; a same-tab refresh is covered only as far as the fingerprint and the
+/// per-layer name gate reach (see [`Fingerprint`]).
+fn scope_belongs(scope: &Scope, active: Option<u64>) -> bool {
+    scope.document.is_some() && scope.document == active
 }
 
 /// One engine command call, as a function: the real host call in production, a fake in
@@ -416,13 +429,13 @@ fn fingerprints_match(expected: &Fingerprint, now: &Fingerprint) -> bool {
     expected.roots.len() == now.roots.len() && expected.roots.iter().zip(now.roots.iter()).all(|(expected, now)| root_print_matches(expected, now))
 }
 
-/// The checked roots whose print still matches, by root id: Fix renames under these
-/// roots and skips the rest (counted with the changed layers, see `scan_ids`), so one
-/// root renamed or replaced since the Check no longer blocks the whole batch. The
-/// disk-replace protection this leaves is per-root but still strong in aggregate: a
-/// replaced file differs under most roots, so almost every root is skipped — only a
-/// replacement that also preserves each root's total, first layers and names (and the
-/// checked layers' own names, gated again in `partition_current`) renames anything.
+/// The checked roots whose print still matches, by root id. Matching roots are only
+/// counted for the log and the result now: every checked layer, in a matching root or
+/// not, goes through the per-layer name gate in `scan_ids` — a root renamed, edited
+/// around or replaced since the Check no longer blocks its unchanged layers, and its
+/// changed ones skip individually. Disk-replace protection therefore rests on the
+/// document id, this fingerprint as an early warning, and the per-layer names; a
+/// replacement preserving every checked name renames those layers (see [`Fingerprint`]).
 fn matching_roots(expected: &Fingerprint, now: &Fingerprint) -> HashSet<u64> {
     let now: HashMap<u64, &RootPrint> = now.roots.iter().map(|print| (print.root, print)).collect();
     expected.roots.iter().filter(|print| now.get(&print.root).is_some_and(|now| root_print_matches(print, now))).map(|print| print.root).collect()
@@ -641,36 +654,39 @@ fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> R
             }
             layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
         }
-        // Without capture there is no parent map to build: entry roots stay unused.
-        let mut parent: HashMap<u64, u64> = HashMap::new();
-        for (pid, kids) in &children_of {
-            for kid in kids {
-                parent.entry(*kid).or_insert(*pid);
+        // Without capture there is no parent map to build and no root list to keep:
+        // a standalone report uses neither (its views are never stored).
+        if capture {
+            let mut parent: HashMap<u64, u64> = HashMap::new();
+            for (pid, kids) in &children_of {
+                for kid in kids {
+                    parent.entry(*kid).or_insert(*pid);
+                }
             }
+            let mut cache: HashMap<u64, u64> = HashMap::new();
+            entry_roots = layers
+                .iter()
+                .map(|(id, _)| {
+                    let mut trail = Vec::new();
+                    let mut cur = *id;
+                    loop {
+                        if let Some(&root) = cache.get(&cur) {
+                            cur = root;
+                            break;
+                        }
+                        trail.push(cur);
+                        match parent.get(&cur) {
+                            Some(&p) => cur = p,
+                            None => break,
+                        }
+                    }
+                    for node in trail {
+                        cache.insert(node, cur);
+                    }
+                    cur
+                })
+                .collect();
         }
-        let mut cache: HashMap<u64, u64> = HashMap::new();
-        entry_roots = layers
-            .iter()
-            .map(|(id, _)| {
-                let mut trail = Vec::new();
-                let mut cur = *id;
-                loop {
-                    if let Some(&root) = cache.get(&cur) {
-                        cur = root;
-                        break;
-                    }
-                    trail.push(cur);
-                    match parent.get(&cur) {
-                        Some(&p) => cur = p,
-                        None => break,
-                    }
-                }
-                for node in trail {
-                    cache.insert(node, cur);
-                }
-                cur
-            })
-            .collect();
     } else {
         // Depth first, in layer order: the stack takes the children reversed, each
         // carrying the selected layer it was reached from as its scope root.
@@ -690,7 +706,9 @@ fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> R
                 stack.extend(children.iter().rev().filter_map(|c| c["id"].as_u64()).map(|kid| (kid, root)));
             }
             layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
-            entry_roots.push(root);
+            if capture {
+                entry_roots.push(root);
+            }
         }
     }
     let checked = layers.len();
@@ -728,19 +746,18 @@ fn partition_current(views: &[(u64, String, u64)], current: &[(u64, String)]) ->
 /// The checked layers in `scope` that still exist under their checked name, as a scan
 /// (with the Check's truncation flag carried over): Fix re-reads only these ids (never
 /// the current selection or page); layers deleted since the Check come back missing,
-/// layers renamed or replaced since it come back changed, and both are skipped. Layers
-/// under roots whose fingerprint no longer matches (`matching` excludes them) are not
-/// even read, and count as changed with the rest.
-fn scan_ids(scope: &Scope, matching: &HashSet<u64>, cache: &mut NameCache) -> (Scan, usize, usize) {
-    let effective: Vec<(u64, String, u64)> = scope.views.iter().filter(|(_, _, root)| matching.contains(root)).cloned().collect();
-    let stale = scope.views.len() - effective.len();
+/// layers renamed or replaced since it come back changed, and both are skipped. Every
+/// checked layer is judged by this per-layer gate — the root fingerprint no longer
+/// filters anything out (see `do_fix`): a root that changed still has its unchanged
+/// layers renamed here, its changed ones counted above.
+fn scan_ids(scope: &Scope, cache: &mut NameCache) -> (Scan, usize, usize) {
     let mut current: Vec<(u64, String)> = Vec::new();
-    for (id, _, _) in &effective {
+    for (id, _, _) in &scope.views {
         if let Some(name) = cache.get(*id) {
             current.push((*id, name));
         }
     }
-    let (layers, missing, changed) = partition_current(&effective, &current);
+    let (layers, missing, changed) = partition_current(&scope.views, &current);
     let checked = layers.len();
     let views = layers.clone();
     let findings =
@@ -758,7 +775,7 @@ fn scan_ids(scope: &Scope, matching: &HashSet<u64>, cache: &mut NameCache) -> (S
             fingerprint: scope.fingerprint.clone(),
         },
         missing,
-        changed + stale,
+        changed,
     )
 }
 
@@ -911,31 +928,33 @@ fn do_fix() -> Result<Value> {
             json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": true, "truncated": false, "incompleteScan": false}),
         );
     };
-    if !scope_belongs(&scope, active_document()) {
+    if !scope_belongs(&scope, active_document().map(|(id, _)| id)) {
         log("theme-names: Fix skipped — checked in another document — run Check again in this document");
         notify("Checked in another document — run Check again here; nothing renamed");
         return Ok(
             json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": false, "wrongDocument": true, "truncated": false, "incompleteScan": false}),
         );
     }
-    // The fingerprint gates per root, not per batch: roots that no longer match are
-    // skipped (counted with the changed layers in `scan_ids`), the rest still rename.
-    // One shared name cache serves the fingerprint measurement and the partition
-    // reads, so no checked layer is read twice in this run.
+    // The fingerprint no longer gates anything out: roots that no longer match are
+    // counted and logged, and their layers fall back to the per-layer name gate in
+    // `scan_ids` (unchanged layers rename, changed or deleted ones skip). The
+    // protection balance is now: document id (batch-wide, above) and the per-layer
+    // name gate are the guards; the fingerprint is an early warning that a root
+    // moved, was edited around, or was replaced — a disk replacement that preserves
+    // every checked name is caught only by the uid and name gates. One shared name
+    // cache serves the fingerprint measurement and the partition reads, so no
+    // checked layer is read twice in this run.
     let mut cache = NameCache::new(engine_call);
     let now_fingerprint = measure_scope_fingerprint(&scope, &mut cache);
     let matching = matching_roots(&scope.fingerprint, &now_fingerprint);
     let stale_roots = scope.fingerprint.roots.len() - matching.len();
-    let (scan, missing, changed) = scan_ids(&scope, &matching, &mut cache);
+    let (scan, missing, changed) = scan_ids(&scope, &mut cache);
     let mut budget = LogBudget::new();
     if stale_roots > 0 {
-        budget.emit(&format!("theme-names: {stale_roots} checked root(s) changed since the last Check; their layers were skipped"));
+        budget.emit(&format!("theme-names: {stale_roots} checked root(s) changed since the last Check; their layers were checked by name"));
     }
     report(&scan, missing, changed, &mut budget);
-    // The host allows 100,000 calls and 1,000,000,000 fuel per callback (each engine
-    // call is several counted imports); with one cached read and one rename per layer
-    // a scope this size can approach that — say so in the log, rename nothing less.
-    if scope.views.len() > 8000 || scope.fingerprint.roots.len() > 2000 {
+    if large_scope(scope.views.len(), scope.fingerprint.roots.len()) {
         budget.emit(&format!(
             "theme-names: large scope ({} layers, {} roots) — if this run fails or is rolled back, narrow the scope and Check again",
             scope.views.len(),
@@ -961,7 +980,8 @@ fn do_fix() -> Result<Value> {
     } else {
         String::new()
     };
-    let stale_note = if stale_roots > 0 { format!("; {stale_roots} checked root(s) changed and were skipped") } else { String::new() };
+    let stale_note =
+        if stale_roots > 0 { format!("; {stale_roots} checked root(s) changed — their layers were checked by name") } else { String::new() };
     notify(&format!("Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{stale_note}{incomplete}"));
     Ok(json!({
         "checked": scan.checked,
@@ -1001,6 +1021,13 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
             let mut budget = LogBudget::new();
             report(&scan, 0, 0, &mut budget);
             remember_scope(&scan);
+            if large_scope(scan.views.len(), scan.fingerprint.roots.len()) {
+                budget.emit(&format!(
+                    "theme-names: large scope ({} layers, {} roots) — a Fix run approaches the host call/fuel budget and may be rolled back; narrow the scope and Check again",
+                    scan.views.len(),
+                    scan.fingerprint.roots.len()
+                ));
+            }
             panel(
                 &format!(
                     "{} Nothing renamed yet — see the plugin log. Fix applies to the last Check in this panel/session, even if the selection changes.",
@@ -1022,7 +1049,10 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                     result["renamed"].as_u64().unwrap_or(0),
                     result["unresolved"].as_u64().unwrap_or(0),
                     if result["staleRoots"].as_u64().unwrap_or(0) > 0 {
-                        format!(" {} checked root(s) changed since the Check; their layers were skipped.", result["staleRoots"].as_u64().unwrap_or(0))
+                        format!(
+                            " {} checked root(s) changed since the Check; their layers were checked by name.",
+                            result["staleRoots"].as_u64().unwrap_or(0)
+                        )
                     } else {
                         String::new()
                     },
@@ -1069,8 +1099,8 @@ entry!(run);
 mod tests {
     use super::{
         Finding, Fingerprint, LogBudget, NameCache, RootPrint, Scan, Scope, analyze, engine_call, escaped_len, finding_line, findings_json,
-        fingerprint_for_roots, fingerprints_match, matching_roots, partition_current, remember_scope, remembered_scope, reported_count,
-        scope_belongs, short, slugify,
+        fingerprint_for_roots, fingerprints_match, matching_roots, measure_scope_fingerprint, partition_current, remember_scope, remembered_scope,
+        reported_count, scope_belongs, short, slugify,
     };
 
     /// An empty roots signature, for scans whose fingerprint is not what the test is about.
@@ -1296,12 +1326,12 @@ mod tests {
             children: false,
             fingerprint: fingerprint(Vec::new()),
         };
-        assert!(scope_belongs(&scope, Some((7, Some("watch.figcraft".into())))));
-        assert!(!scope_belongs(&scope, Some((9, Some("watch.figcraft".into())))), "the same id and name in another document must not rename");
-        assert!(!scope_belongs(&scope, Some((7, Some("other.figcraft".into())))), "same tab id, refreshed from another file: the name changed");
+        assert!(scope_belongs(&scope, Some(7)));
+        assert!(scope_belongs(&scope, Some(7)), "the document name is information only: a save that renames the tab still belongs");
+        assert!(!scope_belongs(&scope, Some(9)), "the same id and name in another document must not rename");
         assert!(!scope_belongs(&scope, None));
         let unbound = Scope { document: None, document_name: None, ..scope.clone() };
-        assert!(!scope_belongs(&unbound, Some((7, Some("watch.figcraft".into())))), "a scope with no document bound belongs nowhere");
+        assert!(!scope_belongs(&unbound, Some(7)), "a scope with no document bound belongs nowhere");
     }
 
     #[test]
@@ -1398,22 +1428,47 @@ mod tests {
     #[test]
     fn a_renamed_leaf_root_skips_only_itself() {
         // children=false, two leaf layers each its own root: `heart` was renamed by hand
-        // since the Check. The fingerprint gate is per root now, so `steps` still renames
-        // and only `heart`'s root is skipped (counted with the changed layers).
+        // since the Check. Its root's print no longer matches (counted stale), but Fix
+        // judges layers by name now: `steps` still renames, `heart` skips as changed.
         let expected =
             fingerprint(vec![root_print(1, Some("steps".into()), None, Vec::new()), root_print(2, Some("heart".into()), None, Vec::new())]);
         let now =
             fingerprint(vec![root_print(1, Some("steps".into()), None, Vec::new()), root_print(2, Some("heart_manual".into()), None, Vec::new())]);
         let matching = matching_roots(&expected, &now);
-        assert!(matching.contains(&1) && !matching.contains(&2), "only the renamed leaf's root drops out");
+        assert!(matching.contains(&1) && !matching.contains(&2), "only the renamed leaf's root is stale");
         let views = vec![(1, "steps".into(), 1), (2, "heart".into(), 2)];
-        let effective: Vec<_> = views.iter().filter(|(_, _, root)| matching.contains(root)).cloned().collect();
-        let stale = views.len() - effective.len();
         let current = vec![(1, "steps".into()), (2, "heart_manual".into())];
-        let (kept, missing, changed) = partition_current(&effective, &current);
+        let (kept, missing, changed) = partition_current(&views, &current);
         assert_eq!(kept, [(1, "steps".into(), 1)], "the unchanged leaf still renames");
         assert_eq!(missing, 0);
-        assert_eq!(changed + stale, 1, "the renamed leaf counts as changed, not as a batch failure");
+        assert_eq!(changed, 1, "the renamed leaf counts as changed, not as a batch failure");
+    }
+
+    #[test]
+    fn a_renamed_or_deleted_sentinel_skips_only_itself() {
+        // children=true, one frame root: a sentinel layer inside it renamed or deleted
+        // by hand since the Check. The root's print changes (stale), but its other
+        // layers are judged by name: `steps` still renames, the sentinel skips.
+        let expected =
+            fingerprint(vec![root_print(10, Some("frame_main".into()), Some(3), vec![(11, Some("steps".into())), (12, Some("heart".into()))])]);
+        let views = vec![(10, "frame_main".into(), 10), (11, "steps".into(), 10), (12, "heart".into(), 10)];
+        let now_renamed = fingerprint(vec![root_print(
+            10,
+            Some("frame_main".into()),
+            Some(3),
+            vec![(11, Some("steps".into())), (12, Some("heart_manual".into()))],
+        )]);
+        assert!(matching_roots(&expected, &now_renamed).is_empty(), "the sentinel rename stales the root print");
+        let current = vec![(10, "frame_main".into()), (11, "steps".into()), (12, "heart_manual".into())];
+        let (kept, missing, changed) = partition_current(&views, &current);
+        assert_eq!(kept, [(10, "frame_main".into(), 10), (11, "steps".into(), 10)], "unchanged layers in a stale root still rename");
+        assert_eq!((missing, changed), (0, 1));
+        let now_deleted = fingerprint(vec![root_print(10, Some("frame_main".into()), Some(2), vec![(11, Some("steps".into()))])]);
+        assert!(matching_roots(&expected, &now_deleted).is_empty(), "the sentinel deletion stales the root print");
+        let current = vec![(10, "frame_main".into()), (11, "steps".into())];
+        let (kept, missing, changed) = partition_current(&views, &current);
+        assert_eq!(kept.len(), 2);
+        assert_eq!((missing, changed), (1, 0), "the deleted sentinel counts as missing");
     }
 
     /// Every `root` a fake `node.find` was measured at, in call order.
@@ -1456,22 +1511,33 @@ mod tests {
 
     #[test]
     fn fix_measures_only_the_checked_roots() {
-        // A fake host whose showing page (no root) has 999 layers while checked root 10
-        // has 5: measuring at the checked root matches the checked fingerprint, and the
-        // recorded calls prove no measurement ever fell back to the showing page.
+        // The production Fix measurement (`measure_scope_fingerprint`) against a fake
+        // host whose showing page (no root) has 999 layers while checked root 10 has 5:
+        // the measurement taken at the checked root matches the checked fingerprint,
+        // and the recorded calls prove Fix never fell back to measuring the showing page.
         let _guard = scope_lock();
         recorded_roots();
-        let known: std::collections::HashMap<u64, &str> = [(10, "frame_main"), (11, "steps"), (12, "heart")].into_iter().collect();
-        let mut cache = NameCache::new(fake_engine);
-        let measured = fingerprint_for_roots(&[10], &known, true, true, true, &mut cache).unwrap_or_default();
         let expected =
             fingerprint(vec![root_print(10, Some("frame_main".into()), Some(5), vec![(11, Some("steps".into())), (12, Some("heart".into()))])]);
+        let scope = Scope {
+            views: vec![(10, "frame_main".into(), 10), (11, "steps".into(), 10), (12, "heart".into(), 10)],
+            whole_page: false,
+            truncated: false,
+            document: Some(7),
+            document_name: Some("watch.figcraft".into()),
+            children: true,
+            fingerprint: expected.clone(),
+        };
+        let mut cache = NameCache::new(fake_engine);
+        let measured = measure_scope_fingerprint(&scope, &mut cache);
         assert!(fingerprints_match(&expected, &measured), "measured at root 10, not at the showing page");
         assert_eq!(recorded_roots(), [Some(10)], "the only measurement was taken at the checked root");
         assert!(cache.names.contains_key(&11), "sentinel names were read through the shared cache");
-        // A root that is gone answers as such, still at that root and nowhere else.
-        let gone = fingerprint_for_roots(&[999], &known, true, true, true, &mut cache);
-        assert!(gone.is_none());
+        // A root that is gone answers as such, still at that root and nowhere else, and
+        // its print matches nothing checked.
+        let gone_scope = Scope { fingerprint: fingerprint(vec![root_print(999, Some("frame_main".into()), Some(5), Vec::new())]), ..scope.clone() };
+        let measured_gone = measure_scope_fingerprint(&gone_scope, &mut cache);
         assert_eq!(recorded_roots(), [Some(999)]);
+        assert!(!fingerprints_match(&gone_scope.fingerprint, &measured_gone), "a gone root matches nothing");
     }
 }
