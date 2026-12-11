@@ -1,7 +1,7 @@
 //! Node geometry: local outline paths, and hit testing with Figma's click-target rules.
 
 use crate::color::{ImagePaint, Paint, PaintKind};
-use crate::{Document, Node, NodeId, NodeKind};
+use crate::{Document, Node, NodeId, NodeKind, StrokeAlign};
 use figcraft_geom::{BezPath, Point, Rect, Shape};
 
 /// The node's outline in its local space (`None` for groups, booleans, text and pages, whose
@@ -125,6 +125,9 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     if inside && (if filled { fills_cover(n, lp, image) } else { !n.has_visible_stroke() }) {
         return true;
     }
+    if hits_side_strokes(n, lp, tol) {
+        return true;
+    }
     // Only a stroke with nothing filled gets the wider band: a filled shape's edge keeps the plain one.
     let stroke_only = n.has_visible_stroke() && !filled;
     let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol * STROKE_REACH } else { tol });
@@ -132,6 +135,28 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
         return false;
     }
     near_path(path, lp, reach)
+}
+
+/// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Rounded corners count
+/// as square here.
+fn hits_side_strokes(n: &Node, lp: Point, tol: f64) -> bool {
+    let Some(sides) = n.stroke.sides.filter(|_| n.kind.has_independent_corners() && n.has_visible_stroke()) else { return false };
+    let [t, r, b, l] = sides.map(|w| w.max(0.0));
+    // How much of each width lies outside the box.
+    let out = match n.stroke.align {
+        StrokeAlign::Inside => 0.0,
+        StrokeAlign::Center => 0.5,
+        StrokeAlign::Outside => 1.0,
+    };
+    let (x0, y0, x1, y1) = (-l * out, -t * out, n.width + r * out, n.height + b * out);
+    lp.x >= x0 - tol
+        && lp.x <= x1 + tol
+        && lp.y >= y0 - tol
+        && lp.y <= y1 + tol
+        && ((t > 0.0 && lp.y <= y0 + t + tol)
+            || (b > 0.0 && lp.y >= y1 - b - tol)
+            || (l > 0.0 && lp.x <= x0 + l + tol)
+            || (r > 0.0 && lp.x >= x1 - r - tol))
 }
 
 /// Whether a visible fill of `n` covers local point `lp`: an image fill only where its pixels show.
