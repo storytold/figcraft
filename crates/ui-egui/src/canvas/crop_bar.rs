@@ -4,6 +4,7 @@
 //! layer to the whole image (`image.resizeToFit`). Each change is one undo step.
 
 use egui::{Id, Rect, UiBuilder, pos2, vec2};
+use figcraft_doc::NodeId;
 use figcraft_engine::cmd::image::{CROP_ZOOM_MAX, crop_zoom_of};
 use serde_json::json;
 
@@ -24,12 +25,30 @@ const RATIO_W: f32 = 92.0;
 const SLIDER_W: f32 = 120.0;
 const HEIGHT: f32 = 40.0;
 
+/// The zoom slider's drag under way: the document and the layer it began on.
+fn drag_id() -> Id {
+    Id::unique("crop_zoom_drag")
+}
+
 /// The bar over the image in crop mode, while the file can be edited.
 pub(crate) fn show(app: &mut FigApp, ctx: &egui::Context) {
-    if app.session.active_read_only().is_some() {
-        return;
+    let shown = crate::handles::crop_mode_image(app).filter(|_| app.session.active_read_only().is_none());
+    let uid = app.session.ds().map(|d| d.uid).ok();
+    // A slider drag whose crop mode ended under it (the selection changed, another file shows) is
+    // one undo step now, so later edits get steps of their own.
+    if let Some((owner, layer)) = ctx.data(|d| d.get_temp::<(u64, NodeId)>(drag_id()))
+        && (uid != Some(owner) || shown.is_none_or(|s| s.0 != layer))
+    {
+        let _ = figcraft_engine::cmd::image::end_crop_gesture(&mut app.session, owner);
+        ctx.data_mut(|d| d.remove::<(u64, NodeId)>(drag_id()));
     }
-    let (Some((id, rect, around)), Some((_, index))) = (crate::handles::crop_mode_image(app), app.ui.crop) else { return };
+    // A chosen ratio holds while the box has it: an undo that brings back another shape is Free.
+    if let (Some((_, ratio)), Some((id, ..))) = (app.ui.crop_ratio, shown)
+        && app.session.doc().ok().and_then(|d| d.node(id)).is_none_or(|n| ((n.width / n.height) / ratio - 1.0).abs() > 1e-6)
+    {
+        app.ui.crop_ratio = None;
+    }
+    let (Some((id, rect, around)), Some((_, index)), Some(uid)) = (shown, app.ui.crop, uid) else { return };
     let t = Tokens::get(ctx);
     let size = vec2(8.0 + RATIO_W + PART_END + SLIDER_W + PART_END + OPEN_W, HEIGHT);
     let at = place(around, size, app.canvas.rect);
@@ -37,15 +56,22 @@ pub(crate) fn show(app: &mut FigApp, ctx: &egui::Context) {
         let r = bar(ui, size, &t);
         let cy = r.center().y;
         let x = r.min.x + 8.0;
-        let name = RATIOS.iter().find(|(k, _)| *k == app.ui.crop_ratio).map_or("", |(_, n)| tr(n));
+        let chosen = app.ui.crop_ratio.map(|(k, _)| k);
+        let name = RATIOS.iter().find(|(k, _)| *k == chosen).map_or("", |(_, n)| tr(n));
         let tip = tr("Aspect ratio");
         let resp = menu_button(ui, (pos2(x, cy), RATIO_W), "crop_ratio", (tip, &format!("{tip} {name}")), name, &t);
         crate::right::menu_popup(&resp).show(|ui| {
             for (key, label) in RATIOS {
-                if crate::right::menu_check(ui, app.ui.crop_ratio == key, tr(label), "") {
-                    // A ratio is kept from when the layer takes it.
-                    if key.is_none_or(|ratio| app.run("image.cropRatio", json!({"ids": [id], "index": index, "ratio": ratio})).is_some()) {
-                        app.ui.crop_ratio = key;
+                if crate::right::menu_check(ui, chosen == key, tr(label), "") {
+                    // A ratio is kept from when the layer takes it, as the shape it took.
+                    match key {
+                        None => app.ui.crop_ratio = None,
+                        Some(ratio) => {
+                            let took = app.run("image.cropRatio", json!({"ids": [id], "index": index, "ratio": ratio}));
+                            if let Some((w, h)) = took.and_then(|r| Some((r["width"].as_f64()?, r["height"].as_f64()?))) {
+                                app.ui.crop_ratio = Some((ratio, w / h));
+                            }
+                        }
                     }
                     ui.close();
                 }
@@ -62,12 +88,18 @@ pub(crate) fn show(app: &mut FigApp, ctx: &egui::Context) {
         if let Some((v, done)) = slid {
             // A double-click goes back to the image just covering the layer.
             let params = json!({"ids": [id], "index": index, "zoom": v.unwrap_or(1.0)});
+            let dragging = ui.data(|d| d.get_temp::<(u64, NodeId)>(drag_id())).is_some();
             if done {
                 app.run("image.cropZoom", params);
-                let _ = app.session.commit_interaction();
+                if dragging {
+                    let _ = figcraft_engine::cmd::image::end_crop_gesture(&mut app.session, uid);
+                    ui.data_mut(|d| d.remove::<(u64, NodeId)>(drag_id()));
+                }
             } else {
                 // A drag is one undo step.
-                let _ = app.session.begin_interaction("Zoom image in crop");
+                if !dragging && app.session.begin_interaction("Zoom image in crop").is_ok() {
+                    ui.data_mut(|d| d.insert_temp(drag_id(), (uid, id)));
+                }
                 let _ = app.session.execute("image.cropZoom", &params);
             }
         }

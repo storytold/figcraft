@@ -554,6 +554,74 @@ fn crop_modes_bar_sets_a_ratio_zooms_the_image_and_resizes_to_fit() {
     assert_eq!(u.app.ui.crop_ratio, None, "back to Free: the box has the image's shape now");
 }
 
+/// Opens crop mode's ratio menu and picks `row` (its text, check mark room included).
+fn pick_ratio(u: &mut Ui, shown: &str, row: &str) {
+    for text in [shown, row] {
+        u.frame(vec![]);
+        let at = text_center(&flat(&u.frame_output(vec![]).shapes), text);
+        u.button(at, true);
+        u.button(at, false);
+    }
+}
+
+/// Undoing a ratio brings back the box's old shape, and the bar goes back to Free with it: a
+/// resize then changes the shape freely rather than keeping the one the undo brought back. Redo
+/// brings the square back, still Free.
+#[test]
+fn undoing_a_crop_ratio_goes_back_to_free() {
+    let (mut u, layer, _) = setup();
+    u.app.run("image.crop", json!({}));
+    let size = |u: &Ui| {
+        let n = u.app.session.doc().unwrap().node(layer).unwrap();
+        (n.width, n.height)
+    };
+    let (w0, h0) = size(&u);
+    pick_ratio(&mut u, "Free", "    1:1");
+    assert!(u.app.ui.crop_ratio.is_some(), "1:1 is chosen");
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    assert_eq!(size(&u), (w0, h0), "the undo brings the old box back");
+    assert_eq!(u.app.ui.crop_ratio, None, "and the bar is Free");
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Free"), "it reads Free");
+    u.app.run("edit.redo", json!({}));
+    u.frame(vec![]);
+    let (w, h) = size(&u);
+    assert!((w - h).abs() < 1e-6, "redo brings the square back: {w}×{h}");
+    assert_eq!(u.app.ui.crop_ratio, None, "still Free");
+    u.app.run("edit.undo", json!({}));
+    u.frame(vec![]);
+    // The right edge dragged in changes the shape: no ratio is kept.
+    let (from, to) = (u.app.to_screen(w0, h0 / 2.0), u.app.to_screen(w0 - 20.0, h0 / 2.0));
+    u.drag_to(from, to);
+    u.button(to, false);
+    let (w1, h1) = size(&u);
+    assert!((w1 - (w0 - 20.0)).abs() < 1e-6 && (h1 - h0).abs() < 1e-6, "a free resize: {w1}×{h1}");
+}
+
+/// A slider drag whose crop mode ends under it (the selection changed) closes its undo step then:
+/// a later edit is a step of its own, not folded into the drag's.
+#[test]
+fn a_zoom_drag_cut_short_by_leaving_crop_mode_ends_its_undo_step() {
+    let (mut u, layer, rect) = setup();
+    u.app.run("image.crop", json!({}));
+    u.frame(vec![]);
+    let fit = text_center(&flat(&u.frame_output(vec![]).shapes), "Resize to fit");
+    let slider_end = fit.x - (crate::board_bar::OPEN_W - 8.0) / 2.0 - 16.0;
+    let steps = |u: &Ui| u.app.session.ds().unwrap().history.undo.len();
+    let before = steps(&u);
+    u.drag_to(Pos2::new(slider_end - 100.0, fit.y), Pos2::new(slider_end - 40.0, fit.y));
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "the drag is under way");
+    u.app.run("select.set", json!({"ids": [rect]}));
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.crop, None, "crop mode ended");
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the drag's step is closed");
+    assert_eq!(steps(&u), before + 1, "the zoom is one undo step");
+    u.app.run("node.set", json!({"ids": [layer], "props": {"name": "Renamed"}}));
+    assert_eq!(steps(&u), before + 2, "a later edit is a step of its own");
+    u.button(Pos2::new(slider_end - 40.0, fit.y), false);
+    assert_eq!(steps(&u), before + 2, "letting go adds nothing");
+}
+
 #[test]
 fn in_auto_layout_a_side_dragged_past_the_image_leaves_no_empty_strip() {
     let mut s = Session::new();

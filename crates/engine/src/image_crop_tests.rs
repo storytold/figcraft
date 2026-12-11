@@ -340,6 +340,60 @@ fn crop_zoom_scales_the_image_within_the_box() {
     assert!(s.execute("image.cropZoom", &json!({"ids": [layer], "zoom": "big"})).is_err());
 }
 
+/// A size bound to a variable lets go of it when a crop ratio reshapes the box, as a resize makes
+/// it, so the ratio holds; the variable stays as it was.
+#[test]
+fn a_crop_ratio_detaches_a_bound_size() {
+    let mut s = Session::new();
+    let layer = image_layer(&mut s);
+    ex(&mut s, "variable.createCollection", json!({"name": "Tokens"}));
+    ex(&mut s, "variable.create", json!({"collection": "Tokens", "name": "side", "type": "number", "value": 200}));
+    ex(&mut s, "variable.bind", json!({"ids": [layer], "field": "width", "variable": "side"}));
+    ex(&mut s, "image.crop", json!({"ids": [layer]}));
+    let variables = s.doc().unwrap().variables.clone();
+    let r = ex(&mut s, "image.cropRatio", json!({"ids": [layer], "ratio": "1:1"}));
+    let (w, h) = size(&s, layer);
+    assert!((w - h).abs() < 1e-6, "square: {w}×{h}");
+    assert_eq!((r["width"].as_f64().unwrap(), r["height"].as_f64().unwrap()), (w, h), "it reports the size the layer took");
+    assert!(s.doc().unwrap().node(layer).unwrap().bound.is_empty(), "the width lets go of the variable");
+    assert_eq!(s.doc().unwrap().variables, variables, "the variable is left alone");
+}
+
+/// In auto layout, a box the layer's maximum size won't let it take is refused, for a ratio and
+/// for Resize to fit, and nothing changes; one that fits is taken as asked.
+#[test]
+fn crop_box_edits_the_auto_layout_wont_allow_are_refused() {
+    let mut s = Session::new();
+    let layer = image_layer(&mut s);
+    let frame = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300}))["id"]).unwrap();
+    ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": frame}));
+    ex(&mut s, "node.set", json!({"ids": [frame], "props": {"layout": "horizontal"}}));
+    ex(&mut s, "node.set", json!({"ids": [layer], "props": {"maxWidth": 200}}));
+    ex(&mut s, "image.crop", json!({"ids": [layer]}));
+    let doc = s.doc().unwrap().clone();
+    // 16:9 at the box's area and the whole picture are both wider than 200.
+    for (cmd, p) in [("image.cropRatio", json!({"ids": [layer], "ratio": "16:9"})), ("image.resizeToFit", json!({"ids": [layer]}))] {
+        let err = s.execute(cmd, &p).unwrap_err();
+        assert!(matches!(err, crate::EngineError::Disabled(..)) && err.to_string().contains("auto layout"), "{cmd}: {err}");
+        assert_eq!(s.doc().unwrap(), &doc, "{cmd}: nothing changes");
+    }
+    let r = ex(&mut s, "image.cropRatio", json!({"ids": [layer], "ratio": "1:1"}));
+    assert_eq!((r["width"].as_f64().unwrap(), r["height"].as_f64().unwrap()), size(&s, layer), "1:1 fits and is taken");
+}
+
+/// Ratios too far out to draw a box for are refused, and nothing changes.
+#[test]
+fn extreme_crop_ratios_are_refused() {
+    let mut s = Session::new();
+    let layer = image_layer(&mut s);
+    ex(&mut s, "image.crop", json!({"ids": [layer]}));
+    let doc = s.doc().unwrap().clone();
+    for ratio in [json!(1e300), json!(1e-300), json!(f64::MAX), json!("1e308:1e-308"), json!("1:inf"), json!("1e-320:1")] {
+        assert!(s.execute("image.cropRatio", &json!({"ids": [layer], "ratio": ratio})).is_err(), "{ratio}");
+        assert_eq!(s.doc().unwrap(), &doc, "{ratio}: nothing changes");
+    }
+}
+
 /// Resize to fit (`image.resizeToFit`): the layer takes the image's whole rectangle, so it has the
 /// image's proportions and the picture stays where it is on the page. One undo step. A layer
 /// without an image fill is refused.

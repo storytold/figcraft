@@ -766,9 +766,10 @@ pub struct UiState {
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
-    /// The aspect ratio chosen in crop mode's bar (`image.cropRatio`), which resizing the layer
-    /// then keeps; `None` is Free.
-    pub crop_ratio: Option<&'static str>,
+    /// The aspect ratio chosen in crop mode's bar (`image.cropRatio`) and the box's width over
+    /// height when it took it, which resizing the layer then keeps; `None` is Free, as it becomes
+    /// once the box has another shape (an undo).
+    pub crop_ratio: Option<(&'static str, f64)>,
     /// The fill picker's preview of a video fill (play, pause, scrub), drawn on the canvas only.
     pub(crate) video_preview: Option<widgets::video_fill::VideoPreview>,
     /// The colour picker's popover while it is open (its place survives a drag).

@@ -774,11 +774,20 @@ fn crop_box(cmd: &str, s: &Session, p: &Value) -> Result<(CropFill, f64, f64)> {
     Ok((f, w, h))
 }
 
+/// The thinnest side crop mode's box edits make, as a resize does.
+const MIN_SIDE: f64 = 0.01;
+
 /// Layer `id`'s box moved to `(x, y)` in its own axes and sized `w` × `h`, its image fills left
 /// where they are on the page and what's in it where it is: crop mode's box edits. Its size becomes
-/// fixed, as a resize makes it.
-fn reframe(doc: &mut Document, id: NodeId, (x, y, w, h): (f64, f64, f64, f64)) -> Result<()> {
-    let (w, h) = (w.max(0.01), h.max(0.01));
+/// fixed and lets go of a variable it was bound to, as a resize does. A box that can't be drawn,
+/// or that the layer's auto layout won't let it take (a minimum or maximum size), is refused and
+/// nothing changes; otherwise the size it took.
+fn reframe(cmd: &str, doc: &mut Document, id: NodeId, (x, y, w, h): (f64, f64, f64, f64)) -> Result<Value> {
+    if ![x, y, w, h].iter().all(|v| v.is_finite()) || w < MIN_SIDE || h < MIN_SIDE {
+        return Err(bad(cmd, "the box would be too thin or too large to draw"));
+    }
+    let before = doc.clone();
+    let bound = crate::cmd::styles::bound_before(doc, &[id]);
     let world = doc.world_transform(id);
     let t = world * Affine::translate((x, y));
     let n = doc.get(id)?;
@@ -790,7 +799,15 @@ fn reframe(doc: &mut Document, id: NodeId, (x, y, w, h): (f64, f64, f64, f64)) -
     n.child_layout.sizing_h = Sizing::Fixed;
     n.child_layout.sizing_v = Sizing::Fixed;
     n.styles.fill = None;
-    Ok(())
+    crate::cmd::styles::detach_edited(doc, &bound);
+    crate::normalize(doc, &before);
+    let n = doc.get(id)?;
+    let (fw, fh) = (n.width, n.height);
+    if (fw - w).abs() > 1e-6 || (fh - h).abs() > 1e-6 {
+        *doc = before;
+        return Err(EngineError::Disabled(cmd.into(), "the layer's auto layout keeps it from taking that size".into()));
+    }
+    Ok(json!({"width": fw, "height": fh}))
 }
 
 fn crop_ratio(s: &mut Session, p: &Value) -> Result<Value> {
@@ -799,7 +816,8 @@ fn crop_ratio(s: &mut Session, p: &Value) -> Result<Value> {
     let ratio = match get(p, "ratio") {
         Some(Value::String(r)) if r == "original" => f.image.0 / f.image.1,
         Some(Value::String(r)) => {
-            r.split_once(':').and_then(|(a, b)| Some(a.trim().parse::<f64>().ok()? / b.trim().parse::<f64>().ok()?)).unwrap_or(f64::NAN)
+            let side = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+            r.split_once(':').and_then(|(a, b)| Some(side(a)? / side(b)?)).unwrap_or(f64::NAN)
         }
         v => v.and_then(f64_of).unwrap_or(f64::NAN),
     };
@@ -807,13 +825,14 @@ fn crop_ratio(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "ratio: original, \"w:h\" or a number above 0"));
     }
     // About the box's area, no larger than the image, centred where the box was and kept on the image.
+    // Square roots taken apart, so a far-out ratio can't overflow the area.
     let (x0, y0, x1, y1) = f.rect;
-    let (nw, nh) = ((w * h * ratio).sqrt(), (w * h / ratio).sqrt());
+    let (side, k) = ((w * h).sqrt(), ratio.sqrt());
+    let (nw, nh) = (side * k, side / k);
     let fit = (((x1 - x0) * w) / nw).min(((y1 - y0) * h) / nh).min(1.0);
     let (nw, nh) = (nw * fit, nh * fit);
     let at = |mid: f64, len: f64, lo: f64, hi: f64| (mid - len / 2.0).min(hi - len).max(lo);
-    reframe(s.doc_mut()?, f.id, (at(w / 2.0, nw, x0 * w, x1 * w), at(h / 2.0, nh, y0 * h, y1 * h), nw, nh))?;
-    Ok(json!({"width": nw, "height": nh}))
+    reframe(cmd, s.doc_mut()?, f.id, (at(w / 2.0, nw, x0 * w, x1 * w), at(h / 2.0, nh, y0 * h, y1 * h), nw, nh))
 }
 
 fn crop_zoom(s: &mut Session, p: &Value) -> Result<Value> {
@@ -837,11 +856,16 @@ fn crop_zoom(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn resize_to_fit(s: &mut Session, p: &Value) -> Result<Value> {
-    let (f, w, h) = crop_box("image.resizeToFit", s, p)?;
+    let cmd = "image.resizeToFit";
+    let (f, w, h) = crop_box(cmd, s, p)?;
     let (x0, y0, x1, y1) = f.rect;
-    let (nw, nh) = ((x1 - x0) * w, (y1 - y0) * h);
-    reframe(s.doc_mut()?, f.id, (x0 * w, y0 * h, nw, nh))?;
-    Ok(json!({"width": nw, "height": nh}))
+    reframe(cmd, s.doc_mut()?, f.id, (x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h))
+}
+
+/// Ends the gesture of document `uid` (shown or not) as one undo step: crop mode's zoom slider can
+/// lose crop mode under a held drag (the selection changed, the file was switched).
+pub fn end_crop_gesture(s: &mut Session, uid: u64) -> Result<()> {
+    s.commit_interaction_in(uid)
 }
 
 fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
