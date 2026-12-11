@@ -179,6 +179,7 @@ impl FillProbe {
     /// `needed`, rounded to 8 bits a channel as hex keeps it: `from` itself when it already does
     /// once rounded, else the step of hue `from.h` nearest `from` on the saturation by brightness
     /// square (1% steps each way) that does. `None` when no colour of that hue and alpha does.
+    /// Steps are ranked by where their rounded colour sits on the square, as the picker shows it.
     pub fn nearest_passing(&self, from: Hsb, alpha: f32, needed: f32) -> Option<Color> {
         const STEPS: u8 = 100;
         let passes = |c: Color| self.contrast(c.with_alpha(alpha)).ratio >= needed;
@@ -190,12 +191,14 @@ impl FillProbe {
             return Some(rounded(from));
         }
         let step = |i: u8| f32::from(i) / f32::from(STEPS);
-        let far = |c: &Hsb| (c.s - from.s).powi(2) + (c.b - from.b).powi(2);
+        let far = |c: Color| {
+            let c = Hsb::from_color(c);
+            (c.s - from.s).powi(2) + (c.b - from.b).powi(2)
+        };
         (0..=STEPS)
-            .flat_map(|i| (0..=STEPS).map(move |k| Hsb { h: from.h, s: step(i), b: step(k) }))
-            .filter(|c| passes(rounded(*c)))
-            .min_by(|a, b| far(a).total_cmp(&far(b)))
-            .map(rounded)
+            .flat_map(|i| (0..=STEPS).map(move |k| rounded(Hsb { h: from.h, s: step(i), b: step(k) })))
+            .filter(|c| passes(*c))
+            .min_by(|a, b| far(*a).total_cmp(&far(*b)))
     }
 
     /// The lines on a saturation (x, 0..=1) by brightness (y, 0..=1) square of `hue` where the
