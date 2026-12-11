@@ -1347,7 +1347,7 @@ fn export_video(b: &mut dyn Backend, a: &Map<String, Value>, ids: Option<Vec<u64
         Some([id]) => params["node"] = json!(id),
         Some(_) => return Err("webm exports one layer's timeline, or the whole page's without `ids`".into()),
     }
-    for k in ["scale", "path", "contentsOnly", "includeBoundingBox"] {
+    for k in ["scale", "size", "path", "contentsOnly", "includeBoundingBox"] {
         if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
             params[k] = v.clone();
         }

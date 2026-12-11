@@ -694,12 +694,13 @@ whatever FigCraft's settings say, as above.
   and a segment whose properties ease differently is sampled into linear stops. Gradient and
   stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
   0 and nothing is written. Without `path` the CSS comes back as `text`.
-- **Motion as video**: `motion.export {format: "webm", page?, node?, scale?, contentsOnly?,
+- **Motion as video**: `motion.export {format: "webm", page?, node?, scale? | size?, contentsOnly?,
   includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a `path` ending in
   `.webm`, or File ▸ Export animation as WebM…) renders every frame of the page's timeline at its
   frame rate, with every track played, and writes them as a VP9 video in a WebM file, BT.709,
   each frame lasting 1/fps so the file's duration counts the last one. A frame is the layer's export (the
-  whole page's without `node`) as a PNG export draws it at `scale` (default 1), in sRGB, with what
+  whole page's without `node`) as a PNG export draws it at `scale` (default 1), or at `size` (`2x`, `512w`, `512h`, taken over `scale`
+  as `file.export` takes it, the width or height being the whole video's), in sRGB, with what
   isn't opaque shown over white; all frames show one area, which holds the layers all through the
   timeline. A video holds at most 3600 frames of up to 8192 pixels a side, and 2 billion pixels in
   all: a longer, faster or larger one is refused with what to lower. The browser version has no

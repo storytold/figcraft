@@ -37,15 +37,16 @@ pub struct Frames<'a> {
 }
 
 impl<'a> Frames<'a> {
-    /// The timeline of `page` showing `ids` (exported with `setting`, at `scale`), when it fits the
-    /// budget: at most [`MAX_FRAMES`] frames of [`figcraft_format::video::MAX_SIDE`] pixels a side,
-    /// and [`MAX_PIXELS`] in all.
+    /// The timeline of `page` showing `ids` (exported with `setting`, at `scale`, else at the
+    /// setting's size of the area the frames cover), when it fits the budget: at most
+    /// [`MAX_FRAMES`] frames of [`figcraft_format::video::MAX_SIDE`] pixels a side, and
+    /// [`MAX_PIXELS`] in all.
     pub fn new(
         doc: &'a Document,
         page: NodeId,
         ids: &'a [NodeId],
         setting: &'a ExportSetting,
-        scale: f64,
+        scale: Option<f64>,
         timeline: TimelineSettings,
     ) -> Result<Self> {
         let fps = timeline.fps.max(1);
@@ -56,9 +57,12 @@ impl<'a> Frames<'a> {
                 format!("the timeline is {count} frames long; a video holds at most {MAX_FRAMES}: lower its frame rate or shorten it"),
             ));
         }
-        let mut frames = Frames { doc, page, ids, setting, area: Rect::ZERO, scale, fps, count, width: 0, height: 0 };
+        let mut frames = Frames { doc, page, ids, setting, area: Rect::ZERO, scale: 1.0, fps, count, width: 0, height: 0 };
         let area = (0..count).filter_map(|i| export_area(&frames.at(i), ids, setting)).reduce(|a, b| a.union(b));
         frames.area = area.ok_or_else(|| EngineError::Disabled(CMD.into(), "nothing to export".into()))?;
+        // A size ("2x", "512w") applies to the whole video's area, as it does to one image's.
+        let scale = scale.unwrap_or_else(|| setting.size.scale_for(frames.area.width(), frames.area.height()));
+        frames.scale = scale;
         let (w, h) = figcraft_render::area_pixels(frames.area, scale);
         let max = f64::from(figcraft_format::video::MAX_SIDE);
         if w > max || h > max {
@@ -102,7 +106,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let (page, ids) = super::smil::targets(s, p)?;
     let doc = s.doc()?;
     let setting = super::smil::export_setting(p, "png")?;
-    let scale = num_or(p, "scale", 1.0).clamp(0.01, ExportSize::MAX_SCALE);
+    // As file.export: `size` (parsed into the setting) wins over `scale`.
+    let sized = p.get("size").is_some_and(|v| !v.is_null());
+    let scale = (!sized).then(|| num_or(p, "scale", 1.0).clamp(0.01, ExportSize::MAX_SCALE));
     let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
     let frames = Frames::new(doc, page, &ids, &setting, scale, timeline)?;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));

@@ -17,6 +17,14 @@ fn webm_exports_one_layers_timeline_as_a_video() {
     assert!(r["data"].as_str().is_some_and(|d| !d.is_empty()), "the file comes back as base64 without a path");
     assert!(c.err("export", json!({"ids": [id, other], "format": "webm"})).contains("one layer"));
 
+    // `size` sets the resolution as for an image: 2x doubles it, 120w makes the whole video that wide.
+    let one = r["width"].as_u64().unwrap();
+    let double = c.ok("export", json!({"ids": [id], "format": "webm", "size": "2x"}));
+    assert!(double["width"].as_u64().unwrap() >= 2 * one - 1, "{double}");
+    let wide = c.ok("export", json!({"ids": [id], "format": "webm", "size": "120w", "scale": 1}));
+    assert_eq!(wide["width"].as_u64(), Some(120), "size wins over scale: {wide}");
+    assert!(c.err("export", json!({"ids": [id], "format": "webm", "size": "huge"})).contains("size"));
+
     // Without `format`, a .webm path asks for the video, not a PNG under that name.
     let dir = std::env::temp_dir().join(format!("figcraft-mcp-webm-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
