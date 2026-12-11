@@ -87,7 +87,8 @@ impl Session {
         if res.is_ok() {
             cmd::styles::detach_edited(&mut doc, &before);
             if ds.view.variant_multi_edit {
-                components::mirror_variant_edits(&mut doc, &it.doc, None, ds.vector_edit.is_some());
+                let edit = components::VariantEdit { paths: ds.vector_edit.is_some(), ..Default::default() };
+                components::mirror_variant_edits(&mut doc, &it.doc, edit);
             }
             normalize(&mut doc, &it.doc);
             // The same preview again (a handle held still) keeps the document: a new one would

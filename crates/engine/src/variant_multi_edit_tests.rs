@@ -424,6 +424,59 @@ fn moving_all_points_leaves_the_counterpart_in_place() {
 }
 
 #[test]
+fn a_new_path_leaves_the_counterpart_alone() {
+    let mut s = Session::new();
+    let [small, large] = set_of(&mut s, |s, v, k| {
+        let x = 10.0 + 20.0 * k as f64;
+        ex(s, "vector.create", json!({"points": [[x, 10.0], [x + 40.0, 10.0]], "closed": false, "parent": v, "name": "Line"}));
+    });
+    let (line_s, line_l) = (layer(&s, small, "Line"), layer(&s, large, "Line"));
+    let before = node(&s, line_l);
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    // The same straight line, twice as long: what doubling its width also makes.
+    ex(&mut s, "node.set", json!({"id": line_s, "props": {"path": "M 0 0 L 80 0"}}));
+    assert!(node(&s, line_s).width > before.width, "the edited line grew");
+    assert_eq!(node(&s, line_l), before, "the other line is as it was");
+}
+
+#[test]
+fn binding_a_texts_fill_keeps_the_counterparts_own_opacity() {
+    use figcraft_color::{Color, Paint};
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    {
+        let doc = s.ds_mut().unwrap().doc_mut();
+        let mut faint = Paint::solid(Color::from_hex("#00ff00").unwrap());
+        faint.opacity = 0.25;
+        if let figcraft_doc::NodeKind::Text(t) = &mut doc.node_mut(label_s).unwrap().kind {
+            t.style.fills = Some(vec![faint]);
+        }
+        doc.node_mut(label_l).unwrap().fills[0].opacity = 0.5;
+    }
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "ink", "type": "color", "value": "#111111"}));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "variable.bind", json!({"ids": [label_s], "field": "fill", "variable": "ink"}));
+    assert_eq!(node(&s, label_s).fills[0].opacity, 0.25, "the characters' fill became the layer's");
+    assert!(node(&s, label_l).bound.contains_key("fill"));
+    assert_eq!(node(&s, label_l).fills[0].opacity, 0.5, "its own opacity stays");
+}
+
+#[test]
+fn the_radius_of_every_corner_reaches_every_corner() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "node.set", json!({"id": bg_s, "props": {"cornerRadius": [5, 0, 0, 0]}}));
+    ex(&mut s, "node.set", json!({"id": bg_l, "props": {"cornerRadius": [1, 2, 3, 4]}}));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    // The top-left corner has the radius already: three corners change.
+    ex(&mut s, "node.set", json!({"id": bg_s, "props": {"cornerRadius": 5}}));
+    assert_eq!(node(&s, bg_l).corners.radii, [5.0; 4]);
+}
+
+#[test]
 fn binding_a_translucent_colour_keeps_each_counterparts_own_opacity() {
     let mut s = Session::new();
     let [small, large, _] = set(&mut s);

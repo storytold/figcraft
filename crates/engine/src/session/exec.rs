@@ -143,7 +143,7 @@ impl Session {
             // Before the checks, so the variants the edit reached are checked too.
             .and_then(|v| {
                 guard::run(id, || {
-                    self.mirror_variant_edits(spec, &before);
+                    self.mirror_variant_edits(spec, params, &before);
                     Ok(v)
                 })
             })
@@ -283,7 +283,7 @@ impl Session {
     /// edits inside variants to the set's other variants ([`components::mirror_variant_edits`]), in
     /// the same undo step. Undoable edits only: file, version, branch, live-session and library
     /// commands put back or bring in documents rather than edit layers.
-    fn mirror_variant_edits(&mut self, spec: &CommandSpec, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
+    fn mirror_variant_edits(&mut self, spec: &CommandSpec, params: &Value, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
         const NOT_EDITS: &[&str] = &["file.", "version.", "branch.", "collab.", "library."];
         let Some((bdoc, _, _, uid)) = before else { return };
         if !spec.history || NOT_EDITS.iter().any(|p| spec.id.starts_with(p)) {
@@ -293,7 +293,8 @@ impl Session {
         if ds.view.variant_multi_edit && !Arc::ptr_eq(&ds.doc, bdoc) {
             // Path commands and vector edit mode edit points: a vector's box follows from them.
             let paths = ds.vector_edit.is_some() || spec.id.starts_with("vector.");
-            components::mirror_variant_edits(ds.doc_mut(), bdoc, None, paths);
+            let props = params.get("props").and_then(Value::as_object);
+            components::mirror_variant_edits(ds.doc_mut(), bdoc, components::VariantEdit { text: None, paths, props });
         }
     }
 

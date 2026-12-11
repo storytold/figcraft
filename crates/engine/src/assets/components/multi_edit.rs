@@ -126,16 +126,29 @@ impl Move {
     }
 }
 
+/// What an edit to carry to the other variants was, as far as the caller knows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VariantEdit<'a> {
+    /// A text edit of this layer: only its fields go over.
+    pub text: Option<NodeId>,
+    /// The edit moved points (vector edit mode, a path command): a vector's box and place follow
+    /// from its points and stay each vector's own.
+    pub paths: bool,
+    /// The `node.set` properties a command set: a new `path` is a path edit too, and
+    /// `cornerRadius` sets every corner where one corner's field sets that corner.
+    pub props: Option<&'a Map<String, Value>>,
+}
+
 /// Carry the property edits made to layers inside variants since `before` to their counterparts:
 /// the layers at the same name path ([`name_path`]) in each other variant of the set, whatever
 /// their type. Each changed field goes over on its own, and only where the counterpart has such a
 /// field; a move or turn goes to each counterpart from where it is. A layer the edit added,
 /// removed, moved in the tree or changed into another type, a layer the edit changed itself and
 /// the variants themselves are left alone, as is what a counterpart inside an instance takes from
-/// its main. With `text` (a text edit of that layer), only that layer's fields go over. With
-/// `paths` (the edit moved points: vector edit mode, a path command), a vector's box and place
-/// follow from its points and stay each vector's own.
-pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<NodeId>, paths: bool) {
+/// its main. `edit` says what the edit was, as far as the caller knows.
+pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: VariantEdit) {
+    let text = edit.text;
+    let paths = edit.paths || edit.props.is_some_and(|p| p.contains_key("path"));
     // shortcut: an edit of more layers than this (a file replaced whole) isn't mirrored; raise it if
     // a real variant edit ever goes past it.
     let Some(changed) = doc.changed_ids(before, 10_000) else { return };
@@ -184,7 +197,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
             }
         }
         let mut props = vec![size];
-        props.extend(corner_props(old, new));
+        props.extend(corner_props(old, new, edit.props));
         props.retain(|p| !p.is_empty());
         if changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() {
             continue;
@@ -245,14 +258,18 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
 }
 
 /// `old` with its paints as binding or unbinding their colours as in `new` leaves them
-/// ([`styles::bind_variable`]: a bound colour's alpha moves out of the opacity, an unbound one's
-/// back into it), so that is no edit of their own.
+/// ([`styles::bind_variable`]: a text's characters' own fills become the layer's before a fill is
+/// bound, a bound colour's alpha moves out of the opacity, an unbound one's back into it), so that
+/// is no edit of their own: each counterpart's binding does it to its own paints.
 fn rebound(old: &Node, new: &Node) -> Node {
+    let var = |n: &Node, fills: bool, i: usize| lists::paint_binding_key(n, fills, i).and_then(|k| n.bound.get(k)).cloned();
     let mut out = old.clone();
-    for (fills, len) in [(true, old.fills.len()), (false, old.strokes.len())] {
+    if (0..new.fills.len()).any(|i| var(new, true, i).is_some_and(|v| var(old, true, i).as_ref() != Some(&v))) {
+        lists::take_character_fills(&mut out);
+    }
+    for (fills, len) in [(true, out.fills.len()), (false, out.strokes.len())] {
         for i in 0..len {
-            let var = |n: &Node| lists::paint_binding_key(n, fills, i).and_then(|k| n.bound.get(k)).cloned();
-            let (was, now) = (var(old), var(new));
+            let (was, now) = (var(old, fills, i), var(new, fills, i));
             if was != now {
                 let field = format!("{}/{i}/color", if fills { "fills" } else { "strokes" });
                 styles::rebind_paint_alpha(&mut out.fills, &mut out.strokes, &field, now.is_some());
@@ -287,15 +304,21 @@ fn follows(n: &Node, is_w: bool) -> bool {
 
 /// The `node.set` corner properties of the corners `new` has where they differ from `old`'s, each
 /// on its own, so a counterpart that can't take one (a corner style on a polygon) takes the rest.
-/// A radius edit of every corner is the radius field's (a vector's radius rounds its points); of
-/// some corners, those corners' own fields, and the other corners stay the counterpart's.
-fn corner_props(old: &Node, new: &Node) -> Vec<Map<String, Value>> {
+/// The radius field (`cornerRadius` in `props`, the command's) sets every corner, and a vector's
+/// points; one corner's field (or, not knowing, an edit that leaves the corners unlike) sets those
+/// corners it changed, and the other corners stay the counterpart's.
+fn corner_props(old: &Node, new: &Node, props: Option<&Map<String, Value>>) -> Vec<Map<String, Value>> {
     let (a, b) = (&old.corners, &new.corners);
     let r = b.radii;
     let edited: Vec<usize> = (0..4).filter(|i| a.radii[*i] != r[*i]).collect();
     let uniform = |r: &[f64; 4]| r.iter().all(|x| *x == r[0]);
+    let every = match props {
+        Some(p) if p.contains_key("cornerRadius") => true,
+        Some(p) if CORNERS.iter().any(|k| p.contains_key(*k)) => false,
+        _ => uniform(&r),
+    };
     let mut out = Vec::new();
-    if edited.len() == 4 || (!edited.is_empty() && uniform(&a.radii) && uniform(&r)) {
+    if every && !edited.is_empty() {
         out.push(Map::from_iter([("cornerRadius".to_string(), if uniform(&r) { Value::from(r[0]) } else { Value::from(r.to_vec()) })]));
     } else if !edited.is_empty() {
         out.push(edited.iter().map(|i| (CORNERS[*i].to_string(), Value::from(r[*i]))).collect());
