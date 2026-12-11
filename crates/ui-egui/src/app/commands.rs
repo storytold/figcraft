@@ -292,6 +292,13 @@ impl FigApp {
                     self.ui.left_tab = LeftTab::Assets;
                     self.ui.open_left_panel();
                     self.ui.libraries = true;
+                    self.ui.design_map = false;
+                }
+                "panel.designSystem" => {
+                    self.ui.left_tab = LeftTab::Assets;
+                    self.ui.open_left_panel();
+                    self.ui.libraries = false;
+                    self.ui.design_map = true;
                 }
                 "home" => self.ui.home = true,
                 "home.templates" => {
@@ -393,6 +400,7 @@ impl FigApp {
                         // Crop mode takes the canvas: an open colour picker would edit the same paint.
                         self.ui.picker = None;
                         self.ui.crop = target;
+                        self.ui.crop_ratio = None;
                     }
                 }
                 "canvas.renameLabel" => {

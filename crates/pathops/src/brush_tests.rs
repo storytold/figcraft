@@ -74,6 +74,32 @@ fn scatter_is_spaced_capped_and_repeatable() {
     assert!(moves(&outline(&line(1e6), 1.0, &props(1.0, &dense), &dense).unwrap()) <= MAX_COPIES + 1);
 }
 
+/// A reversed brush on a straight line is the forward one turned half a turn about the line's
+/// middle (scatter copies included, jitter and all), and differs from it for an asymmetric shape.
+#[test]
+fn a_reversed_brush_runs_from_the_end() {
+    let filled = |p: &BezPath, q: Point| p.winding(q) != 0;
+    let mid = Point::new(100.0, 0.0);
+    let grid: Vec<Point> =
+        (0..=207).flat_map(|i| (0..=29).map(move |j| Point::new(-3.3 + f64::from(i) * 0.997, -7.1 + f64::from(j) * 0.493))).collect();
+    for p in PRESETS {
+        let fwd = Brush { size_jitter: 0.5, rotation_jitter: 0.5, scatter: 0.5, seed: 3, ..brush(p.id) };
+        let rev = Brush { reversed: true, ..fwd.clone() };
+        let a = outline(&line(200.0), 10.0, &props(10.0, &fwd), &fwd).unwrap();
+        let b = outline(&line(200.0), 10.0, &props(10.0, &rev), &rev).unwrap();
+        let mirrored = grid.iter().filter(|q| filled(&b, **q) != filled(&a, mid + (mid - **q))).count();
+        assert!(mirrored <= 2, "{}: {mirrored} samples differ from the turned forward brush", p.id);
+    }
+    // The ink brush's blunt start moves to the path's end.
+    let ink = brush("ink");
+    let rev = Brush { reversed: true, ..ink.clone() };
+    let a = outline(&line(200.0), 10.0, &props(10.0, &ink), &ink).unwrap();
+    let b = outline(&line(200.0), 10.0, &props(10.0, &rev), &rev).unwrap();
+    let (start, end) = (Point::new(4.0, 1.0), Point::new(196.0, 1.0));
+    assert!(filled(&a, start) && !filled(&a, end), "forward: blunt start, pointed end");
+    assert!(filled(&b, end) && !filled(&b, start), "reversed: blunt end, pointed start");
+}
+
 #[test]
 fn a_width_profile_scales_the_brush() {
     let b = brush("dots");

@@ -641,6 +641,9 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
         if let Some(v) = boolean(p, "visible") {
             slot.visible = v;
         }
+        if let Some(v) = boolean(p, "showInExport") {
+            slot.show_in_export = v;
+        }
         if let Some(b) = blend(p, "blend") {
             slot.blend = b;
         }

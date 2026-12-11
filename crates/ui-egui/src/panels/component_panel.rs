@@ -41,14 +41,14 @@ pub fn instance_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[No
         NodeKind::Instance { .. } => instance_ui(app, ui, doc, n),
         NodeKind::ComponentSet { description } => {
             properties_ui(app, ui, doc, n.id);
-            description_ui(app, ui, n.id, description);
+            description_ui(app, ui, n.id, description, n.docs_url());
         }
         NodeKind::Component { description, .. } => {
             match variant_set(doc, n.id) {
                 Some(set) => current_variant_ui(app, ui, doc, n, set),
                 None => properties_ui(app, ui, doc, n.id),
             }
-            description_ui(app, ui, n.id, description);
+            description_ui(app, ui, n.id, description, n.docs_url());
         }
         _ => {}
     }
@@ -81,15 +81,69 @@ fn combine_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     });
 }
 
-/// A component's description: a multi-line field, saved when it loses focus.
-fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str) {
+/// A component's description: a multi-line field, saved when it loses focus; and its documentation
+/// link, which the engine refuses unless it is a web link.
+fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str, docs_url: &str) {
     widgets::separator(ui);
     widgets::sublabels(ui, tr("Description"), None);
     if let Some(new) = widgets::multiline_field(ui, Id::unique(("comp_desc", id)), description, tr("Describe how and when to use this component"), 3)
     {
         app.run("node.set", json!({"id": id, "props": {"description": new.chars().take(10_000).collect::<String>()}}));
     }
+    ui.add_space(4.0);
+    widgets::sublabels(ui, tr("Documentation link"), None);
+    row(ui, 32.0, |ui| {
+        let w = (ui.available_width() - widgets::PAD_RIGHT).max(60.0);
+        if let Some(new) = widgets::text_field_named(ui, Id::unique(("comp_docs_url", id)), docs_url, w, tr("Documentation link")) {
+            app.run("node.set", json!({"id": id, "props": {"docsUrl": new}}));
+        }
+    });
+    docs_link(app, ui, docs_url);
     ui.add_space(8.0);
+}
+
+/// Opens a component's documentation link in the browser, through the platform's opener. It
+/// comes from the file (or a library), so it opens only when it passes the same check that
+/// setting one does.
+pub(crate) fn open_docs(app: &mut FigApp, url: &str) {
+    if let Ok(url) = figcraft_engine::doc_urls::check_docs_url(url) {
+        app.services.open_url(&url);
+    }
+}
+
+/// A component's documentation link as a row that opens it; nothing when it has none.
+pub(crate) fn docs_link(app: &mut FigApp, ui: &mut Ui, url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    row(ui, 24.0, |ui| {
+        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        icons::paint(ui.painter(), ir, Icon::Link, t.icon_secondary);
+        let label = tr("View documentation");
+        let resp = ui.add(egui::Label::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.accent_text)).sense(Sense::click()));
+        crate::a11y::link(&resp, label);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.on_hover_text(url).clicked() {
+            open_docs(app, url);
+        }
+    });
+}
+
+/// A component's description and documentation link (from
+/// [`figcraft_engine::components::component_docs`]), read-only.
+pub(crate) fn docs_ui(app: &mut FigApp, ui: &mut Ui, description: &str, url: &str) {
+    if !description.is_empty() {
+        let t = Tokens::get(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.add_space(crate::widgets::PAD);
+            ui.add(egui::Label::new(egui::RichText::new(description).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
+        });
+    }
+    docs_link(app, ui, url);
+    ui.add_space(4.0);
 }
 
 /// Local components (and component sets, not their variants), for swap menus: (id, label), page
@@ -1016,21 +1070,10 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             app.run("component.goToMain", json!({"id": id}));
         }
     });
-    // The main component's description (the set's when the variant has none).
-    let desc = [Some(*component), set]
-        .into_iter()
-        .flatten()
-        .filter_map(|c| match doc.node(c).map(|n| &n.kind) {
-            Some(NodeKind::Component { description, .. } | NodeKind::ComponentSet { description }) => Some(description.trim().to_string()),
-            _ => None,
-        })
-        .find(|d| !d.is_empty());
-    if let Some(d) = desc {
-        ui.horizontal(|ui| {
-            ui.add_space(crate::widgets::PAD);
-            ui.add(egui::Label::new(egui::RichText::new(d).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
-        });
-        ui.add_space(4.0);
+    // The main component's description and documentation link (the set's when the variant has none).
+    let (description, url) = figcraft_engine::components::component_docs(doc, id);
+    if !(description.is_empty() && url.is_empty()) {
+        docs_ui(app, ui, &description, &url);
     }
     // A nested instance inside a main component can expose its properties on the main's instances.
     if nested_in_main(doc, id) {

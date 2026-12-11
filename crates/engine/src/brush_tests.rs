@@ -66,6 +66,31 @@ fn brushes_draw_along_the_stroke_and_outline_to_vectors() {
 }
 
 #[test]
+fn a_reversed_brush_draws_from_the_end_and_survives_a_reopen() {
+    let mut s = Session::new();
+    let v = line(&mut s);
+    // The ink brush starts blunt and ends in a long thin tail.
+    s.execute("node.set", &json!({"id": v, "props": {"brush": "ink"}})).unwrap();
+    let svg = |s: &Session| figcraft_svg::export_svg(s.doc().unwrap(), &[v], &figcraft_svg::SvgOptions::default()).unwrap();
+    let forward = svg(&s);
+    assert!(alpha(&s, 4.0, 1.0) > 200 && alpha(&s, 196.0, 1.0) == 0, "forward: blunt at the start");
+    s.execute("node.set", &json!({"id": v, "props": {"brush": {"preset": "ink", "reversed": true}}})).unwrap();
+    assert!(alpha(&s, 196.0, 1.0) > 200 && alpha(&s, 4.0, 1.0) == 0, "reversed: blunt at the end");
+    assert_eq!(s.execute("node.get", &json!({"id": v})).unwrap()["brush"]["reversed"], json!(true));
+    assert_ne!(svg(&s), forward, "SVG draws it reversed too");
+    assert!(figcraft_pdf::export_nodes_pdf(s.doc().unwrap(), &[v]).is_ok());
+    // Saved and opened again: still reversed.
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let (doc, _) = figcraft_format::load_bytes(&bytes).unwrap();
+    assert!(doc.node(v).and_then(|n| n.stroke.brush.as_ref()).is_some_and(|b| b.reversed));
+    // `stroke.brush` takes it as well.
+    s.execute("stroke.brush", &json!({"ids": [v], "preset": "ink"})).unwrap();
+    assert!(alpha(&s, 4.0, 1.0) > 200, "a fresh brush runs forward");
+    s.execute("stroke.brush", &json!({"ids": [v], "preset": "ink", "reversed": true})).unwrap();
+    assert!(alpha(&s, 196.0, 1.0) > 200);
+}
+
+#[test]
 fn pressure_becomes_a_width_profile() {
     let pts: Vec<Point> = (0..=10).map(|i| Point::new(f64::from(i) * 10.0, 0.0)).collect();
     assert!(pressure_profile(&pts, &[None; 11]).is_none(), "a mouse: a plain stroke");

@@ -120,10 +120,15 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
         }
     };
     widgets::setting_row(ui, tr("Brush"), |ui| {
-        // A brush shows its look across the label area (its name on hover), as the width profile does.
+        // The dropdown and the direction share the control's width, as the width profile and its
+        // flip do. A brush shows its look across the label area (its name on hover).
+        let width = widgets::SETTING_CONTROL - 24.0 - ui.spacing().item_spacing.x;
         let resp = match &brush {
-            Some(Some(b)) => widgets::dropdown_art(ui, label, widgets::SETTING_CONTROL, |pt, r| brush_art(pt, r, b, t.icon_secondary)),
-            _ => widgets::dropdown(ui, label, widgets::SETTING_CONTROL, None),
+            Some(Some(b)) => widgets::dropdown_art(ui, label, width, |pt, r| {
+                let look = Brush { reversed: b.reversed, custom: b.custom.clone(), ..Brush::new(b.preset.as_str()) };
+                brush_art(pt, r, &look, t.icon_secondary);
+            }),
+            _ => widgets::dropdown(ui, label, width, None),
         };
         a11y::combo(&resp, tr("Brush"), label, a11y::menu_open(&resp));
         menu_popup(&resp).show(|ui| {
@@ -163,6 +168,15 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
                 }
             }
         });
+        // Direction: the brush runs from the path's end to its start.
+        let reversed = brush.as_ref().and_then(|b| b.as_ref()).is_some_and(|b| b.reversed);
+        let flip = icons::button(ui, Icon::FlipH, 24.0, reversed, tr("Reverse brush direction"));
+        a11y::toggle(&flip, tr("Reverse brush direction"), reversed);
+        if flip.clicked()
+            && let Some(Some(b)) = &brush
+        {
+            app.set_props(ids, json!({"brush": Brush { reversed: !b.reversed, ..b.sanitized() }}));
+        }
     });
     // A scatter brush's spacing and jitter.
     let Some(Some(b)) = brush.filter(|b| b.as_ref().and_then(unit).is_some_and(|(k, _)| k == BrushKind::Scatter)) else {

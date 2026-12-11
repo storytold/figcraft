@@ -20,7 +20,7 @@ pub const SEP: &str = "-";
 
 /// Extra search terms the Actions palette reads, by command id: a name a feature had before it was
 /// renamed, so people who know the old name still find the command. Never shown.
-pub static SEARCH_ALIASES: &[(&str, &str)] = &[("view.devMode", "Dev Mode")];
+pub static SEARCH_ALIASES: &[(&str, &str)] = &[("view.devMode", "Dev Mode"), ("designSystem.open", "Component dependencies")];
 
 pub static MENU: &[MenuItem] = &[
     // File
