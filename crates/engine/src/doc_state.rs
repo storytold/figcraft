@@ -57,6 +57,18 @@ pub struct TextEdit {
     /// An IME composition in progress, shown inline at the caret; the document gets it on commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preedit: Option<Preedit>,
+    /// The other text layers edited at the same time, each with its own caret: typing, deleting
+    /// and caret keys apply to every one of them as they do to `id` (see `textedit::begin_many`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<TextCaret>,
+}
+
+/// A text layer edited alongside [`TextEdit::id`], and its caret and selection anchor (char indices).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextCaret {
+    pub id: NodeId,
+    pub caret: usize,
+    pub anchor: usize,
 }
 
 /// IME composition text (not yet in the document) and the IME's cursor inside it (chars).

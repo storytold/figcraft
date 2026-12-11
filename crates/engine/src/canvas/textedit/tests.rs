@@ -644,3 +644,28 @@ fn copied_text_layers_join_one_per_line_with_their_runs_in_place() {
     assert_eq!(joined.text, "ab\ncdé");
     assert_eq!(joined.spans.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>(), [(0, 2), (3, 6)]);
 }
+
+#[test]
+fn typing_into_several_text_layers_edits_each_from_its_own_caret_in_one_undo_step() {
+    let (mut s, a) = setup("One");
+    let texts = ["Second", "Third layer"].map(|t| {
+        let r = s.execute("text.create", &json!({"text": t, "x": 0, "y": 100})).unwrap();
+        crate::params::id_of(&r["id"]).unwrap()
+    });
+    let [b, c] = texts;
+    let undo_before = s.ds().unwrap().history.undo.len();
+    s.execute("text.edit.begin", &json!({"ids": [a, b, c]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": " word"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Backspace"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    assert!(s.ds().unwrap().text_edit.is_none());
+    for (id, was) in [(a, "One"), (b, "Second"), (c, "Third layer")] {
+        assert_eq!(data(&s, id).characters, format!("{was} wor"));
+    }
+    assert_eq!(s.ds().unwrap().history.undo.len(), undo_before + 1);
+    s.undo().unwrap();
+    for (id, was) in [(a, "One"), (b, "Second"), (c, "Third layer")] {
+        assert_eq!(data(&s, id).characters, was);
+    }
+}

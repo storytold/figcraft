@@ -705,12 +705,23 @@ pub fn specs() -> Vec<CommandSpec> {
                 ok()
             }
         ),
-        spec!("text.edit.begin", "Edit text", "{id, caret? (char index; default select all)}", false, |s, p| {
-            let id = req_id("text.edit.begin", p, "id")?;
-            let caret = num(p, "caret").map(|c| c.max(0.0) as usize);
-            textedit::begin(s, id, caret, false)?;
-            ok()
-        }),
+        spec!(
+            "text.edit.begin",
+            "Edit text",
+            "{id, caret? (char index; default select all)} | {ids}  several text layers at once, all of each one's text selected: typing, deleting and caret keys apply to every one from its own caret, one undo step",
+            false,
+            |s, p| {
+                if get(p, "ids").is_some_and(|v| !v.is_null()) {
+                    let ids = req_targets("text.edit.begin", s, p)?;
+                    textedit::begin_many(s, &ids)?;
+                    return ok();
+                }
+                let id = req_id("text.edit.begin", p, "id")?;
+                let caret = num(p, "caret").map(|c| c.max(0.0) as usize);
+                textedit::begin(s, id, caret, false)?;
+                ok()
+            }
+        ),
         spec!("text.edit.insert", "Type text", "{text}", true, |s, p| {
             let t = string(p, "text").unwrap_or_default();
             textedit::insert(s, &t)?;
@@ -764,6 +775,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Some(te) => json!({
                     "id": te.id, "caret": te.caret, "anchor": te.anchor, "text": textedit::selected_text(s),
                     "preedit": te.preedit.map(|p| json!({"text": p.text, "cursor": p.cursor})),
+                    "others": te.others,
                 }),
                 None => Value::Null,
             })

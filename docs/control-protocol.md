@@ -377,7 +377,8 @@ Returns `{"command": id}` for shortcuts.
 ### `ui.type {text}`
 
 Type into the text being edited (start editing with a double-click, `text.edit.begin {id}`, or the
-text tool).
+text tool). `text.edit.begin {ids}` (or Enter with several text layers selected) edits them all at
+once: each keystroke applies to every one from its own caret.
 
 ### `ui.input {events}`
 

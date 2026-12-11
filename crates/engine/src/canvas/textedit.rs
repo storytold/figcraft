@@ -5,7 +5,7 @@ use std::sync::{LazyLock, Mutex};
 
 use figcraft_doc::{Document, ImageData, ListStyle, NodeId, NodeKind, TextData};
 
-use crate::{EngineError, Preedit, Result, Session, TextEdit};
+use crate::{EngineError, Preedit, Result, Session, TextCaret, TextEdit};
 
 /// Most committed UTF-8 bytes an outgoing IME snapshot may describe.
 ///
@@ -134,11 +134,64 @@ pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -
         Some(c) => (c.min(n), c.min(n)),
         None => (n, 0),
     };
-    ds.text_edit = Some(TextEdit { id, caret, anchor, created, editing_session: next_editing_session(), preedit: None });
+    ds.text_edit = Some(TextEdit { id, caret, anchor, created, editing_session: next_editing_session(), preedit: None, others: Vec::new() });
     ds.selection = vec![id];
     ds.revision += 1;
     s.live_text_notice(id);
     Ok(())
+}
+
+/// Start editing the text layers `ids` at once, all of each one's text selected: typing, deleting
+/// and caret keys then apply to every one of them from its own caret, and the session is still one
+/// undo step. The first is the layer the IME and the panels follow. Layers that aren't text, a
+/// board object's text and a widget's field are left out (an error when none is left).
+pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
+    let doc = s.doc()?;
+    let mut texts: Vec<NodeId> = Vec::new();
+    for &id in ids {
+        if !texts.contains(&id) && doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) && tabs_between_texts(doc, id) {
+            texts.push(id);
+        }
+    }
+    let Some((&first, rest)) = texts.split_first() else { return Err(EngineError::Other("select text layers to edit".into())) };
+    let others = rest
+        .iter()
+        .map(|&id| {
+            let n = doc.node(id).and_then(|n| n.kind.text()).map_or(0, TextData::char_count);
+            TextCaret { id, caret: n, anchor: 0 }
+        })
+        .collect();
+    begin(s, first, None, false)?;
+    let ds = s.ds_mut()?;
+    if let Some(te) = ds.text_edit.as_mut() {
+        te.others = others;
+    }
+    ds.selection = texts;
+    Ok(())
+}
+
+/// Run `f` on the edited layer, then on each layer edited with it ([`TextEdit::others`]) standing
+/// in as the edited layer, so every one takes the same step from its own caret. Returns what `f`
+/// returned for the first layer; a step that ends the edit (Escape) isn't repeated.
+fn each_layer<R>(s: &mut Session, mut f: impl FnMut(&mut Session) -> Result<R>) -> Result<R> {
+    let first = f(s)?;
+    let Some(mut te) = s.ds()?.text_edit.clone() else { return Ok(first) };
+    if te.others.is_empty() {
+        return Ok(first);
+    }
+    let mut kept = Vec::with_capacity(te.others.len());
+    for o in std::mem::take(&mut te.others) {
+        s.ds_mut()?.text_edit = Some(TextEdit { id: o.id, caret: o.caret, anchor: o.anchor, preedit: None, ..te.clone() });
+        // A layer that can't take the step any more (a collaborator deleted it) leaves the edit.
+        if f(s).is_ok()
+            && let Some(t) = s.ds()?.text_edit.as_ref()
+        {
+            kept.push(TextCaret { id: t.id, caret: t.caret, anchor: t.anchor });
+        }
+    }
+    te.others = kept;
+    s.ds_mut()?.text_edit = Some(te);
+    Ok(first)
 }
 
 /// Finish editing: an empty new text layer is removed; the session becomes one undo step.
@@ -167,7 +220,6 @@ pub fn end(s: &mut Session) -> Result<()> {
     if empty {
         let doc = s.doc_mut()?;
         let _ = doc.remove(te.id);
-        s.ds_mut()?.selection.clear();
     }
     if empty && te.created {
         // Nothing to undo for a text box that was never filled. The gesture snapshot was taken
@@ -183,6 +235,15 @@ pub fn end(s: &mut Session) -> Result<()> {
             it.doc = doc;
         }
     }
+    // The layers edited with it go the same way when emptied.
+    for o in &te.others {
+        if text_of(s, o.id).is_ok_and(|t| t.characters.trim().is_empty()) {
+            let _ = s.doc_mut()?.remove(o.id);
+        }
+    }
+    let ds = s.ds_mut()?;
+    let doc = ds.doc.clone();
+    ds.selection.retain(|id| doc.node(*id).is_some());
     s.commit_interaction()?;
     let ds = s.ds_mut()?;
     if let Some(o) = owner {
@@ -263,6 +324,11 @@ pub enum ImeInsertion {
 /// Type (or paste) `text` replacing the selection. Line endings are normalised and other control
 /// characters dropped, so pasted plain text from any platform lands cleanly.
 pub fn insert(s: &mut Session, text: &str) -> Result<()> {
+    each_layer(s, |s| insert_one(s, text))
+}
+
+/// [`insert`] in the edited layer alone.
+fn insert_one(s: &mut Session, text: &str) -> Result<()> {
     insert_model(s, text, false).map(|_| ())
 }
 
@@ -290,7 +356,7 @@ fn clear_composition(s: &mut Session) -> Result<()> {
 /// control-character removal are application transformations and are reported as
 /// [`ImeInsertion::Transformed`]. Like stock `TextEdit`, a bare `"\n"`/`"\r"` commit is ignored.
 pub fn insert_ime_commit(s: &mut Session, text: &str) -> Result<ImeInsertion> {
-    insert_model(s, text, true)
+    each_layer(s, |s| insert_model(s, text, true))
 }
 
 /// Insert committed text, optionally as an IME commit: normalize line endings, drop control
@@ -442,12 +508,14 @@ fn list_key(s: &mut Session, key: &str, shift: bool) -> Result<bool> {
 /// Tab and Shift+Tab. Returns whether anything changed (text that isn't a list and items already
 /// at the deepest level stay as they are).
 pub fn list_indent(s: &mut Session, out: bool) -> Result<bool> {
-    let Some(id) = s.ds()?.text_edit.as_ref().map(|te| te.id) else { return Ok(false) };
-    let before = text_of(s, id)?;
-    if !list_key(s, "Tab", out)? {
-        return Ok(false);
-    }
-    Ok(text_of(s, id)? != before)
+    each_layer(s, |s| {
+        let Some(id) = s.ds()?.text_edit.as_ref().map(|te| te.id) else { return Ok(false) };
+        let before = text_of(s, id)?;
+        if !list_key(s, "Tab", out)? {
+            return Ok(false);
+        }
+        Ok(text_of(s, id)? != before)
+    })
 }
 
 /// Whether Tab in text layer `id` moves between text layers: not in a board object's text (a
@@ -613,10 +681,17 @@ fn word_right(chars: &[char], mut i: usize) -> usize {
 
 /// A named key: Backspace, Delete, Left, Right, Up, Down, Home, End, Enter, Tab, Escape, SelectAll.
 /// Tab and Shift+Tab outside a list, a code block, a board object and a widget's field edit the
-/// next or previous text layer ([`tab_to_next_text`]).
+/// next or previous text layer ([`tab_to_next_text`]); while several layers are edited at once it
+/// types a tab in each. Every key applies to each edited layer from its own caret.
 /// `word` moves or deletes by word, `line` to the line's ends (Up/Down, Home/End: the text's ends);
 /// [`crate::keymap::text_motion`] gives them for the platform's keys. `ArrowLeft` etc. also work.
 pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> Result<()> {
+    let several = s.ds()?.text_edit.as_ref().is_some_and(|te| !te.others.is_empty());
+    each_layer(s, |s| key_one(s, key, shift, word, line, several))
+}
+
+/// [`key`] in the edited layer alone; `several`: other layers are edited with it.
+fn key_one(s: &mut Session, key: &str, shift: bool, word: bool, line: bool, several: bool) -> Result<()> {
     let key = key.strip_prefix("Arrow").unwrap_or(key);
     let Some(te) = s.ds()?.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
     let t = text_of(s, te.id)?;
@@ -632,18 +707,18 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
     // In a code block Tab types two spaces and Enter keeps the line's indent.
     if matches!(key, "Tab" | "Enter") && !word && !line && in_code(s) {
         if key == "Tab" {
-            return if shift { Ok(()) } else { insert(s, figcraft_doc::CODE_TAB) };
+            return if shift { Ok(()) } else { insert_one(s, figcraft_doc::CODE_TAB) };
         }
         let (a, _) = range(&te);
         let start = line_start(&chars, a);
         let indent: String = chars.get(start..a).unwrap_or(&[]).iter().take(256).take_while(|c| matches!(c, ' ' | '\t')).collect();
-        return insert(s, &format!("\n{indent}"));
+        return insert_one(s, &format!("\n{indent}"));
     }
     match key {
         "Escape" => return end(s),
-        "Enter" => return insert(s, "\n"),
-        "Tab" if !word && !line && tabs_between_texts(s.doc()?, te.id) => return tab_to_next_text(s, te.id, shift),
-        "Tab" => return insert(s, "\t"),
+        "Enter" => return insert_one(s, "\n"),
+        "Tab" if !word && !line && !several && tabs_between_texts(s.doc()?, te.id) => return tab_to_next_text(s, te.id, shift),
+        "Tab" => return insert_one(s, "\t"),
         "Backspace" | "Delete" => {
             return edit(s, |t, te| {
                 let (a, b) = range(te);
@@ -758,6 +833,10 @@ fn select(s: &mut Session, anchor: usize, caret: usize) -> Result<()> {
 /// selection are removed (a character the range only partly covers stays). Returns whether
 /// anything was deleted.
 pub fn delete_surrounding_bytes(s: &mut Session, before_bytes: usize, after_bytes: usize) -> Result<bool> {
+    each_layer(s, |s| delete_surrounding_bytes_one(s, before_bytes, after_bytes))
+}
+
+fn delete_surrounding_bytes_one(s: &mut Session, before_bytes: usize, after_bytes: usize) -> Result<bool> {
     let Some(te) = s.ds()?.text_edit.clone() else { return Ok(false) };
     let t = text_of(s, te.id)?;
     let (a, b) = range(&te);
@@ -788,6 +867,10 @@ pub fn delete_surrounding_bytes(s: &mut Session, before_bytes: usize, after_byte
 /// Delete surrounding text counted in characters (the older `DeleteSurrounding` event). The
 /// selection is kept, as in stock `TextEdit`; only text before and after it is removed.
 pub fn delete_surrounding_chars(s: &mut Session, before_chars: usize, after_chars: usize) -> Result<bool> {
+    each_layer(s, |s| delete_surrounding_chars_one(s, before_chars, after_chars))
+}
+
+fn delete_surrounding_chars_one(s: &mut Session, before_chars: usize, after_chars: usize) -> Result<bool> {
     let Some(te) = s.ds()?.text_edit.clone() else { return Ok(false) };
     let t = text_of(s, te.id)?;
     let (a, b) = range(&te);
@@ -916,11 +999,14 @@ pub fn preedit(s: &mut Session, text: &str, cursor: Option<usize>) -> Result<()>
         return Ok(()); // IMEs send empty compositions when idle
     }
     if !text.is_empty() && te.preedit.is_none() && te.caret != te.anchor {
-        edit(s, |t, te| {
-            let (a, b) = range(te);
-            t.replace_range(a, b, "");
-            te.caret = a;
-            te.anchor = a;
+        each_layer(s, |s| {
+            edit_if(s, |t, te| {
+                let (a, b) = range(te);
+                t.replace_range(a, b, "");
+                te.caret = a;
+                te.anchor = a;
+                a != b
+            })
         })?;
     }
     let n = text.chars().count();
@@ -1102,9 +1188,13 @@ fn rich_text_of(doc: &Document, id: NodeId, a: usize, b: usize) -> Option<RichTe
 /// this file doesn't have is dropped, a fill equal to the layer's is left to the layer, and the
 /// copied image data is added where this file lacks the key, as a pasted layer's is.
 pub fn insert_rich(s: &mut Session, rich: &RichText) -> Result<()> {
+    each_layer(s, |s| insert_rich_one(s, rich))
+}
+
+fn insert_rich_one(s: &mut Session, rich: &RichText) -> Result<()> {
     // A widget field with settings takes plain text, within its limits.
     if field_settings(s).is_some() {
-        return insert(s, &rich.text);
+        return insert_one(s, &rich.text);
     }
     if s.ds()?.text_edit.is_some() {
         let doc = s.doc_mut()?;

@@ -139,7 +139,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     }
     // Text editing: caret and selection, or the IME composition underlined at the caret.
     if let Some(te) = editing {
-        text_edit_overlay(app, painter, t, &doc, &te, zoom);
+        text_edit_overlays(app, painter, t, &doc, &te, zoom);
     }
     // Smart guides and measurements (their labels kept clear of the size label).
     crate::measure_overlay::draw(app, painter, t, size_label);
@@ -380,9 +380,20 @@ fn caret_fallback(doc: &Document, id: NodeId) -> Color32 {
     if under.is_some_and(|c| c.is_dark()) { Color32::WHITE } else { Color32::BLACK }
 }
 
+/// The edited text's overlay, and one for each layer edited with it, at its own caret and selection.
+fn text_edit_overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Document, te: &figcraft_engine::TextEdit, zoom: f64) {
+    text_edit_overlay(app, painter, t, doc, te, zoom);
+    for o in &te.others {
+        let other = figcraft_engine::TextEdit { id: o.id, caret: o.caret, anchor: o.anchor, preedit: None, others: Vec::new(), ..te.clone() };
+        text_edit_overlay(app, painter, t, doc, &other, zoom);
+    }
+}
+
 fn text_edit_overlay(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Document, te: &figcraft_engine::TextEdit, zoom: f64) {
-    let preedit = app.preedit_view();
-    let edoc: &Document = preedit.map(|p| &*p.doc).unwrap_or(doc);
+    let view = app.preedit_view();
+    let edoc: &Document = view.map(|p| &*p.doc).unwrap_or(doc);
+    // The composition shows in the layer that holds it, not in the others edited with it.
+    let preedit = view.filter(|_| te.preedit.is_some());
     let Some(text) = TextOnScreen::of(edoc, te.id) else { return };
     // While a field is scrubbed or the colour picker is used on this text, its frame and coloured
     // selection hide too: the selection colour tinted the very characters being changed. The caret
