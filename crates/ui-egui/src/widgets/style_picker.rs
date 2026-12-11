@@ -12,7 +12,8 @@
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{
-    Document, GridKind, ListStyle, Node, NodeId, ParagraphStyle, PublishedLibrary, Style, StyleKind, TextStyle, VariableType, WrapStyle, trim_num,
+    Document, EffectKind, GridKind, ListStyle, Node, NodeId, ParagraphStyle, PublishedLibrary, Style, StyleKind, TextStyle, VariableType, WrapStyle,
+    trim_num,
 };
 use figcraft_engine::library;
 use figcraft_engine::selection_colors::{self, PaintTarget};
@@ -1039,6 +1040,108 @@ pub(crate) fn style_shown(kind: &StyleKind) -> (Option<figcraft_color::Color>, S
             ),
         ),
     }
+}
+
+/// What a style sets, a property a line: (what it is, its swatch and text). Two versions of a
+/// style compare line by line, so each line names its effect or grid too ("Drop shadow · Blur").
+pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraft_color::Color>, String))> {
+    type Props = Vec<(String, (Option<figcraft_color::Color>, String))>;
+    fn num(out: &mut Props, label: String, v: f64) {
+        out.push((label, (None, trim_num(v))));
+    }
+    fn colour(out: &mut Props, label: String, c: figcraft_color::Color) {
+        out.push((label, (Some(c), widgets::paint_name(&Paint::solid(c)))));
+    }
+    // "Drop shadow", or "Drop shadow 2" where the style has more than one.
+    fn names(labels: Vec<&str>) -> Vec<String> {
+        let count = |upto: usize, l: &str| labels[..upto].iter().filter(|x| **x == l).count();
+        let all = labels.len();
+        labels.iter().enumerate().map(|(i, l)| if count(all, l) > 1 { format!("{} {}", tr(l), count(i + 1, l)) } else { tr(l).to_string() }).collect()
+    }
+    let of = |name: &str, prop: &str| format!("{name} · {}", tr(prop));
+    let mut out: Props = Vec::new();
+    match kind {
+        StyleKind::Paint { paints } => {
+            for (i, p) in paints.iter().enumerate() {
+                let label = if paints.len() > 1 { trf("Paint {n}", &[("n", &(i + 1))]) } else { String::new() };
+                out.push((label, (p.solid_color(), widgets::paint_name(p))));
+            }
+        }
+        StyleKind::Text { style, paragraph } => {
+            out.push((tr("Font").to_string(), (None, style.font_family.clone())));
+            out.push((tr("Font style").to_string(), (None, style.font_style.clone())));
+            num(&mut out, tr("Size").to_string(), style.font_size);
+            out.push((tr("Line height").to_string(), (None, style.line_height.label())));
+            out.push((tr("Letter spacing").to_string(), (None, style.letter_spacing.label())));
+            num(&mut out, tr("Paragraph spacing").to_string(), paragraph.paragraph_spacing);
+            num(&mut out, tr("Paragraph indent").to_string(), paragraph.paragraph_indent);
+        }
+        StyleKind::Effect { effects } => {
+            for (fx, name) in effects.iter().zip(names(effects.iter().map(|fx| fx.label()).collect())) {
+                out.push((name.clone(), (None, tr(if fx.visible { "Visible" } else { "Hidden" }).to_string())));
+                match &fx.kind {
+                    EffectKind::DropShadow(s) | EffectKind::InnerShadow(s) => {
+                        colour(&mut out, of(&name, "Color"), s.color);
+                        out.push((of(&name, "Offset"), (None, format!("{}, {}", trim_num(s.offset.0), trim_num(s.offset.1)))));
+                        num(&mut out, of(&name, "Blur"), s.radius);
+                        num(&mut out, of(&name, "Spread"), s.spread);
+                    }
+                    EffectKind::LayerBlur(b) | EffectKind::BackgroundBlur(b) => {
+                        out.push((of(&name, "Type"), (None, tr(b.blur_type.label()).to_string())));
+                        num(&mut out, of(&name, "Blur"), b.radius);
+                        num(&mut out, of(&name, "Start"), b.start_radius);
+                    }
+                    EffectKind::Noise(n) => {
+                        out.push((of(&name, "Mode"), (None, tr(n.mode.label()).to_string())));
+                        num(&mut out, of(&name, "Size"), n.size);
+                        num(&mut out, of(&name, "Density"), n.density);
+                        colour(&mut out, of(&name, "Color"), n.color);
+                    }
+                    EffectKind::Texture(t) => {
+                        num(&mut out, of(&name, "Size"), t.size);
+                        num(&mut out, of(&name, "Radius"), t.radius);
+                    }
+                    EffectKind::Glass(g) => {
+                        num(&mut out, of(&name, "Light"), g.light_angle);
+                        num(&mut out, of(&name, "Intensity"), g.light_intensity);
+                        num(&mut out, of(&name, "Refraction"), g.refraction);
+                        num(&mut out, of(&name, "Depth"), g.depth);
+                        num(&mut out, of(&name, "Dispersion"), g.dispersion);
+                        num(&mut out, of(&name, "Frost"), g.frost);
+                        num(&mut out, of(&name, "Splay"), g.splay);
+                    }
+                    EffectKind::Shader(s) => {
+                        out.push((of(&name, "Pattern"), (None, tr(s.pattern.label()).to_string())));
+                        num(&mut out, of(&name, "Scale"), s.scale);
+                        num(&mut out, of(&name, "Angle"), s.angle);
+                        colour(&mut out, of(&name, "Color"), s.color);
+                    }
+                }
+            }
+        }
+        StyleKind::Grid { grids } => {
+            let kind = |g: &figcraft_doc::LayoutGrid| match g.kind {
+                GridKind::Grid => "Grid",
+                GridKind::Columns => "Columns",
+                GridKind::Rows => "Rows",
+            };
+            for (g, name) in grids.iter().zip(names(grids.iter().map(kind).collect())) {
+                match g.kind {
+                    GridKind::Grid => num(&mut out, of(&name, "Size"), g.size),
+                    _ => {
+                        let count = if g.count == 0 { tr("Auto").to_string() } else { g.count.to_string() };
+                        out.push((of(&name, "Count"), (None, count)));
+                        num(&mut out, of(&name, "Size"), g.size);
+                        num(&mut out, of(&name, "Gutter"), g.gutter);
+                        num(&mut out, of(&name, "Offset"), g.offset);
+                    }
+                }
+                colour(&mut out, of(&name, "Color"), g.color);
+            }
+        }
+        StyleKind::Animation { .. } => out.push((String::new(), style_shown(kind))),
+    }
+    out
 }
 
 /// A layout grid's summary ("Columns 12", "Grid 8").

@@ -153,10 +153,13 @@ fn accepting_a_component_leaves_the_updated_component_it_holds_alone() {
     ex(&mut s, "library.add", json!({"path": path}));
     let card_inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Card", "x": 0, "y": 0})));
     let button_inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 300, "y": 0})));
+    // The Button turns green and gains a layer; the Card turns blue.
     ex(&mut lib, "node.set", json!({"id": button, "props": {"fill": "#00ff00"}}));
+    ex(&mut lib, "shape.rectangle", json!({"x": 2, "y": 2, "width": 8, "height": 8, "parent": button}));
     ex(&mut lib, "node.set", json!({"id": card, "props": {"fill": "#0000ff"}}));
     republish(&mut lib);
     assert_eq!(rows(&mut s, json!({}), "components").len(), 2);
+    let layers = |s: &Session, id: NodeId| s.doc().unwrap().node(id).unwrap().children.len();
 
     let card_asset = rows(&mut s, json!({}), "components").into_iter().find(|r| r["name"] == "Card").unwrap()["asset"].clone();
     let r = ex(&mut s, "library.acceptUpdates", json!({"assets": [card_asset]}));
@@ -164,6 +167,8 @@ fn accepting_a_component_leaves_the_updated_component_it_holds_alone() {
     assert_eq!(fill(&s, card_inst), "0000FF", "the Card is updated");
     assert_eq!(fill(&s, button_inst), "FF0000", "the Button it holds isn't");
     let nested = s.doc().unwrap().node(card_inst).unwrap().children[0];
+    assert_eq!(fill(&s, nested), "FF0000", "nor is the Button inside the Card");
+    assert_eq!(layers(&s, nested), layers(&s, button_inst), "the Button inside the Card has the layers of this file's Button");
     let left: Vec<Value> = rows(&mut s, json!({}), "components").into_iter().map(|r| r["name"].clone()).collect();
     assert_eq!(left, [json!("Button")], "the Button stays offered");
     healthy(&s);
@@ -171,6 +176,7 @@ fn accepting_a_component_leaves_the_updated_component_it_holds_alone() {
     let button_asset = rows(&mut s, json!({}), "components")[0]["asset"].clone();
     ex(&mut s, "library.acceptUpdates", json!({"assets": [button_asset]}));
     assert_eq!((fill(&s, button_inst), fill(&s, nested)), ("00FF00".to_string(), "00FF00".to_string()));
+    assert!(layers(&s, nested) > 0 && layers(&s, nested) == layers(&s, button_inst), "both gain the new layer");
     healthy(&s);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -239,6 +245,92 @@ fn new_variables_of_two_libraries_with_alike_ids_are_accepted_apart() {
     let left = rows(&mut s, json!({}), "variables");
     assert_eq!(left.len(), 1);
     assert_eq!(left[0]["asset"], new[1]["asset"], "the other library's stays offered");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A library collection this file extends gains two variables, one an alias of the other:
+/// accepting the alias brings the variable it reads along, and the result counts both.
+#[test]
+fn accepting_a_new_alias_counts_the_new_variable_it_brings() {
+    let d = dir("new-alias");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "size", "type": "number", "value": 1}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    ex(&mut s, "library.extendCollection", json!({"library": lid, "collection": "Theme", "name": "Mine"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "gap", "type": "number", "value": 8}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "pad", "type": "number", "value": 0}));
+    ex(&mut lib, "variable.set", json!({"variable": "pad", "value": {"alias": "gap"}}));
+    republish(&mut lib);
+    let new = rows(&mut s, json!({}), "variables");
+    assert_eq!(new.len(), 2, "{new:?}");
+    let pad = new.iter().find(|r| r["name"] == "pad").unwrap()["asset"].clone();
+
+    let r = ex(&mut s, "library.acceptUpdates", json!({"assets": [pad]}));
+    assert_eq!(r["variables"], 2, "what came along is counted: {r}");
+    assert!(rows(&mut s, json!({}), "variables").is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The publisher deletes the mode a layer is set to and changes a value: accepting the collection
+/// alone takes the mode away (the layer goes back to the default) and leaves the value offered.
+#[test]
+fn accepting_a_collection_that_lost_a_mode_takes_layers_off_it() {
+    let d = dir("lost-mode");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Theme", "modes": ["Light", "Dark"]}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "bg", "type": "color", "value": "#ffffff"}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "library.bindVariable", json!({"library": lid, "variable": "bg", "field": "fill", "ids": [frame]}));
+    ex(&mut s, "library.setVariableMode", json!({"library": lid, "collection": "Theme", "mode": "Dark", "ids": [frame]}));
+    ex(&mut lib, "variable.removeMode", json!({"collection": "Theme", "mode": "Dark"}));
+    ex(&mut lib, "variable.set", json!({"variable": "bg", "value": "#00ff00"}));
+    republish(&mut lib);
+    let coll = rows(&mut s, json!({}), "collections");
+    assert_eq!(coll.len(), 1, "{coll:?}");
+    assert_eq!(rows(&mut s, json!({}), "variables").len(), 1);
+
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [coll[0]["asset"]]}));
+    let doc = s.doc().unwrap();
+    assert!(doc.node(frame).unwrap().var_modes.is_empty(), "the layer is off the deleted mode");
+    let bg = doc.variables.variables.iter().find(|v| v.name == "bg").unwrap();
+    let modes = &doc.variables.collection_by_id(&bg.collection).unwrap().modes;
+    assert!(bg.values.keys().all(|m| modes.iter().any(|x| x.id == *m)), "no value is left for a mode the collection lacks");
+    assert_eq!(fill(&s, frame), "FFFFFF", "the value keeps its version");
+    assert_eq!(rows(&mut s, json!({}), "variables").len(), 1, "and stays offered");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A prototype action on the page sets a library variable: it counts as used on the page.
+#[test]
+fn a_variable_a_prototype_action_sets_is_on_the_page() {
+    let d = dir("action");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "count", "type": "number", "value": 1}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let copy = ex(&mut s, "library.importVariable", json!({"library": lid, "variable": "count"}))["variable"].clone();
+    let btn = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "proto.interaction.add", json!({"id": btn, "action": {"type": "setVariable", "variable": copy, "value": 2}}));
+    ex(&mut lib, "variable.set", json!({"variable": "count", "value": 5}));
+    republish(&mut lib);
+    assert_eq!(rows(&mut s, json!({"page": true}), "variables").len(), 1);
+    ex(&mut s, "page.add", json!({"name": "Empty"}));
+    assert!(rows(&mut s, json!({"page": true}), "variables").is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
 

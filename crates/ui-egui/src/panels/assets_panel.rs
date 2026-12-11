@@ -345,7 +345,6 @@ fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, 
         versions,
         preview,
     };
-    let style = |d: &Document, id: &str| d.styles.iter().find(|s| s.id == id).map(|s| crate::style_picker::style_shown(&s.kind));
     let modes = |d: &Document, id: &str| {
         d.variables.collection_by_id(id).map(|c| (None, c.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")))
     };
@@ -358,8 +357,7 @@ fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, 
         .collect();
     out.extend(p.styles.iter().filter_map(|r| {
         let s = m.style(&r.key)?;
-        let line = Line { label: String::new(), old: style(doc, &r.local), new: style(&lib.doc, &r.key) };
-        Some(row(r.local.clone(), s.name.clone(), (r.version, s.version), Preview::Lines(vec![line])))
+        Some(row(r.local.clone(), s.name.clone(), (r.version, s.version), Preview::Lines(style_lines(doc, &r.local, &lib.doc, &r.key))))
     }));
     out.extend(p.collections.iter().filter_map(|r| {
         let c = m.collection(&r.key)?;
@@ -385,7 +383,33 @@ fn variable_lines(doc: &Document, local: &str, lib: &Document, key: &str) -> Vec
         d.variables.resolve(&v.id, &[(v.collection.clone(), mode.to_string())].into()).map(|x| crate::variables_panel::value_shown(&x))
     };
     let label = |name: &str| if modes.len() > 1 { name.to_string() } else { String::new() };
-    let lines: Vec<Line> = modes.iter().map(|m| Line { label: label(&m.name), old: at(doc, mine, &m.id), new: at(lib, theirs, &m.id) }).collect();
+    differing(modes.iter().map(|m| Line { label: label(&m.name), old: at(doc, mine, &m.id), new: at(lib, theirs, &m.id) }).collect())
+}
+
+/// A style's properties here (copy `local`) and in the library (`key` there), paired by what they
+/// are: the ones that differ, or the first when none of them does.
+fn style_lines(doc: &Document, local: &str, lib: &Document, key: &str) -> Vec<Line> {
+    let style = |d: &Document, id: &str| d.styles.iter().find(|s| s.id == id).map(|s| s.kind.clone());
+    let (mine, theirs) = (style(doc, local), style(lib, key));
+    let props = |k: &Option<StyleKind>| k.as_ref().map(crate::style_picker::style_properties).unwrap_or_default();
+    let (old, new) = (props(&mine), props(&theirs));
+    let mut labels: Vec<&String> = new.iter().map(|(l, _)| l).collect();
+    for (l, _) in &old {
+        if !labels.contains(&l) {
+            labels.push(l);
+        }
+    }
+    let at = |side: &[(String, Shown)], l: &str| side.iter().find(|(x, _)| x == l).map(|(_, v)| v.clone());
+    let mut lines = differing(labels.into_iter().map(|l| Line { label: l.clone(), old: at(&old, l), new: at(&new, l) }).collect());
+    // A change in what no line shows (a blend mode, a decoration) is still told.
+    if mine != theirs && lines.iter().all(|l| l.old == l.new) {
+        lines.push(Line { label: tr("Other settings").to_string(), old: None, new: Some((None, tr("Changed").to_string())) });
+    }
+    lines
+}
+
+/// The lines whose two sides differ, or the first line when none do.
+fn differing(lines: Vec<Line>) -> Vec<Line> {
     let changed: Vec<Line> = lines.iter().filter(|l| l.old != l.new).cloned().collect();
     if changed.is_empty() { lines.into_iter().take(1).collect() } else { changed }
 }
@@ -636,7 +660,7 @@ fn update_list(
             }
             Preview::Lines(lines) => {
                 let mut y = cells.min.y;
-                for l in lines {
+                for (i, l) in lines.iter().enumerate() {
                     if !l.label.is_empty() {
                         let at = pos2(flip_x(rtl, cells, cells.min.x + PAD), y + 7.0);
                         crate::bidi::paint_name_from(ui.painter(), at, rtl, &l.label, regular(10.0), t.text_secondary, w - PAD * 2.0);
@@ -646,7 +670,11 @@ fn update_list(
                     for (k, shown) in [&l.old, &l.new].into_iter().enumerate() {
                         let r = side(k, line);
                         match shown {
-                            Some((swatch, text)) => crate::variables_panel::read_only_cell(ui, r, *swatch, text.clone(), false),
+                            Some((swatch, text)) => {
+                                crate::variables_panel::read_only_cell(ui, r, *swatch, text.clone(), false);
+                                // A long value is cut off in the cell: all of it on hover.
+                                ui.interact(r, Id::unique(("asset_update_cell", &row.asset, i, k)), Sense::hover()).tip(text);
+                            }
                             None => {
                                 ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
                             }

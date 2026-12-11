@@ -396,6 +396,14 @@ fn action_variables(n: &Node) -> impl Iterator<Item = &str> {
     n.interactions.iter().flat_map(|it| &it.actions).flat_map(Action::variables)
 }
 
+/// The collections a layer's prototype actions switch modes of.
+fn action_collections(n: &Node) -> impl Iterator<Item = &CollectionId> {
+    n.interactions.iter().flat_map(|it| figcraft_doc::proto::walk(&it.actions)).filter_map(|a| match a {
+        Action::SetVariableMode { collection, .. } => Some(collection),
+        _ => None,
+    })
+}
+
 /// Variables the layers under `roots` bind, and the collections they choose modes of.
 fn used_variables(doc: &Document, roots: &[NodeId]) -> (BTreeSet<VariableId>, BTreeSet<CollectionId>) {
     let (mut vars, mut colls) = (BTreeSet::new(), BTreeSet::new());
@@ -981,6 +989,8 @@ pub fn import_variables<'a>(
     let vars = alias_closure(src, keys.iter().cloned());
     let colls: BTreeSet<&CollectionId> = collections.iter().chain(vars.iter().filter_map(|v| src.get_by_id(v)).map(|v| &v.collection)).collect();
     let mut out = VariableMap::default();
+    // Refreshed collections (local id) with the modes their new version no longer has.
+    let mut dropped: Vec<(CollectionId, Vec<String>)> = Vec::new();
     // Collections first: the variables name theirs.
     for key in colls {
         let Some(c) = src.collections.iter().find(|c| c.id == *key) else { continue };
@@ -993,6 +1003,8 @@ pub fn import_variables<'a>(
                     && update.record(|p| &p.collections, &r)
                     && let Some(slot) = doc.variables.collections.iter_mut().find(|x| x.id == r.local)
                 {
+                    let gone = slot.modes.iter().filter(|m| !c.modes.iter().any(|x| x.id == m.id)).map(|m| m.id.clone()).collect();
+                    dropped.push((r.local.clone(), gone));
                     *slot = Collection { id: r.local.clone(), extends: None, ..c.clone() };
                     set_record(&mut doc.libraries_mut().collections, ImportedRecord { version, ..r.clone() });
                 }
@@ -1055,6 +1067,19 @@ pub fn import_variables<'a>(
             None => doc.variables.variables.push(copy),
         }
         set_record(&mut doc.libraries_mut().variables, ImportedRecord { library: from.to_string(), key: from_key.to_string(), local, version });
+    }
+    // A mode the publisher deleted goes as `variable.removeMode` takes one away: from the copies
+    // kept at their version too (their other values stay), and layers on it go back to the default.
+    for (cid, gone) in dropped.into_iter().filter(|(_, g)| !g.is_empty()) {
+        for v in doc.variables.variables.iter_mut().filter(|v| v.collection == cid) {
+            v.values.retain(|m, _| !gone.contains(m));
+        }
+        let users: Vec<NodeId> = doc.nodes().filter(|n| n.var_modes.get(&cid).is_some_and(|m| gone.contains(m))).map(|n| n.id).collect();
+        for id in users {
+            if let Some(n) = doc.node_mut(id) {
+                n.var_modes.remove(&cid);
+            }
+        }
     }
     out
 }
@@ -1209,7 +1234,44 @@ pub fn import<'a>(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], u
             None => libs.components.push(rec),
         }
     }
+    // A copy written now holds the library's newer layers of the copies kept at their version: its
+    // instances of them are rebuilt from those copies (with the publisher's own overrides), the
+    // copies it uses first.
+    if write.len() < units.len() {
+        for root in dependencies_first(src, &roots_written).into_iter().filter_map(|u| map.get(&u).copied()) {
+            let held: Vec<NodeId> = doc
+                .subtree(root)
+                .into_iter()
+                .filter(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. })) && !inside_instance(doc, *i))
+                .collect();
+            for i in held {
+                crate::components::sync_instance(doc, i);
+            }
+        }
+    }
     Ok(map)
+}
+
+/// `units` (asset roots of `src`), each after the ones of `units` it uses.
+fn dependencies_first(src: &Document, units: &[NodeId]) -> Vec<NodeId> {
+    let set: BTreeSet<NodeId> = units.iter().copied().collect();
+    let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
+    for &u in units {
+        let mut stack = vec![(u, false)];
+        while let Some((n, done)) = stack.pop() {
+            if done {
+                out.push(n);
+                continue;
+            }
+            if !seen.insert(n) {
+                continue;
+            }
+            stack.push((n, true));
+            let uses = used_components(src, n).into_iter().filter_map(|c| asset_root(src, c));
+            stack.extend(uses.filter(|d| set.contains(d) && !seen.contains(d)).map(|d| (d, false)));
+        }
+    }
+    out
 }
 
 /// A document's copies of one library's assets (the records), e.g. those with pending updates.
@@ -1254,7 +1316,7 @@ pub fn asset_id(r: &ImportedRecord) -> String {
 
 /// The asset ids (as [`Pending::ids`]) of the library copies layers of `page` use: the components
 /// of its instances, and the styles, variables and variable collections its layers link to, bind
-/// or set modes of.
+/// or set modes of (their prototype actions too).
 pub fn page_uses(doc: &Document, page: NodeId) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut vars: Vec<String> = Vec::new();
@@ -1270,8 +1332,8 @@ pub fn page_uses(doc: &Document, page: NodeId) -> BTreeSet<String> {
             // A style's own bindings count as the page's.
             vars.extend(doc.styles.iter().find(|x| x.id == *st).into_iter().flat_map(|x| x.bound.values().cloned()));
         }
-        vars.extend(n.bound_variables().cloned());
-        colls.extend(n.var_modes.keys().cloned());
+        vars.extend(n.bound_variables().cloned().chain(action_variables(n).map(str::to_string)));
+        colls.extend(n.var_modes.keys().chain(action_collections(n)).cloned());
     }
     // What a variable reads (aliases, calculations, the variable it extends) and its collection
     // (with the one that collection extends) count too.
@@ -1338,8 +1400,9 @@ pub fn accept_updates(doc: &mut Document, lib: &PublishedLibrary) -> Result<Pend
 
 /// Pull library `lib`'s updates of the copies `p` lists (some of [`pending`]'s), with what they
 /// use; the others stay offered. Once nothing of `lib` is pending, its version counts as seen.
-pub fn accept_pending(doc: &mut Document, lib: &PublishedLibrary, p: Pending) -> Result<Pending> {
+pub fn accept_pending(doc: &mut Document, lib: &PublishedLibrary, mut p: Pending) -> Result<Pending> {
     let before = doc.clone();
+    let new_offered: Vec<ImportedRecord> = pending(doc, lib).variables.into_iter().filter(|r| r.local.is_empty()).collect();
     // What the named assets use keeps its version unless it is named too.
     let only = Refresh::Only(&p);
     if !p.components.is_empty() {
@@ -1352,6 +1415,14 @@ pub fn accept_pending(doc: &mut Document, lib: &PublishedLibrary, p: Pending) ->
     if !p.variables.is_empty() || !p.collections.is_empty() {
         let keys = |list: &[ImportedRecord]| list.iter().map(|r| r.key.clone()).collect::<BTreeSet<_>>();
         import_variables(doc, lib, &keys(&p.variables), &keys(&p.collections), only);
+    }
+    // A variable new to an extended collection that an accepted one reads came along with it (it
+    // has no older version to keep): it is accepted too, and listed so.
+    for r in new_offered {
+        let named = p.variables.iter().any(|x| x.library == r.library && x.key == r.key);
+        if !named && let Some(copy) = record_of(&doc.libraries.variables, &r.library, &r.key, |l| doc.variables.get_by_id(l).is_some()) {
+            p.variables.push(copy);
+        }
     }
     crate::cmd::variables::sync_extensions(doc);
     let m = &lib.manifest;
@@ -1431,10 +1502,7 @@ pub fn prune(doc: &mut Document, library: &str) -> Result<()> {
     }
     // Collections the remaining variables are in, or layers (and their prototype actions) choose a
     // mode of.
-    let action_modes = doc.nodes().flat_map(|n| &n.interactions).flat_map(|it| figcraft_doc::proto::walk(&it.actions)).filter_map(|a| match a {
-        Action::SetVariableMode { collection, .. } => Some(collection),
-        _ => None,
-    });
+    let action_modes = doc.nodes().flat_map(action_collections);
     let used: BTreeSet<String> = doc
         .variables
         .variables

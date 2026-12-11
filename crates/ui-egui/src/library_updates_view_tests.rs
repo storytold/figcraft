@@ -72,6 +72,37 @@ fn a_variable_changed_outside_its_first_mode_shows_that_mode() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A shadow style whose blur changed and a text style whose face changed, each keeping its name
+/// and kind: the changed property shows with its value here beside the library's.
+#[test]
+fn a_style_update_shows_the_property_that_changed() {
+    let (d, path) = library_path("styles");
+    let mut lib = Session::new();
+    ex(&mut lib, "style.create", json!({"type": "effect", "name": "Raised", "value": [{"type": "dropShadow", "radius": 4}]}));
+    let text = |face: &str| json!({"fontFamily": "Inter", "fontStyle": face, "fontSize": 16});
+    ex(&mut lib, "style.create", json!({"type": "text", "name": "Body", "value": text("Regular")}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].clone();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let r = ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40}))["id"].clone();
+    ex(&mut s, "select.set", json!({"ids": [r]}));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Raised"}));
+    let t = ex(&mut s, "node.create", json!({"type": "text", "x": 0, "y": 80, "text": "Hi"}))["id"].clone();
+    ex(&mut s, "select.set", json!({"ids": [t]}));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Body"}));
+    ex(&mut lib, "style.update", json!({"style": "Raised", "value": [{"type": "dropShadow", "radius": 12}]}));
+    ex(&mut lib, "style.update", json!({"style": "Body", "value": text("Bold")}));
+    republish(&mut lib);
+
+    let mut u = review(s);
+    let s = shapes(&mut u);
+    assert!(has_text(&s, "Drop shadow · Blur") && has_text(&s, "4") && has_text(&s, "12"), "the blur, here and in the library");
+    assert!(!has_text(&s, "Drop shadow · Spread"), "what didn't change isn't listed");
+    assert!(has_text(&s, "Font style") && has_text(&s, "Regular") && has_text(&s, "Bold"), "the face, here and in the library");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A long list of component updates renders thumbnails only for the rows near the view, as the
 /// asset tiles do, so the cache stays bounded however many updates there are.
 #[test]

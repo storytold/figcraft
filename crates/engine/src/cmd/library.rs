@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.acceptUpdates",
             "Accept library updates",
-            "{ids? [library ids; all when omitted], assets? [updated assets by the `asset` library.updates gives each; only these are pulled in, and the rest, those they use included, stay as they are and stay offered]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
+            "{ids? [library ids; all when omitted], assets? [updated assets by the `asset` library.updates gives each; only these are pulled in, and the rest, those they use included, stay as they are and stay offered; new variables an accepted new variable reads come along and are counted]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
             true,
             accept
         ),
