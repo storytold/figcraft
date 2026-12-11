@@ -122,12 +122,18 @@ fn the_fix_keeps_a_translucent_fills_opacity() {
     let mut u = picker_on_grey_text(None, None);
     let Some(PickerTarget::Paint { ids, .. }) = &u.app.ui.picker else { panic!("the picker edits the text's fill") };
     let t = ids[0];
-    // Light grey at 80% alpha in its colour: failing on white, while darker greys at it pass.
-    u.app.session.execute("node.set", &json!({"id": t, "fills": ["#AAAAAACC"]})).unwrap();
-    let alpha = |u: &Ui| {
-        let p = &u.app.session.doc().unwrap().node(t).unwrap().fills[0];
-        p.solid_color().unwrap().a * p.opacity
+    // Light grey at 90% alpha in its colour and 90% paint opacity: failing on white, while darker
+    // greys at that alpha pass.
+    let paint = json!({"type": "solid", "color": "#AAAAAAE6", "opacity": 0.9});
+    u.app.session.execute("node.set", &json!({"id": t, "fills": [paint]})).unwrap();
+    let fill = |u: &Ui| u.app.session.doc().unwrap().node(t).unwrap().fills[0].clone();
+    let colour_alpha = |p: &figcraft_color::Paint| match &p.kind {
+        figcraft_color::PaintKind::Solid { color } => color.a,
+        _ => 1.0,
     };
+    assert!(colour_alpha(&fill(&u)) < 1.0 && fill(&u).opacity < 1.0, "the alpha is in both the colour and the paint: {:?}", fill(&u));
+    // The alpha that shows: the paint's opacity folded into its colour's.
+    let alpha = |u: &Ui| fill(u).solid_color().unwrap().a;
     let before = alpha(&u);
     let names = contrast_names(&mut u);
     assert!(names.len() == 1 && names[0].ends_with("fails AA"), "{names:?}");
