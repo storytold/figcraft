@@ -105,8 +105,10 @@ struct Finding {
     suggested: Option<String>,
 }
 
-/// A layer's geometry as `node.get` reports it: (x, y, width, height), rounded by the
-/// engine, so an unchanged layer reports it identically.
+/// A layer's absolute geometry as `node.get` reports it in `absoluteBounds`:
+/// (x, y, width, height) in page coordinates, rounded by the engine, so an unchanged
+/// layer reports it identically. (The frame-relative `x`/`y` fields would miss a layer
+/// recreated at the same local spot inside another frame.)
 type Geometry = (f64, f64, f64, f64);
 
 /// One checked layer's remembered view: (id, name at the Check, scope root id, type
@@ -151,13 +153,23 @@ fn large_scope(layers: usize, roots: usize) -> bool {
     layers > LARGE_SCOPE_VIEWS || roots > LARGE_SCOPE_ROOTS
 }
 
+/// The large-scope advice for a scope of this kind: a whole-page scope should be
+/// narrowed by turning Whole page off or selecting a single frame; a selection scope
+/// by selecting fewer layers. Shown in the panel note at Check time and logged at Fix.
+fn large_scope_advice(whole_page: bool) -> &'static str {
+    if whole_page { "turn off Whole page or select a single frame" } else { "select fewer layers" }
+}
+
 /// The panel note's large-scope suffix (empty when the scope is unremarkable): the
 /// same thresholds and warning as the Fix log, shown at Check time already.
-fn large_scope_suffix(layers: usize, roots: usize) -> &'static str {
+fn large_scope_suffix(layers: usize, roots: usize, whole_page: bool) -> String {
     if large_scope(layers, roots) {
-        " Large scope: a Fix run may approach the host call/fuel budget — narrow the scope (select fewer layers) and Check again."
+        format!(
+            " Large scope: a Fix run may approach the host call/fuel budget — narrow the scope ({}) and Check again.",
+            large_scope_advice(whole_page)
+        )
     } else {
-        ""
+        String::new()
     }
 }
 
@@ -370,9 +382,9 @@ enum Read {
     Failed,
 }
 
-/// Reads layer `id` in one `node.get` (name, type and geometry ride along free).
+/// Reads layer `id` in one `node.get` (name, type and absolute geometry ride along free).
 fn read_layer(engine: EngineCall, id: u64) -> Read {
-    let node = match engine("node.get", &json!({"id": id, "fields": ["name", "type", "x", "y", "width", "height"]})) {
+    let node = match engine("node.get", &json!({"id": id, "fields": ["name", "type", "absoluteBounds"]})) {
         Ok(node) if node["id"].as_u64() == Some(id) => node,
         Ok(_) => return Read::Gone,
         Err(_) => return Read::Failed,
@@ -380,9 +392,11 @@ fn read_layer(engine: EngineCall, id: u64) -> Read {
     Read::Found(node["name"].as_str().unwrap_or_default().to_string(), node["type"].as_str().map(|t| t.to_string()), geometry_of(&node))
 }
 
-/// The geometry in a `node.get` reply, when all four fields are present (pages report none).
+/// The absolute geometry in a `node.get` reply, when `absoluteBounds` is present in
+/// full (pages report none; the field is a valid `node.get` field — engine inspect).
 fn geometry_of(node: &Value) -> Option<Geometry> {
-    match (node["x"].as_f64(), node["y"].as_f64(), node["width"].as_f64(), node["height"].as_f64()) {
+    let bounds = &node["absoluteBounds"];
+    match (bounds["x"].as_f64(), bounds["y"].as_f64(), bounds["width"].as_f64(), bounds["height"].as_f64()) {
         (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
         _ => None,
     }
@@ -466,46 +480,40 @@ fn fingerprint_for_roots(
     Some(Fingerprint { roots: prints })
 }
 
-/// The roots worth fingerprinting: a root that sits inside another checked root adds
-/// nothing (its contents are already covered by the ancestor's total and first
-/// layers), so it is dropped here — the checked layers under it stay in the scope.
-fn dedupe_roots(roots: &[u64], descendants: &HashMap<u64, HashSet<u64>>) -> Vec<u64> {
+/// The roots worth fingerprinting, decided from the ancestry the scan itself just
+/// walked (`parents`: child -> parent, built from the same `node.get` replies): a
+/// root that sits inside another checked root adds nothing (its contents are already
+/// covered by the ancestor's total and first layers), so it is dropped here — before
+/// any `node.find` fetch is spent on it. The checked layers under it stay in the scope.
+fn covered_roots(roots: &[u64], parents: &HashMap<u64, u64>) -> Vec<u64> {
+    let set: HashSet<u64> = roots.iter().copied().collect();
     roots
         .iter()
-        .filter(|root| !roots.iter().any(|other| *other != **root && descendants.get(other).is_some_and(|set| set.contains(*root))))
+        .filter(|&&root| {
+            let mut cur = parents.get(&root).copied();
+            let mut steps = 0;
+            while let Some(p) = cur {
+                if p != root && set.contains(&p) {
+                    return false;
+                }
+                cur = parents.get(&p).copied();
+                steps += 1;
+                if steps > roots.len() + 4096 {
+                    break;
+                }
+            }
+            true
+        })
         .copied()
         .collect()
 }
 
-/// The signature taken at capture: per (deduped) root, its name, descendant total and
-/// first layers. One full `node.find` per root serves both the dedupe above and the
-/// print (total plus first ids); a shallow scope (not `deep`) takes no descendant
-/// measurements at all, as [`fingerprint_for_roots`] does.
-fn capture_fingerprint(views: &[View], known: &HashMap<u64, &str>, deep: bool) -> Fingerprint {
-    let roots = scope_roots(views);
-    if !deep {
-        return fingerprint_for_roots(&roots, known, false, false, false, &mut NameCache::new(engine_call)).unwrap_or_default();
-    }
-    let mut cache = NameCache::new(engine_call);
-    let fetched = roots.iter().map(|&root| (root, measure_root(engine_call, root, MAX_LAYERS))).collect::<Vec<_>>();
-    let descendants: HashMap<u64, HashSet<u64>> =
-        fetched.iter().filter_map(|(root, measured)| measured.as_ref().map(|(_, ids)| (*root, ids.iter().copied().collect()))).collect();
-    let kept = dedupe_roots(&roots, &descendants);
-    let mut budget = SENTINEL_READ_BUDGET;
-    let prints = kept
-        .iter()
-        .map(|&root| {
-            let name = known.get(&root).map(|name| name.to_string());
-            match fetched.iter().find(|(r, _)| *r == root).and_then(|(_, measured)| measured.as_ref()) {
-                Some((total, ids)) => {
-                    let first_ids: Vec<u64> = ids.iter().take(SENTINELS_PER_ROOT).copied().collect();
-                    RootPrint { root, name, total: Some(*total), first: sample_first(&first_ids, known, false, &mut budget, &mut cache) }
-                }
-                None => RootPrint { root, name, total: None, first: Vec::new() },
-            }
-        })
-        .collect();
-    Fingerprint { roots: prints }
+/// The signature taken at capture: per (uncovered) root, its name, descendant total
+/// and first layers, measured by [`fingerprint_for_roots`] over the deduped roots —
+/// no descendant fetch is spent on a root another checked root already covers.
+fn capture_fingerprint(views: &[View], known: &HashMap<u64, &str>, deep: bool, parents: &HashMap<u64, u64>) -> Fingerprint {
+    let roots = covered_roots(&scope_roots(views), parents);
+    fingerprint_for_roots(&roots, known, false, false, deep, &mut NameCache::new(engine_call)).unwrap_or_default()
 }
 
 /// Whether one root measured now is still the root `expected` was taken from: the same
@@ -543,29 +551,81 @@ fn matching_roots(expected: &Fingerprint, now: &Fingerprint) -> HashSet<u64> {
     expected.roots.iter().filter(|print| now.get(&print.root).is_some_and(|now| root_print_matches(print, now))).map(|print| print.root).collect()
 }
 
+/// How completely one root's descendant ids are known from its single fetch: every
+/// descendant (`Complete`), only the first `limit` of them (`Partial` — the total
+/// says more exist), or nothing (`Failed` — the root cannot be searched at all).
+#[derive(Clone, Debug)]
+enum Membership {
+    Complete(HashSet<u64>),
+    Partial(HashSet<u64>),
+    Failed,
+}
+
+/// A layer's membership of its root, as far as the fetch allows it to be decided.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MemberState {
+    Member,
+    NotMember,
+    Unknown,
+}
+
+/// `id`'s membership of `root` under `sets`: present in a complete or partial set is
+/// membership; absent from a complete set is not; absent from a partial set (the
+/// fetch hit its limit below the total) or no set at all decides nothing — `Unknown`,
+/// never counted as having left the root.
+fn membership_state(sets: &HashMap<u64, Membership>, root: u64, id: u64) -> MemberState {
+    match sets.get(&root) {
+        Some(Membership::Complete(set)) => {
+            if set.contains(&id) {
+                MemberState::Member
+            } else {
+                MemberState::NotMember
+            }
+        }
+        Some(Membership::Partial(set)) => {
+            if set.contains(&id) {
+                MemberState::Member
+            } else {
+                MemberState::Unknown
+            }
+        }
+        _ => MemberState::Unknown,
+    }
+}
+
 /// The checked roots as they are now, measured the way [`fingerprint_for_roots`] takes
-/// them at capture (same sampling, names through `cache`): a root that cannot be
-/// measured keeps no total, so it matches nothing checked.
-fn measure_scope_fingerprint(scope: &Scope, cache: &mut NameCache) -> Fingerprint {
+/// them at capture (same sampling, names through `cache`), plus each root's descendant
+/// membership set from the same single fetch per root (at the layer limit, so the
+/// fetch's total and first layers and the full id set all come from one call): a root
+/// that cannot be measured keeps no total, so it matches nothing checked, and its
+/// membership is `Failed`.
+fn measure_scope_fingerprint(scope: &Scope, cache: &mut NameCache) -> (Fingerprint, HashMap<u64, Membership>) {
     let known: HashMap<u64, &str> = scope.views.iter().map(|(id, name, _, _, _)| (*id, name.as_str())).collect();
     let mut budget = SENTINEL_READ_BUDGET;
-    let roots: Vec<RootPrint> = scope
-        .fingerprint
-        .roots
-        .iter()
-        .map(|expected| {
-            let root = expected.root;
-            let name = cache.get(root);
-            if !scope.children {
-                return RootPrint { root, name, total: None, first: Vec::new() };
+    let mut prints = Vec::new();
+    let mut sets: HashMap<u64, Membership> = HashMap::new();
+    for expected in &scope.fingerprint.roots {
+        let root = expected.root;
+        let name = cache.get(root);
+        if !scope.children {
+            sets.insert(root, Membership::Complete(HashSet::new()));
+            prints.push(RootPrint { root, name, total: None, first: Vec::new() });
+            continue;
+        }
+        match measure_root(cache.engine, root, MAX_LAYERS) {
+            Some((total, ids)) => {
+                let first_ids: Vec<u64> = ids.iter().take(SENTINELS_PER_ROOT).copied().collect();
+                let set: HashSet<u64> = ids.iter().copied().collect();
+                sets.insert(root, if (ids.len() as u64) < total { Membership::Partial(set) } else { Membership::Complete(set) });
+                prints.push(RootPrint { root, name, total: Some(total), first: sample_first(&first_ids, &known, true, &mut budget, cache) });
             }
-            match measure_root(cache.engine, root, SENTINELS_PER_ROOT) {
-                Some((total, ids)) => RootPrint { root, name, total: Some(total), first: sample_first(&ids, &known, true, &mut budget, cache) },
-                None => RootPrint { root, name, total: None, first: Vec::new() },
+            None => {
+                sets.insert(root, Membership::Failed);
+                prints.push(RootPrint { root, name, total: None, first: Vec::new() });
             }
-        })
-        .collect();
-    Fingerprint { roots }
+        }
+    }
+    (Fingerprint { roots: prints }, sets)
 }
 
 /// `name` as lower snake_case ASCII, with no trailing "copy" left by duplicating.
@@ -731,6 +791,9 @@ fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> R
     let mut layer_types: Vec<Option<String>> = Vec::new();
     let mut layer_geos: Vec<Option<Geometry>> = Vec::new();
     let mut entry_roots: Vec<u64> = Vec::new();
+    // Child -> parent for every layer read at capture: lets the fingerprint drop
+    // roots already covered by another checked root before spending any fetch on them.
+    let mut parents: HashMap<u64, u64> = HashMap::new();
     let mut truncated = false;
     if whole_page {
         // `node.find` with no root looks on the current page; other pages are out of reach.
@@ -748,7 +811,7 @@ fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> R
                 break;
             }
             let node = if capture {
-                call("node.get", &json!({"id": id, "fields": ["name", "children", "type", "x", "y", "width", "height"]}))?
+                call("node.get", &json!({"id": id, "fields": ["name", "children", "type", "absoluteBounds"]}))?
             } else {
                 call("node.get", &json!({"id": id, "fields": ["name", "type"]}))?
             };
@@ -763,10 +826,9 @@ fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> R
         // Without capture there is no parent map to build and no root list to keep:
         // a standalone report uses neither (its views are never stored).
         if capture {
-            let mut parent: HashMap<u64, u64> = HashMap::new();
             for (pid, kids) in &children_of {
                 for kid in kids {
-                    parent.entry(*kid).or_insert(*pid);
+                    parents.entry(*kid).or_insert(*pid);
                 }
             }
             let mut cache: HashMap<u64, u64> = HashMap::new();
@@ -781,7 +843,7 @@ fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> R
                             break;
                         }
                         trail.push(cur);
-                        match parent.get(&cur) {
+                        match parents.get(&cur) {
                             Some(&p) => cur = p,
                             None => break,
                         }
@@ -806,10 +868,16 @@ fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> R
                 truncated = true;
                 break;
             }
-            // Only the name, type, geometry and the children ids (to walk into) are read.
-            let node = call("node.get", &json!({"id": id, "fields": ["name", "children", "type", "x", "y", "width", "height"]}))?;
-            if children && let Some(children) = node["children"].as_array() {
-                stack.extend(children.iter().rev().filter_map(|c| c["id"].as_u64()).map(|kid| (kid, root)));
+            // Only the name, type, absolute geometry and the children ids (to walk into) are read.
+            let node = call("node.get", &json!({"id": id, "fields": ["name", "children", "type", "absoluteBounds"]}))?;
+            let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+            if capture {
+                for kid in &kids {
+                    parents.entry(*kid).or_insert(id);
+                }
+            }
+            if children {
+                stack.extend(kids.iter().rev().map(|&kid| (kid, root)));
             }
             layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
             layer_types.push(node["type"].as_str().map(|t| t.to_string()));
@@ -835,7 +903,7 @@ fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> R
     };
     let fingerprint = if capture {
         let known: HashMap<u64, &str> = views.iter().map(|(id, name, _, _, _)| (*id, name.as_str())).collect();
-        capture_fingerprint(&views, &known, children)
+        capture_fingerprint(&views, &known, children, &parents)
     } else {
         Fingerprint::default()
     };
@@ -870,30 +938,21 @@ fn partition_current(views: &[View], current: &[(u64, String, Option<String>, Op
     (kept, missing, changed)
 }
 
-/// Every descendant id under `root`, fetched once per stale root: membership is id
-/// presence in this set (no name filter — one fetch serves every checked layer under
-/// the root, whatever its expected name; the exact name, type and geometry are
-/// rechecked in `partition_current`). Empty when the root cannot be searched.
-fn membership_ids(engine: EngineCall, root: u64) -> HashSet<u64> {
-    match engine("node.find", &json!({"root": root, "limit": MAX_LAYERS})) {
-        Ok(found) => found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
-        Err(_) => HashSet::new(),
-    }
-}
-
 /// The checked layers in `scope` that still exist under their checked name, type and
 /// geometry, as a scan (with the Check's truncation flag carried over): Fix re-reads
 /// only these ids (never the current selection or page). Existence is settled first
 /// from the cached reads — gone layers count `missing`, failed reads count
 /// `unreadable` (neither is a rename candidate, and neither is guessed at). Only
-/// layers that exist then face the remaining gates: under a root whose fingerprint
-/// no longer matches, a layer must additionally still be a member of that root (one
-/// descendant fetch per stale root), which keeps out an undo-freed id reused by a
-/// new layer elsewhere under the same name and geometry; the exact name, type and
-/// geometry are rechecked in `partition_current` in all cases. A layer that is its
-/// own root needs no membership — being itself under its id is the membership, and
-/// name+type+geometry are its whole gate (its residual limit is in the report).
-fn scan_ids(scope: &Scope, matching: &HashSet<u64>, cache: &mut NameCache) -> (Scan, usize, usize, usize) {
+/// layers that exist then face the remaining gates: every layer that is not its own
+/// root must still be a member of its checked root (one descendant fetch per root,
+/// fingerprint match or not), which keeps out a layer moved out of its root and an
+/// undo-freed id reused elsewhere under the same name and geometry; the exact name,
+/// type and geometry are rechecked in `partition_current` in all cases. Membership
+/// that cannot be decided (fetch capped or failed) counts separately as unknown and
+/// is skipped. A layer that is its own root needs no membership — being itself under
+/// its id is the membership, and name+type+geometry are its whole gate (its residual
+/// limit is in the report).
+fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut NameCache) -> (Scan, usize, usize, usize, usize) {
     let mut present: Vec<View> = Vec::new();
     let mut current: Vec<(u64, String, Option<String>, Option<Geometry>)> = Vec::new();
     let (mut missing, mut unreadable) = (0, 0);
@@ -907,20 +966,22 @@ fn scan_ids(scope: &Scope, matching: &HashSet<u64>, cache: &mut NameCache) -> (S
             Read::Failed => unreadable += 1,
         }
     }
-    let mut members: HashMap<u64, HashSet<u64>> = HashMap::new();
+    // Membership is verified for every layer that is not its own root, matching
+    // fingerprint or not: a layer moved out of its checked root (world position kept)
+    // must not rename on its name alone. `Unknown` (fetch capped or failed) layers
+    // are skipped and counted separately — never renamed on a guess, never called changed.
     let mut effective: Vec<View> = Vec::new();
-    let mut stale_entries = 0;
+    let (mut stale_entries, mut unknown_entries) = (0, 0);
     for entry in &present {
         let (id, _, root, _, _) = entry;
-        if matching.contains(root) || id == root {
+        if id == root {
             effective.push(entry.clone());
             continue;
         }
-        let set = members.entry(*root).or_insert_with(|| membership_ids(cache.engine, *root));
-        if set.contains(id) {
-            effective.push(entry.clone());
-        } else {
-            stale_entries += 1;
+        match membership_state(memberships, *root, *id) {
+            MemberState::Member => effective.push(entry.clone()),
+            MemberState::NotMember => stale_entries += 1,
+            MemberState::Unknown => unknown_entries += 1,
         }
     }
     let effective_ids: HashSet<u64> = effective.iter().map(|(id, _, _, _, _)| *id).collect();
@@ -948,6 +1009,7 @@ fn scan_ids(scope: &Scope, matching: &HashSet<u64>, cache: &mut NameCache) -> (S
         missing + partition_missing,
         changed + stale_entries,
         unreadable,
+        unknown_entries,
     )
 }
 
@@ -1006,7 +1068,7 @@ fn reported_count(scan: &Scan) -> usize {
 /// [`reported_count`], the same cap as the returned JSON), how many checked layers no
 /// longer exist or changed since the Check, and any findings past the cap. Every line
 /// goes through `budget`.
-fn report(scan: &Scan, missing: usize, changed: usize, unreadable: usize, budget: &mut LogBudget) {
+fn report(scan: &Scan, missing: usize, changed: usize, unreadable: usize, unknown: usize, budget: &mut LogBudget) {
     budget.emit(&format!(
         "theme-names: scope={} checked={} findings={}{}",
         if scan.whole_page { "page" } else { "selection" },
@@ -1022,6 +1084,9 @@ fn report(scan: &Scan, missing: usize, changed: usize, unreadable: usize, budget
     }
     if unreadable > 0 {
         budget.emit(&format!("theme-names: {unreadable} checked layer(s) could not be read and were skipped"));
+    }
+    if unknown > 0 {
+        budget.emit(&format!("theme-names: {unknown} checked layer(s) could not be verified under their root and were skipped"));
     }
     let shown = reported_count(scan);
     for finding in scan.findings.iter().take(shown) {
@@ -1082,7 +1147,7 @@ fn findings_json(scan: &Scan) -> Value {
 fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value> {
     let scan = scan(selection, children, whole_page, false)?;
     let mut budget = LogBudget::new();
-    report(&scan, 0, 0, 0, &mut budget);
+    report(&scan, 0, 0, 0, 0, &mut budget);
     budget.emit("theme-names: standalone Check is a read-only report and sets no Fix scope — to fix, run Check in the panel and use Fix there, in that same panel/session");
     notify(&format!("{} — nothing renamed", summary(&scan)));
     Ok(findings_json(&scan))
@@ -1124,20 +1189,23 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
     // cache serves the fingerprint measurement and the partition reads, so no
     // checked layer is read twice in this run.
     let mut cache = NameCache::new(engine);
-    let now_fingerprint = measure_scope_fingerprint(&scope, &mut cache);
+    let (now_fingerprint, memberships) = measure_scope_fingerprint(&scope, &mut cache);
     let matching = matching_roots(&scope.fingerprint, &now_fingerprint);
     let stale_roots = scope.fingerprint.roots.len() - matching.len();
-    let (scan, missing, changed, unreadable) = scan_ids(&scope, &matching, &mut cache);
+    let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
     let mut budget = LogBudget::new();
     if stale_roots > 0 {
-        budget.emit(&format!("theme-names: {stale_roots} checked root(s) changed since the last Check; their layers were checked by name"));
+        budget.emit(&format!(
+            "theme-names: {stale_roots} checked root(s) changed since the last Check; their layers were checked by name and membership"
+        ));
     }
-    report(&scan, missing, changed, unreadable, &mut budget);
+    report(&scan, missing, changed, unreadable, unknown, &mut budget);
     if large_scope(scope.views.len(), scope.fingerprint.roots.len()) {
         budget.emit(&format!(
-            "theme-names: large scope ({} layers, {} roots) — if this run fails or is rolled back, narrow the scope and Check again",
+            "theme-names: large scope ({} layers, {} roots) — if this run fails or is rolled back, narrow the scope ({}), then Check again",
             scope.views.len(),
-            scope.fingerprint.roots.len()
+            scope.fingerprint.roots.len(),
+            large_scope_advice(scope.whole_page)
         ));
     }
     let mut renamed = 0;
@@ -1159,12 +1227,17 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
     } else {
         String::new()
     };
-    let stale_note =
-        if stale_roots > 0 { format!("; {stale_roots} checked root(s) changed — their layers were checked by name") } else { String::new() };
+    let stale_note = if stale_roots > 0 {
+        format!("; {stale_roots} checked root(s) changed — their layers were checked by name and membership")
+    } else {
+        String::new()
+    };
     let missing_note = if missing > 0 { format!("; {missing} layer(s) no longer exist and were skipped") } else { String::new() };
     let unreadable_note = if unreadable > 0 { format!("; {unreadable} layer(s) could not be read and were skipped") } else { String::new() };
+    let unknown_note =
+        if unknown > 0 { format!("; {unknown} layer(s) could not be verified under their root and were skipped") } else { String::new() };
     notify(&format!(
-        "Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{stale_note}{missing_note}{unreadable_note}{incomplete}"
+        "Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{stale_note}{missing_note}{unreadable_note}{unknown_note}{incomplete}"
     ));
     Ok(json!({
         "checked": scan.checked,
@@ -1173,6 +1246,7 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
         "missing": missing,
         "changed": changed,
         "unreadable": unreadable,
+        "membershipUnknown": unknown,
         "staleRoots": stale_roots,
         "staleFingerprint": stale_roots > 0,
         "truncated": scan.truncated,
@@ -1205,7 +1279,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
             clear_scope();
             let scan = scan(selection, children, whole_page, true)?;
             let mut budget = LogBudget::new();
-            report(&scan, 0, 0, 0, &mut budget);
+            report(&scan, 0, 0, 0, 0, &mut budget);
             remember_scope(&scan);
             if large_scope(scan.views.len(), scan.fingerprint.roots.len()) {
                 budget.emit(&format!(
@@ -1218,7 +1292,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                 &format!(
                     "{} Nothing renamed yet — see the plugin log. Fix applies to the last Check in this panel/session, even if the selection changes.{}",
                     summary(&scan),
-                    large_scope_suffix(scan.views.len(), scan.fingerprint.roots.len())
+                    large_scope_suffix(scan.views.len(), scan.fingerprint.roots.len(), scan.whole_page)
                 ),
                 &event.values,
             )?;
@@ -1232,7 +1306,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                 "Nothing renamed: checked in another document — run Check again in this document.".to_string()
             } else {
                 format!(
-                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}",
+                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}{}",
                     result["renamed"].as_u64().unwrap_or(0),
                     result["unresolved"].as_u64().unwrap_or(0),
                     if result["staleRoots"].as_u64().unwrap_or(0) > 0 {
@@ -1255,6 +1329,14 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                     },
                     if result["unreadable"].as_u64().unwrap_or(0) > 0 {
                         format!(" {} layer(s) could not be read and were skipped.", result["unreadable"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    if result["membershipUnknown"].as_u64().unwrap_or(0) > 0 {
+                        format!(
+                            " {} layer(s) could not be verified under their root and were skipped.",
+                            result["membershipUnknown"].as_u64().unwrap_or(0)
+                        )
                     } else {
                         String::new()
                     },
@@ -1295,7 +1377,7 @@ entry!(run);
 #[cfg(test)]
 mod tests {
     use super::{
-        Finding, Fingerprint, LogBudget, NameCache, RootPrint, Scan, Scope, analyze, dedupe_roots, engine_call, escaped_len, finding_line,
+        Finding, Fingerprint, LogBudget, NameCache, RootPrint, Scan, Scope, analyze, covered_roots, engine_call, escaped_len, finding_line,
         findings_json, fingerprint_for_roots, fingerprints_match, matching_roots, measure_scope_fingerprint, partition_current, remember_scope,
         remembered_scope, reported_count, scan_ids, scope_belongs, short, slugify,
     };
@@ -1683,19 +1765,20 @@ mod tests {
         for mode in [0u8, 1, 2, 4] {
             fake_seed(mode);
             let mut cache = NameCache::new(fake_engine);
-            let now = measure_scope_fingerprint(&scope, &mut cache);
+            let (now, memberships) = measure_scope_fingerprint(&scope, &mut cache);
             let matching = matching_roots(&scope.fingerprint, &now);
             if mode == 4 {
                 assert!(matching.contains(&10), "mode 4: recreated in place under the root, the print still matches — geometry is the catcher");
             } else {
                 assert!(matching.is_empty(), "mode {mode}: the root print stales");
             }
-            let (scan, missing, changed, unreadable) = scan_ids(&scope, &matching, &mut cache);
+            let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
             let kept: Vec<u64> = scan.views.iter().map(|(id, _, _, _, _)| *id).collect();
             assert_eq!(kept, [10, 11], "mode {mode}: unchanged layers still rename");
             assert!(!scan.findings.iter().any(|f| f.id == 12), "mode {mode}: heart is never in the rename list");
             assert!(scan.findings.iter().any(|f| f.id == 11 && f.suggested.as_deref() == Some("comp_steps")), "mode {mode}: steps renames");
             assert_eq!(unreadable, 0, "mode {mode}");
+            assert_eq!(unknown, 0, "mode {mode}");
             if mode == 1 {
                 assert_eq!((missing, changed), (1, 0), "mode 1: a deleted layer is missing, settled before membership");
             } else {
@@ -1744,6 +1827,20 @@ mod tests {
             4 => {
                 nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (99.0, 5.0, 10.0, 10.0)));
                 parents.insert(12, 10);
+            }
+            5 => {
+                // `steps` (11) was moved out of frame 10 to the page (world position
+                // kept) and a ninth child took its place in the count: the root's
+                // total and first eight layers are unchanged, only membership can tell.
+                parents.remove(&11);
+                for i in 0..9u64 {
+                    let id = 20 + i;
+                    nodes.insert(
+                        id,
+                        (format!("extra_{}", (b'a' + i as u8) as char), "RECTANGLE".to_string(), (30.0 + 15.0 * i as f64, 5.0, 10.0, 10.0)),
+                    );
+                    parents.insert(id, 10);
+                }
             }
             _ => {
                 nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
@@ -1834,9 +1931,9 @@ mod tests {
                     Err(poisoned) => poisoned.into_inner().clone(),
                 };
                 match nodes.get(&id) {
-                    Some((name, ty, (x, y, w, h))) => {
-                        Ok(figcraft_plugin_sdk::json!({"id": id, "name": name, "type": ty, "x": x, "y": y, "width": w, "height": h}))
-                    }
+                    Some((name, ty, (x, y, w, h))) => Ok(
+                        figcraft_plugin_sdk::json!({"id": id, "name": name, "type": ty, "absoluteBounds": {"x": x, "y": y, "width": w, "height": h}}),
+                    ),
                     // Like the engine: a missing layer answers null, it does not fail.
                     None => Ok(figcraft_plugin_sdk::Value::Null),
                 }
@@ -1903,14 +2000,14 @@ mod tests {
             fingerprint: expected.clone(),
         };
         let mut cache = NameCache::new(fake_engine);
-        let measured = measure_scope_fingerprint(&scope, &mut cache);
+        let (measured, _) = measure_scope_fingerprint(&scope, &mut cache);
         assert!(fingerprints_match(&expected, &measured), "measured at root 10, not at the showing page");
         assert_eq!(recorded_roots(), [Some(10)], "the only measurement was taken at the checked root");
         assert!(cache.layers.contains_key(&11), "sentinel names were read through the shared cache");
         // A root that is gone answers as such, still at that root and nowhere else, and
         // its print matches nothing checked.
         let gone_scope = Scope { fingerprint: fingerprint(vec![root_print(999, Some("frame_main".into()), Some(5), Vec::new())]), ..scope.clone() };
-        let measured_gone = measure_scope_fingerprint(&gone_scope, &mut cache);
+        let (measured_gone, _) = measure_scope_fingerprint(&gone_scope, &mut cache);
         assert_eq!(recorded_roots(), [Some(999)]);
         assert!(!fingerprints_match(&gone_scope.fingerprint, &measured_gone), "a gone root matches nothing");
     }
@@ -1972,11 +2069,64 @@ mod tests {
 
     #[test]
     fn roots_inside_other_roots_are_deduped() {
-        let descendants: std::collections::HashMap<u64, std::collections::HashSet<u64>> =
-            [(10, [11, 12, 13].into_iter().collect()), (11, [13].into_iter().collect()), (12, std::collections::HashSet::new())]
-                .into_iter()
-                .collect();
-        assert_eq!(dedupe_roots(&[10, 11, 12], &descendants), [10]);
-        assert_eq!(dedupe_roots(&[11, 12], &descendants), [11, 12]);
+        // From the ancestry the scan itself walked (child -> parent), before any fetch:
+        // 11 and 12 sit inside checked root 10, so only 10 is measured.
+        let parents: std::collections::HashMap<u64, u64> = [(11, 10), (12, 10), (13, 11)].into_iter().collect();
+        assert_eq!(covered_roots(&[10, 11, 12], &parents), [10]);
+        assert_eq!(covered_roots(&[11, 12], &parents), [11, 12], "without the ancestor in the list, both stand");
+    }
+
+    #[test]
+    fn a_layer_moved_out_of_its_root_is_not_renamed() {
+        // `steps` was reparented out of frame 10 to the page (world position kept, so
+        // name, type and absolute geometry all still match) and a ninth child took its
+        // place in the count: the root's total and first eight layers are unchanged, so
+        // the fingerprint matches — only the always-on membership check catches it.
+        let _guard = scope_lock();
+        fake_seed(5);
+        let expected = fingerprint(vec![root_print(
+            10,
+            Some("frame_main".into()),
+            Some(9),
+            vec![
+                (20, Some("extra_a".into())),
+                (21, Some("extra_b".into())),
+                (22, Some("extra_c".into())),
+                (23, Some("extra_d".into())),
+                (24, Some("extra_e".into())),
+                (25, Some("extra_f".into())),
+                (26, Some("extra_g".into())),
+                (27, Some("extra_h".into())),
+            ],
+        )]);
+        let scope = Scope {
+            views: vec![
+                (11, "steps".into(), 10, Some("RECTANGLE".into()), Some((5.0, 5.0, 10.0, 10.0))),
+                (20, "extra_a".into(), 10, Some("RECTANGLE".into()), Some((30.0, 5.0, 10.0, 10.0))),
+            ],
+            whole_page: false,
+            truncated: false,
+            document: Some(7),
+            document_name: Some("watch.figcraft".into()),
+            children: true,
+            fingerprint: expected.clone(),
+        };
+        let mut cache = NameCache::new(fake_engine);
+        let (now, memberships) = measure_scope_fingerprint(&scope, &mut cache);
+        assert!(fingerprints_match(&expected, &now), "the fingerprint itself still matches: total and first eight unchanged");
+        let matching = matching_roots(&expected, &now);
+        assert!(matching.contains(&10), "the fingerprint matches: only membership can catch the move");
+        let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
+        let kept: Vec<u64> = scan.views.iter().map(|(id, _, _, _, _)| *id).collect();
+        assert_eq!(kept, [20], "the moved-out layer is excluded by membership, its sibling still renames");
+        assert_eq!((missing, changed, unreadable, unknown), (0, 1, 0, 0));
+    }
+
+    #[test]
+    fn large_scope_suffix_matches_the_scope_kind() {
+        assert!(super::large_scope_suffix(9000, 10, false).contains("fewer layers"), "selection advice");
+        assert!(super::large_scope_suffix(9000, 10, true).contains("Whole page"), "whole-page advice");
+        assert!(super::large_scope_suffix(10, 3000, true).contains("Whole page"), "root-count advice too");
+        assert_eq!(super::large_scope_suffix(10, 10, true), "", "small scopes get no suffix");
     }
 }
