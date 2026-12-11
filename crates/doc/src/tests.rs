@@ -110,6 +110,39 @@ fn duplicate_remaps_ids_and_interactions() {
 }
 
 #[test]
+fn a_frames_border_outside_its_box_is_hit() {
+    for clip in [true, false] {
+        let mut d = Document::new("x");
+        let p = page(&d);
+        let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+        // A child that runs past the frame's right edge, under the border.
+        let c = d.create(f, NodeKind::Rectangle, "C", 80.0, 40.0, 60.0, 20.0).unwrap();
+        let n = d.get_mut(f).unwrap();
+        n.clip = clip;
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+        let hit = |d: &Document, x: f64, y: f64| crate::geometry::hit_leaf(d, p, figcraft_geom::Point::new(x, y), 1.0, None);
+        for (align, reach) in [(StrokeAlign::Inside, 0.0), (StrokeAlign::Center, 5.0), (StrokeAlign::Outside, 10.0)] {
+            let n = d.get_mut(f).unwrap();
+            (n.stroke.weight, n.stroke.sides, n.stroke.align) = (10.0, None, align);
+            for x in [-2.0, -9.0] {
+                assert_eq!(hit(&d, x, 20.0), (-x < reach).then_some(f), "clip {clip} {align:?} x {x}");
+            }
+            // A clipped child shows only inside the frame; the border over it is the frame's.
+            assert_eq!(hit(&d, 90.0, 50.0), Some(c), "clip {clip} {align:?}");
+            let past = if clip { (reach > 4.0).then_some(f) } else { Some(c) };
+            assert_eq!(hit(&d, 104.0, 50.0), past, "clip {clip} {align:?}");
+        }
+        // Per-side widths: only the sides that have one.
+        let n = d.get_mut(f).unwrap();
+        (n.stroke.weight, n.stroke.sides, n.stroke.align) = (0.0, Some([0.0, 20.0, 0.0, 0.0]), StrokeAlign::Outside);
+        assert_eq!(hit(&d, 115.0, 20.0), Some(f), "clip {clip}");
+        assert_eq!(hit(&d, -9.0, 20.0), None, "clip {clip}");
+        let listed = crate::geometry::layers_at(&d, p, figcraft_geom::Point::new(115.0, 20.0), 1.0, None);
+        assert_eq!(listed, vec![(f, 0)], "clip {clip}");
+    }
+}
+
+#[test]
 fn hit_test_respects_z_and_clip() {
     let mut d = Document::new("x");
     let p = page(&d);

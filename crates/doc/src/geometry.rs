@@ -84,8 +84,7 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             lp.x >= -half && lp.x <= n.width + half && lp.y.abs() <= half
         }
         NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. } | NodeKind::Section { .. } => {
-            n.local_rect().inflate(tol_l, tol_l).contains(lp)
-                && (n.corners.style.is_round() || shape_path(n).is_some_and(|path| path.contains(lp) || (tol_l > 0.0 && near_path(&path, lp, tol_l))))
+            in_frame_shape(n, lp, tol_l) || (!outline && hits_outer_border(n, lp, tol_l))
         }
         NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) => {
             let drawn = drawn_network(network, n.corners.smoothing);
@@ -110,6 +109,29 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
                 || hits_path(n, &path, lp, tol_l, !outline && is_closed(n) && fills_point(n, &path, lp), image)
         }),
     }
+}
+
+/// Whether local point `lp` is in frame `n`'s box, its corners applied: where it shows its layers.
+fn in_frame_shape(n: &Node, lp: Point, tol: f64) -> bool {
+    n.local_rect().inflate(tol, tol).contains(lp)
+        && (n.corners.style.is_round() || shape_path(n).is_some_and(|path| path.contains(lp) || (tol > 0.0 && near_path(&path, lp, tol))))
+}
+
+/// Whether `lp` is on the part of frame `n`'s border that lies outside its box.
+fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
+    let out = match n.stroke.align {
+        StrokeAlign::Inside => return false,
+        StrokeAlign::Center => 0.5,
+        StrokeAlign::Outside => 1.0,
+    };
+    n.has_visible_stroke()
+        && shape_path(n).is_some_and(|path| {
+            if n.stroke.sides.is_some() && n.kind.has_independent_corners() {
+                hits_side_strokes(n, &path, lp, tol)
+            } else {
+                near_path(&path, lp, n.stroke.max_weight() * out + tol)
+            }
+        })
 }
 
 /// Whether the fill of `n`, drawn as `path`, covers `lp` (vectors follow the rule of
@@ -341,9 +363,11 @@ fn hit_rec(
         return hits_node_itself(doc, id, n, pt, tol, outline, image).then_some(id);
     }
     let clips = n.clip && n.kind.is_frame_like();
-    // Clipping follows the frame's shape, not its image's pixels.
-    if clips && !hits_node_itself(doc, id, n, pt, 0.0, false, None) {
-        return None;
+    // Clipping follows the frame's shape, not its image's pixels. Nothing inside shows past it,
+    // only a border drawn outside the box.
+    if clips && !in_frame_shape(n, doc.world_transform(id).inverse() * pt, 0.0) {
+        let border = !outline && hits_outer_border(n, doc.world_transform(id).inverse() * pt, tol);
+        return (border && hits_self(doc, id, n, pt, tol, outline, opts, image)).then_some(id);
     }
     // A boolean group is hit where its result is (without one: where an operand is). The leaf is
     // the operand under the point, so a plain click still selects the group (see `select_target`)
@@ -401,8 +425,11 @@ pub fn layers_at_opts(
             return;
         }
         let clips = n.clip && n.kind.is_frame_like();
-        // Clipping follows the frame's shape, not its image's pixels.
-        if clips && !hits_node_itself(doc, id, n, pt, 0.0, false, None) {
+        // As in `hit_rec`: past the shape of a clipping frame there is only its border.
+        if clips && !in_frame_shape(n, doc.world_transform(id).inverse() * pt, 0.0) {
+            if hits_outer_border(n, doc.world_transform(id).inverse() * pt, tol) {
+                out.push((id, depth));
+            }
             return;
         }
         let at = out.len();
