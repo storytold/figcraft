@@ -40,6 +40,9 @@ pub struct FindUi {
     /// The query `results` are for: editing Find drops them, so Replace never acts on picks made
     /// for another query.
     pub searched: String,
+    /// The file (its uid) and page `results` are from: layer ids are only unique within a file, so
+    /// another tab or page drops them too.
+    pub scope: Option<(u64, NodeId)>,
     pub replace: String,
     pub results: Vec<FindResult>,
     /// The results Replace changes.
@@ -57,14 +60,20 @@ impl FindUi {
         self.results.iter().filter(|r| r.field == "text" && self.picked.contains(&r.id)).map(|r| r.id).collect()
     }
 
-    /// Drop the results, picks and current result when Find no longer says what they were found for.
-    fn forget_stale(&mut self) {
-        if self.find != self.searched {
+    /// Drop the results, picks and current result when Find no longer says what they were found
+    /// for, or the file or page in front (`scope`) is not the one they were found in.
+    fn forget_stale(&mut self, scope: Option<(u64, NodeId)>) {
+        if self.find != self.searched || scope != self.scope {
             self.results.clear();
             self.picked.clear();
             self.current = None;
         }
     }
+}
+
+/// The file and page in front: where a search looks and where its result ids mean something.
+fn scope(app: &FigApp) -> Option<(u64, NodeId)> {
+    app.session.ds().ok().map(|d| (d.uid, d.page))
 }
 
 /// Pick `id`, or unpick it when picked.
@@ -81,12 +90,14 @@ pub(crate) fn search(app: &mut FigApp, f: &mut FindUi, select: bool) {
     let Some(v) = app.run("edit.findReplace", json!({"find": f.find, "layerNames": true, "select": select})) else { return };
     f.results = serde_json::from_value(v["results"].clone()).unwrap_or_default();
     f.searched = f.find.clone();
+    f.scope = scope(app);
     f.picked.retain(|i| f.results.iter().any(|r| r.id == *i));
     f.current = None;
 }
 
 /// Select result `k` and frame it.
 pub(crate) fn step_to(app: &mut FigApp, f: &mut FindUi, k: usize) {
+    f.forget_stale(scope(app));
     let Some(r) = f.results.get(k) else { return };
     app.run("select.set", json!({"ids": [r.id]}));
     app.run("view.zoomSelection", json!({}));
@@ -95,6 +106,7 @@ pub(crate) fn step_to(app: &mut FigApp, f: &mut FindUi, k: usize) {
 
 /// Replace in the picked results only, in one undo step, then refresh the list.
 pub(crate) fn replace_picked(app: &mut FigApp, f: &mut FindUi) {
+    f.forget_stale(scope(app));
     let picked = f.picked_text();
     if picked.is_empty() {
         return;
@@ -108,7 +120,7 @@ pub(crate) fn replace_picked(app: &mut FigApp, f: &mut FindUi) {
 /// text match.
 pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
     let Some(mut f) = app.ui.find.clone() else { return };
-    f.forget_stale();
+    f.forget_stale(scope(app));
     let t = Tokens::get(ctx);
     let n = f.results.len();
     let mut open = true;
@@ -172,7 +184,7 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
             });
         });
     // Typed into Find this frame: the old results go before anything acts on them.
-    f.forget_stale();
+    f.forget_stale(scope(app));
     let n = f.results.len();
     if find && !f.find.is_empty() {
         search(app, &mut f, true);

@@ -120,6 +120,35 @@ fn next_and_previous_step_through_the_matches_framing_each() {
 }
 
 #[test]
+fn another_tab_drops_the_results_and_picks_of_the_file_they_were_found_in() {
+    let (mut u, ids) = five();
+    let s = &mut u.app.session;
+    s.execute("file.new", &json!({})).unwrap();
+    let other: Vec<NodeId> = (0..5)
+        .map(|k| NodeId(s.execute("text.create", &json!({"text": format!("cat {k}"), "x": 0, "y": k * 40})).unwrap()["id"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(other, ids, "the two files use the same layer ids");
+    s.execute("select.none", &json!({})).unwrap();
+    // The results and the pick are from the first file; the second is in front.
+    s.active = 0;
+    let mut f = u.app.ui.find.clone().unwrap();
+    search(&mut u.app, &mut f, false);
+    f.picked = vec![ids[1]];
+    f.replace = "dog".into();
+    u.app.ui.find = Some(f.clone());
+    u.app.session.active = 1;
+    replace_picked(&mut u.app, &mut f);
+    step_to(&mut u.app, &mut f, 1);
+    assert!(other.iter().all(|i| chars(&u, *i).starts_with("cat")), "Replace changes nothing in the other file");
+    assert!(selection(&u).is_empty(), "stepping selects nothing in the other file");
+    u.frame(vec![]);
+    let f = u.app.ui.find.as_ref().unwrap();
+    assert!(f.results.is_empty() && f.picked.is_empty() && f.current.is_none(), "the window drops them too");
+    u.app.session.active = 0;
+    assert!(ids.iter().all(|i| chars(&u, *i).starts_with("cat")), "nor in the first");
+}
+
+#[test]
 fn editing_the_query_drops_the_results_and_picks_of_the_old_one() {
     for query in ["ca", ""] {
         let (mut u, ids) = five();
