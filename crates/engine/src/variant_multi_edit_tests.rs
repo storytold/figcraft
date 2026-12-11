@@ -613,18 +613,8 @@ fn a_variable_bound_on_a_resized_frame_leaves_its_childrens_bindings() {
 
 #[test]
 fn a_librarys_style_and_variable_reach_the_other_variants() {
-    let mut lib = Session::new();
-    let r = idv(&ex(&mut lib, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40, "props": {"fill": "#0000ff"}})));
-    ex(&mut lib, "style.create", json!({"type": "paint", "name": "Brand", "from": r.0}));
-    let coll = ex(&mut lib, "variable.createCollection", json!({"name": "Tokens"}));
-    ex(&mut lib, "variable.create", json!({"name": "Accent", "type": "color", "collection": coll["id"], "value": "#0D99FF"}));
-    ex(&mut lib, "library.publish", json!({}));
-    let path = std::env::temp_dir().join(format!("figcraft-variant-multi-edit-{}.figcraft", std::process::id()));
-    ex(&mut lib, "file.save", json!({"path": path.to_string_lossy()}));
-
-    let mut s = Session::new();
-    let id = ex(&mut s, "library.add", json!({"path": path.to_string_lossy()}))["id"].clone();
-    let [small, large, _] = set(&mut s);
+    let (mut s, path, id) = with_library("reach");
+    let [small, large, xl] = set(&mut s);
     let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
     let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
     ex(&mut s, "component.multiEditVariants", json!({"on": true}));
@@ -632,10 +622,90 @@ fn a_librarys_style_and_variable_reach_the_other_variants() {
     assert!(node(&s, bg_s).styles.fill.is_some());
     assert_eq!(node(&s, bg_l).styles.fill, node(&s, bg_s).styles.fill, "the other Bg has the style");
     assert_eq!(fill(&s, bg_l), "0000FF");
+    assert_eq!(asset_counts(&s).0, 3, "the style counts once per Bg that took it");
+    assert!(node(&s, layer(&s, xl, "Bg")).styles.fill.is_some());
     ex(&mut s, "library.bindVariable", json!({"library": id, "variable": "Accent", "field": "fill", "ids": [label_s]}));
     assert!(node(&s, label_s).bound.contains_key("fill"));
     assert_eq!(node(&s, label_l).bound.get("fill"), node(&s, label_s).bound.get("fill"), "the other Label has the variable");
+    assert_eq!(asset_counts(&s), (3, 2), "and the variable once per Label");
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(asset_counts(&s), (3, 0), "undo takes the variable's counts back");
     let _ = std::fs::remove_file(path);
+}
+
+/// A session with a library added that publishes a blue paint style "Brand" and a colour variable
+/// "Accent", the library's file and its id.
+fn with_library(name: &str) -> (Session, std::path::PathBuf, serde_json::Value) {
+    let mut lib = Session::new();
+    let r = idv(&ex(&mut lib, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40, "props": {"fill": "#0000ff"}})));
+    ex(&mut lib, "style.create", json!({"type": "paint", "name": "Brand", "from": r.0}));
+    let coll = ex(&mut lib, "variable.createCollection", json!({"name": "Tokens"}));
+    ex(&mut lib, "variable.create", json!({"name": "Accent", "type": "color", "collection": coll["id"], "value": "#0D99FF"}));
+    ex(&mut lib, "library.publish", json!({}));
+    let path = std::env::temp_dir().join(format!("figcraft-variant-multi-edit-{name}-{}.figcraft", std::process::id()));
+    ex(&mut lib, "file.save", json!({"path": path.to_string_lossy()}));
+    let mut s = Session::new();
+    let id = ex(&mut s, "library.add", json!({"path": path.to_string_lossy()}))["id"].clone();
+    (s, path, id)
+}
+
+/// How many layers the library's style and variable were applied to, by the file's count.
+fn asset_counts(s: &Session) -> (u32, u32) {
+    let of = |key: &str| s.doc().unwrap().libraries.asset_counts.iter().find(|c| c.key.starts_with(key)).map_or(0, |c| c.inserted);
+    (of("S:"), of("VariableID:"))
+}
+
+#[test]
+fn an_imported_library_style_replaces_the_counterparts_paint_and_binding() {
+    let (mut s, path, id) = with_library("imported");
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    // The style is in the file already; the other Bg's paint is half transparent and bound.
+    let other = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 10, "height": 10})));
+    ex(&mut s, "library.applyStyle", json!({"library": id, "style": "Brand", "ids": [other.0]}));
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "paper", "type": "color", "value": "#fafafa"}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_l], "field": "fill", "variable": "paper"}));
+    s.ds_mut().unwrap().doc_mut().node_mut(bg_l).unwrap().fills[0].opacity = 0.5;
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "library.applyStyle", json!({"library": id, "style": "Brand", "ids": [bg_s]}));
+    let (src, twin) = (node(&s, bg_s), node(&s, bg_l));
+    assert!(src.styles.fill.is_some());
+    assert_eq!(twin.styles.fill, src.styles.fill, "the other Bg keeps the style");
+    assert_eq!(twin.fills, src.fills, "and shows the style's paint whole");
+    assert!(!twin.bound.contains_key("fill"), "in place of its variable");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn creating_a_bound_layer_leaves_the_selected_variants_layers_alone() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "ink", "type": "color", "value": "#111111"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "paper", "type": "color", "value": "#fafafa"}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": "ink"}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_l], "field": "fill", "variable": "paper"}));
+    let own = node(&s, bg_l).bound;
+    s.set_selection(vec![bg_s]);
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    let props = json!({"fill": {"$var": "ink"}});
+    ex(&mut s, "shape.rectangle", json!({"x": 300, "y": 300, "width": 10, "height": 10, "select": false, "props": props}));
+    assert_eq!(node(&s, bg_l).bound, own, "the other Bg keeps its own variable");
+}
+
+#[test]
+fn unbinding_reaches_counterparts_where_the_edited_layer_had_nothing_bound() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "ink", "type": "color", "value": "#111111"}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_l], "field": "fill", "variable": "ink"}));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": null}));
+    assert!(node(&s, bg_l).bound.is_empty(), "{:?}", node(&s, bg_l).bound);
 }
 
 #[test]

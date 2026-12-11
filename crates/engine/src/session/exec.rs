@@ -143,7 +143,7 @@ impl Session {
             // Before the checks, so the variants the edit reached are checked too.
             .and_then(|v| {
                 guard::run(id, || {
-                    self.mirror_variant_edits(spec, params, &before);
+                    self.mirror_variant_edits(spec, params, &v, &before)?;
                     Ok(v)
                 })
             })
@@ -284,33 +284,69 @@ impl Session {
     /// the same undo step. Undoable edits only: file, version, branch, live-session and library
     /// commands put back or bring in documents rather than edit layers; applying a library's style
     /// or variable to layers is an edit of them.
-    fn mirror_variant_edits(&mut self, spec: &CommandSpec, params: &Value, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
+    fn mirror_variant_edits(
+        &mut self,
+        spec: &CommandSpec,
+        params: &Value,
+        result: &Value,
+        before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>,
+    ) -> Result<()> {
         const NOT_EDITS: &[&str] = &["file.", "version.", "branch.", "collab.", "library."];
         const LIBRARY_EDITS: &[&str] = &["library.applyStyle", "library.bindVariable"];
-        let Some((bdoc, _, _, uid)) = before else { return };
+        let Some((bdoc, _, _, uid)) = before else { return Ok(()) };
         // "Repeat" runs the repeated command with its parameters.
-        let (id, params) = match (&self.last_command, spec.id) {
-            (Some((last, p)), "edit.repeat") => (last.as_str(), p),
-            _ => (spec.id, params),
+        let (id, params) = match &self.last_command {
+            Some((last, p)) if spec.id == "edit.repeat" => (last.clone(), p.clone()),
+            _ => (spec.id.to_string(), params.clone()),
         };
+        let id = id.as_str();
         if !spec.history || (NOT_EDITS.iter().any(|p| id.starts_with(p)) && !LIBRARY_EDITS.contains(&id)) {
-            return;
+            return Ok(());
         }
+        let Some(ds) = self.docs.iter().find(|d| d.uid == *uid) else { return Ok(()) };
+        if !ds.view.variant_multi_edit || Arc::ptr_eq(&ds.doc, bdoc) {
+            return Ok(());
+        }
+        // Path commands and vector edit mode edit points: a vector's box follows from them.
+        let paths = ds.vector_edit.is_some() || id.starts_with("vector.");
+        // `node.set` edits the layers it names, with its properties under `props` or flat beside
+        // the ids; other commands' `props` make new layers.
+        let props = match params.get("props") {
+            Some(Value::Object(m)) if id == "node.set" => Some(m),
+            _ if id == "node.set" => params.as_object(),
+            _ => None,
+        };
         let bind = if matches!(id, "variable.bind" | "library.bindVariable") { params.get("field").and_then(Value::as_str) } else { None };
-        let targets = super::params::req_targets(id, self, params).unwrap_or_default();
-        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
-        if ds.view.variant_multi_edit && !Arc::ptr_eq(&ds.doc, bdoc) {
-            // Path commands and vector edit mode edit points: a vector's box follows from them.
-            let paths = ds.vector_edit.is_some() || id.starts_with("vector.");
-            // `node.set` takes its properties under `props` or flat beside the ids.
-            let props = match params.get("props") {
-                Some(Value::Object(m)) => Some(m),
-                _ if id == "node.set" => params.as_object(),
-                _ => None,
-            };
-            let edit = components::VariantEdit { text: None, paths, props, bind, targets: &targets };
-            components::mirror_variant_edits(ds.doc_mut(), bdoc, edit);
+        // A style applied to whole layers; the library's is the copy the command brought in.
+        let sid = match id {
+            "style.apply" if params.get("start").is_none() && params.get("end").is_none() => params.get("style"),
+            "library.applyStyle" => result.get("style"),
+            _ => None,
         }
+        .and_then(Value::as_str);
+        let field = sid.and_then(|s| ds.doc.style(s)).and_then(|st| match &st.kind {
+            figcraft_doc::StyleKind::Paint { .. } if params.get("target").and_then(Value::as_str) == Some("stroke") => Some("strokeStyle"),
+            figcraft_doc::StyleKind::Paint { .. } => Some("fillStyle"),
+            figcraft_doc::StyleKind::Effect { .. } => Some("effectStyle"),
+            figcraft_doc::StyleKind::Grid { .. } => Some("gridStyle"),
+            figcraft_doc::StyleKind::Text { .. } => Some("textStyle"),
+            _ => None,
+        });
+        let style = field.zip(sid);
+        let targets = if bind.is_some() || style.is_some() || props.is_some() {
+            super::params::req_targets(id, self, &params).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let edit = components::VariantEdit { text: None, paths, props, bind, style, targets: &targets };
+        let mirror = |s: &mut Session| {
+            if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == *uid) {
+                components::mirror_variant_edits(ds.doc_mut(), bdoc, edit);
+            }
+            Ok(())
+        };
+        // The library styles and variables the other variants take count as applied there too.
+        if bind.is_some() || style.is_some() { library::counting_links(self, false, mirror) } else { mirror(self) }
     }
 
     /// Normalise what a command changed in the document it ran on (text boxes, groups, instances,

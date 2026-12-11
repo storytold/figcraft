@@ -97,6 +97,8 @@ struct Plan {
     props: Vec<Map<String, Value>>,
     /// Variable bindings set (`Some`) or taken away, by field.
     binds: Vec<(String, Option<String>)>,
+    /// A style the command applied: its field (`fillStyle`, …) and id.
+    style: Option<(String, String)>,
     /// The edit set the layer's fills: a text counterpart's characters' own fills go.
     fills: bool,
 }
@@ -139,9 +141,25 @@ pub struct VariantEdit<'a> {
     pub props: Option<&'a Map<String, Value>>,
     /// The field a `variable.bind` bound or unbound.
     pub bind: Option<&'a str>,
-    /// The layers the command named: the bindings it made (`bind`, `{$var}` in `props`) are theirs,
-    /// and go over even where they leave the layer as it was.
+    /// A style the command applied to whole layers: its field (`fillStyle`, `strokeStyle`,
+    /// `effectStyle`, `gridStyle`, `textStyle`) and id.
+    pub style: Option<(&'a str, &'a str)>,
+    /// The layers the command named: the bindings it made (`bind`, `{$var}` in `props`) and the
+    /// style it applied are theirs, and go over even where they leave the layer as it was.
     pub targets: &'a [NodeId],
+}
+
+/// Apply style `sid` to layer `id` for `field` as applying it to a whole layer does: a fill style
+/// replaces a text's characters' own fills, a text style only goes on text.
+fn apply_style(doc: &mut Document, id: NodeId, (field, sid): (&str, &str)) {
+    let Some(n) = doc.node_mut(id) else { return };
+    match field {
+        "textStyle" if n.kind.text().is_none() => return,
+        "fillStyle" => lists::take_character_fills(n),
+        _ => {}
+    }
+    // A style that doesn't fit the layer isn't applied.
+    let _ = styles::apply_style_ref(doc, id, field, Some(sid));
 }
 
 impl VariantEdit<'_> {
@@ -168,8 +186,9 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
     // shortcut: an edit of more layers than this (a file replaced whole) isn't mirrored; raise it if
     // a real variant edit ever goes past it.
     let Some(mut changed) = doc.changed_ids(before, 10_000) else { return };
-    // A binding the command made is an edit of its layers even where it changed nothing there.
-    let bound_targets: &[NodeId] = if bindings.is_empty() { &[] } else { edit.targets };
+    // A binding or style the command applied is an edit of its layers even where it changed
+    // nothing there.
+    let bound_targets: &[NodeId] = if bindings.is_empty() && edit.style.is_none() { &[] } else { edit.targets };
     for t in bound_targets {
         if !changed.contains(t) {
             changed.push(*t);
@@ -194,22 +213,24 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         let (Some(old), Some(new)) = (before.node(*id), doc.node(*id)) else { continue };
         let Some(variant) = owning_component(before, *id).filter(|v| v != id) else { continue };
         let Some(set) = variant_set(before, variant) else { continue };
-        let fields: BTreeSet<&String> = old.bound.keys().chain(new.bound.keys()).collect();
-        // A binding the command made on this layer goes to every counterpart, even where the
-        // variable stays the same here: theirs may differ, and the binding brings their
-        // characters' fills up. Other layers the command moved made no binding.
-        let bindings: &[(&str, bool)] = if bound_targets.contains(id) { &bindings } else { &[] };
-        let explicit = |f: &str| bindings.iter().any(|(b, _)| *b == f);
+        // A binding or style the command applied on this layer goes to every counterpart, even
+        // where it changed nothing here: theirs may differ, and the operation brings their
+        // characters' fills up. Other layers the command moved applied none.
+        let named = bound_targets.contains(id);
+        let bindings: &[(&str, bool)] = if named { &bindings } else { &[] };
+        let style = edit.style.filter(|_| named);
+        let explicit: BTreeSet<&str> = bindings.iter().map(|(f, _)| *f).collect();
+        let fields: BTreeSet<&str> = old.bound.keys().chain(new.bound.keys()).map(String::as_str).chain(explicit.iter().copied()).collect();
         let mut binds: Vec<(String, Option<String>)> = fields
             .into_iter()
-            .filter(|f| old.bound.get(*f) != new.bound.get(*f) || explicit(f))
-            .map(|f| (f.clone(), new.bound.get(f).cloned()))
+            .filter(|f| old.bound.get(*f) != new.bound.get(*f) || explicit.contains(f))
+            .map(|f| (f.to_string(), new.bound.get(f).cloned()))
             .collect();
         // Unbinding first: a binding moved to another name of the same field stays.
         binds.sort_by_key(|b| b.1.is_some());
-        // What binding or unbinding did to a paint's opacity the binding does again to each
-        // counterpart's own paint.
-        let changes = changes(&rebound(before, old, new, bindings), new);
+        // What binding, unbinding or applying a style did to the paints each counterpart's own
+        // operation does again to its own.
+        let changes = changes(&rebound(doc, old, new, bindings, style), new);
         // Geometry that follows from something else stays each layer's own: new characters lay a
         // text out anew, an edited path refits a vector's box, a parent's resize places its
         // children by their constraints (the counterpart's own resize places its children).
@@ -230,7 +251,8 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         let mut props = vec![size];
         props.extend(corner_props(old, new, edit.props));
         props.retain(|p| !p.is_empty());
-        if changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() {
+        let style = style.map(|(f, s)| (f.to_string(), s.to_string()));
+        if changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() && style.is_none() {
             continue;
         }
         let Some(path) = name_path(before, variant, *id) else { continue };
@@ -241,7 +263,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
                 continue;
             }
             if let Some(twin) = find(before, *other, &path).filter(|t| !edited.contains(t)) {
-                plans.push(Plan { twin, changes: changes.clone(), moved, props: props.clone(), binds: binds.clone(), fills });
+                plans.push(Plan { twin, changes: changes.clone(), moved, props: props.clone(), binds: binds.clone(), style: style.clone(), fills });
             }
         }
     }
@@ -275,6 +297,9 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
                 // What the counterpart can't take (a corner style on a polygon) isn't set.
                 let _ = crate::cmd::props::apply("node.set", doc, twin, props);
             }
+            if let Some((field, sid)) = &p.style {
+                apply_style(doc, twin, (field, sid));
+            }
             for (field, var) in &p.binds {
                 let _ = styles::bind_variable("node.set", doc, &[twin], field, var.as_deref());
             }
@@ -292,13 +317,20 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
 /// ([`styles::bind_variable`]: a text's characters' own fills become the layer's before a fill is
 /// bound, a bound colour's alpha moves out of the opacity, an unbound one's back into it), so that
 /// is no edit of their own: each counterpart's binding does it to its own paints.
-/// The bindings the command made (`binds`, [`VariantEdit::bindings`]) are done again first,
-/// through the binding operation itself, even where the variable stays the same; the other changed
-/// bindings are then followed as that operation leaves a paint.
-fn rebound(before: &Document, old: &Node, new: &Node, binds: &[(&str, bool)]) -> Node {
+/// The bindings and the style the command applied (`binds`, [`VariantEdit::bindings`], `style`)
+/// are done again first, through the operations themselves, on the layer as it was in `doc` (which
+/// holds the variables and styles the command brought in), even where they change nothing; the
+/// other changed bindings are then followed as that operation leaves a paint.
+fn rebound(doc: &Document, old: &Node, new: &Node, binds: &[(&str, bool)], style: Option<(&str, &str)>) -> Node {
     let mut out = old.clone();
-    if !binds.is_empty() {
-        let mut doc = before.clone();
+    if !binds.is_empty() || style.is_some() {
+        let mut doc = doc.clone();
+        if let Some(slot) = doc.node_mut(old.id) {
+            *slot = old.clone();
+        }
+        if let Some(style) = style {
+            apply_style(&mut doc, old.id, style);
+        }
         for (field, alone) in binds {
             if *alone && let Ok(n) = doc.get_mut(old.id) {
                 styles::unbind_slot(n, *field == "fill", 0);
