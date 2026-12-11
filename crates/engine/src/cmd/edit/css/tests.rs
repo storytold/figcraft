@@ -161,7 +161,8 @@ fn css_visibility_and_overridden_effects_use_the_final_declarations() {
 #[test]
 fn pasted_css_preserves_names_text_and_winning_backgrounds() {
     assert!(has_design_css_prefix("WIDTH:20px;"));
-    for first in ["text-align:center", "letter-spacing:1px"] {
+    assert!(has_design_css_prefix("width:20px;content:'{';height:10px;"));
+    for first in ["text-align:center", "letter-spacing:1px", "gap:8px", "align-items:center", "flex-direction:column"] {
         let css = format!("/* A */\nwidth:20px;\n/* B */\n{first}; width:30px;");
         assert_eq!(blocks::read(&css).unwrap().iter().map(|b| b.name).collect::<Vec<_>>(), ["A", "B"]);
     }
@@ -184,4 +185,35 @@ fn pasted_css_preserves_names_text_and_winning_backgrounds() {
     let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
     assert_eq!(n.fills.len(), 2);
     assert_eq!(n.fills[0], Paint::solid(css_color("#123").unwrap()));
+}
+
+#[test]
+fn final_valid_radius_controls_the_shape() {
+    let mut s = Session::new();
+    for (radii, ellipse) in [("50%;border-radius:0", false), ("50%;border-radius:invalid", true), ("4px;border-radius:50%", true)] {
+        s.execute(CMD, &json!({"css":format!("width:20px;height:20px;border-radius:{radii};")})).unwrap();
+        assert_eq!(matches!(s.doc().unwrap().get(s.selection()[0]).unwrap().kind, NodeKind::Ellipse { .. }), ellipse);
+    }
+}
+
+#[test]
+fn css_paint_pixel_budget_is_shared_and_reuses_a_previously_decoded_image() {
+    let url = |value| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([value, 8, 9, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        format!("url(data:image/png;base64,{})", base64::engine::general_purpose::STANDARD.encode(png.into_inner()))
+    };
+    let first = url(1);
+    let mut doc = Document::new("CSS");
+    let mut budget = paint::ImageBudget::new(4);
+    let mut notes = Vec::new();
+    let mut fill = |value: &str, notes: &mut Vec<String>| paint::fills(value, &mut doc, (2., 2.), notes, &mut budget);
+    let original = fill(&first, &mut notes);
+    assert!(notes.is_empty());
+    let other = fill(&url(2), &mut notes);
+    assert_eq!(notes, [paint::IMAGE_BUDGET]);
+    notes.clear();
+    assert_eq!(fill(&first, &mut notes), original);
+    assert!(notes.is_empty());
+    assert_ne!(other, original);
 }

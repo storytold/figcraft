@@ -127,7 +127,7 @@ fn derived_pixels(data: &ImageData, filters: ImageFilters, candidate: &ImageData
 struct Original {
     asset: String,
     key: String,
-    signature: Signature,
+    signature: Arc<Signature>,
     uses: Vec<(ImageFilters, Geometry)>,
 }
 
@@ -181,167 +181,224 @@ fn image_labels(rendered: &Document) -> BTreeMap<&str, BTreeSet<&str>> {
 }
 
 pub fn match_rows(doc: &Document, svg: &[u8], leaf: Option<&ExportedImagePaint>) -> std::result::Result<MatchedRows, String> {
-    if svg.len() > figcraft_svg::svg_input_byte_limit() {
-        return Err("source SVG exceeds the import size limit".into());
+    SourceMatcher::new(doc).match_rows(svg, leaf)
+}
+
+/// Reuse verified references and decoded signatures across the leaf exports of one paste.
+pub struct SourceMatcher<'a> {
+    doc: &'a Document,
+    references: BTreeMap<String, String>,
+    signatures: BTreeMap<String, Arc<Signature>>,
+    remaining: u64,
+}
+
+impl<'a> SourceMatcher<'a> {
+    pub fn new(doc: &'a Document) -> Self {
+        Self { doc, references: BTreeMap::new(), signatures: BTreeMap::new(), remaining: MAX_TOTAL_PIXELS }
     }
-    let mut rendered = Document::new("Source SVG");
-    let page = rendered.first_open_page().ok_or("could not create the source SVG page")?;
-    let imported = figcraft_svg::import_svg_with_notes(&mut rendered, svg, page, 0.0, 0.0, "Source SVG").map_err(|e| e.to_string())?;
-    let labels = image_labels(&rendered);
-    let mut original_uses: BTreeMap<&str, Vec<(ImageFilters, Geometry)>> = BTreeMap::new();
-    for (i, g) in paints(doc) {
-        original_uses.entry(&i.image).or_default().push((i.filters, g));
+
+    fn spend(&mut self, pixels: u64) -> std::result::Result<(), String> {
+        self.remaining = self.remaining.checked_sub(pixels).ok_or("source artwork exceeds the pixel matching budget")?;
+        Ok(())
     }
-    let mut export_uses: BTreeMap<&str, Vec<Geometry>> = BTreeMap::new();
-    for (i, g) in paints(&rendered) {
-        export_uses.entry(&i.image).or_default().push(g);
-    }
-    // Bound the pairwise comparison as well as decoded pixels: a sheet of many unique tiny
-    // images could otherwise spend its time comparing every pair of equal-sized thumbnails.
-    if original_uses.len() > 4 * MAX_COUNT || export_uses.len() > 4 * MAX_COUNT {
-        return Err("too many distinct images to match in this source artwork".into());
-    }
-    let pixels = |d: &ImageData| u64::from(d.width) * u64::from(d.height);
-    let mut originals = BTreeMap::<(u32, u32), Vec<Original>>::new();
-    let mut total = 0;
-    for (hash, uses) in original_uses {
-        let Some(data) = doc.images.get(hash) else { continue };
-        if data.byte_len() > MAX_BYTES as u64 || pixels(data) > MAX_PIXELS || figcraft_format::rest::is_missing_image(data) {
-            continue;
+
+    fn original(
+        &mut self,
+        hash: &str,
+        uses: Vec<(ImageFilters, Geometry)>,
+        data: &ImageData,
+        leaf: Option<&ExportedImagePaint>,
+    ) -> std::result::Result<Option<Original>, String> {
+        let pixels = u64::from(data.width) * u64::from(data.height);
+        if data.byte_len() > MAX_BYTES as u64 || pixels > MAX_PIXELS || figcraft_format::rest::is_missing_image(data) {
+            return Ok(None);
         }
-        total += pixels(data);
-        if total > MAX_TOTAL_PIXELS {
-            return Err("source artwork exceeds the pixel matching budget".into());
-        }
-        if let (Some(bytes), Some(signature)) = (data.bytes(), Signature::of(data)) {
-            originals.entry((data.width, data.height)).or_default().push(Original {
-                asset: hash.to_owned(),
-                key: figcraft_format::fig::image_reference(&bytes),
-                signature,
-                uses,
-            });
-        }
-    }
-    let mut matched = BTreeMap::<String, (String, ImageFilters, Arc<Vec<u8>>)>::new();
-    let mut conflicting = BTreeSet::new();
-    let mut skipped = 0;
-    let mut budget = 0;
-    let leaf = leaf.filter(|_| export_uses.len() == 1 && imported.notes.is_empty());
-    let mut comparisons = 1_000_000usize;
-    let mut output_pixels = super::design_images::MAX_RENDITION_PIXELS;
-    for (hash, uses) in export_uses {
-        let Some(data) = rendered.images.get(hash) else { continue };
-        let Some(candidates) = originals.get(&(data.width, data.height)) else {
-            skipped += 1;
-            continue;
-        };
-        if data.byte_len() > MAX_BYTES as u64 || pixels(data) > MAX_PIXELS {
-            skipped += 1;
-            continue;
-        }
-        total += pixels(data);
-        if total > MAX_TOTAL_PIXELS {
-            return Err("source artwork exceeds the pixel matching budget".into());
-        }
-        let Some(bytes) = data.bytes().filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n") && ImageData::is_still_png_or_jpeg(b)) else {
-            skipped += 1;
-            continue;
-        };
-        let Some(sig) = Signature::of(data) else {
-            skipped += 1;
-            continue;
-        };
-        if candidates.iter().any(|c| c.signature.pixels == sig.pixels) {
-            continue;
-        }
-        // A competing original with no adjusted paints still makes source identity ambiguous.
-        // Geometry may resolve that ambiguity, but a matching set of sliders cannot.
-        let mut sources: Vec<_> = candidates
-            .iter()
-            .filter(|c| {
-                if let Some(leaf) = leaf {
-                    return leaf.reference == c.key && c.signature.alpha == sig.alpha;
-                }
-                let bound = labels.get(hash).is_some_and(|names| names.contains(c.key.as_str()));
-                c.signature.alpha == sig.alpha && (bound || c.signature.matches(&sig))
+        if let Some(leaf) = leaf
+            && !uses.iter().any(|(filters, _)| {
+                !filters.model.is_native() && cache_name(&leaf.reference, filters.rendition_settings()).as_deref() == Some(leaf.key())
             })
-            .collect();
-        // Both ambiguity resolution and filter selection can compare every placement pair.
-        let placements: usize = sources.iter().map(|s| s.uses.len()).sum();
-        let work = placements.saturating_mul(uses.len()).saturating_mul(2);
-        comparisons = comparisons.checked_sub(work).ok_or("source artwork exceeds the geometry matching budget")?;
-        if sources.len() > 1 {
-            sources.retain(|c| c.uses.iter().any(|(_, shape)| uses.iter().any(|g| shape.same(g))));
+        {
+            return Ok(None);
         }
-        if sources.len() != 1 {
-            skipped += 1;
-            continue;
-        }
-        let mut valid = BTreeMap::new();
-        let mut geometry = BTreeSet::new();
-        for c in sources {
-            for (filters, shape) in &c.uses {
-                // A pixel-identical original was excluded above.
-                if filters.model.is_native() || filters.is_identity() {
-                    continue;
-                }
-                let external = filters.rendition_settings();
-                let Some(key) = cache_name(&c.key, external) else { continue };
-                if leaf.is_some_and(|leaf| leaf.key() != key) {
-                    continue;
-                }
-                if uses.iter().any(|g| shape.same(g)) {
-                    geometry.insert(key.clone());
-                }
-                valid.insert(key, (c, *filters, external));
-            }
-        }
-        if valid.len() > 1 {
-            valid.retain(|k, _| geometry.contains(k));
-        }
-        if valid.len() != 1 {
-            skipped += 1;
-            continue;
-        }
-        let Some((key, (original, actual, filters))) = valid.into_iter().next() else {
-            continue;
+        let key = if let Some(reference) = self.references.get(hash) {
+            reference.clone()
+        } else {
+            let Some(bytes) = data.bytes() else { return Ok(None) };
+            let reference = figcraft_format::fig::image_reference(&bytes);
+            self.references.insert(hash.to_owned(), reference.clone());
+            reference
         };
-        let source = original.key.clone();
-        let identified = leaf.is_some_and(|paint| paint.reference == source && paint.key() == key);
-        if !identified && !doc.images.get(&original.asset).is_some_and(|original| derived_pixels(original, actual, data)) {
-            skipped += 1;
-            continue;
+        if leaf.is_some_and(|leaf| leaf.reference != key) {
+            return Ok(None);
         }
-        if conflicting.contains(&key) {
-            continue;
-        }
-        if let Some((_, _, prior)) = matched.get(&key) {
-            if prior.as_ref() != bytes.as_ref() {
-                matched.remove(&key);
-                conflicting.insert(key);
-                skipped += 1;
-            }
-            continue;
-        }
-        if pixels(data) > output_pixels {
-            skipped += 1;
-            continue;
-        }
-        output_pixels -= pixels(data);
-        budget += bytes.len();
-        if matched.len() >= MAX_COUNT || budget > MAX_TOTAL {
-            return Err("matched appearance data exceeds the clipboard image budget".into());
-        }
-        matched.insert(key, (source, filters, bytes));
+        let signature = if let Some(signature) = self.signatures.get(hash) {
+            Arc::clone(signature)
+        } else {
+            self.spend(pixels)?;
+            let Some(signature) = Signature::of(data).map(Arc::new) else { return Ok(None) };
+            self.signatures.insert(hash.to_owned(), Arc::clone(&signature));
+            signature
+        };
+        Ok(Some(Original { asset: hash.to_owned(), key, signature, uses }))
     }
-    Ok(MatchedRows {
-        rows: matched
-            .into_values()
-            .map(|(image_ref, filters, bytes)| json!({"imageRef":image_ref,"filters":filters,"data":STANDARD.encode(bytes.as_slice())}))
-            .collect(),
-        unmatched: skipped,
-        notes: imported.notes,
-    })
+
+    pub fn match_rows(&mut self, svg: &[u8], leaf: Option<&ExportedImagePaint>) -> std::result::Result<MatchedRows, String> {
+        let doc = self.doc;
+        if svg.len() > figcraft_svg::svg_input_byte_limit() {
+            return Err("source SVG exceeds the import size limit".into());
+        }
+        let mut rendered = Document::new("Source SVG");
+        let page = rendered.first_open_page().ok_or("could not create the source SVG page")?;
+        let imported = figcraft_svg::import_svg_with_notes(&mut rendered, svg, page, 0.0, 0.0, "Source SVG").map_err(|e| e.to_string())?;
+        let labels = image_labels(&rendered);
+        let mut original_uses: BTreeMap<&str, Vec<(ImageFilters, Geometry)>> = BTreeMap::new();
+        for (i, g) in paints(doc) {
+            original_uses.entry(&i.image).or_default().push((i.filters, g));
+        }
+        let mut export_uses: BTreeMap<&str, Vec<Geometry>> = BTreeMap::new();
+        for (i, g) in paints(&rendered) {
+            export_uses.entry(&i.image).or_default().push(g);
+        }
+        // Bound the pairwise comparison as well as decoded pixels: a sheet of many unique tiny
+        // images could otherwise spend its time comparing every pair of equal-sized thumbnails.
+        if original_uses.len() > 4 * MAX_COUNT || export_uses.len() > 4 * MAX_COUNT {
+            return Err("too many distinct images to match in this source artwork".into());
+        }
+        let pixels = |d: &ImageData| u64::from(d.width) * u64::from(d.height);
+        let mut originals = BTreeMap::<(u32, u32), Vec<Original>>::new();
+        if leaf.is_some() && (export_uses.len() != 1 || !imported.notes.is_empty()) {
+            return Ok(MatchedRows { rows: Vec::new(), unmatched: export_uses.len(), notes: imported.notes });
+        }
+        let sizes: BTreeSet<_> = export_uses.keys().filter_map(|k| rendered.images.get(*k)).map(|d| (d.width, d.height)).collect();
+        for (hash, uses) in original_uses {
+            let Some(data) = doc.images.get(hash) else { continue };
+            let size = (data.width, data.height);
+            if sizes.contains(&size)
+                && let Some(original) = self.original(hash, uses, data, leaf)?
+            {
+                originals.entry(size).or_default().push(original);
+            }
+        }
+        let mut matched = BTreeMap::<String, (String, ImageFilters, Arc<Vec<u8>>)>::new();
+        let mut conflicting = BTreeSet::new();
+        let mut skipped = 0;
+        let mut budget = 0;
+        let mut comparisons = 1_000_000usize;
+        let mut output_pixels = super::design_images::MAX_RENDITION_PIXELS;
+        for (hash, uses) in export_uses {
+            let Some(data) = rendered.images.get(hash) else { continue };
+            let Some(candidates) = originals.get(&(data.width, data.height)) else {
+                skipped += 1;
+                continue;
+            };
+            if data.byte_len() > MAX_BYTES as u64 || pixels(data) > MAX_PIXELS {
+                skipped += 1;
+                continue;
+            }
+            self.spend(pixels(data))?;
+            let Some(bytes) = data.bytes().filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n") && ImageData::is_still_png_or_jpeg(b)) else {
+                skipped += 1;
+                continue;
+            };
+            let Some(sig) = Signature::of(data) else {
+                skipped += 1;
+                continue;
+            };
+            if candidates.iter().any(|c| c.signature.pixels == sig.pixels) {
+                continue;
+            }
+            // A competing original with no adjusted paints still makes source identity ambiguous.
+            // Geometry may resolve that ambiguity, but a matching set of sliders cannot.
+            let mut sources: Vec<_> = candidates
+                .iter()
+                .filter(|c| {
+                    if let Some(leaf) = leaf {
+                        return leaf.reference == c.key && c.signature.alpha == sig.alpha;
+                    }
+                    let bound = labels.get(hash).is_some_and(|names| names.contains(c.key.as_str()));
+                    c.signature.alpha == sig.alpha && (bound || c.signature.matches(&sig))
+                })
+                .collect();
+            // Both ambiguity resolution and filter selection can compare every placement pair.
+            let placements: usize = sources.iter().map(|s| s.uses.len()).sum();
+            let work = placements.saturating_mul(uses.len()).saturating_mul(2);
+            comparisons = comparisons.checked_sub(work).ok_or("source artwork exceeds the geometry matching budget")?;
+            if sources.len() > 1 {
+                sources.retain(|c| c.uses.iter().any(|(_, shape)| uses.iter().any(|g| shape.same(g))));
+            }
+            if sources.len() != 1 {
+                skipped += 1;
+                continue;
+            }
+            let mut valid = BTreeMap::new();
+            let mut geometry = BTreeSet::new();
+            for c in sources {
+                for (filters, shape) in &c.uses {
+                    // A pixel-identical original was excluded above.
+                    if filters.model.is_native() || filters.is_identity() {
+                        continue;
+                    }
+                    let external = filters.rendition_settings();
+                    let Some(key) = cache_name(&c.key, external) else { continue };
+                    if leaf.is_some_and(|leaf| leaf.key() != key) {
+                        continue;
+                    }
+                    if uses.iter().any(|g| shape.same(g)) {
+                        geometry.insert(key.clone());
+                    }
+                    valid.insert(key, (c, *filters, external));
+                }
+            }
+            if valid.len() > 1 {
+                valid.retain(|k, _| geometry.contains(k));
+            }
+            if valid.len() != 1 {
+                skipped += 1;
+                continue;
+            }
+            let Some((key, (original, actual, filters))) = valid.into_iter().next() else {
+                continue;
+            };
+            let source = original.key.clone();
+            let identified = leaf.is_some_and(|paint| paint.reference == source && paint.key() == key);
+            if !identified {
+                self.spend(2 * pixels(data))?;
+            }
+            if !identified && !doc.images.get(&original.asset).is_some_and(|original| derived_pixels(original, actual, data)) {
+                skipped += 1;
+                continue;
+            }
+            if conflicting.contains(&key) {
+                continue;
+            }
+            if let Some((_, _, prior)) = matched.get(&key) {
+                if prior.as_ref() != bytes.as_ref() {
+                    matched.remove(&key);
+                    conflicting.insert(key);
+                    skipped += 1;
+                }
+                continue;
+            }
+            if pixels(data) > output_pixels {
+                skipped += 1;
+                continue;
+            }
+            output_pixels -= pixels(data);
+            budget += bytes.len();
+            if matched.len() >= MAX_COUNT || budget > MAX_TOTAL {
+                return Err("matched appearance data exceeds the clipboard image budget".into());
+            }
+            matched.insert(key, (source, filters, bytes));
+        }
+        Ok(MatchedRows {
+            rows: matched
+                .into_values()
+                .map(|(image_ref, filters, bytes)| json!({"imageRef":image_ref,"filters":filters,"data":STANDARD.encode(bytes.as_slice())}))
+                .collect(),
+            unmatched: skipped,
+            notes: imported.notes,
+        })
+    }
 }
 
 /// Unique source-image and filter keys present on a paste, including hidden paints. Pasted
@@ -463,6 +520,29 @@ mod tests {
         assert!(match_rows(&doc, svg.as_bytes(), None).unwrap().rows.is_empty());
         assert_eq!(match_rows(&doc, svg.as_bytes(), Some(&leaf(external.exposure))).unwrap().rows.len(), 1);
         assert!(match_rows(&doc, svg.as_bytes(), Some(&leaf(-0.5))).unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn leaf_exports_only_prepare_the_matching_original_once() {
+        let (mut doc, reference, svg) = fixture();
+        let node = doc.get(doc.pages[0]).unwrap().children[0];
+        let mut other = doc.get(node).unwrap().clone();
+        other.id = doc.alloc_id();
+        let (asset, _, _) = figcraft_format::add_image(&mut doc, png(11)).unwrap();
+        let PaintKind::Image(p) = &mut other.fills[0].kind else { panic!("fixture requires an image fill") };
+        p.image = asset;
+        doc.insert(other, doc.pages[0], None).unwrap();
+        let paint = ExportedImagePaint::from_leaf(
+            &json!({"type":"RECTANGLE","fills":[{"type":"IMAGE","imageRef":reference,"filters":{"exposure":0.2,"tint":-0.1}}]}),
+        )
+        .unwrap();
+        let mut matcher = SourceMatcher::new(&doc);
+        matcher.remaining = 3 * 32 * 24;
+        for _ in 0..2 {
+            assert_eq!(matcher.match_rows(svg.as_bytes(), Some(&paint)).unwrap().rows.len(), 1);
+        }
+        assert_eq!(matcher.signatures.len(), 1);
+        assert_eq!(matcher.remaining, 0);
     }
 
     #[test]

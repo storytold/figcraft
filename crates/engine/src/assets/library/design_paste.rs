@@ -157,10 +157,11 @@ pub(crate) fn retain_design_mains(doc: &mut Document, src: &Document, pasted: &m
     let mut height: f64 = 0.;
     for (root, parent, ids) in trees {
         let Some(destination) = parent.or(page) else { continue };
+        let members: BTreeSet<_> = ids.iter().copied().collect();
         let mut nodes: Vec<_> = ids.into_iter().filter_map(|id| src.node(id).cloned()).collect();
         // A variant already placed independently remains there and is not also a child here.
         for n in &mut nodes {
-            n.children.retain(|c| pasted.contains_key(c));
+            n.children.retain(|c| members.contains(c));
         }
         changed_sets.extend(parent);
         for n in &nodes {

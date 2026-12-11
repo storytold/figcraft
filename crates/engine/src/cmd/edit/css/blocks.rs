@@ -98,7 +98,7 @@ impl<'a> Reader<'a> {
         if let Some(name) = self.label.take() {
             // Design notes between properties are common. A layer heading starts another box
             // when a recognized declaration follows it or it restarts a property.
-            if !self.current.props.is_empty() && (super::has_design_css_prefix(text) || self.keys.contains(&key)) {
+            if !self.current.props.is_empty() && (super::supported_property(&key) || self.keys.contains(&key)) {
                 self.finish();
             }
             if self.current.props.is_empty() {

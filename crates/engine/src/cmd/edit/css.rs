@@ -31,51 +31,70 @@ pub fn has_design_css_prefix(text: &str) -> bool {
     if s.starts_with("/*") {
         return true;
     }
+    if s.split_once(':').is_some_and(|(key, _)| supported_property(&key.trim().to_ascii_lowercase())) {
+        return true;
+    }
     if let Some((selector, body)) = s.split_once('{') {
         return !selector.is_empty() && !selector.contains([';', '<', '>']) && body.contains(':');
     }
-    s.split_once(':').is_some_and(|(key, _)| {
-        matches!(
-            key.trim().to_ascii_lowercase().as_str(),
-            "position"
-                | "width"
-                | "height"
-                | "left"
-                | "top"
-                | "display"
-                | "background"
-                | "background-color"
-                | "background-image"
-                | "content"
-                | "font-style"
-                | "text-shadow"
-                | "text-align"
-                | "text-decoration"
-                | "text-decoration-line"
-                | "text-transform"
-                | "letter-spacing"
-                | "font-family"
-                | "font-size"
-                | "opacity"
-                | "font-weight"
-                | "padding"
-                | "padding-top"
-                | "padding-right"
-                | "padding-bottom"
-                | "padding-left"
-                | "filter"
-                | "backdrop-filter"
-                | "box-shadow"
-                | "visibility"
-                | "row-gap"
-                | "column-gap"
-                | "line-height"
-                | "box-sizing"
-                | "border"
-                | "border-radius"
-                | "color"
-        )
-    })
+    false
+}
+
+fn supported_property(key: &str) -> bool {
+    matches!(
+        key,
+        "position"
+            | "width"
+            | "height"
+            | "left"
+            | "top"
+            | "display"
+            | "background"
+            | "background-color"
+            | "background-image"
+            | "content"
+            | "font-style"
+            | "text-shadow"
+            | "text-align"
+            | "text-decoration"
+            | "text-decoration-line"
+            | "text-transform"
+            | "letter-spacing"
+            | "font-family"
+            | "font-size"
+            | "opacity"
+            | "font-weight"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "filter"
+            | "backdrop-filter"
+            | "box-shadow"
+            | "visibility"
+            | "row-gap"
+            | "column-gap"
+            | "line-height"
+            | "box-sizing"
+            | "border"
+            | "border-radius"
+            | "gap"
+            | "flex-direction"
+            | "flex-wrap"
+            | "justify-content"
+            | "align-items"
+            | "flex"
+            | "order"
+            | "z-index"
+            | "flex-grow"
+            | "overflow"
+            | "isolation"
+            | "mix-blend-mode"
+            | "angle"
+            | "transform"
+            | "color"
+    )
 }
 
 /// Recognise a CSS design snippet before a canvas paste would turn it into a text layer.
@@ -372,9 +391,13 @@ fn effective_declarations<'a>(block: &'a Block<'_>) -> impl Iterator<Item = &'a 
 
 fn apply_radius(node: &mut Node, v: &str, wrapped: bool) -> bool {
     if let Some(r) = sides(v) {
+        if matches!(node.kind, NodeKind::Ellipse { .. }) {
+            node.kind = NodeKind::Rectangle;
+        }
         node.corners.radii = r;
         true
-    } else if v == "50%" && !wrapped && matches!(node.kind, NodeKind::Rectangle) && node.layout.is_none() {
+    } else if v == "50%" && !wrapped && matches!(node.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. }) && node.layout.is_none() {
+        node.corners.radii = [0.0; 4];
         node.kind = NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 };
         true
     } else {
@@ -389,6 +412,7 @@ fn apply_declarations(
     wrapped: bool,
     current_color: Color,
     notes: &mut Vec<String>,
+    image_budget: &mut paint::ImageBudget,
 ) -> Appearance {
     let props = block.values();
     let get = |k: &str| props.get(k).copied();
@@ -463,7 +487,7 @@ fn apply_declarations(
                 true
             }
             "background" | "background-image" => {
-                images = paint::fills(v, doc, size, notes);
+                images = paint::fills(v, doc, size, notes, image_budget);
                 if k == "background" {
                     background_color =
                         if images.first().is_some_and(|p| matches!(p.kind, PaintKind::Solid { .. })) { Some(images.remove(0)) } else { None };
@@ -498,7 +522,14 @@ fn apply_declarations(
     Appearance { transform, text_shadows, background_color, images }
 }
 
-fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64, groups: &mut BTreeMap<String, WarningGroup>) -> Result<Placed> {
+fn make(
+    doc: &mut Document,
+    page: NodeId,
+    mut block: Block<'_>,
+    fallback_y: f64,
+    groups: &mut BTreeMap<String, WarningGroup>,
+    image_budget: &mut paint::ImageBudget,
+) -> Result<Placed> {
     let mut notes = Vec::new();
     resolve_variables(&mut block, &mut notes);
     let props = block.values();
@@ -568,7 +599,7 @@ fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64,
         });
     }
     let Appearance { transform, text_shadows, background_color, images } =
-        apply_declarations(doc, &block, &mut node, wrapped, current_color, &mut notes);
+        apply_declarations(doc, &block, &mut node, wrapped, current_color, &mut notes, image_budget);
     if let Some(color) = background_color {
         node.fills.push(color);
     }
@@ -590,7 +621,7 @@ fn make(doc: &mut Document, page: NodeId, mut block: Block<'_>, fallback_y: f64,
     }
     notes.sort();
     notes.dedup();
-    let missing_image = notes.iter().any(|n| matches!(n.as_str(), paint::MISSING_IMAGE | paint::INVALID_IMAGE));
+    let missing_image = notes.iter().any(|n| matches!(n.as_str(), paint::MISSING_IMAGE | paint::INVALID_IMAGE | paint::IMAGE_BUDGET));
     for issue in notes {
         groups.entry(issue).or_default().add(name);
     }
@@ -612,8 +643,9 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut bounds: Option<Rect> = None;
     let mut ids = Vec::new();
     let mut missing_images = Vec::new();
+    let mut image_budget = paint::ImageBudget::new(super::design_images::MAX_RENDITION_PIXELS);
     for block in blocks {
-        let placed = make(doc, page, block, bounds.map_or(0.0, |r| r.y1 + 16.0), &mut groups)?;
+        let placed = make(doc, page, block, bounds.map_or(0.0, |r| r.y1 + 16.0), &mut groups, &mut image_budget)?;
         bounds = Some(bounds.map_or(placed.bounds, |r| r.union(placed.bounds)));
         if placed.missing_image {
             missing_images.push(doc.get(placed.id)?.name.clone());
@@ -631,7 +663,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     s.set_selection(ids.clone());
     for (issue, group) in groups {
         let mut summary = group.summary(&issue);
-        if matches!(issue.as_str(), paint::MISSING_IMAGE | paint::INVALID_IMAGE) {
+        if matches!(issue.as_str(), paint::MISSING_IMAGE | paint::INVALID_IMAGE | paint::IMAGE_BUDGET) {
             summary.push_str(". Use ordinary Copy on the source layers to include the available image pixels.");
             warnings.insert(0, summary);
         } else {

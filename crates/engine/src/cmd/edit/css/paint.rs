@@ -8,7 +8,41 @@ use super::{blocks::parts, number, px, quoted};
 pub(super) const MISSING_IMAGE: &str = "referenced image is missing from the CSS clipboard";
 pub(super) const INVALID_IMAGE: &str = "embedded image could not be decoded";
 
-pub(super) fn fills(value: &str, doc: &mut Document, size: (f64, f64), notes: &mut Vec<String>) -> Vec<Paint> {
+pub(super) const IMAGE_BUDGET: &str = "embedded images exceed the CSS paste pixel limit";
+
+pub(super) struct ImageBudget {
+    remaining: u64,
+    seen: std::collections::BTreeMap<String, Result<String, &'static str>>,
+}
+
+impl ImageBudget {
+    pub(super) fn new(remaining: u64) -> Self {
+        Self { remaining, seen: Default::default() }
+    }
+
+    fn image(&mut self, url: &str, doc: &mut Document) -> Result<String, &'static str> {
+        let (header, encoded) = url.split_once(',').filter(|(header, _)| header.starts_with("data:image/")).ok_or(MISSING_IMAGE)?;
+        if !header.ends_with(";base64") {
+            return Err(INVALID_IMAGE);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_| INVALID_IMAGE)?;
+        let hash = figcraft_format::image_hash(&bytes);
+        if let Some(result) = self.seen.get(&hash) {
+            return result.clone();
+        }
+        let result = self.decode(bytes, doc);
+        self.seen.insert(hash, result.clone());
+        result
+    }
+
+    fn decode(&mut self, bytes: Vec<u8>, doc: &mut Document) -> Result<String, &'static str> {
+        let (w, h) = figcraft_render::images::dimensions(&bytes).ok_or(INVALID_IMAGE)?;
+        self.remaining = self.remaining.checked_sub(u64::from(w) * u64::from(h)).ok_or(IMAGE_BUDGET)?;
+        crate::cmd::create::add_readable_image(doc, bytes).map(|(key, _, _)| key).map_err(|_| INVALID_IMAGE)
+    }
+}
+
+pub(super) fn fills(value: &str, doc: &mut Document, size: (f64, f64), notes: &mut Vec<String>, budget: &mut ImageBudget) -> Vec<Paint> {
     let mut fills = Vec::new();
     for layer in parts(value, b',') {
         if let Some(color) = super::css_color(layer) {
@@ -22,19 +56,15 @@ pub(super) fn fills(value: &str, doc: &mut Document, size: (f64, f64), notes: &m
         } else if let Some(url) = parts(layer, b' ').find_map(|token| function(token, "url")).map(quoted) {
             let rest: Vec<_> = parts(layer, b' ').filter(|token| function(token, "url").is_none()).flat_map(|token| parts(token, b'/')).collect();
             let mode = if rest.contains(&"contain") { ImageScaleMode::Fit } else { ImageScaleMode::Fill };
-            let image = url
-                .split_once(',')
-                .filter(|(header, _)| header.starts_with("data:image/") && header.ends_with(";base64"))
-                .and_then(|(_, data)| base64::engine::general_purpose::STANDARD.decode(data).ok())
-                .and_then(|bytes| crate::cmd::create::add_readable_image(doc, bytes).ok());
-            if let Some((key, _, _)) = image {
-                fills.push(Paint::image(key, mode));
-            } else {
-                notes.push(if url.starts_with("data:") { INVALID_IMAGE } else { MISSING_IMAGE }.into());
-                if let Some(placeholder) = figcraft_format::rest::missing_image_placeholder()
-                    && let Ok((key, _, _)) = figcraft_format::add_image(doc, placeholder.to_vec())
-                {
-                    fills.push(Paint::image(key, mode));
+            match budget.image(url, doc) {
+                Ok(key) => fills.push(Paint::image(key, mode)),
+                Err(issue) => {
+                    notes.push(issue.into());
+                    if let Some(placeholder) = figcraft_format::rest::missing_image_placeholder()
+                        && let Ok((key, _, _)) = figcraft_format::add_image(doc, placeholder.to_vec())
+                    {
+                        fills.push(Paint::image(key, mode));
+                    }
                 }
             }
             for token in rest {

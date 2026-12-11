@@ -814,3 +814,36 @@ fn selected_render_ids_are_bounded_numeric_source_ids() {
         assert!(read(invalid).is_empty());
     }
 }
+
+#[test]
+fn overlapping_recovered_definitions_have_one_parent_per_child() {
+    use figcraft_doc::{Document, PropDef};
+    use std::collections::BTreeMap;
+    let main = || NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    let mut src = Document::new("Source");
+    let store = src.ensure_library_store();
+    let a = src.create(store, main(), "A", 0., 0., 10., 10.).unwrap();
+    let b = src.create(a, main(), "B", 0., 0., 10., 10.).unwrap();
+    let c = src.create(b, main(), "C", 0., 0., 10., 10.).unwrap();
+    let source_page = src.pages[0];
+    let instance = src.create(source_page, NodeKind::Instance { component: c, props: Default::default() }, "Copy", 0., 0., 10., 10.).unwrap();
+    let NodeKind::Component { props, .. } = &mut src.get_mut(c).unwrap().kind else { panic!("fixture requires a main component") };
+    props.insert("Swap".into(), PropDef::InstanceSwap { default: b, preferred: vec![] });
+    let mut doc = Document::new("Destination");
+    let dest_page = doc.pages[0];
+    let existing = doc.create(dest_page, main(), "A", 0., 0., 10., 10.).unwrap();
+    for n in [src.get_mut(a).unwrap(), doc.get_mut(existing).unwrap()] {
+        n.plugin_data.insert("fig.key".into(), "outer".into());
+    }
+    let mut pasted = BTreeMap::from([(instance, doc.alloc_id())]);
+    crate::library::retain_design_mains(&mut doc, &src, &mut pasted).unwrap();
+    let (inner, outer) = (pasted[&c], pasted[&b]);
+    assert!(
+        matches!(&doc.get(inner).unwrap().kind, NodeKind::Component {props,..} if matches!(props.get("Swap"),Some(PropDef::InstanceSwap{default,..}) if *default==outer))
+    );
+    for parent in doc.nodes() {
+        for &child in &parent.children {
+            assert_eq!(doc.get(child).unwrap().parent, Some(parent.id));
+        }
+    }
+}
