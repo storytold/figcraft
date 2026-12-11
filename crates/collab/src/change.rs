@@ -189,8 +189,9 @@ node_props! {
     ScaleFactor => scale_factor,
     Motion => motion,
     ShowMask => show_mask,
-    Repeat => repeat,
     Markdown => markdown,
+    // Appended, so earlier postcard discriminants stay as they are.
+    Repeat => repeat,
 }
 
 /// A document-level property. Lists of entries with ids (styles, comments, variable collections,
@@ -444,4 +445,13 @@ impl Entry {
             Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_property_keeps_the_wire_tags_older_clients_know() {
+    let tag = |p: Prop| postcard::to_allocvec(&p).unwrap()[0];
+    // Markdown's tag as builds before repeats sent it.
+    assert_eq!(tag(Prop::Markdown), 49);
+    assert!(tag(Prop::Repeat) > tag(Prop::Markdown));
 }

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
 
-mod repeat;
+pub(super) mod repeat;
 mod suggest;
 use crate::params::{f64_of, get, id_of, num_or, req_id, req_index, req_num, req_targets, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -350,6 +350,8 @@ fn convert(s: &mut Session, p: &Value, cmd: &'static str, to_frame: bool) -> Res
                 return refuse("is inside an instance: edit its main component, or detach the instance");
             }
             (NodeKind::Frame, false) if n.children.is_empty() => return refuse("is empty: a group needs layers"),
+            // A frame doesn't repeat: its copies would go.
+            (NodeKind::Group, true) if n.repeat_shown().is_some() => return refuse("has a repeat: apply it or take it off first"),
             (NodeKind::Frame, false) | (NodeKind::Group, true) => todo.push(i),
             (NodeKind::Frame | NodeKind::Group, _) => {}
             _ => return refuse("is neither a frame nor a group"),

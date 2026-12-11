@@ -613,4 +613,10 @@ fn an_edit_in_a_repeated_group_redraws_every_copy() {
     check(&mut r, &doc, page, &v);
     let recolored = edit(&doc, |d| solid(d.get_mut(tile).unwrap(), "3070E0"));
     assert!(partial(check(&mut r, &recolored, page, &v)));
+    // Outlines show every copy too: the last one's edge, three steps of 60 along.
+    let outlined = render_view(&doc, page, &v, &Options { outline_mode: true, ..Default::default() }).unwrap();
+    let at = |x: u32, y: u32| outlined.pixel(x, y).unwrap();
+    // Between two copies: the page.
+    let page_colour = at(70, 60);
+    assert!((198..203).any(|x| at(x, 60) != page_colour), "the last copy's left edge is outlined");
 }

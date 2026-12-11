@@ -1,48 +1,53 @@
 //! Apply repeat: a repeated group's copies made into real layers.
 
-use figcraft_doc::NodeId;
+use figcraft_doc::{Document, MAX_APPLIED_LAYERS, NodeId};
 use serde_json::{Value, json};
 
 use crate::params::req_targets;
 use crate::{Result, Session, bad};
 
-/// The most layers one Apply makes, so a large repeat of a large group can't stall the app.
-const MAX_LAYERS: usize = 100_000;
+const CMD: &str = "object.applyRepeat";
 
-/// Each repeated group of `ids` gets its layers again for every copy past its own, in the order
-/// they draw, and loses its repeat.
+/// Each repeated group of `ids` gets real copies of its layers in place of its repeat, as they
+/// are drawn ([`Document::apply_repeat`]), outer groups before the groups in them.
 pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
-    const CMD: &str = "object.applyRepeat";
     let ids = req_targets(CMD, s, p)?;
     let doc = s.doc_mut()?;
-    let groups: Vec<NodeId> = ids.into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.repeat_shown().is_some())).collect();
+    let mut groups: Vec<NodeId> = ids.into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.repeat_shown().is_some())).collect();
     if groups.is_empty() {
         return Err(bad(CMD, "select a group with a repeat"));
     }
-    let made: usize = groups
-        .iter()
-        .filter_map(|g| {
-            let n = doc.node(*g)?;
-            let layers: usize = n.children.iter().map(|c| doc.subtree(*c).len()).sum();
-            Some(layers.saturating_mul(n.repeat_shown()?.count() as usize - 1))
-        })
-        .sum();
-    if made > MAX_LAYERS {
-        return Err(bad(CMD, format!("the repeat would make {made} layers, more than {MAX_LAYERS}")));
-    }
+    // An outer group's copies take the repeats in it along, so it goes first.
+    groups.sort_by_key(|g| doc.ancestors(*g).len());
+    let mut made = 0;
     for &g in &groups {
-        let n = doc.get(g)?;
-        let (Some(rep), kids, (w, h)) = (n.repeat_shown(), n.children.clone(), (n.width, n.height)) else { continue };
-        for t in rep.copies(w, h).skip(1) {
-            for (new, old) in doc.duplicate_all_into(&kids, g)?.into_iter().zip(&kids) {
-                let at = t * doc.get(*old)?.transform;
-                doc.get_mut(new)?.transform = at;
-            }
+        if let Some(around) = repeated_around(doc, g) {
+            let name = doc.node(around).map(|n| n.name.clone()).unwrap_or_default();
+            return Err(bad(
+                CMD,
+                format!("apply the repeat of \"{name}\" around it first: its copies are spaced by this group's size, which Apply changes"),
+            ));
         }
-        doc.get_mut(g)?.repeat = None;
-        doc.fit_to_children(g)?;
-        doc.fit_ancestors(g);
+        if doc.node(g).is_some_and(|n| doc.shown_repeat(n).is_none()) {
+            return Err(bad(CMD, "the repeats around this one multiply past what is drawn: lower a count first"));
+        }
+        made += doc.apply_repeat(g, MAX_APPLIED_LAYERS - made).map_err(|e| bad(CMD, e.to_string()))?;
     }
     s.set_selection(groups.clone());
     Ok(json!({"ids": groups}))
+}
+
+/// The nearest group around `id` that draws a repeat.
+fn repeated_around(doc: &Document, id: NodeId) -> Option<NodeId> {
+    doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|n| doc.shown_repeat(n).is_some()))
+}
+
+/// Refuses a repeat on `id` (already set) that the repeats around or inside it would multiply
+/// past what is drawn, so no copy goes missing without a word.
+pub(crate) fn check_drawn(cmd: &str, doc: &Document, id: NodeId) -> Result<()> {
+    let capped = doc.subtree(id).into_iter().filter_map(|i| doc.node(i)).any(|n| n.repeat_shown().is_some() && doc.shown_repeat(n).is_none());
+    if capped {
+        return Err(bad(cmd, format!("repeat: repeats inside repeats draw at most {} copies together", figcraft_doc::MAX_REPEAT_LOAD)));
+    }
+    Ok(())
 }

@@ -1,13 +1,13 @@
 //! Repeat transforms: a group drawing its layers again around a circle or along a line, kept as a
 //! setting on the group (its layers stay the only real ones) until it is applied.
 
-use std::cell::Cell;
+use std::borrow::Cow;
 use std::f64::consts::TAU;
 
-use figcraft_geom::{Affine, Rect, Vec2};
+use figcraft_geom::{Affine, Point, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::{Node, NodeKind};
+use crate::{DocError, DocResult, Document, Node, NodeId, NodeKind};
 
 /// How a group's copies are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -82,50 +82,116 @@ impl Repeat {
 
 impl Node {
     /// This group's repeat, if it has one that draws more than its own layers (other layers
-    /// ignore one).
+    /// ignore one). [`Document::shown_repeat`] also checks the repeats around it.
     pub fn repeat_shown(&self) -> Option<Repeat> {
         self.repeat.as_deref().copied().filter(|r| matches!(self.kind, NodeKind::Group) && r.count() > 1)
     }
-
-    /// `r` (in the space `around` maps this group's coordinates to) grown to take in every copy.
-    pub fn repeated_rect(&self, r: Rect, around: Affine) -> Rect {
-        let Some(rep) = self.repeat_shown() else { return r };
-        if around.determinant() == 0.0 || !around.determinant().is_finite() {
-            return r;
-        }
-        let back = around.inverse();
-        rep.copies(self.width, self.height).map(|t| figcraft_geom::transform_rect_bbox(around * t * back, r)).fold(r, |a, b| a.union(b))
-    }
 }
 
-/// The most layers repeats inside repeats multiply to: past it, a nested repeat draws its own
-/// layers only, so a file can't make one render draw without end.
+/// The most copies repeats inside repeats multiply to: past it, a nested repeat draws its own
+/// layers only, so a file can't make one render draw without end. Drawing, bounds, hit testing,
+/// Apply and export all go by [`Document::shown_repeat`], so they agree on which repeats show.
 pub const MAX_REPEAT_LOAD: u64 = 10_000;
 
-thread_local! {
-    /// How many times the layers being drawn are repeated by the groups around them.
-    static LOAD: Cell<u64> = const { Cell::new(1) };
-}
+/// The most layers one Apply, or the expansion of a file's repeats for an export, makes.
+pub const MAX_APPLIED_LAYERS: usize = 100_000;
 
-/// Puts the load back when a repeat's drawing ends, a panic included.
-struct Restore(u64);
+impl Document {
+    /// `n`'s repeat as it is drawn: [`Node::repeat_shown`], unless the repeats of the groups
+    /// around it would multiply it past [`MAX_REPEAT_LOAD`] copies.
+    pub fn shown_repeat(&self, n: &Node) -> Option<Repeat> {
+        let r = n.repeat_shown()?;
+        // Outermost first: a group whose own repeat is past the cap doesn't multiply.
+        let mut load = 1u64;
+        for a in self.ancestors(n.id).iter().rev().filter_map(|a| self.node(*a)?.repeat_shown()) {
+            let next = load.saturating_mul(u64::from(a.count()));
+            if next <= MAX_REPEAT_LOAD {
+                load = next;
+            }
+        }
+        (load.saturating_mul(u64::from(r.count())) <= MAX_REPEAT_LOAD).then_some(r)
+    }
 
-impl Drop for Restore {
-    fn drop(&mut self) {
-        LOAD.set(self.0);
+    /// The page point `pt` as each copy of `n`'s layers sees it, the topmost copy first: hit
+    /// testing a copy is hit testing the layers there. Just `pt` without a shown repeat.
+    pub fn repeat_points(&self, n: &Node, pt: Point) -> Vec<Point> {
+        let world = self.world_transform(n.id);
+        if !world.determinant().is_normal() {
+            return vec![pt];
+        }
+        let mut out = Vec::new();
+        each_repeat(self, n, |t| out.push(world * t.inverse() * world.inverse() * pt));
+        out.reverse();
+        out
+    }
+
+    /// Make group `g`'s copies real layers in place of its repeat, as they are drawn, and fit it
+    /// and the groups around it to them. The copies of several layers each go in a group of
+    /// their own, so a mask keeps to its own copy. Returns how many layers it made, and refuses
+    /// (changing nothing) to make more than `budget`. A group without a shown repeat is left alone.
+    pub fn apply_repeat(&mut self, g: NodeId, budget: usize) -> DocResult<usize> {
+        let n = self.get(g)?;
+        let Some(rep) = self.shown_repeat(n) else { return Ok(0) };
+        let (kids, (w, h), name) = (n.children.clone(), (n.width, n.height), n.name.clone());
+        let wrap = kids.len() > 1;
+        let count = rep.count() as usize;
+        let layers: usize = kids.iter().map(|c| self.subtree(*c).len()).sum();
+        let made = layers.saturating_mul(count - 1).saturating_add(if wrap { count } else { 0 });
+        if made > budget {
+            return Err(DocError::Invalid(format!("the repeat would make {made} layers, more than {budget}")));
+        }
+        let at: Vec<Affine> = kids.iter().map(|c| self.get(*c).map(|c| c.transform)).collect::<DocResult<_>>()?;
+        for (i, t) in rep.copies(w, h).enumerate() {
+            let copy = if i == 0 { kids.clone() } else { self.duplicate_all_into(&kids, g)? };
+            if i > 0 {
+                for (c, a) in copy.iter().zip(&at) {
+                    self.get_mut(*c)?.transform = t * *a;
+                }
+            }
+            if wrap {
+                let sub = self.alloc_id();
+                self.insert(Node::new(sub, NodeKind::Group, format!("{name} {}", i + 1), w, h), g, None)?;
+                for c in &copy {
+                    self.reparent(*c, sub, None)?;
+                }
+                self.fit_to_children(sub)?;
+            }
+        }
+        self.get_mut(g)?.repeat = None;
+        self.fit_to_children(g)?;
+        self.fit_ancestors(g);
+        Ok(made)
+    }
+
+    /// This document with every repeat applied as drawn ([`Document::apply_repeat`]), for
+    /// writers that draw each layer from its place in the document; itself when it has none.
+    /// Refuses to make more than [`MAX_APPLIED_LAYERS`] layers.
+    pub fn with_repeats_applied(&self) -> DocResult<Cow<'_, Document>> {
+        if !self.nodes().any(|n| n.repeat_shown().is_some()) {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut d = self.clone();
+        // Repeats past the cap draw once: cleared first, so applying the groups around them
+        // doesn't free them.
+        for n in self.nodes().filter(|n| n.repeat_shown().is_some() && self.shown_repeat(n).is_none()) {
+            d.get_mut(n.id)?.repeat = None;
+        }
+        // Outer repeats first, then down into their copies, which take the inner repeats along.
+        let mut stack: Vec<NodeId> = d.nodes().filter(|n| n.parent.is_none()).map(|n| n.id).collect();
+        let mut made = 0;
+        while let Some(id) = stack.pop() {
+            made += d.apply_repeat(id, MAX_APPLIED_LAYERS - made)?;
+            stack.extend(d.node(id).map(|n| n.children.clone()).unwrap_or_default());
+        }
+        Ok(Cow::Owned(d))
     }
 }
 
 /// Run `draw` with the map to each copy of `n`'s layers (in `n`'s coordinates; the identity alone
-/// for a layer without a repeat), in order. Renderers draw a group's children through this.
-pub fn each_repeat(n: &Node, mut draw: impl FnMut(Affine)) {
-    let load = LOAD.get();
-    let Some(rep) = n.repeat_shown().filter(|r| load.saturating_mul(u64::from(r.count())) <= MAX_REPEAT_LOAD) else {
-        return draw(Affine::IDENTITY);
-    };
-    let _restore = Restore(load);
-    LOAD.set(load * u64::from(rep.count()));
-    for t in rep.copies(n.width, n.height) {
-        draw(t);
+/// for a layer without a shown repeat), in order. Renderers draw a group's children through this.
+pub fn each_repeat(doc: &Document, n: &Node, draw: impl FnMut(Affine)) {
+    match doc.shown_repeat(n) {
+        Some(rep) => rep.copies(n.width, n.height).for_each(draw),
+        None => [Affine::IDENTITY].into_iter().for_each(draw),
     }
 }

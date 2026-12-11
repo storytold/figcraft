@@ -65,7 +65,7 @@ pub use markdown::*;
 pub use node::*;
 pub use plugin_store::PluginStore;
 pub use props::*;
-pub use repeat::{MAX_REPEAT_LOAD, Repeat, RepeatKind, each_repeat};
+pub use repeat::{MAX_APPLIED_LAYERS, MAX_REPEAT_LOAD, Repeat, RepeatKind, each_repeat};
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
 pub use shader_code::*;
 pub use shared::Shared;
@@ -948,19 +948,31 @@ impl Document {
         // A tree visits each node once; a child list deserialized with repeats (a graph) is cut off
         // after twice the document's node count rather than walked in full.
         let left = std::cell::Cell::new(self.nodes.len().saturating_mul(2).saturating_add(8));
-        self.render_bounds_at(id, 0, &Walk { left, own, grow })
+        self.render_bounds_at(id, 0, &Walk { left, own, grow }, Affine::IDENTITY)
     }
 
-    fn render_bounds_at(&self, id: NodeId, depth: usize, walk: &Walk) -> Option<Rect> {
+    /// `pre`: the page map of the repeat copy being measured (identity outside repeats).
+    fn render_bounds_at(&self, id: NodeId, depth: usize, walk: &Walk, pre: Affine) -> Option<Rect> {
         let n = self.node(id)?;
-        let own = (walk.own)(n, self.world_transform(id));
+        let world = self.world_transform(id);
+        let own = (walk.own)(n, pre * world);
         let visit = walk.left.get();
         walk.left.set(visit.saturating_sub(1));
         if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
             return own;
         }
-        match (self.children_render_bounds(n, depth + 1, walk), &n.kind) {
-            (Some(kids), NodeKind::Group) => Some((walk.grow)(n, n.repeated_rect(kids, self.world_transform(id)))),
+        // Each copy of a repeated group's layers is measured where it is drawn.
+        let (start, mut kids) = (walk.left.get(), None::<Rect>);
+        crate::each_repeat(self, n, |t| {
+            // Every copy walks the same layers: they count once against the walk's limit.
+            walk.left.set(start);
+            let at = if t == Affine::IDENTITY || !world.determinant().is_normal() { pre } else { pre * world * t * world.inverse() };
+            if let Some(r) = self.children_render_bounds(n, depth + 1, walk, at) {
+                kids = Some(kids.map_or(r, |k| k.union(r)));
+            }
+        });
+        match (kids, &n.kind) {
+            (Some(kids), NodeKind::Group) => Some((walk.grow)(n, kids)),
             // An unclipped frame's effects apply to its children too, past its box included.
             (Some(kids), _) => {
                 let kids = (walk.grow)(n, kids);
@@ -971,17 +983,19 @@ impl Document {
     }
 
     /// What `n`'s visible children show, together: each mask's run within the mask's bounds.
-    fn children_render_bounds(&self, n: &Node, depth: usize, walk: &Walk) -> Option<Rect> {
+    fn children_render_bounds(&self, n: &Node, depth: usize, walk: &Walk, pre: Affine) -> Option<Rect> {
         let shown = |i: &NodeId| self.node(*i).is_some_and(|c| c.visible && !c.is_mask);
         let mut out: Option<Rect> = None;
         for run in self.paint_runs(n) {
             let ids = n.children.get(run).unwrap_or(&[]);
             let mask = ids.first().copied().filter(|m| self.node(*m).is_some_and(|c| c.is_mask && c.visible));
-            let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, walk)).reduce(|a, b| a.union(b));
+            let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, walk, pre)).reduce(|a, b| a.union(b));
             let r = match mask {
                 // A shown mask draws all of itself, and what it masks only within it.
-                Some(m) if self.node(m).is_some_and(|c| c.show_mask) => self.render_bounds_at(m, depth, walk),
-                Some(m) => r.zip(self.render_bounds_at(m, depth, walk)).map(|(a, b)| a.intersect(b)).filter(|x| x.width() > 0.0 && x.height() > 0.0),
+                Some(m) if self.node(m).is_some_and(|c| c.show_mask) => self.render_bounds_at(m, depth, walk, pre),
+                Some(m) => {
+                    r.zip(self.render_bounds_at(m, depth, walk, pre)).map(|(a, b)| a.intersect(b)).filter(|x| x.width() > 0.0 && x.height() > 0.0)
+                }
                 None => r,
             };
             out = match (out, r) {

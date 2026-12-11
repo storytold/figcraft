@@ -14,13 +14,22 @@ fn id(v: &Value) -> NodeId {
     NodeId(v.as_u64().unwrap())
 }
 
+fn shape(s: &mut Session, kind: &str, (x, y, w, h): (i32, i32, i32, i32), props: Value) -> NodeId {
+    id(&run(s, kind, json!({"x": x, "y": y, "width": w, "height": h, "props": props}))["id"])
+}
+
+fn group(s: &mut Session, ids: &[NodeId], repeat: Value) -> NodeId {
+    let g = id(&run(s, "object.group", json!({"ids": ids}))["id"]);
+    run(s, "node.set", json!({"ids": [g], "props": {"repeat": repeat}}));
+    g
+}
+
 /// A group holding one red petal and one blue dot, with `repeat`.
 fn repeated(repeat: Value) -> (Session, NodeId) {
     let mut s = Session::new();
-    let petal = id(&run(&mut s, "shape.ellipse", json!({"x": 90, "y": 20, "width": 20, "height": 40, "props": {"fill": "#FF0000"}}))["id"]);
-    let dot = id(&run(&mut s, "shape.rectangle", json!({"x": 95, "y": 10, "width": 10, "height": 10, "props": {"fill": "#0000FF"}}))["id"]);
-    let g = id(&run(&mut s, "object.group", json!({"ids": [petal, dot]}))["id"]);
-    run(&mut s, "node.set", json!({"ids": [g], "props": {"repeat": repeat}}));
+    let petal = shape(&mut s, "shape.ellipse", (90, 20, 20, 40), json!({"fill": "#FF0000"}));
+    let dot = shape(&mut s, "shape.rectangle", (95, 10, 10, 10), json!({"fill": "#0000FF"}));
+    let g = group(&mut s, &[petal, dot], repeat);
     (s, g)
 }
 
@@ -39,10 +48,25 @@ fn svg(doc: &Document, g: NodeId) -> String {
     figcraft_svg::export_svg(doc, &[g], &Default::default()).unwrap()
 }
 
+/// Apply `g`'s repeat in one undo step: the PNG export of `g` before and after is the same size,
+/// with the same pixels. Returns the document as it was.
+fn applies_alike(s: &mut Session, g: NodeId, what: &str) -> Document {
+    let doc = s.doc().unwrap().clone();
+    let (w, h, drawn) = png(&doc, g);
+    let depth = s.undo_depth();
+    run(s, "object.applyRepeat", json!({"ids": [g]}));
+    assert_eq!(s.undo_depth(), (depth.0 + 1, 0), "{what}: one undo step");
+    let (aw, ah, after) = png(s.doc().unwrap(), g);
+    assert_eq!((aw, ah), (w, h), "{what}: the export frames the copies alike");
+    assert!(changed(&after, &drawn) * 1000 < drawn.len(), "{what}: the copies draw where the repeat drew them");
+    doc
+}
+
 #[test]
 fn a_repeat_draws_copies_and_apply_makes_them_real_in_one_undo_step() {
     for repeat in [
         json!({"kind": "radial", "count": 8, "offset": 60}),
+        json!({"kind": "radial", "count": 5, "offset": 45}),
         json!({"kind": "horizontal", "count": 4, "offset": 6}),
         json!({"kind": "vertical", "count": 3, "offset": -4}),
     ] {
@@ -56,26 +80,69 @@ fn a_repeat_draws_copies_and_apply_makes_them_real_in_one_undo_step() {
         // Through a save and reopen.
         let (back, _) = figcraft_format::load_bytes(&figcraft_format::save_bytes(&doc, None).unwrap()).unwrap();
         assert_eq!(back.node(g).unwrap().repeat, own.repeat, "{repeat}");
-        assert_eq!(png(&back, g), (w, h, drawn.clone()), "{repeat}: the reopened file draws the same");
+        assert_eq!(png(&back, g), (w, h, drawn), "{repeat}: the reopened file draws the same");
 
-        let depth = s.undo_depth();
-        run(&mut s, "object.applyRepeat", json!({"ids": [g]}));
-        assert_eq!(s.undo_depth(), (depth.0 + 1, 0), "{repeat}: one undo step");
+        applies_alike(&mut s, g, &repeat.to_string());
         let applied = s.doc().unwrap();
         let n = applied.node(g).unwrap();
-        assert_eq!((n.children.len(), &n.repeat), (2 * count, &None), "{repeat}: real copies in place of the repeat");
-        let (aw, ah, after) = png(applied, g);
-        assert_eq!((aw, ah), (w, h), "{repeat}: the export frames the copies alike");
-        assert!(changed(&after, &drawn) * 1000 < drawn.len(), "{repeat}: the copies draw where the repeat drew them");
-        // The SVG draws as many shapes either way.
-        let shapes = |svg: &str| svg.matches("<path").count() + svg.matches("<ellipse").count() + svg.matches("<rect").count();
-        assert_eq!(shapes(&svg(&doc, g)), shapes(&svg(applied, g)), "{repeat}: the SVG draws every copy");
-        assert!(shapes(&svg(&doc, g)) >= 2 * count, "{repeat}");
+        assert_eq!((n.children.len(), &n.repeat), (count, &None), "{repeat}: a group per copy in place of the repeat");
+        assert_eq!(svg(&doc, g), svg(applied, g), "{repeat}: the SVG writes the copies Apply makes");
 
         run(&mut s, "edit.undo", json!({}));
         let undone = s.doc().unwrap().node(g).unwrap();
         assert_eq!((undone.children.len(), &undone.repeat), (2, &own.repeat), "{repeat}");
     }
+}
+
+#[test]
+fn a_round_layer_and_effects_apply_alike_in_png_and_svg() {
+    let cases = [
+        ("a circle", json!({"fill": "#208040"})),
+        ("a blurred circle", json!({"fill": "#208040", "effects": [{"type": "layerBlur", "radius": 6}]})),
+        (
+            "a circle with a shadow",
+            json!({"fill": "#208040", "effects": [{"type": "dropShadow", "offset": [4, 6], "radius": 4, "color": "#00000080"}]}),
+        ),
+    ];
+    for (what, props) in cases {
+        let mut s = Session::new();
+        let dot = shape(&mut s, "shape.ellipse", (100, 20, 30, 30), props);
+        let g = group(&mut s, &[dot], json!({"kind": "radial", "count": 8, "offset": 50}));
+        let before = applies_alike(&mut s, g, what);
+        assert_eq!(svg(&before, g), svg(s.doc().unwrap(), g), "{what}: the SVG writes the copies Apply makes, effects too");
+    }
+}
+
+#[test]
+fn apply_keeps_each_copys_mask_to_itself() {
+    let mut s = Session::new();
+    // Under the mask, the mask, and what it masks.
+    let under = shape(&mut s, "shape.rectangle", (0, 0, 20, 40), json!({"fill": "#0000FF"}));
+    let mask = shape(&mut s, "shape.ellipse", (20, 0, 40, 40), json!({"fill": "#000000"}));
+    let masked = shape(&mut s, "shape.rectangle", (20, 10, 60, 20), json!({"fill": "#FF0000"}));
+    run(&mut s, "node.set", json!({"ids": [mask], "props": {"isMask": true}}));
+    let g = group(&mut s, &[under, mask, masked], json!({"kind": "horizontal", "count": 3, "offset": 10}));
+    applies_alike(&mut s, g, "a group with a mask");
+}
+
+#[test]
+fn nested_repeats_apply_outer_first_and_keep_their_places() {
+    let mut s = Session::new();
+    let dot = shape(&mut s, "shape.ellipse", (20, 20, 16, 16), json!({"fill": "#FF0000"}));
+    let inner = group(&mut s, &[dot], json!({"kind": "horizontal", "count": 3, "offset": 4}));
+    let bar = shape(&mut s, "shape.rectangle", (20, 0, 10, 10), json!({"fill": "#0000FF"}));
+    let outer = group(&mut s, &[inner, bar], json!({"kind": "radial", "count": 6, "offset": 70}));
+    // The inner group alone would grow the outer group's box, which spaces the outer copies.
+    assert!(s.execute("object.applyRepeat", &json!({"ids": [inner]})).is_err());
+
+    let doc = s.doc().unwrap().clone();
+    let (w, h, drawn) = png(&doc, outer);
+    run(&mut s, "object.applyRepeat", json!({"ids": [inner, outer]}));
+    let applied = s.doc().unwrap();
+    assert_eq!(applied.node(inner).unwrap().repeat, None);
+    let (aw, ah, after) = png(applied, outer);
+    assert_eq!((aw, ah), (w, h));
+    assert!(changed(&after, &drawn) * 1000 < drawn.len(), "both repeats applied draw as they did");
 }
 
 #[test]
@@ -91,4 +158,18 @@ fn only_groups_take_a_repeat_and_bad_values_are_refused() {
     assert!(set(&mut s, &[g], json!({"count": 3})).is_ok());
     assert!(set(&mut s, &[g], json!(null)).is_ok());
     assert_eq!(s.doc().unwrap().node(g).unwrap().repeat, None);
+}
+
+#[test]
+fn repeats_that_would_lose_copies_are_refused() {
+    let (mut s, g) = repeated(json!({"count": 1000}));
+    let outer = id(&run(&mut s, "object.group", json!({"ids": [g]}))["id"]);
+    // Together past what is drawn: the inner copies would go missing.
+    assert!(s.execute("node.set", &json!({"ids": [outer], "props": {"repeat": {"count": 20}}})).is_err());
+    assert!(s.execute("node.set", &json!({"ids": [outer], "props": {"repeat": {"count": 10}}})).is_ok());
+    let n = s.doc().unwrap().node(g).unwrap().clone();
+    assert!(s.doc().unwrap().shown_repeat(&n).is_some());
+    // A frame doesn't repeat, so a repeated group stays a group until its repeat is applied.
+    assert!(s.execute("object.convertToFrame", &json!({"ids": [g]})).is_err());
+    assert!(s.doc().unwrap().node(g).unwrap().repeat_shown().is_some());
 }

@@ -390,7 +390,14 @@ fn dev_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, o
         insert_prop(o, options, "showMask", || json!(n.show_mask));
     }
     if let Some(r) = &n.repeat {
-        insert_prop(o, options, "repeat", || serde_json::to_value(r).unwrap_or(Value::Null));
+        insert_prop(o, options, "repeat", || {
+            let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
+            // False when the repeats around it multiply past what is drawn: its copies don't show.
+            if let Some(v) = v.as_object_mut() {
+                v.insert("drawn".into(), json!(n.repeat_shown().is_none() || doc.shown_repeat(n).is_some()));
+            }
+            v
+        });
     }
     if !n.grids.is_empty() {
         insert_prop(o, options, "grids", || camel(serde_json::to_value(&n.grids).unwrap_or(Value::Null)));

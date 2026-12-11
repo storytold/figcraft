@@ -247,7 +247,7 @@ pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Op
         } else {
             clip
         };
-        figcraft_doc::each_repeat(n, |t| {
+        figcraft_doc::each_repeat(ctx.doc, n, |t| {
             for c in n.paint_order().filter_map(|c| ctx.bounds.node(ctx.doc, c)) {
                 splat_subtree(ctx, pix, c, xf * t * c.transform, clip, alpha, depth + 1);
             }

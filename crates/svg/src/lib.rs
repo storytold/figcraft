@@ -37,6 +37,9 @@ pub enum SvgError {
     Empty,
     #[error(transparent)]
     Depth(#[from] ExportDepthError),
+    /// The file's repeats would make too many layers to write.
+    #[error("{0}")]
+    Repeats(String),
 }
 
 /// Device pixels per page unit of embedded renders (blurs, glass, texture).
@@ -676,12 +679,6 @@ impl W<'_> {
             kid_clip = Some(cid);
         }
         self.clip = kid_clip;
-        // Once for each copy of a repeated group.
-        figcraft_doc::each_repeat(n, |t| self.children_once(n, xf * t, depth));
-        self.clip = inherited;
-    }
-
-    fn children_once(&mut self, n: &Node, xf: Affine, depth: usize) {
         let kids = n.children.clone();
         for run in self.doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
@@ -702,6 +699,7 @@ impl W<'_> {
                 self.node(c, xf, depth + 1);
             }
         }
+        self.clip = inherited;
     }
 
     /// The inner shadows of `n` over its `outline`.
@@ -1332,6 +1330,9 @@ pub fn export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Option<S
 /// Like [`export_svg`], with an actionable error when the visible subtree is too deep. No partial
 /// SVG is returned; the depth limit is relative to each exported root, not the document's page.
 pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Result<String, SvgError> {
+    // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
+    let applied = doc.with_repeats_applied().map_err(|e| SvgError::Repeats(e.to_string()))?;
+    let doc = &*applied;
     check_export_depth(doc, ids)?;
     let bounds: Rect = match opts.bounds {
         Some(b) if [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) => b,

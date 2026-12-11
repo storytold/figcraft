@@ -762,6 +762,7 @@ fn apply_corners(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) 
                 return Err(bad(cmd, "repeat: only groups repeat"));
             }
             n.repeat = r.map(Box::new);
+            super::structure::repeat::check_drawn(cmd, doc, id)?;
         }
         "devStatus" => {
             let st = if v.is_null() {

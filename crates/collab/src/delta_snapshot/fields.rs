@@ -116,8 +116,9 @@ delta_fields! {
         Measurements(Vec<Measurement>) => measurements via eq_vec_exact,
         Board(Option<BoardItem>) => board via eq_opt_exact,
         ShowMask(bool) => show_mask via eq_plain,
-        Repeat(Option<Box<Repeat>>) => repeat via eq_plain,
         Markdown(Option<Shared<String>>) => markdown via eq_plain,
+        // Appended, so earlier postcard discriminants stay as they are.
+        Repeat(Option<Box<Repeat>>) => repeat via eq_plain,
     ]
 }
 
@@ -290,4 +291,14 @@ fn exact_kind_eq(a: &NodeKind, b: &NodeKind) -> bool {
         (NodeKind::Text(ta), NodeKind::Text(tb)) => ta.ptr_eq(tb) || eq_exact(&**ta, &**tb),
         _ => eq_exact(a, b),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_field_keeps_the_wire_tags_older_clients_know() {
+    let tag = |d: FieldDelta| postcard::to_allocvec(&d).unwrap()[0];
+    let (markdown, repeat) = (tag(FieldDelta::Markdown(None)), tag(FieldDelta::Repeat(None)));
+    // Markdown's tag as builds before repeats sent it.
+    assert_eq!(markdown, 45);
+    assert!(repeat > markdown);
 }

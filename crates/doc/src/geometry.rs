@@ -325,9 +325,13 @@ fn hit_rec(
     if in_result == Some(false) {
         return None;
     }
-    for c in n.paint_order().rev() {
-        if let Some(h) = hit_rec(doc, c, pt, tol, depth + 1, result, also, opts, image).filter(|_| !masked_out(doc, n, c, pt)) {
-            return Some(h);
+    // A repeated group's copies are hit as its layers, the topmost copy first.
+    let copies = n.repeat_shown().map(|_| doc.repeat_points(n, pt));
+    for &p in copies.as_deref().unwrap_or(std::slice::from_ref(&pt)) {
+        for c in n.paint_order().rev() {
+            if let Some(h) = hit_rec(doc, c, p, tol, depth + 1, result, also, opts, image).filter(|_| !masked_out(doc, n, c, p)) {
+                return Some(h);
+            }
         }
     }
     if in_result == Some(true)
@@ -386,11 +390,18 @@ pub fn layers_at_opts(
             }
             return;
         }
+        // A repeated group's copies are hit as its layers: each listed once, where a copy is hit.
+        let copies = n.repeat_shown().map(|_| doc.repeat_points(n, pt));
         for c in n.paint_order().rev() {
-            let before = out.len();
-            rec(doc, c, pt, tol, depth + 1, result, opts, image, out);
-            if out.len() > before && masked_out(doc, n, c, pt) {
-                out.truncate(before);
+            for &p in copies.as_deref().unwrap_or(std::slice::from_ref(&pt)) {
+                let before = out.len();
+                rec(doc, c, p, tol, depth + 1, result, opts, image, out);
+                if out.len() > before && masked_out(doc, n, c, p) {
+                    out.truncate(before);
+                }
+                if out.len() > before {
+                    break;
+                }
             }
         }
         if out.len() > at || hits_node_itself(doc, id, n, pt, tol, false, image) {

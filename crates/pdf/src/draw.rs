@@ -433,12 +433,7 @@ impl<'a> Exporter<'a> {
         }
     }
 
-    /// `n`'s children, once for each copy of a repeated group.
     fn children(&mut self, s: &mut Surface, n: &Node, xf: Affine, depth: usize) {
-        figcraft_doc::each_repeat(n, |t| self.children_once(s, n, xf * t, depth));
-    }
-
-    fn children_once(&mut self, s: &mut Surface, n: &Node, xf: Affine, depth: usize) {
         let doc = self.doc;
         let kids = &n.children;
         for run in doc.paint_runs(n) {

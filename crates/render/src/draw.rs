@@ -631,7 +631,7 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
             }
             let mut done = Ok(());
             // Each copy of a repeated group's children, as drawn.
-            figcraft_doc::each_repeat(n, |t| {
+            figcraft_doc::each_repeat(doc, n, |t| {
                 if done.is_err() {
                     return;
                 }
@@ -736,11 +736,14 @@ pub(crate) fn bounds_within<'a>(
                 }
                 let (cb, c_levels) = bounds_within(doc, c, to_page * c.transform, depth + 1, greek_scale, memo);
                 below = below.zip(c_levels).map(|(b, l)| b.max(l));
-                let cb = figcraft_geom::transform_rect_bbox(c.transform, cb);
-                kids = Some(kids.map_or(cb, |k| k.union(cb)));
+                // Where each copy of a repeated group draws the child.
+                figcraft_doc::each_repeat(doc, n, |t| {
+                    let cb = figcraft_geom::transform_rect_bbox(t * c.transform, cb);
+                    kids = Some(kids.map_or(cb, |k| k.union(cb)));
+                });
             }
             // This layer's effects apply to what its children paint, past its box included.
-            if let Some(k) = kids.map(|k| n.repeated_rect(k, Affine::IDENTITY)) {
+            if let Some(k) = kids {
                 let (ex, ey) = local_reach(to_page, n.effects_reach());
                 r = r.union(if ex > 0.0 || ey > 0.0 { k.inflate(ex, ey) } else { k });
             }
@@ -1268,9 +1271,11 @@ fn draw_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize)
         pix.stroke_path(&tp, &paint, &stroke, ts_transform(xf), None);
     }
     if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.hides_contents() {
-        for c in n.paint_order() {
-            draw_node(ctx, pix, c, xf, depth + 1);
-        }
+        figcraft_doc::each_repeat(ctx.doc, n, |t| {
+            for c in n.paint_order() {
+                draw_node(ctx, pix, c, xf * t, depth + 1);
+            }
+        });
     }
 }
 
@@ -1605,7 +1610,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
 
 /// `n`'s children, once for each copy of a repeated group.
 fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize) {
-    figcraft_doc::each_repeat(n, |t| draw_children_once(ctx, pix, n, xf * t, depth));
+    figcraft_doc::each_repeat(ctx.doc, n, |t| draw_children_once(ctx, pix, n, xf * t, depth));
 }
 
 fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize) {

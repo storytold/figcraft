@@ -508,7 +508,7 @@ fn ancestor_areas(doc: &Document, id: NodeId, lod: bool, out: &mut Vec<Rect>) ->
         // Not one whose effects are shadows cast from its outline in this render: what its
         // children paint inside it changes neither the outline nor the shadows.
         let from_pixels = an.effects.iter().any(|e| e.visible) && draw::outline_cast(doc, an, lod).is_none();
-        if matches!(an.kind, NodeKind::BooleanOp { .. }) || an.is_mask || from_pixels || an.repeat_shown().is_some() {
+        if matches!(an.kind, NodeKind::BooleanOp { .. }) || an.is_mask || from_pixels || doc.shown_repeat(an).is_some() {
             out.push(draw::paint_bounds(doc, a)?);
         }
     }
