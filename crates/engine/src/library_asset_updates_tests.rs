@@ -681,6 +681,49 @@ fn accepting_a_component_leaves_other_layers_text_changes_alone() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A text style changes only its paragraph spacing: accepting the component first keeps the older
+/// spacing and the link, and accepting the style then brings the new spacing to its text.
+#[test]
+fn accepting_a_component_keeps_a_text_styles_older_paragraph_settings() {
+    let d = dir("kept-paragraph");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 80, "height": 40, "name": "Button"})));
+    let t = idv(&ex(&mut lib, "text.create", json!({"text": "Go", "x": 0, "y": 0, "parent": f})));
+    ex(&mut lib, "node.set", json!({"id": t, "props": {"paragraphSpacing": 8}}));
+    ex(&mut lib, "style.create", json!({"type": "text", "name": "Body", "from": t}));
+    ex(&mut lib, "style.apply", json!({"ids": [t], "style": "Body"}));
+    let button = idv(&ex(&mut lib, "component.create", json!({"ids": [f]})));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let placed = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0})));
+    // Only Body's paragraph spacing changes, and the Button changes too.
+    let wide = idv(&ex(&mut lib, "text.create", json!({"text": "Wide", "x": 0, "y": 100})));
+    ex(&mut lib, "node.set", json!({"id": wide, "props": {"paragraphSpacing": 16}}));
+    ex(&mut lib, "style.update", json!({"style": "Body", "from": wide}));
+    ex(&mut lib, "node.set", json!({"id": button, "props": {"opacity": 0.5}}));
+    republish(&mut lib);
+    let (comp, style) = (rows(&mut s, json!({}), "components"), rows(&mut s, json!({}), "styles"));
+    assert_eq!((comp.len(), style.len()), (1, 1), "{comp:?} {style:?}");
+    let text = |s: &Session| {
+        let doc = s.doc().unwrap();
+        doc.subtree(placed).into_iter().find_map(|i| doc.node(i)?.kind.text().map(|t| (t.paragraph_spacing, t.style.style_id.is_some())))
+    };
+    assert_eq!(text(&s), Some((8.0, true)));
+
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [comp[0]["asset"]]}));
+    assert!(s.doc().unwrap().node(placed).unwrap().opacity < 1.0, "the component's change came in");
+    assert_eq!(text(&s), Some((8.0, true)), "the style's older spacing stays, and its link");
+    assert_eq!(rows(&mut s, json!({}), "styles").len(), 1, "the style stays offered");
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [style[0]["asset"]]}));
+    assert_eq!(text(&s), Some((16.0, true)), "the style's update reaches the text");
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0);
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The page uses a library variable through a style's binding and another through an alias: both
 /// count as used on the page.
 #[test]

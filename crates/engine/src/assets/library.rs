@@ -1218,9 +1218,10 @@ fn follow_kept_styles(doc: &mut Document, src: &Document, styles: &BTreeMap<Stri
         let mut texts = Vec::new();
         for sid in &linked {
             let (Some(st), Some(was)) = (doc.style(sid), theirs(sid)) else { continue };
-            if let (StyleKind::Text { style: def, paragraph }, StyleKind::Text { style: old, .. }) =
+            // Typography and paragraph settings alike: either one differing would read as an edit.
+            if let (StyleKind::Text { style: def, paragraph }, StyleKind::Text { style: old, paragraph: old_paragraph }) =
                 (kind_for(doc, st, id).into_owned(), kind_for(src, was, from).into_owned())
-                && def != old
+                && (def != old || paragraph != old_paragraph)
             {
                 texts.push((sid.clone(), old, def, paragraph));
             }
