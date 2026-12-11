@@ -306,7 +306,10 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 close = Some(i);
             }
             x += w;
-            ui.painter().line_segment([pos2(fx(x), rect.min.y + 10.0), pos2(fx(x), rect.max.y - 10.0)], Stroke::new(1.0, t.border));
+            ui.painter().line_segment(
+                [pos2(fx(x), rect.min.y + rect.height() / 4.0), pos2(fx(x), rect.max.y - rect.height() / 4.0)],
+                Stroke::new(1.0, t.border),
+            );
         }
         // The visible tabs as laid out from the strip's start (`tab_rects`, not mirrored).
         let visible: Vec<(usize, Rect)> = tab_rects.iter().copied().enumerate().map(|(slot, r)| (document_tabs[layout.first + slot], r)).collect();
@@ -345,7 +348,10 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 close_present_tab = Some(tab.id);
             }
             x += w;
-            ui.painter().line_segment([pos2(fx(x), rect.min.y + 10.0), pos2(fx(x), rect.max.y - 10.0)], Stroke::new(1.0, t.border));
+            ui.painter().line_segment(
+                [pos2(fx(x), rect.min.y + rect.height() / 4.0), pos2(fx(x), rect.max.y - rect.height() / 4.0)],
+                Stroke::new(1.0, t.border),
+            );
         }
         if present_layout.overflow {
             let r = flip(Rect::from_min_size(pos2(x, rect.min.y), vec2(OVERFLOW_WIDTH, bar.height)));
