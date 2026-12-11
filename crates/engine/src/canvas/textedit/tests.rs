@@ -739,6 +739,38 @@ fn emptying_several_layers_with_a_full_history_is_one_step() {
     assert_eq!(data(&s, ids[1]).characters, "Two");
 }
 
+/// Emptying every text layer of a group and ending with Escape takes the group too, in one step:
+/// one undo brings back the group with its text.
+#[test]
+fn emptying_a_groups_text_layers_is_one_step_with_the_group() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    let group = crate::params::id_of(&s.execute("object.group", &json!({"ids": ids})).unwrap()["id"]).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Delete"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    assert!(s.doc().unwrap().node(group).is_none(), "the emptied group went");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(group).is_some_and(|g| g.children == ids));
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
+/// List indenting says it changed something when only a layer edited with the first one is a list.
+#[test]
+fn list_indent_reports_a_change_in_any_edited_layer() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["Plain", "Item"]);
+    begin(&mut s, ids[1], Some(0), false).unwrap();
+    insert(&mut s, "-").unwrap();
+    insert(&mut s, " ").unwrap();
+    end(&mut s).unwrap();
+    assert_ne!(data(&s, ids[1]).para_list(0).list, ListStyle::None);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    assert_eq!(s.execute("text.listIndent", &json!({})).unwrap()["changed"], true);
+    assert_eq!(data(&s, ids[1]).para_list(0).indent, 1);
+}
+
 /// A command that ends the edit and then changes the document keeps its own step: undo takes back
 /// the calculation, then the typing.
 #[test]

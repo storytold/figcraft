@@ -194,7 +194,8 @@ pub(crate) fn edited_at(s: &Session, p: figcraft_geom::Point, pad: f64) -> Optio
 pub(crate) fn edit_only(s: &mut Session, id: NodeId) -> Result<()> {
     let Some(te) = s.ds()?.text_edit.as_ref().filter(|te| !te.others.is_empty() && edited(te).any(|e| e == id)) else { return Ok(()) };
     let left: Vec<NodeId> = edited(te).filter(|e| *e != id).collect();
-    remove_emptied(s, left)?;
+    let before = s.ds()?.doc.clone();
+    remove_emptied(s, left, &before)?;
     let ds = s.ds_mut()?;
     let Some(te) = ds.text_edit.as_mut() else { return Ok(()) };
     if let Some(o) = te.others.iter().find(|o| o.id == id).cloned() {
@@ -294,10 +295,14 @@ pub fn end(s: &mut Session) -> Result<()> {
     // A board object's text (a sticky's note) stays when emptied; the object is selected again.
     let owner = s.doc().ok().and_then(|d| crate::board::owner_of_text(d, te.id));
     let empty = owner.is_none() && s.doc().is_ok_and(|d| emptied(d, te.id));
+    let before = s.ds()?.doc.clone();
     if empty {
         let doc = s.doc_mut()?;
         let _ = doc.remove(te.id);
     }
+    // The layers edited with it go the same way when emptied; what that changes around them is
+    // normalised before the step is committed.
+    remove_emptied(s, te.others.iter().map(|o| o.id), &before)?;
     if empty && te.created {
         // Nothing to undo for a text box that was never filled. The gesture snapshot was taken
         // after the layer was added, so it still holds it: re-base it on the document without the
@@ -312,8 +317,6 @@ pub fn end(s: &mut Session) -> Result<()> {
             it.doc = doc;
         }
     }
-    // The layers edited with it go the same way when emptied.
-    remove_emptied(s, te.others.iter().map(|o| o.id))?;
     s.commit_interaction()?;
     let ds = s.ds_mut()?;
     if let Some(o) = owner {
@@ -331,7 +334,9 @@ fn emptied(doc: &Document, id: NodeId) -> bool {
 }
 
 /// Remove the layers of `ids` left empty ([`emptied`]) and drop the removed ones from the selection.
-fn remove_emptied(s: &mut Session, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
+/// What the removals change around them (a group left empty, an auto layout's reflow) is
+/// normalised against `before` here, so it belongs to the edit's own undo step.
+fn remove_emptied(s: &mut Session, ids: impl IntoIterator<Item = NodeId>, before: &std::sync::Arc<Document>) -> Result<()> {
     let gone: Vec<NodeId> = {
         let doc = s.doc()?;
         ids.into_iter().filter(|id| emptied(doc, *id)).collect()
@@ -342,6 +347,9 @@ fn remove_emptied(s: &mut Session, ids: impl IntoIterator<Item = NodeId>) -> Res
         for id in &gone {
             let _ = doc.remove(*id);
         }
+    }
+    if !std::sync::Arc::ptr_eq(&ds.doc, before) {
+        crate::normalize(ds.doc_mut(), before);
     }
     let doc = ds.doc.clone();
     ds.selection.retain(|id| doc.node(*id).is_some());
@@ -605,14 +613,17 @@ fn list_key(s: &mut Session, key: &str, shift: bool) -> Result<bool> {
 /// Tab and Shift+Tab. Returns whether anything changed (text that isn't a list and items already
 /// at the deepest level stay as they are).
 pub fn list_indent(s: &mut Session, out: bool) -> Result<bool> {
+    // Changed in any of the edited layers, not only the first.
+    let mut changed = false;
     each_layer(s, |s| {
-        let Some(id) = s.ds()?.text_edit.as_ref().map(|te| te.id) else { return Ok(false) };
+        let Some(id) = s.ds()?.text_edit.as_ref().map(|te| te.id) else { return Ok(()) };
         let before = text_of(s, id)?;
-        if !list_key(s, "Tab", out)? {
-            return Ok(false);
+        if list_key(s, "Tab", out)? {
+            changed |= text_of(s, id)? != before;
         }
-        Ok(text_of(s, id)? != before)
-    })
+        Ok(())
+    })?;
+    Ok(changed)
 }
 
 /// Whether Tab in text layer `id` moves between text layers: not in a board object's text (a
