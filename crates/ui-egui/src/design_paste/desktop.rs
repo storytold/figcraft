@@ -11,6 +11,7 @@ use std::{
 };
 
 const TOKEN: &str = "clipboard-image-access";
+pub(super) static CACHE_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(super) const CACHE: &str = "clipboard-images";
 const SETUP: &str = "To download missing fills, enter a read-only access token under Preferences → Clipboard images.";
 
@@ -85,13 +86,16 @@ pub(super) fn start(
 }
 
 pub(crate) fn poll(app: &mut FigApp) {
-    super::appearances::poll(app);
-    let Some(p) = &app.design_paste.pending else { return };
+    let Some(p) = &app.design_paste.pending else {
+        super::appearances::poll(app);
+        return;
+    };
     if !app.windows.exists(p.window) || !app.session.docs.iter().any(|d| d.uid == p.uid) {
         app.design_paste.pending = None;
         return;
     }
-    if app.windows.current != p.window || app.control_synthetic {
+    if app.windows.current != p.window || app.control_synthetic || app.session.ds().is_ok_and(|d| d.interaction.is_some() || d.text_preview.is_some())
+    {
         return;
     }
     let result = match p.result.try_recv() {
@@ -139,43 +143,50 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
     let mut map = serde_json::Map::new();
     let mut absent = Vec::new();
     let mut budget = MAX_TOTAL;
+    let mut disk_left = MAX_TOTAL;
     for key in refs {
-        match cache.as_ref().and_then(|c| file_access::read_capped(c.join(&key), budget.min(MAX_BYTES) as u64).ok()) {
-            Some(bytes) if figcraft_format::fig::image_reference(&bytes) == key && design_images::readable(&bytes) => {
+        if let Some(bytes) = cache.as_ref().and_then(|c| file_access::read_capped(c.join(&key), disk_left.min(MAX_BYTES) as u64).ok()) {
+            disk_left -= bytes.len();
+            if figcraft_format::fig::image_reference(&bytes) == key && design_images::readable(&bytes) {
                 budget -= bytes.len();
                 map.insert(key, Value::String(STANDARD.encode(bytes)));
+                continue;
             }
-            _ => absent.push(key),
         }
+        absent.push(key);
     }
-    let mut cache_budget = None;
-    let mut accept = |key: String, bytes: Vec<u8>| {
+    let mut accept = |images: std::collections::BTreeMap<String, Vec<u8>>| {
         if let Some(cache) = &cache
-            && figcraft_format::fig::image_reference(&bytes) == key
+            && !images.is_empty()
         {
-            let room = cache_budget.get_or_insert_with(|| cache_space(cache));
-            if *room >= bytes.len() && figcraft_agent::config::write_private(&cache.join(&key), &bytes).is_ok() {
-                *room -= bytes.len();
+            let _guard = CACHE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut room = cache_space(cache);
+            for (key, bytes) in &images {
+                if bytes.len() <= room
+                    && figcraft_format::fig::image_reference(bytes) == *key
+                    && figcraft_agent::config::write_private(&cache.join(key), bytes).is_ok()
+                {
+                    room -= bytes.len();
+                }
             }
         }
-        map.insert(key, Value::String(STANDARD.encode(bytes)));
+        for (key, bytes) in images {
+            map.insert(key, Value::String(STANDARD.encode(bytes)));
+        }
     };
+    let mut budget = design_images::RecoveryBudget::new(budget);
     let (direct, direct_issue) = design_images::fetch_signed(&source.images, &absent, &mut budget);
     absent.retain(|k| !direct.contains_key(k));
-    for (key, bytes) in direct {
-        accept(key, bytes);
-    }
+    accept(direct);
     let token = dir.and_then(|d| file_access::read_capped(d.join(TOKEN), 2048).ok()).and_then(|b| String::from_utf8(b).ok());
     let token = token.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    if !absent.is_empty() && budget == 0 {
+    if !absent.is_empty() && budget.exhausted() {
         problem = problem.or(Some("The paste reached its download limit."));
     } else if !absent.is_empty() {
         if let Some(t) = token {
             let (images, note) = design_images::fetch(&source.file, &absent, t, &mut budget);
             problem = problem.or(note);
-            for (key, bytes) in images {
-                accept(key, bytes);
-            }
+            accept(images);
         } else {
             problem = problem.or(direct_issue).or(Some(SETUP));
         }
@@ -260,7 +271,7 @@ mod tests {
         let mut source = Session::new();
         source.execute("shape.rectangle", &json!({"width": 12, "height": 23})).unwrap();
         let archive = source.execute("file.export", &json!({"format":"fig"})).unwrap()["data"].clone();
-        for change in [false, true] {
+        for (change, gesture) in [(false, false), (true, false), (false, true)] {
             let mut app = FigApp::new(Session::new(), Box::new(crate::services::NoServices));
             app.ui.home = false;
             let doc = app.session.ds().unwrap();
@@ -282,9 +293,17 @@ mod tests {
             }
             let count = app.session.doc().unwrap().nodes().count();
             send.send((Value::Null, Value::Null, None)).unwrap();
+            if gesture {
+                app.session.begin_interaction("Resize").unwrap();
+                poll(&mut app);
+                assert!(app.design_paste.pending.is_some());
+                assert_eq!(app.session.doc().unwrap().nodes().count(), count);
+                app.session.commit_interaction().unwrap();
+            }
             poll(&mut app);
-            if change {
-                assert_eq!(app.session.doc().unwrap().nodes().count(), count, "an edit and undo must cancel the late paste");
+            if change || gesture {
+                assert_eq!(app.session.doc().unwrap().nodes().count(), count, "a changed destination must cancel the late paste");
+                assert!(app.design_paste.pending.is_none());
             } else {
                 assert!(app.session.doc().unwrap().nodes().count() > count);
                 app.session.execute("edit.undo", &json!({})).unwrap();

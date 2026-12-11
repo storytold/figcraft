@@ -64,12 +64,12 @@ pub(super) fn read(dir: Option<&Path>, doc: &figcraft_doc::Document) -> Value {
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
             continue;
         }
-        if let Ok(bytes) = figcraft_engine::file_access::read_capped(path, budget.min(design_images::MAX_BYTES) as u64)
-            && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        let Ok(bytes) = figcraft_engine::file_access::read_capped(path, budget.min(design_images::MAX_BYTES) as u64) else { continue };
+        budget -= bytes.len();
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
             && let Some(count) = design_images::rendition_pixels(&bytes).filter(|count| *count <= pixels)
             && design_images::readable(&bytes)
         {
-            budget -= bytes.len();
             pixels -= count;
             rows.push(json!({"imageRef":key,"filters":filters,"data":STANDARD.encode(bytes)}));
         }
@@ -89,6 +89,7 @@ pub(super) fn save(dir: &Path, rows: &[Value]) -> usize {
     if !safe_folder(dir) || dirs.create(&root).is_err() {
         return 0;
     }
+    let _guard = super::desktop::CACHE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let mut capacity = cache_space(&root);
     let mut saved = 0;
     for r in rows {
@@ -188,7 +189,8 @@ pub(super) fn poll(app: &mut FigApp) {
         app.design_paste.appearances = None;
         return;
     }
-    if p.window != app.windows.current || app.control_synthetic {
+    if p.window != app.windows.current || app.control_synthetic || app.session.ds().is_ok_and(|d| d.interaction.is_some() || d.text_preview.is_some())
+    {
         return;
     }
     let result = match p.result.try_recv() {

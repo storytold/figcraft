@@ -70,7 +70,7 @@ pub(super) fn supplied(input: Option<&Value>) -> Result<BTreeMap<String, Vec<u8>
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
 #[cfg(not(target_arch = "wasm32"))]
-pub use remote::{fetch, fetch_appearances, fetch_signed};
+pub use remote::{RecoveryBudget, fetch, fetch_appearances, fetch_signed};
 
 mod renditions;
 pub use renditions::apply_renditions;

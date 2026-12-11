@@ -217,3 +217,20 @@ fn css_paint_pixel_budget_is_shared_and_reuses_a_previously_decoded_image() {
     assert!(notes.is_empty());
     assert_ne!(other, original);
 }
+
+#[test]
+fn css_cascade_ignores_invalid_replacements_and_sizes_the_final_flex_box() {
+    assert!(has_design_css_prefix("margin:0; width:20px;"));
+    assert!(looks_like_design_css(".title { text-align:center;letter-spacing:1px; }"));
+    let css = "display:flex; flex-direction:column; gap:3px 9px; flex-direction:row; width:20px;height:20px;box-sizing:border-box;padding:15px;border:1px solid black; visibility:hidden;visibility:bogus; background-color:#123;background-color:bogus;filter:blur(2px);filter:blur(-1px);";
+    let mut s = Session::new();
+    let r = s.execute(CMD, &json!({"css":css})).unwrap();
+    let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
+    let layout = n.layout.as_ref().unwrap();
+    assert_eq!((layout.gap, layout.cross_gap), (9., 3.));
+    assert_eq!((n.width, n.height), (32., 32.));
+    assert!(!n.visible);
+    assert_eq!(n.fills, [Paint::solid(css_color("#123").unwrap())]);
+    assert_eq!(n.effects.len(), 1);
+    assert_eq!(r["warnings"].as_array().unwrap().len(), 3);
+}

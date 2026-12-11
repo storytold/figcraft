@@ -31,7 +31,7 @@ pub fn has_design_css_prefix(text: &str) -> bool {
     if s.starts_with("/*") {
         return true;
     }
-    if s.split_once(':').is_some_and(|(key, _)| supported_property(&key.trim().to_ascii_lowercase())) {
+    if parts(s, b';').any(|field| field.split_once(':').is_some_and(|(key, _)| supported_property(&key.trim().to_ascii_lowercase()))) {
         return true;
     }
     if let Some((selector, body)) = s.split_once('{') {
@@ -174,13 +174,6 @@ fn border(node: &mut Node, value: &str, current_color: Color) -> Option<()> {
 
 fn flex(layout: &mut AutoLayout, key: &str, value: &str) -> Option<()> {
     match key {
-        "flex-direction" => {
-            layout.mode = match value {
-                "row" => LayoutMode::Horizontal,
-                "column" => LayoutMode::Vertical,
-                _ => return None,
-            }
-        }
         "flex-wrap" => {
             layout.wrap = match value {
                 "nowrap" => false,
@@ -377,6 +370,26 @@ fn apply_compositing(node: &mut Node, key: &str, value: &str, properties: &BTree
     true
 }
 
+// Invalid declarations are ignored by the cascade. Keep a diagnostic, then let the
+// remaining declarations determine the final layout, visibility and effect order.
+fn discard_invalid_declarations(block: &mut Block<'_>, notes: &mut Vec<String>) {
+    block.props.retain(|(key, v)| {
+        let valid = match (key.as_str(), *v) {
+            ("display", v) => matches!(v, "none" | "block" | "inline" | "inline-block" | "flex" | "inline-flex"),
+            ("visibility", v) => matches!(v, "visible" | "hidden"),
+            ("flex-direction", v) => matches!(v, "row" | "column"),
+            ("background-color", v) => css_color(v).is_some(),
+            ("filter" | "backdrop-filter", v) => v == "none" || paint::function(v, "blur").and_then(px).is_some_and(|n| n >= 0.0),
+            ("text-shadow" | "box-shadow", v) => v == "none" || parts(v, b',').all(|shadow| paint::shadow(shadow, Color::BLACK).is_some()),
+            _ => true,
+        };
+        if !valid {
+            notes.push(format!("unsupported {key}"));
+        }
+        valid
+    });
+}
+
 // Shadows and blurs append effects to the node. Only the winning declaration of
 // each property contributes, in its original position relative to other effects.
 fn effective_declarations<'a>(block: &'a Block<'_>) -> impl Iterator<Item = &'a (String, &'a str)> {
@@ -458,6 +471,7 @@ fn apply_declarations(
                 matches!(v, "visible" | "hidden")
             }
             "isolation" | "mix-blend-mode" => apply_compositing(node, k, v, &props),
+            "flex-direction" => node.layout.is_some(),
             "flex" => v == "none",
             "order" | "z-index" | "flex-grow" => number(v) == Some(0.0),
             "angle" | "transform" => {
@@ -532,6 +546,7 @@ fn make(
 ) -> Result<Placed> {
     let mut notes = Vec::new();
     resolve_variables(&mut block, &mut notes);
+    discard_invalid_declarations(&mut block, &mut notes);
     let props = block.values();
     let get = |k: &str| props.get(k).copied();
     let name = if block.name.is_empty() { "CSS layer" } else { block.name };
@@ -581,12 +596,16 @@ fn make(
     let inset_h = padding[0] + padding[2] + border_width * 2.0;
     if get("box-sizing") != Some("border-box") || width.is_none() {
         node.width += inset_w;
+    } else {
+        node.width = node.width.max(inset_w);
     }
     if wrapped && height.is_none() && width.is_some() && get("box-sizing") == Some("border-box") {
         node.height = figcraft_text::layout_cached(&text, Some((node.width - inset_w).max(0.0)), None).height;
     }
     if get("box-sizing") != Some("border-box") || height.is_none() {
         node.height += inset_h;
+    } else {
+        node.height = node.height.max(inset_h);
     }
     let size = (node.width, node.height);
     if has_flex {

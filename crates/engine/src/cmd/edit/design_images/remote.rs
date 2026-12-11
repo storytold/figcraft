@@ -64,6 +64,30 @@ fn budgeted(remaining: &mut usize, cap: usize, request: impl FnOnce(usize) -> Tr
     }
 }
 
+/// Transfer bytes and wall-clock time available to all recovery stages of one paste.
+pub struct RecoveryBudget {
+    remaining: usize,
+    started: Instant,
+}
+
+impl RecoveryBudget {
+    pub fn new(remaining: usize) -> Self {
+        Self { remaining: remaining.min(MAX_TOTAL), started: Instant::now() }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.remaining == 0 || self.started.elapsed() >= DEADLINE
+    }
+
+    fn request(&mut self, cap: usize, seconds: u64, send: impl FnOnce(usize, Duration) -> Transfer) -> Result<Vec<u8>, &'static str> {
+        let timeout = DEADLINE.saturating_sub(self.started.elapsed()).min(Duration::from_secs(seconds));
+        if timeout.is_zero() {
+            return Err("The paste reached its download limit.");
+        }
+        budgeted(&mut self.remaining, cap, |cap| send(cap, timeout))
+    }
+}
+
 fn get(agent: &ureq::Agent, url: &str, token: Option<&str>, limit: usize, timeout: Duration) -> Transfer {
     // ureq trace diagnostics can print full request targets and wire bytes. Never issue
     // a credentialed or signed request while either diagnostic is enabled.
@@ -96,7 +120,7 @@ fn get(agent: &ureq::Agent, url: &str, token: Option<&str>, limit: usize, timeou
 
 /// Download at most one manifest, then only missing references from this paste. A partial result
 /// is usable. Errors never contain tokens, source keys, signed URLs, or remote response bodies.
-pub fn fetch(file: &str, refs: &[String], token: &str, budget: &mut usize) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
+pub fn fetch(file: &str, refs: &[String], token: &str, budget: &mut RecoveryBudget) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
     let agent = client();
     resolve(file, refs, token, budget, |url, token, limit, timeout| get(&agent, url, token, limit, timeout))
 }
@@ -105,7 +129,7 @@ fn resolve(
     file: &str,
     refs: &[String],
     token: &str,
-    budget: &mut usize,
+    budget: &mut RecoveryBudget,
     mut request: impl FnMut(&str, Option<&str>, usize, Duration) -> Transfer,
 ) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
     let found = BTreeMap::new();
@@ -115,15 +139,12 @@ fn resolve(
     if refs.is_empty() {
         return (found, None);
     }
-    let start = Instant::now();
-    let timeout = Duration::from_secs(15);
-    *budget = (*budget).min(MAX_TOTAL);
-    let response = budgeted(budget, INDEX_LIMIT, |limit| request(&format!("{API}/{file}/images"), Some(token), limit, timeout));
+    let response = budget.request(INDEX_LIMIT, 15, |limit, timeout| request(&format!("{API}/{file}/images"), Some(token), limit, timeout));
     let index = match response.and_then(|v| serde_json::from_slice::<Index>(&v).map_err(|_| "The image service returned an unreadable image list.")) {
         Ok(index) => index,
         Err(e) => return (found, Some(e)),
     };
-    download(refs, budget, start, false, |key| index.meta.images.get(key).and_then(Option::as_deref), |u, n, t| request(u, None, n, t))
+    download(refs, budget, false, |key| index.meta.images.get(key).and_then(Option::as_deref), |u, n, t| request(u, None, n, t))
 }
 
 fn client() -> ureq::Agent {
@@ -138,26 +159,27 @@ fn trusted_clipboard_url(url: &str) -> bool {
 
 /// Use the expiring URLs supplied with a real layer copy. Nothing on the clipboard may choose
 /// another host. Each reference must match its downloaded bytes, even on this allowed host.
-pub fn fetch_signed(urls: &BTreeMap<String, String>, refs: &[String], budget: &mut usize) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
+pub fn fetch_signed(
+    urls: &BTreeMap<String, String>,
+    refs: &[String],
+    budget: &mut RecoveryBudget,
+) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
     let agent = client();
     let supplied: Vec<_> = refs.iter().filter(|r| urls.contains_key(*r)).cloned().collect();
-    download(&supplied, budget, Instant::now(), true, |key| urls.get(key).map(String::as_str), |url, n, t| get(&agent, url, None, n, t))
+    download(&supplied, budget, true, |key| urls.get(key).map(String::as_str), |url, n, t| get(&agent, url, None, n, t))
 }
 
 fn download<'a>(
     refs: &[String],
-    remaining: &mut usize,
-    start: Instant,
+    budget: &mut RecoveryBudget,
     signed: bool,
     url_for: impl Fn(&str) -> Option<&'a str>,
     mut request: impl FnMut(&str, usize, Duration) -> Transfer,
 ) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
     let mut found = BTreeMap::new();
-    *remaining = (*remaining).min(MAX_TOTAL);
     let mut problem = (refs.len() > MAX_COUNT).then_some("The paste reached its image count limit.");
     for key in refs.iter().take(MAX_COUNT) {
-        let time = DEADLINE.saturating_sub(start.elapsed());
-        if *remaining == 0 || time.is_zero() {
+        if budget.exhausted() {
             problem = Some("The paste reached its download limit.");
             break;
         }
@@ -169,7 +191,7 @@ fn download<'a>(
             problem.get_or_insert("The clipboard image link has an unsupported address.");
             continue;
         }
-        let result = budgeted(remaining, MAX_BYTES, |cap| request(url, cap, time.min(Duration::from_secs(15))));
+        let result = budget.request(MAX_BYTES, 15, |cap, timeout| request(url, cap, timeout));
         match result {
             Ok(bytes) if !figcraft_format::fig::image_reference(&bytes).eq_ignore_ascii_case(key) => {
                 problem.get_or_insert("The downloaded image did not match its clipboard reference.");
@@ -215,11 +237,10 @@ mod tests {
             ("5".repeat(40), "https://s3-alpha-sig.figma.com/unused"),
         ]);
         let mut used = Vec::new();
-        let mut remaining = MAX_TOTAL;
+        let mut remaining = RecoveryBudget::new(MAX_TOTAL);
         let (images, warning) = download(
             &[key.clone(), changed, bad_host],
             &mut remaining,
-            Instant::now(),
             true,
             |k| links.get(k).copied(),
             |url, _, _| {
@@ -227,7 +248,7 @@ mod tests {
                 Ok(bytes.clone())
             },
         );
-        assert_eq!(remaining, MAX_TOTAL - bytes.len() * 2);
+        assert_eq!(remaining.remaining, MAX_TOTAL - bytes.len() * 2);
         assert_eq!(images, BTreeMap::from([(key, bytes)]));
         assert!(warning.is_some());
         assert_eq!(used, ["https://s3-alpha-sig.figma.com/a", "https://s3-alpha-sig.figma.com/b"]);
@@ -237,16 +258,23 @@ mod tests {
     }
 
     #[test]
+    fn elapsed_deadline_skips_later_stages_with_bytes_remaining() {
+        let mut budget = RecoveryBudget { remaining: MAX_TOTAL, started: Instant::now() - DEADLINE };
+        let (images, issue) = resolve("source", &["a".repeat(40)], "token", &mut budget, |_, _, _, _| panic!("expired budget issued a request"));
+        assert!(images.is_empty() && issue.is_some());
+        assert_eq!(budget.remaining, MAX_TOTAL);
+    }
+
+    #[test]
     fn expired_links_leave_room_for_authenticated_recovery() {
         let bytes = raster();
         let key = figcraft_format::fig::image_reference(&bytes);
         let refs = vec![key.clone(), "2".repeat(40), "3".repeat(40)];
-        let mut budget = MAX_TOTAL;
+        let mut budget = RecoveryBudget::new(MAX_TOTAL);
         let mut attempted = 0;
         let (images, _) = download(
             &refs,
             &mut budget,
-            Instant::now(),
             true,
             |_| Some("https://s3-alpha-sig.figma.com/expired"),
             |_, _, _| {
@@ -256,12 +284,12 @@ mod tests {
         );
         assert_eq!(attempted, 3);
         assert!(images.is_empty());
-        assert_eq!(budget, MAX_TOTAL);
+        assert_eq!(budget.remaining, MAX_TOTAL);
         let manifest = serde_json::to_vec(&json!({"meta":{"images":{(&key): "https://storage.example/valid"}}})).unwrap();
         let (found, _) =
             resolve("Source", &refs, "token", &mut budget, |_, token, _, _| Ok(if token.is_some() { manifest.clone() } else { bytes.clone() }));
         assert_eq!(found.get(&key), Some(&bytes));
-        assert_eq!(budget, MAX_TOTAL - manifest.len() - bytes.len());
+        assert_eq!(budget.remaining, MAX_TOTAL - manifest.len() - bytes.len());
     }
 
     #[test]
@@ -289,7 +317,7 @@ mod tests {
         let key = figcraft_format::fig::image_reference(&bytes);
         let absent = "1".repeat(40);
         let mut requests = Vec::new();
-        let mut budget = MAX_TOTAL;
+        let mut budget = RecoveryBudget::new(MAX_TOTAL);
         let (images, note) = resolve("ExampleKey", &[absent, key.clone()], "example-token", &mut budget, |url, token, limit, _| {
             requests.push((url.to_string(), token.map(str::to_owned)));
             if token.is_some() {

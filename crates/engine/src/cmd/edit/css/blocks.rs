@@ -203,6 +203,8 @@ pub(super) fn read(text: &str) -> Option<Vec<Block<'_>>> {
         }
         "content" => super::quoted(v).len() < v.len(),
         "font-family" => v.starts_with(['\'', '"']) || r.declarations > 1,
+        "text-align" => matches!(v, "left" | "start" | "center" | "right" | "end" | "justify"),
+        "letter-spacing" => v == "normal" || super::px(v).is_some() || v.strip_suffix("em").and_then(super::number).is_some(),
         "font-weight" => matches!(v, "normal" | "bold") || v.parse::<u16>().is_ok_and(|n| (1..=1000).contains(&n)),
         "border" | "box-shadow" => parts(v, b' ').any(|token| super::px(token).is_some()),
         "padding" => super::sides(v).is_some(),
