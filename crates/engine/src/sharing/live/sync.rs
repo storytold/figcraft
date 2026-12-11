@@ -454,12 +454,15 @@ impl Session {
 
     /// The canvas moved file `uid`'s view centre by (`dx`, `dy`) page units to keep the page in
     /// place as panels opened or closed around it: not a move of the user's, so a follow of a
-    /// person or an agent in that file goes on (the view it last applied moves along).
+    /// person or an agent in that file goes on (the view it last applied moves along). The canvas's
+    /// new size is no window resize either: the person's view isn't fitted again until it moves.
     pub fn view_kept_in_place(&mut self, uid: u64, dx: f64, dy: f64) {
+        let size = self.docs.iter().find(|d| d.uid == uid).map(|d| (d.view.vw, d.view.vh));
         for live in self.live.sessions.values_mut().filter(|l| l.tab == Some(uid)) {
-            if let Some(f) = live.followed.as_mut() {
+            if let (Some(f), Some((vw, vh))) = (live.followed.as_mut(), size) {
                 f.cx += dx;
                 f.cy += dy;
+                (f.vw, f.vh) = (vw, vh);
             }
         }
         self.agent_follow_shift(uid, dx, dy);
