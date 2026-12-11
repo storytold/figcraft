@@ -357,7 +357,9 @@ impl<'d> Exporter<'d> {
     /// desktop heading, #3491) keeps its values unlinked. Case and decoration set on the layer
     /// are kept beside the link. A layer inside an instance follows its main's layer, so an
     /// instance doesn't link again what its main left unlinked; its own changes on top go in
-    /// override rows, which beat the link.
+    /// override rows, which beat the link. An instance that links its layer to another style
+    /// than its main's writes that link in the same row as its values, where the link wins: its
+    /// layer is checked against that style itself.
     fn text_style_link<'n>(&mut self, n: &'n Node) -> &'n Option<String> {
         let mut origin = n;
         for _ in 0..MAX_DEPTH {
@@ -366,22 +368,30 @@ impl<'d> Exporter<'d> {
                 _ => break,
             }
         }
-        // An instance that links its layer to another style than its main's keeps that link.
-        let same_link = origin.styles.text == n.styles.text;
-        let restyled = match (&origin.kind, origin.styles.text.as_deref().and_then(|id| self.doc.style(id))) {
-            (NodeKind::Text(td), Some(def)) if same_link && !self.in_instance(origin) => match &def.kind {
-                StyleKind::Text { style, .. } => {
-                    td.style.text_style_changes(style).iter().any(|c| !matches!(*c, "case" | "decoration" | "decorationLook"))
-                }
-                _ => false,
-            },
-            _ => false,
+        let restyled = if origin.styles.text == n.styles.text {
+            !self.in_instance(origin) && self.unlike_text_style(origin)
+        } else {
+            // shortcut: a relinked layer of a scaled instance holds scaled values and is left unlinked too, with the warning.
+            self.unlike_text_style(n)
         };
         if !restyled {
             return &n.styles.text;
         }
         self.warn("text style links of layers whose font, size, line height or letter spacing differ from their style were left out (the layers keep their values)");
         &None
+    }
+
+    /// Whether text layer `n` shows typography its linked text style would replace on open.
+    fn unlike_text_style(&self, n: &Node) -> bool {
+        match (&n.kind, n.styles.text.as_deref().and_then(|id| self.doc.style(id))) {
+            (NodeKind::Text(td), Some(def)) => match &def.kind {
+                StyleKind::Text { style, .. } => {
+                    td.style.text_style_changes(style).iter().any(|c| !matches!(*c, "case" | "decoration" | "decorationLook"))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// The variable modes layer (or page) `n` sets for what is in it.

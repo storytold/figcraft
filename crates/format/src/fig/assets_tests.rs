@@ -605,6 +605,57 @@ fn an_unchanged_instance_does_not_link_what_its_main_left_unlinked() {
 }
 
 #[test]
+fn an_instance_relinked_to_another_style_keeps_the_size_it_sets_on_top() {
+    // The main's title shows "Heading" (24/32) as it is; each instance links it to "Mobile" (18/20).
+    let mut doc = styled();
+    let page = doc.first_page().unwrap();
+    let heading = TextStyle {
+        font_family: "Inter".into(),
+        font_style: "Bold".into(),
+        font_size: 24.0,
+        line_height: LineHeight::Pixels(32.0),
+        ..TextStyle::default()
+    };
+    let mobile = TextStyle { font_size: 18.0, line_height: LineHeight::Pixels(20.0), ..heading.clone() };
+    doc.styles.push(Style {
+        id: "s-mobile".into(),
+        name: "Mobile".into(),
+        description: String::new(),
+        kind: StyleKind::Text { style: mobile.clone(), paragraph: Default::default() },
+        bound: Default::default(),
+    });
+    let component = NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    let main = add(&mut doc, page, component, "Hero", (0.0, 400.0), (350.0, 100.0), &|_| {});
+    let mut td = TextData::new("Hero");
+    td.style = heading;
+    add(&mut doc, main, NodeKind::Text(td.into()), "Hero title", (0.0, 0.0), (330.0, 32.0), &|n| n.styles.text = Some("s-text".into()));
+    let mut g = Gen { r: Lcg(1), doc, image: String::new(), frames: Vec::new(), layers: Vec::new() };
+    let insts = [(); 2].map(|_| g.instance(main, page, BTreeMap::new()));
+    let mut doc = g.doc;
+    // "As style" shows "Mobile" as it is; "Smaller" sets 16/18 on top of it.
+    for (inst, name, (size, line)) in [(insts[0], "As style", (18.0, 20.0)), (insts[1], "Smaller", (16.0, 18.0))] {
+        doc.node_mut(inst).unwrap().name = name.into();
+        let title = doc.node(inst).unwrap().children[0];
+        let n = doc.node_mut(title).unwrap();
+        n.styles.text = Some("s-mobile".into());
+        let NodeKind::Text(td) = &mut n.kind else { panic!("the instance's title") };
+        td.style = TextStyle { font_size: size, line_height: LineHeight::Pixels(line), ..mobile.clone() };
+    }
+
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "x").unwrap();
+    let title = |name: &str| back.node(back.nodes().find(|n| n.name == name).unwrap().children[0]).unwrap();
+    for (name, size, line, linked) in [("As style", 18.0, 20.0, Some("Mobile")), ("Smaller", 16.0, 18.0, None)] {
+        let n = title(name);
+        let NodeKind::Text(td) = &n.kind else { panic!("{name}: the instance's title") };
+        assert_eq!((td.style.font_size, td.style.line_height), (size, LineHeight::Pixels(line)), "{name}");
+        let link = n.styles.text.as_deref().and_then(|id| back.style(id)).map(|s| s.name.as_str());
+        assert_eq!(link, linked, "{name}");
+    }
+    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+}
+
+#[test]
 fn a_styled_layers_fill_variable_survives_a_round_trip() {
     let mut doc = Document::new("Overlap");
     let page = doc.first_page().unwrap();
