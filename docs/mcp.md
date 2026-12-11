@@ -1339,9 +1339,12 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   opacity (a text's own character fills included). A variable bound again goes over too, though
   the edited layer had it already, and so does an unbinding where it had none; a binding goes only
   from the layers the command named, not from layers a new layer's `props` or a resize touched. A
-  style applied to whole layers (`style.apply`, `library.applyStyle`) is applied to each matching
-  layer, its paints and what it unbinds included, and a library's style or variable counts once per
-  layer that takes it. A move or turn goes to each
+  style applied to whole layers (`style.apply`, `library.applyStyle`, or a style property such as
+  `fillStyle` set with `node.set`, `null` unlinking) is applied to each matching layer, its paints
+  and what it unbinds included; a text style goes only from the text layers that took it whole, not
+  from selected characters or from other layers in the selection. A library's style or variable
+  counts once per layer that takes it, and a library variable unbound counts once per layer it
+  leaves. A move or turn goes to each
   layer from where it is, along the parent's axes; a new size resizes each layer as the W and H
   fields do (an auto-width text or a hugging frame becomes fixed, a vector's path scales, children
   move by their constraints). Size and place that follow from something else stay each layer's

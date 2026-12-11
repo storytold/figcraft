@@ -317,9 +317,9 @@ impl Session {
             _ => None,
         };
         let bind = if matches!(id, "variable.bind" | "library.bindVariable") { params.get("field").and_then(Value::as_str) } else { None };
-        // A style applied to whole layers; the library's is the copy the command brought in.
+        // A style applied; the library's is the copy the command brought in.
         let sid = match id {
-            "style.apply" if params.get("start").is_none() && params.get("end").is_none() => params.get("style"),
+            "style.apply" => params.get("style"),
             "library.applyStyle" => result.get("style"),
             _ => None,
         }
@@ -332,21 +332,41 @@ impl Session {
             figcraft_doc::StyleKind::Text { .. } => Some("textStyle"),
             _ => None,
         });
-        let style = field.zip(sid);
-        let targets = if bind.is_some() || style.is_some() || props.is_some() {
-            super::params::req_targets(id, self, &params).unwrap_or_default()
-        } else {
-            Vec::new()
+        let applied = field.is_some();
+        // The style fields `node.set` links (or unlinks) in the property editor's order.
+        const STYLE_FIELDS: [&str; 5] = ["fillStyle", "strokeStyle", "effectStyle", "gridStyle", "textStyle"];
+        let links: Vec<(&str, Option<&str>)> = match (field.zip(sid), props) {
+            (Some((f, s)), _) => vec![(f, Some(s))],
+            (None, Some(p)) => p
+                .iter()
+                .filter(|(k, v)| STYLE_FIELDS.contains(&k.as_str()) && (v.is_string() || v.is_null()))
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+            _ => Vec::new(),
         };
-        let edit = components::VariantEdit { text: None, paths, props, bind, style, targets: &targets };
+        let targets = match field {
+            // A text style goes on the chars the command styled: only text layers it styled whole
+            // are its layers.
+            Some("textStyle") => crate::cmd::styles::text_targets(id, self, &params)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(i, range)| range.is_none() && ds.doc.node(*i).is_some_and(|n| n.kind.text().is_some()))
+                .map(|(i, _)| i)
+                .collect(),
+            _ if bind.is_some() || !links.is_empty() || props.is_some() => super::params::req_targets(id, self, &params).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let edit = components::VariantEdit { text: None, paths, props, bind, styles: &links, applied, targets: &targets };
         let mirror = |s: &mut Session| {
             if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == *uid) {
                 components::mirror_variant_edits(ds.doc_mut(), bdoc, edit);
             }
             Ok(())
         };
-        // The library styles and variables the other variants take count as applied there too.
-        if bind.is_some() || style.is_some() { library::counting_links(self, false, mirror) } else { mirror(self) }
+        // The library styles and variables the other variants take (or, unbinding, let go of)
+        // count there too, as the command counts them.
+        let detach = id == "variable.bind" && params.get("variable").and_then(Value::as_str).is_none();
+        if bind.is_some() || applied { library::counting_links(self, detach, mirror) } else { mirror(self) }
     }
 
     /// Normalise what a command changed in the document it ran on (text boxes, groups, instances,

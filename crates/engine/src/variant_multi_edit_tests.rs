@@ -898,3 +898,79 @@ fn text_typed_on_the_canvas_reaches_the_other_variants_in_one_step() {
     s.undo().unwrap();
     assert_eq!((text(&s, label_s).characters, text(&s, label_l).characters), ("S".to_string(), "L".to_string()));
 }
+
+/// A text style "Title" made from a text layer outside the set.
+fn title_style(s: &mut Session) -> serde_json::Value {
+    let t = idv(&ex(s, "text.create", json!({"text": "Title", "x": 0, "y": 400, "props": {"fontSize": 32}})));
+    ex(s, "style.create", json!({"type": "text", "name": "Title", "from": t.0}))["id"].clone()
+}
+
+#[test]
+fn a_text_style_on_selected_characters_leaves_the_counterparts_style_link() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    let style = title_style(&mut s);
+    crate::canvas::textedit::begin(&mut s, label_s, None, false).unwrap();
+    crate::canvas::textedit::insert(&mut s, " size").unwrap();
+    crate::canvas::textedit::end(&mut s).unwrap();
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::textedit::begin(&mut s, label_s, None, false).unwrap();
+    crate::canvas::textedit::select_word(&mut s, 0).unwrap();
+    ex(&mut s, "style.apply", json!({"style": style}));
+    crate::canvas::textedit::end(&mut s).unwrap();
+    assert_eq!(node(&s, label_s).styles.text, None, "only the selected word took the style");
+    assert_eq!(node(&s, label_l).styles.text, None, "so the other Label is not linked whole");
+}
+
+#[test]
+fn a_text_style_on_a_mixed_selection_reaches_only_the_texts_counterparts() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    // In "Size=L" the Bg is a text, so it could take the style the rectangle Bg could not.
+    ex(&mut s, "edit.delete", json!({"ids": [bg_l]}));
+    let bg_l = idv(&ex(&mut s, "text.create", json!({"text": "Bg", "x": 0, "y": 0, "parent": large, "props": {"name": "Bg"}})));
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    let style = title_style(&mut s);
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "style.apply", json!({"ids": [label_s, bg_s], "style": style}));
+    assert!(node(&s, label_s).styles.text.is_some());
+    assert_eq!(node(&s, label_l).styles.text, node(&s, label_s).styles.text, "the other Label is linked");
+    assert_eq!(node(&s, bg_l).styles.text, None, "the other Bg is not: its Bg took no style");
+}
+
+#[test]
+fn unbinding_a_library_variable_counts_each_variants_detachment() {
+    let (mut s, path, id) = with_library("detach");
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "library.bindVariable", json!({"library": id, "variable": "Accent", "field": "fill", "ids": [bg_s, bg_l]}));
+    let detached =
+        |s: &Session| s.doc().unwrap().libraries.asset_counts.iter().filter(|c| c.key.starts_with("VariableID:")).map(|c| c.detached).sum::<u32>();
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": null}));
+    assert!(node(&s, bg_l).bound.is_empty());
+    assert_eq!(detached(&s), 2, "the variable counts as detached from both Bgs");
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(detached(&s), 0, "undo takes the detachments back");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_style_set_as_a_property_replaces_the_counterparts_whole_paint() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 10, "height": 10, "props": {"fill": "#0000ff"}})));
+    let style = ex(&mut s, "style.create", json!({"type": "paint", "name": "Brand", "from": r.0}))["id"].clone();
+    s.ds_mut().unwrap().doc_mut().node_mut(bg_l).unwrap().fills[0].opacity = 0.5;
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "node.set", json!({"ids": [bg_s], "props": {"fillStyle": style}}));
+    let (src, twin) = (node(&s, bg_s), node(&s, bg_l));
+    assert!(src.styles.fill.is_some());
+    assert_eq!(twin.styles.fill, src.styles.fill, "the other Bg is linked to the style");
+    assert_eq!(twin.fills, src.fills, "and shows its paint whole");
+    ex(&mut s, "node.set", json!({"ids": [bg_s], "props": {"fillStyle": null}}));
+    assert_eq!(node(&s, bg_l).styles.fill, None, "unlinking reaches it too");
+}
