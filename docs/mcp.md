@@ -1336,7 +1336,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   colour was edited) takes the edited layer's list. A fill set this way takes the matching layer's
   fill off its variable and reaches every one of its characters. A variable bound or unbound goes
   to the same field, whichever name the matching layer binds it by, and each paint keeps its own
-  opacity (a text's own character fills included, also when the same variable is bound again). A move or turn goes to each
+  opacity (a text's own character fills included). A variable bound again goes over too, though
+  the edited layer had it already. A move or turn goes to each
   layer from where it is, along the parent's axes; a new size resizes each layer as the W and H
   fields do (an auto-width text or a hugging frame becomes fixed, a vector's path scales, children
   move by their constraints). Size and place that follow from something else stay each layer's

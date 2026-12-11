@@ -529,6 +529,66 @@ fn the_radius_of_every_corner_reaches_every_corner() {
     assert_eq!(node(&s, bg_l).corners.radii, [5.0; 4]);
 }
 
+/// A paint of opacity `opacity`.
+fn faint(opacity: f32) -> figcraft_color::Paint {
+    let mut p = figcraft_color::Paint::solid(figcraft_color::Color::from_hex("#00ff00").unwrap());
+    p.opacity = opacity;
+    p
+}
+
+#[test]
+fn binding_the_same_variable_again_reaches_counterparts_bound_otherwise() {
+    // The other Label bound to another variable, or with characters' fills of its own.
+    for own_chars in [false, true] {
+        let mut s = Session::new();
+        let [small, large, _] = set(&mut s);
+        let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+        ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+        ex(&mut s, "variable.create", json!({"collection": "T", "name": "ink", "type": "color", "value": "#111111"}));
+        ex(&mut s, "variable.create", json!({"collection": "T", "name": "paper", "type": "color", "value": "#fafafa"}));
+        ex(&mut s, "variable.bind", json!({"ids": [label_s], "field": "fill", "variable": "ink"}));
+        if !own_chars {
+            ex(&mut s, "variable.bind", json!({"ids": [label_l], "field": "fill", "variable": "paper"}));
+        }
+        {
+            let doc = s.ds_mut().unwrap().doc_mut();
+            if let figcraft_doc::NodeKind::Text(t) = &mut doc.node_mut(label_s).unwrap().kind {
+                t.style.fills = Some(vec![faint(0.25)]);
+            }
+            let other = doc.node_mut(label_l).unwrap();
+            other.fills[0].opacity = 0.5;
+            if let (true, figcraft_doc::NodeKind::Text(t)) = (own_chars, &mut other.kind) {
+                t.style.fills = Some(vec![faint(0.4)]);
+            }
+        }
+        ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+        ex(&mut s, "variable.bind", json!({"ids": [label_s], "field": "fill", "variable": "ink"}));
+        let other = node(&s, label_l);
+        assert_eq!(other.bound.get("fill"), node(&s, label_s).bound.get("fill"), "own characters: {own_chars}");
+        assert_eq!(other.fills[0].opacity, if own_chars { 0.4 } else { 0.5 }, "its own opacity: own characters {own_chars}");
+        assert!(text(&s, label_l).style.fills.is_none(), "its characters show the bound fill");
+    }
+}
+
+#[test]
+fn a_fill_variable_beside_an_unbound_stroke_keeps_the_counterparts_stroke_opacity() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "ink", "type": "color", "value": "#111111"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "veil", "type": "color", "value": "#11111180"}));
+    ex(&mut s, "node.set", json!({"ids": [bg_s, bg_l], "props": {"stroke": "#000000", "strokeWeight": 1}}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s, bg_l], "field": "stroke", "variable": "veil"}));
+    s.ds_mut().unwrap().doc_mut().node_mut(bg_l).unwrap().strokes[0].opacity = 0.5;
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "node.set", json!({"id": bg_s, "props": {"fill": {"$var": "ink"}, "boundVariables": {"stroke": null}}}));
+    let (stroke_s, stroke_l) = (node(&s, bg_s).strokes[0].opacity, node(&s, bg_l).strokes[0].opacity);
+    assert!(!node(&s, bg_l).bound.contains_key("stroke"), "the stroke let go of its variable");
+    assert!(node(&s, bg_l).bound.contains_key("fill"), "the fill took the variable");
+    assert!((stroke_l - stroke_s * 0.5).abs() < 1e-6, "half the edited layer's, as before: {stroke_l} against {stroke_s}");
+}
+
 #[test]
 fn binding_a_translucent_colour_keeps_each_counterparts_own_opacity() {
     let mut s = Session::new();

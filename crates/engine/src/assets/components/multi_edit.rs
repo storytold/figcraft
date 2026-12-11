@@ -185,8 +185,14 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         let Some(variant) = owning_component(before, *id).filter(|v| v != id) else { continue };
         let Some(set) = variant_set(before, variant) else { continue };
         let fields: BTreeSet<&String> = old.bound.keys().chain(new.bound.keys()).collect();
-        let mut binds: Vec<(String, Option<String>)> =
-            fields.into_iter().filter(|f| old.bound.get(*f) != new.bound.get(*f)).map(|f| (f.clone(), new.bound.get(f).cloned())).collect();
+        // A binding the command made goes to every counterpart, even where the variable stays the
+        // same here: theirs may differ, and the binding brings their characters' fills up.
+        let explicit = |f: &str| bindings.iter().any(|(b, _)| *b == f);
+        let mut binds: Vec<(String, Option<String>)> = fields
+            .into_iter()
+            .filter(|f| old.bound.get(*f) != new.bound.get(*f) || explicit(f))
+            .map(|f| (f.clone(), new.bound.get(f).cloned()))
+            .collect();
         // Unbinding first: a binding moved to another name of the same field stays.
         binds.sort_by_key(|b| b.1.is_some());
         // What binding or unbinding did to a paint's opacity the binding does again to each
@@ -274,10 +280,11 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
 /// ([`styles::bind_variable`]: a text's characters' own fills become the layer's before a fill is
 /// bound, a bound colour's alpha moves out of the opacity, an unbound one's back into it), so that
 /// is no edit of their own: each counterpart's binding does it to its own paints.
-/// The bindings the command made (`binds`, [`VariantEdit::bindings`]) are done again, through
-/// the binding operation itself, even where the variable stays the same; other changed bindings
-/// are followed as that operation leaves a paint.
+/// The bindings the command made (`binds`, [`VariantEdit::bindings`]) are done again first,
+/// through the binding operation itself, even where the variable stays the same; the other changed
+/// bindings are then followed as that operation leaves a paint.
 fn rebound(before: &Document, old: &Node, new: &Node, binds: &[(&str, bool)]) -> Node {
+    let mut out = old.clone();
     if !binds.is_empty() {
         let mut doc = before.clone();
         for (field, alone) in binds {
@@ -286,16 +293,15 @@ fn rebound(before: &Document, old: &Node, new: &Node, binds: &[(&str, bool)]) ->
             }
             let _ = styles::bind_variable("node.set", &mut doc, &[old.id], field, new.bound.get(*field).map(String::as_str));
         }
-        return doc.node(old.id).cloned().unwrap_or_else(|| old.clone());
+        out = doc.node(old.id).cloned().unwrap_or(out);
     }
     let var = |n: &Node, fills: bool, i: usize| lists::paint_binding_key(n, fills, i).and_then(|k| n.bound.get(k)).cloned();
-    let mut out = old.clone();
-    if (0..new.fills.len()).any(|i| var(new, true, i).is_some_and(|v| var(old, true, i).as_ref() != Some(&v))) {
+    if (0..new.fills.len()).any(|i| var(new, true, i).is_some_and(|v| var(&out, true, i).as_ref() != Some(&v))) {
         lists::take_character_fills(&mut out);
     }
     for (fills, len) in [(true, out.fills.len()), (false, out.strokes.len())] {
         for i in 0..len {
-            let (was, now) = (var(old, fills, i), var(new, fills, i));
+            let (was, now) = (var(&out, fills, i), var(new, fills, i));
             if was != now {
                 let field = format!("{}/{i}/color", if fills { "fills" } else { "strokes" });
                 styles::rebind_paint_alpha(&mut out.fills, &mut out.strokes, &field, now.is_some());
