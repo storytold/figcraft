@@ -320,6 +320,8 @@ mod missing_fonts_tests;
 #[cfg(test)]
 mod motion_animation_tests;
 #[cfg(test)]
+mod motion_audio_tests;
+#[cfg(test)]
 mod motion_timeline_tests;
 #[cfg(test)]
 mod naming_tests;

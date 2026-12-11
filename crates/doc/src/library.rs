@@ -346,7 +346,13 @@ impl Document {
         let id = self.alloc_id();
         let node = Node::new(
             id,
-            NodeKind::Page { background: figcraft_color::Color::DEFAULT_PAGE, flows: Vec::new(), prototype: Default::default(), opening: false },
+            NodeKind::Page {
+                background: figcraft_color::Color::DEFAULT_PAGE,
+                flows: Vec::new(),
+                prototype: Default::default(),
+                opening: false,
+                audio: Default::default(),
+            },
             STORE_NAME,
             0.0,
             0.0,
@@ -383,9 +389,11 @@ pub fn paint_images<'a>(paints: impl IntoIterator<Item = &'a Paint>, out: &mut B
     }
 }
 
-/// Image hashes a node paints (fills, strokes, text and text run fills).
+/// Image hashes a node paints (fills, strokes, text and text run fills), and the audio files a
+/// page's timeline plays, which the same store keeps.
 pub fn node_images(n: &Node, out: &mut BTreeSet<String>) {
     paint_images(n.fills.iter().chain(&n.strokes), out);
+    out.extend(crate::anim::motion::audio_of(n).iter().map(|a| a.source.clone()));
     if let NodeKind::Vector { network } = &n.kind {
         for r in &network.regions {
             paint_images(r.fills.iter().flatten(), out);

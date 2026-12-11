@@ -1746,6 +1746,32 @@ The presenter's Options menu offers Responsive next to the size options (without
 Responsive / Fixed size (on one), the same `proto.settings {responsive}`; its flow picker lists each
 flow with its description.
 
+### Motion audio
+
+Each page's Motion timeline can carry sound. Drop a sound file (WAV, AIFF, MP3, AAC or ALAC in
+M4A, Opus, Ogg Vorbis; at most 10 minutes) on the open timeline and it becomes an audio track
+starting where it was let go. Its row, below the layers, shows the file's name, its volume (a
+percentage field) and its waveform: drag the middle of the bar to move the track in time, drag an
+end to trim the part of the file that plays, and press Delete with the track picked to remove it.
+Each edit is one undo step, and a duplicated page keeps its tracks. The file is kept in the document
+exactly as it was given and goes with the last track that uses it.
+
+The tracks play with the preview in the desktop app on Windows and macOS, and the sound keeps the
+playhead with it. Elsewhere they keep their place and timing but are silent, and the row says so:
+"Silent in this build" (Linux and FreeBSD), "Silent in the browser" (the web build, which can't
+add sound files either) or "Silent: no sound output" (no output device, or it stopped). A file
+that can't be decoded says "Can't be played", as does one that doesn't fit in the memory the preview
+keeps for decoded sound (256 MiB, about 11 minutes of 48 kHz sound across a page's tracks); it
+plays once deleting other tracks makes room. Sound isn't part of any export yet.
+
+`motion.audio {path | data, name?, page?, start?}` adds a track (`data` is base64; `page` is the
+current page when left out; `start` in ms), `motion.audioUpdate {id, page?, start?, trimIn?,
+trimOut?, volume?}` edits one (times in ms of the timeline and of the file, `volume` 0–1; values
+are kept inside the file), and `motion.audioDelete {id, page?}` removes one. Each returns the track
+as it now is (or `removed`). A track that ends past the timeline lengthens it to the track's end,
+up to the longest timeline (10 minutes), and one moved further starts early enough to end there.
+`id` is a whole number; anything else is refused.
+
 ### Local libraries
 
 A `.figcraft` file can be published as a library and used from other files (library files here;
