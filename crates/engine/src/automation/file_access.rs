@@ -798,15 +798,16 @@ pub fn save_native_file<Held>(
 /// [`figcraft_format::write_file_atomic`]).
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
-    // A destination in a folder that does not exist yet (a fresh `exports/`
-    // directory, say) gets its parents created first, so callers do not each
-    // repeat the step — creation goes through the same confinement check.
-    if let Some(parent) = path.parent() {
+    // Authorize and resolve the complete destination first (so an existing
+    // link into a write root is allowed even when the link itself sits
+    // outside it), then create its resolved parent when missing.
+    let resolved = allow(path, Access::Write)?;
+    if let Some(parent) = resolved.parent() {
         if !parent.as_os_str().is_empty() {
             create_dir_all(parent)?;
         }
     }
-    write_atomic(&allow(path, Access::Write)?, bytes).map_err(io(path))
+    write_atomic(&resolved, bytes).map_err(io(path))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
