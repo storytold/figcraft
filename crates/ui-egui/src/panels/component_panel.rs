@@ -372,7 +372,7 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     }
     // Variant properties, one row each: the name (renamed in place), the values, a button that
     // opens Edit property (the default and the values) and delete. Dragged by their left margin to
-    // reorder them (only among themselves: the shared ones keep the engine's order).
+    // reorder them among themselves.
     let mut drag = ListDrag::in_order(ui, ("variant_props", owner));
     for (i, (k, vals)) in variants.iter().enumerate() {
         let header = row_rect(ui, 32.0, |ui| {
@@ -409,12 +409,11 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     {
         app.run("component.editProperty", json!({"id": owner, "name": k, "index": to}));
     }
-    // Shared properties.
-    for (k, d) in &defs {
-        if matches!(d, PropDef::Variant { .. }) {
-            continue;
-        }
-        row(ui, 32.0, |ui| {
+    // Shared properties, dragged by their left margin as the variant ones are, among themselves.
+    let shared: Vec<&(String, PropDef)> = defs.iter().filter(|(_, d)| !matches!(d, PropDef::Variant { .. })).collect();
+    let mut drag = ListDrag::in_order(ui, ("shared_props", owner));
+    for (i, (k, d)) in shared.iter().copied().enumerate() {
+        let header = row_rect(ui, 32.0, |ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
             icons::paint(ui.painter(), ir, type_icon(d), COMPONENT);
             let name_w = name_width(ui, SHARED_W + BUTTON + widgets::GUTTER, 96.0);
@@ -453,6 +452,12 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
                 edit_button(app, ui, owner, k);
             });
         });
+        drag.row(ui, i, header, header, || k.clone());
+    }
+    if let Some((from, to)) = drag.finish(ui)
+        && let Some((k, _)) = shared.get(from)
+    {
+        app.run("component.editProperty", json!({"id": owner, "name": k, "index": to}));
     }
     // A lone main component too: Add variant makes it a set of itself and the new variant.
     if can_add_variant(doc, owner) {
