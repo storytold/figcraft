@@ -117,6 +117,9 @@ struct Scan {
     views: Vec<(u64, String, u64)>,
     /// The document the scan ran in (see [`active_document`]), if it answered.
     document: Option<u64>,
+    /// Whether layers inside the selection were included (always true for a
+    /// whole-page scan, where every descendant is in scope by definition).
+    children: bool,
     /// A signature of each scope root's contents at scan time (see [`Fingerprint`]).
     fingerprint: Fingerprint,
 }
@@ -128,19 +131,26 @@ const SENTINELS_PER_ROOT: usize = 8;
 /// names of checked layers themselves are already known and never cost a read.
 const SENTINEL_READ_BUDGET: usize = 256;
 
-/// One scope root's signature: every descendant count under it and its first
-/// [`SENTINELS_PER_ROOT`] layers (id, and the name sampled for it when one was read).
+/// One scope root's signature: the root's own name, every descendant count under it and
+/// its first [`SENTINELS_PER_ROOT`] layers (id, and the name sampled for it when one was
+/// read). With "include layers inside" off, only the root's presence and name are
+/// recorded — descendants were not checked, so edits to them must not block a Fix.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct RootPrint {
     root: u64,
+    name: Option<String>,
     total: Option<u64>,
     first: Vec<(u64, Option<String>)>,
 }
 
-/// A signature of the checked roots' contents at Check time — per root, its descendant
-/// total and first layers — against a document replaced on disk under the same tab and
-/// document id, and against roots moved or deleted since. Root-scoped (not page-scoped),
-/// so switching pages does not disturb it; see [`fingerprints_match`].
+/// A signature of the checked roots' contents at Check time — per root, its name,
+/// descendant total and first layers — against a document replaced on disk under the
+/// same tab and document id, and against roots moved or deleted since. Root-scoped
+/// (not page-scoped), so switching pages does not disturb it; see [`fingerprints_match`].
+/// Residual limit, honestly: a replacement with the same document id, the same per-root
+/// totals, first layers and root names — and the same names on every checked layer —
+/// is indistinguishable from the checked document; at that point the layers renamed
+/// are the checked ones in every observable respect.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Fingerprint {
     roots: Vec<RootPrint>,
@@ -158,6 +168,9 @@ struct Scope {
     /// where ids and names happen to match (`None`: checked before a document id could
     /// be bound, bound to no document at all).
     document: Option<u64>,
+    /// Whether the Check included layers inside the selection: with it off, the
+    /// fingerprint records only each root's presence and name (see [`RootPrint`]).
+    children: bool,
     /// The roots' signature at Check time: a Fix whose roots no longer match it (the
     /// file was replaced on disk under the same tab and document id, or a root moved
     /// or was deleted) renames nothing.
@@ -212,6 +225,7 @@ fn remember_scope(scan: &Scan) {
         whole_page: scan.whole_page,
         truncated: scan.truncated,
         document: scan.document,
+        children: scan.children,
         fingerprint: scan.fingerprint.clone(),
     };
     match CHECKED.lock() {
@@ -297,29 +311,42 @@ fn scope_roots(views: &[(u64, String, u64)]) -> Vec<u64> {
 }
 
 /// The signature of `roots` now (or at capture, with `live` false: checked names are
-/// reused instead of re-read). A root that cannot be measured keeps no total, so a
-/// later successful measurement mismatches it — never the other way round. `None`
-/// overall when `strict` (a Fix measuring) and any root is gone.
-fn fingerprint_for_roots(roots: &[u64], known: &HashMap<u64, &str>, live: bool, strict: bool) -> Option<Fingerprint> {
+/// reused instead of re-read). With `deep` (layers inside the selection were checked)
+/// each root also contributes its descendant total and first layers; without it, only
+/// the root's presence and name — edits to unchecked descendants must not block a Fix.
+/// A root that cannot be measured keeps no total, so a later successful measurement
+/// mismatches it — never the other way round. `None` overall when `strict` (a Fix
+/// measuring) and any root is gone.
+fn fingerprint_for_roots(roots: &[u64], known: &HashMap<u64, &str>, live: bool, strict: bool, deep: bool) -> Option<Fingerprint> {
     let mut budget = SENTINEL_READ_BUDGET;
     let mut prints = Vec::new();
     for &root in roots {
+        let name = if live || !known.contains_key(&root) { layer_name(root).ok().flatten() } else { known.get(&root).map(|name| name.to_string()) };
+        if !deep {
+            if strict && name.is_none() {
+                return None;
+            }
+            prints.push(RootPrint { root, name, total: None, first: Vec::new() });
+            continue;
+        }
         match measure_root(root) {
-            Some((total, ids)) => prints.push(RootPrint { root, total: Some(total), first: sample_first(&ids, known, live, &mut budget) }),
+            Some((total, ids)) => prints.push(RootPrint { root, name, total: Some(total), first: sample_first(&ids, known, live, &mut budget) }),
             None if strict => return None,
-            None => prints.push(RootPrint { root, total: None, first: Vec::new() }),
+            None => prints.push(RootPrint { root, name, total: None, first: Vec::new() }),
         }
     }
     Some(Fingerprint { roots: prints })
 }
 
 /// Whether the roots measured now are still the roots `expected` was taken from, root
-/// by root: the same roots, descendant totals and first layers (ids, and the sampled
-/// names where one was taken). Root-scoped, so which page is showing never enters it.
+/// by root: the same roots, root names, descendant totals and first layers (ids, and
+/// the sampled names where one was taken). Root-scoped, so which page is showing
+/// never enters it.
 fn fingerprints_match(expected: &Fingerprint, now: &Fingerprint) -> bool {
     expected.roots.len() == now.roots.len()
         && expected.roots.iter().zip(now.roots.iter()).all(|(expected, now)| {
             expected.root == now.root
+                && (expected.name.is_none() || expected.name == now.name)
                 && expected.total == now.total
                 && expected.first.len() == now.first.len()
                 && expected
@@ -481,9 +508,14 @@ fn analyze(name: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Every layer in scope (the selection, or the whole page), depth first, with its name.
-fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
+/// With `capture` (the panel's Check) the scan also takes the scope's root fingerprint;
+/// a standalone Check passes false and pays no per-root `node.find` for it — its report
+/// sets no Fix scope either way.
+fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> Result<Scan> {
     let document = active_document();
     let whole_page = force_page || selection.is_empty();
+    // On the whole page every descendant is in scope, so layers inside always count.
+    let children = children || whole_page;
     let mut layers: Vec<(u64, String)> = Vec::new();
     let mut entry_roots: Vec<u64> = Vec::new();
     let mut truncated = false;
@@ -494,14 +526,19 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
         truncated = found["total"].as_u64().is_some_and(|total| total > ids.len() as u64);
         // Children ids as well as names, to rebuild each layer's top-level ancestor:
         // a whole-page scope's roots are those top-level layers, not the page itself
-        // (its id is not one the allowed commands return).
+        // (its id is not one the allowed commands return). Only a captured scope needs
+        // the parent map; a standalone report reads names only.
         let mut children_of: Vec<(u64, Vec<u64>)> = Vec::new();
         for id in ids {
             if layers.len() >= MAX_LAYERS {
                 truncated = true;
                 break;
             }
-            let node = call("node.get", &json!({"id": id, "fields": ["name", "children"]}))?;
+            let node = if capture {
+                call("node.get", &json!({"id": id, "fields": ["name", "children"]}))?
+            } else {
+                call("node.get", &json!({"id": id, "fields": ["name"]}))?
+            };
             let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
             children_of.push((id, kids));
             layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
@@ -559,11 +596,15 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
     }
     let checked = layers.len();
     let views: Vec<(u64, String, u64)> = layers.iter().zip(&entry_roots).map(|((id, name), root)| (*id, name.clone(), *root)).collect();
-    let known: HashMap<u64, &str> = views.iter().map(|(id, name, _)| (*id, name.as_str())).collect();
-    let fingerprint = fingerprint_for_roots(&scope_roots(&views), &known, false, false).unwrap_or_default();
+    let fingerprint = if capture {
+        let known: HashMap<u64, &str> = views.iter().map(|(id, name, _)| (*id, name.as_str())).collect();
+        fingerprint_for_roots(&scope_roots(&views), &known, false, false, children).unwrap_or_default()
+    } else {
+        Fingerprint::default()
+    };
     let findings =
         layers.into_iter().filter_map(|(id, name)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
-    Ok(Scan { checked, findings, truncated, whole_page, views, document, fingerprint })
+    Ok(Scan { checked, findings, truncated, whole_page, views, document, children, fingerprint })
 }
 
 /// The layers of `scope` still present in `current` under the name the Check saw, with
@@ -606,6 +647,7 @@ fn scan_ids(scope: &Scope) -> Result<(Scan, usize, usize)> {
             whole_page: scope.whole_page,
             views,
             document: scope.document,
+            children: scope.children,
             fingerprint: scope.fingerprint.clone(),
         },
         missing,
@@ -720,6 +762,7 @@ fn findings_json(scan: &Scan) -> Value {
         "truncated": scan.truncated,
         "incompleteScan": scan.truncated,
         "document": scan.document,
+        "children": scan.children,
         "fingerprintRoots": scan.fingerprint.roots.len(),
         "totalFindings": scan.findings.len(),
         "findingsOmitted": scan.findings.len() - shown,
@@ -733,13 +776,13 @@ fn findings_json(scan: &Scan) -> Value {
     })
 }
 
-/// Check only: log and return the findings, rename nothing, and remember the checked
-/// layers as the scope a later Fix may touch.
+/// Check only, standalone: log and return the findings, rename nothing, and capture
+/// no scope (this run's instance is gone when it returns, and a scope it left behind
+/// could only be picked up by a panel Fix looking at a different Check's layers).
 fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value> {
-    let scan = scan(selection, children, whole_page)?;
+    let scan = scan(selection, children, whole_page, false)?;
     let mut budget = LogBudget::new();
     report(&scan, 0, 0, &mut budget);
-    remember_scope(&scan);
     budget.emit("theme-names: standalone Check is a read-only report and sets no Fix scope — to fix, run Check in the panel and use Fix there, in that same panel/session");
     notify(&format!("{} — nothing renamed", summary(&scan)));
     Ok(findings_json(&scan))
@@ -769,7 +812,7 @@ fn do_fix() -> Result<Value> {
     }
     let known: HashMap<u64, &str> = scope.views.iter().map(|(id, name, _)| (*id, name.as_str())).collect();
     let roots_now = scope_roots(&scope.views);
-    let still_same = fingerprint_for_roots(&roots_now, &known, true, true);
+    let still_same = fingerprint_for_roots(&roots_now, &known, true, true, scope.children);
     if still_same.as_ref().is_none_or(|now| !fingerprints_match(&scope.fingerprint, now)) {
         log("theme-names: Fix skipped — the checked roots changed since the last Check — run Check again in this panel/session");
         notify("The checked roots changed since the last Check — run Check again here; nothing renamed");
@@ -826,7 +869,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
     let whole_page = event.values["wholePage"].as_bool().unwrap_or(false);
     match event.control.as_str() {
         "check" => {
-            let scan = scan(selection, children, whole_page)?;
+            let scan = scan(selection, children, whole_page, true)?;
             let mut budget = LogBudget::new();
             report(&scan, 0, 0, &mut budget);
             remember_scope(&scan);
@@ -903,8 +946,8 @@ mod tests {
         Fingerprint { roots }
     }
 
-    fn root_print(root: u64, total: Option<u64>, first: Vec<(u64, Option<String>)>) -> RootPrint {
-        RootPrint { root, total, first }
+    fn root_print(root: u64, name: Option<String>, total: Option<u64>, first: Vec<(u64, Option<String>)>) -> RootPrint {
+        RootPrint { root, name, total, first }
     }
 
     /// What `name` would be renamed to, if anything (the fix's suggestion).
@@ -1037,7 +1080,8 @@ mod tests {
             whole_page: true,
             views: vec![(7, "steps".into(), 7), (9, "heart".into(), 7)],
             document: Some(7),
-            fingerprint: fingerprint(vec![root_print(7, Some(2), vec![(7, Some("steps".into())), (9, Some("heart".into()))])]),
+            children: true,
+            fingerprint: fingerprint(vec![root_print(7, Some("steps".into()), Some(2), vec![(7, Some("steps".into())), (9, Some("heart".into()))])]),
         };
         remember_scope(&scan);
         let Some(scope) = remembered_scope() else {
@@ -1055,6 +1099,7 @@ mod tests {
             whole_page: false,
             truncated: false,
             document: Some(7),
+            children: false,
             fingerprint: fingerprint(Vec::new()),
         };
         // Id 1 unchanged, id 2 now carries another layer's name (another document?), id 3 gone.
@@ -1074,6 +1119,7 @@ mod tests {
             whole_page: true,
             views: (0..300).map(|i| (i, "x".into(), i)).collect(),
             document: None,
+            children: true,
             fingerprint: fingerprint(Vec::new()),
         };
         let json = findings_json(&scan);
@@ -1092,6 +1138,7 @@ mod tests {
             whole_page: true,
             views: (0..5).map(|i| (i, "x".into(), i)).collect(),
             document: None,
+            children: true,
             fingerprint: fingerprint(Vec::new()),
         };
         assert_eq!(reported_count(&scan), 2);
@@ -1109,6 +1156,7 @@ mod tests {
             whole_page: false,
             truncated: false,
             document: Some(7),
+            children: false,
             fingerprint: fingerprint(Vec::new()),
         };
         assert!(scope_belongs(&scope, Some(7)));
@@ -1132,6 +1180,7 @@ mod tests {
             whole_page: true,
             views: vec![(1, "x".into(), 1)],
             document: None,
+            children: true,
             fingerprint: fingerprint(Vec::new()),
         };
         assert_eq!(reported_count(&scan), 0);
@@ -1146,30 +1195,60 @@ mod tests {
         // The fingerprint is measured under each scope root, never under the page now
         // showing: another page (with whatever total it has) being current at Fix time
         // does not enter the comparison, so the same root still matches.
-        let expected = fingerprint(vec![root_print(10, Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
-        let now_same_root = fingerprint(vec![root_print(10, Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
+        let expected =
+            fingerprint(vec![root_print(10, Some("frame_main".into()), Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
+        let now_same_root =
+            fingerprint(vec![root_print(10, Some("frame_main".into()), Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
         assert!(fingerprints_match(&expected, &now_same_root), "root 10 unchanged, whichever page is showing");
     }
 
     #[test]
     fn a_changed_or_missing_root_blocks_fix() {
-        // Root 10 as the Check saw it: 120 descendants, first layers steps/heart.
-        let expected = fingerprint(vec![root_print(10, Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
-        // The file was replaced on disk under the same tab, root id and all: its
+        // Root 10 as the Check saw it: named frame_main, 120 descendants, first layers steps/heart.
+        let expected =
+            fingerprint(vec![root_print(10, Some("frame_main".into()), Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
+        // The file was replaced on disk under the same tab, root id and all: its name,
         // descendant total or a first layer differs now.
-        let replaced_total = fingerprint(vec![root_print(10, Some(121), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
+        let renamed_root =
+            fingerprint(vec![root_print(10, Some("frame_other".into()), Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
+        assert!(!fingerprints_match(&expected, &renamed_root), "the root itself was renamed");
+        let replaced_total =
+            fingerprint(vec![root_print(10, Some("frame_main".into()), Some(121), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
         assert!(!fingerprints_match(&expected, &replaced_total), "the root's descendant total changed");
-        let replaced_first = fingerprint(vec![root_print(10, Some(120), vec![(1, Some("comp_steps".into())), (2, Some("heart".into()))])]);
+        let replaced_first =
+            fingerprint(vec![root_print(10, Some("frame_main".into()), Some(120), vec![(1, Some("comp_steps".into())), (2, Some("heart".into()))])]);
         assert!(!fingerprints_match(&expected, &replaced_first), "a first layer under the root carries another name");
-        let sentinel_gone = fingerprint(vec![root_print(10, Some(120), vec![(2, Some("heart".into()))])]);
+        let sentinel_gone = fingerprint(vec![root_print(10, Some("frame_main".into()), Some(120), vec![(2, Some("heart".into()))])]);
         assert!(!fingerprints_match(&expected, &sentinel_gone), "a first layer under the root is gone");
         // A root that no longer exists cannot be measured at all (`node.find` refuses
         // it), so the strict measurement answers `None` and Fix refuses: off-wasm every
         // host call fails, which is exactly that path.
-        let scope =
-            Scope { views: vec![(1, "steps".into(), 10)], whole_page: false, truncated: false, document: Some(7), fingerprint: expected.clone() };
+        let scope = Scope {
+            views: vec![(1, "steps".into(), 10)],
+            whole_page: false,
+            truncated: false,
+            document: Some(7),
+            children: true,
+            fingerprint: expected.clone(),
+        };
         let known: std::collections::HashMap<u64, &str> = scope.views.iter().map(|(id, name, _)| (*id, name.as_str())).collect();
-        assert!(fingerprint_for_roots(&[10], &known, true, true).is_none(), "an unmeasurable root blocks Fix");
+        assert!(fingerprint_for_roots(&[10], &known, true, true, true).is_none(), "an unmeasurable root blocks Fix");
         assert!(!fingerprints_match(&expected, &fingerprint(Vec::new())), "no roots measured, no match");
+    }
+
+    #[test]
+    fn children_off_leaves_unchecked_descendants_alone() {
+        // "Include layers inside" off: the fingerprint is only each checked root's
+        // presence and name. Renaming a layer inside the checked frame that was not
+        // itself checked (no total, no first layers sampled) cannot block the Fix —
+        // only the root's own rename or disappearance can.
+        let expected = fingerprint(vec![root_print(10, Some("frame_main".into()), None, Vec::new())]);
+        let now_same = fingerprint(vec![root_print(10, Some("frame_main".into()), None, Vec::new())]);
+        assert!(fingerprints_match(&expected, &now_same), "an unchecked descendant changed; the checked roots did not");
+        let root_renamed = fingerprint(vec![root_print(10, Some("frame_other".into()), None, Vec::new())]);
+        assert!(!fingerprints_match(&expected, &root_renamed), "the checked root itself was renamed");
+        // And a root that no longer exists measures as nothing in shallow mode too.
+        let known: std::collections::HashMap<u64, &str> = [(10, "frame_main")].into_iter().collect();
+        assert!(fingerprint_for_roots(&[10], &known, true, true, false).is_none(), "a gone root blocks Fix");
     }
 }
