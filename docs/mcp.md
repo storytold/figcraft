@@ -3174,6 +3174,12 @@ turned off 0°.
   selection), measured when it runs: Alt-drag or duplicate and move a copy, then each
   `edit.duplicate` steps out the next one as far again. Copies placed by an auto layout set no
   step; explicit `dx`/`dy` always win.
+- **Adding a frame beside a frame**: `frame.addBeside {id?, empty?}` → `{id}` puts a copy of a frame
+  placed on the page (`edit.duplicate`) to its right, at the gap to its nearest neighbour in its row
+  (the one on its right, else on its left, else 100), and selects it; the layers to its right that
+  share its row move right by its width plus that gap, all one undo step. `empty: true` makes an
+  empty frame of its size there instead. In the app, a "+" right of a hovered frame on the page does
+  it with a click, and with Alt held the empty frame.
 - **Scale tool** (`tool.scale`, K): dragging a selection handle with `pointer` scales everything by
   one factor (sizes and positions whatever the constraints, strokes, effects, corner radii, auto
   layout spacing, min/max sizes, layout grids, guides, tiled images, text), one undo step per drag,

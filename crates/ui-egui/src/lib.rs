@@ -202,6 +202,8 @@ mod field_wheel_tests;
 #[cfg(test)]
 mod font_menu_regrow_tests;
 #[cfg(test)]
+mod frame_add_tests;
+#[cfg(test)]
 mod frame_label_tests;
 #[cfg(test)]
 mod frame_new_from_selection_tests;
@@ -529,6 +531,7 @@ pub use canvas::board_facilitate;
 pub use canvas::board_fit;
 pub use canvas::comments;
 pub use canvas::cursors;
+pub use canvas::frame_add;
 pub use canvas::frame_labels;
 pub use canvas::frame_stats;
 pub use canvas::guides;

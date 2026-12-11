@@ -30,6 +30,66 @@ fn presets_land_beside_existing_frames_and_swap_orientation() {
     assert_eq!(s.doc().unwrap().node(a).unwrap().width, 393.0);
 }
 
+fn frame(s: &mut Session, x: f64, y: f64) -> figcraft_doc::NodeId {
+    id_of(&s.execute("frame.create", &json!({"x": x, "y": y, "width": 200, "height": 100})).unwrap()["id"]).unwrap()
+}
+
+fn left(s: &Session, id: figcraft_doc::NodeId) -> f64 {
+    s.doc().unwrap().world_bounds(id).unwrap().x0
+}
+
+/// The frame "+": a copy at the frame's spacing, its neighbours on the right pushed by the copy's
+/// width plus that gap, the rest left alone, as one undo step.
+#[test]
+fn add_beside_copies_at_the_spacing_and_pushes_the_row() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    let b = frame(&mut s, 240.0, 0.0);
+    let c = frame(&mut s, 480.0, 50.0);
+    let below = frame(&mut s, 240.0, 500.0);
+    let rev = s.ds().unwrap().history.undo.len();
+    let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+    assert_eq!(left(&s, copy), left(&s, a) + 200.0 + 40.0, "the copy sits at the 40 gap to its neighbour");
+    assert_eq!(s.selection(), vec![copy]);
+    assert!(s.doc().unwrap().node(copy).unwrap().children.is_empty());
+    assert_eq!((left(&s, b), left(&s, c)), (480.0, 720.0), "the row moves by the copy's width plus the gap");
+    assert_eq!(left(&s, below), 240.0, "a layer outside the row stays");
+    assert_eq!(s.ds().unwrap().history.undo.len(), rev + 1, "one undo step");
+    s.undo().unwrap();
+    assert!(!s.doc().unwrap().contains(copy));
+    assert_eq!((left(&s, b), left(&s, c)), (240.0, 480.0));
+}
+
+/// With Alt (`empty`): an empty frame of the same size; a frame alone takes the default 100 gap,
+/// one with only a left neighbour takes that gap.
+#[test]
+fn add_beside_empty_makes_a_frame_of_the_same_size() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": a})).unwrap();
+    let made = id_of(&s.execute("frame.addBeside", &json!({"id": a, "empty": true})).unwrap()["id"]).unwrap();
+    let n = s.doc().unwrap().node(made).unwrap().clone();
+    assert!(matches!(n.kind, figcraft_doc::NodeKind::Frame) && n.children.is_empty());
+    assert_eq!((n.width, n.height), (200.0, 100.0));
+    assert_eq!(left(&s, made), 300.0, "alone, the 100 gap");
+    frame(&mut s, 0.0, 1000.0);
+    let last = frame(&mut s, 260.0, 1000.0);
+    let next = id_of(&s.execute("frame.addBeside", &json!({"id": last})).unwrap()["id"]).unwrap();
+    assert_eq!(left(&s, next), 520.0, "only a left neighbour: its 60 gap");
+}
+
+/// Only a frame placed on the page takes a "+".
+#[test]
+fn add_beside_refuses_other_layers() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    let inner = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": a})).unwrap()["id"]).unwrap();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": 400, "y": 0, "width": 20, "height": 20})).unwrap()["id"]).unwrap();
+    assert!(s.execute("frame.addBeside", &json!({"id": inner})).is_err());
+    assert!(s.execute("frame.addBeside", &json!({"id": r})).is_err());
+    assert!(s.execute("frame.addBeside", &json!({"ids": [a, r]})).is_err());
+}
+
 /// #1691: the iPhone 17 family is there, and a preset named like a prototype device has its size.
 #[test]
 fn presets_keep_the_sizes_of_the_prototype_devices() {

@@ -806,7 +806,7 @@ pub(super) fn mains_as_instances(cmd: &str, p: &Value) -> Result<bool> {
     }
 }
 
-fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let as_instances = mains_as_instances("edit.duplicate", p)?;
     duplicate_as("edit.duplicate", s, p, as_instances)
 }
