@@ -41,6 +41,16 @@ pub(crate) fn read_capped(path: &str, max: u64) -> Result<Vec<u8>> {
 /// truncates `path`, and no file or symlink at a staging name is ever written through.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write(path: &str, bytes: &[u8]) -> Result<()> {
+    // Exports routinely target a folder that does not exist yet (a new
+    // `exports/` directory, say): create the parent first instead of failing
+    // with a raw "path not found" from the write itself. `create_dir_all`
+    // goes through the same confinement check as the write, so a refused
+    // folder still refuses here with the reason named.
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            crate::file_access::create_dir_all(parent)?;
+        }
+    }
     crate::file_access::write(path, bytes)
 }
 
