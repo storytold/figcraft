@@ -189,6 +189,7 @@ node_props! {
     ScaleFactor => scale_factor,
     Motion => motion,
     ShowMask => show_mask,
+    Repeat => repeat,
     Markdown => markdown,
 }
 

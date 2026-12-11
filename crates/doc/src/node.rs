@@ -543,6 +543,9 @@ pub struct Node {
     /// A mask that also draws as a layer, under what it masks, instead of only masking.
     #[serde(default, skip_serializing_if = "is_default")]
     pub show_mask: bool,
+    /// A group's repeat: its layers drawn again around a circle or along a line ([`crate::Repeat`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Box<crate::Repeat>>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub grids: Vec<LayoutGrid>,
     /// A page's or frame's ruler guides, in its own coordinates (see [`guides_key`]).
@@ -820,6 +823,7 @@ impl Node {
             is_mask: false,
             mask_type: MaskType::Alpha,
             show_mask: false,
+            repeat: None,
             grids: Vec::new(),
             guides: Vec::new(),
             exports: Vec::new(),

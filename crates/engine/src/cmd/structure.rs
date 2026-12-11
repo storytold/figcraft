@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
 
+mod repeat;
 mod suggest;
 use crate::params::{f64_of, get, id_of, num_or, req_id, req_index, req_num, req_targets, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -23,6 +24,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("object.ungroup", "Ungroup selection", "{ids?}", true, ungroup),
         spec!("object.frameSelection", "Frame selection", "{ids?, name?}", true, |s, p| wrap(s, p, "object.frameSelection", Wrap::Frame)),
         spec!("object.removeFrame", "Remove frame", "{ids?}", true, ungroup),
+        spec!(
+            "object.applyRepeat",
+            "Apply repeat",
+            "{ids?} (each repeated group gets real copies of its layers in place of its repeat, as they were drawn; groups without a repeat are left alone)",
+            true,
+            repeat::apply
+        ),
         spec!(
             "object.convertToGroup",
             "Convert to group",

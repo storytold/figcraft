@@ -90,6 +90,7 @@ pub const NODE_KEYS: &[&str] = &[
     "pluginData",
     "pointCount",
     "propertyReferences",
+    "repeat",
     "rotation",
     "sectionContentsHidden",
     "segments",
@@ -387,6 +388,9 @@ fn dev_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, o
         insert_prop(o, options, "isMask", || json!(true));
         insert_prop(o, options, "maskType", || json!(n.mask_type.id()));
         insert_prop(o, options, "showMask", || json!(n.show_mask));
+    }
+    if let Some(r) = &n.repeat {
+        insert_prop(o, options, "repeat", || serde_json::to_value(r).unwrap_or(Value::Null));
     }
     if !n.grids.is_empty() {
         insert_prop(o, options, "grids", || camel(serde_json::to_value(&n.grids).unwrap_or(Value::Null)));

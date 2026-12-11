@@ -676,6 +676,12 @@ impl W<'_> {
             kid_clip = Some(cid);
         }
         self.clip = kid_clip;
+        // Once for each copy of a repeated group.
+        figcraft_doc::each_repeat(n, |t| self.children_once(n, xf * t, depth));
+        self.clip = inherited;
+    }
+
+    fn children_once(&mut self, n: &Node, xf: Affine, depth: usize) {
         let kids = n.children.clone();
         for run in self.doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
@@ -696,7 +702,6 @@ impl W<'_> {
                 self.node(c, xf, depth + 1);
             }
         }
-        self.clip = inherited;
     }
 
     /// The inner shadows of `n` over its `outline`.

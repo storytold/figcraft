@@ -629,15 +629,21 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
                     out.extend(piece((*operand_stroke(n, &p, true)).clone(), FillRule::Winding)?.elements().iter().copied());
                 }
             }
-            for c in n.children.iter().filter_map(|c| doc.node(*c)) {
-                if !c.visible {
-                    continue;
+            let mut done = Ok(());
+            // Each copy of a repeated group's children, as drawn.
+            figcraft_doc::each_repeat(n, |t| {
+                if done.is_err() {
+                    return;
                 }
-                if let Some((mut p, rule)) = subtree_outline_at(doc, c, depth + 1, stroke_only)? {
-                    p.apply_affine(c.transform);
-                    out.extend(piece(p, rule)?.elements().iter().copied());
-                }
-            }
+                done = n.children.iter().filter_map(|c| doc.node(*c)).filter(|c| c.visible).try_for_each(|c| {
+                    if let Some((mut p, rule)) = subtree_outline_at(doc, c, depth + 1, stroke_only)? {
+                        p.apply_affine(t * c.transform);
+                        out.extend(piece(p, rule)?.elements().iter().copied());
+                    }
+                    Ok(())
+                });
+            });
+            done?;
             Some((out, FillRule::Winding))
         }
         _ if stroke_only && !n.fills.iter().any(|p| p.visible) && n.has_visible_stroke() => {
@@ -734,7 +740,7 @@ pub(crate) fn bounds_within<'a>(
                 kids = Some(kids.map_or(cb, |k| k.union(cb)));
             }
             // This layer's effects apply to what its children paint, past its box included.
-            if let Some(k) = kids {
+            if let Some(k) = kids.map(|k| n.repeated_rect(k, Affine::IDENTITY)) {
                 let (ex, ey) = local_reach(to_page, n.effects_reach());
                 r = r.union(if ex > 0.0 || ey > 0.0 { k.inflate(ex, ey) } else { k });
             }
@@ -1597,7 +1603,12 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
     }
 }
 
+/// `n`'s children, once for each copy of a repeated group.
 fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize) {
+    figcraft_doc::each_repeat(n, |t| draw_children_once(ctx, pix, n, xf * t, depth));
+}
+
+fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize) {
     let kids = &n.children;
     // Each child looked up once: in a large document a lookup is a good part of a layer's cost.
     let nodes: Vec<Option<&Node>> = kids.iter().map(|c| ctx.bounds.node(ctx.doc, *c)).collect();

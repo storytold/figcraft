@@ -11,8 +11,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, Shared, StrokeProps, StyleRefs, VariableId,
-    VectorNetwork, Vertex,
+    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeKind, Region, Repeat, Segment, Shared, StrokeProps, StyleRefs,
+    VariableId, VectorNetwork, Vertex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,7 @@ delta_fields! {
         Measurements(Vec<Measurement>) => measurements via eq_vec_exact,
         Board(Option<BoardItem>) => board via eq_opt_exact,
         ShowMask(bool) => show_mask via eq_plain,
+        Repeat(Option<Box<Repeat>>) => repeat via eq_plain,
         Markdown(Option<Shared<String>>) => markdown via eq_plain,
     ]
 }
@@ -148,6 +149,7 @@ fn every_node_field_visited(n: &Node) {
         is_mask: _,
         mask_type: _,
         show_mask: _,
+        repeat: _,
         grids: _,
         guides: _,
         exports: _,

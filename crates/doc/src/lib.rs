@@ -30,6 +30,7 @@ pub mod node;
 pub mod plugin_store;
 pub mod props;
 pub mod proto;
+pub mod repeat;
 mod section_tone;
 pub mod shader_code;
 pub mod shared;
@@ -64,6 +65,7 @@ pub use markdown::*;
 pub use node::*;
 pub use plugin_store::PluginStore;
 pub use props::*;
+pub use repeat::{MAX_REPEAT_LOAD, Repeat, RepeatKind, each_repeat};
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
 pub use shader_code::*;
 pub use shared::Shared;
@@ -958,7 +960,7 @@ impl Document {
             return own;
         }
         match (self.children_render_bounds(n, depth + 1, walk), &n.kind) {
-            (Some(kids), NodeKind::Group) => Some((walk.grow)(n, kids)),
+            (Some(kids), NodeKind::Group) => Some((walk.grow)(n, n.repeated_rect(kids, self.world_transform(id)))),
             // An unclipped frame's effects apply to its children too, past its box included.
             (Some(kids), _) => {
                 let kids = (walk.grow)(n, kids);
@@ -1565,6 +1567,8 @@ mod proto_expr_parse_tests;
 mod proto_expr_tests;
 #[cfg(test)]
 mod proto_overlay_anchor_tests;
+#[cfg(test)]
+mod repeat_tests;
 #[cfg(test)]
 mod section_tone_tests;
 #[cfg(test)]

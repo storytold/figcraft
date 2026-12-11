@@ -35,14 +35,14 @@ fn scene(group: bool) -> (Document, NodeId, Option<NodeId>, NodeId) {
 }
 
 /// Premultiplied RGBA8 pixels.
-struct Pixels {
+pub(crate) struct Pixels {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
 }
 
 impl Pixels {
-    fn at(&self, x: u32, y: u32) -> [u8; 4] {
+    pub(crate) fn at(&self, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * self.width + x) * 4) as usize;
         [self.rgba[i], self.rgba[i + 1], self.rgba[i + 2], self.rgba[i + 3]]
     }
@@ -61,7 +61,7 @@ fn rendered_back(pdf: &[u8], scale: f32) -> Pixels {
 /// `frame` exported to PDF and rendered back against its PNG export at the PDF's raster scale:
 /// the largest channel difference over the pixels away from edges (where the PNG's neighbours
 /// are within 2 of it: the two rasterisers smooth edges differently), and the PNG.
-fn pdf_vs_png(d: &Document, frame: NodeId) -> (u8, Pixels) {
+pub(crate) fn pdf_vs_png(d: &Document, frame: NodeId) -> (u8, Pixels) {
     let opts = PdfOptions::default();
     let scale = opts.raster_scale;
     let pdf = export_pdf(d, &[frame], &opts).unwrap();

@@ -8,6 +8,8 @@ mod library_style_acceptance;
 mod list_indent_response;
 #[allow(clippy::unwrap_used)]
 mod outline_stroke;
+#[allow(clippy::unwrap_used)]
+mod repeat;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod scope_reset;
 #[allow(clippy::unwrap_used)]

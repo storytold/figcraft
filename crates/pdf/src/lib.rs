@@ -248,4 +248,6 @@ mod plus_darker_tests;
 #[cfg(test)]
 mod print_tests;
 #[cfg(test)]
+mod repeat_tests;
+#[cfg(test)]
 mod tests;

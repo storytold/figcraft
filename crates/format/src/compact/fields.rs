@@ -13,8 +13,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, Shared, StrokeProps,
-    StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
+    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Repeat, Segment, Shared,
+    StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
 };
 use serde::Serialize;
 use serde::de::MapAccess;
@@ -129,6 +129,7 @@ compact_mirror_fields! {
         "is_mask" => is_mask: bool => eq_plain,
         "mask_type" => mask_type: MaskType => eq_plain,
         "show_mask" => show_mask: bool => eq_plain,
+        "repeat" => repeat: Option<Box<Repeat>> => eq_plain,
         "grids" => grids: Vec<LayoutGrid> => eq_vec_exact,
         "exports" => exports: Vec<ExportSetting> => eq_vec_exact,
         "interactions" => interactions: Vec<Interaction> => eq_vec_exact,
@@ -185,6 +186,7 @@ fn every_node_field_visited(n: &Node) {
         is_mask: _,
         mask_type: _,
         show_mask: _,
+        repeat: _,
         grids: _,
         guides: _,
         exports: _,
