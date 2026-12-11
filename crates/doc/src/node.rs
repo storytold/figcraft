@@ -614,6 +614,10 @@ pub struct Node {
     /// language.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub code_links: Vec<CodeLink>,
+    /// Main components and component sets: a link to their documentation (an http or https URL),
+    /// read through [`Node::docs_url`]. Shared, so the field costs a layer without one a pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<Shared<String>>,
     /// Dev resources: links for developers (docs, code, tickets…), in the order they were added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dev_resources: Vec<DevResource>,
@@ -753,6 +757,11 @@ pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
 pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
 
 impl Node {
+    /// This main component's or set's documentation link (empty when it has none).
+    pub fn docs_url(&self) -> &str {
+        self.docs_url.as_deref().map_or("", String::as_str)
+    }
+
     /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
     /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.
     pub fn drop_figma_identity(&mut self) {
@@ -844,6 +853,7 @@ impl Node {
             plugin_data: BTreeMap::new(),
             annotations: Vec::new(),
             code_links: Vec::new(),
+            docs_url: None,
             dev_resources: Vec::new(),
             measurements: Vec::new(),
             board: None,

@@ -418,6 +418,7 @@ fn serialize_component_and_meta_fields<S: SerializeMap>(map: &mut S, n: &Node) -
     emit_if(map, "plugin_data", !n.plugin_data.is_empty(), &n.plugin_data)?;
     emit_if(map, "annotations", !n.annotations.is_empty(), &n.annotations)?;
     emit_if(map, "code_links", !n.code_links.is_empty(), &n.code_links)?;
+    emit_if(map, "docs_url", n.docs_url.is_some(), &n.docs_url)?;
     emit_if(map, "dev_resources", !n.dev_resources.is_empty(), &n.dev_resources)?;
     emit_if(map, "measurements", !n.measurements.is_empty(), &n.measurements)?;
     emit_if(map, "board", n.board.is_some(), &n.board)?;
