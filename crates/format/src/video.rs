@@ -405,6 +405,112 @@ pub fn poster(bytes: &[u8]) -> Option<Picture> {
     Player::new(Clip::new(Arc::new(bytes.to_vec()), movie, track))?.frame_at(0.0)
 }
 
+/// Writes straight RGBA pictures, one per frame at a fixed rate, as an H.264 MP4. The stream is
+/// 4:2:0 BT.709 limited range, tagged so; an MP4 has no alpha, so pictures are shown over white.
+/// An odd side is coded one pixel larger, its last row or column repeated.
+#[cfg(any(test, feature = "mp4-encode"))]
+pub struct Mp4Encoder {
+    enc: craft_video::h264::Encoder,
+    packets: Vec<craft_video::h264::Packet>,
+    /// The pictures' size, and the coded size (even sides).
+    size: (usize, usize),
+    coded: (usize, usize),
+    fps: u32,
+    frames: i64,
+    conv: Ycbcr8,
+}
+
+#[cfg(any(test, feature = "mp4-encode"))]
+impl Mp4Encoder {
+    /// An encoder of `width × height` pictures (each side 1 ..= [`MAX_SIDE`]) at `fps` frames a second.
+    pub fn new(width: u32, height: u32, fps: u32) -> Result<Mp4Encoder, String> {
+        use craft_video::h264::{Encoder, EncoderConfig, PacketFormat};
+        if !fits(width, height) {
+            return Err(format!("a video is {width} × {height} pixels; it can be up to {MAX_SIDE} pixels a side"));
+        }
+        if fps == 0 {
+            return Err("a video needs at least one frame a second".into());
+        }
+        let even = |side: u32| (side as usize).next_multiple_of(2);
+        let coded = (even(width), even(height));
+        let mut cfg = EncoderConfig::new(coded.0 as u32, coded.1 as u32, fps, 1);
+        cfg.format = PacketFormat::LengthPrefixed;
+        // No reordering: samples are written in presentation order, so the last one written is the
+        // last shown, the one `finish` cuts to the video's length.
+        cfg.bframes = 0;
+        let enc = Encoder::new(cfg).map_err(|e| e.to_string())?;
+        let conv = Ycbcr8::new(Matrix::Bt709, Range::Limited);
+        Ok(Mp4Encoder { enc, packets: Vec::new(), size: (width as usize, height as usize), coded, fps, frames: 0, conv })
+    }
+
+    /// Adds the next frame: `rgba` holds `width × height` straight RGBA pixels, row by row.
+    pub fn push(&mut self, rgba: &[u8]) -> Result<(), String> {
+        let ((w, h), (cw, ch)) = (self.size, self.coded);
+        if rgba.len() != w * h * 4 {
+            return Err(format!("a frame of {w} × {h} pixels takes {} bytes, not {}", w * h * 4, rgba.len()));
+        }
+        // Over white, at the picture's edge for the padding.
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y.min(h - 1) * w + x.min(w - 1)) * 4;
+            let a = u32::from(rgba[i + 3]);
+            std::array::from_fn(|c| ((u32::from(rgba[i + c]) * a + 255 * (255 - a) + 127) / 255) as u8)
+        };
+        let (mut luma, mut blue, mut red) = (vec![0u8; cw * ch], vec![0u8; cw * ch / 4], vec![0u8; cw * ch / 4]);
+        for by in (0..ch).step_by(2) {
+            for bx in (0..cw).step_by(2) {
+                let mut sum = [0u32; 3];
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let [r, g, b] = px(bx + dx, by + dy);
+                    luma[(by + dy) * cw + bx + dx] = self.conv.rgb_to_ycbcr(r, g, b)[0];
+                    sum = [sum[0] + u32::from(r), sum[1] + u32::from(g), sum[2] + u32::from(b)];
+                }
+                let [_, cb, cr] = self.conv.rgb_to_ycbcr(((sum[0] + 2) / 4) as u8, ((sum[1] + 2) / 4) as u8, ((sum[2] + 2) / 4) as u8);
+                let c = by / 2 * (cw / 2) + bx / 2;
+                (blue[c], red[c]) = (cb, cr);
+            }
+        }
+        let frame = craft_video::h264::YuvFrame { y: &luma, u: &blue, v: &red, y_stride: cw, uv_stride: cw / 2 };
+        self.packets.extend(self.enc.encode(&frame, self.frames).map_err(|e| e.to_string())?);
+        self.frames += 1;
+        Ok(())
+    }
+
+    /// The size of the pictures the video holds (the coded size: even sides).
+    pub fn size(&self) -> (u32, u32) {
+        (self.coded.0 as u32, self.coded.1 as u32)
+    }
+
+    /// The MP4 file of the frames pushed, playing for `millis`: each frame lasts one frame of the
+    /// rate and the last one ends there (kept within its own frame: cut short, never lengthened
+    /// past it nor shortened to nothing).
+    pub fn finish(mut self, millis: u64) -> Result<Vec<u8>, String> {
+        use craft_media::isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+        // Ticks of a frame: the track counts `fps × 1000` a second, so a millisecond is `fps` ticks.
+        const FRAME: u64 = 1000;
+        if self.frames == 0 {
+            return Err("a video needs at least one frame".into());
+        }
+        self.packets.extend(self.enc.flush());
+        let err = |e: &dyn std::fmt::Display| e.to_string();
+        let full = self.frames as u64 * FRAME;
+        let total = millis.saturating_mul(u64::from(self.fps)).clamp(full - FRAME + 1, full);
+        let last = u32::try_from(total - (full - FRAME)).map_err(|e| err(&e))?;
+        let avcc = AvcConfig::parse(&self.enc.avcc()).map_err(|e| err(&e))?;
+        let side = |s: usize| u16::try_from(s).map_err(|e| err(&e));
+        let entry = SampleEntry::avc(avcc, side(self.coded.0)?, side(self.coded.1)?);
+        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).map_err(|e| err(&e))?;
+        let timescale = self.fps.checked_mul(FRAME as u32).ok_or("the frame rate is too high")?;
+        let track = mux.add_track(TrackConfig::new(entry, timescale)).map_err(|e| err(&e))?;
+        let count = self.packets.len();
+        // Without reordering, frame n is the n-th packet: shown when it is decoded, at n frames.
+        for (i, p) in self.packets.iter().enumerate() {
+            let duration = if i + 1 == count { last } else { FRAME as u32 };
+            mux.write_sample(track, WriteSample { data: &p.data, duration, composition_offset: 0, is_sync: p.keyframe }).map_err(|e| err(&e))?;
+        }
+        Ok(mux.finish().map_err(|e| err(&e))?.into_inner())
+    }
+}
+
 /// An MP4 of one grey 32 × 32 frame per `lumas` entry at 10 frames a second, for tests: B-frames
 /// included, so frames leave the decoder in another order than they enter it.
 #[cfg(any(test, feature = "test-support"))]

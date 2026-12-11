@@ -759,6 +759,19 @@ whatever FigCraft's settings say, as above.
     in px, Scale and Size multiply (a factor per axis), Rotation adds degrees and Opacity
     multiplies the opacity (`from` and `to` are numbers for those two). `mode` (`in`, `out`,
     `custom`) says how the clip was set up: in ends at the layer as it is, out starts there.
+- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?}` renders the
+  page's timeline as an H.264 MP4: one frame per frame of the timeline at its frame rate, for its
+  duration (a looping timeline plays once), every track and clip evaluated at that frame's time.
+  Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
+  layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
+  every frame, so a layer that moves stays in the picture. It answers
+  `{format, frames, fps, duration (ms), width, height}` with `path` and `bytes`, or base64 `data`
+  without `path`. Refused with the reason, before anything is drawn: when nothing there is
+  animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
+  and in the browser version, which has no video encoder. In the desktop window the export runs
+  on a background thread, so the window stays responsive and the call answers when the file is
+  done. File ▸ Export animation as MP4… exports
+  the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -1979,6 +1992,16 @@ remove and reorder layers there, unlike the rest of an instance). It is a compon
   detach, and instances placed there stand alone (their own overrides, properties and detach).
 - **Reset**: `instance.resetSlot {id}` (or `component.resetOverride {id, group: "slot"}`, or
   `component.resetInstance`) brings back the main's default content.
+- **Settings** (on the main): `component.editProperty {name, minItems?, maxItems?, preferredOnly?,
+  showEmpty?, fillItems?}`; `component.properties` reports the same keys. In an instance's slot, an
+  edit that adds a layer past `maxItems`, removes one below `minItems`, or (with `preferredOnly`)
+  puts in or swaps in anything but an instance of a preferred component or of a variant of a
+  preferred set (with none picked, anything) is refused and rolled back, with the reason (insert,
+  paste, drag, drawing, reparent and swap alike). A limit of 0 or `null` is none, and the minimum can't exceed the maximum. The
+  main's own slot (its default content) isn't limited, and an instance still showing that content
+  follows it. `showEmpty` outlines the empty slots of instances on the canvas without a selection;
+  `fillItems` gives layers put into a slot with auto layout Fill across its direction (the width in a
+  column, the height in a row; nothing in a grid).
 
 `get_node` shows `"slot": "<property>"` on slot layers.
 
@@ -3227,6 +3250,15 @@ turned off 0°.
   selection), measured when it runs: Alt-drag or duplicate and move a copy, then each
   `edit.duplicate` steps out the next one as far again. Copies placed by an auto layout set no
   step; explicit `dx`/`dy` always win.
+- **Adding a frame beside a frame**: `frame.addBeside {id?, empty?}` → `{id}` puts a copy of a frame
+  placed on the page (`edit.duplicate`) to its right, at the gap to its nearest neighbour in its row
+  (the one on its right, else on its left, else 100), and selects it; the layers to its right that
+  share its row move right by its width plus that gap, all one undo step. Hidden layers neither set
+  the gap nor move; a locked layer in the way, or a layer that stays (it starts left of the
+  frame's right edge) but reaches into the new frame's place, refuses it (Disabled). `empty: true`
+  makes an empty frame there instead, with the frame's size and turn. In the app, a
+  "+" right of a hovered, visible, unlocked frame on the page does it with a click, and with Alt
+  held the empty frame; Dev Mode shows no "+".
 - **Scale tool** (`tool.scale`, K): dragging a selection handle with `pointer` scales everything by
   one factor (sizes and positions whatever the constraints, strokes, effects, corner radii, auto
   layout spacing, min/max sizes, layout grids, guides, tiled images, text), one undo step per drag,

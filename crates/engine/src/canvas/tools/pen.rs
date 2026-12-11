@@ -303,7 +303,18 @@ impl Session {
         self.tool.overlay.rubber = None;
         self.tool.overlay.rubber_handle = None;
         self.tool.gesture = Gesture::None;
-        if pen.as_ref().is_some_and(|p| p.id.is_some()) {
+        if let Some(id) = pen.as_ref().and_then(|p| p.id) {
+            // Settled against the document before the path, so an instance's slot it went into
+            // takes it as its own content (and fills with it, when set to).
+            let ds = self.ds_mut()?;
+            if let Some(base) = ds.interaction.as_ref().map(|it| it.doc.clone()) {
+                crate::normalize(ds.doc_mut(), &base);
+            }
+            // A path drawn into an instance's slot is put in like a drop: its settings may refuse it.
+            if let Some(why) = self.slot_refused(&[id]) {
+                self.cancel_interaction()?;
+                return Err(crate::EngineError::Disabled(ToolId::Pen.label().into(), why));
+            }
             self.commit_interaction()?;
         }
         Ok(())
