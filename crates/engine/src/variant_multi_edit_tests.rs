@@ -279,6 +279,130 @@ fn a_new_colour_replaces_the_counterparts_whatever_it_was() {
 }
 
 #[test]
+fn a_paint_changed_into_another_kind_goes_over_whole() {
+    use figcraft_color::{Color, Gradient, GradientKind, Paint, PaintKind};
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    let gradient = Paint::gradient(Gradient::default_for(GradientKind::Linear, Color::from_hex("#00ff00").unwrap()));
+    s.begin_interaction("Fill").unwrap();
+    s.preview(|d, _| {
+        d.node_mut(bg_s).unwrap().fills = vec![gradient.clone()];
+        Ok(())
+    })
+    .unwrap();
+    s.commit_interaction().unwrap();
+    assert!(matches!(node(&s, bg_l).fills[0].kind, PaintKind::Gradient { .. }), "the solid fill became the gradient");
+    assert_eq!(node(&s, bg_l).fills, node(&s, bg_s).fills);
+
+    ex(&mut s, "node.set", json!({"id": bg_s, "props": {"fill": "#0000ff"}}));
+    assert_eq!(fill(&s, bg_l), "0000FF", "the gradient became the solid fill");
+}
+
+#[test]
+fn a_binding_replaces_or_drops_the_counterparts_under_another_name_of_the_field() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "ink", "type": "color", "value": "#111111"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "paper", "type": "color", "value": "#fafafa"}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_l], "field": "fills/0/color", "variable": "paper"}));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": "ink"}));
+    let bound = node(&s, bg_l).bound;
+    assert_eq!(bound.len(), 1, "one binding for the one paint: {bound:?}");
+    assert_eq!(bound.values().next(), node(&s, bg_s).bound.values().next());
+    assert_eq!(fill(&s, bg_l), "111111");
+
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": null}));
+    assert!(node(&s, bg_l).bound.is_empty(), "{:?}", node(&s, bg_l).bound);
+}
+
+#[test]
+fn a_width_makes_an_auto_width_counterpart_fixed() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    // The source is fixed-width already: only its width changes.
+    ex(&mut s, "node.set", json!({"id": label_s, "props": {"width": 80}}));
+    let auto = text(&s, label_l).auto_resize;
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "node.set", json!({"id": label_s, "props": {"width": 100}}));
+    assert_eq!(node(&s, label_l).width, 100.0, "the width stuck");
+    assert_ne!(text(&s, label_l).auto_resize, auto, "no longer auto width");
+}
+
+#[test]
+fn a_resized_frame_places_the_counterparts_children_by_their_constraints_once() {
+    let mut s = Session::new();
+    // The Cards are 100 and 80 wide, each Dot 10 from its right edge.
+    let [small, large] = set_of(&mut s, |s, v, k| {
+        let w = 100 - 20 * k as i64;
+        let card = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": w, "height": 50, "parent": v, "name": "Card"})));
+        let props = json!({"name": "Dot", "constraints": {"horizontal": "right"}});
+        ex(s, "shape.rectangle", json!({"x": w - 20, "y": 0, "width": 10, "height": 10, "parent": card, "props": props}));
+    });
+    let (card_s, card_l) = (layer(&s, small, "Card"), layer(&s, large, "Card"));
+    let dot_l = layer(&s, card_l, "Dot");
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "node.set", json!({"id": card_s, "props": {"width": 150}}));
+    assert_eq!(node(&s, card_l).width, 150.0);
+    assert!((x(&s, dot_l) - 130.0).abs() < 1e-9, "still 10 from the right edge, at {}", x(&s, dot_l));
+}
+
+#[test]
+fn moving_a_point_leaves_the_counterparts_path_and_box_alone() {
+    let mut s = Session::new();
+    let [small, large] = set_of(&mut s, |s, v, k| {
+        let x = 10.0 + 20.0 * k as f64;
+        ex(s, "vector.create", json!({"points": [[x, 10.0], [x + 40.0, 10.0], [x + 20.0, 50.0]], "closed": true, "parent": v, "name": "Icon"}));
+    });
+    let (icon_s, icon_l) = (layer(&s, small, "Icon"), layer(&s, large, "Icon"));
+    let before = node(&s, icon_l);
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    s.begin_interaction("Move point").unwrap();
+    s.preview(|d, _| {
+        if let figcraft_doc::NodeKind::Vector { network } = &mut d.node_mut(icon_s).unwrap().kind {
+            // The right-most point goes further right: the box grows.
+            let p = network.vertices.iter_mut().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+            p.x += 30.0;
+        }
+        crate::vectoredit::refit(d, icon_s)?;
+        Ok(())
+    })
+    .unwrap();
+    s.commit_interaction().unwrap();
+    assert!(node(&s, icon_s).width > before.width, "the edited vector's box grew");
+    assert_eq!(node(&s, icon_l), before, "the other vector is as it was");
+}
+
+#[test]
+fn corners_go_to_counterparts_as_far_as_they_take_them() {
+    let mut s = Session::new();
+    let [small, large] = set_of(&mut s, |s, v, k| {
+        let at = json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": v, "props": {"name": "Shape"}});
+        ex(s, if k == 0 { "shape.rectangle" } else { "shape.polygon" }, at);
+        ex(s, "vector.create", json!({"points": [[60, 0], [100, 0], [80, 40]], "closed": true, "parent": v, "name": "Icon"}));
+    });
+    let (shape_s, shape_l) = (layer(&s, small, "Shape"), layer(&s, large, "Shape"));
+    let (icon_s, icon_l) = (layer(&s, small, "Icon"), layer(&s, large, "Icon"));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+
+    ex(&mut s, "node.set", json!({"id": shape_s, "props": {"cornerRadius": 6, "cornerStyle": "chamfer"}}));
+    let polygon = node(&s, shape_l).corners;
+    assert_eq!(polygon.radii[0], 6.0, "the polygon takes the radius");
+    assert_eq!(polygon.style, figcraft_doc::Corners::default().style, "but has no corner style");
+
+    ex(&mut s, "node.set", json!({"id": icon_s, "props": {"cornerRadius": 5}}));
+    let figcraft_doc::NodeKind::Vector { network } = &node(&s, icon_l).kind else { panic!("not a vector") };
+    assert!(network.vertices.iter().all(|p| p.radius == 5.0), "the radius rounds the other vector's points");
+    healthy(&s);
+}
+
+#[test]
 fn bindings_go_over_one_by_one() {
     let mut s = Session::new();
     let [small, large, _] = set(&mut s);

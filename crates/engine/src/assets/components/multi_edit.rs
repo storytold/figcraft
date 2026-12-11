@@ -10,9 +10,11 @@ use crate::cmd::{lists, styles};
 /// Fields an edit never carries to another layer: its type, identity and place in the tree; what
 /// ties it to a main component (the main layer it mirrors, its overrides, property bindings, an
 /// instance's main and property values: a swap or a detach is structural); a vector's own path;
-/// and data attached to the layer. The transform goes over as a move ([`Move`]), the size through
-/// `set_size` (a vector's path scales with its box).
+/// and data attached to the layer. The transform goes over as a move ([`Move`]); the size, corners
+/// and variable bindings through the property editor's own operations ([`Plan`]).
 const OWN: &[&str] = &[
+    "bound",
+    "corners",
     "type",
     "id",
     "parent",
@@ -84,9 +86,20 @@ impl Change {
     }
 }
 
-/// A layer's new width and height where the edit changed them (`None`: the counterpart keeps its own).
-#[derive(Clone, Copy, Debug)]
-struct Size(Option<f64>, Option<f64>);
+/// What goes to one counterpart.
+struct Plan {
+    twin: NodeId,
+    /// The changed fields.
+    changes: Vec<Change>,
+    moved: Option<Move>,
+    /// `node.set` properties, each set applied on its own: the new size (a resize, as the W and H
+    /// fields do it) and the corners.
+    props: Vec<Map<String, Value>>,
+    /// Variable bindings set (`Some`) or taken away, by field.
+    binds: Vec<(String, Option<String>)>,
+    /// The edit set the layer's fills: a text counterpart's characters' own fills go.
+    fills: bool,
+}
 
 /// How a layer moved in its parent's space: turned (scaled, flipped) about its centre by `turn`,
 /// its centre moved by `by`.
@@ -112,10 +125,6 @@ impl Move {
         Affine::translate(self.by + c) * self.turn * Affine::translate(-c) * n.transform
     }
 }
-
-/// What goes to one counterpart: the changed fields, the move, the new size, and whether the
-/// edit set the layer's fills (its characters' own fills go).
-type Plan = (NodeId, Vec<Change>, Option<Move>, Size, bool);
 
 /// Carry the property edits made to layers inside variants since `before` to their counterparts:
 /// the layers at the same name path ([`name_path`]) in each other variant of the set, whatever
@@ -148,54 +157,126 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
         let Some(variant) = owning_component(before, *id).filter(|v| v != id) else { continue };
         let Some(set) = variant_set(before, variant) else { continue };
         let changes = changes(old, new);
-        // New characters lay a text out anew: its size and place follow from them, and each
-        // counterpart lays its own text out.
+        // Geometry that follows from something else stays each layer's own: new characters lay a
+        // text out anew, an edited path refits a vector's box, a parent's resize places its
+        // children by their constraints (the counterpart's own resize places its children).
         let typed = old.kind.text().map(|t| &t.characters) != new.kind.text().map(|t| &t.characters);
-        let moved = if text.is_some() || typed { None } else { Move::of(old, new) };
-        let size = if typed {
-            Size(None, None)
-        } else {
-            Size((old.width != new.width).then_some(new.width), (old.height != new.height).then_some(new.height))
-        };
-        if changes.is_empty() && moved.is_none() && size.0.is_none() && size.1.is_none() {
+        let reshaped = reshaped(old, new);
+        let parent_resized =
+            new.parent.and_then(|p| before.node(p).zip(doc.node(p))).is_some_and(|(a, b)| (a.width, a.height) != (b.width, b.height));
+        let derived = text.is_some() || typed || reshaped || parent_resized;
+        let moved = if derived { None } else { Move::of(old, new) };
+        // A resize, as the W and H fields make it; a side its content or its auto layout parent
+        // sizes stays the counterpart's own.
+        let mut size = Map::new();
+        for (key, is_w, a, b) in [("width", true, old.width, new.width), ("height", false, old.height, new.height)] {
+            if !derived && a != b && !follows(new, is_w) {
+                size.insert(key.into(), b.into());
+            }
+        }
+        let mut props = vec![size];
+        props.extend(corner_props(old, new));
+        props.retain(|p| !p.is_empty());
+        let fields: BTreeSet<&String> = old.bound.keys().chain(new.bound.keys()).collect();
+        let mut binds: Vec<(String, Option<String>)> =
+            fields.into_iter().filter(|f| old.bound.get(*f) != new.bound.get(*f)).map(|f| (f.clone(), new.bound.get(f).cloned())).collect();
+        // Unbinding first: a binding moved to another name of the same field stays.
+        binds.sort_by_key(|b| b.1.is_some());
+        if changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() {
             continue;
         }
         let Some(path) = name_path(before, variant, *id) else { continue };
         // A layer-level fill edit reaches every character of a text counterpart too.
-        let fills = changes.iter().any(|c| c.path.first() == Some(&Seg::Key("fills".into()))) && !lists::has_character_fills(new);
+        let fills = changes.iter().any(|c| c.key() == "fills") && !lists::has_character_fills(new);
         for other in before.node(set).map(|n| n.children.as_slice()).unwrap_or_default() {
             if *other == variant || owning_component(before, *other) != Some(*other) {
                 continue;
             }
             if let Some(twin) = find(before, *other, &path).filter(|t| !edited.contains(t)) {
-                plans.push((twin, changes.clone(), moved, size, fills));
+                plans.push(Plan { twin, changes: changes.clone(), moved, props: props.clone(), binds: binds.clone(), fills });
             }
         }
     }
-    let twins: Vec<NodeId> = plans.iter().map(|p| p.0).collect();
+    // Outer layers first: a resize places the children by their constraints, and their own edits
+    // start from there.
+    plans.sort_by_key(|p| before.ancestors(p.twin).len());
+    let twins: Vec<NodeId> = plans.iter().map(|p| p.twin).collect();
     let bound = styles::bound_before(doc, &twins);
-    for (twin, changes, moved, size, fills) in plans {
+    for p in plans {
+        let twin = p.twin;
         let Some(orig) = doc.node_arc(twin).cloned() else { continue };
+        let snapshot = doc.clone();
         // A counterpart inside an instance takes only what an instance overrides: the edit without
         // the move and placing, or nothing.
-        let unplaced: Vec<Change> = changes.iter().filter(|c| !PLACING.contains(&c.key())).cloned().collect();
-        let taken = [(changes, moved), (unplaced, None)].into_iter().any(|(changes, moved)| {
-            let mut n = apply(&orig, &changes, fills);
+        let unplaced: Vec<Change> = p.changes.iter().filter(|c| !PLACING.contains(&c.key())).cloned().collect();
+        let taken = [(p.changes.clone(), p.moved), (unplaced, None)].into_iter().any(|(changes, moved)| {
+            *doc = snapshot.clone();
+            let mut n = apply(&orig, &changes, p.fills);
             if let Some(m) = moved {
                 n.transform = m.on(&orig);
             }
             if let Some(slot) = doc.node_mut(twin) {
                 *slot = n;
             }
-            figcraft_layout::set_size(doc, twin, size.0.unwrap_or(orig.width), size.1.unwrap_or(orig.height));
+            for props in &p.props {
+                if props.keys().any(|k| k.starts_with("corner")) && !orig.kind.has_corner_radius() {
+                    continue;
+                }
+                // What the counterpart can't take (a corner style on a polygon) isn't set.
+                let _ = crate::cmd::props::apply("node.set", doc, twin, props);
+            }
+            for (field, var) in &p.binds {
+                let _ = styles::bind_variable("node.set", doc, &[twin], field, var.as_deref());
+            }
             refused_override(before, doc, twin).is_none()
         });
-        if !taken && let Some(slot) = doc.node_mut(twin) {
-            *slot = Node::clone(&orig);
+        if !taken {
+            *doc = snapshot;
         }
     }
     // A field the edit set drops the counterpart's binding, which would write its old value back.
     styles::detach_edited(doc, &bound);
+}
+
+/// Whether the edit changed a vector's path other than by scaling it with its box (a resize): a
+/// point moved, a radius rounded; its box then follows from the path.
+fn reshaped(old: &Node, new: &Node) -> bool {
+    let (NodeKind::Vector { network: a }, NodeKind::Vector { network: b }) = (&old.kind, &new.kind) else { return false };
+    let scale = |o: f64, n: f64| if o > 1e-9 { n / o } else { 1.0 };
+    let mut resized = a.clone();
+    resized.scale(scale(old.width, new.width), scale(old.height, new.height));
+    resized != *b
+}
+
+/// Whether `n`'s width (`is_w`) or height follows from something else: its content (hugging, an
+/// auto-sized text) or its auto layout parent (filling).
+fn follows(n: &Node, is_w: bool) -> bool {
+    use figcraft_doc::{Sizing, TextAutoResize};
+    let sizing = if is_w { n.child_layout.sizing_h } else { n.child_layout.sizing_v };
+    let text = n.kind.text().is_some_and(|t| match t.auto_resize {
+        TextAutoResize::WidthAndHeight => true,
+        TextAutoResize::Height => !is_w,
+        _ => false,
+    });
+    sizing != Sizing::Fixed || text
+}
+
+/// The `node.set` corner properties of the corners `new` has where they differ from `old`'s, each
+/// on its own, so a counterpart that can't take one (a corner style on a polygon) takes the rest.
+/// A vector's radius rounds its points, as the radius field does it.
+fn corner_props(old: &Node, new: &Node) -> Vec<Map<String, Value>> {
+    let (a, b) = (&old.corners, &new.corners);
+    let r = b.radii;
+    let radius = if r.iter().all(|x| *x == r[0]) { Value::from(r[0]) } else { Value::from(r.to_vec()) };
+    let style = serde_json::to_value(b.style).ok();
+    [
+        ("cornerRadius", a.radii != b.radii, Some(radius)),
+        ("cornerSmoothing", a.smoothing != b.smoothing, Some(b.smoothing.into())),
+        ("cornerStyle", a.style != b.style, style),
+    ]
+    .into_iter()
+    .filter_map(|(k, changed, v)| Some(Map::from_iter([(k.to_string(), v.filter(|_| changed)?)])))
+    .collect()
 }
 
 /// The fields of `new` that differ from `old`, each as deep as both still have the same shape.
@@ -211,7 +292,21 @@ fn changes(old: &Node, new: &Node) -> Vec<Change> {
             (false, true) if k == "runs" => {}
             _ => {
                 let from = out.len();
-                diff(path, a.get(k), b.get(k), &mut out);
+                match (LISTS.contains(&k.as_str()), a.get(k), b.get(k)) {
+                    (true, Some(Value::Array(x)), Some(Value::Array(y))) if x.len() == y.len() => {
+                        for (i, (p, q)) in x.iter().zip(y).enumerate().filter(|(_, (p, q))| p != q) {
+                            let at = vec![Seg::Key(k.clone()), Seg::Index(i)];
+                            // An item changed into another kind (a solid fill into a gradient) is
+                            // one new item: its fields only make sense together.
+                            if p.get("type") != q.get("type") {
+                                out.push(Change::new(at, Some(q.clone())));
+                            } else {
+                                diff(at, Some(p), Some(q), &mut out);
+                            }
+                        }
+                    }
+                    _ => diff(path, a.get(k), b.get(k), &mut out),
+                }
                 if let (true, Some(Value::Array(x)), Some(Value::Array(y))) = (LISTS.contains(&k.as_str()), a.get(k), b.get(k))
                     && x.len() == y.len()
                 {
@@ -269,7 +364,6 @@ fn is_color(m: &Map<String, Value>) -> bool {
 fn takes(kind: &NodeKind, key: &str) -> bool {
     match key {
         "layout" | "clip" | "grids" | "overflow" | "scroll_position" => kind.is_frame_like(),
-        "corners" => kind.has_corner_radius(),
         _ => true,
     }
 }
@@ -325,11 +419,9 @@ fn json(n: &Node) -> Option<Value> {
     let m = v.as_object_mut()?;
     let full = [
         ("stroke", serde_json::to_value(&n.stroke)),
-        ("corners", serde_json::to_value(n.corners)),
         ("constraints", serde_json::to_value(n.constraints)),
         ("child_layout", serde_json::to_value(&n.child_layout)),
         ("styles", serde_json::to_value(&n.styles)),
-        ("bound", serde_json::to_value(&n.bound)),
         ("var_modes", serde_json::to_value(&n.var_modes)),
     ];
     for (k, f) in full {
@@ -339,9 +431,8 @@ fn json(n: &Node) -> Option<Value> {
 }
 
 /// A fill or stroke of `out` the edit changed from `twin`'s drops the variable bound to what changed,
-/// which would write its colour back; a binding the edit made stays.
+/// which would write its colour back.
 fn drop_edited_paint_bindings(twin: &Node, out: &mut Node) {
-    let made: Vec<_> = out.bound.iter().filter(|(k, v)| twin.bound.get(*k) != Some(v)).map(|(k, v)| (k.clone(), v.clone())).collect();
     for (fills, old) in [(true, &twin.fills), (false, &twin.strokes)] {
         for (i, p) in old.iter().enumerate() {
             if (if fills { &out.fills } else { &out.strokes }).get(i) != Some(p) {
@@ -349,7 +440,6 @@ fn drop_edited_paint_bindings(twin: &Node, out: &mut Node) {
             }
         }
     }
-    out.bound.extend(made);
 }
 
 fn get<'a>(v: &'a Value, path: &[Seg]) -> Option<&'a Value> {
