@@ -36,12 +36,27 @@ pub enum Access {
 }
 
 /// The folders automation may read (read and write roots) and write (write roots), resolved.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Roots {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    /// Handles to the write roots, opened once when the roots are made and kept beside their
+    /// paths (same order): confined creation and writes operate through these, so the folder
+    /// they act in is the folder that was authorized, never a same-named replacement opened
+    /// by path later (#3559). Not part of equality: two `Roots` are the same roots when their
+    /// folders are.
+    #[cfg(not(target_arch = "wasm32"))]
+    write_dirs: Vec<Arc<cap_std::fs::Dir>>,
     allowed_servers: Vec<String>,
 }
+
+impl PartialEq for Roots {
+    fn eq(&self, other: &Self) -> bool {
+        self.read == other.read && self.write == other.write && self.allowed_servers == other.allowed_servers
+    }
+}
+
+impl Eq for Roots {}
 
 impl Roots {
     /// Roots from the folders given (relative ones against the working directory). Each must be an
@@ -56,12 +71,36 @@ impl Roots {
                 })
                 .collect::<std::result::Result<Vec<_>, String>>()
         };
-        Ok(Self { read: resolve("--automation-read-root", read)?, write: resolve("--automation-write-root", write)?, allowed_servers: Vec::new() })
+        let write = resolve("--automation-write-root", write)?;
+        // Open each write root's handle now, while its path is being authorized: later
+        // operations reuse these handles instead of opening the pathname again.
+        #[cfg(not(target_arch = "wasm32"))]
+        let write_dirs = write
+            .iter()
+            .map(|p| {
+                cap_std::fs::Dir::open_ambient_dir(p, cap_std::ambient_authority())
+                    .map(Arc::new)
+                    .map_err(|e| format!("--automation-write-root {}: {e}", p.display()))
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        Ok(Self {
+            read: resolve("--automation-read-root", read)?,
+            write,
+            #[cfg(not(target_arch = "wasm32"))]
+            write_dirs,
+            allowed_servers: Vec::new(),
+        })
     }
 
     /// Roots that let nothing be read or written: for agents whose folders couldn't be opened.
     pub fn none() -> Self {
-        Self { read: Vec::new(), write: Vec::new(), allowed_servers: Vec::new() }
+        Self {
+            read: Vec::new(),
+            write: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            write_dirs: Vec::new(),
+            allowed_servers: Vec::new(),
+        }
     }
 
     /// Also allow headless collaboration joins to explicitly approved servers.
@@ -794,11 +833,17 @@ pub fn save_native_file<Held>(
     refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
 }
 
-/// The write root `resolved` lies in (the longest match), when this thread is confined.
+/// Which write root `resolved` lies in (the longest match), as an index into `roots.write`
+/// (and the parallel `roots.write_dirs`).
 #[cfg(not(target_arch = "wasm32"))]
-fn write_root_of(resolved: &Path) -> Option<PathBuf> {
-    let roots = current()?;
-    roots.write.iter().filter(|r| resolved.starts_with(r.as_path())).max_by_key(|r| r.components().count()).cloned()
+fn write_root_index(roots: &Roots, resolved: &Path) -> Option<usize> {
+    roots
+        .write
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| resolved.starts_with(r.as_path()))
+        .max_by_key(|(i, r)| (r.components().count(), *i))
+        .map(|(i, _)| i)
 }
 
 /// Write `bytes` to `resolved` (already authorized, inside `root`) with every step anchored
@@ -809,7 +854,7 @@ fn write_root_of(resolved: &Path) -> Option<PathBuf> {
 /// checks alone could not guarantee (#3559). Mirrors
 /// [`figcraft_format::write_file_atomic`]'s staging discipline.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_anchored(root: &Path, resolved: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -818,15 +863,12 @@ fn write_anchored(root: &Path, resolved: &Path, bytes: &[u8]) -> std::io::Result
     let rel = resolved.strip_prefix(root).map_err(|_| refused("resolved path is outside its write root"))?;
     let file_name = rel.file_name().ok_or_else(|| refused("the destination has no file name"))?;
     let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
-    let root_dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     if !parent_rel.as_os_str().is_empty() {
         root_dir.create_dir_all(parent_rel)?;
     }
-    let parent_dir = if parent_rel.as_os_str().is_empty() {
-        cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?
-    } else {
-        root_dir.open_dir(parent_rel)?
-    };
+    // The parent handle is opened from (or cloned from) the authorized root's handle:
+    // the pathname is never opened again.
+    let parent_dir = if parent_rel.as_os_str().is_empty() { root_dir.try_clone()? } else { root_dir.open_dir(parent_rel)? };
     let mut options = cap_std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     for _ in 0..3 {
@@ -868,14 +910,16 @@ pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     // outside it), then create its resolved parent when missing.
     let resolved = allow(path, Access::Write)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(root) = write_root_of(&resolved) {
-        return write_anchored(&root, &resolved, bytes).map_err(io(path));
+    if let Some(roots) = current()
+        && let Some(index) = write_root_index(&roots, &resolved)
+    {
+        return write_anchored(&roots.write[index], roots.write_dirs[index].as_ref(), &resolved, bytes).map_err(io(path));
     }
     // Unconfined (or in the browser): no root to anchor at, parents by path as before.
-    if let Some(parent) = resolved.parent() {
-        if !parent.as_os_str().is_empty() {
-            create_dir_all(parent)?;
-        }
+    if let Some(parent) = resolved.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_dir_all(parent)?;
     }
     write_atomic(&resolved, bytes).map_err(io(path))
 }
@@ -956,17 +1000,27 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     let resolved = allow(path, Access::Write)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(root) = write_root_of(&resolved) {
-        // Confined: create the folders through a handle anchored at the write
-        // root, so a component swapped for a link while they are being made
-        // cannot redirect creation outside the root (#3559).
+    if let Some(roots) = current()
+        && let Some(index) = write_root_index(&roots, &resolved)
+    {
+        // Confined: create the folders through the handle that was opened for
+        // the authorized root when the roots were made, so a component swapped
+        // for a link while they are being made cannot redirect creation
+        // outside the root (#3559).
+        let root = &roots.write[index];
+        let dir = &roots.write_dirs[index];
         let rel = resolved
-            .strip_prefix(&root)
+            .strip_prefix(root)
             .map_err(|_| EngineError::Other(format!("automation path rejected: {} is outside its write root", shown(path))))?;
         if rel.as_os_str().is_empty() {
+            // The folder asked for is the root itself: the retained handle
+            // says whether it is still there to create nothing in.
+            let meta = dir.metadata(".").map_err(io(path))?;
+            if !meta.is_dir() {
+                return Err(EngineError::Other(format!("{}: not a folder", shown(path))));
+            }
             return Ok(());
         }
-        let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).map_err(io(path))?;
         return dir.create_dir_all(rel).map_err(io(path));
     }
     std::fs::create_dir_all(&resolved).map_err(io(path))

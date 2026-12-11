@@ -208,6 +208,8 @@ fn writing_creates_the_missing_parents_inside_a_root() {
         assert_eq!(std::fs::read(f.p("root/a/b/c.png")).unwrap(), b"png2");
         super::create_dir_all(f.p("root/x/y")).unwrap();
         assert!(f.0.join("root/x/y").is_dir());
+        // The root itself needs no creation, and its retained handle confirms it.
+        super::create_dir_all(f.p("root")).unwrap();
         // A file in the way of a folder stays an error, and nothing is created past it.
         std::fs::write(f.0.join("root/blocker"), b"file").unwrap();
         assert!(super::create_dir_all(f.p("root/blocker/sub")).is_err());
