@@ -161,3 +161,7 @@ sync_github_name = true
 
 [people.johanneswilm]
 real_name = "Johannes Wilm"
+
+[people.KastamonuAyisi]
+sync_github_name = true
+
