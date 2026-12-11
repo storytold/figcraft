@@ -1019,6 +1019,11 @@ fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> 
         if !same_folder(&cur, &at) {
             return Err(refused("a folder on the way changed while it was being created"));
         }
+        // Opening a directory must never accept a regular file as a folder
+        // component (backup-semantics opens can otherwise succeed on files).
+        if !cur.metadata(".")?.is_dir() {
+            return Err(refused("a folder on the way is not a folder"));
+        }
     }
     Ok(cur)
 }
