@@ -807,7 +807,14 @@ pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
             create_dir_all(parent)?;
         }
     }
-    write_atomic(&resolved, bytes).map_err(io(path))
+    // Creating the parent took time another process could use to swap a new
+    // component for a link out of the root: authorize the destination again
+    // and write only if it still resolves to the path that was authorized.
+    let settled = allow(path, Access::Write)?;
+    if settled != resolved {
+        return Err(EngineError::Other(format!("automation path rejected: {asked} changed while its folder was being created", asked = shown(path))));
+    }
+    write_atomic(&settled, bytes).map_err(io(path))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -884,7 +891,58 @@ pub fn stamp(path: impl AsRef<Path>) -> Result<Stamp> {
 /// Create folder `path` and the folders above it that are missing.
 pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    std::fs::create_dir_all(allow(path, Access::Write)?).map_err(io(path))
+    let resolved = allow(path, Access::Write)?;
+    let Some(roots) = current() else {
+        return std::fs::create_dir_all(&resolved).map_err(io(path));
+    };
+    // Confined: walk the resolved folder from its write root one component at
+    // a time, making each missing component and checking it as it is made.
+    // A component that is (or has become) a link is refused instead of
+    // followed, so creating folders can't be turned into creating them
+    // outside the root by swapping a just-checked component for a link
+    // (#3559). Pathname checks can't hold a component in place the way an
+    // open handle can, but the swap now has to beat a check made after every
+    // single `mkdir`, and the write re-authorizes its destination afterwards
+    // (see [`write`]).
+    let Some(root) = roots.write.iter().filter(|r| resolved.starts_with(r.as_path())).max_by_key(|r| r.components().count()) else {
+        // allow() only passes inside a write root, so this is unreachable;
+        // refuse rather than create anything unconfined.
+        return std::fs::create_dir_all(&resolved).map_err(io(path));
+    };
+    let refused = |at: &Path| {
+        EngineError::Other(format!(
+            "automation path rejected: {} is a link (or changed into one) while its folders were being created, so no folder is created through it",
+            shown(at)
+        ))
+    };
+    let mut at = root.clone();
+    for component in resolved.strip_prefix(root).unwrap_or_else(|_| Path::new("")).components() {
+        let Component::Normal(name) = component else {
+            return Err(EngineError::Other(format!("automation path rejected: {} is not a plain folder name", shown(path))));
+        };
+        at.push(name);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_symlink() => return Err(refused(&at)),
+            Ok(m) if m.is_dir() => {}
+            // Something else is there (a file): let mkdir say so.
+            Ok(_) => std::fs::create_dir(&at).map_err(io(path))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&at) {
+                Ok(()) => {}
+                // Created under us: checked again just below.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io(path)(e)),
+            },
+            Err(e) => return Err(io(path)(e)),
+        }
+        let made = std::fs::symlink_metadata(&at).map_err(io(path))?;
+        if made.is_symlink() || !made.is_dir() {
+            return Err(refused(&at));
+        }
+        if std::fs::canonicalize(&at).map_err(io(path))? != at {
+            return Err(refused(&at));
+        }
+    }
+    Ok(())
 }
 
 /// Remove folder `path` and everything in it.
