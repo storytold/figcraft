@@ -198,7 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.findReplace",
             "Find and replace",
-            "{find, replace? (text layers), layerNames? (bool), picked? ([result ids]: replace in these results only), select? (default true)} → {matches, results: [{id, name, page, pageName, field: text|name, text (the match with context), at (char index of the match in text)}]}",
+            "{find, replace? (text layers), layerNames? (bool), scope? (page (default) | all: every page), type? (text | frame | group | section | component | instance | image | shape | vector: only layers of that type), picked? ([result ids]: replace in these results only), select? (default true: the matches on the current page)} → {matches, results: [{id, name, page, pageName, field: text|name, text (the match with context), at (char index of the match in text)}]}",
             true,
             find_replace
         ),

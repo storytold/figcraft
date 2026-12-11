@@ -30,6 +30,29 @@ fn find_ci(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
         .find(|&i| hay.get(i..i + needle.len()).is_some_and(|w| w.iter().zip(needle).all(|(a, b)| a == b || a.to_lowercase().eq(b.to_lowercase()))))
 }
 
+/// The layer types `edit.findReplace {type}` filters by.
+const FIND_TYPES: &[&str] = &["text", "frame", "group", "section", "component", "instance", "image", "shape", "vector"];
+
+/// Whether `n` is a layer of the find type `t`: components include component sets, an image is any
+/// layer with an image fill, shapes are rectangles, ellipses, polygons, stars and lines, and vectors
+/// include boolean groups.
+fn is_find_type(n: &Node, t: &str) -> bool {
+    match t {
+        "text" => matches!(n.kind, NodeKind::Text(_)),
+        "frame" => matches!(n.kind, NodeKind::Frame),
+        "group" => matches!(n.kind, NodeKind::Group),
+        "section" => matches!(n.kind, NodeKind::Section { .. }),
+        "component" => matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }),
+        "instance" => matches!(n.kind, NodeKind::Instance { .. }),
+        "image" => n.fills.iter().any(|f| matches!(f.kind, figcraft_color::PaintKind::Image(_))),
+        "shape" => {
+            matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Line)
+        }
+        "vector" => matches!(n.kind, NodeKind::Vector { .. } | NodeKind::BooleanOp { .. }),
+        _ => false,
+    }
+}
+
 /// The first match in `hay` with a little context on each side, on one line, for a results list,
 /// and the char index where the match starts in it.
 fn match_excerpt(hay: &[char], at: usize, len: usize) -> (String, usize) {
@@ -55,17 +78,31 @@ pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     // Line breaks stored as the editor stores them (CRLF, CR, U+2028 and U+2029 become LF).
     let replace = string(p, "replace").map(|r| crate::cmd::props::normalize_line_endings(&r));
     let names = boolean(p, "layerNames").unwrap_or(false);
-    let page = s.page()?;
+    // `parse` refuses a `type` or `scope` that is not a string, so a malformed filter never widens the search.
+    let kind = parse::<String>(cmd, p, "type")?.filter(|t| !t.is_empty() && t != "all");
+    if let Some(t) = &kind
+        && !FIND_TYPES.contains(&t.as_str())
+    {
+        return Err(bad(cmd, format!("unknown `type` {t:?}: one of {}", FIND_TYPES.join(", "))));
+    }
+    let pages = match parse::<String>(cmd, p, "scope")?.as_deref() {
+        None | Some("page") => vec![s.page()?],
+        Some("all") => s.doc()?.pages.clone(),
+        Some(o) => return Err(bad(cmd, format!("unknown `scope` {o:?}: page or all"))),
+    };
     let doc = s.doc()?;
-    let page_name = doc.node(page).map(|n| n.name.clone()).unwrap_or_default();
     let needle: Vec<char> = find.chars().collect();
     let r_chars: Vec<char> = replace.as_deref().map(|r| r.chars().collect()).unwrap_or_default();
     // Every match first (layer, its text when it is a text layer, whether its name matched), so a
     // bad `picked` id refuses the command before anything changes.
     let mut found = Vec::new();
     let mut results = Vec::new();
-    for i in doc.subtree(page) {
+    for (page, i) in pages.into_iter().flat_map(|page| doc.subtree(page).into_iter().map(move |i| (page, i))) {
+        let page_name = doc.node(page).map(|n| n.name.as_str()).unwrap_or_default();
         let Some(n) = doc.node(i) else { continue };
+        if kind.as_deref().is_some_and(|t| !is_find_type(n, t)) {
+            continue;
+        }
         let text: Option<Vec<char>> = match &n.kind {
             NodeKind::Text(t) => Some(t.characters.chars().collect()),
             _ => None,
