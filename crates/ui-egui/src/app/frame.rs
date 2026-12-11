@@ -232,22 +232,40 @@ impl FigApp {
         }
     }
 
+    /// What the toolbar covers this frame, when it is `shown`: under the canvas that `room` leaves
+    /// beside the left and right panels, `left` and `right` wide when open (the left one on the
+    /// window's right when mirrored). Worked out before the panels draw, so they keep clear of where
+    /// the toolbar is now, a resize included, not of where it was.
+    pub(super) fn toolbar_footprint(
+        &self,
+        ctx: &egui::Context,
+        room: egui::Rect,
+        left: Option<f32>,
+        right: Option<f32>,
+        shown: bool,
+    ) -> Option<egui::Rect> {
+        let (left, right) = (left.unwrap_or(0.0), right.unwrap_or(0.0));
+        let (start, end) = if self.ui.mirrored { (right, left) } else { (left, right) };
+        let canvas = egui::Rect::from_x_y_ranges(room.min.x + start..=room.max.x - end, room.y_range());
+        shown.then(|| crate::toolbar::covered(self, canvas, ctx.content_rect()))
+    }
+
     /// The rows of the panel edge at `x`: all of `rows`, or where the toolbar reaches across it, down
-    /// to what the toolbar covers, so the edge doesn't take the toolbar's presses.
-    pub(super) fn edge_rows(&self, x: f32, rows: egui::Rangef) -> egui::Rangef {
-        match crate::toolbar::covered(self) {
+    /// to what the toolbar covers (`bar`), so the edge doesn't take the toolbar's presses.
+    pub(super) fn edge_rows(bar: Option<egui::Rect>, x: f32, rows: egui::Rangef) -> egui::Rangef {
+        match bar {
             Some(bar) if bar.x_range().expand(8.0).contains(x) => egui::Rangef::new(rows.min, bar.min.y.max(rows.min)),
             _ => rows,
         }
     }
 
-    /// Draws a sidebar's content `add` in `ui`, ended above the toolbar where the toolbar reaches
-    /// across the sidebar, so the controls pinned to its bottom and the ends of its lists stay clear
-    /// of it. (A child `Ui` whether it reaches or not, so its widgets keep their ids as it comes and
-    /// goes.)
-    pub(super) fn above_toolbar<R>(&mut self, ui: &mut egui::Ui, add: impl FnOnce(&mut Self, &mut egui::Ui) -> R) -> R {
+    /// Draws a sidebar's content `add` in `ui`, ended above what the toolbar covers (`bar`) where it
+    /// reaches across the sidebar, so the controls pinned to its bottom and the ends of its lists
+    /// stay clear of it. (A child `Ui` whether it reaches or not, so its widgets keep their ids as it
+    /// comes and goes.)
+    pub(super) fn above_toolbar<R>(&mut self, ui: &mut egui::Ui, bar: Option<egui::Rect>, add: impl FnOnce(&mut Self, &mut egui::Ui) -> R) -> R {
         let r = ui.max_rect();
-        let clear = crate::toolbar::clearance(self, r.x_range(), r.max.y);
+        let clear = crate::toolbar::clearance(bar, r.x_range(), r.max.y);
         let room = r.with_max_y((r.max.y - clear).max(r.min.y));
         ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| add(self, ui)).inner
     }

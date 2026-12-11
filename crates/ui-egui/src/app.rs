@@ -472,7 +472,9 @@ impl FigApp {
         } else {
             fit_panels(ui.available_width(), left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
         };
-        let rows = ui.available_rect_before_wrap().y_range();
+        let room = ui.available_rect_before_wrap();
+        let rows = room.y_range();
+        let bar = self.toolbar_footprint(&ctx, room, left_open.then_some(left_w), right_open.then_some(right_w), !hidden && mobile.is_none());
         let mut edges: Vec<(&str, f32, f32, f32)> = Vec::new();
         // The x of the edge facing the canvas of a panel `w` wide on the window's start (left)
         // side, or its end side, and which way a drag to the right sizes it.
@@ -499,7 +501,7 @@ impl FigApp {
                         LeftTab::Icons => i18n::tr("Icons"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
-                    self.above_toolbar(ui, layers::left_panel)
+                    self.above_toolbar(ui, bar, layers::left_panel)
                 });
         }
         self.ui.right_panel_rect = None;
@@ -524,7 +526,7 @@ impl FigApp {
                     let doc_uid = self.session.ds().ok().map(|d| d.uid);
                     let cur_sel = self.session.selection().to_vec();
                     widgets::update_selection_snapshot(ui.ctx(), doc_uid, cur_sel);
-                    self.above_toolbar(ui, right::right_panel)
+                    self.above_toolbar(ui, bar, right::right_panel)
                 });
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
@@ -540,8 +542,6 @@ impl FigApp {
             }
             canvas::show(self, ui, &mut worker);
             self.worker = Some(worker);
-            // Kept from the last frame until here: the sidebars, drawn first, keep clear of it.
-            self.ui.toolbar_rect = None;
             if !hidden && mobile.is_none() {
                 ui.scope_builder(egui::UiBuilder::new().id_salt("toolbar"), |ui| {
                     // Painted and pressed over the sidebars where the canvas is narrower than it.
@@ -564,7 +564,7 @@ impl FigApp {
         // The panels' edges, over the canvas and the panels (drawn after them: they take the press),
         // stopping above the toolbar where it reaches across one.
         for (name, x, shown, grows) in edges {
-            let rows = self.edge_rows(x, rows);
+            let rows = Self::edge_rows(bar, x, rows);
             if let Some(w) = Self::panel_edge(ui, name, x, rows, shown, grows) {
                 let (l, r) = if name == "left" { (w, self.ui.right_width) } else { (self.ui.left_width, w) };
                 self.set_panel_widths(l, r);

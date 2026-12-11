@@ -1117,7 +1117,7 @@ fn long_list_under_the_toolbar() -> (Ui, Vec<NodeId>, egui::Rect, f32) {
     u.screen = egui::vec2(800.0, 900.0);
     u.frame(vec![]);
     u.frame(vec![]);
-    let bar = crate::toolbar::covered(&u.app).expect("the toolbar shows");
+    let bar = crate::toolbar::covered(&u.app, u.app.canvas.rect, u.ctx.content_rect());
     // The eye's column: 24 in from the panel's edge by the canvas.
     let eye = u.app.canvas.rect.min.x - 24.0;
     assert!(bar.x_range().contains(eye), "the toolbar {bar:?} reaches over the eyes at {eye}");

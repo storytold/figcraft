@@ -225,17 +225,19 @@ pub(crate) fn covered_top(app: &FigApp, canvas: Rect) -> f32 {
     if main && groups_for(app, board).iter().any(|g| g.stand) { stand_rect(pill).min.y } else { pill.min.y }
 }
 
-/// What the toolbar shown last covers, over the canvas and the sidebars it reaches across: its pill
-/// up to [`covered_top`]. `None` while it's hidden. Read before the toolbar draws, it is the last
-/// frame's.
-pub(crate) fn covered(app: &FigApp) -> Option<Rect> {
-    app.ui.toolbar_rect.map(|bar| bar.with_min_y(covered_top(app, app.canvas.rect).min(bar.min.y)))
+/// What the toolbar covers under the canvas at `canvas` in the `window`, over the canvas and the
+/// sidebars it reaches across: its pill up to [`covered_top`]. The pill is as wide as the one shown
+/// last asked for (the main toolbar's before any has drawn), so this works before the toolbar draws,
+/// for the canvas's place this frame.
+pub(crate) fn covered(app: &FigApp, canvas: Rect, window: Rect) -> Rect {
+    let pill = pill_rect(canvas, window, app.ui.toolbar_width.unwrap_or_else(|| bar_width(app)));
+    pill.with_min_y(covered_top(app, canvas).min(pill.min.y))
 }
 
-/// How far above its `bottom` a sidebar spanning `x` ends its content so it comes clear of the
-/// toolbar reaching across it (8 pt above it); 0 where it doesn't reach.
-pub(crate) fn clearance(app: &FigApp, x: egui::Rangef, bottom: f32) -> f32 {
-    covered(app).filter(|c| c.x_range().intersects(x)).map_or(0.0, |c| (bottom - c.min.y + 8.0).max(0.0))
+/// How far above its `bottom` a sidebar spanning `x` ends its content so it comes clear of what the
+/// toolbar `covered` (8 pt above it); 0 where it doesn't reach, or isn't shown.
+pub(crate) fn clearance(covered: Option<Rect>, x: egui::Rangef, bottom: f32) -> f32 {
+    covered.filter(|c| c.x_range().intersects(x)).map_or(0.0, |c| (bottom - c.min.y + 8.0).max(0.0))
 }
 
 /// The main toolbar pill's width for the active file: the Actions palette matches it so the two
@@ -703,7 +705,7 @@ const PILL_H: f32 = 48.0;
 /// toolbar region keyboard navigation moves through.
 fn pill(ui: &Ui, state: &mut UiState, canvas: Rect, width: f32, t: &Tokens) -> Rect {
     let rect = pill_rect(canvas, ui.ctx().content_rect(), width);
-    state.toolbar_rect = Some(rect);
+    state.toolbar_width = Some(width);
     // The pill takes the press and the drag over it: its buttons sense clicks only, and egui gives
     // a drag the canvas under them would sense to the canvas, so the pen placed an anchor there.
     // Not focusable: the keyboard walks the buttons, not the pill.
