@@ -736,3 +736,18 @@ fn a_batch_of_stand_ins_only_keeps_undo_and_redo() {
     assert_eq!(s.undo_depth(), depth);
     assert!(fits(&s, id));
 }
+
+/// The font picker's "in this file" list: every family the text uses, installed or not, once.
+#[test]
+fn families_lists_each_used_family_once() {
+    let mut s = Session::new();
+    let installed = installed();
+    text(&mut s, "FigCraft Missing A");
+    text(&mut s, "figcraft missing a");
+    if let Some(f) = &installed {
+        text(&mut s, f);
+    }
+    let used = super::families(s.doc().unwrap());
+    assert!(used.contains(&"FigCraft Missing A".to_string()) && installed.is_none_or(|f| used.contains(&f)));
+    assert_eq!(used.iter().filter(|f| f.eq_ignore_ascii_case("FigCraft Missing A")).count(), 1);
+}
