@@ -103,9 +103,10 @@ fn copy_as_swiftui_and_compose_copy_the_frames_code_and_wait_for_a_selection() {
     u.app.session.execute("select.none", &json!({})).unwrap();
     for item in ["Copy as SwiftUI", "Copy as Compose"] {
         assert!(copy_as_item(&mut u, f, item).1, "{item} is disabled with nothing selected");
+        click_copy_as(&mut u, f, item);
+        assert_eq!(copied.lock().unwrap().len(), 2, "{item} copies nothing");
+        assert!(u.app.ui.context_menu.is_some(), "a click on disabled {item} leaves the menu open");
     }
-    click_copy_as(&mut u, f, "Copy as SwiftUI");
-    assert_eq!(copied.lock().unwrap().len(), 2, "nothing more is copied");
 }
 
 #[test]
