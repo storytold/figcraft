@@ -1,8 +1,8 @@
 use super::common::{export_setting, layout_grid, outlined, prop_type, variant_pairs};
 use super::{
     AUX, AutoLayout, BoolOp, Bound, ContentAlign, CrossAlign, Exporter, Fields, HConstraint, Kv, LAYERS, LayoutMode, MAX_DEPTH, MainAlign, MaskType,
-    Node, NodeId, NodeKind, STASH, Sizing, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing, guid, int, matrix, o, position,
-    root_fields, s, u, xy,
+    Node, NodeId, NodeKind, STASH, Sizing, StyleKind, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing, guid, int, matrix, o,
+    position, root_fields, s, u, xy,
 };
 
 impl<'d> Exporter<'d> {
@@ -314,7 +314,7 @@ impl<'d> Exporter<'d> {
             ("styleIdForStrokeFill", &n.styles.stroke, true),
             ("styleIdForEffect", &n.styles.effect, true),
             ("styleIdForGrid", &n.styles.grid, n.kind.is_frame_like()),
-            ("styleIdForText", &n.styles.text, text),
+            ("styleIdForText", self.text_style_link(n), text),
         ];
         for (key, id, fits) in links {
             let Some(id) = id else { continue };
@@ -350,6 +350,28 @@ impl<'d> Exporter<'d> {
         if n.plugin_data.keys().any(|k| !own(k)) {
             self.warn("plugin data was left out");
         }
+    }
+
+    /// The text style link to write for `n`. A linked style's typography wins over the layer's
+    /// own copy on open, so a layer that changes it on top of its style (a mobile size of a
+    /// desktop heading, #3491) keeps its values unlinked. Case and decoration set on the layer
+    /// are kept beside the link, and a layer inside an instance carries its changes in override
+    /// rows, which beat it.
+    fn text_style_link<'n>(&mut self, n: &'n Node) -> &'n Option<String> {
+        let restyled = match (&n.kind, n.styles.text.as_deref().and_then(|id| self.doc.style(id))) {
+            (NodeKind::Text(td), Some(def)) if !self.in_instance(n) => match &def.kind {
+                StyleKind::Text { style, .. } => {
+                    td.style.text_style_changes(style).iter().any(|c| !matches!(*c, "case" | "decoration" | "decorationLook"))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !restyled {
+            return &n.styles.text;
+        }
+        self.warn("text style links of layers whose font, size, line height or letter spacing differ from their style were left out (the layers keep their values)");
+        &None
     }
 
     /// The variable modes layer (or page) `n` sets for what is in it.

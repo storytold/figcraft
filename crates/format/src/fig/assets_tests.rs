@@ -500,6 +500,60 @@ fn shared_styles_and_their_links_round_trip() {
     assert_eq!(named(&nodes, "Title")["styleIdForText"]["guid"], named(&nodes, "Heading")["guid"]);
 }
 
+/// Text height as lines times the line height, so a layout follows the text's typography.
+struct Lines;
+
+impl figcraft_layout::Measure for Lines {
+    fn text_height(&self, doc: &Document, id: NodeId, _: f64) -> Option<f64> {
+        let td = doc.node(id)?.kind.text()?;
+        Some(td.characters.lines().count() as f64 * td.style.line_height.resolve(td.style.font_size, 1.2))
+    }
+    fn text_size(&self, doc: &Document, id: NodeId) -> Option<(f64, f64)> {
+        Some((doc.node(id)?.size().0, self.text_height(doc, id, 0.0)?))
+    }
+}
+
+#[test]
+fn a_text_layer_sized_unlike_its_style_keeps_its_size_and_the_layout_it_drives() {
+    // A mobile heading linked to a desktop style (24/32) at 18/20, first in a fixed-height stack.
+    let mut doc = styled();
+    let page = doc.first_page().unwrap();
+    let stack = add(&mut doc, page, NodeKind::Frame, "Stack", (500.0, 0.0), (350.0, 120.0), &|n| {
+        n.layout = Some(AutoLayout { mode: figcraft_doc::LayoutMode::Vertical, ..AutoLayout::default() });
+    });
+    let mut td = TextData::new("Mobile\nheading\nhere");
+    td.style = TextStyle {
+        font_family: "Inter".into(),
+        font_style: "Bold".into(),
+        font_size: 18.0,
+        line_height: LineHeight::Pixels(20.0),
+        ..TextStyle::default()
+    };
+    td.auto_resize = figcraft_doc::TextAutoResize::Height;
+    add(&mut doc, stack, NodeKind::Text(td.into()), "Mobile title", (0.0, 0.0), (330.0, 60.0), &|n| n.styles.text = Some("s-text".into()));
+    add(&mut doc, stack, NodeKind::Rectangle, "Link", (0.0, 0.0), (100.0, 20.0), &|_| {});
+    figcraft_layout::layout_page(&mut doc, page, &Lines);
+    let link_y = |d: &Document| d.nodes().find(|n| n.name == "Link").unwrap().transform.translation().y;
+    let before = link_y(&doc);
+
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    let (mut back, _) = import(&bytes, "x").unwrap();
+    let title = back.nodes().find(|n| n.name == "Mobile title").unwrap().kind.text().unwrap();
+    assert_eq!((title.style.font_size, title.style.line_height), (18.0, LineHeight::Pixels(20.0)));
+    let page = back.first_page().unwrap();
+    figcraft_layout::layout_page(&mut back, page, &Lines);
+    let after = link_y(&back);
+    assert_eq!(after, before, "the link below the heading stays where it was");
+    assert!(after + 20.0 <= 120.0, "and inside its fixed-height parent");
+
+    // The link a reader would resolve to the style's size is left out, and said so.
+    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+    let nodes = written(&doc);
+    assert!(named(&nodes, "Mobile title").get("styleIdForText").is_none());
+    // The desktop layer that shows its style as it is stays linked.
+    assert_eq!(named(&nodes, "Title")["styleIdForText"]["guid"], named(&nodes, "Heading")["guid"]);
+}
+
 #[test]
 fn a_styled_layers_fill_variable_survives_a_round_trip() {
     let mut doc = Document::new("Overlap");
