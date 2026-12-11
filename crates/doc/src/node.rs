@@ -879,6 +879,16 @@ impl Node {
         figcraft_geom::Rect::new(0.0, 0.0, self.width, self.height)
     }
 
+    /// The box the layer takes under `xf`, as its group fits it: tight around a whole ellipse
+    /// (the box of its turned rect would be much wider), the box of its rect for arcs and every
+    /// other kind.
+    pub fn fit_box(&self, xf: Affine) -> figcraft_geom::Rect {
+        match &self.kind {
+            NodeKind::Ellipse { sweep, .. } if figcraft_geom::full_sweep(*sweep) => figcraft_geom::transform_ellipse_bbox(xf, self.local_rect()),
+            _ => figcraft_geom::transform_rect_bbox(xf, self.local_rect()),
+        }
+    }
+
     pub fn is_page(&self) -> bool {
         matches!(self.kind, NodeKind::Page { .. })
     }

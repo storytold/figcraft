@@ -1013,12 +1013,7 @@ impl Document {
         let mut local: Option<Rect> = None;
         for (c, cn) in self.box_children(n) {
             let xf = inv * self.world_transform(c);
-            // A whole ellipse's tight box is the ellipse itself: the box of its turned rect would
-            // be much wider. Arcs and every other kind keep the rect box.
-            let r = match &cn.kind {
-                NodeKind::Ellipse { sweep, .. } if figcraft_geom::full_sweep(*sweep) => figcraft_geom::transform_ellipse_bbox(xf, cn.local_rect()),
-                _ => figcraft_geom::transform_rect_bbox(xf, cn.local_rect()),
-            };
+            let r = cn.fit_box(xf);
             local = Some(local.map_or(r, |l| l.union(r)));
         }
         let Some(local) = local else { return Ok(()) };
