@@ -29,7 +29,7 @@ fn painted(u: &mut Ui, events: Vec<Event>, modifiers: Modifiers) -> Vec<Shape> {
 }
 
 /// Whether a hover-weight outline runs around `id` on screen.
-fn outlined(u: &Ui, shapes: &[Shape], id: NodeId) -> bool {
+pub(crate) fn outlined(u: &Ui, shapes: &[Shape], id: NodeId) -> bool {
     let b = u.app.session.doc().unwrap().world_bounds(id).unwrap();
     let want = Rect::from_two_pos(u.app.to_screen(b.x0, b.y0), u.app.to_screen(b.x1, b.y1));
     shapes.iter().any(|s| match s {

@@ -713,6 +713,9 @@ pub struct UiState {
     /// Shift is held on Select matching (a menu row or the palette's highlighted row): the canvas
     /// outlines the layers it would select. Set by the menus, drawn by the canvas a frame later.
     pub match_preview: bool,
+    /// The variants with the property value under the pointer in a component set's properties:
+    /// the canvas outlines them. Cleared before the Design panel draws, which comes before the canvas.
+    pub variant_preview: Vec<NodeId>,
     /// The context menu has been drawn at least once (its opening frame's press is spared).
     pub context_menu_shown: bool,
     /// This frame's Actions toolbar button rect: presses on it toggle, never dismiss.
@@ -999,6 +1002,7 @@ impl Default for UiState {
             palette_hi: 0,
             palette_armed: false,
             match_preview: false,
+            variant_preview: Vec::new(),
             context_menu_shown: false,
             actions_rect: None,
             variables: None,
