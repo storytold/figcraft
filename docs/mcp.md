@@ -1910,7 +1910,8 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   shows where it goes: the fills it draws (a fill at no opacity, or a gradient whose stops are all
   clear, draws nothing), laid bottom to top over what the canvas draws behind the path layer at 32
   places along the way the text runs from `start` (the other way with `flip`; centred or
-  right-aligned text from half or all of its width before it), each sampled a quarter and half a
+  right-aligned text from half or all of its width before it; only as far as the text reaches when
+  a font lays it out), each sampled a quarter and half a
   font size above the path on the side the glyphs stand, come out at least
   0.15 away from it in OKLab at each of four places within the first two font sizes and at nine in
   ten of them all. A

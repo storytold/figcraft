@@ -403,7 +403,7 @@ impl Session {
         // A path drawn with a stroke only has no fill to give, and text in a fill about the colour
         // of what is behind it can't be seen (a new shape's grey on a light page): the text gets
         // the usual one, readable on what is behind the path.
-        let behind = colours_along(&doc, pn, start, false, TextData::default().style.font_size, 0.0);
+        let behind = colours_along(&doc, pn, start, false, TextData::default().style.font_size, 0.0, 0.0);
         let filled = fills_show_on(pn, &behind);
         if filled {
             n.fills = pn.fills.clone();

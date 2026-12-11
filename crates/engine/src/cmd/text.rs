@@ -357,7 +357,7 @@ fn on_path(s: &mut Session, p: &Value) -> Result<Value> {
         ),
         _ => (0.0, 0.0),
     };
-    let behind = crate::tools::colours_along(doc, pn, start, flip, size, shift);
+    let behind = crate::tools::colours_along(doc, pn, start, flip, size, shift, width);
     let fills = crate::tools::fills_show_on(pn, &behind).then(|| (pn.fills.clone(), pn.styles.fill.clone()));
     let effects = (!pn.effects.is_empty()).then(|| (pn.effects.clone(), pn.styles.effect.clone()));
     let moved = |k: &str| match super::lists::list_binding(k) {

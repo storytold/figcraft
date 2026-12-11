@@ -325,6 +325,30 @@ fn text_on_a_gradient_judges_the_part_of_it_the_glyphs_take() {
 }
 
 #[test]
+fn text_already_written_is_judged_where_it_reaches_on_a_closed_gradient() {
+    // A white-to-black gradient top to bottom on a rectangle over a black layer: short text along
+    // its top edge stands on the gradient's white, though round the rest of the outline the black
+    // end would not show.
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 300, "height": 300, "props": {"fill": "#000000"}})).unwrap();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    s.execute("node.set", &json!({"id": r, "fills": [{"type": "linearGradient", "stops": ["#FFFFFF", "#000000"]}]})).unwrap();
+    let doc = s.doc().unwrap();
+    let rect = doc.node(r).unwrap();
+    let shows = |width: f64| crate::tools::fills_show_on(rect, &crate::tools::colours_along(doc, rect, 0.0, false, 12.0, 0.0, width));
+    assert!(!shows(0.0), "with no text yet the whole outline counts, and the black end doesn't show");
+    assert!(shows(40.0), "text 40 long along the top edge stands on the white");
+    // `text.onPath` measures the text it puts there (where a font lays it out: CI has no fonts).
+    let paints = rect.fills.clone();
+    let t = id(s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 400, "props": {"fill": "#000000"}})).unwrap());
+    let laid_out = figcraft_text::layout_node(s.doc().unwrap().node(t).unwrap()).is_some_and(|(l, _)| !l.glyphs.is_empty());
+    s.execute("text.onPath", &json!({"text": t, "path": r})).unwrap();
+    if laid_out {
+        assert_eq!(s.doc().unwrap().node(t).unwrap().fills, paints, "the gradient, white where the text is, goes to it");
+    }
+}
+
+#[test]
 fn text_on_a_path_judges_what_is_drawn_along_the_path() {
     let mut s = Session::new();
     // A near-black square over a black circle of the same box: along the square's outline the

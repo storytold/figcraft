@@ -103,7 +103,9 @@ const NEAR_POINTS: usize = NEAR_SAMPLES * GLYPH_HEIGHTS.len();
 /// text runs from `start` (0..1 by length; a closed path goes round, an open one ends; `flip` runs
 /// it the other way, as `figcraft_text::onpath` lays it out). `size` and `shift` (how far before
 /// `start` centred or right-aligned text begins) are in the layer's own units, as the text, which
-/// takes the layer's transform, lays out in them. Each place is sampled at [`GLYPH_HEIGHTS`] above
+/// takes the layer's transform, lays out in them, as is `width`, the length of text already
+/// written: its samples stay within it. With no width (0: no text yet, as the tool starts typing)
+/// they take the whole rest of the way, where text may yet go. Each place is sampled at [`GLYPH_HEIGHTS`] above
 /// the path on the side the glyphs stand, so the first [`NEAR_POINTS`] colours are where the first
 /// glyphs go. What is behind is what the canvas draws there,
 /// whatever its shape (an ellipse, a turned layer, one that covers part of the path). Empty when it
@@ -116,6 +118,7 @@ pub(crate) fn colours_along(
     flip: bool,
     size: f64,
     shift: f64,
+    width: f64,
 ) -> Vec<(figcraft_color::Color, figcraft_color::Color)> {
     let (Some(page), Some(geom)) = (doc.page_of(path.id), figcraft_doc::geometry::stroke_geometry(path)) else { return Vec::new() };
     let Some(line) = figcraft_geom::measure::polylines(&geom).and_then(|l| l.into_iter().next()) else { return Vec::new() };
@@ -124,11 +127,13 @@ pub(crate) fn colours_along(
     let origin = start - if shift.is_finite() { shift.max(0.0) } else { 0.0 } / len;
     // As the text lays out: a subpath ending where it starts goes round.
     let closed = line.closed || matches!((line.points.first(), line.points.last()), (Some(a), Some(b)) if (*a - *b).hypot() < 1e-6);
-    let span = if closed { 1.0 } else { (1.0 - origin).clamp(0.0, 1.0) };
+    // How far along the text reaches (by length): its width, else as far as it may go.
+    let reach = if width.is_finite() && width > 0.0 { width / len } else { f64::INFINITY };
+    let span = if closed { 1.0 } else { (1.0 - origin).clamp(0.0, 1.0) }.min(reach);
     let world = doc.world_transform(path.id);
     let size = if size.is_finite() && size > 0.0 { size } else { 12.0 };
     let em = size / len;
-    let near = (1..=NEAR_SAMPLES).map(|k| em * k as f64 / 2.0);
+    let near = (1..=NEAR_SAMPLES).map(|k| (em * k as f64 / 2.0).min(reach));
     let rest = (0..ALONG_SAMPLES).map(|i| span * (i as f64 + 0.5) / ALONG_SAMPLES as f64);
     // Past an open path's ends glyphs are hidden: its ends stand in for them.
     let at = |d: f64| if closed { (origin + d).rem_euclid(1.0) } else { (origin + d).clamp(0.0, 1.0) };
