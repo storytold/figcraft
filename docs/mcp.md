@@ -705,7 +705,8 @@ whatever FigCraft's settings say, as above.
   takes it, the width or height being the whole video's). Returns
   `{format, frames, fps, width, height, warnings}` (the size encoded: an odd side is one pixel
   larger than the render, its edge repeated), with `path` and `bytes`, or the file as base64
-  `data` without `path`. Unlike the MP4, it runs on the window's UI thread.
+  `data` without `path`. As the MP4 does, in the desktop window it runs on a background thread
+  (the dialog's export with its toast counting the frames drawn, then what was left out).
 - **Motion as JSON**: `motion.export {format: "json", page?, node?, path?}` writes the page's
   timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the
   app, File ▸ Export… lists it as Motion timeline as JSON when the page has an animation. It

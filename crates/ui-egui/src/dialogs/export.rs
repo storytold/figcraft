@@ -216,7 +216,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         Some(ExportChoice::Once(_) | ExportChoice::App(_)) => app.toast(tr("Nothing to export")),
         Some(ExportChoice::Fig) => save_fig(app, &doc.name, "fig"),
         Some(ExportChoice::Jam) => save_fig(app, &doc.name, "jam"),
-        Some(ExportChoice::Motion(format)) => crate::menus::export_page_file(app, "motion.export", format, json!({"format": format})),
+        Some(ExportChoice::Motion(format)) => crate::menus::export_motion(app, format),
         None => {}
     }
     if close {

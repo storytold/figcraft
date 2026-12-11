@@ -714,7 +714,7 @@ fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = format.trim();
     if kind.eq_ignore_ascii_case("mp4") || kind.eq_ignore_ascii_case("webm") {
         #[cfg(not(target_arch = "wasm32"))]
-        return if kind.eq_ignore_ascii_case("mp4") { video::export(s, p) } else { video::export_webm(s, p) };
+        return video::export(s, p);
         #[cfg(target_arch = "wasm32")]
         return Err(bad(
             CMD,

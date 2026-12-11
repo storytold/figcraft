@@ -368,20 +368,15 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
             }
             None => (page, children(&doc, page)),
         };
-        let failed = |e: figcraft_engine::EngineError| CliError::Failed(e.to_string());
-        let bytes = if video == "mp4" {
-            figcraft_engine::cmd::animation::video::mp4(&doc, page, &ids, t.scale, &|_, _| {}).map_err(failed)?.bytes
+        use figcraft_engine::cmd::animation::video as encode;
+        let made = if video == "mp4" {
+            encode::mp4(&doc, page, &ids, t.scale, &|_, _| {})
         } else {
-            let mut p = json!({"format": "webm", "page": page, "scale": t.scale});
-            if let (Some(_), [n]) = (t.node.as_deref(), ids.as_slice()) {
-                p["node"] = json!(n);
-            }
-            let (bytes, r) = figcraft_engine::cmd::animation::video::webm(&Session::with_document(doc), &p).map_err(failed)?;
-            let warnings = r["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
-            notes(out, warnings, t.strict, io)?;
-            bytes
+            encode::webm(&doc, page, &ids, ExportSetting::default(), Some(t.scale), &|_, _| {})
         };
-        write(out, &bytes)?;
+        let made = made.map_err(|e| CliError::Failed(e.to_string()))?;
+        notes(out, made.warnings, t.strict, io)?;
+        write(out, &made.bytes)?;
         outln!(io, "{out}");
         return Ok(0);
     }

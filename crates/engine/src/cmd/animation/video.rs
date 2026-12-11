@@ -14,6 +14,7 @@ use figcraft_format::video::{MAX_SIDE, Mp4Encoder, WebmWriter};
 use figcraft_geom::Rect;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const CMD: &str = "motion.export";
@@ -23,7 +24,7 @@ pub const MAX_FRAMES: u32 = 3600;
 /// a second), so a long or huge export is refused up front instead of stalling.
 pub const MAX_PIXELS: u64 = 2_000_000_000;
 
-/// An MP4 of a page's timeline and what it holds.
+/// A video of a page's timeline and what it holds.
 pub struct Video {
     pub bytes: Vec<u8>,
     pub frames: u32,
@@ -33,52 +34,77 @@ pub struct Video {
     /// The encoded picture's size.
     pub width: u32,
     pub height: u32,
+    /// What the video leaves out (a WebM: the page's audio tracks).
+    pub warnings: Vec<String>,
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    Mp4Export::prepare(s, p)?.run()
+    Job::prepare(s, p)?.run(&|_, _| {})
 }
 
-/// A `motion.export {format: "mp4"}` call read on the session's thread, with a snapshot of its
-/// document, so the slow part ([`Mp4Export::run`]) can run on another thread (the window's control
-/// channel does) and answer what the command would have.
-pub struct Mp4Export {
+/// A `motion.export {format: "mp4" | "webm"}` call read on the session's thread, with a snapshot of
+/// its document, so the slow part ([`Job::run`]) can run on another thread (the window runs its own
+/// exports and its control channel's there) and answer what the command would have.
+pub struct Job {
     doc: Arc<Document>,
     page: NodeId,
     ids: Vec<NodeId>,
-    scale: f64,
-    path: Option<String>,
+    webm: bool,
+    setting: ExportSetting,
+    scale: Option<f64>,
+    path: Option<PathBuf>,
 }
 
-impl Mp4Export {
+impl Job {
     /// Refuses what [`Session::execute`] would before running the command.
-    pub fn prepare(s: &Session, p: &Value) -> Result<Mp4Export> {
+    pub fn prepare(s: &Session, p: &Value) -> Result<Job> {
         crate::cmd::refuse_unknown_params(CMD, p)?;
         crate::board::refuse_on_board(s, CMD)?;
         let (page, ids) = exported(s, p)?;
-        Ok(Mp4Export { doc: Arc::clone(&s.ds()?.doc), page, ids, scale: num(p, "scale").unwrap_or(1.0), path: string(p, "path") })
+        let webm = string(p, "format").is_some_and(|f| f.trim().eq_ignore_ascii_case("webm"));
+        // A WebM reads file.export's PNG options, and as there `size` (parsed into them) wins over `scale`.
+        let (setting, sized) =
+            if webm { (export_setting(p, "png")?, p.get("size").is_some_and(|v| !v.is_null())) } else { (ExportSetting::default(), false) };
+        let scale = (!sized).then(|| num(p, "scale").unwrap_or(1.0));
+        Ok(Job { doc: Arc::clone(&s.ds()?.doc), page, ids, webm, setting, scale, path: string(p, "path").map(PathBuf::from) })
+    }
+
+    /// The job, writing its video to `path`.
+    pub fn write_to(self, path: PathBuf) -> Job {
+        Job { path: Some(path), ..self }
     }
 
     /// The video, written to `path` (under the file access roots of the thread it runs on) or
-    /// returned as base64 `data`: the command's result.
-    pub fn run(self) -> Result<Value> {
-        let v = mp4(&self.doc, self.page, &self.ids, self.scale, &|_, _| {})?;
-        let r = json!({"format": "mp4", "frames": v.frames, "fps": v.fps, "duration": v.duration_ms, "width": v.width, "height": v.height});
+    /// returned as base64 `data`: the command's result. `progress` hears (frames drawn, frames in
+    /// all) after each frame.
+    pub fn run(self, progress: &dyn Fn(u32, u32)) -> Result<Value> {
+        let (doc, page, ids) = (&self.doc, self.page, &self.ids);
+        let v = if self.webm {
+            webm(doc, page, ids, self.setting, self.scale, progress)?
+        } else {
+            mp4(doc, page, ids, self.scale.unwrap_or(1.0), progress)?
+        };
+        let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height});
+        if self.webm {
+            r["warnings"] = json!(v.warnings);
+        } else {
+            r["duration"] = json!(v.duration_ms);
+        }
         deliver(self.path, &v.bytes, r)
     }
 
-    /// Whether a command call is `motion.export` with `format: "mp4"`.
+    /// Whether a command call is `motion.export` with `format: "mp4"` or `"webm"`.
     pub fn is_call(cmd: &str, p: &Value) -> bool {
-        cmd == CMD && string(p, "format").is_some_and(|f| f.trim().eq_ignore_ascii_case("mp4"))
+        cmd == CMD && string(p, "format").is_some_and(|f| ["mp4", "webm"].iter().any(|v| f.trim().eq_ignore_ascii_case(v)))
     }
 }
 
 /// `r` with the video written to `path` (and its `path` and `bytes`), else with it as base64 `data`.
-fn deliver(path: Option<String>, bytes: &[u8], mut r: Value) -> Result<Value> {
+fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
     match path {
         Some(path) => {
             crate::file_access::write(&path, bytes)?;
-            r["path"] = json!(path);
+            r["path"] = json!(path.to_string_lossy());
             r["bytes"] = json!(bytes.len());
         }
         None => {
@@ -102,29 +128,21 @@ pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &
     }
     let (width, height) = video.size();
     let bytes = video.finish(u64::from(timeline.duration_ms)).map_err(EngineError::Other)?;
-    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height })
+    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings: Vec::new() })
 }
 
-pub(super) fn export_webm(s: &mut Session, p: &Value) -> Result<Value> {
-    let (bytes, r) = webm(s, p)?;
-    deliver(string(p, "path"), &bytes, r)
-}
-
-/// `motion.export {format: "webm"}`'s file, without writing it (`path` is not read), and what the
-/// command answers about it: `{format, frames, fps, width, height, warnings}` (`warnings`: what the
-/// video leaves out, the page's audio tracks).
-pub fn webm(s: &Session, p: &Value) -> Result<(Vec<u8>, Value)> {
-    let (page, ids) = exported(s, p)?;
-    let doc = s.doc()?;
-    let setting = export_setting(p, "png")?;
-    // As file.export: `size` (parsed into the setting) wins over `scale`.
-    let sized = p.get("size").is_some_and(|v| !v.is_null());
-    let frames = Frames::new(doc, page, &ids, setting, (!sized).then(|| num(p, "scale").unwrap_or(1.0)))?;
-    let fps = frames.timeline.fps;
+/// `ids` (on `page`) drawn with `setting` as a VP9 WebM of the page's timeline at `scale`, else at
+/// the setting's size of the area the frames cover; refused as [`mp4`] is. Its `warnings` name the
+/// page's audio tracks, which it leaves out. `progress` hears (frames drawn, frames in all) after
+/// each frame.
+pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: Option<f64>, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+    let frames = Frames::new(doc, page, ids, setting, scale)?;
+    let timeline = frames.timeline;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
-    let mut out = WebmWriter::new(frames.width, frames.height, fps).map_err(encode_err)?;
+    let mut out = WebmWriter::new(frames.width, frames.height, timeline.fps).map_err(encode_err)?;
     for i in 0..frames.count {
         out.push(&frames.render(i)?).map_err(encode_err)?;
+        progress(i + 1, frames.count);
     }
     // The size encoded: an odd side is a pixel larger than the render.
     let (width, height) = out.size();
@@ -135,8 +153,7 @@ pub fn webm(s: &Session, p: &Value) -> Result<(Vec<u8>, Value)> {
         1 => vec!["the timeline's audio track is not in the video: the WebM export writes pictures only".into()],
         n => vec![format!("the timeline's {n} audio tracks are not in the video: the WebM export writes pictures only")],
     };
-    let r = json!({"format": "webm", "frames": frames.count, "fps": fps, "width": width, "height": height, "warnings": warnings});
-    Ok((bytes, r))
+    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
 }
 
 /// The frames of a video export: `ids` through the page's timeline, one per frame of its rate,
