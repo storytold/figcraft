@@ -361,7 +361,27 @@ impl Session {
             _ if bind.is_some() || !links.is_empty() || props.is_some() => super::params::req_targets(id, self, &params).unwrap_or_default(),
             _ => Vec::new(),
         };
-        let edit = components::VariantEdit { text: None, paths, props, bind, styles: &links, applied, targets: &targets };
+        // Styling a text's chars or paragraphs: a range given, the selected chars of the text being
+        // edited (even all of them), or, while editing, the paragraphs a list, direction or wrap
+        // command acts on.
+        const RANGE_COMMANDS: &[&str] = &["text.style", "style.apply", "style.detach"];
+        const PARAGRAPH_COMMANDS: &[&str] = &[
+            "text.bulletList",
+            "text.numberList",
+            "text.listStyle",
+            "text.listIndent",
+            "text.listOutdent",
+            "text.wrapStyle",
+            "text.direction",
+            "text.directionAuto",
+            "text.directionLtr",
+            "text.directionRtl",
+        ];
+        let has_range = |m: &serde_json::Map<String, Value>| m.contains_key("start") || m.contains_key("end");
+        let ranged = (RANGE_COMMANDS.contains(&id) && params.as_object().is_some_and(has_range))
+            || props.is_some_and(has_range)
+            || crate::textedit::selected_range(self).is_some_and(|(_, a, b)| a < b || PARAGRAPH_COMMANDS.contains(&id));
+        let edit = components::VariantEdit { text: None, paths, props, bind, styles: &links, applied, targets: &targets, ranged };
         let mirror = |s: &mut Session| {
             if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == *uid) {
                 components::mirror_variant_edits(ds.doc_mut(), bdoc, edit);

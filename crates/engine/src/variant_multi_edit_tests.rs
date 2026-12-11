@@ -914,6 +914,59 @@ fn text_styling(s: &Session, id: NodeId) -> (figcraft_doc::TextStyle, f64, Optio
 }
 
 #[test]
+fn a_font_size_on_every_selected_character_stays_in_its_variant() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    let own = text_styling(&s, label_l);
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::textedit::begin(&mut s, label_s, None, false).unwrap();
+    // The typography panel styles the selected chars by their range.
+    ex(&mut s, "text.style", json!({"id": label_s, "start": 0, "end": 1, "fontSize": 40}));
+    crate::canvas::textedit::end(&mut s).unwrap();
+    assert_eq!(text(&s, label_s).style.font_size, 40.0, "the edited text took the size");
+    assert_eq!(text_styling(&s, label_l), own, "the other Label's styling stays its own");
+}
+
+#[test]
+fn typing_after_styling_a_word_takes_the_text_but_not_the_styling() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    let size = text(&s, label_l).style.font_size;
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::textedit::begin(&mut s, label_s, None, false).unwrap();
+    crate::canvas::textedit::select_word(&mut s, 0).unwrap();
+    ex(&mut s, "text.style", json!({"id": label_s, "start": 0, "end": 1, "fontSize": 40}));
+    crate::canvas::textedit::set_caret(&mut s, 1, false).unwrap();
+    crate::canvas::textedit::insert(&mut s, "mall").unwrap();
+    crate::canvas::textedit::end(&mut s).unwrap();
+    let t = text(&s, label_l);
+    assert_eq!(t.characters, "Small", "the other Label took the typing");
+    assert!(t.spans().iter().all(|(_, _, st)| st.font_size == size), "but none of the word's size");
+}
+
+#[test]
+fn typing_reaches_a_counterpart_a_command_reached_while_editing() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    let spacing = text(&s, label_l).paragraph_spacing;
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::textedit::begin(&mut s, label_s, None, false).unwrap();
+    ex(&mut s, "node.set", json!({"ids": [label_s], "props": {"paragraphSpacing": spacing + 8.0}}));
+    crate::canvas::textedit::set_caret(&mut s, 1, false).unwrap();
+    crate::canvas::textedit::insert(&mut s, "mall").unwrap();
+    crate::canvas::textedit::end(&mut s).unwrap();
+    let t = text(&s, label_l);
+    assert_eq!(t.paragraph_spacing, spacing + 8.0, "the other Label took the spacing");
+    assert_eq!(t.characters, "Small", "and the typing");
+    ex(&mut s, "edit.undo", json!({}));
+    let t = text(&s, label_l);
+    assert_eq!((t.characters.as_str(), t.paragraph_spacing), ("L", spacing), "one undo step takes both back");
+}
+
+#[test]
 fn a_text_style_on_a_range_of_every_character_stays_in_its_variant() {
     let mut s = Session::new();
     let [small, large, _] = set(&mut s);
