@@ -9,15 +9,13 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
-use base64::Engine as _;
 use egui::Context;
-use figcraft_doc::{ExportFormat, ExportSize, NodeId};
-use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, design_bytes, export_ids};
+use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, export_ids};
 use figcraft_engine::file_access::Roots;
 use serde_json::{Value, json};
 
 use crate::FigApp;
-use crate::control::{ControlReply, ControlRequest, in_document};
+use crate::control::{ControlReply, ControlRequest, in_document, render_png, render_request};
 
 enum DoneSave {
     Control { id: Value, reply: Sender<ControlReply>, result: Result<CompletedNativeSave, String> },
@@ -167,13 +165,7 @@ pub(crate) fn try_dispatch(app: &mut FigApp, ctx: &Context, r: ControlRequest) -
 }
 
 fn dispatch_render(app: &mut FigApp, ctx: &Context, r: ControlRequest) {
-    let scale = r.params.get("scale").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.01, ExportSize::MAX_SCALE);
-    let path = r.params.get("path").and_then(Value::as_str).map(str::to_owned);
-    // The layers `file.export` picks (the ids given, else the selection, else the page), as the
-    // window's own `ui.render` asked it for them.
-    let ids: Vec<NodeId> =
-        r.params.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
-    let targets = if ids.is_empty() { json!({}) } else { json!({"ids": ids}) };
+    let (scale, path, targets) = render_request(&r.params);
     let snapshot = in_document(app, &r.params, |s| {
         let ids = export_ids(s, &targets).map_err(|e| e.to_string())?;
         Ok((Arc::clone(&s.ds().map_err(|e| e.to_string())?.doc), ids))
@@ -194,16 +186,7 @@ fn dispatch_render(app: &mut FigApp, ctx: &Context, r: ControlRequest) {
     let reply_bg = reply.clone();
     let repaint = ctx.clone();
     let spawned = std::thread::Builder::new().name("figcraft-mcp-render".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
-        let result = figcraft_engine::file_access::confined(roots.as_ref(), || {
-            let bytes = design_bytes(&doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string())?;
-            match path {
-                Some(path) => {
-                    figcraft_engine::file_access::write(&path, &bytes).map_err(|e| e.to_string())?;
-                    Ok(json!({"path": path, "bytes": bytes.len(), "format": "png"}))
-                }
-                None => Ok(json!({"format": "png", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
-            }
-        });
+        let result = figcraft_engine::file_access::confined(roots.as_ref(), || render_png(&doc, &ids, scale, path));
         let _ = reply_bg.send(ControlReply { id: id_bg, result });
         repaint.request_repaint();
     });

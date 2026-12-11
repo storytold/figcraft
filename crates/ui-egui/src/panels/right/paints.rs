@@ -324,7 +324,16 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
                         widgets::text_field_inline(&mut child, Id::unique("range_hex"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
                         && let Some(nc) = figcraft_color::Color::from_hex_or_name(&h)
                     {
-                        app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": [nc.to_css_hex()]}));
+                        // Only the colour changes, as `fill.set {color}` does: the paint keeps its
+                        // opacity, blend, visibility and export setting, and the list its others.
+                        let mut list = fills.clone().unwrap_or_default();
+                        if let Some(first) = list.first_mut() {
+                            first.kind = PaintKind::Solid { color: nc.with_alpha(1.0) };
+                            if nc.a < 1.0 {
+                                (first.opacity, first.color_alpha) = (nc.a, nc.a);
+                            }
+                        }
+                        app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": list}));
                     }
                 } else {
                     ui.painter().text(pos2(text_r.min.x, r.center().y), Align2::LEFT_CENTER, tr("Gradient"), regular(11.0), t.text);

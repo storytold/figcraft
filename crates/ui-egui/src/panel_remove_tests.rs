@@ -318,3 +318,27 @@ fn hide_from_exports_toggles_one_fill_at_a_time() {
     click(&mut u, b);
     assert_eq!(exported(&u), [true, true], "a second click puts it back");
 }
+
+/// A selected text range's Fill row has the same toggle, and typing a new hex afterwards changes
+/// only the paint's colour: the range stays out of exports.
+#[test]
+fn a_text_range_stays_hidden_from_exports_through_a_colour_edit() {
+    let mut s = Session::new();
+    let t = id(s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap());
+    s.execute("text.style", &json!({"id": t, "start": 0, "end": 5, "textFills": ["#FF0000"]})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let paint = |u: &Ui| u.app.session.doc().unwrap().node(t).unwrap().kind.text().unwrap().style_at(0).fills.clone().unwrap()[0].clone();
+    let b = button(&mut u, "Hide from exports");
+    click(&mut u, b);
+    assert!(!paint(&u).show_in_export, "the toggle keeps the range out of exports");
+    let field = u.ctx.read_response(Id::unique("range_hex").with("click")).unwrap().rect.center();
+    click(&mut u, field);
+    u.frame(vec![Event::Text("0000FF".into())]);
+    u.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    let p = paint(&u);
+    assert_eq!(p.solid_color().map(|c| c.to_hex()).as_deref(), Some("0000FF"), "the colour changed");
+    assert!(!p.show_in_export, "the colour edit keeps it out of exports");
+}
