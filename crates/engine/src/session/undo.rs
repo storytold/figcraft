@@ -131,7 +131,31 @@ impl Session {
         Ok(())
     }
 
+    /// Undo the file's last step, on whichever page it was made (and go there).
     pub fn undo(&mut self) -> Result<bool> {
+        self.travel(true, false)
+    }
+
+    /// Redo the file's next step, on whichever page it was made (and go there).
+    pub fn redo(&mut self) -> Result<bool> {
+        self.travel(false, false)
+    }
+
+    /// Undo; with `page_only` the newest step of the page shown, staying on that page (#3421).
+    pub(crate) fn undo_scoped(&mut self, page_only: bool) -> Result<bool> {
+        self.travel(true, page_only)
+    }
+
+    /// Redo; with `page_only` the next step of the page shown, staying on that page (#3421).
+    pub(crate) fn redo_scoped(&mut self, page_only: bool) -> Result<bool> {
+        self.travel(false, page_only)
+    }
+
+    /// Undo (`back`) or redo. With `page_only` the step is the newest one that belongs to the
+    /// page shown ([`Footprint::belongs_to`]), taken back on its own when steps of other pages
+    /// came after it, and the page stays shown; otherwise it is the file's next step and its page
+    /// is shown.
+    fn travel(&mut self, back: bool, page_only: bool) -> Result<bool> {
         // A waiting click's point (vector edit mode) is the step to undo.
         self.settle_click()?;
         textpreview::end(self);
@@ -139,13 +163,14 @@ impl Session {
         // a step of their own, and undo goes back from there.
         self.tape_before_history()?;
         // While the pen draws, undo works on the anchors of its path (#1745).
-        if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_undo()? {
+        if self.ds().is_ok_and(|d| d.preview.is_none()) && if back { self.pen_undo()? } else { self.pen_redo()? } {
             return Ok(true);
         }
         let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
         let ds = self.ds_mut()?;
         if ds.preview.is_some() {
-            return Err(EngineError::Disabled("edit.undo".into(), PREVIEW_READ_ONLY.into()));
+            let id = if back { "edit.undo" } else { "edit.redo" };
+            return Err(EngineError::Disabled(id.into(), PREVIEW_READ_ONLY.into()));
         }
         if let Some(it) = ds.interaction.take()
             && live
@@ -155,28 +180,55 @@ impl Session {
         }
         ds.text_edit = None;
         if live {
-            let changed = self.live_travel(true);
+            let changed = self.live_travel_page(back, page_only);
             if changed && let Some(ve) = &mut self.ds_mut()?.vector_edit {
                 ve.box_angle = 0.0;
             }
             return Ok(changed);
         }
-        let Some(e) = ds.history.undo.pop() else { return Ok(false) };
+        let stack = if back { &ds.history.undo } else { &ds.history.redo };
+        let at = if page_only {
+            match pick_local(stack, ds.page, &ds.doc) {
+                PagePick::Step(i) => i,
+                _ => return Ok(false),
+            }
+        } else {
+            match stack.len().checked_sub(1) {
+                Some(i) => i,
+                None => return Ok(false),
+            }
+        };
         if let Some(ve) = &mut ds.vector_edit {
             ve.box_angle = 0.0;
         }
-        let redo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
-        ds.doc = e.doc;
-        cmd::facilitate::keep(&redo.doc, &mut ds.doc);
-        ds.history.redo.push(redo);
-        ds.selection = e.selection;
-        if ds.doc.pages.contains(&e.page) {
-            ds.page = e.page;
+        let stack = if back { &mut ds.history.undo } else { &mut ds.history.redo };
+        let e = stack.remove(at);
+        let before = ds.doc.clone();
+        if at == stack.len() {
+            ds.doc = e.doc;
+        } else {
+            // Steps of other pages came after it: only what it changed goes back, and the copies
+            // the later steps keep lose it too, so that taking them back keeps it as it is now.
+            let mut doc = (*ds.doc).clone();
+            e.footprint.take_from(&mut doc, &e.doc);
+            ds.doc = Arc::new(doc);
+            for later in &mut stack[at..] {
+                e.footprint.take_from(Arc::make_mut(&mut later.doc), &e.doc);
+            }
         }
+        cmd::facilitate::keep(&before, &mut ds.doc);
+        let other = HistoryEntry { label: e.label, doc: before, selection: ds.selection.clone(), page: ds.page, footprint: e.footprint };
+        if back {
+            ds.history.redo.push(other);
+        } else {
+            ds.history.undo.push(other);
+        }
+        ds.selection = e.selection;
+        ds.page = page_after_travel(&ds.doc, ds.page, e.page, page_only);
         ds.clean_selection();
         ds.revision += 1;
         let (uid, doc) = (ds.uid, ds.doc.clone());
-        if self.clipboard.source_doc == uid {
+        if back && self.clipboard.source_doc == uid {
             self.clipboard.copied_components.retain(|id| {
                 doc.node(*id)
                     .is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::ComponentSet { .. }))
@@ -185,48 +237,22 @@ impl Session {
         Ok(true)
     }
 
-    pub fn redo(&mut self) -> Result<bool> {
-        self.settle_click()?;
-        textpreview::end(self);
-        // As for undo: a strip of tape being dragged out ends first.
-        self.tape_before_history()?;
-        // While the pen draws, redo works on the anchors of its path (#1745).
-        if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_redo()? {
-            return Ok(true);
+    /// Why undo (`redo`: redo) of the page shown has nothing to take back while the file has
+    /// steps: `(page, false)`, none belongs to it and the file's next one is on `page`;
+    /// `(page, true)`, its own step changed what a later step on `page` changed again, which
+    /// goes first.
+    pub fn page_history_refusal(&self, redo: bool) -> Option<(NodeId, bool)> {
+        let ds = self.ds().ok()?;
+        let pick = if self.live_doc(ds.uid) {
+            self.live_pick(!redo)?
+        } else {
+            pick_local(if redo { &ds.history.redo } else { &ds.history.undo }, ds.page, &ds.doc)
+        };
+        match pick {
+            PagePick::Elsewhere(p) => Some((p, false)),
+            PagePick::After(p) => Some((p, true)),
+            PagePick::Step(_) | PagePick::Nothing => None,
         }
-        let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
-        let ds = self.ds_mut()?;
-        if ds.preview.is_some() {
-            return Err(EngineError::Disabled("edit.redo".into(), PREVIEW_READ_ONLY.into()));
-        }
-        if let Some(it) = ds.interaction.take()
-            && live
-        {
-            ds.doc = it.doc;
-        }
-        ds.text_edit = None;
-        if live {
-            let changed = self.live_travel(false);
-            if changed && let Some(ve) = &mut self.ds_mut()?.vector_edit {
-                ve.box_angle = 0.0;
-            }
-            return Ok(changed);
-        }
-        let Some(e) = ds.history.redo.pop() else { return Ok(false) };
-        if let Some(ve) = &mut ds.vector_edit {
-            ve.box_angle = 0.0;
-        }
-        let undo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
-        ds.doc = e.doc;
-        cmd::facilitate::keep(&undo.doc, &mut ds.doc);
-        ds.history.undo.push(undo);
-        ds.selection = e.selection;
-        if ds.doc.pages.contains(&e.page) {
-            ds.page = e.page;
-        }
-        ds.clean_selection();
-        ds.revision += 1;
-        Ok(true)
     }
 
     /// Queue a UI request (dialogs etc.).
@@ -311,6 +337,7 @@ impl Session {
     /// A checkpoint also works between closing the last tab and opening another one.
     fn checkpointed<T>(&mut self, label: Option<&str>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let before = self.group_checkpoint(label.is_some());
+        let stand_ins_mark = crate::fonts::stand_ins_mark(self);
         // A panic in `f` ends the group like a failure, then goes on to the caller's guard (#1085);
         // the stand-in error only drives the rollback and is never returned.
         let (result, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
@@ -327,13 +354,18 @@ impl Session {
             self.restore_group_checkpoint(before, label.is_none());
         } else {
             let mut changed = Vec::new();
+            let stand_ins = crate::fonts::changed_stand_ins(self);
             for saved in &before.docs {
                 let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) else { continue };
                 ds.history.limit = saved.limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
                     if !Arc::ptr_eq(&saved.doc, &ds.doc) && ds.interaction.is_none() {
-                        changed.push((saved.uid, saved.doc.clone(), saved.selection.clone(), saved.page));
+                        let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
+                        // Text refit to a changed stand-in alone is no edit: no step of its own.
+                        if stand_ins.is_empty() || *doc != *ds.doc {
+                            changed.push((saved.uid, doc, saved.selection.clone(), saved.page));
+                        }
                     }
                     ds.history.undo.truncate(saved.undo_len);
                 }
@@ -352,6 +384,9 @@ impl Session {
             self.closed_in_group.clear();
             self.flush_pending_events();
         }
+        // Stand-ins its commands changed go back with its documents when it failed; the outermost
+        // one refits text in them once its step is recorded.
+        crate::fonts::settle_stand_ins(self, stand_ins_mark, result.is_ok());
         if let Some(payload) = panic {
             std::panic::resume_unwind(payload);
         }
@@ -440,4 +475,49 @@ impl Session {
         }
         crate::widgets::restore_timers(self, before.widget_timers);
     }
+}
+
+/// The step undo or redo of one page takes (see [`pick_for_page`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PagePick {
+    /// The step at this index, oldest first.
+    Step(usize),
+    /// No step at all.
+    Nothing,
+    /// None belongs to the page; the file's next one is on this page.
+    Elsewhere(NodeId),
+    /// The page's step changed what a later step, on this page, changed again.
+    After(NodeId),
+}
+
+/// Of `n` steps (oldest first), the newest that belongs to `page` (`owners(i)`: the pages step
+/// `i` belongs to, `None` for every page), when each later step is `independent(i, j)` of it.
+pub(crate) fn pick_for_page(
+    n: usize,
+    page: NodeId,
+    owners: impl Fn(usize) -> Option<Vec<NodeId>>,
+    independent: impl Fn(usize, usize) -> bool,
+) -> PagePick {
+    let first = |i: usize| owners(i).and_then(|o| o.first().copied());
+    let Some(i) = (0..n).rev().find(|&i| owners(i).is_none_or(|o| o.contains(&page))) else {
+        return n.checked_sub(1).and_then(first).map_or(PagePick::Nothing, PagePick::Elsewhere);
+    };
+    match (i + 1..n).rev().find(|&j| !independent(i, j)) {
+        Some(j) => first(j).map_or(PagePick::Nothing, PagePick::After),
+        None => PagePick::Step(i),
+    }
+}
+
+/// [`pick_for_page`] over a document's own undo or redo steps.
+fn pick_local(steps: &[HistoryEntry], page: NodeId, doc: &Document) -> PagePick {
+    pick_for_page(steps.len(), page, |i| steps[i].footprint.owners(doc), |i, j| steps[i].footprint.independent_of(&steps[j].footprint))
+}
+
+/// The page to show after undoing or redoing a step made on `step_page`: the file's history goes
+/// to the step's page, the page's own history stays on `shown`; when that page is gone or became
+/// a divider, the other one, else the first page that opens.
+fn page_after_travel(doc: &Document, shown: NodeId, step_page: NodeId, page_only: bool) -> NodeId {
+    let open = |p: &NodeId| doc.pages.contains(p) && !doc.is_divider(*p);
+    let order = if page_only { [shown, step_page] } else { [step_page, shown] };
+    order.into_iter().find(open).or_else(|| doc.first_open_page()).unwrap_or(shown)
 }

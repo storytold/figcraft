@@ -245,6 +245,39 @@ Command-line agents (Claude Code, Codex, OpenCode) run their own loop and are no
 A provider is ready when it has a base URL and a model id; a subscription is always ready (an
 empty model means the program's default).
 
+**Model limits.** On the first request to a connection (dialect, endpoint, key and model), the
+agent reads the selected model's entry from `GET {base}/models`: its context window
+(`context_window`, `context_length`, `max_input_tokens` or `max_context_length`) and its output
+limit (`max_output_tokens`, `max_completion_tokens`, `top_provider.max_completion_tokens` or
+`max_tokens`). Where the endpoint lists neither, or the lookup fails, the connection's stored
+`contextWindow` / `maxTokens` (128,000 / 8,192 by default) apply; a failed lookup is tried again
+after a minute, and at once when the connection changes. A lookup that takes longer than ten
+seconds counts as failed, and Stop ends the request at once while it waits. The answer may use the reported output
+limit up to 32,768 tokens (or a higher `maxTokens` saved on the connection), never more than half
+the context window nor half of what the instructions and tool definitions leave of it, so a small
+model still has room for the request; an OpenAI-compatible request sends it as `max_tokens` only when the endpoint
+reported one. The conversation is sized at about three characters a token, and each image as
+about 1,600 tokens, which is what providers charge for a scaled-down image whatever its encoded
+size: the window less the
+answer's output limit (and at least 24,000 characters where half the window has them) and less the
+instructions and tool definitions every request carries, up to 800,000 characters. A request
+larger than that is refused before it is sent, and a window with no room left at all refuses
+every request with a message saying so. Older tool output is left out of the conversation to fit,
+the last eight messages stay whole where they can: when the older ones are not enough, the end of
+recent tool output and of the design context attached to recent requests is clipped too (every
+tool call keeps its result, and the person's own words are never shortened there), and a
+conversation that still does not fit is refused before it is sent. The attached context travels
+in a block of its own beside the person's words, so older context is left out before any of them,
+and the newest request is refused as too large only when its words and images alone do not fit:
+its attached context is clipped to the room the model has, or left out with a note when not even
+its start fits. The check runs on a shortened copy, so a refused request leaves the conversation as it
+was. The conversation itself is shortened only once the model's limits are known: a
+reopened one is not trimmed when it is loaded, and while a lookup has failed each request sends a
+shortened copy, so the conversation keeps every step for when the lookup succeeds. For a model that
+reads no images, the images are left out before the conversation is sized, and its requests are
+shortened on a copy only, so images it never gets cost the conversation no text. A failed lookup
+is logged without the endpoint's answer.
+
 ## Tools and permissions
 
 The tool set is `figcraft_mcp::tool_definitions()` — `run_command`, `batch`, `create_node`,

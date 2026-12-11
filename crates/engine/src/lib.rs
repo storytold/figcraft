@@ -128,7 +128,7 @@ mod session;
 mod view_state;
 
 pub use derived::{changed_nodes, normalize};
-pub use doc_state::{DocState, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
+pub use doc_state::{DocState, Footprint, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
@@ -163,6 +163,11 @@ pub struct Session {
     /// Nesting depth of [`Session::grouped`]; tabs closed while it is above zero are kept in
     /// `closed_in_group` so a failed group can bring them back.
     group_depth: usize,
+    /// Nesting depth of [`Session::execute`] (a batch runs its steps inside it).
+    exec_depth: usize,
+    /// A change of the font stand-ins made by the commands running now: settled when the outermost
+    /// command or group ends ([`fonts::settle_stand_ins`]).
+    pub(crate) stand_in_change: Option<fonts::StandInChange>,
     closed_in_group: Vec<DocState>,
     /// The files of the tabs closed in this session, the last closed last, for
     /// `file.reopenClosed` (at most `MAX_CLOSED_TABS`).
@@ -372,6 +377,10 @@ mod component_codegen_tests;
 #[cfg(test)]
 mod component_cycle_tests;
 #[cfg(test)]
+mod component_docs_tests;
+#[cfg(test)]
+mod component_map_tests;
+#[cfg(test)]
 mod components_behaviour_tests;
 #[cfg(test)]
 mod components_scale_tests;
@@ -512,6 +521,8 @@ mod image_edit_tests;
 #[cfg(test)]
 mod image_hit_tests;
 #[cfg(test)]
+mod image_place_queue_tests;
+#[cfg(test)]
 mod image_readable_tests;
 #[cfg(test)]
 mod image_vectorize_tests;
@@ -582,6 +593,8 @@ mod live_layer_link_tests;
 #[cfg(test)]
 mod live_library_tests;
 #[cfg(test)]
+mod live_opening_page_tests;
+#[cfg(test)]
 mod live_peer_cap_tests;
 #[cfg(test)]
 mod live_share_tests;
@@ -611,6 +624,10 @@ mod menu_gaps_tests;
 mod mind_map_handle_tests;
 #[cfg(test)]
 mod motion_svg_tests;
+#[cfg(test)]
+mod motion_video_tests;
+#[cfg(test)]
+mod motion_webm_tests;
 #[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
@@ -647,6 +664,8 @@ mod page_delete_neighbour_tests;
 mod page_opening_tests;
 #[cfg(test)]
 mod page_target_tests;
+#[cfg(test)]
+mod page_undo_tests;
 #[cfg(test)]
 mod paint_index_tests;
 #[cfg(test)]
@@ -800,6 +819,8 @@ mod shortcut_parity_tests;
 #[cfg(test)]
 mod sketch_import_tests;
 #[cfg(test)]
+mod slot_settings_tests;
+#[cfg(test)]
 mod slot_tests;
 #[cfg(test)]
 mod space_drop_tests;
@@ -915,6 +936,8 @@ mod vote_history_tests;
 mod vue_codegen_tests;
 #[cfg(test)]
 mod webm_import_tests;
+#[cfg(test)]
+mod widget_field_settings_tests;
 #[cfg(test)]
 mod widget_hover_tests;
 #[cfg(test)]

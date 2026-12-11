@@ -38,7 +38,7 @@ enum Drag {
 }
 
 /// The Crop-mode image being edited: (node, fills, index, paint, image rect in the unit box).
-type UnitRect = (f64, f64, f64, f64);
+pub(crate) type UnitRect = (f64, f64, f64, f64);
 
 /// The paint list a picker paint at an index belongs to on layer `n`, as the Fill section and the
 /// colour picker list it: the selected regions' own fills while regions of it are selected in
@@ -79,6 +79,17 @@ fn crop_target(app: &FigApp) -> Option<(NodeId, bool, usize, ImagePaint, UnitRec
         return None;
     }
     Some((id, fills, index, img.clone(), ImagePaint::crop_rect(crop)))
+}
+
+/// Crop mode's image (none outside it): its layer, the image's rectangle in the layer's unit box,
+/// and the screen box around the layer and the image, which crop mode's bar keeps clear of.
+pub(crate) fn crop_mode_image(app: &FigApp) -> Option<(NodeId, UnitRect, Rect)> {
+    if app.ui.crop.is_none() || app.ui.picker.is_some() {
+        return None;
+    }
+    let (id, _, _, _, r) = crop_target(app)?;
+    let corners = [crop_corners(app, id, r)?, crop_corners(app, id, (0.0, 0.0, 1.0, 1.0))?];
+    Some((id, r, Rect::from_points(corners.as_flattened())))
 }
 
 fn crop_corners(app: &FigApp, id: NodeId, r: (f64, f64, f64, f64)) -> Option<[Pos2; 4]> {

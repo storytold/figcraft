@@ -138,6 +138,25 @@ fn a_copy_command_invoked_for_a_synthetic_click_still_keeps_the_clipboard() {
     assert_eq!(w.writes(), (1, 0));
 }
 
+/// Asserts Copy as SwiftUI and Copy as Compose put the selected layer's code in that language, as
+/// `inspect.code` (and Developer Mode) give it, on the clipboard, and copy nothing with nothing selected.
+#[test]
+fn copy_as_native_code_copies_what_developer_mode_shows() {
+    let mut w = Win::new();
+    for (id, language) in [("edit.copyAsSwiftUi", "swiftui"), ("edit.copyAsCompose", "compose")] {
+        let want = w.app.session.execute("inspect.code", &json!({"language": language})).unwrap()["code"].as_str().unwrap_or_default().to_string();
+        assert!(!want.is_empty(), "{language} has code");
+        crate::menus::invoke(&mut w.app, id);
+        assert_eq!(w.recorded.lock().unwrap().last_text.as_deref(), Some(want.as_str()), "{id}");
+    }
+    let copied = w.recorded.lock().unwrap().text.clone();
+    assert_ne!(copied[0], copied[1], "each entry copies its own language");
+    let _ = w.app.run("select.none", json!({}));
+    let before = w.writes();
+    crate::menus::invoke(&mut w.app, "edit.copyAsSwiftUi");
+    assert_eq!(w.writes(), before, "nothing selected, nothing copied");
+}
+
 /// Asserts a real `ui.menu.invoke` of Copy link is fenced from the system clipboard, while the
 /// same menu item invoked by the user writes the selected layer's link.
 #[test]

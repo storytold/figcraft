@@ -489,7 +489,9 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
             app.ui.context_menu = None;
         }
         "edit.delete" if app.session.tool.pen.is_some() => {
-            let _ = app.session.pen_finish();
+            if let Err(e) = app.session.pen_finish() {
+                app.toast(e.to_string());
+            }
         }
         "edit.pickColor" if app.ui.picker.is_some() => {
             app.run("edit.pickColor", json!({"apply": false}));
@@ -512,6 +514,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         return true;
     }
     if key == Key::Escape && crate::selection_spacing::cancel(app, ctx) {
+        return true;
+    }
+    // Images waiting to be placed: Escape drops the rest.
+    if key == Key::Escape && crate::place_queue::cancel(app) {
         return true;
     }
     // The colour picker open: Escape closes it here, before the binding deselects — unless one of

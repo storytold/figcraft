@@ -226,7 +226,7 @@ fn component_refs(doc: &Document, n: &Node, out: &mut BTreeSet<NodeId>) {
                         out.insert(*default);
                         out.extend(preferred.iter().copied());
                     }
-                    PropDef::Slot { preferred } => out.extend(preferred.iter().copied()),
+                    PropDef::Slot { preferred, .. } => out.extend(preferred.iter().copied()),
                     _ => {}
                 }
             }
@@ -432,10 +432,17 @@ fn new_library_id(doc: &Document, seed: u64) -> String {
     h.get(..16).map(str::to_string).unwrap_or(h)
 }
 
+/// The guideline documents a library carries: `doc`'s Markdown document layers with text, but
+/// those named to stay out of a library (`.` or `_` first), in page and layer order.
+pub fn guideline_documents(doc: &Document) -> impl Iterator<Item = (&Node, &str)> {
+    let nodes = doc.pages.iter().flat_map(|p| doc.subtree(*p)).filter_map(|id| doc.node(id));
+    nodes.filter(|n| !hidden_name(&n.name)).filter_map(|n| n.markdown.as_deref().filter(|md| !md.trim().is_empty()).map(|md| (n, md.as_str())))
+}
+
 /// Publish `sel` (asset roots, styles and variable collections) of `doc` as the library version
-/// after `prev` (the file's last published version, here or on its server; `None`: the first).
-/// `seed` keeps a first publish's new id unique. Refused when there is nothing to publish or
-/// nothing changed.
+/// after `prev` (the file's last published version, here or on its server; `None`: the first),
+/// with the file's [`guideline_documents`]. `seed` keeps a first publish's new id unique. Refused
+/// when there is nothing to publish or nothing changed.
 pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection, description: Option<String>, seed: u64) -> Result<PublishedLibrary> {
     let cmd = "library.publish";
     if sel.is_empty() {
@@ -443,9 +450,11 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     }
     let (components, styles) = (&sel.components, &sel.styles);
     let units = closure(doc, components);
+    // The guideline documents go along, for agents in files using the library.
+    let guidelines: Vec<NodeId> = guideline_documents(doc).map(|(n, _)| n.id).collect();
     // The snapshot keeps the file's ids, on a page whose id none of them uses.
     let mut snap = Document::new(doc.name.clone());
-    let subtrees: Vec<(NodeId, Vec<NodeId>)> = units.iter().map(|u| (*u, doc.subtree(*u))).collect();
+    let subtrees: Vec<(NodeId, Vec<NodeId>)> = units.iter().chain(&guidelines).map(|u| (*u, doc.subtree(*u))).collect();
     if let Some(max) = subtrees.iter().flat_map(|(_, s)| s.iter()).max() {
         snap.reserve_ids(*max);
     }
@@ -457,6 +466,10 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     }
     snap.current_page = Some(page);
     for (u, sub) in &subtrees {
+        // A document inside a published component came with it.
+        if snap.node(*u).is_some() {
+            continue;
+        }
         let mut nodes: Vec<Node> = sub.iter().filter_map(|i| doc.node(*i).cloned()).collect();
         if let Some(r) = nodes.first_mut() {
             r.transform = doc.world_transform(*u);
@@ -581,8 +594,10 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         collections,
         variables,
     };
+    let texts = |d: &Document| guideline_documents(d).map(|(n, md)| (n.name.clone(), md.to_string())).collect::<Vec<_>>();
     if let Some(p) = prev
         && (LibraryManifest { version: p.manifest.version, time: p.manifest.time, ..manifest.clone() }) == p.manifest
+        && texts(&p.doc) == texts(&snap)
     {
         return Err(disabled(cmd, format!("no changes to publish since version {}", p.manifest.version)));
     }
@@ -1036,7 +1051,7 @@ fn remap_definition_props(props: &mut BTreeMap<String, PropDef>, map: &BTreeMap<
                 }
                 *preferred = preferred.iter().filter_map(|c| map.get(c).copied()).collect();
             }
-            PropDef::Slot { preferred } => *preferred = preferred.iter().filter_map(|c| map.get(c).copied()).collect(),
+            PropDef::Slot { preferred, .. } => *preferred = preferred.iter().filter_map(|c| map.get(c).copied()).collect(),
             _ => {}
         }
     }

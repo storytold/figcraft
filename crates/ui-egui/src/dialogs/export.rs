@@ -27,8 +27,9 @@ fn result_file_name(result: &Value) -> String {
     }
 }
 
-/// The `.fig` result stays an export: native save state is unchanged, and omissions are reported
-/// (also for the page exports: frames to PDF, prototype as HTML).
+/// The `.fig` result stays an export: native save state is unchanged, and omissions are reported,
+/// counted in a toast and listed in the export report (also for the page exports: frames to PDF,
+/// prototype as HTML).
 pub(crate) fn fig_exported(app: &mut FigApp, result: &Value) {
     let file = result_file_name(result);
     let left_out = result["warnings"].as_array().map_or(0, Vec::len);
@@ -36,6 +37,7 @@ pub(crate) fn fig_exported(app: &mut FigApp, result: &Value) {
         0 => trf("Exported {name}", &[("name", &file)]),
         n => trn("Exported {name}; {n} kinds of content were left out", n, &[("name", &file)]),
     });
+    crate::import_report::capture_export(app, &file, result);
 }
 
 /// Save the whole file as `.fig`, or a board as `.jam` (`format`); the toast says how much was left
@@ -70,6 +72,8 @@ enum ExportChoice {
     Fig,
     /// A board as FigJam's `.jam` (experimental).
     Jam,
+    /// The page's Motion timeline in a format (`motion.export {format}`): json, or webm, a video.
+    Motion(&'static str),
 }
 
 /// The app project layouts the Export dialog offers: `layout`, its row and the files it writes.
@@ -91,6 +95,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
     };
     let (doc, page) = (ds.doc.clone(), ds.page);
     let board = figcraft_engine::board::is_board(&doc);
+    let animated = !figcraft_doc::anim::motion::animated_nodes(&doc, page).is_empty();
     let ids = if sel.is_empty() { doc.node(page).map(|p| p.children.clone()).unwrap_or_default() } else { sel.clone() };
     // With nothing selected, every layer on the page that has export settings.
     let with_settings = if sel.is_empty() { exportable_layers(&doc, page) } else { sel };
@@ -171,6 +176,20 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
             }
         }
         divider(ui);
+        if animated {
+            caption(ui, tr("This page's animation"));
+            ui.add_space(4.0);
+            let tip = tr("Every animated layer's keyframes, easing and clips, for developers");
+            if row_tip(ui, tr("Motion timeline as JSON"), Some(tip)) {
+                choice = Some(ExportChoice::Motion("json"));
+            }
+            // The browser version has no video encoder: no row it would refuse.
+            let tip = tr("Every frame of the timeline at its frame rate, as a WebM video");
+            if cfg!(not(target_arch = "wasm32")) && row_tip(ui, tr("Motion timeline as WebM video"), Some(tip)) {
+                choice = Some(ExportChoice::Motion("webm"));
+            }
+            divider(ui);
+        }
         caption(ui, tr("The whole file"));
         ui.add_space(4.0);
         if row(ui, tr(".fig (experimental)")) {
@@ -197,6 +216,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         Some(ExportChoice::Once(_) | ExportChoice::App(_)) => app.toast(tr("Nothing to export")),
         Some(ExportChoice::Fig) => save_fig(app, &doc.name, "fig"),
         Some(ExportChoice::Jam) => save_fig(app, &doc.name, "jam"),
+        Some(ExportChoice::Motion(format)) => crate::menus::export_motion(app, format),
         None => {}
     }
     if close {

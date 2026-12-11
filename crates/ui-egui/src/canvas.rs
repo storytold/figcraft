@@ -41,7 +41,9 @@ pub mod board_connect;
 pub mod board_facilitate;
 pub mod board_fit;
 pub mod comments;
+pub(crate) mod crop_bar;
 pub mod cursors;
+pub mod frame_add;
 pub mod frame_labels;
 pub mod frame_stats;
 pub mod guides;
@@ -50,6 +52,7 @@ pub(crate) mod ink_bar;
 pub mod live_text;
 pub mod measure_overlay;
 pub mod mind_handles;
+pub mod place_queue;
 pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
@@ -117,6 +120,8 @@ pub struct CanvasState {
     zoom_drag: Option<Pos2>,
     /// The stamp wheel, while it is open (Y held on a board).
     pub wheel: Option<stamp_wheel::Wheel>,
+    /// Images picked to place one at a time, while some wait ([`place_queue`]).
+    pub placing: Option<place_queue::Queue>,
     pub last_pointer: Option<Point>,
     /// The real pointer was over the canvas last frame (leaving it clears what it hovered).
     hovering: bool,
@@ -127,6 +132,9 @@ pub struct CanvasState {
     /// something on the canvas with a cursor of its own has it (a ruler guide, a gradient handle).
     pub cursor: Option<crate::cursors::Shown>,
     preedit: Option<PreeditView>,
+    /// An empty widget field being edited, drawn with its placeholder: the document and text it
+    /// was built from, and what it shows.
+    placeholder: Option<(Arc<Document>, NodeId, Arc<Document>)>,
     /// The pen pressure last reported during the current press (pen and stylus touches; the
     /// winit backends and browsers that report it).
     pressure: Option<f32>,
@@ -226,11 +234,13 @@ impl Default for CanvasState {
             cursor: None,
             zoom_tool: None,
             wheel: None,
+            placing: None,
             zoom_drag: None,
             last_pointer: None,
             hovering: false,
             last_hover: None,
             preedit: None,
+            placeholder: None,
             pressure: None,
             pen_force: None,
             wheel_is_mouse: false,
@@ -448,9 +458,30 @@ impl FigApp {
         (Arc::ptr_eq(&p.key.0, &doc) && p.key.1 == pe && p.key.2 == caret).then_some(p)
     }
 
+    /// Rebuild the view of an empty widget field being edited, with its placeholder drawn, when
+    /// the document or the edited text changed.
+    pub fn sync_placeholder(&mut self) {
+        if self.placeholder_view().is_some() {
+            return;
+        }
+        let key = self.session.ds().ok().and_then(|ds| Some((ds.doc.clone(), ds.text_edit.as_ref()?.id)));
+        self.canvas.placeholder = key.and_then(|(doc, id)| Some((doc, id, Arc::new(figcraft_engine::textedit::placeholder_doc(&self.session)?))));
+    }
+
+    /// The view of the empty widget field being edited, when it matches the current state.
+    fn placeholder_view(&self) -> Option<Arc<Document>> {
+        let (doc, id, shown) = self.canvas.placeholder.as_ref()?;
+        let ds = self.session.ds().ok()?;
+        let te = ds.text_edit.as_ref()?;
+        (Arc::ptr_eq(doc, &ds.doc) && *id == te.id && te.preedit.is_none()).then(|| shown.clone())
+    }
+
     pub(crate) fn canvas_document(&self, ds: &figcraft_engine::DocState) -> (Arc<Document>, Option<u64>) {
         if let Some(preedit) = self.preedit_view() {
             (preedit.doc.clone(), None)
+        } else if let Some(doc) = self.placeholder_view() {
+            // An empty widget field being edited still shows its placeholder.
+            (doc, None)
         } else if let Some((doc, generation)) = self.session.highlighter_preview_doc() {
             (doc, Some(generation))
         } else if let Some(doc) = crate::widgets::video_fill::canvas_doc(self, &ds.doc) {
@@ -492,7 +523,8 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         y: p.y,
         sx: f64::from(pos.x),
         sy: f64::from(pos.y),
-        shift: m.shift,
+        // Resizing the layer in crop mode keeps the aspect ratio chosen in its bar.
+        shift: m.shift || (app.canvas.crop_resize && app.ui.crop.is_some() && app.ui.crop_ratio.is_some()),
         alt: m.alt,
         // Crop mode, or a resize of the layer under a Crop image fill open in the colour picker
         // (#3347): resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
@@ -573,13 +605,18 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     } else {
         tr("Drop to import")
     };
-    match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
-        Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
-        None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+    if let Some(rect) = crate::motion::timeline::audio_drop_target(app, &ctx) {
+        crate::drop_overlay(&ctx, rect, tr("Drop to add audio"));
+    } else {
+        match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
+            Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
+            None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+        }
     }
     crate::guides::end_released(app, &ctx);
     crate::live::track_pointer(app, &ctx);
     app.sync_preedit();
+    app.sync_placeholder();
     // Retained rendering snaps the view outward and adds one pixel on each axis.
     let max_texture_side = (ctx.input(|i| i.max_texture_side).min(16_384) as u32).saturating_sub(1).max(1);
     let t = Tokens::get(&ctx);
@@ -676,7 +713,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_facilitate::badges(app, &painter);
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
     crate::stamp_wheel::emotes(app, &painter, &ctx);
+    crate::place_queue::draw(app, &painter);
     crate::board_bar::show(app, &ctx);
+    crop_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
     crate::board_fit::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);
@@ -685,6 +724,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);
     crate::variant_add::show(app, &ctx);
+    crate::frame_add::show(app, &ctx);
     crate::selection_spacing::draw(app, &painter);
     crate::comments::draw(app, &painter);
     crate::live_text::draw(app, &painter);
@@ -696,6 +736,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::live::spotlight_banner(app, &ctx, banners);
     crate::comments::popovers(app, &ctx);
     crate::versions::preview_banner(app, &ctx, banners);
+    crate::place_queue::banner(app, &ctx, banners);
     crate::branch_ui::banner(app, &ctx, banners);
     crate::dev_mode::focus_bar(app, &ctx, banners);
     // The cursor: the tool's, unless something on the canvas with its own has the pointer.

@@ -8,6 +8,12 @@ pub fn export_bytes(doc: &Document, ids: &[NodeId], format: ExportFormat, scale:
     export_bytes_with(doc, ids, &ExportSetting { format, ..Default::default() }, scale)
 }
 
+/// `ids` (or the page) in `format` at `scale` as the canvas draws them, fills hidden from exports
+/// included: for what shows the design rather than exporting it (screenshots, previews).
+pub fn design_bytes(doc: &Document, ids: &[NodeId], format: ExportFormat, scale: f64) -> Result<Vec<u8>> {
+    super::encode_file(doc, ids, &ExportSetting { format, ..Default::default() }, scale).map(|(bytes, _)| bytes)
+}
+
 /// The page area exporting `ids` with `setting` covers: what they paint (a clipping frame's own
 /// area), or their boxes with "include bounding box" and for slices. Hidden layers paint nothing,
 /// so they take no room next to visible ones (a hidden-only export keeps its own area).
@@ -93,6 +99,7 @@ pub fn copy_svg(doc: &Document, ids: &[NodeId]) -> Option<String> {
 /// What Copy as PNG puts on the clipboard: the layers together, at 2x (in the document's colour
 /// profile; the clipboard wants sRGB).
 pub fn copy_png(doc: &Document, ids: &[NodeId]) -> Option<figcraft_render::Pixmap> {
+    let doc = &*doc.for_export();
     let area = export_area(doc, ids, &ExportSetting::default())?;
     figcraft_render::render_area(doc, &crate::cmd::edit::z_sorted(doc, ids), area, 2.0)
 }
@@ -196,6 +203,8 @@ pub fn fig_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
 
 /// The scale that gives `ids` (their export area together) `setting`'s export size.
 pub fn export_scale(doc: &Document, ids: &[NodeId], setting: &ExportSetting) -> f64 {
+    // Measured as [`export_file`] draws it, fills hidden from exports left out.
+    let doc = &*doc.for_export();
     // Size-based exports ask for bounds before encoding. Let encoding report the depth error
     // without entering a recursive bounds walk here; SVG/PDF do not use this raster scale.
     if setting.format.is_vector() && figcraft_render::check_export_depth(doc, ids).is_err() {
@@ -496,7 +505,7 @@ pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result
         return Err(EngineError::Disabled("file.exportFramesPdf".into(), "the page has no visible frames".into()));
     }
     let groups: Vec<Vec<NodeId>> = frames.iter().map(|f| vec![*f]).collect();
-    Ok((pdf_bytes(&doc.in_srgb(), &groups, print, None)?, frames.len()))
+    Ok((pdf_bytes(&doc.for_export().in_srgb(), &groups, print, None)?, frames.len()))
 }
 
 /// Every top-level frame of a page (reading order), one PDF page each.

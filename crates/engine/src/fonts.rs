@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
 use crate::params::{get, req_targets};
-use crate::{Result, Session, spec};
+use crate::{Result, Session, bad, spec};
 
 /// A family the document names that no installed or built-in font provides.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +60,23 @@ pub fn missing(doc: &Document) -> Vec<Missing> {
         .filter(|(family, ..)| !figcraft_text::has_family(family))
         .map(|(family, layers, styles)| Missing { source: source(&family), shown_in: shown_in(&family, &styles), family, layers: layers.len() })
         .collect()
+}
+
+/// The families `doc`'s text is set in, each once in its first spelling, sorted by name: each text
+/// layer's characters as they draw (a layer's own style only where no range overrides it; bound
+/// variables as their current mode wrote them). Text styles no layer uses don't count.
+pub fn families(doc: &Document) -> Vec<String> {
+    let mut named: BTreeMap<String, String> = BTreeMap::new();
+    for n in doc.nodes() {
+        let NodeKind::Text(t) = &n.kind else { continue };
+        for (_, _, style) in t.spans() {
+            let family = style.font_family.trim();
+            if !family.is_empty() {
+                named.entry(family.to_lowercase()).or_insert_with(|| family.to_string());
+            }
+        }
+    }
+    named.into_values().collect()
 }
 
 /// Calls `f` with each font `doc` names, family trimmed and not empty: text layers and their
@@ -285,30 +302,185 @@ fn string_values(vars: &Variables, id: &str) -> Vec<String> {
 /// Auto-sizing text layers measure their boxes again: a box measured while its family was missing
 /// (in a fallback font) follows the real face once that's installed or loaded. Only layers under
 /// `under` (every layer: `None`) that use one of `families` (any family: `None`). Returns the
-/// layers whose size changed.
+/// layers whose size changed. Families match however they are spelt (case, spaces, hyphens), as
+/// they do when text draws ([`figcraft_text::stand_in_key`]).
 pub fn refit(doc: &mut Document, under: Option<&[NodeId]>, families: Option<&[String]>) -> Vec<NodeId> {
-    let want: Option<BTreeSet<String>> = families.map(|f| f.iter().map(|x| x.trim().to_lowercase()).collect());
-    let scope: Option<BTreeSet<NodeId>> = under.map(|ids| ids.iter().flat_map(|i| doc.subtree(*i)).collect());
-    let ids: Vec<NodeId> = doc
-        .nodes()
-        .filter(|n| scope.as_ref().is_none_or(|s| s.contains(&n.id)))
-        .filter(|n| {
-            let NodeKind::Text(t) = &n.kind else { return false };
-            let uses = |w: &BTreeSet<String>| {
-                w.contains(&t.style.font_family.trim().to_lowercase())
-                    || t.spans().iter().any(|(_, _, st)| w.contains(&st.font_family.trim().to_lowercase()))
-            };
-            want.as_ref().is_none_or(uses)
-                && figcraft_text::auto_size(n).is_some_and(|(w, h)| (w - n.width).abs() > 1e-6 || (h - n.height).abs() > 1e-6)
-        })
-        .map(|n| n.id)
-        .collect();
+    let ids = stale(doc, under, families);
     if !ids.is_empty() {
         let before = doc.clone();
         doc.mark_dirty(ids.iter().copied());
         crate::normalize(doc, &before);
     }
     ids
+}
+
+/// The layers [`refit`] would resize, without changing anything.
+fn stale(doc: &Document, under: Option<&[NodeId]>, families: Option<&[String]>) -> Vec<NodeId> {
+    let want: Option<BTreeSet<String>> = families.map(|f| f.iter().map(|x| figcraft_text::stand_in_key(x)).collect());
+    let scope: Option<BTreeSet<NodeId>> = under.map(|ids| ids.iter().flat_map(|i| doc.subtree(*i)).collect());
+    doc.nodes()
+        .filter(|n| scope.as_ref().is_none_or(|s| s.contains(&n.id)))
+        .filter(|n| {
+            let NodeKind::Text(t) = &n.kind else { return false };
+            let uses = |w: &BTreeSet<String>| {
+                w.contains(&figcraft_text::stand_in_key(&t.style.font_family))
+                    || t.spans().iter().any(|(_, _, st)| w.contains(&figcraft_text::stand_in_key(&st.font_family)))
+            };
+            want.as_ref().is_none_or(uses)
+                && figcraft_text::auto_size(n).is_some_and(|(w, h)| (w - n.width).abs() > 1e-6 || (h - n.height).abs() > 1e-6)
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
+/// A change of the font stand-ins that the commands running now made: each family's stand-in
+/// before it, to put back when the command (or the batch or group it is part of) fails, and the
+/// families whose text draws differently, to refit. Only the families changed are put back: the
+/// stand-ins are the process's, and other sessions may change others meanwhile.
+#[derive(Debug, Default)]
+pub(crate) struct StandInChange {
+    /// By [`figcraft_text::stand_in_key`]: the family as named, and its stand-in before.
+    before: BTreeMap<String, (String, Option<figcraft_text::StandIn>)>,
+    /// Every family changed, to refit the undo states once the outermost command has recorded its
+    /// own (a batch's step).
+    families: Vec<String>,
+    /// Families changed whose text the open documents haven't been fitted to yet: done as soon as
+    /// the command that changed them succeeds, so the next step of a batch sees text as it draws.
+    unfitted: Vec<String>,
+}
+
+/// What [`stand_ins_mark`] keeps: by key, a family's stand-in when a command or group began.
+pub(crate) type StandInMark = BTreeMap<String, Option<figcraft_text::StandIn>>;
+
+/// The stand-ins of `families` are about to change: the first change of each since the outermost
+/// command began keeps what to put back.
+fn touch_stand_ins(s: &mut Session, families: &[String]) {
+    let change = s.stand_in_change.get_or_insert_with(StandInChange::default);
+    for family in families {
+        change.before.entry(figcraft_text::stand_in_key(family)).or_insert_with(|| (family.clone(), figcraft_text::user_stand_in(family)));
+        change.families.push(family.clone());
+        change.unfitted.push(family.clone());
+    }
+}
+
+/// What a command or group about to run puts the stand-ins it changes back to when it fails, when
+/// a change is under way already (else [`StandInChange::before`]): the stand-ins now of the
+/// families changed so far. Pass it to [`settle_stand_ins`].
+pub(crate) fn stand_ins_mark(s: &Session) -> Option<StandInMark> {
+    let change = s.stand_in_change.as_ref()?;
+    Some(change.before.iter().map(|(key, (family, _))| (key.clone(), figcraft_text::user_stand_in(family))).collect())
+}
+
+/// End a command or group (`ok`: it succeeded) for the stand-ins, `mark` being
+/// [`stand_ins_mark`] from its start. A stand-in is the session's, not a document's: the commands
+/// change no document themselves (no undo step, nothing for a command check to refuse). A command
+/// or group that failed puts back the stand-ins it changed, as its documents are put back (a batch
+/// puts back the text it refitted with them), so a refused or rolled-back command leaves none
+/// changed. One that succeeded fits the open documents' text to what now draws at once
+/// ([`refit_session`]), so later steps of a batch (an export) see it as it draws; once the
+/// outermost one has succeeded, the undo states it recorded fit too.
+pub(crate) fn settle_stand_ins(s: &mut Session, mark: Option<StandInMark>, ok: bool) {
+    if !ok {
+        let back: Vec<(String, Option<figcraft_text::StandIn>)> = match (&mark, s.stand_in_change.as_ref()) {
+            // A change was under way when it began: each family as it was then, or before the change.
+            (Some(mark), Some(change)) => {
+                change.before.iter().map(|(key, (family, was))| (family.clone(), mark.get(key).cloned().unwrap_or_else(|| was.clone()))).collect()
+            }
+            (None, Some(_)) => s.stand_in_change.take().map(|c| c.before.into_values().collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut restored = Vec::new();
+        for (family, was) in back {
+            if figcraft_text::user_stand_in(&family) != was {
+                figcraft_text::restore_stand_in(&family, was);
+                restored.push(family);
+            }
+        }
+        // The documents rolled back already fit; what the rollback doesn't keep (a gesture's
+        // starting state, other tabs) was fitted to the stand-in put back, so fits again.
+        if !restored.is_empty() {
+            refit_session(s, &restored);
+        }
+    }
+    if ok
+        && let Some(change) = s.stand_in_change.as_mut()
+        && !change.unfitted.is_empty()
+    {
+        let unfitted = std::mem::take(&mut change.unfitted);
+        refit_session(s, &unfitted);
+    }
+    if s.at_outermost()
+        && let Some(change) = s.stand_in_change.take()
+    {
+        // A family a failed inner step put back has nothing stale to fit.
+        refit_session(s, &change.families);
+    }
+}
+
+/// The families whose stand-ins the commands running now changed.
+pub(crate) fn changed_stand_ins(s: &Session) -> Vec<String> {
+    s.stand_in_change.as_ref().map(|c| c.families.clone()).unwrap_or_default()
+}
+
+/// `doc` with its text in `families` fitted to what now draws: a group's state before it, so a
+/// stand-in's refit alone is no edit of the group's, and its step goes back to text as it draws.
+pub(crate) fn fitted(doc: &std::sync::Arc<Document>, families: &[String]) -> std::sync::Arc<Document> {
+    let mut doc = doc.clone();
+    if !families.is_empty() && !stale(&doc, None, Some(families)).is_empty() {
+        refit(std::sync::Arc::make_mut(&mut doc), None, Some(families));
+    }
+    doc
+}
+
+/// After a stand-in for `families` changed: auto-sizing text in them fits what now draws in every
+/// open document, and in the states their undo and redo go back to (a batch's step among them),
+/// so no tab, undo or redo shows a box measured in the old face. Not an undo step: undo doesn't
+/// bring the old stand-in back. A live document only viewed here is left as its session has it.
+fn refit_session(s: &mut Session, families: &[String]) {
+    let read_only: BTreeSet<u64> = s.docs.iter().map(|d| d.uid).filter(|uid| s.live_read_only(*uid).is_some()).collect();
+    let mut changed = Vec::new();
+    let refit_kept = |doc: &mut std::sync::Arc<Document>| {
+        if !stale(doc, None, Some(families)).is_empty() {
+            refit(std::sync::Arc::make_mut(doc), None, Some(families));
+        }
+    };
+    for ds in s.docs.iter_mut().filter(|d| !read_only.contains(&d.uid)) {
+        ds.history.undo.iter_mut().chain(ds.history.redo.iter_mut()).for_each(|e| refit_kept(&mut e.doc));
+        // A gesture under way previews from the state it began in, and cancelling or ending it
+        // goes back to or records that state.
+        if let Some(i) = ds.interaction.as_mut() {
+            refit_kept(&mut i.doc);
+        }
+        // A version or text preview shown in the document's place stays as it is; the document
+        // itself, kept beside it, fits.
+        if let Some(p) = ds.preview.as_mut() {
+            refit_kept(&mut p.doc);
+            continue;
+        }
+        if let Some(doc) = ds.text_preview.as_mut() {
+            refit_kept(doc);
+            continue;
+        }
+        if stale(&ds.doc, None, Some(families)).is_empty() {
+            continue;
+        }
+        let before = ds.doc.clone();
+        refit(ds.doc_mut(), None, Some(families));
+        ds.revision += 1;
+        changed.push((ds.uid, before, ds.selection.clone(), ds.page));
+    }
+    for (uid, before, selection, page) in changed {
+        s.record(uid, None, before, selection, page);
+    }
+}
+
+/// The active document's layers in `family` that fit what now draws once the command that
+/// changed the stand-in has succeeded ([`settle_stand_ins`]).
+fn to_refit(s: &Session, families: &[String]) -> Vec<NodeId> {
+    match s.ds() {
+        Ok(ds) if s.live_read_only(ds.uid).is_none() => stale(ds.document_itself(), None, Some(families)),
+        _ => Vec::new(),
+    }
 }
 
 /// [`refit`] in the open document, if there is one.
@@ -336,7 +508,91 @@ fn missing_fonts(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"families": families}))
 }
 
-/// The font commands: `text.missingFonts`, `text.refit`, `font.replace`, and on the desktop [`download`]'s.
+/// A user stand-in as the stand-in commands report it: `drawsWith` is the first of `use` installed
+/// (null: none is, so the built-in stand-in or the default face draws).
+fn stand_in_json(s: &figcraft_text::StandIn) -> Value {
+    let draws = s.uses.iter().find(|u| figcraft_text::has_family(u));
+    json!({"family": s.family, "use": s.uses, "drawsWith": draws, "from": if s.from_env { "environment" } else { "command" }})
+}
+
+/// `text.standIn`: draw missing `family` with the first installed one of `use`.
+fn set_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "text.standIn";
+    let Some(Value::String(family)) = get(p, "family").cloned() else {
+        return Err(bad(cmd, "`family` must be a family name"));
+    };
+    let uses: Vec<String> = match get(p, "use") {
+        Some(Value::Array(a)) => {
+            a.iter().map(|v| v.as_str().map(str::to_string)).collect::<Option<_>>().ok_or_else(|| bad(cmd, "`use` must be a list of family names"))?
+        }
+        Some(Value::String(one)) => vec![one.clone()],
+        _ => return Err(bad(cmd, "`use` must be a list of family names")),
+    };
+    if !family.trim().is_empty() && figcraft_text::has_family(&family) {
+        return Err(bad(cmd, format!("{:?} is installed: a stand-in only draws a family that isn't", family.trim())));
+    }
+    let names: Vec<&str> = uses.iter().map(|u| u.trim()).filter(|u| !u.is_empty()).collect();
+    if !names.is_empty() && !names.iter().any(|u| figcraft_text::has_family(u)) {
+        return Err(bad(cmd, format!("none of {names:?} is installed")));
+    }
+    touch_stand_ins(s, &[family.trim().to_string()]);
+    let set = figcraft_text::set_stand_in(&family, &uses).map_err(|why| bad(cmd, why))?;
+    let not_installed: Vec<&String> = set.uses.iter().filter(|u| !figcraft_text::has_family(u)).collect();
+    let refitted = to_refit(s, std::slice::from_ref(&set.family));
+    let mut out = stand_in_json(&set);
+    out["notInstalled"] = json!(not_installed);
+    out["refitted"] = json!(refitted);
+    Ok(out)
+}
+
+/// `text.standIns`: the user's stand-ins and why entries of the environment variable were ignored.
+fn stand_ins(_: &mut Session, _: &Value) -> Result<Value> {
+    // Indexed first, so the notes say which entries name no installed family.
+    figcraft_text::scan_system_fonts();
+    let (set, notes) = figcraft_text::user_stand_ins();
+    Ok(json!({"standIns": set.iter().map(stand_in_json).collect::<Vec<_>>(), "notes": notes}))
+}
+
+/// `text.clearStandIn`: `family`'s stand-ins, or with `all` every one.
+fn clear_stand_in(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "text.clearStandIn";
+    let all = match get(p, "all") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`all` must be true or false")),
+    };
+    let family = match get(p, "family") {
+        None => None,
+        Some(Value::String(f)) if f.trim().is_empty() => return Err(bad(cmd, "`family` is empty")),
+        Some(Value::String(f)) => Some(f.clone()),
+        Some(_) => return Err(bad(cmd, "`family` must be a family name")),
+    };
+    if family.is_some() == all {
+        return Err(bad(cmd, if all { "pass `family` or `all`, not both" } else { "pass `family`, or `all: true` to clear every stand-in" }));
+    }
+    let touched: Vec<String> = match &family {
+        Some(f) => vec![f.trim().to_string()],
+        None => figcraft_text::user_stand_ins().0.into_iter().map(|e| e.family).collect(),
+    };
+    touch_stand_ins(s, &touched);
+    let cleared = match (family, all) {
+        (Some(_), true) | (None, false) => Vec::new(),
+        (Some(f), false) => {
+            let cleared = figcraft_text::clear_stand_ins(Some(&f));
+            if cleared.is_empty() {
+                return Err(bad(cmd, format!("no stand-in is set for {:?}", f.trim())));
+            }
+            cleared
+        }
+        (None, true) => figcraft_text::clear_stand_ins(None),
+    };
+    let families: Vec<String> = cleared.into_iter().map(|c| c.family).collect();
+    let refitted = to_refit(s, &families);
+    Ok(json!({"cleared": families, "refitted": refitted}))
+}
+
+/// The font commands: `text.missingFonts`, `text.refit`, `font.replace`, the stand-in commands, and
+/// on the desktop [`download`]'s.
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut list = vec![
@@ -367,6 +623,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "{from: {family, style?} | family, to: {family, style?} | family}  sets every text layer (instance layers included), styled range and text style set in `from` (only its `style` when given; typically a missing family, see text.missingFonts) in the installed family `to`: in `to.style` when given, else in the style of `to` closest to each one's (same name, else same slant and nearest weight), in one undo step; auto-sizing text then fits the new font. Font family variables (those bound to `fontFamily`) holding `from` in a mode hold `to` instead, so the layers and text styles bound to them follow; with `from.style` they keep it, since a family variable sets every style. A mode an extended collection's variable inherits changes in the variable it inherits from (an override of the mode when that one is a read-only library copy). Where a `fontStyle` or `fontWeight` variable sets the style, it stays the variable's: those whose style `to` lacks (or that differs from `to.style`) are listed under `styleFromVariable`. Read-only library copies (layers of library components, library text styles and variables) keep `from` and are reported under `kept`. Refused when `to` isn't installed or lacks `to.style`, or when nothing that can change is set in `from` → {family, layers: [ids], styles: [text style ids], variables: [variable ids], kept?: {layers, styles, variables, why}, styleFromVariable?: {layers, styles, why}}",
             true,
             replace::replace
+        ),
+        spec!(
+            "text.standIn",
+            "Set font stand-in",
+            "{family (a family that isn't installed), use: [installed families, best first]}  text in `family` draws in the first of `use` that is installed, ahead of the built-in stand-ins (SF Pro: Inter) and the default face, for the rest of the session (FIGCRAFT_FONT_STAND_INS sets them at start-up); replaces what was set for it. Only what draws changes: the family stays listed as missing (text.missingFonts names the stand-in under shownIn) and the layers keep its name; auto-sizing text in it fits the new face in every open document and in what their undo and redo go back to. A setting of the session, not an undo step. Refused when `family` is installed, when none of `use` is, or for empty names → {family, use, drawsWith, from, notInstalled: [those of use that aren't installed], refitted: [ids]}",
+            true,
+            set_stand_in
+        ),
+        spec!(
+            "text.standIns",
+            "List font stand-ins",
+            "{}  the stand-ins set for missing families with text.standIn or FIGCRAFT_FONT_STAND_INS → {standIns: [{family, use, drawsWith (the first of use installed, or null: the built-in stand-in or default face draws), from: environment|command}], notes: [why entries of FIGCRAFT_FONT_STAND_INS were ignored]}",
+            false,
+            stand_ins
+        ),
+        spec!(
+            "text.clearStandIn",
+            "Clear font stand-in",
+            "{family? | all? (true: every one)}  drops the stand-ins set for `family` (or all of them, those from FIGCRAFT_FONT_STAND_INS too): its text draws in the built-in stand-in or the default face again, and auto-sizing text in it fits that face in every open document and in what their undo and redo go back to; not an undo step. Refused when nothing is set for `family` → {cleared: [families], refitted: [ids]}",
+            true,
+            clear_stand_in
         ),
     ];
     #[cfg(not(target_arch = "wasm32"))]

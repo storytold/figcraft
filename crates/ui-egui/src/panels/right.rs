@@ -39,7 +39,7 @@ pub use menu::{
     blend_menu, context_popup, context_popup_or_keys, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup,
     menu_row,
 };
-pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_menu, row_rect};
+pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_menu, row_rect, submenu};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
 #[cfg(test)]
 pub(crate) use stroke::open_settings as open_stroke_settings;
@@ -930,7 +930,12 @@ pub fn align_row(app: &mut FigApp, ui: &mut Ui, target: AlignTarget, can_align: 
         };
         picked.response.on_disabled_hover_text(why);
         if let Some(i) = picked.inner {
-            app.run(cmds[i], params());
+            // Shift aligns each layer to its own parent frame.
+            let mut p = params();
+            if !points && ui.input(|i| i.modifiers.shift) {
+                p["perParent"] = json!(true);
+            }
+            app.run(cmds[i], p);
         }
         if count > 2 {
             let more = icons::button(ui, Icon::DistributeH, 24.0, false, tr("Distribute and tidy"));

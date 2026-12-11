@@ -493,18 +493,107 @@ fn keep_a_cropped_images_proportions(doc: &mut Document, pasted: NodeId, parent:
 }
 
 pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
-    // While editing a vector, the copied layers join its network (#1875); `parent` asks for layers.
-    if id(p, "parent").is_none() && s.ds()?.vector_edit.is_some() {
+    // While editing a vector, the copied layers join its network (#1875); `parent` or `targets` asks for layers.
+    if id(p, "parent").is_none() && get(p, "targets").is_none() && s.ds()?.vector_edit.is_some() {
         return vector_clipboard::paste_into_vector(s, p);
     }
+    let frames = paste_targets(s, p)?;
+    let ids = if frames.is_empty() { paste_once(s, p)? } else { paste_each(s, p, &frames)? };
+    s.set_selection(ids.clone());
+    Ok(json!({"ids": ids}))
+}
+
+/// The frames a paste puts copies in, each as a paste into that one frame: `targets`, or with no
+/// `parent`, `x` or `y` a selection of two or more frames a paste goes into. Empty for one paste.
+fn paste_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    const CMD: &str = "edit.paste";
+    let doc = s.doc()?;
+    let copy_local = s.ds()?.uid == s.clipboard.source_doc;
+    let placed = id(p, "parent").is_some() || num(p, "x").is_some() || num(p, "y").is_some();
+    let Some(list) = get(p, "targets") else {
+        let sel = s.selection();
+        let many = !placed
+            && sel.len() > 1
+            && variants_target(s, doc, p, &sel, copy_local).is_none()
+            && sel.iter().all(|i| pastes_into(s, doc, *i, copy_local));
+        return Ok(if many { sel } else { Vec::new() });
+    };
+    if placed {
+        return Err(bad(CMD, "`targets` takes no `parent`, `x` or `y`: each copy goes where a paste into its frame puts it"));
+    }
+    let list = list.as_array().filter(|a| !a.is_empty()).ok_or_else(|| bad(CMD, "`targets` is a non-empty list of frame ids"))?;
+    list.iter()
+        .map(|v| {
+            let i = crate::params::id_of(v).ok_or_else(|| bad(CMD, format!("`targets` holds {v}, not a layer id")))?;
+            if !doc.contains(i) {
+                return Err(EngineError::NoNode(i));
+            }
+            if !pastes_into(s, doc, i, copy_local) {
+                return Err(bad(CMD, format!("{i} is not a frame a paste can go into")));
+            }
+            Ok(i)
+        })
+        .collect()
+}
+
+/// Paste into each of `frames` in turn, as one undo step. One copied layer goes into every frame;
+/// several are spread over the frames in the copied order, repeating when there are more frames,
+/// and those left over when there are fewer all go into the last frame.
+fn paste_each(s: &mut Session, p: &Value, frames: &[NodeId]) -> Result<Vec<NodeId>> {
+    let all = s.clipboard.clone();
+    let (n, m) = (all.nodes.len(), frames.len());
+    if n == 0 {
+        return Err(EngineError::Disabled("edit.paste".into(), "the clipboard is empty".into()));
+    }
+    let mut p = p.clone();
+    p.as_object_mut().map(|o| o.remove("targets"));
+    let mut ids = Vec::new();
+    // A failed paste leaves no partial edit: the command's error restores the document and clipboard.
+    for (j, f) in frames.iter().enumerate() {
+        let part = match (n <= m, j + 1 < m) {
+            (true, _) => j % n..j % n + 1,
+            (false, true) => j..j + 1,
+            (false, false) => j..n,
+        };
+        let nodes = all.nodes[part].to_vec();
+        // Placed by the bounds of its own layers, as if they alone were copied.
+        let bounds = nodes
+            .iter()
+            .filter_map(|(_, sub)| sub.first())
+            .map(|r| figcraft_geom::transform_rect_bbox(r.transform, r.local_rect()))
+            .reduce(|a, b| a.union(b))
+            .or(all.bounds);
+        s.clipboard.nodes = nodes;
+        s.clipboard.bounds = bounds;
+        p["parent"] = json!(f);
+        ids.extend(paste_once(s, &p)?);
+    }
+    s.clipboard = all;
+    Ok(ids)
+}
+
+/// Whether a paste with frame `i` selected goes into it: not an instance (its children are fixed), a
+/// board atom or a layer inside a copied main.
+fn pastes_into(s: &Session, doc: &Document, i: NodeId, copy_local: bool) -> bool {
+    doc.node(i).is_some_and(|n| n.kind.is_frame_like() && !matches!(n.kind, NodeKind::Instance { .. }) && !n.is_board_atom())
+        && (!copy_local || !s.clipboard.copied_components.iter().any(|root| doc.is_ancestor(*root, i)))
+}
+
+/// The set copied variants paste into as new variants: a plain paste with the selection inside it.
+fn variants_target(s: &Session, doc: &Document, p: &Value, sel: &[NodeId], copy_local: bool) -> Option<NodeId> {
+    copied_variants_set(doc, &s.clipboard.nodes)
+        .filter(|set| copy_local && id(p, "parent").is_none() && !sel.is_empty() && sel.iter().all(|i| doc.is_ancestor(*set, *i)))
+}
+
+/// One paste: into `parent`, else the selected frame, else next to the one selected layer or on the page.
+fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
     let page = s.page()?;
     // Figma pastes into the selected frame (if one is selected), at the same position when it fits,
     // else in the frame's centre; otherwise in place on the page (or the viewport centre).
     let sel = s.selection();
     let doc = s.doc()?;
     let copy_local = s.ds()?.uid == s.clipboard.source_doc;
-    let variants_set = copied_variants_set(doc, &s.clipboard.nodes)
-        .filter(|set| copy_local && id(p, "parent").is_none() && !sel.is_empty() && sel.iter().all(|i| doc.is_ancestor(*set, *i)));
+    let variants_set = variants_target(s, doc, p, &sel, copy_local);
     // Where the copied variants are now, not where they were copied: the set may have moved since.
     let below_the_variants = variants_set.and_then(|set| {
         let copied: Vec<NodeId> = s.clipboard.nodes.iter().map(|(root, _)| *root).collect();
@@ -512,15 +601,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let bottom = doc.node(set)?.children.iter().filter_map(|c| doc.world_bounds(*c)).map(|r| r.y1).reduce(f64::max)?;
         Some((left, bottom + 20.0))
     });
-    let target = id(p, "parent").or(variants_set).or_else(|| {
-        sel.first()
-            .copied()
-            .filter(|i| {
-                sel.len() == 1
-                    && doc.node(*i).is_some_and(|n| n.kind.is_frame_like() && !matches!(n.kind, NodeKind::Instance { .. }) && !n.is_board_atom())
-            })
-            .filter(|i| !copy_local || !s.clipboard.copied_components.iter().any(|root| doc.is_ancestor(*root, *i)))
-    });
+    let target = id(p, "parent").or(variants_set).or_else(|| sel.first().copied().filter(|i| sel.len() == 1 && pastes_into(s, doc, *i, copy_local)));
     // One layer selected that isn't a frame target: the copy joins its parent, just above it (#2355).
     let sibling_of = if target.is_none() && id(p, "parent").is_none() { sibling_anchor(s, &sel, copy_local) } else { None };
     let target = target.or_else(|| sibling_of.and_then(|i| doc.node(i).and_then(|n| n.parent)));
@@ -583,8 +664,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let above = s.doc()?.index_in_parent(sel).map(|ix| ix + 1);
         move_above(s, &ids, parent, above)?;
     }
-    s.set_selection(ids.clone());
-    Ok(json!({"ids": ids}))
+    Ok(ids)
 }
 
 /// The page-space top-left of the frame the copied layers sat in when copied, when they all sat

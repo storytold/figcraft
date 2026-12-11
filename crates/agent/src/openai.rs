@@ -22,6 +22,9 @@ pub fn payload(provider: &Provider, system: &str, messages: &[Message], tools: &
         "stream": true,
         "stream_options": {"include_usage": true},
     });
+    if let Some(limit) = provider.output_limit {
+        body["max_tokens"] = json!(limit.max(1));
+    }
     if let Some(effort) = provider.reasoning.effort() {
         body["reasoning_effort"] = json!(effort);
     }
@@ -64,7 +67,7 @@ fn wire_messages(system: &str, messages: &[Message]) -> Vec<Value> {
                 let mut tool_images = Vec::new();
                 for b in &m.blocks {
                     match b {
-                        Block::Text(t) => content.push(json!({"type": "text", "text": t})),
+                        Block::Text(t) | Block::Context(t) => content.push(json!({"type": "text", "text": t})),
                         Block::Image(i) => content.push(json!({"type": "image_url", "image_url": {"url": data_url(i)}})),
                         Block::ToolResult { id, text, images, .. } => {
                             out.push(json!({"role": "tool", "tool_call_id": id, "content": text}));
@@ -394,6 +397,18 @@ mod tests {
         assert_eq!(bodies[1]["tools"], bodies[0]["tools"], "the retry keeps the tools");
         assert_eq!(bodies[1]["messages"], bodies[0]["messages"]);
         assert_eq!(bodies[1]["tools"][0]["function"]["name"], "run_command");
+    }
+
+    #[test]
+    fn the_output_limit_is_sent_only_when_the_endpoint_reported_one() {
+        let mut p = provider();
+        let messages = vec![Message::user_text("hi")];
+        assert!(payload(&p, "s", &messages, &[]).get("max_tokens").is_none(), "the stored value alone is not sent");
+        // DeepSeek reports the model's output limit; the session asks for it, within its cap.
+        p.base_url = "https://api.deepseek.com/v1".into();
+        p.model = "deepseek-flash".into();
+        p.output_limit = Some(32_768);
+        assert_eq!(payload(&p, "s", &messages, &[])["max_tokens"], 32_768);
     }
 
     #[test]

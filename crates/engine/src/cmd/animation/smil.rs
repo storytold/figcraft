@@ -49,23 +49,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if !format.eq_ignore_ascii_case("svg") {
         return Err(bad(CMD, format!("`format` must be svg, not {format}")));
     }
+    let (page, ids) = exported(s, p)?;
     let doc = s.doc()?;
-    let node = opt_id(CMD, p, "node")?;
-    let page = match (opt_id(CMD, p, "page")?, node) {
-        (Some(page), _) => page,
-        (None, Some(n)) => doc.page_of(n).ok_or(EngineError::NoNode(n))?,
-        (None, None) => s.page()?,
-    };
-    let Some(page_node) = doc.node(page).filter(|n| n.is_page()) else {
-        return Err(bad(CMD, format!("{} is not a page", page.0)));
-    };
-    let ids = match node {
-        None => page_node.children.clone(),
-        Some(n) if n == page => page_node.children.clone(),
-        Some(n) if doc.page_of(n) == Some(page) => vec![n],
-        Some(n) => return Err(bad(CMD, format!("layer {} is not on page {}", n.0, page.0))),
-    };
-    let mut setting = export_setting(p)?;
+    let mut setting = export_setting(p, "svg")?;
     setting.format = ExportFormat::Svg;
     let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
     let out = animated_svg(doc, page, &ids, &setting, timeline)?;
@@ -84,11 +70,33 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(res)
 }
 
-/// `file.export`'s SVG options, read the way it reads them.
-fn export_setting(p: &Value) -> Result<ExportSetting> {
+/// The page an export plays the timeline of (`page`, else `node`'s, else the current one) and the
+/// layers it draws: `node`, or the page's top-level layers.
+pub(super) fn exported(s: &Session, p: &Value) -> Result<(NodeId, Vec<NodeId>)> {
+    let doc = s.doc()?;
+    let node = opt_id(CMD, p, "node")?;
+    let page = match (opt_id(CMD, p, "page")?, node) {
+        (Some(page), _) => page,
+        (None, Some(n)) => doc.page_of(n).ok_or(EngineError::NoNode(n))?,
+        (None, None) => s.page()?,
+    };
+    let Some(page_node) = doc.node(page).filter(|n| n.is_page()) else {
+        return Err(bad(CMD, format!("{} is not a page", page.0)));
+    };
+    let ids = match node {
+        None => page_node.children.clone(),
+        Some(n) if n == page => page_node.children.clone(),
+        Some(n) if doc.page_of(n) == Some(page) => vec![n],
+        Some(n) => return Err(bad(CMD, format!("layer {} is not on page {}", n.0, page.0))),
+    };
+    Ok((page, ids))
+}
+
+/// `file.export`'s options for `format` (an image format), read the way it reads them.
+pub(super) fn export_setting(p: &Value, format: &str) -> Result<ExportSetting> {
     let mut q = p.clone();
     if let Some(o) = q.as_object_mut() {
-        o.insert("format".into(), json!("svg"));
+        o.insert("format".into(), json!(format));
     }
     super::super::file::export_setting(CMD, ExportSetting::default(), &q)
 }

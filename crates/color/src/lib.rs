@@ -910,17 +910,29 @@ pub struct Paint {
     /// this part only. 1: all of it is the paint's own.
     #[serde(default = "one", rename = "colorAlpha", skip_serializing_if = "is_one")]
     pub color_alpha: f32,
+    /// Whether the exporters (PNG, JPG, SVG, PDF) draw this paint; off, it still shows on the
+    /// canvas but exports leave it out (a frame's background kept out of its export).
+    #[serde(default = "yes", rename = "showInExport", skip_serializing_if = "is_true")]
+    pub show_in_export: bool,
 }
 
 /// Paints compare by what they paint; where the opacity came from doesn't matter.
 impl PartialEq for Paint {
     fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.opacity == other.opacity && self.visible == other.visible && self.blend == other.blend
+        self.kind == other.kind
+            && self.opacity == other.opacity
+            && self.visible == other.visible
+            && self.blend == other.blend
+            && self.show_in_export == other.show_in_export
     }
 }
 
 fn yes() -> bool {
     true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 fn is_one(x: &f32) -> bool {
@@ -935,11 +947,12 @@ impl Paint {
             visible: true,
             blend: BlendMode::Normal,
             color_alpha: color.a,
+            show_in_export: true,
         }
     }
 
     pub fn gradient(g: Gradient) -> Self {
-        Self { kind: PaintKind::Gradient(g), opacity: 1.0, visible: true, blend: BlendMode::Normal, color_alpha: 1.0 }
+        Self { kind: PaintKind::Gradient(g), opacity: 1.0, visible: true, blend: BlendMode::Normal, color_alpha: 1.0, show_in_export: true }
     }
 
     pub fn image(hash: impl Into<String>, mode: ImageScaleMode) -> Self {
@@ -959,12 +972,20 @@ impl Paint {
             visible: true,
             blend: BlendMode::Normal,
             color_alpha: 1.0,
+            show_in_export: true,
         }
     }
 
     /// Layer `source` (a node id) tiled at its own size.
     pub fn pattern(source: u64) -> Self {
-        Self { kind: PaintKind::Pattern(PatternPaint::new(source)), opacity: 1.0, visible: true, blend: BlendMode::Normal, color_alpha: 1.0 }
+        Self {
+            kind: PaintKind::Pattern(PatternPaint::new(source)),
+            opacity: 1.0,
+            visible: true,
+            blend: BlendMode::Normal,
+            color_alpha: 1.0,
+            show_in_export: true,
+        }
     }
 
     /// The solid colour (with the paint opacity folded into alpha), if solid.

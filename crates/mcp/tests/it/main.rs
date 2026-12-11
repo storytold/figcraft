@@ -22,6 +22,8 @@ mod export_hidden_roots;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod export_profile;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod export_webm;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod export_xml;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod garbage;
@@ -33,5 +35,7 @@ mod inspect_response_limit;
 mod overlay_anchor;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod protocol;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod screenshot_hidden_fill;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod screenshot_pixel_limit;

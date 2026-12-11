@@ -27,7 +27,7 @@ fn count(doc: &Document, f: impl Fn(&NodeKind) -> bool) -> usize {
 
 #[test]
 fn every_template_builds_a_valid_document_the_same_every_time() {
-    assert_eq!(TEMPLATES.len(), 8);
+    assert_eq!(TEMPLATES.len(), 9);
     for t in TEMPLATES {
         let doc = built(t.id);
         assert_eq!(doc.validate(), Vec::<String>::new(), "{}", t.id);

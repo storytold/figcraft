@@ -274,3 +274,518 @@ fn fonts_load_from_files_and_rescans_report_new_families() {
     let r = s.execute("text.rescanFonts", &json!({})).unwrap();
     assert!(r["added"].is_array());
 }
+
+#[test]
+fn a_stand_in_set_by_command_draws_a_missing_family_that_stays_missing() {
+    let mut s = Session::new();
+    // Families of their own: stand-ins are the process's, so tests running beside this one
+    // mustn't see their text draw differently.
+    use base64::Engine as _;
+    let load = |s: &mut Session, family: &str, advance: u16| {
+        let bytes = crate::text_behaviour_tests::synthetic_mono_font_with_advance(family, advance);
+        s.execute("text.loadFont", &json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap();
+    };
+    // Where no font is built in or installed the default face is the first one loaded: never the
+    // target, which sets wider than the synthetic fonts of other tests so its text refits.
+    load(&mut s, "FigCraft Stand-in Baseline", 500);
+    let target = "FigCraft Stand-in Target";
+    load(&mut s, target, 777);
+    let missing_family = "FigCraft Missing Stand-in Override";
+    let id = text(&mut s, missing_family);
+    let drawn = || figcraft_text::find_face(missing_family, "Regular").map(|f| f.family.clone());
+    let default = drawn();
+    assert_ne!(default.as_deref(), Some(target));
+    let shown_in = |s: &mut Session| {
+        let r = s.execute("text.missingFonts", &json!({})).unwrap();
+        r["families"].as_array().unwrap().iter().find(|f| f["family"] == missing_family).map(|f| f["shownIn"].clone())
+    };
+
+    let r = s.execute("text.standIn", &json!({"family": missing_family, "use": ["FigCraft Not Installed", target]})).unwrap();
+    assert_eq!(r["use"], json!(["FigCraft Not Installed", target]));
+    assert_eq!(r["drawsWith"], json!(target));
+    assert_eq!(r["notInstalled"], json!(["FigCraft Not Installed"]));
+    assert_eq!(refitted(&r), vec![id.0], "its auto-sizing text fits the face it now draws in");
+    assert_eq!(drawn().as_deref(), Some(target));
+    // Still missing, named as it was, and drawn in the stand-in.
+    assert_eq!(shown_in(&mut s), Some(json!([target])));
+    assert!(!figcraft_text::has_family(missing_family));
+    let named = match &s.doc().unwrap().node(id).unwrap().kind {
+        NodeKind::Text(t) => Some(t.style.font_family.clone()),
+        _ => None,
+    };
+    assert_eq!(named.as_deref(), Some(missing_family));
+    // Listed.
+    let r = s.execute("text.standIns", &json!({})).unwrap();
+    let listed = r["standIns"].as_array().unwrap().iter().find(|e| e["family"] == missing_family).cloned().unwrap();
+    assert_eq!(listed["from"], json!("command"));
+    assert!(r["notes"].is_array());
+
+    // Refused: an installed family, nothing installed to draw with, junk.
+    for p in [
+        json!({"family": target, "use": [target]}),
+        json!({"family": missing_family, "use": ["FigCraft Not Installed"]}),
+        json!({"family": missing_family, "use": []}),
+        json!({"family": missing_family, "use": [target, ""]}),
+        json!({"family": missing_family, "use": [3]}),
+        json!({"family": missing_family}),
+        json!({"family": "", "use": [target]}),
+        json!({"use": [target]}),
+    ] {
+        assert!(s.execute("text.standIn", &p).is_err(), "{p}");
+    }
+    assert_eq!(drawn().as_deref(), Some(target), "a refused call keeps what was set");
+
+    // Cleared: the default face again, still missing.
+    assert!(s.execute("text.clearStandIn", &json!({})).is_err(), "nothing named: refused, nothing cleared");
+    assert!(s.execute("text.clearStandIn", &json!({"family": "FigCraft Nothing Set"})).is_err());
+    let r = s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    assert_eq!(r["cleared"], json!([missing_family]));
+    assert_eq!(refitted(&r), vec![id.0]);
+    // (Tests beside this one load fonts, which can change the default face meanwhile.)
+    assert_ne!(drawn().as_deref(), Some(target));
+    let shown = shown_in(&mut s).expect("still listed as missing");
+    assert!(!shown.as_array().unwrap().contains(&json!(target)), "{shown}");
+}
+
+/// A stand-in set or cleared under another spelling of the layer's family (case, spaces, hyphens,
+/// underscores) changes how the layer draws, so its auto-sizing box follows.
+#[test]
+fn a_stand_in_spelt_otherwise_refits_the_text_it_draws() {
+    let mut s = Session::new();
+    use base64::Engine as _;
+    let load = |s: &mut Session, family: &str, advance: u16| {
+        let bytes = crate::text_behaviour_tests::synthetic_mono_font_with_advance(family, advance);
+        s.execute("text.loadFont", &json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap();
+    };
+    load(&mut s, "FigCraft Spelt Baseline", 500);
+    let target = "FigCraft Spelt Target";
+    load(&mut s, target, 777);
+    let id = text(&mut s, "figcraft-missing-spelt otherwise");
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let measured = |s: &Session| figcraft_text::auto_size(s.doc().unwrap().node(id).unwrap()).unwrap().0;
+
+    let r = s.execute("text.standIn", &json!({"family": "FigCraft Missing Spelt Otherwise", "use": [target]})).unwrap();
+    assert_eq!(refitted(&r), vec![id.0]);
+    assert_ne!(width(&s, id), before, "it draws wider in the stand-in");
+    assert_eq!(width(&s, id), measured(&s));
+
+    let r = s.execute("text.clearStandIn", &json!({"family": "figcraft_missing_spelt_otherwise"})).unwrap();
+    assert_eq!(r["cleared"], json!(["FigCraft Missing Spelt Otherwise"]));
+    assert_eq!(refitted(&r), vec![id.0]);
+    assert_eq!(width(&s, id), measured(&s));
+}
+
+/// Parameters of the wrong type are refused, not read as text or as a yes.
+#[test]
+fn stand_in_commands_refuse_parameters_of_the_wrong_type() {
+    let mut s = Session::new();
+    for family in [json!(3), json!(true), json!({"name": "SF Pro"}), json!(["SF Pro"])] {
+        let p = json!({"family": family, "use": ["Inter"]});
+        assert!(s.execute("text.standIn", &p).is_err(), "{p}");
+        assert!(s.execute("text.clearStandIn", &json!({"family": family})).is_err(), "{family}");
+    }
+    for all in [json!(1), json!("yes"), json!({})] {
+        assert!(s.execute("text.clearStandIn", &json!({"all": all})).is_err(), "{all}");
+    }
+    assert!(s.execute("text.clearStandIn", &json!({"family": "  "})).is_err());
+    let set = figcraft_text::user_stand_ins().0;
+    assert!(!set.iter().any(|e| ["3", "true"].contains(&e.family.as_str())), "nothing set under a number or a boolean");
+}
+
+/// A stand-in is the session's, not an edit: setting or clearing one adds no undo step, and the
+/// text it refits fits what draws in every open tab and in every state undo and redo go back to.
+#[test]
+fn a_stand_in_refits_every_open_document_and_its_undo_states() {
+    let mut s = Session::new();
+    use base64::Engine as _;
+    let load = |s: &mut Session, family: &str, advance: u16| {
+        let bytes = crate::text_behaviour_tests::synthetic_mono_font_with_advance(family, advance);
+        s.execute("text.loadFont", &json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap();
+    };
+    load(&mut s, "FigCraft Tabs Baseline", 500);
+    let target = "FigCraft Tabs Target";
+    load(&mut s, target, 777);
+    let missing_family = "FigCraft Missing In Two Tabs";
+    // The first tab: its text, then an edit after it to undo.
+    let a = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    s.execute("text.create", &json!({"text": "after", "x": 0, "y": 300})).unwrap();
+    let first = s.active;
+    // The second tab, active while the stand-in is set.
+    s.execute("file.new", &json!({})).unwrap();
+    assert_ne!(s.active, first);
+    let b = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let second = s.active;
+    let fits = |s: &Session, id| {
+        let n = s.doc().unwrap().node(id).unwrap();
+        figcraft_text::auto_size(n).is_some_and(|(w, _)| (w - n.width).abs() < 1e-6)
+    };
+    let before_b = width(&s, b);
+    let depth = s.undo_depth();
+    // Every state of both tabs kept for undo and redo holds its text in the size it draws at.
+    let kept_states_fit = |s: &Session| {
+        for ds in &s.docs {
+            for e in ds.history.undo.iter().chain(&ds.history.redo) {
+                for id in [a, b] {
+                    let Some(n) = e.doc.node(id).filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.style.font_family == missing_family)) else {
+                        continue;
+                    };
+                    let w = figcraft_text::auto_size(n).map(|(w, _)| w);
+                    assert_eq!(w, Some(n.width), "{} in a state of {:?}", id.0, e.label);
+                }
+            }
+        }
+    };
+
+    let r = s.execute("text.standIn", &json!({"family": missing_family, "use": [target]})).unwrap();
+    assert_eq!(refitted(&r), vec![b.0], "the active tab's layers");
+    assert_ne!(width(&s, b), before_b);
+    assert!(fits(&s, b));
+    assert_eq!(s.undo_depth(), depth, "no undo step");
+    let in_stand_in = width(&s, b);
+    s.active = first;
+    assert!(fits(&s, a), "the other tab fits the stand-in too");
+    kept_states_fit(&s);
+
+    // Undo and redo go back to states measured in the stand-in, which stays set.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(fits(&s, a));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(fits(&s, a));
+    s.active = second;
+    let undone = s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(undone["undone"], json!(true), "the tab's own refit, not the stand-in");
+    assert!(fits(&s, b));
+    assert_eq!(figcraft_text::find_face(missing_family, "Regular").map(|f| f.family.clone()).as_deref(), Some(target));
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    // Cleared: both tabs fit the face that draws again, with no undo step either.
+    let depth = s.undo_depth();
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert!(fits(&s, b));
+    assert_ne!(width(&s, b), in_stand_in, "no longer the stand-in's width");
+    kept_states_fit(&s);
+    s.active = first;
+    assert!(fits(&s, a));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(fits(&s, a));
+}
+
+/// Loads a baseline and a wider target font under names of the test's own (see
+/// [`a_stand_in_set_by_command_draws_a_missing_family_that_stays_missing`]); the target's family.
+fn stand_in_fonts(s: &mut Session, prefix: &str) -> String {
+    use base64::Engine as _;
+    for (family, advance) in [(format!("{prefix} Baseline"), 500), (format!("{prefix} Target"), 777)] {
+        let bytes = crate::text_behaviour_tests::synthetic_mono_font_with_advance(&family, advance);
+        s.execute("text.loadFont", &json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap();
+    }
+    format!("{prefix} Target")
+}
+
+/// Layer `id` is as wide as its text draws.
+fn fits(s: &Session, id: figcraft_doc::NodeId) -> bool {
+    let n = s.doc().unwrap().node(id).unwrap();
+    figcraft_text::auto_size(n).is_some_and(|(w, _)| (w - n.width).abs() < 1e-6)
+}
+
+/// The stand-ins set for `family`'s key, if any.
+fn stand_in_of(family: &str) -> Option<Vec<String>> {
+    let key = figcraft_text::stand_in_key(family);
+    figcraft_text::user_stand_ins().0.into_iter().find(|e| figcraft_text::stand_in_key(&e.family) == key).map(|e| e.uses)
+}
+
+/// A batch that sets a stand-in is one undo step whose undo and redo both show text fitted to the
+/// stand-in, which stays set.
+#[test]
+fn a_batch_that_sets_a_stand_in_undoes_to_text_fitted_to_it() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Batch OK");
+    let missing_family = "FigCraft Missing In A Batch";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let depth = s.undo_depth().0;
+    s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "text.standIn", "params": {"family": missing_family, "use": [target]}},
+            {"command": "text.create", "params": {"text": "made in the batch", "x": 0, "y": 300}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.undo_depth().0, depth + 1, "one step: the layer the batch made");
+    assert!(fits(&s, id));
+    assert_ne!(width(&s, id), before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(fits(&s, id), "the state before the batch, fitted to the stand-in that still draws");
+    assert_eq!(stand_in_of(missing_family), Some(vec![target.clone()]));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(fits(&s, id));
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+}
+
+/// A batch that fails after setting or clearing a stand-in puts it back with its documents, and
+/// so does a group run outside a command (as plugins run theirs).
+#[test]
+fn a_failed_batch_or_group_puts_the_stand_ins_back() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Batch Fails");
+    let missing_family = "FigCraft Missing In A Failed Batch";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let fail = json!({"command": "node.set", "params": {"ids": [999_999], "props": {"name": "x"}}});
+
+    let set = json!({"command": "text.standIn", "params": {"family": missing_family, "use": [target]}});
+    assert!(s.execute("command.batch", &json!({"commands": [set, fail]})).is_err());
+    assert_eq!(stand_in_of(missing_family), None, "not set");
+    assert_eq!(width(&s, id), before);
+    assert!(fits(&s, id));
+    // A nested batch that fails inside one that goes on.
+    let r = s
+        .execute("command.batch", &json!({"onError": "continue", "commands": [{"command": "command.batch", "params": {"commands": [set, fail]}}]}))
+        .unwrap();
+    assert_eq!(r[0]["ok"], json!(false));
+    assert_eq!(stand_in_of(missing_family), None);
+    assert!(fits(&s, id));
+    // A group run outside a command.
+    let r: crate::Result<()> = s.grouped("Set then fail", |s| {
+        s.execute("text.standIn", &json!({"family": missing_family, "use": [target]}))?;
+        s.execute("node.set", &json!({"ids": [999_999], "props": {"name": "x"}})).map(|_| ())
+    });
+    assert!(r.is_err());
+    assert_eq!(stand_in_of(missing_family), None);
+    assert!(fits(&s, id));
+
+    // Set, then a failed batch that clears it: it stays set, and the text fits it.
+    s.execute("text.standIn", &json!({"family": missing_family, "use": [target]})).unwrap();
+    let in_stand_in = width(&s, id);
+    assert_ne!(in_stand_in, before);
+    // (By family: clearing all would clear the stand-ins of tests running beside this one.)
+    let clear = json!({"command": "text.clearStandIn", "params": {"family": missing_family}});
+    assert!(s.execute("command.batch", &json!({"commands": [clear, fail]})).is_err());
+    assert_eq!(stand_in_of(missing_family), Some(vec![target.clone()]));
+    assert_eq!(width(&s, id), in_stand_in);
+    assert!(fits(&s, id));
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    assert!(fits(&s, id));
+}
+
+/// A refused command changes no stand-in and no text.
+#[test]
+fn a_refused_stand_in_command_changes_nothing() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Refused");
+    let missing_family = "FigCraft Missing Refused";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let doc = s.doc().unwrap().clone();
+    for p in [json!({"family": missing_family, "use": [target, ""]}), json!({"family": missing_family, "use": ["FigCraft Not Installed"]})] {
+        assert!(s.execute("text.standIn", &p).is_err());
+    }
+    assert!(s.execute("text.clearStandIn", &json!({"family": missing_family, "all": true})).is_err());
+    assert!(s.execute("text.clearStandIn", &json!({"family": missing_family})).is_err());
+    assert_eq!(stand_in_of(missing_family), None);
+    assert_eq!(width(&s, id), before);
+    assert!(s.doc().unwrap().clone() == doc, "the document is untouched");
+}
+
+/// The steps of a batch after one that sets or clears a stand-in see text as it now draws: its box
+/// already fits the stand-in (an export in the same script draws it so).
+#[test]
+fn later_steps_of_a_batch_see_text_fitted_to_the_stand_in() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Batch Steps");
+    let missing_family = "FigCraft Missing Seen In Batch";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let r = s
+        .execute(
+            "command.batch",
+            &json!({"commands": [
+                {"command": "text.standIn", "params": {"family": missing_family, "use": [target]}},
+                {"command": "node.get", "params": {"id": id.0, "fields": ["width"]}},
+                {"command": "text.clearStandIn", "params": {"family": missing_family}},
+                {"command": "node.get", "params": {"id": id.0, "fields": ["width"]}},
+                {"command": "text.standIn", "params": {"family": missing_family, "use": [target]}}
+            ]}),
+        )
+        .unwrap();
+    let widths: Vec<f64> = [1, 3].iter().map(|i| r[*i]["width"].as_f64().unwrap()).collect();
+    assert_ne!(widths[0], before, "fitted to the stand-in in the step after");
+    assert_eq!(widths[1], before, "and to the default again once cleared");
+    assert_eq!(width(&s, id), widths[0]);
+    assert!(fits(&s, id));
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+}
+
+/// A gesture under way when a stand-in changes goes back to (cancelled) or records (ended) a state
+/// whose text fits what draws.
+#[test]
+fn a_gesture_under_way_keeps_text_fitted_to_a_changed_stand_in() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Gesture");
+    let missing_family = "FigCraft Missing During Gesture";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    let before = width(&s, id);
+    let nudge = |s: &mut Session| {
+        s.begin_interaction("Move").unwrap();
+        s.preview(|doc, _| {
+            doc.get_mut(id).unwrap().transform = figcraft_geom::Affine::translate((5.0, 0.0));
+            Ok(())
+        })
+        .unwrap();
+    };
+
+    // A batch that sets it, then fails: cancelling goes back to text fitted to the default again.
+    nudge(&mut s);
+    let set = json!({"command": "text.standIn", "params": {"family": missing_family, "use": [target]}});
+    let fail = json!({"command": "node.set", "params": {"ids": [999_999], "props": {"name": "x"}}});
+    assert!(s.execute("command.batch", &json!({"commands": [set, fail]})).is_err());
+    s.cancel_interaction().unwrap();
+    assert!(fits(&s, id));
+    assert_eq!(width(&s, id), before);
+
+    // Cancelled: back to the state it began in, fitted to the stand-in.
+    nudge(&mut s);
+    s.execute("text.standIn", &json!({"family": missing_family, "use": [target]})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert!(fits(&s, id));
+    assert_ne!(width(&s, id), before);
+
+    // Ended: its undo goes back to a state fitted to the default face once cleared meanwhile.
+    nudge(&mut s);
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    s.commit_interaction().unwrap();
+    assert!(fits(&s, id));
+    assert_eq!(width(&s, id), before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(fits(&s, id), "the state before the gesture");
+    assert_eq!(width(&s, id), before);
+}
+
+/// A live document only viewed here: the stand-in still changes what draws and is listed, the
+/// document's layers keep the boxes its session has, and nothing is sent to the session.
+#[test]
+fn a_stand_in_leaves_a_live_document_only_viewed_here_as_its_session_has_it() {
+    use crate::live::{Access, Event, Role, VIEW_ONLY};
+    use crate::live_tests::{info, push, serve_as, session};
+    let (mut s, script) = session();
+    let target = stand_in_fonts(&mut s, "FigCraft View Only");
+    let missing_family = "FigCraft Missing View Only";
+    // The shared file: text in the missing family, measured in the default face.
+    let (doc, id) = {
+        let mut host = Session::new();
+        let id = text(&mut host, missing_family);
+        host.execute("text.refit", &json!({})).unwrap();
+        (host.doc().unwrap().clone(), id)
+    };
+    s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
+    let (_server, me, welcome) = serve_as(&doc, Access::View);
+    let mut i = info(Role::Guest, me);
+    i.access = Access::View;
+    push(&script, vec![Event::Welcome { info: i, peers: vec![] }, welcome]);
+    s.live_poll();
+    assert_eq!(s.active_read_only(), Some(VIEW_ONLY));
+    let before = s.doc().unwrap().clone();
+    let shown_in = |s: &mut Session| {
+        let r = s.execute("text.missingFonts", &json!({})).unwrap();
+        r["families"].as_array().unwrap().iter().find(|f| f["family"] == missing_family).map(|f| f["shownIn"].clone())
+    };
+    script.lock().unwrap().msgs.clear();
+
+    let r = s.execute("text.standIn", &json!({"family": missing_family, "use": [target]})).unwrap();
+    assert_eq!(r["refitted"], json!([]), "nothing here to refit");
+    assert_eq!(figcraft_text::find_face(missing_family, "Regular").map(|f| f.family.clone()), Some(target.clone()));
+    assert_eq!(shown_in(&mut s), Some(json!([target])), "still missing, shown in the stand-in");
+    assert_eq!(*s.doc().unwrap(), before, "the session's boxes, untouched");
+    assert_eq!(s.doc().unwrap().node(id).unwrap().width, before.node(id).unwrap().width);
+    assert_eq!(s.undo_depth(), (0, 0));
+    s.execute("text.clearStandIn", &json!({"family": missing_family})).unwrap();
+    assert_eq!(*s.doc().unwrap(), before);
+    assert!(shown_in(&mut s).is_some(), "still missing");
+    s.live_sync();
+    let sent = std::mem::take(&mut script.lock().unwrap().msgs);
+    assert!(!sent.iter().any(|m| matches!(m, figcraft_collab::ClientMsg::Changes { .. })), "nothing sent: {sent:?}");
+}
+
+/// A batch that only sets and clears stand-ins is no undo step: undo and redo stay as they were.
+#[test]
+fn a_batch_of_stand_ins_only_keeps_undo_and_redo() {
+    let mut s = Session::new();
+    let target = stand_in_fonts(&mut s, "FigCraft Batch Only");
+    let missing_family = "FigCraft Missing Batch Only";
+    let id = text(&mut s, missing_family);
+    s.execute("text.refit", &json!({})).unwrap();
+    s.execute("text.create", &json!({"text": "undone", "x": 0, "y": 300})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let depth = s.undo_depth();
+    assert!(depth.1 > 0, "something to redo");
+    let set = json!({"command": "text.standIn", "params": {"family": missing_family, "use": [target]}});
+    s.execute("command.batch", &json!({"commands": [set]})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert!(fits(&s, id));
+    let clear = json!({"command": "text.clearStandIn", "params": {"family": missing_family}});
+    s.execute("command.batch", &json!({"commands": [set, clear]})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert!(fits(&s, id));
+}
+
+/// The font picker's "in this file" list: every family the text uses, installed or not, once.
+#[test]
+fn families_lists_each_used_family_once() {
+    let mut s = Session::new();
+    let installed = installed();
+    text(&mut s, "FigCraft Missing A");
+    text(&mut s, "figcraft missing a");
+    if let Some(f) = &installed {
+        text(&mut s, f);
+    }
+    let used = super::families(s.doc().unwrap());
+    assert!(used.contains(&"FigCraft Missing A".to_string()) && installed.is_none_or(|f| used.contains(&f)));
+    assert_eq!(used.iter().filter(|f| f.eq_ignore_ascii_case("FigCraft Missing A")).count(), 1);
+}
+
+/// "In this file" counts only what the text draws in: not a text style no layer uses, not a
+/// layer's own family where a range covers all of its text, not a bound variable's value in a
+/// mode the layer isn't in.
+#[test]
+fn families_leave_out_fonts_the_text_does_not_draw_in() {
+    let mut s = Session::new();
+    let covered = text(&mut s, "FigCraft Base Covered");
+    if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(covered).unwrap().kind {
+        let style = TextStyle { font_family: "FigCraft Range".into(), ..t.style.clone() };
+        let n = t.char_count();
+        t.runs.push(StyleRun { start: 0, end: n, style });
+    }
+    let bound = text(&mut s, "FigCraft Unbound");
+    s.doc_mut().unwrap().styles.push(Style {
+        id: "S:1".into(),
+        name: "Unused".into(),
+        description: String::new(),
+        kind: StyleKind::Text {
+            style: TextStyle { font_family: "FigCraft Unused Style".into(), ..TextStyle::default() },
+            paragraph: Default::default(),
+        },
+        bound: Default::default(),
+    });
+    s.execute("variable.createCollection", &json!({"name": "Type", "modes": ["Light", "Dark"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Type", "name": "Family", "type": "string", "value": "FigCraft Light Mode"})).unwrap();
+    s.execute("variable.set", &json!({"variable": "Family", "mode": "Dark", "value": "FigCraft Dark Mode"})).unwrap();
+    let var = s.doc().unwrap().variables.get("Family").unwrap().id.clone();
+    let doc = s.doc_mut().unwrap();
+    doc.get_mut(bound).unwrap().bound.insert("fontFamily".into(), var);
+    crate::cmd::styles::apply_bindings(doc);
+
+    let used = super::families(s.doc().unwrap());
+    assert!(used.contains(&"FigCraft Range".to_string()) && used.contains(&"FigCraft Light Mode".to_string()), "{used:?}");
+    for unused in ["FigCraft Base Covered", "FigCraft Unbound", "FigCraft Unused Style", "FigCraft Dark Mode"] {
+        assert!(!used.contains(&unused.to_string()), "{unused} in {used:?}");
+    }
+}

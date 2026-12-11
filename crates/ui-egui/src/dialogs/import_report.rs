@@ -1,5 +1,6 @@
 //! The import report: what a successful `.fig`, REST JSON or SVG import left out or changed, shown
-//! in a dialog window after the file opens, so the notes don't vanish with a toast.
+//! in a dialog window after the file opens, so the notes don't vanish with a toast. An export that
+//! left something out (`.fig`, `.jam`, a page file) is reported in the same window.
 
 use egui::RichText;
 use serde_json::{Value, json};
@@ -22,6 +23,8 @@ pub struct Report {
     pub appended: bool,
     /// An SVG was placed on the current page of the open document.
     pub placed: bool,
+    /// The notes are an export's: what the written file left out or changed.
+    pub exported: bool,
     /// The document the report belongs to: it goes when that document closes.
     pub uid: u64,
     pub notes: Vec<String>,
@@ -69,15 +72,43 @@ impl Report {
             images: count("images"),
             appended,
             placed: (command == "file.import" && !appended) || pasted,
+            exported: false,
             uid: 0,
             notes: Vec::new(),
             shown: Vec::new(),
             note_count: 0,
         };
-        for note in warnings.iter().filter_map(Value::as_str) {
-            report.add_note(note);
-        }
+        report.add_notes(warnings);
         Some(report)
+    }
+
+    /// What an export of the file `name` left out or changed (its result's `warnings`); `None`
+    /// when it left nothing out.
+    pub fn from_export(name: &str, result: &Value) -> Option<Self> {
+        let warnings = result.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
+        let mut report = Self {
+            name: name.chars().take(512).collect(),
+            pages: None,
+            layers: None,
+            images: None,
+            appended: false,
+            placed: false,
+            exported: true,
+            uid: 0,
+            notes: Vec::new(),
+            shown: Vec::new(),
+            note_count: 0,
+        };
+        report.add_notes(warnings);
+        // The writers' notes are lower-case fragments in English, shown as sentences.
+        report.shown = report.shown.iter().map(|n| sentence(n)).collect();
+        Some(report)
+    }
+
+    fn add_notes(&mut self, warnings: &[Value]) {
+        for note in warnings.iter().filter_map(Value::as_str) {
+            self.add_note(note);
+        }
     }
 
     fn add_note(&mut self, note: &str) {
@@ -94,7 +125,7 @@ impl Report {
 
     pub fn inspect(&self) -> Value {
         json!({"name": self.name, "pages": self.pages, "layers": self.layers, "images": self.images,
-            "appended": self.appended, "placed": self.placed, "warnings": self.notes, "warningCount": self.note_count})
+            "appended": self.appended, "placed": self.placed, "exported": self.exported, "warnings": self.notes, "warningCount": self.note_count})
     }
 }
 
@@ -103,11 +134,7 @@ impl Report {
 /// The stored notes are lower-case fragments; a known note is shown as a sentence, so its first
 /// letter is capitalised here. Other notes (SVG's, say) are shown as they are.
 pub(crate) fn note_text(note: &str) -> String {
-    let translated = |base: &str| {
-        let Some(text) = try_tr(base) else { return base.to_owned() };
-        let mut chars = text.chars();
-        chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
-    };
+    let translated = |base: &str| try_tr(base).map_or_else(|| base.to_owned(), sentence);
     match note.rsplit_once(" (×") {
         Some((base, count)) if count.strip_suffix(')').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => {
             format!("{} (×{count}", translated(base))
@@ -116,13 +143,31 @@ pub(crate) fn note_text(note: &str) -> String {
     }
 }
 
+/// `text` with its first letter capitalised.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
 /// Show the report for a file the user opened or imported (menus, drops, pastes, recents, the
 /// system's open event); commands from the control channel, MCP or scripts never call this.
 pub fn capture(app: &mut FigApp, command: &str, params: &Value, result: &Value) {
-    if let Some(mut report) = Report::from_result(command, params, result) {
-        report.uid = app.session.ds().map_or(0, |d| d.uid);
-        app.ui.import_report = Some(report);
+    if let Some(report) = Report::from_result(command, params, result) {
+        keep(app, report);
     }
+}
+
+/// Show what an export the user asked for, written as the file `name`, left out (`result`'s
+/// `warnings`), so they can tell which content and links the written file lacks.
+pub fn capture_export(app: &mut FigApp, name: &str, result: &Value) {
+    if let Some(report) = Report::from_export(name, result) {
+        keep(app, report);
+    }
+}
+
+fn keep(app: &mut FigApp, mut report: Report) {
+    report.uid = app.session.ds().map_or(0, |d| d.uid);
+    app.ui.import_report = Some(report);
 }
 
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
@@ -134,10 +179,13 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let mut open = true;
     let mut close_clicked = false;
-    crate::dialogs::window(tr("Import report"), ctx).open(&mut open).show(ctx, |ui| {
+    let title = if report.exported { tr("Export report") } else { tr("Import report") };
+    crate::dialogs::window(title, ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(420.0);
         ui.label(RichText::new(&report.name).strong());
-        ui.label(if report.appended {
+        ui.label(if report.exported {
+            tr("Exported as a copy; this document is unchanged")
+        } else if report.appended {
             tr("Pages added to the document")
         } else if report.placed {
             tr("Placed on the current page")
@@ -156,10 +204,15 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             ui.label(tr("No compatibility warnings reported"));
         } else {
             ui.label(RichText::new(tr("Compatibility notes")).strong());
-            ui.label(
-                RichText::new(tr(
+            let intro = if report.exported {
+                tr("The exported file can't hold everything in this document yet. The notes list what was left out or changed in it; this document is unchanged.")
+            } else {
+                tr(
                     "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged.",
-                ))
+                )
+            };
+            ui.label(
+                RichText::new(intro)
                 .color(t.text_secondary)
                 .font(regular(11.0)),
             );

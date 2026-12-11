@@ -4,7 +4,8 @@
 //!   the selected layer's overrides, and Reset / Detach / Go to main / Push changes.
 //! - A component or component set: its properties (add, rename, default, delete), Add variant
 //!   (a lone main component becomes a set) and, for a set, a row per variant property whose Edit
-//!   property window sets its default and renames and adds its values.
+//!   property window sets its default and renames and adds its values; a slot's window sets its
+//!   preferred components and its settings (item limits, preferred only, empty outline, filling).
 //! - Several main components: Combine as variants.
 //! - A layer inside a component: bind its visibility / text / instance to a property, or make a
 //!   frame a slot.
@@ -12,7 +13,7 @@
 //!   (preferred ones first), select it, reset it to the main's default content.
 
 use egui::{Id, Sense, Ui, vec2};
-use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, VariableType};
+use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, SlotSettings, VariableType};
 use figcraft_engine::cmd::component::{can_add_variant, can_combine_variants};
 use figcraft_engine::components::{
     PROP_BINDING, default_variant, inside_instance, instance_prop_list, owning_component, owning_instance, prop_list, slot_def, slot_edited,
@@ -26,7 +27,7 @@ use crate::icons::{self, Icon};
 use crate::list_drag::ListDrag;
 use crate::right::{menu_item, menu_popup, row, row_rect};
 use crate::theme::{COMPONENT, Tokens, semibold};
-use crate::widgets;
+use crate::widgets::{self, FieldEdit};
 
 /// Entry point (called from the Design panel header for every selection).
 pub fn instance_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
@@ -40,21 +41,21 @@ pub fn instance_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[No
         NodeKind::Instance { .. } => instance_ui(app, ui, doc, n),
         NodeKind::ComponentSet { description } => {
             properties_ui(app, ui, doc, n.id);
-            description_ui(app, ui, n.id, description);
+            description_ui(app, ui, n.id, description, n.docs_url());
         }
         NodeKind::Component { description, .. } => {
             match variant_set(doc, n.id) {
                 Some(set) => current_variant_ui(app, ui, doc, n, set),
                 None => properties_ui(app, ui, doc, n.id),
             }
-            description_ui(app, ui, n.id, description);
+            description_ui(app, ui, n.id, description, n.docs_url());
         }
         _ => {}
     }
     if owning_instance(doc, n.id).is_some()
-        && let Some((name, preferred)) = slot_def(doc, n.id)
+        && let Some((name, preferred, settings)) = slot_def(doc, n.id)
     {
-        slot_section(app, ui, doc, n.id, name, preferred);
+        slot_section(app, ui, doc, n.id, name, preferred, settings.preferred_only);
     }
     if !matches!(n.kind, NodeKind::Instance { .. }) && n.source.is_some() && owning_instance(doc, n.id).is_some() {
         overrides_ui(app, ui, n);
@@ -80,15 +81,69 @@ fn combine_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     });
 }
 
-/// A component's description: a multi-line field, saved when it loses focus.
-fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str) {
+/// A component's description: a multi-line field, saved when it loses focus; and its documentation
+/// link, which the engine refuses unless it is a web link.
+fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str, docs_url: &str) {
     widgets::separator(ui);
     widgets::sublabels(ui, tr("Description"), None);
     if let Some(new) = widgets::multiline_field(ui, Id::unique(("comp_desc", id)), description, tr("Describe how and when to use this component"), 3)
     {
         app.run("node.set", json!({"id": id, "props": {"description": new.chars().take(10_000).collect::<String>()}}));
     }
+    ui.add_space(4.0);
+    widgets::sublabels(ui, tr("Documentation link"), None);
+    row(ui, 32.0, |ui| {
+        let w = (ui.available_width() - widgets::PAD_RIGHT).max(60.0);
+        if let Some(new) = widgets::text_field_named(ui, Id::unique(("comp_docs_url", id)), docs_url, w, tr("Documentation link")) {
+            app.run("node.set", json!({"id": id, "props": {"docsUrl": new}}));
+        }
+    });
+    docs_link(app, ui, docs_url);
     ui.add_space(8.0);
+}
+
+/// Opens a component's documentation link in the browser, through the platform's opener. It
+/// comes from the file (or a library), so it opens only when it passes the same check that
+/// setting one does.
+pub(crate) fn open_docs(app: &mut FigApp, url: &str) {
+    if let Ok(url) = figcraft_engine::doc_urls::check_docs_url(url) {
+        app.services.open_url(&url);
+    }
+}
+
+/// A component's documentation link as a row that opens it; nothing when it has none.
+pub(crate) fn docs_link(app: &mut FigApp, ui: &mut Ui, url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    row(ui, 24.0, |ui| {
+        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        icons::paint(ui.painter(), ir, Icon::Link, t.icon_secondary);
+        let label = tr("View documentation");
+        let resp = ui.add(egui::Label::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.accent_text)).sense(Sense::click()));
+        crate::a11y::link(&resp, label);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.on_hover_text(url).clicked() {
+            open_docs(app, url);
+        }
+    });
+}
+
+/// A component's description and documentation link (from
+/// [`figcraft_engine::components::component_docs`]), read-only.
+pub(crate) fn docs_ui(app: &mut FigApp, ui: &mut Ui, description: &str, url: &str) {
+    if !description.is_empty() {
+        let t = Tokens::get(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.add_space(crate::widgets::PAD);
+            ui.add(egui::Label::new(egui::RichText::new(description).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
+        });
+    }
+    docs_link(app, ui, url);
+    ui.add_space(4.0);
 }
 
 /// Local components (and component sets, not their variants), for swap menus: (id, label), page
@@ -153,7 +208,7 @@ fn type_icon(d: &PropDef) -> Icon {
 }
 
 /// A selected slot inside an instance: its fill menu.
-fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, name: &str, preferred: &[NodeId]) {
+fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, name: &str, preferred: &[NodeId], only_preferred: bool) {
     let t = Tokens::get(ui.ctx());
     let comps = local_components(app, ui, doc);
     widgets::separator(ui);
@@ -163,13 +218,19 @@ fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, nam
     row(ui, 32.0, |ui| {
         prop_label(ui, name, Icon::Slot);
         let w = ui.available_width().max(60.0);
-        slot_fill(app, ui, doc, slot, preferred, &comps, w);
+        slot_fill(app, ui, doc, slot, preferred, fill_choices(&comps, only_preferred), w);
     });
 }
 
+/// The components a slot's fill menu lists after its preferred ones: none when it takes only
+/// preferred components, else every local component `comps`.
+fn fill_choices(comps: &[(NodeId, String)], only_preferred: bool) -> &[(NodeId, String)] {
+    if only_preferred { &[] } else { comps }
+}
+
 /// The fill menu of slot `slot` inside an instance: its preferred components first, then every
-/// local component, under a search field as in the swap menus; then, in place while those scroll,
-/// select the slot and reset it to the main's default content.
+/// component of `comps` ([`fill_choices`]), under a search field as in the swap menus; then, in
+/// place while those scroll, select the slot and reset it to the main's default content.
 fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, preferred: &[NodeId], comps: &[(NodeId, String)], w: f32) {
     let edited = slot_edited(doc, slot);
     let label = match (edited, doc.node(slot).map_or(0, |n| n.children.len())) {
@@ -181,8 +242,12 @@ fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, prefer
     let groups = || {
         let preferred: Vec<(NodeId, &str)> = preferred.iter().filter_map(|c| doc.node(*c).map(|n| (*c, n.name.as_str()))).collect();
         // Never a component the slot is part of.
-        let all = comps.iter().filter(|(c, _)| !doc.is_ancestor(*c, slot)).map(|(c, n)| (*c, n.as_str())).collect();
-        vec![(Some(tr("Preferred")), preferred), (Some(tr("All components")), all)]
+        let all: Vec<(NodeId, &str)> = comps.iter().filter(|(c, _)| !doc.is_ancestor(*c, slot)).map(|(c, n)| (*c, n.as_str())).collect();
+        let mut groups = vec![(Some(tr("Preferred")), preferred)];
+        if !comps.is_empty() {
+            groups.push((Some(tr("All components")), all));
+        }
+        groups
     };
     let mut cmd = None;
     let footer = |ui: &mut Ui| {
@@ -507,8 +572,42 @@ enum PropAct {
     Rename(String),
     Default(Value),
     Preferred(Vec<u64>),
+    /// Slot settings to change (`component.editProperty` parameters).
+    Slot(Value),
     RenameValue(String, String),
     AddValue,
+}
+
+/// A slot's settings in the Edit property window: its item limits and switches. Returns the
+/// `component.editProperty` parameters of a change.
+fn slot_settings_ui(ui: &mut Ui, owner: NodeId, name: &str, preferred: &[NodeId], s: &SlotSettings, w: f32) -> Option<Value> {
+    let t = Tokens::get(ui.ctx());
+    let mut out = None;
+    ui.add_space(4.0);
+    // Each limit keeps its label beside it, and the field is named after it for screen readers.
+    for (key, label, value) in [("minItems", tr("Minimum layers"), s.min_items), ("maxItems", tr("Maximum layers"), s.max_items)] {
+        ui.allocate_ui_with_layout(vec2(w, widgets::FIELD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            widgets::label(ui, label, t.text_secondary);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let id = Id::unique(("prop_edit_slot_limit", owner, name, key));
+                let empty = widgets::Empty::Text(tr("None"));
+                let edit = widgets::number_field_bindable(ui, id, widgets::Lead::Named(label), value.map(f64::from), "", 80.0, 1.0, None, empty).0;
+                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) = edit.and_then(widgets::Edit::settled) {
+                    out = Some(json!({key: v.round().clamp(0.0, 10_000.0) as u64}));
+                }
+            });
+        });
+    }
+    ui.add_space(4.0);
+    let only = widgets::checkbox(ui, s.preferred_only, tr("Only preferred components"));
+    let only = only.then(|| json!({"preferredOnly": !s.preferred_only}));
+    if preferred.is_empty() && s.preferred_only {
+        // With none picked the slot takes nothing: say so.
+        widgets::label(ui, tr("Nothing can go in until one is picked"), t.text_secondary);
+    }
+    let empty = widgets::checkbox(ui, s.show_empty, tr("Outline empty slots in instances")).then(|| json!({"showEmpty": !s.show_empty}));
+    let fill = widgets::checkbox(ui, s.fill_items, tr("Layers put in fill the slot")).then(|| json!({"fillItems": !s.fill_items}));
+    out.or(only).or(empty).or(fill)
 }
 
 /// The Edit property window (call once per frame). It closes when its component is no longer the
@@ -612,10 +711,12 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
                     }
                     PropDef::Variant { .. } | PropDef::Slot { .. } => {}
                 }
-                if let PropDef::Slot { preferred } | PropDef::InstanceSwap { preferred, .. } = def {
+                if let PropDef::Slot { preferred, .. } | PropDef::InstanceSwap { preferred, .. } = def {
                     ui.add_space(4.0);
                     widgets::label(ui, tr("Preferred components"), t.text_secondary);
-                    let tip = if matches!(def, PropDef::Slot { .. }) {
+                    let tip = if matches!(def, PropDef::Slot { settings, .. } if settings.preferred_only) {
+                        tr("Only these components can go into the slot")
+                    } else if matches!(def, PropDef::Slot { .. }) {
                         tr("Offered first when filling the slot (any content is allowed)")
                     } else {
                         tr("Offered first when swapping the instance (any component is allowed)")
@@ -633,6 +734,11 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
                         act = Some(PropAct::Preferred(preferred.iter().filter(|p| **p != c).map(|p| p.0).chain((!on).then_some(c.0)).collect()));
                     }
                 }
+                if let PropDef::Slot { preferred, settings } = def
+                    && let Some(v) = slot_settings_ui(ui, owner, &name, preferred, settings, w)
+                {
+                    act = Some(PropAct::Slot(v));
+                }
             }
         }
     });
@@ -648,6 +754,11 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
         }
         Some(PropAct::Preferred(ids)) => {
             app.run("component.editProperty", json!({"id": owner, "name": name, "preferred": ids}));
+        }
+        Some(PropAct::Slot(mut params)) => {
+            params["id"] = json!(owner);
+            params["name"] = json!(name);
+            app.run("component.editProperty", params);
         }
         Some(PropAct::RenameValue(v, nv)) => {
             app.run("component.editProperty", json!({"id": owner, "name": name, "value": v, "newValue": nv}));
@@ -959,21 +1070,10 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             app.run("component.goToMain", json!({"id": id}));
         }
     });
-    // The main component's description (the set's when the variant has none).
-    let desc = [Some(*component), set]
-        .into_iter()
-        .flatten()
-        .filter_map(|c| match doc.node(c).map(|n| &n.kind) {
-            Some(NodeKind::Component { description, .. } | NodeKind::ComponentSet { description }) => Some(description.trim().to_string()),
-            _ => None,
-        })
-        .find(|d| !d.is_empty());
-    if let Some(d) = desc {
-        ui.horizontal(|ui| {
-            ui.add_space(crate::widgets::PAD);
-            ui.add(egui::Label::new(egui::RichText::new(d).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
-        });
-        ui.add_space(4.0);
+    // The main component's description and documentation link (the set's when the variant has none).
+    let (description, url) = figcraft_engine::components::component_docs(doc, id);
+    if !(description.is_empty() && url.is_empty()) {
+        docs_ui(app, ui, &description, &url);
     }
     // A nested instance inside a main component can expose its properties on the main's instances.
     if nested_in_main(doc, id) {
@@ -1149,9 +1249,9 @@ fn instance_props(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId],
                     }
                 }
                 PropDef::Variant { .. } => {}
-                PropDef::Slot { preferred } => {
+                PropDef::Slot { preferred, settings } => {
                     if let Some((slot, _)) = slots.iter().find(|(_, name)| *name == k) {
-                        slot_fill(app, ui, doc, *slot, &preferred, comps, w);
+                        slot_fill(app, ui, doc, *slot, &preferred, fill_choices(comps, settings.preferred_only), w);
                     }
                 }
             }

@@ -154,6 +154,10 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                         });
                     }
                 });
+                let pending = sections.iter().flat_map(|(_, rows)| rows).nth(app.ui.palette_hi);
+                if let Some(id) = pending.and_then(|row| row.key.strip_prefix("command:")) {
+                    super::preview_matching(app, ui.ctx(), id);
+                }
                 if run.is_none() && !menu_open && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     run = sections.iter().flat_map(|(_, rows)| rows).nth(hi).map(|row| row.key.clone());
                 }
@@ -348,6 +352,10 @@ fn command_row(id: &str, label: String) -> ActionRow {
 /// Most rows a search shows (the best matches).
 const MAX_HITS: usize = 60;
 
+/// Commands that only return data, which a palette row would drop, for automation alone; each
+/// has a command that shows the same in the app (`component.map`: `designSystem.open`).
+const DATA_ONLY: &[&str] = &["component.map"];
+
 /// Commands grouped by top-level menu, filtered by the query. Without one, the menus' items in
 /// catalog order; a search covers every command (the engine's and the UI's own, "Other" for those
 /// no menu lists, except those that need parameters or read like a menu item), best matches first
@@ -362,8 +370,12 @@ pub(crate) fn command_sections(q: &str) -> Vec<(String, Vec<ActionRow>)> {
     }
     let menu_items = MENU.iter().filter(|m| m.label != SEP).map(|m| (m.id, m.label));
     // A row runs its command without parameters (as its menu item does, dialogs included): one
-    // that needs them is offered only through a menu item.
-    let engine = figcraft_engine::all_commands().iter().filter(|c| !figcraft_engine::cmd::needs_params(c.id)).map(|c| (c.id, c.label));
+    // that needs them is offered only through a menu item, or when a dialog asks for them.
+    let engine = figcraft_engine::all_commands()
+        .iter()
+        .filter(|c| !figcraft_engine::cmd::needs_params(c.id) || super::ASKED_IN_UI.contains(&c.id))
+        .filter(|c| !DATA_ONLY.contains(&c.id))
+        .map(|c| (c.id, c.label));
     let candidates: Box<dyn Iterator<Item = (&str, &str)>> = if ql.is_empty() { Box::new(menu_items) } else { Box::new(menu_items.chain(engine)) };
     let mut seen = std::collections::HashSet::new();
     // The labels menu items show: a command no menu lists that reads the same is left out.

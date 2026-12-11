@@ -1,6 +1,6 @@
 //! The Local variables window from the keyboard alone: Shift+F10 opens the focused row's menu,
-//! Escape or a pick gives the keyboard back to the row, and Alt+Up and Alt+Down move the variable
-//! or the collection whose row has it.
+//! Escape or a pick gives the keyboard back to the row, Move to moves a group, and Alt+Up and
+//! Alt+Down move the variable or the collection whose row has it.
 
 use egui::{Event, Key, Modifiers};
 use figcraft_engine::Session;
@@ -97,6 +97,8 @@ fn a_rows_menu_opens_from_the_keyboard_and_gives_it_back() {
         assert!(!menu_open(&u), "{row}: Escape closes the menu");
         assert_eq!(focused(&u), row, "the row has the keyboard again");
         assert_eq!(u.app.ui.variables.as_ref().unwrap().selected.len(), 1, "{row}: that Escape leaves the selection alone");
+        keys(&mut u, &[Key::Escape]);
+        assert!(u.app.ui.variables.as_ref().unwrap().selected.is_empty(), "{row}: the next one clears it");
     }
 }
 
@@ -122,6 +124,60 @@ fn a_collection_moves_one_place_and_keeps_the_keyboard() {
 }
 
 #[test]
+fn move_to_takes_a_group_where_a_drop_would_in_one_undo_step() {
+    let mut u = window();
+    let before = variables(&u);
+    tab_to(&mut u, "brand");
+    menu(&mut u);
+    down_to(&mut u, "Move to");
+    keys(&mut u, &[Key::ArrowRight]);
+    // Every group it can go to, by its full path: not its own place in `color`.
+    assert_eq!(focused(&u), "All variables");
+    let item = u.ctx.memory(|m| m.focused()).and_then(|id| u.ctx.read_response(id)).unwrap();
+    assert!(item.rect.width() < 200.0, "the submenu fits its items: {:?}", item.rect);
+    keys(&mut u, &[Key::ArrowDown]);
+    assert_eq!(focused(&u), "space");
+    keys(&mut u, &[Key::Enter]);
+    assert!(!menu_open(&u));
+    assert!(variables(&u).contains(&"space/brand/red".to_string()), "{:?}", variables(&u));
+    assert_eq!(focused(&u), "brand", "the keyboard goes along with the group");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(variables(&u), before, "one undo step");
+
+    tab_to(&mut u, "brand");
+    menu(&mut u);
+    down_to(&mut u, "Move to");
+    keys(&mut u, &[Key::ArrowRight, Key::Enter]);
+    assert!(variables(&u).contains(&"brand/red".to_string()), "out of its parent, to the top level: {:?}", variables(&u));
+    assert_eq!(focused(&u), "brand");
+}
+
+/// Click the item that has the keyboard.
+fn click_focused(u: &mut Ui) {
+    let pos = u.ctx.memory(|m| m.focused()).and_then(|id| u.ctx.read_response(id)).unwrap().rect.center();
+    u.frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        u.frame(vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+#[test]
+fn a_click_in_move_to_gives_the_keyboard_back_to_the_group() {
+    let mut u = window();
+    tab_to(&mut u, "brand");
+    menu(&mut u);
+    down_to(&mut u, "Move to");
+    keys(&mut u, &[Key::ArrowRight, Key::ArrowDown]);
+    click_focused(&mut u);
+    assert!(!menu_open(&u));
+    assert!(variables(&u).contains(&"space/brand/red".to_string()), "{:?}", variables(&u));
+    assert_eq!(focused(&u), "brand");
+}
+
+#[test]
 fn alt_arrows_move_the_variable_whose_row_has_the_keyboard() {
     let mut u = window();
     tab_to(&mut u, "green");
@@ -131,6 +187,34 @@ fn alt_arrows_move_the_variable_whose_row_has_the_keyboard() {
     assert_eq!(focused(&u), "green");
     press(&mut u, Key::ArrowUp, Modifiers::ALT);
     assert!(at(&u, "color/green") < at(&u, "color/blue"), "{:?}", variables(&u));
+}
+
+#[test]
+fn one_variable_moves_to_a_new_group_of_its_own_and_keeps_the_keyboard() {
+    let mut u = window();
+    tab_to(&mut u, "green");
+    menu(&mut u);
+    down_to(&mut u, "Move to new group");
+    keys(&mut u, &[Key::Enter]);
+    assert!(variables(&u).contains(&"color/New group/green".to_string()), "{:?}", variables(&u));
+    assert_eq!(focused(&u), "green");
+}
+
+#[test]
+fn a_searched_variable_still_shows_after_it_moves_to_a_new_group() {
+    let mut u = window();
+    // The search field has no name to look for: it comes after the last collection.
+    tab_to(&mut u, "Third");
+    keys(&mut u, &[Key::Tab]);
+    u.frame(vec![Event::Text("color/green".into())]);
+    tab_to(&mut u, "green");
+    menu(&mut u);
+    down_to(&mut u, "Move to new group");
+    keys(&mut u, &[Key::Enter]);
+    // Its new name, color/New group/green, isn't what was searched for.
+    assert!(variables(&u).contains(&"color/New group/green".to_string()), "{:?}", variables(&u));
+    assert_eq!(focused(&u), "green");
+    assert_eq!(u.app.ui.variables.as_ref().unwrap().selected.len(), 1, "still selected");
 }
 
 #[test]
@@ -157,4 +241,11 @@ fn a_rename_or_a_delete_from_the_keyboard_leaves_it_on_a_row() {
     keys(&mut u, &[Key::Enter]);
     assert!(!variables(&u).iter().any(|v| v.contains("logo")));
     assert_eq!(focused(&u), "Theme", "its collection's row, as the group is gone");
+
+    tab_to(&mut u, "green");
+    menu(&mut u);
+    down_to(&mut u, "Delete variable");
+    keys(&mut u, &[Key::Enter]);
+    assert!(!variables(&u).contains(&"color/green".to_string()));
+    assert_eq!(focused(&u), "Theme", "the same for a variable");
 }
