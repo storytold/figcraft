@@ -232,7 +232,7 @@ impl FigApp {
         }
     }
 
-    /// What the toolbar covers this frame, when it is `shown`: under the canvas that `room` leaves
+    /// What the toolbar covers this frame, when it shows the frame's `pill`: under the canvas that `room` leaves
     /// beside the left and right panels, `left` and `right` wide when open (the left one on the
     /// window's right when mirrored). Worked out before the panels draw, so they keep clear of where
     /// the toolbar is now, a resize included, not of where it was.
@@ -242,12 +242,12 @@ impl FigApp {
         room: egui::Rect,
         left: Option<f32>,
         right: Option<f32>,
-        shown: bool,
+        pill: Option<crate::toolbar::Kind>,
     ) -> Option<egui::Rect> {
         let (left, right) = (left.unwrap_or(0.0), right.unwrap_or(0.0));
         let (start, end) = if self.ui.mirrored { (right, left) } else { (left, right) };
         let canvas = egui::Rect::from_x_y_ranges(room.min.x + start..=room.max.x - end, room.y_range());
-        shown.then(|| crate::toolbar::covered(self, ctx, canvas))
+        pill.map(|pill| crate::toolbar::covered(pill, self, ctx, canvas))
     }
 
     /// The rows of the panel edge at `x`: all of `rows`, or where the toolbar reaches across it, down

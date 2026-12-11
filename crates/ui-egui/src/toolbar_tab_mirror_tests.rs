@@ -216,7 +216,7 @@ fn sidebar_under_the_toolbar(s: Session, open: impl FnOnce(&mut crate::FigApp)) 
 
 /// What the toolbar covers in the frame just drawn.
 fn covered(u: &Ui) -> Rect {
-    crate::toolbar::covered(&u.app, &u.ctx, u.app.canvas.rect)
+    crate::toolbar::covered(crate::toolbar::kind(&u.app), &u.app, &u.ctx, u.app.canvas.rect)
 }
 
 /// Version History scrolled to its end: the oldest version's More button is clear of the toolbar
@@ -276,6 +276,8 @@ impl SilentEndpoint {
                     break;
                 }
                 let Ok(mut stream) = stream else { break };
+                // A request that stalls can't hold up the drop's join for long.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                 let (request, _) = crate::chat_tests::read_request(&stream);
                 if request.starts_with("GET") {
                     let models = r#"{"data": []}"#;
@@ -360,31 +362,62 @@ fn a_shorter_window_keeps_the_sidebar_clear_of_the_toolbar_at_once() {
 }
 
 /// Leaving vector edit swaps its narrower pill for the main toolbar, which reaches over the
-/// sidebar: the first frame after, the sidebar already keeps clear of the main toolbar.
+/// sidebar: by command, or by a double-click on the empty canvas, which the canvas takes in the
+/// middle of a frame. In every frame the sidebar keeps clear of the pill drawn in it.
 #[test]
 fn leaving_vector_edit_keeps_the_sidebar_clear_of_the_wider_toolbar_at_once() {
-    let mut s = Session::new();
-    let shape = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
-    s.execute("select.set", &json!({"ids": [shape]})).unwrap();
-    let mut u = Ui::new(s);
-    u.screen = egui::vec2(960.0, 900.0);
-    u.app.ui.left_tab = crate::LeftTab::Agent;
-    u.app.run("vector.edit.begin", json!({"id": shape}));
-    u.ctx.enable_accesskit();
-    for _ in 0..3 {
-        u.frame(vec![]);
+    for by_double_click in [false, true] {
+        let mut s = Session::new();
+        let shape = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [shape]})).unwrap();
+        let mut u = Ui::new(s);
+        u.screen = egui::vec2(960.0, 900.0);
+        u.app.ui.left_tab = crate::LeftTab::Agent;
+        u.app.run("vector.edit.begin", json!({"id": shape}));
+        u.ctx.enable_accesskit();
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        // The pill drawn and Send: the toolbar's node takes the pill's bounds.
+        let drawn = |out: &egui::FullOutput| {
+            let pill = nodes_in(out, Role::Toolbar).into_iter().find(|(l, _)| l == "Tools").map(|(_, r)| r).expect("the toolbar");
+            let send = nodes_in(out, Role::Button).into_iter().find(|(l, _)| l == "Send").map(|(_, r)| r).expect("Send on screen");
+            assert!(
+                !pill.x_range().contains(send.center().x) || send.max.y < pill.min.y,
+                "double-click: {by_double_click}, Send {send:?} is above the toolbar {pill:?} reaching its column"
+            );
+            pill
+        };
+        let canvas = u.app.canvas.rect;
+        let editing = drawn(&u.frame_output(vec![]));
+        assert!(canvas.x_range().contains(editing.min.x), "the vector edit pill {editing:?} fits the canvas {canvas:?}");
+        let mut outs = Vec::new();
+        if by_double_click {
+            // Empty canvas, well clear of the shape.
+            let shape = Rect::from_two_pos(u.app.to_screen(0.0, 0.0), u.app.to_screen(100.0, 100.0));
+            let p = pos2(canvas.max.x - 40.0, canvas.min.y + 120.0);
+            assert!(!shape.expand(40.0).contains(p), "{p:?} is off the shape at {shape:?}");
+            u.frame(vec![Event::PointerMoved(p)]);
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    let press = Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                    outs.push(u.frame_output(vec![press]));
+                }
+            }
+        } else {
+            u.app.run("vector.edit.end", json!({}));
+        }
+        outs.push(u.frame_output(vec![]));
+        for out in &outs {
+            drawn(out);
+        }
+        assert!(u.app.session.ds().unwrap().vector_edit.is_none(), "double-click: {by_double_click}, vector edit ended");
+        let bar = drawn(&outs[outs.len() - 1]);
+        assert!(
+            bar.width() > editing.width() && bar.min.x < canvas.min.x,
+            "double-click: {by_double_click}, the main toolbar {bar:?} reaches over the sidebar"
+        );
     }
-    // The pill drawn: the toolbar's node takes its bounds.
-    let pill = |out: &egui::FullOutput| nodes_in(out, Role::Toolbar).into_iter().find(|(l, _)| l == "Tools").map(|(_, r)| r).expect("the toolbar");
-    let canvas = u.app.canvas.rect;
-    let editing = pill(&u.frame_output(vec![]));
-    assert!(canvas.x_range().contains(editing.min.x), "the vector edit pill {editing:?} fits the canvas {canvas:?}");
-    u.app.run("vector.edit.end", json!({}));
-    let out = u.frame_output(vec![]);
-    let bar = pill(&out);
-    let send = nodes_in(&out, Role::Button).into_iter().find(|(l, _)| l == "Send").map(|(_, r)| r).expect("Send on screen");
-    assert!(bar.x_range().contains(send.center().x), "the main toolbar {bar:?} reaches Send's column {send:?}");
-    assert!(send.max.y < bar.min.y, "in the first frame, Send {send:?} is above the main toolbar {bar:?}");
 }
 
 /// The Move tool's middle x after a trackpad scroll of `delta` over it, on a canvas too narrow

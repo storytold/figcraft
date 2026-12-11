@@ -474,7 +474,9 @@ impl FigApp {
         };
         let room = ui.available_rect_before_wrap();
         let rows = room.y_range();
-        let bar = self.toolbar_footprint(&ctx, room, left_open.then_some(left_w), right_open.then_some(right_w), !hidden && mobile.is_none());
+        // The toolbar's pill, taken once, so the sidebars make room for the one it draws.
+        let pill = (!hidden && mobile.is_none()).then(|| toolbar::kind(self));
+        let bar = self.toolbar_footprint(&ctx, room, left_open.then_some(left_w), right_open.then_some(right_w), pill);
         let mut edges: Vec<(&str, f32, f32, f32)> = Vec::new();
         // The x of the edge facing the canvas of a panel `w` wide on the window's start (left)
         // side, or its end side, and which way a drag to the right sizes it.
@@ -536,18 +538,18 @@ impl FigApp {
             // Zoom to selection (0 when it's hidden), in the canvas's rect: set first, as the canvas's
             // first sizing may fit a join link's layer.
             let rect = ui.max_rect();
-            let inset = if !hidden && mobile.is_none() { f64::from(rect.max.y - toolbar::covered_top(self, rect)) } else { 0.0 };
+            let inset = pill.map_or(0.0, |pill| f64::from(rect.max.y - toolbar::covered_top(pill, rect)));
             if let Ok(ds) = self.session.ds_mut() {
                 ds.view.bottom_inset = inset;
             }
             canvas::show(self, ui, &mut worker);
             self.worker = Some(worker);
-            if !hidden && mobile.is_none() {
+            if let Some(pill) = pill {
                 ui.scope_builder(egui::UiBuilder::new().id_salt("toolbar"), |ui| {
                     // Painted and pressed over the sidebars where the canvas is narrower than it.
                     ui.set_clip_rect(ctx.content_rect());
                     a11y::container(ui, egui::accesskit::Role::Toolbar, i18n::tr("Tools"));
-                    toolbar::show(self, ui);
+                    toolbar::show(self, ui, pill);
                 });
             }
         });

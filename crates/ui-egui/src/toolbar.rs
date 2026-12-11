@@ -64,7 +64,7 @@ fn glyph_rect(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), vec2(GLYPH, GLYPH))
 }
 
-struct Group {
+pub(crate) struct Group {
     key: &'static str,
     /// The flyout button's name for screen readers.
     name: &'static str,
@@ -171,20 +171,23 @@ fn remembered(ui: &Ui, key: &str, default: ToolId) -> ToolId {
     ui.data(|d| d.get_temp::<u8>(egui::Id::unique(("tb_last", key)))).and_then(|i| ToolId::ALL.get(i as usize).copied()).unwrap_or(default)
 }
 
-/// The pill the toolbar shows.
+/// The pill the toolbar shows. Taken once a frame, before the sidebars make room for it, so they and
+/// the toolbar agree on it even when the canvas changes the mode under it (a double-click that ends
+/// vector edit): the new pill shows the next frame.
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     /// A file you can't edit now (view only, or on its way to a server), and why: moving around only.
     ViewOnly(&'static str),
     /// Vector edit mode swaps the tools for the edit tools, with the one in use.
     Edit(VTool),
     /// So does the shape builder, for its merge/remove modes.
     Builder,
-    Main,
+    /// The main tools: these groups, and whether the file is a board.
+    Main(&'static [Group], bool),
 }
 
 /// The pill the toolbar shows for the app as it is now.
-fn kind(app: &FigApp) -> Kind {
+pub(crate) fn kind(app: &FigApp) -> Kind {
     if let Some(why) = app.session.active_read_only() {
         Kind::ViewOnly(why)
     } else if let Some(tool) = app.session.ds().ok().and_then(|d| d.vector_edit.as_ref()).map(|v| v.tool) {
@@ -192,35 +195,48 @@ fn kind(app: &FigApp) -> Kind {
     } else if app.session.tool.tool == ToolId::ShapeBuilder {
         Kind::Builder
     } else {
-        Kind::Main
+        let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        Kind::Main(groups_for(app, board), board)
     }
 }
 
-pub fn show(app: &mut FigApp, ui: &mut Ui) {
+/// Whether `drawn` is still the pill for the app as it is now.
+fn current(app: &FigApp, drawn: Kind) -> bool {
+    match (drawn, kind(app)) {
+        (Kind::ViewOnly(a), Kind::ViewOnly(b)) => a == b,
+        (Kind::Edit(a), Kind::Edit(b)) => a == b,
+        (Kind::Builder, Kind::Builder) => true,
+        (Kind::Main(a, x), Kind::Main(b, y)) => std::ptr::eq(a, b) && x == y,
+        _ => false,
+    }
+}
+
+/// Draws the pill `kind` (the frame's [`kind`]), and another frame when the app has moved on from it.
+pub(crate) fn show(app: &mut FigApp, ui: &mut Ui, kind: Kind) {
     let t = Tokens::get(ui.ctx());
     let canvas = app.canvas.rect;
     app.ui.actions_rect = None;
-    match kind(app) {
+    match kind {
         Kind::ViewOnly(why) => view_only_toolbar(app, ui, why),
         Kind::Edit(tool) => edit_toolbar(app, ui, tool),
         Kind::Builder => builder_toolbar(app, ui),
-        Kind::Main => {
-            let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-            main_toolbar(app, ui, canvas, &t, board);
-        }
+        Kind::Main(groups, board) => main_toolbar(app, ui, canvas, &t, groups, board),
+    }
+    if !current(app, kind) {
+        ui.ctx().request_repaint();
     }
 }
 
-/// How wide the pill [`show`] draws for the app as it is now asks to be, measured before it draws.
-fn width(app: &FigApp, ctx: &egui::Context) -> f32 {
-    match kind(app) {
+/// How wide the pill `kind` asks to be, measured before it draws.
+fn width(kind: Kind, app: &FigApp, ctx: &egui::Context) -> f32 {
+    match kind {
         Kind::ViewOnly(why) => {
             let (tools, label, _) = view_only_parts(why);
             view_only_width(tools.len(), badge_text(ctx, label).size().x)
         }
         Kind::Edit(_) => edit_width(),
         Kind::Builder => builder_width(builder_hint(ctx, app).size().x),
-        Kind::Main => bar_width(app),
+        Kind::Main(groups, board) => main_width(groups, board),
     }
 }
 
@@ -242,21 +258,20 @@ fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
     }
 }
 
-/// The top of what the toolbar covers on the canvas at `canvas`: the pill's top edge, or with the
+/// The top of what the pill `kind` covers on the canvas at `canvas`: the pill's top edge, or with the
 /// main toolbar's standing drawing tools shown (Draw mode), the top of the room they take above it.
-pub(crate) fn covered_top(app: &FigApp, canvas: Rect) -> f32 {
+pub(crate) fn covered_top(kind: Kind, canvas: Rect) -> f32 {
     let pill = pill_rect(canvas, canvas, 0.0);
-    let main = matches!(kind(app), Kind::Main);
-    let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-    if main && groups_for(app, board).iter().any(|g| g.stand) { stand_rect(pill).min.y } else { pill.min.y }
+    let stands = matches!(kind, Kind::Main(groups, _) if groups.iter().any(|g| g.stand));
+    if stands { stand_rect(pill).min.y } else { pill.min.y }
 }
 
-/// What the toolbar covers under the canvas at `canvas` in the window `ctx` shows, over the canvas
-/// and the sidebars it reaches across: the pill it draws for the app as it is now, up to
-/// [`covered_top`]. Measured, so it works before the toolbar draws, for the canvas's place this frame.
-pub(crate) fn covered(app: &FigApp, ctx: &egui::Context, canvas: Rect) -> Rect {
-    let pill = pill_rect(canvas, ctx.content_rect(), width(app, ctx));
-    pill.with_min_y(covered_top(app, canvas).min(pill.min.y))
+/// What the pill `kind` covers under the canvas at `canvas` in the window `ctx` shows, over the canvas
+/// and the sidebars it reaches across, up to [`covered_top`]. Measured, so it works before the
+/// toolbar draws, for the canvas's place this frame.
+pub(crate) fn covered(kind: Kind, app: &FigApp, ctx: &egui::Context, canvas: Rect) -> Rect {
+    let pill = pill_rect(canvas, ctx.content_rect(), width(kind, app, ctx));
+    pill.with_min_y(covered_top(kind, canvas).min(pill.min.y))
 }
 
 /// How far above its `bottom` a sidebar spanning `x` ends its content so it comes clear of what the
@@ -284,8 +299,7 @@ fn main_width(groups: &[Group], board: bool) -> f32 {
 
 /// The main toolbar pill: the tool groups with their flyouts, Actions, then the
 /// Draw · Design · Prototype · Animation · Inspect mode switcher (on a board, its two buttons).
-fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: bool) {
-    let groups = groups_for(app, board);
+fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, groups: &'static [Group], board: bool) {
     let width = main_width(groups, board);
     let rect = pill(ui, &mut app.ui.nav, canvas, width, t);
     let row = Row::new(app, rect);
@@ -605,7 +619,8 @@ fn view_only_width(tools: usize, words: f32) -> f32 {
 fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
     let t = Tokens::get(ui.ctx());
     // The editing tools are off: the tool falls back to moving around.
-    if !figcraft_engine::live::tool_left(why, app.session.tool.tool) {
+    // Still can't: the pill is the frame's, from before the canvas's input.
+    if app.session.active_read_only() == Some(why) && !figcraft_engine::live::tool_left(why, app.session.tool.tool) {
         app.run("tool.set", json!({"tool": "move"}));
     }
     let (tools, label, badge_icon) = view_only_parts(why);
