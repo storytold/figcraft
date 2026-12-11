@@ -13,7 +13,7 @@ name = "Türkçe"
 [ui]
 "% of all commits" = "Tüm commit'lerin %'si"
 "(no longer published)" = "(artık yayımlanmıyor)"
-"({n} warnings: some entries were skipped)" = { other = "({n} uyarı: bazı girdiler atlandı)" }
+"({n} warnings: some entries were skipped)" = { other = "({n} uyarı: bazı girdiler atlandı)", one = "({n} uyarı: bazı girdiler atlandı)"}
 "+ Create variable" = "+ Değişken oluştur"
 ", changed" = ", değiştirildi"
 ".fig (experimental)" = ".fig (deneysel)"
@@ -498,11 +498,11 @@ name = "Türkçe"
 "Export settings" = "Dışa aktarma ayarları"
 "Export variables" = "Değişkenleri dışa aktar"
 "Export {name}" = "Dışa aktar: {name}"
-"Export {n} layers" = { other = "{n} katmanı dışa aktar" }
+"Export {n} layers" = { other = "{n} katmanı dışa aktar", one = "{n} katmanı dışa aktar"}
 "Exported {file}" = "Dışa aktarıldı: {file}"
 "Exported {name}" = "Dışa aktarıldı: {name}"
-"Exported {name}; {n} kinds of content were left out" = { other = "Dışa aktarıldı: {name}; {n} tür içerik dışarıda bırakıldı" }
-"Exported {n} files" = { other = "{n} dosya dışa aktarıldı" }
+"Exported {name}; {n} kinds of content were left out" = { other = "Dışa aktarıldı: {name}; {n} tür içerik dışarıda bırakıldı", one = "Dışa aktarıldı: {name}; {n} tür içerik dışarıda bırakıldı"}
+"Exported {n} files" = { other = "{n} dosya dışa aktarıldı", one = "{n} dosya dışa aktarıldı"}
 "Export…" = "Dışa aktar…"
 "Expose properties to instances" = "Özellikleri örneklere aç"
 "Exposure" = "Pozlama"
@@ -521,7 +521,7 @@ name = "Türkçe"
 "File not found" = "Dosya bulunamadı"
 "File published" = "Dosya yayımlandı"
 "Files aren't end-to-end encrypted: the server's operator can read them." = "Dosyalar uçtan uca şifrelenmez: sunucunun işletmecisi onları okuyabilir."
-"Files nobody opens for {n} days are deleted." = { other = "{n} gün boyunca kimsenin açmadığı dosyalar silinir." }
+"Files nobody opens for {n} days are deleted." = { other = "{n} gün boyunca kimsenin açmadığı dosyalar silinir.", one = "{n} gün boyunca kimsenin açmadığı dosyalar silinir."}
 "Fill" = "Dolgu"
 "Fill (fr)" = "Doldur (fr)"
 "Fill container" = "Kapsayıcıyı doldur"
@@ -653,7 +653,7 @@ name = "Türkçe"
 "Import variables" = "Değişkenleri içe aktar"
 "Imported document" = "İçe aktarılan belge"
 "Imported {name}" = "İçe aktarıldı: {name}"
-"Imported {n} new variables, updated {updated}" = { other = "{n} yeni değişken içe aktarıldı, {updated} güncellendi" }
+"Imported {n} new variables, updated {updated}" = { other = "{n} yeni değişken içe aktarıldı, {updated} güncellendi", one = "{n} yeni değişken içe aktarıldı, {updated} güncellendi"}
 "Import…" = "İçe aktar…"
 "In an instance, this comes from the main component" = "Bir örnekte bu, ana bileşenden gelir"
 "In the browser you can join sessions the desktop app hosts and files on a FigCraft server. A page opened over https reaches other computers only through wss:// links (a server behind TLS)." = "Tarayıcıda, masaüstü uygulamasının barındırdığı oturumlara ve bir FigCraft sunucusundaki dosyalara katılabilirsiniz. https üzerinden açılan bir sayfa diğer bilgisayarlara yalnızca wss:// bağlantılarıyla (TLS arkasındaki bir sunucu) ulaşır."
@@ -1023,7 +1023,7 @@ name = "Türkçe"
 "Paste a team library link (a view link)" = "Bir ekip kitaplığı bağlantısı yapıştırın (görüntüleme bağlantısı)"
 "Paste here" = "Buraya yapıştır"
 "Paste to replace" = "Değiştirmek için yapıştır"
-"Pasted design layers; {n} kinds of content were left out" = { other = "Tasarım katmanları yapıştırıldı; {n} tür içerik dışarıda bırakıldı" }
+"Pasted design layers; {n} kinds of content were left out" = { other = "Tasarım katmanları yapıştırıldı; {n} tür içerik dışarıda bırakıldı", one = "Tasarım katmanları yapıştırıldı; {n} tür içerik dışarıda bırakıldı"}
 "Pattern" = "Desen"
 "Pattern alignment" = "Desen hizalaması"
 "Pattern scale" = "Desen ölçeği"
@@ -1421,8 +1421,8 @@ name = "Türkçe"
 "Swap to {name}" = "{name} ile değiştir"
 "Swap width and height" = "Genişlik ve yüksekliği değiştir"
 "Swapped instance" = "Değiştirilmiş örnek"
-"Swapped {n} assets" = { other = "{n} varlık değiştirildi" }
-"Swapped {n} assets; {missed} had no match and still use the old library" = { other = "{n} varlık değiştirildi; {missed} için eşleşme bulunamadı ve hâlâ eski kitaplığı kullanıyor" }
+"Swapped {n} assets" = { other = "{n} varlık değiştirildi", one = "{n} varlık değiştirildi"}
+"Swapped {n} assets; {missed} had no match and still use the old library" = { other = "{n} varlık değiştirildi; {missed} için eşleşme bulunamadı ve hâlâ eski kitaplığı kullanıyor", one = "{n} varlık değiştirildi; {missed} için eşleşme bulunamadı ve hâlâ eski kitaplığı kullanıyor"}
 "Sweep" = "Tarama"
 "System" = "Sistem"
 "Tab / Shift+Tab" = "Tab / Shift+Tab"
@@ -1622,7 +1622,7 @@ name = "Türkçe"
 "Zoom to selection" = "Seçime yakınlaştır"
 "Zoom tool: click to zoom in, drag an area" = "Yakınlaştırma aracı: yakınlaştırmak için tıklayın, bir alan sürükleyin"
 "Zoom tool: zoom out" = "Yakınlaştırma aracı: uzaklaştır"
-"and {n} more" = { other = "ve {n} tane daha" }
+"and {n} more" = { other = "ve {n} tane daha", one = "ve {n} tane daha"}
 "bleed marks" = "taşma payı işaretleri"
 "by {author}" = "yazan: {author}"
 "call any command its access allows" = "erişiminin izin verdiği her komutu çağırmak"
@@ -1769,39 +1769,39 @@ name = "Türkçe"
 "{name}, in a live session" = "{name}, canlı oturumda"
 "{name}, online, open only to you" = "{name}, çevrimiçi, yalnızca size açık"
 "{name}, {kind}, {w} by {h}, selected" = "{name}, {kind}, {w} × {h}, seçili"
-"{n} added" = { other = "{n} eklendi" }
-"{n} autosave versions" = { other = "{n} otomatik kayıt sürümü" }
-"{n} changed" = { other = "{n} değişti" }
-"{n} columns" = { other = "{n} sütun" }
-"{n} components" = { other = "{n} bileşen" }
-"{n} components and styles have newer versions" = { other = "{n} bileşen ve stilin daha yeni sürümü var" }
-"{n} conflicts to resolve" = { other = "Çözülecek {n} çakışma" }
-"{n} days ago" = { other = "{n} gün önce" }
-"{n} files" = { other = "{n} dosya" }
-"{n} hours ago" = { other = "{n} saat önce" }
-"{n} instances" = { other = "{n} örnek" }
-"{n} layers" = { other = "{n} katman" }
-"{n} layers as one file" = { other = "Tek dosya olarak {n} katman" }
-"{n} layers selected" = { other = "{n} katman seçili" }
-"{n} layers · {parts}" = { other = "{n} katman · {parts}" }
-"{n} matches" = { other = "{n} eşleşme" }
+"{n} added" = { other = "{n} eklendi", one = "{n} eklendi"}
+"{n} autosave versions" = { other = "{n} otomatik kayıt sürümü", one = "{n} otomatik kayıt sürümü"}
+"{n} changed" = { other = "{n} değişti", one = "{n} değişti"}
+"{n} columns" = { other = "{n} sütun", one = "{n} sütun"}
+"{n} components" = { other = "{n} bileşen", one = "{n} bileşen"}
+"{n} components and styles have newer versions" = { other = "{n} bileşen ve stilin daha yeni sürümü var", one = "{n} bileşen ve stilin daha yeni sürümü var"}
+"{n} conflicts to resolve" = { other = "Çözülecek {n} çakışma", one = "Çözülecek {n} çakışma"}
+"{n} days ago" = { other = "{n} gün önce", one = "{n} gün önce"}
+"{n} files" = { other = "{n} dosya", one = "{n} dosya"}
+"{n} hours ago" = { other = "{n} saat önce", one = "{n} saat önce"}
+"{n} instances" = { other = "{n} örnek", one = "{n} örnek"}
+"{n} layers" = { other = "{n} katman", one = "{n} katman"}
+"{n} layers as one file" = { other = "Tek dosya olarak {n} katman", one = "Tek dosya olarak {n} katman"}
+"{n} layers selected" = { other = "{n} katman seçili", one = "{n} katman seçili"}
+"{n} layers · {parts}" = { other = "{n} katman · {parts}", one = "{n} katman · {parts}"}
+"{n} matches" = { other = "{n} eşleşme", one = "{n} eşleşme"}
 "{n} min" = "{n} dk"
-"{n} minutes ago" = { other = "{n} dakika önce" }
-"{n} months ago" = { other = "{n} ay önce" }
-"{n} more notes omitted from this report" = { other = "{n} not daha bu rapora alınmadı" }
+"{n} minutes ago" = { other = "{n} dakika önce", one = "{n} dakika önce"}
+"{n} months ago" = { other = "{n} ay önce", one = "{n} ay önce"}
+"{n} more notes omitted from this report" = { other = "{n} not daha bu rapora alınmadı", one = "{n} not daha bu rapora alınmadı"}
 "{n} of {total}" = "{n} / {total}"
-"{n} people joined" = { other = "{n} kişi katıldı" }
-"{n} preferred components" = { other = "{n} tercih edilen bileşen" }
-"{n} ready" = { other = "{n} hazır" }
-"{n} removed" = { other = "{n} kaldırıldı" }
-"{n} replies" = { other = "{n} yanıt" }
-"{n} rows" = { other = "{n} satır" }
-"{n} styles" = { other = "{n} stil" }
-"{n} variables" = { other = "{n} değişken" }
-"{n} votes" = { other = "{n} oy" }
-"{n} votes left" = { other = "{n} oy kaldı" }
-"{n} weeks ago" = { other = "{n} hafta önce" }
-"{n} years ago" = { other = "{n} yıl önce" }
+"{n} people joined" = { other = "{n} kişi katıldı", one = "{n} kişi katıldı"}
+"{n} preferred components" = { other = "{n} tercih edilen bileşen", one = "{n} tercih edilen bileşen"}
+"{n} ready" = { other = "{n} hazır", one = "{n} hazır"}
+"{n} removed" = { other = "{n} kaldırıldı", one = "{n} kaldırıldı"}
+"{n} replies" = { other = "{n} yanıt", one = "{n} yanıt"}
+"{n} rows" = { other = "{n} satır", one = "{n} satır"}
+"{n} styles" = { other = "{n} stil", one = "{n} stil"}
+"{n} variables" = { other = "{n} değişken", one = "{n} değişken"}
+"{n} votes" = { other = "{n} oy", one = "{n} oy"}
+"{n} votes left" = { other = "{n} oy kaldı", one = "{n} oy kaldı"}
+"{n} weeks ago" = { other = "{n} hafta önce", one = "{n} hafta önce"}
+"{n} years ago" = { other = "{n} yıl önce", one = "{n} yıl önce"}
 "{n}d" = "{n} g"
 "{n}h" = "{n} sa"
 "{n}m" = "{n} dk"
@@ -1872,7 +1872,7 @@ name = "Türkçe"
 "Ctrl+Alt+← ↑ → ↓" = "Ctrl+Alt+← ↑ → ↓"
 "Ctrl+click a padding field" = "Bir iç boşluk alanına Ctrl+tıklayın"
 "Dart constants for Flutter…" = "Flutter için Dart sabitleri…"
-"Delete {n} variables" = { other = "{n} değişkeni sil" }
+"Delete {n} variables" = { other = "{n} değişkeni sil", one = "{n} değişkeni sil"}
 "Detach calculation" = "Hesaplamayı ayır"
 "Developer Mode only inspects: switch to Design (Shift+D) to edit" = "Geliştirici Modu yalnızca inceler: düzenlemek için Tasarım (Shift+D) moduna geçin"
 "Disconnected. Reconnecting…" = "Bağlantı kesildi. Yeniden bağlanılıyor…"
@@ -1893,8 +1893,8 @@ name = "Türkçe"
 "Everyone who reaches this server can open these files while they are shared." = "Bu sunucuya erişebilen herkes, paylaşıldıkları sürece bu dosyaları açabilir."
 "Exact only" = "Yalnızca birebir"
 "Expand the interface" = "Arayüzü genişlet"
-"Exported {name}; {n} kinds of content were changed or left out" = { other = "{name} dışa aktarıldı; {n} tür içerik değiştirildi veya dışarıda bırakıldı" }
-"Exported {n} files; some content was changed or left out" = { other = "{n} dosya dışa aktarıldı; bazı içerikler değiştirildi veya dışarıda bırakıldı" }
+"Exported {name}; {n} kinds of content were changed or left out" = { other = "{name} dışa aktarıldı; {n} tür içerik değiştirildi veya dışarıda bırakıldı", one = "{name} dışa aktarıldı; {n} tür içerik değiştirildi veya dışarıda bırakıldı"}
+"Exported {n} files; some content was changed or left out" = { other = "{n} dosya dışa aktarıldı; bazı içerikler değiştirildi veya dışarıda bırakıldı", one = "{n} dosya dışa aktarıldı; bazı içerikler değiştirildi veya dışarıda bırakıldı"}
 "Extra large" = "Çok büyük"
 "FigCraft couldn't open its window: {error}" = "FigCraft penceresini açamadı: {error}"
 "FigCraft stopped because of an internal error." = "FigCraft bir iç hata nedeniyle durdu."
@@ -1934,7 +1934,7 @@ name = "Türkçe"
 "Nothing counted yet" = "Henüz sayılan bir şey yok"
 "Nothing to pick: the page is empty" = "Seçilecek bir şey yok: sayfa boş"
 "Opening the file…" = "Dosya açılıyor…"
-"Opening {n} files as new files" = { other = "{n} dosya yeni dosya olarak açılıyor" }
+"Opening {n} files as new files" = { other = "{n} dosya yeni dosya olarak açılıyor", one = "{n} dosya yeni dosya olarak açılıyor"}
 "Other" = "Diğer"
 "Past 30 days" = "Son 30 gün"
 "Past 90 days" = "Son 90 gün"
@@ -2059,9 +2059,9 @@ name = "Türkçe"
 "{insertions} · {detachments}" = "{insertions} · {detachments}"
 "{key} is the shortcut of {commands}." = "{key} şunların kısayolu: {commands}."
 "{name}, disconnected from its live session" = "{name}, canlı oturum bağlantısı kesildi"
-"{n} detached" = { other = "{n} ayrıldı" }
-"{n} inserted" = { other = "{n} eklendi" }
-"{n} text layers" = { other = "{n} metin katmanı" }
+"{n} detached" = { other = "{n} ayrıldı", one = "{n} ayrıldı"}
+"{n} inserted" = { other = "{n} eklendi", one = "{n} eklendi"}
+"{n} text layers" = { other = "{n} metin katmanı", one = "{n} metin katmanı"}
 "{percent}%" = "%{percent}"
 "{period}: {counts}" = "{period}: {counts}"
 "{used} · {detached}" = "{used} · {detached}"
@@ -2274,7 +2274,7 @@ name = "Türkçe"
 "Curve" = "Eğri"
 "Custom order" = "Özel sıra"
 "Uno Platform theme resources…" = "Uno Platform tema kaynakları…"
-"Change style ({n} local changes)" = { other = "Stili değiştir ({n} yerel değişiklik)" }
+"Change style ({n} local changes)" = { other = "Stili değiştir ({n} yerel değişiklik)", one = "Stili değiştir ({n} yerel değişiklik)"}
 "Close {name}" = "{name} öğesini kapat"
 "Code block" = "Kod bloğu"
 "Collapse layers" = "Katmanları daralt"
@@ -2324,9 +2324,9 @@ name = "Türkçe"
 "{name}\nClick to place it in the middle of the view." = "{name}\nGörünümün ortasına yerleştirmek için tıklayın."
 "{name} ({licence})" = "{name} ({licence})"
 "{name} is not an image this app reads: {error}" = "{name} bu uygulamanın okuyabildiği bir görüntü değil: {error}"
-"{n} files couldn't be reopened" = { other = "{n} dosya yeniden açılamadı" }
-"{n} layers as PNGs in an app project's folders" = { other = "Bir uygulama projesinin klasörlerinde PNG olarak {n} katman" }
-"{n} layers were left out: too many files for one export" = { other = "{n} katman dışarıda bırakıldı: tek bir dışa aktarma için çok fazla dosya" }
+"{n} files couldn't be reopened" = { other = "{n} dosya yeniden açılamadı", one = "{n} dosya yeniden açılamadı"}
+"{n} layers as PNGs in an app project's folders" = { other = "Bir uygulama projesinin klasörlerinde PNG olarak {n} katman", one = "Bir uygulama projesinin klasörlerinde PNG olarak {n} katman"}
+"{n} layers were left out: too many files for one export" = { other = "{n} katman dışarıda bırakıldı: tek bir dışa aktarma için çok fazla dosya", one = "{n} katman dışarıda bırakıldı: tek bir dışa aktarma için çok fazla dosya"}
 "{n} s" = "{n} sn"
 "≈ ${cost} at API rates" = "API fiyatlarıyla ≈ ${cost}"
 "Dashes take numbers separated by semicolons" = "Kesik çizgiler noktalı virgülle ayrılmış sayılardır"
@@ -2346,7 +2346,7 @@ name = "Türkçe"
 "Embed CMYK profile" = "CMYK profilini göm"
 "Exact envelope" = "Tam zarf"
 "Export to folder…" = "Klasöre dışa aktar…"
-"Exported {file} with {n} warnings, first: {warning}" = { other = "{file} {n} uyarıyla dışa aktarıldı, ilki: {warning}" }
+"Exported {file} with {n} warnings, first: {warning}" = { other = "{file} {n} uyarıyla dışa aktarıldı, ilki: {warning}", one = "{file} {n} uyarıyla dışa aktarıldı, ilki: {warning}"}
 "File ID copied" = "Dosya kimliği kopyalandı"
 "Follow agent" = "Ajanı takip et"
 "From" = "Başlangıç"
@@ -2393,7 +2393,7 @@ name = "Türkçe"
 "PhotoCraft couldn't be started, so the image is shown in its folder: save it from any image editor to update the layer." = "PhotoCraft başlatılamadı, bu yüzden görüntü klasöründe gösteriliyor: katmanı güncellemek için onu herhangi bir görüntü düzenleyicisinden kaydedin."
 "Python" = "Python"
 "Quality" = "Kalite"
-"Reopened {n} unsaved files from the app's last run: save them to keep them" = { other = "Uygulamanın son çalışmasından {n} kaydedilmemiş dosya yeniden açıldı: saklamak için onları kaydedin" }
+"Reopened {n} unsaved files from the app's last run: save them to keep them" = { other = "Uygulamanın son çalışmasından {n} kaydedilmemiş dosya yeniden açıldı: saklamak için onları kaydedin", one = "Uygulamanın son çalışmasından {n} kaydedilmemiş dosya yeniden açıldı: saklamak için onları kaydedin"}
 "Redraw layers while dragging" = "Sürüklerken katmanları yeniden çiz"
 "Redraw layers while dragging off: only the outline moves" = "Sürüklerken katmanları yeniden çizme kapalı: yalnızca ana hat hareket eder"
 "Redraw layers while dragging on" = "Sürüklerken katmanları yeniden çizme açık"
@@ -2463,14 +2463,14 @@ name = "Türkçe"
 "table cells were snapped to their table's rows and columns" = "tablo hücreleri tablolarının satır ve sütunlarına oturtuldu"
 "tables whose rows and columns couldn't be told kept their cells' saved bounds" = "satırları ve sütunları belirlenemeyen tablolar hücrelerinin kayıtlı sınırlarını korudu"
 "the page hosting FigCraft opened another file before confirming it" = "FigCraft'ı barındıran sayfa onaylamadan önce başka bir dosya açtı"
-"the page hosting FigCraft didn't confirm it within {n} seconds" = { other = "FigCraft'ı barındıran sayfa {n} saniye içinde onaylamadı" }
+"the page hosting FigCraft didn't confirm it within {n} seconds" = { other = "FigCraft'ı barındıran sayfa {n} saniye içinde onaylamadı", one = "FigCraft'ı barındıran sayfa {n} saniye içinde onaylamadı"}
 "{collection} · {mode}" = "{collection} · {mode}"
 "{label}, branches and version history" = "{label}, dallar ve sürüm geçmişi"
 "{name} wasn't saved: {why}" = "{name} kaydedilmedi: {why}"
 "Preferences weren't saved: {why}" = "Tercihler kaydedilmedi: {why}"
 "{name}, branch of {file}" = "{name}, {file} dosyasının dalı"
-"{n} assets couldn't be exported" = { other = "{n} varlık dışa aktarılamadı" }
-"{n} text layers aren't math and stayed as they were" = { other = "{n} metin katmanı matematik değil ve olduğu gibi kaldı" }
+"{n} assets couldn't be exported" = { other = "{n} varlık dışa aktarılamadı", one = "{n} varlık dışa aktarılamadı"}
+"{n} text layers aren't math and stayed as they were" = { other = "{n} metin katmanı matematik değil ve olduğu gibi kaldı", one = "{n} metin katmanı matematik değil ve olduğu gibi kaldı"}
 "{time} / {duration}" = "{time} / {duration}"
 "Retry with higher import limits?" = "Daha yüksek içe aktarma sınırlarıyla yeniden denensin mi?"
 "Some layers were left out. Retrying opens a new tab and keeps the partial copy." = "Bazı katmanlar dışarıda bırakıldı. Yeniden denemek yeni bir sekme açar ve kısmi kopyayı saklar."
@@ -2485,7 +2485,7 @@ name = "Türkçe"
 "Load shortcuts from a file" = "Kısayolları bir dosyadan yükle"
 "Save your shortcuts to a file" = "Kısayollarınızı bir dosyaya kaydet"
 "Shortcuts loaded" = "Kısayollar yüklendi"
-"Shortcuts loaded; {n} entries were left out (listed in the notifications)" = { other = "Kısayollar yüklendi; {n} girdi dışarıda bırakıldı (bildirimlerde listelendi)" }
+"Shortcuts loaded; {n} entries were left out (listed in the notifications)" = { other = "Kısayollar yüklendi; {n} girdi dışarıda bırakıldı (bildirimlerde listelendi)", one = "Kısayollar yüklendi; {n} girdi dışarıda bırakıldı (bildirimlerde listelendi)"}
 "Left out of the shortcuts loaded: {warning}" = "Yüklenen kısayollardan çıkarıldı: {warning}"
 "{name} is too large to be a shortcuts file." = "{name} bir kısayol dosyası olamayacak kadar büyük."
 "Assign shortcut…" = "Kısayol ata…"
@@ -2501,7 +2501,7 @@ name = "Türkçe"
 "Preparing the upload…" = "Yükleme hazırlanıyor…"
 "Show files" = "Dosyaları göster"
 "Uploading {sent} of {total} ({percent}%)" = "{total} içinden {sent} yükleniyor (%{percent})"
-"Waiting for the server to confirm {n} changes…" = { other = "Sunucunun {n} değişikliği onaylaması bekleniyor…" }
+"Waiting for the server to confirm {n} changes…" = { other = "Sunucunun {n} değişikliği onaylaması bekleniyor…", one = "Sunucunun {n} değişikliği onaylaması bekleniyor…"}
 "Waiting for the server to confirm…" = "Sunucunun onaylaması bekleniyor…"
 "With the key of a server you run, see every file on it, those published with the key included. Stop sharing keeps a file on the server; Remove from server deletes it for everyone." = "Çalıştırdığınız bir sunucunun anahtarıyla, anahtarla yayımlananlar dahil üzerindeki her dosyayı görün. Paylaşmayı durdur dosyayı sunucuda tutar; Sunucudan kaldır onu herkes için siler."
 "code blocks in a language FigCraft doesn't highlight show as plain text" = "FigCraft'ın vurgulamadığı bir dildeki kod blokları düz metin olarak gösterilir"
@@ -2518,20 +2518,364 @@ name = "Türkçe"
 "stamps whose layers are damaged import as frames with their layers" = "katmanları hasarlı damgalar katmanlarıyla birlikte çerçeve olarak içe aktarılır"
 "tables whose cells don't fill a grid import as frames with their cells" = "hücreleri bir ızgarayı doldurmayan tablolar hücreleriyle birlikte çerçeve olarak içe aktarılır"
 "tables with merged cells import as frames with their cells" = "birleştirilmiş hücreli tablolar hücreleriyle birlikte çerçeve olarak içe aktarılır"
-"{n} changes not saved to the server yet" = { other = "{n} değişiklik henüz sunucuya kaydedilmedi" }
+"{n} changes not saved to the server yet" = { other = "{n} değişiklik henüz sunucuya kaydedilmedi", one = "{n} değişiklik henüz sunucuya kaydedilmedi"}
 "Find by drawing" = "Çizerek bul"
 "Clear drawing" = "Çizimi temizle"
 "Drawing area" = "Çizim alanı"
 "Draw an icon here" = "Buraya bir simge çizin"
 "Empty. Drag in it to draw an icon's shape; the icons most like it come first." = "Boş. Bir simgenin şeklini çizmek için içinde sürükleyin; ona en çok benzeyen simgeler önce gelir."
 "Most like your drawing first." = "Çiziminize en çok benzeyenler önce."
-"{n} strokes drawn" = { other = "{n} çizgi çizildi" }
+"{n} strokes drawn" = { other = "{n} çizgi çizildi", one = "{n} çizgi çizildi"}
 "Draw an icon's shape to find icons like it." = "Benzer simgeleri bulmak için bir simgenin şeklini çizin."
 "That's a single dot. Draw the icon's shape to find icons like it." = "Bu tek bir nokta. Benzer simgeleri bulmak için simgenin şeklini çizin."
 "The drawing has too many points. Clear it and draw again." = "Çizimde çok fazla nokta var. Temizleyip yeniden çizin."
 "The drawing can't be read. Clear it and draw again." = "Çizim okunamıyor. Temizleyip yeniden çizin."
 "Getting the icons ready to compare with your drawing…" = "Simgeler çiziminizle karşılaştırılmak üzere hazırlanıyor…"
 "None of these icons could be compared with a drawing. Search them by name instead." = "Bu simgelerin hiçbiri bir çizimle karşılaştırılamadı. Bunun yerine adlarıyla arayın."
+".fig file" = ".fig dosyası"
+".jam (experimental)" = ".jam (deneysel)"
+"1 day" = "1 gün"
+"7 days" = "7 gün"
+"A folder needs a name." = "Bir klasörün adı olmalı."
+"A server address alone lets it enable any library on that server. FigCraft connects to the server for it, and the library's components, styles and variables can reach your document. Import only plugins you trust." = "Yalnızca bir sunucu adresi, o sunucudaki herhangi bir kitaplığı etkinleştirmesine izin verir. FigCraft bunun için sunucuya bağlanır ve kitaplığın bileşenleri, stilleri ve değişkenleri belgenize ulaşabilir. Yalnızca güvendiğiniz eklentileri içe aktarın."
+"A video is already being exported" = "Bir video zaten dışa aktarılıyor"
+"Add `=` after `let {name}`" = "`let {name}` sonrasına `=` ekle"
+"Add a closing )" = "Kapanış parantezi `)` ekle"
+"Add a closing ) or a , between values" = "Kapanış parantezi `)` veya değerler arasına `,` ekle"
+"Add a copy beside" = "Yanına bir kopya ekle"
+"Add an empty frame beside" = "Yanına boş bir çerçeve ekle"
+"Add an operator, or `;` after a `let` line" = "Bir operatör veya `let` satırından sonra `;` ekle"
+"Add file" = "Dosya ekle"
+"Add file…" = "Dosya ekle…"
+"Add folders and files here from their menus" = "Klasörleri ve dosyaları menülerinden buraya ekle"
+"Add folders and files here from their menus." = "Klasörleri ve dosyaları menülerinden buraya ekleyin."
+"Add to favorites" = "Favorilere ekle"
+"Call `{name}` with its values in brackets" = "`{name}` fonksiyonunu değerleriyle birlikte köşeli parantez içinde çağır"
+"End the `let` line with `;`" = "`let` satırını `;` ile bitir"
+"End with the value to draw" = "Çizilecek değerle bitir"
+"Exporting video: frame {drawn} of {all}" = "Video dışa aktarılıyor: kare {drawn} / {all}"
+"Exporting video…" = "Video dışa aktarılıyor…"
+"Keep shader code under {max} characters" = "Shader kodunu {max} karakterin altında tut"
+"Name the value after `let`" = "Değere `let` sonrasında ad ver"
+"No function named `{name}`" = "`{name}` adında fonksiyon yok"
+"No input, parameter or value named `{name}`" = "`{name}` adında girdi, parametre veya değer yok"
+"Can't be played" = "Oynatılamıyor"
+"Couldn't open the embedded file." = "Gömülü dosya açılamadı."
+"FigCraft connects to these servers for it, and the libraries' components, styles and variables can reach your document. Install only plugins you trust." = "FigCraft bunun için bu sunuculara bağlanır ve kitaplıkların bileşenleri, stilleri ve değişkenleri belgenize ulaşabilir. Yalnızca güvendiğiniz eklentileri kurun."
+"FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. It can send what is in your document to these hosts, and what it reads can reach your document. Import only plugins you trust." = "FigCraft bunun için her isteği ({methods}) çerezleriniz veya girişleriniz olmadan yapar ve yönlendirmeleri izlemez. Belgenizdeki içeriği bu ana bilgisayarlara gönderebilir ve okuduğu içerik belgenize ulaşabilir. Yalnızca güvendiğiniz eklentileri içe aktarın."
+"FigCraft makes each request for it, without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Install only plugins you trust." = "FigCraft bunun için her isteği çerezleriniz veya girişleriniz olmadan yapar ve yönlendirmeleri izlemez. Okuduğu içerik belgenize ulaşabilir. Yalnızca güvendiğiniz eklentileri kurun."
+"It asks permission to enable team libraries from:" = "Şuradan ekip kitaplıklarını etkinleştirmek için izin istiyor:"
+"It asks permission to send data to and read from the web:" = "Webe veri göndermek ve webden okumak için izin istiyor:"
+"Only a view link can be embedded: this link could change the file." = "Yalnızca görüntüleme bağlantısı gömülebilir: bu bağlantı dosyayı değiştirebilir."
+"The embedded file isn't open any more." = "Gömülü dosya artık açık değil."
+"The video export stopped before it finished" = "Video dışa aktarma bitmeden durdu"
+"This address names no file to show." = "Bu adres gösterilecek bir dosya belirtmiyor."
+"Select the frame to animate from" = "Hareketlendirilecek çerçeveyi seç"
+"Something is missing at the end" = "Sonda bir şey eksik"
+"The shader code is nested too deeply" = "Shader kodu çok derin iç içe geçmiş"
+"This shader takes more than {max} steps for every pixel: make it simpler" = "Bu shader her piksel için {max} adımdan fazlasını alıyor: basitleştir"
+"Two parameters are named `{name}`" = "`{name}` adında iki parametre var"
+"Type shader code" = "Shader kodu yaz"
+"Unexpected ): there's no ( to close" = "Beklenmeyen ): kapatılacak ( yok"
+"Unexpected {char}" = "Beklenmeyen {char}"
+"Use at most {max} `let` names" = "En fazla {max} `let` adı kullan"
+"Use at most {max} parameters" = "En fazla {max} parametre kullan"
+"All folders" = "Tüm klasörler"
+"All pages" = "Tüm sayfalar"
+"All projects" = "Tüm projeler"
+"All types" = "Tüm türler"
+"Animate the selected frame's layers to the frame:" = "Seçili çerçevenin katmanlarını çerçeveye hareketlendir:"
+"Anyone on your network with this code can look at the file and comment on it, not change it, while this app stays open." = "Bu koda sahip ağınızdaki herkes, bu uygulama açıkken dosyaya bakabilir ve yorum yapabilir, değiştiremez."
+Apply = "Uygula"
+"Apply to all" = "Tümüne uygula"
+"Apply suggestions" = "Önerileri uygula"
+"Apply to all binds this layer's variables and leaves this style, which would drop them." = "'Tümüne uygula', bu katmanın değişkenlerini bağlar ve bu stili bırakır; bu da onları düşürür."
+"Variable in {collection}" = "{collection} içindeki değişken"
+"Waiting for the edit to finish…" = "Düzenlemenin bitmesi bekleniyor…"
+"Apply {match} to {property} of {layer}" = "{match} eşleşmesini {layer} katmanının {property} özelliğine uygula"
+"Check designs" = "Tasarımları denetle"
+"Find hard-coded values" = "Sabit kodlanmış değerleri bul"
+"Nothing found: no hard-coded value on this page matches a variable or style." = "Hiçbir şey bulunamadı: bu sayfadaki hiçbir sabit kodlanmış değer bir değişken veya stille eşleşmiyor."
+"Hard-coded values that match a variable or style: {n}" = "Bir değişkene veya stile eşleşen sabit kodlanmış değerler: {n}"
+"Values bound to a variable or style: {n}" = "Bir değişkene veya stile bağlı değerler: {n}"
+"Aspect ratio" = "En-boy oranı"
+Board = "Pano"
+Boards = "Panolar"
+"Clear filters" = "Filtreleri temizle"
+"Click on the prototype to leave one." = "Bir prototipten çıkmak için prototipe tıklayın."
+"Click or drag to place each image, or click a shape to fill it. Escape cancels." = "Her görseli yerleştirmek için tıklayın veya sürükleyin, ya da bir şekle tıklayıp doldurun. Escape iptal eder."
+"Contrast category" = "Kontrast kategorisi"
+Automatic = "Otomatik"
+"{category} (automatic)" = "{category} (otomatik)"
+"Large text" = "Büyük metin"
+"Normal text" = "Normal metin"
+Graphics = "Grafikler"
+"Click to use the nearest color that passes" = "Geçen en yakın rengi kullanmak için tıkla"
+"No color of this hue and opacity reaches the contrast needed" = "Bu ton ve opaklıkta hiçbir renk gereken kontrasta ulaşamıyor"
+"No solid color behind" = "Arkasında düz renk yok"
+"Colors to pick from" = "Seçilebilecek renkler"
+"Recent colors" = "Son kullanılan renkler"
+"Show the level's choice and where colors pass on the color area" = "Seviyenin seçimini ve renklerin renk alanında nerede geçtiğini göster"
+"`{name}` can't name a parameter: use letters, digits and _" = "`{name}` bir parametreyi adlandıramaz: harfler, rakamlar ve _ kullan"
+"`{name}` is already a name in shader code: rename the parameter" = "`{name}` shader kodunda zaten bir ad: parametreyi yeniden adlandır"
+"`{name}` is already a name: choose another" = "`{name}` zaten kullanılan bir ad: başka birini seç"
+"`{name}` takes 1 value, not {n}" = "`{name}` 1 değer alır, {n} değil"
+"`{name}` takes {want} values, not {n}" = "`{name}` {want} değer alır, {n} değil"
+"`{text}` isn't a number" = "`{text}` bir sayı değil"
+"{level} needs {needed}:1" = "{level} için gereken: {needed}:1"
+"sends to and reads from the web ({methods}): {hosts}" = "webe gönderir ve webden okur ({methods}): {hosts}"
+"{family} stays in {why}" = "{family}, {why} içinde kalır"
+"{kind} · {duration} ms · delay {delay} ms · {easing}" = "{kind} · {duration} ms · gecikme {delay} ms · {easing}"
+"Copied as Compose" = "Compose olarak kopyalandı"
+"Copied as SwiftUI" = "SwiftUI olarak kopyalandı"
+"Copy as Compose" = "Compose olarak kopyala"
+"Copy as SwiftUI" = "SwiftUI olarak kopyala"
+"Copy embed code" = "Gömme kodunu kopyala"
+"Couldn't save your folders and favorites: {error}" = "Klasörleriniz ve favorileriniz kaydedilemedi: {error}"
+"Created {when}" = "{when} oluşturuldu"
+"Move to" = "Şuraya taşı:"
+"Move to new group" = "Yeni gruba taşı"
+"Reaching {name}…" = "{name} adresine ulaşılıyor…"
+"Couldn't reach {name}: {reason}. Try again once its server is up." = "{name} adresine ulaşılamadı: {reason}. Sunucusu ayağa kalkınca tekrar deneyin."
+"Delete folder" = "Klasörü sil"
+"Delete folder…" = "Klasörü sil…"
+"Delete the folder {name}?" = "{name} klasörü silinsin mi?"
+"Documentation link" = "Belgeler bağlantısı"
+"View documentation" = "Belgeleri görüntüle"
+"Component documentation" = "Bileşen belgeleri"
+"Design file" = "Tasarım dosyası"
+"Design files" = "Tasarım dosyaları"
+"Drag files here, or choose Move to folder in a file's menu." = "Dosyaları buraya sürükleyin veya bir dosyanın menüsünden 'Klasöre taşı'yı seçin."
+"Drop to add audio" = "Ses eklemek için bırak"
+"Embed code copied" = "Gömme kodu kopyalandı"
+"Every animated layer's keyframes, easing and clips, for developers" = "Her hareketli katmanın anahtar kareleri, easing değerleri ve klipleri, geliştiriciler için"
+"Every frame of the timeline at its frame rate, as a WebM video" = "Zaman çizelgesinin her karesi, kare hızında, WebM videosu olarak"
+"Export report" = "Dışa aktarma raporu"
+"Exported as a copy; this document is unchanged" = "Kopya olarak dışa aktarıldı; bu belge değişmedi"
+"Fan out" = "Yelpaze gibi aç"
+Favorites = "Favoriler"
+"Ratings aren't available: this server is older than this app." = "Puanlamalar kullanılamıyor: bu sunucu bu uygulamadan eski."
+Rate = "Puanla"
+"Rated {average} out of 5" = "Puan: 5 üzerinden {average}"
+"No ratings yet" = "Henüz puanlama yok"
+"Your rating:" = "Puanınız:"
+"File located: it keeps its folder and favorite" = "Dosya bulundu: klasörü ve favorisi korunur"
+"Files you open or save show up here, and stay here when they leave Recents." = "Açtığınız veya kaydettiğiniz dosyalar burada görünür ve Son kullanılanlardan çıktıklarında da burada kalır."
+"Filter fonts" = "Yazı tiplerini filtrele"
+"Filter this page" = "Bu sayfayı filtrele"
+"Fit to text" = "Metne sığdır"
+"Folder name" = "Klasör adı"
+"Fold branches" = "Dalları katla"
+Folders = "Klasörler"
+"Fonts from this computer show here once text uses them" = "Bu bilgisayardaki yazı tipleri, bir metin onları kullanınca burada görünür"
+"Frame outlines off" = "Çerçeve ana hatları kapalı"
+"Frame outlines on" = "Çerçeve ana hatları açık"
+Free = "Ücretsiz"
+Guidelines = "Kılavuzlar"
+"Hidden layers left out of outline mode" = "Gizli katmanlar ana hat kipinin dışında bırakıldı"
+"Hidden layers shown in outline mode" = "Gizli katmanlar ana hat kipinde gösteriliyor"
+Hold = "Beklet"
+"Images to place: {n}" = "Yerleştirilecek görseller: {n}"
+"In this file" = "Bu dosyada"
+"Installed fonts" = "Yüklü yazı tipleri"
+"Its folder and favorite are forgotten; the file stays on your disk, and opening it again brings it back." = "Klasörü ve favorisi unutulur; dosya diskinizde kalır ve tekrar açmak onu geri getirir."
+"Key/Gamepad release" = "Tuş/Oyun kumandası bırakma"
+"Key/Gamepad release {key}" = "Tuş bırakma: {key}"
+"Layer names" = "Katman adları"
+"Layer type" = "Katman türü"
+"Layers keyed: {count}" = "Anahtarlanan katmanlar: {count}"
+"Layers put in fill the slot" = "İçine konulan katmanlar yuvayı doldurur"
+"Layout grids off" = "Yerleşim ızgaraları kapalı"
+"Layout grids on" = "Yerleşim ızgaraları açık"
+"Line {line}: {message}" = "Satır {line}: {message}"
+"Link dash and gap" = "Tire ve boşluğu bağla"
+"Links and codes stop working after" = "Bağlantılar ve kodlar şundan sonra çalışmaz olur:"
+"Locate file" = "Dosyayı bul"
+"Locate file…" = "Dosyayı bul…"
+Never = "Asla"
+"Mask outlines off" = "Maske ana hatları kapalı"
+"Mask outlines on" = "Maske ana hatları açık"
+"Motion timeline as JSON" = "Motion zaman çizelgesi JSON olarak"
+"Motion timeline as WebM video" = "Motion zaman çizelgesi WebM videosu olarak"
+"Move to folder" = "Klasöre taşı"
+"Moved to {folder}" = "{folder} klasörüne taşındı"
+"New folder" = "Yeni klasör"
+"New folder…" = "Yeni klasör…"
+"New shapes use the selected layer's color" = "Yeni şekiller seçili katmanın rengini kullanır"
+"Next match" = "Sonraki eşleşme"
+"No favorites yet" = "Henüz favori yok"
+"No file is deleted from your disk." = "Diskinizden hiçbir dosya silinmez."
+"No folders yet" = "Henüz klasör yok"
+"Maximum layers" = "En fazla katman"
+"Minimum layers" = "En az katman"
+"No other frames on this page" = "Bu sayfada başka çerçeve yok"
+"No projects yet" = "Henüz proje yok"
+"Shown in {family}" = "{family} yazı tipiyle gösteriliyor"
+"Nothing here matches" = "Burada eşleşen bir şey yok"
+"Nothing can go in until one is picked" = "Biri seçilene kadar hiçbir şey içine konamaz"
+"Object bounds left out of outline mode" = "Nesne sınırları ana hat kipinin dışında bırakıldı"
+"Object bounds shown in outline mode" = "Nesne sınırları ana hat kipinde gösteriliyor"
+"On press" = "Basışta"
+"On release" = "Bırakışta"
+"Only preferred components" = "Yalnızca tercih edilen bileşenler"
+"Only these components can go into the slot" = "Yalnızca bu bileşenler yuvaya girebilir"
+Original = "Orijinal"
+"Outline empty slots in instances" = "Kopyalardaki boş yuvaları ana hatla göster"
+"Other apps may not open every .jam file exported here." = "Diğer uygulamalar buradan dışa aktarılan her .jam dosyasını açamayabilir."
+"Split vector" = "Vektörü böl"
+Plasma = "Plazma"
+Piled = "Yığılmış"
+"Pixel grid off" = "Piksel ızgarası kapalı"
+"Pixel grid on" = "Piksel ızgarası açık"
+"Place all" = "Tümünü yerleştir"
+"Previous match" = "Önceki eşleşme"
+Projects = "Projeler"
+"Published with the library, for agents in files that use it: {names}. A document whose name starts with . or _ stays out." = "Kitaplıkla birlikte yayınlanır, onu kullanan dosyalardaki agentlar için: {names}. Adı . veya _ ile başlayan bir belge dışarıda kalır."
+"Remove from favorites" = "Favorilerden kaldır"
+"Remove from folder" = "Klasörden kaldır"
+"Remove from projects" = "Projelerden kaldır"
+"Remove from projects…" = "Projelerden kaldır…"
+"Remove {name} from your projects?" = "{name} projelerinizden kaldırılsın mı?"
+"Remove image" = "Görseli kaldır"
+"Rename…" = "Yeniden adlandır…"
+"Replace font" = "Yazı tipini değiştir"
+"Replace…" = "Değiştir…"
+Rings = "Halkalar"
+"Selected frame" = "Seçili çerçeve"
+"Whole file" = "Tüm dosya"
+Shader = "Shader"
+"Show this file read-only in another page; it follows every edit" = "Bu dosyayı başka bir sayfada salt okunur göster; her düzenlemeyi takip eder"
+"Silent in the browser" = "Tarayıcıda sessiz"
+"Silent in this build" = "Bu sürümde sessiz"
+"Silent: no sound output" = "Sessiz: ses çıkışı yok"
+Simplify = "Basitleştir"
+"Sketch file" = "Sketch dosyası"
+"Snap to geometry off" = "Geometriye yapışma kapalı"
+"Snap to geometry on" = "Geometriye yapışma açık"
+"Snap to objects off" = "Nesnelere yapışma kapalı"
+"Snap to objects on" = "Nesnelere yapışma açık"
+"Some text keeps its style: {why}" = "Bazı metinler stilini koruyor: {why}"
+"Select conflicting variants" = "Çakışan varyantları seç"
+"Spread into a grid" = "Izgara hâlinde yay"
+Stack = "Yığın"
+"Sun sticker" = "Güneş çıkartması"
+"Smile sticker" = "Gülümseme çıkartması"
+"Idea sticker" = "Fikir çıkartması"
+"Rocket sticker" = "Roket çıkartması"
+"Rainbow sticker" = "Gökkuşağı çıkartması"
+"Coffee sticker" = "Kahve çıkartması"
+"Live session: emote wheel (let go over one; a tap keeps it open)" = "Canlı oturum: duygu çarkı (üzerinde bırak; dokunmak açık tutar)"
+"Stylistic set {n}" = "Stil seti {n}"
+"Character variant {n}" = "Karakter varyantı {n}"
+Kerning = "Kerning"
+"Capital spacing" = "Büyük harf aralığı"
+"All small caps" = "Tümü küçük büyük harf"
+"Old-style figures" = "Eski usul rakamlar (old-style)"
+"Lining figures" = "Hizalı rakamlar (lining)"
+"Proportional figures" = "Oransal rakamlar"
+"Discretionary ligatures" = "İsteğe bağlı bitişiklikler (ligature)"
+Swashes = "Kuyruk süsleri (swash)"
+Ordinals = "Sıra sayıları"
+Swirl = "Girdap"
+"The exported file can't hold everything in this document yet. The notes list what was left out or changed in it; this document is unchanged." = "Dışa aktarılan dosya bu belgedeki her şeyi henüz tutamıyor. Notlar nelerin dışarıda bırakıldığını veya değiştirildiğini listeler; bu belge değişmemiştir."
+"The track keeps its place and timing here, and plays with the preview in the desktop app on Windows and macOS." = "Parça yerini ve zamanlamasını burada korur ve Windows ile macOS'taki masaüstü uygulamasında önizlemeyle birlikte oynatılır."
+"These codes and links stop working on {date}." = "Bu kodlar ve bağlantılar {date} tarihinde çalışmayı durdurur."
+"This folder is empty" = "Bu klasör boş"
+"This page's animation" = "Bu sayfanın animasyonu"
+"This version enables other team libraries than the one installed." = "Bu sürüm, kurulu olandan başka ekip kitaplıklarını da etkinleştirir."
+"Try another filter, or show all types." = "Başka bir filtre deneyin veya tüm türleri gösterin."
+"Variable fonts" = "Değişken yazı tipleri"
+"Version {version} is available. It enables other team libraries." = "{version} sürümü mevcut. Diğer ekip kitaplıklarını etkinleştirir."
+Waves = "Dalgalar"
+"Your folders and favorites are saved again" = "Klasörleriniz ve favorileriniz yeniden kaydedildi"
+"Your folders and favorites couldn't be read and start empty; no file was deleted (the damaged file is kept at {path})" = "Klasörleriniz ve favorileriniz okunamadı ve boş başlıyor; hiçbir dosya silinmedi (bozuk dosya {path} konumunda saklanıyor)"
+"Your folders and favorites couldn't be read, so changes to them won't be saved: {error}" = "Klasörleriniz ve favorileriniz okunamadığı için değişiklikler kaydedilmeyecek: {error}"
+"Your folders and favorites were restored from their last good copy (the damaged file is kept at {path})" = "Klasörleriniz ve favorileriniz son iyi kopyasından geri yüklendi (bozuk dosya {path} konumunda saklanıyor)"
+"any library on {server}" = "{server} sunucusundaki herhangi bir kitaplık"
+"can enable team libraries: {libraries}" = "ekip kitaplıklarını etkinleştirebilir: {libraries}"
+"media hit triggers without a valid mediaHitTime were skipped" = "Geçerli mediaHitTime değeri olmayan medya tıklama tetikleyicileri atlandı"
+"ruler guides past 10000 on one layer were skipped" = "Bir katmanda 10000'i geçen cetvel kılavuzları atlandı"
+"video actions with an unknown mediaAction were skipped" = "Bilinmeyen mediaAction değerine sahip video eylemleri atlandı"
+"video skip actions without a valid amountToSkip were skipped" = "Geçerli amountToSkip değeri olmayan video atlama eylemleri atlandı"
+"video skip-to actions without a valid newTimestamp were skipped" = "Geçerli newTimestamp değeri olmayan videoda atlama eylemleri atlandı"
+"video triggers and actions on layers without a video fill were imported, but play nothing until the layer has one" = "Video dolgusu olmayan katmanlardaki video tetikleyicileri ve eylemleri içe aktarıldı ancak katmana video eklenene kadar hiçbir şey oynatmaz"
+"{server}, file {file}" = "{server}, dosya {file}"
+"{name} is too large to be a variables file (over 256 MB)." = "{name}, değişken dosyası olamayacak kadar büyük (256 MB üzerinde)."
+"{name} is not a variables JSON or design tokens file." = "{name} bir değişkenler JSON dosyası veya tasarım tokenları dosyası değil."
+"Without a match: {count}" = "Eşleşme olmadan: {count}"
+"{key} release" = "{key} bırakma"
+"Nothing to undo on this page. The last change was made on {page}." = "Bu sayfada geri alınacak bir şey yok. Son değişiklik {page} sayfasında yapıldı."
+"Nothing to redo on this page. The next change was made on {page}." = "Bu sayfada yinelenebilecek bir şey yok. Sonraki değişiklik {page} sayfasında yapıldı."
+"Undo the later change on {page} first: this page's change can't go before it." = "Önce {page} sayfasındaki sonraki değişikliği geri alın: bu sayfanın değişikliği ondan önce gelemez."
+"Redo the change on {page} first: this page's change can't come back before it." = "Önce {page} sayfasındaki değişikliği yineleyin: bu sayfanın değişikliği ondan önce geri gelemez."
+Music = "Müzik"
+Calm = "Sakin"
+Focus = "Odak"
+Upbeat = "Neşeli"
+"Mute music" = "Müziği sustur"
+"Unmute music" = "Müziğin sesini aç"
+"Music volume" = "Müzik sesi"
+"Timer music" = "Zamanlayıcı müziği"
+"There is no sound output here: the timer runs without music." = "Burada ses çıkışı yok: zamanlayıcı müziksiz çalışıyor."
+"Plays on this computer while the timer runs; others choose their own." = "Zamanlayıcı çalışırken bu bilgisayarda çalınır; diğerleri kendi sesini seçer."
+Markdown = "Markdown"
+"# Heading, - list item, ``` code" = "# Başlık, - liste öğesi, ``` code"
+"Select a document to export it as Markdown" = "Markdown olarak dışa aktarmak için bir belge seç"
+"Another FigCraft window saved your folders and favorites after this window read them." = "Başka bir FigCraft penceresi, bu pencere onları okuduktan sonra klasörlerinizi ve favorilerinizi kaydetti."
+"Another folder has this name." = "Başka bir klasörde bu ad var."
+"Another folder has this name: the new one gets a number." = "Başka bir klasörde bu ad var: yenisi numaralandırılır."
+"Couldn't read the folders and favorites another window saved: {error}" = "Başka bir pencerenin kaydettiği klasörler ve favoriler okunamadı: {error}"
+"Folders changed in another window" = "Başka bir pencerede değişen klasörler"
+"Folders not saved" = "Klasörler kaydedilmedi"
+"Keep this window's" = "Bu pencereninkini koru"
+"Keep this window's, replacing the other window's changes, or use the other window's, giving up this window's." = "Bu pencereninkini koruyun (diğer pencerenin değişikliklerini değiştirerek) veya bu pencereninkinden vazgeçip diğer pencereninkini kullanın."
+"Make a folder for each client, then drag files onto it." = "Her müşteri için bir klasör oluşturun, sonra dosyaları üzerine sürükleyin."
+"Quit anyway" = "Yine de çık"
+"Quitting now loses the changes made to them since they were last saved." = "Şimdi çıkmak, en son kaydedildiklerinden beri yapılan değişiklikleri kaybetmenize yol açar."
+"Use the other window's" = "Diğer pencereninkini kullan"
+"Your folders and favorites couldn't be saved: {error}" = "Klasörleriniz ve favorileriniz kaydedilemedi: {error}"
+"another FigCraft window changed them after this one read them" = "başka bir FigCraft penceresi, bu pencere onları okuduktan sonra değiştirdi"
+
+[ui."Rate {n} stars"]
+one = "{n} yıldız ver"
+other = "({n} uyarı: bazı girdiler atlandı)"
+[ui."Rated {name} {n} stars"]
+one = "{name} için {n} yıldız verildi"
+other = "{name} için {n} yıldız verildi"
+
+[ui."{average} ({n} ratings)"]
+one = "{average} ({n} puan)"
+other = "{average} ({n} puan)"
+
+[ui."Folder deleted; its {n} files are kept"]
+one = "Klasör silindi; içindeki {n} dosya korundu"
+other = "({n} uyarı: bazı girdiler atlandı)"
+[ui."Its {n} files stay in All projects, in no folder."]
+one = "{n} dosyası Tüm projeler içinde, hiçbir klasörde kalır."
+other = "({n} uyarı: bazı girdiler atlandı)"
+[ui."Remove {n} files from your projects?"]
+one = "{n} dosya projelerinizden kaldırılsın mı?"
+other = "({n} uyarı: bazı girdiler atlandı)"
+[ui."See all {n} colors"]
+one = "Tüm {n} rengi gör"
+other = "({n} uyarı: bazı girdiler atlandı)"
+[ui."Unfold {n} topics"]
+one = "{n} konuyu aç"
+other = "({n} uyarı: bazı girdiler atlandı)"
+[ui."Your folders had {n} broken references: they were repaired (the original file is kept at {path})"]
+one = "Klasörlerinizde {n} bozuk başvuru vardı: onarıldı (orijinal dosya {path} konumunda saklanıyor)"
+other = "Klasörlerinizde {n} bozuk başvuru vardı: onarıldı (orijinal dosya {path} konumunda saklanıyor)"
+
+[ui."Your folders had {n} broken references: they were repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}"]
+one = "Klasörlerinizde {n} bozuk başvuru vardı: onarıldı, ancak orijinal dosya saklanamadı; bu yüzden değişiklikler kaydedilmeyecek: {error}"
+other = "Klasörlerinizde {n} bozuk başvuru vardı: onarıldı, ancak orijinal dosya saklanamadı; bu yüzden değişiklikler kaydedilmeyecek: {error}"
+
+[ui."{n} files go in it"]
+one = "{n} dosya içine giriyor"
+other = "({n} uyarı: bazı girdiler atlandı)"
+[ui."{n} folders"]
+one = "{n} klasör"
+other = "({n} uyarı: bazı girdiler atlandı)"
 [commands]
 "file.refresh" = "Kaydedilen dosyaları yeniden yükle"
 "align.bottom" = "Alta hizala"
