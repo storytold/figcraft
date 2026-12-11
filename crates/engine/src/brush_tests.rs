@@ -241,6 +241,68 @@ fn the_pencil_picks_up_through_what_is_see_through() {
     assert_eq!(pick(&mut s, 20.0, 620.0), Some("FF8000".into()), "where the mask shows it");
 }
 
+/// The pickup takes a stroke only where the canvas shows it: not under the opaque part of a
+/// gradient or image (but through their transparent parts), not under an opaque layer in the same
+/// half see-through frame, not through a black luminance mask or a transparent alpha mask; and a
+/// stroke painted with a fully transparent gradient doesn't stand in the way.
+#[test]
+fn the_pencil_picks_up_only_what_the_canvas_shows() {
+    use base64::Engine as _;
+    let mut s = Session::new();
+    let create = |s: &mut Session, p: Value| id(s.execute("node.create", &p).unwrap());
+    let line = |s: &mut Session, at: Value, paint: Value| {
+        let v = id(s.execute("vector.create", &at).unwrap());
+        s.execute("node.set", &json!({"id": v, "props": {"strokes": [paint], "strokeWeight": 6, "strokeAlign": "center"}})).unwrap();
+        v
+    };
+    // Two lines under a gradient opaque in its top half and an image opaque in its top half.
+    line(&mut s, json!({"path": "M0 0 L400 0", "x": 0, "y": 20}), json!("#FF0000"));
+    line(&mut s, json!({"path": "M0 0 L400 0", "x": 0, "y": 90}), json!("#AA0000"));
+    let fade = json!({"type": "linearGradient", "stops": ["#FFFFFF", "#FFFFFF", "#FFFFFF00"]});
+    create(&mut s, json!({"type": "rectangle", "x": 80, "y": 0, "width": 40, "height": 100, "props": {"fills": [fade], "strokes": []}}));
+    let mut png = figcraft_render::Pixmap::new(40, 100).unwrap();
+    for (i, px) in png.data_mut().chunks_exact_mut(4).enumerate() {
+        px.copy_from_slice(if i < 40 * 50 { &[255; 4] } else { &[0; 4] });
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(figcraft_render::encode_png(&png).unwrap());
+    s.execute("image.place", &json!({"data": data, "x": 300, "y": 0})).unwrap();
+    // A line under an opaque rectangle, both in a frame at half opacity.
+    let faint = create(&mut s, json!({"type": "frame", "x": 0, "y": 300, "width": 200, "height": 100, "props": {"fills": [], "opacity": 0.5}}));
+    line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 50, "parent": faint}), json!("#00AA00"));
+    create(
+        &mut s,
+        json!({"type": "rectangle", "parent": faint, "x": 50, "y": 0, "width": 100, "height": 100, "props": {"fills": ["#FFFFFF"], "strokes": []}}),
+    );
+    // Lines under a black luminance mask and a transparent alpha mask.
+    for (y, fill, kind) in [(500, json!("#000000"), "luminance"), (700, json!({"type": "solid", "color": "#000000", "opacity": 0}), "alpha")] {
+        let mask =
+            create(&mut s, json!({"type": "rectangle", "x": 0, "y": y, "width": 200, "height": 100, "props": {"fills": [fill], "strokes": []}}));
+        let masked = line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": y + 50}), json!("#0000AA"));
+        s.execute("object.mask", &json!({"ids": [mask, masked]})).unwrap();
+        s.execute("node.set", &json!({"id": mask, "props": {"maskType": kind}})).unwrap();
+    }
+    // A line under a line stroked with a fully transparent gradient.
+    line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 900}), json!("#AA00AA"));
+    line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 900}), json!({"type": "linearGradient", "stops": ["#FF000000", "#00FF0000"]}));
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        s.tool.pencil_ink = Default::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) }).unwrap();
+        }
+        s.tool.pencil_ink.color.map(|c| c.to_hex())
+    };
+    assert_eq!(pick(&mut s, 100.0, 20.0), None, "under the gradient's opaque part");
+    assert_eq!(pick(&mut s, 100.0, 90.0), Some("AA0000".into()), "under its transparent part");
+    assert_eq!(pick(&mut s, 320.0, 20.0), None, "under the image's opaque pixels");
+    assert_eq!(pick(&mut s, 320.0, 90.0), Some("AA0000".into()), "under its transparent pixels");
+    assert_eq!(pick(&mut s, 100.0, 350.0), None, "under an opaque layer in the same see-through frame");
+    assert_eq!(pick(&mut s, 20.0, 350.0), Some("00AA00".into()), "beside it");
+    assert_eq!(pick(&mut s, 100.0, 550.0), None, "inside a black luminance mask");
+    assert_eq!(pick(&mut s, 100.0, 750.0), None, "inside a transparent alpha mask");
+    assert_eq!(pick(&mut s, 100.0, 900.0), Some("AA00AA".into()), "under a fully transparent gradient stroke");
+}
+
 /// The pickup takes the stroke the canvas shows on top: only the sides a border paints, a boolean
 /// group's stroke around its result, not a stroke under an opaque layer, and a clipping frame's
 /// border over its child's.
