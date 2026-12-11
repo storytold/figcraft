@@ -185,6 +185,58 @@ fn the_pencil_picks_up_only_a_painted_stroke() {
     assert_eq!(pick(&mut s, 0.0, 50.0), (Some("FF0000".into()), *crate::board::INK_WEIGHTS.end()));
 }
 
+/// The pickup takes the stroke the canvas shows on top: only the sides a border paints, a boolean
+/// group's stroke around its result, not a stroke under an opaque layer, and a clipping frame's
+/// border over its child's.
+#[test]
+fn the_pencil_picks_up_the_stroke_shown_on_top() {
+    let mut s = Session::new();
+    let create = |s: &mut Session, p: Value| id(s.execute("node.create", &p).unwrap());
+    let stroked = |hex: &str, weight: f64| json!({"strokes": [hex], "strokeWeight": weight, "strokeAlign": "center"});
+    // A bottom border only.
+    let mut bottom = stroked("#FF00FF", 4.0);
+    bottom.as_object_mut().unwrap().extend([
+        ("fills".into(), json!([])),
+        ("strokeTopWeight".into(), json!(0)),
+        ("strokeRightWeight".into(), json!(0)),
+        ("strokeLeftWeight".into(), json!(0)),
+    ]);
+    create(&mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100, "props": bottom}));
+    // Two filled rectangles united, the union stroked.
+    let solid = json!({"fills": ["#808080"], "strokes": []});
+    let a = create(&mut s, json!({"type": "rectangle", "x": 200, "y": 0, "width": 100, "height": 100, "props": solid}));
+    let b = create(&mut s, json!({"type": "rectangle", "x": 250, "y": 0, "width": 100, "height": 100, "props": solid}));
+    let union = id(s.execute("bool.union", &json!({"ids": [a, b]})).unwrap());
+    s.execute("node.set", &json!({"id": union, "props": stroked("#00FF00", 4.0)})).unwrap();
+    // A red line, partly under an opaque white rectangle drawn after it.
+    let line = id(s.execute("vector.create", &json!({"path": "M0 0 L200 0", "x": 0, "y": 500})).unwrap());
+    s.execute("node.set", &json!({"id": line, "props": stroked("#FF0000", 6.0)})).unwrap();
+    create(&mut s, json!({"type": "rectangle", "x": 50, "y": 450, "width": 100, "height": 100, "props": {"fills": ["#FFFFFF"], "strokes": []}}));
+    // A clipping frame with a border, and a bordered child on its left edge.
+    let mut frame = stroked("#000080", 10.0);
+    frame.as_object_mut().unwrap().extend([("fills".into(), json!(["#FFFFFF"])), ("clip".into(), json!(true))]);
+    let outer = create(&mut s, json!({"type": "frame", "x": 400, "y": 400, "width": 200, "height": 200, "props": frame}));
+    let mut child = stroked("#008000", 10.0);
+    child.as_object_mut().unwrap().insert("fills".into(), json!([]));
+    create(&mut s, json!({"type": "rectangle", "parent": outer, "x": 0, "y": 0, "width": 100, "height": 100, "props": child}));
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        s.tool.pencil_ink = Default::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) }).unwrap();
+        }
+        s.tool.pencil_ink.color.map(|c| c.to_hex())
+    };
+    assert_eq!(pick(&mut s, 50.0, 0.0), None, "the unpainted top side");
+    assert_eq!(pick(&mut s, 50.0, 100.0), Some("FF00FF".into()), "the painted bottom side");
+    assert_eq!(pick(&mut s, 350.0, 50.0), Some("00FF00".into()), "the union's outline");
+    assert_eq!(pick(&mut s, 300.0, 50.0), None, "an operand's edge inside the union");
+    assert_eq!(pick(&mut s, 100.0, 500.0), None, "the line under the opaque rectangle");
+    assert_eq!(pick(&mut s, 20.0, 500.0), Some("FF0000".into()), "the line where it shows");
+    assert_eq!(pick(&mut s, 400.0, 450.0), Some("000080".into()), "the frame's border over its child's");
+    assert_eq!(pick(&mut s, 500.0, 450.0), Some("008000".into()), "the child's border inside the frame");
+}
+
 /// The Pencil draws black on a light page and white on a dark page or inside a dark frame, the
 /// rule new text follows (#1741; Figma: "in black, unless you're sketching on a dark canvas or
 /// frame"), and the stroke in progress previews in that colour.
