@@ -526,6 +526,46 @@ fn a_measurement_picked_off_the_page_or_hidden_is_not_deleted() {
     let doc = u.app.session.doc().unwrap();
     assert_eq!(count(&u), 1, "a hidden measurement stays");
     assert!(doc.contains(a) && doc.contains(b));
+    // Picked, then the frame around both layers hidden: it is hidden with them.
+    u.run("node.set", json!({"id": b, "props": {"visible": true}}));
+    u.frames(2, Vec::new);
+    u.button(line, true);
+    u.button(line, false);
+    u.run("node.set", json!({"id": f, "props": {"visible": false}}));
+    u.frame(vec![]);
+    assert_eq!(crate::dev_mode::saved_lines(&u.app).count(), 0, "not drawn over the hidden frame");
+    u.key(line, egui::Key::Delete);
+    assert_eq!(count(&u), 1, "a measurement in a hidden frame stays");
+}
+
+#[test]
+fn a_press_on_a_callout_before_it_is_drawn_again_picks_no_twin() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    let note = |y: f64| json!({"id": b, "label": "Same", "position": {"x": 40.0, "y": y}});
+    for y in [0.0, 120.0] {
+        u.run("annotation.add", note(y));
+    }
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let first = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
+    // An agent's batch lands (the first note goes, the same comes back last, in the same place),
+    // then the press comes before the callouts are drawn again.
+    let batch = json!({"commands": [
+        {"command": "annotation.remove", "params": {"id": b, "index": 0}},
+        {"command": "annotation.add", "params": note(0.0)},
+    ]});
+    u.app.session.execute("command.batch", &batch).unwrap();
+    u.button(first, true);
+    u.button(first, false);
+    u.key(first, egui::Key::Delete);
+    assert!(u.app.session.doc().unwrap().contains(b));
+    let positions: Vec<_> = u.app.session.doc().unwrap().node(b).unwrap().annotations.iter().map(|a| a.position).collect();
+    assert_eq!(positions.len(), 2, "neither note is removed");
+    assert!(positions.contains(&Some([40.0, 120.0])), "the note below stays");
 }
 
 #[test]

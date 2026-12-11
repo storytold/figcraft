@@ -133,6 +133,8 @@ pub struct DevUi {
     held_in: Option<u64>,
     /// The file as what the canvas holds was last checked against it (or last edited from here).
     doc_seen: std::sync::Weak<Document>,
+    /// The file the callouts and labels kept for the pointer were drawn from.
+    painted: Option<Arc<Document>>,
     /// The selection a pick that an edit elsewhere removed was made with: while it stands, the next
     /// Delete, Backspace or Escape is still the canvas's, so it never reaches the layer instead.
     gone: Option<Vec<NodeId>>,
@@ -251,7 +253,8 @@ fn follow(app: &mut FigApp) {
                 shows.0
                     && doc.page_of(id) == Some(ds.page)
                     && ds.focused().is_none_or(|f| doc.is_ancestor(f, id))
-                    && doc.node(id).filter(|n| n.visible).is_some_and(|n| {
+                    && drawn(doc, id)
+                    && doc.node(id).is_some_and(|n| {
                         n.annotations.get(k).is_some_and(|a| filter.shows(doc, a)) && !(edited && Picked::twinned(&n.annotations, k))
                     })
             }
@@ -311,6 +314,9 @@ fn shows_measurements(app: &FigApp) -> bool {
 pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     follow(app);
     app.ui.dev.callouts.clear();
+    if let Ok(ds) = app.session.ds() {
+        app.ui.dev.painted = Some(ds.doc.clone());
+    }
     highlight_picked_measurement(app, painter);
     if !shows_annotations(app) {
         return;
@@ -341,7 +347,7 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         if focus.is_some_and(|f| !ds.doc.is_ancestor(f, *id)) {
             continue;
         }
-        let Some(n) = ds.doc.node(*id).filter(|n| n.visible) else { continue };
+        let Some(n) = ds.doc.node(*id).filter(|_| drawn(&ds.doc, *id)) else { continue };
         let Some(b) = ds.doc.world_bounds(*id) else { continue };
         let r = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
         let x = r.max.x + CALLOUT_GAP;
@@ -423,8 +429,14 @@ pub fn refresh_measurements(app: &mut FigApp) {
 
 /// Whether measurement `m` shows: both its layers shown, and in the focus view inside its frame.
 fn measurement_shown(ds: &figcraft_engine::DocState, m: &Placed) -> bool {
-    let shown = |id: NodeId| ds.doc.node(id).is_some_and(|n| n.visible);
+    let shown = |id: NodeId| drawn(&ds.doc, id);
     shown(m.from) && m.measurement.to.is_none_or(shown) && ds.focused().is_none_or(|f| ds.doc.is_ancestor(f, m.from))
+}
+
+/// Whether layer `id` is drawn: it and every layer around it shown (a hidden frame hides all in it).
+fn drawn(doc: &Document, id: NodeId) -> bool {
+    let shown = |id: NodeId| doc.node(id).is_some_and(|n| n.visible);
+    shown(id) && doc.ancestors(id).into_iter().all(shown)
 }
 
 /// The lines of the measurements kept on the canvas, drawn with the hover measurements (while
@@ -513,6 +525,21 @@ fn hit(app: &FigApp, pos: Pos2) -> Option<(LineOf, Pos2)> {
     })
 }
 
+/// Whether `pos` is over a callout or label drawn before an edit to its layer's notes or
+/// measurements (one that hasn't been drawn again since).
+fn stale_under(app: &FigApp, pos: Pos2) -> bool {
+    let dev = &app.ui.dev;
+    let (Some(then), Ok(ds)) = (&dev.painted, app.session.ds()) else { return false };
+    if Arc::ptr_eq(then, &ds.doc) {
+        return false;
+    }
+    let changed = |w: Picked| match w {
+        Picked::Annotation(id, ..) => then.node(id).map(|n| &n.annotations) != ds.doc.node(id).map(|n| &n.annotations),
+        Picked::Measurement(id, ..) => then.node(id).map(|n| &n.measurements) != ds.doc.node(id).map(|n| &n.measurements),
+    };
+    dev.callouts.iter().any(|(r, w)| r.contains(pos) && changed(*w)) || dev.labels.borrow().iter().any(|(r, l)| r.contains(pos) && changed(l.what))
+}
+
 /// Where a primary button went up this frame, if it did.
 fn released_at(ctx: &egui::Context) -> Option<Pos2> {
     ctx.input(|i| {
@@ -574,6 +601,11 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
                 app.ui.dev.label_edit = label_edit_of(app, p.what, p.line);
             }
         }
+        return true;
+    }
+    // A press on a callout or label drawn from the file before an edit that just landed waits for
+    // them to be drawn again, rather than pick what may now be another one in its place.
+    if (pressed || secondary) && stale_under(app, pos) {
         return true;
     }
     let Some((LineOf { what, line, across }, origin)) = hit(app, pos) else {
@@ -1464,8 +1496,15 @@ pub fn measurements_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: 
     widgets::section_header(ui, tr("Measurements"), &[], rows.is_empty());
     let (shows, ds) = (shows_measurements(app), app.session.ds().ok());
     for m in &rows {
-        let on_canvas = shows && ds.is_some_and(|ds| measurement_shown(ds, m));
-        if let Some(a) = measurement_row(ui, &t, doc, m, on_canvas, &mut relabel) {
+        // The label is edited over its line on the canvas: why it can't be now, if it can't.
+        let no_edit = if !(shows && ds.is_some_and(|ds| measurement_shown(ds, m))) {
+            Some(tr("Show it on the canvas (View ▸ Measurements, its layers shown) to edit its label"))
+        } else if !m.lines.iter().any(|g| g.label.is_some()) {
+            Some(tr("It has no line on the canvas to label: its layers have no distance between them"))
+        } else {
+            None
+        };
+        if let Some(a) = measurement_row(ui, &t, doc, m, no_edit, &mut relabel) {
             action = Some(a);
         }
     }
@@ -1504,14 +1543,14 @@ pub fn measurements_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: 
 
 /// One measurement in the Inspect tab, on two lines: what it measures, and its distances (or its
 /// own label) below. A click selects the layer it starts from, the pencil asks for its label
-/// (`relabel`; only while it shows `on_canvas`), reset gives back the measured distance on the
+/// (`relabel`; off, saying why, with `no_edit`), reset gives back the measured distance on the
 /// layers and − removes it: the command to run.
 fn measurement_row(
     ui: &mut Ui,
     t: &Tokens,
     doc: &Document,
     m: &Placed,
-    on_canvas: bool,
+    no_edit: Option<&str>,
     relabel: &mut Option<(NodeId, usize)>,
 ) -> Option<(&'static str, serde_json::Value)> {
     let name = |id: NodeId| doc.node(id).map_or(String::new(), |n| n.name.clone());
@@ -1537,14 +1576,12 @@ fn measurement_row(
     if resp.clicked() {
         action = Some(("select.set", json!({"ids": [m.from]})));
     }
-    // The label is edited over it on the canvas: only while it shows there.
     let pen_id = Id::unique(("measure_label", m.from, m.index));
-    if ui.add_enabled_ui(on_canvas, |ui| widgets::icon_button_at(ui, pen_id, pen, Icon::Pencil, tr("Edit label"))).inner {
+    if ui.add_enabled_ui(no_edit.is_none(), |ui| widgets::icon_button_at(ui, pen_id, pen, Icon::Pencil, tr("Edit label"))).inner {
         *relabel = Some((m.from, m.index));
     }
-    if !on_canvas {
-        ui.interact(pen, pen_id.with("why"), Sense::hover())
-            .on_hover_text(tr("Show it on the canvas (View ▸ Measurements, its layers shown) to edit its label"));
+    if let Some(why) = no_edit {
+        ui.interact(pen, pen_id.with("why"), Sense::hover()).on_hover_text(why);
     }
     // Its own label and a spot off the layers go back to the measured distance on the layers.
     if custom && widgets::icon_button_at(ui, Id::unique(("measure_reset", m.from, m.index)), reset, Icon::Reset, tr("Reset label and position")) {
