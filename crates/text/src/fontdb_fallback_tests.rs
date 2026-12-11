@@ -17,6 +17,32 @@ fn synthetic_font(family: &str) -> Vec<u8> {
 
 /// Original, outline-less ASCII face with controlled metrics; no installed font is needed.
 pub(super) fn synthetic_font_with_advance(family: &str, advance: u16) -> Vec<u8> {
+    synthetic_font_with(family, advance, &[], &[])
+}
+
+/// A feature of a synthetic font: its tag and its one lookup, as (lookup type, subtable).
+pub(crate) type SyntheticFeature = (&'static [u8; 4], (u16, Vec<u8>));
+
+/// The glyph of printable ASCII `c` in a synthetic font.
+pub(crate) fn synthetic_gid(c: char) -> u16 {
+    c as u16 - 0x20 + 1
+}
+
+/// A single substitution lookup: the chars `from` to the glyphs `delta` further on.
+pub(crate) fn single_subst(from: std::ops::RangeInclusive<char>, delta: i16) -> (u16, Vec<u8>) {
+    let (first, last) = (synthetic_gid(*from.start()), synthetic_gid(*from.end()));
+    // Format 1 with the delta; coverage format 2, one range.
+    (1, [1u16, 6, delta as u16, 2, 1, first, last, 0].iter().flat_map(|x| x.to_be_bytes()).collect())
+}
+
+/// A pair kerning lookup: `x` font units after `left` when `right` follows.
+pub(crate) fn kern_pair(left: char, right: char, x: i16) -> (u16, Vec<u8>) {
+    // Format 1, x advance of the first glyph; coverage format 1 (one glyph); one pair set.
+    (2, [1u16, 12, 4, 0, 1, 18, 1, 1, synthetic_gid(left), 1, synthetic_gid(right), x as u16].iter().flat_map(|x| x.to_be_bytes()).collect())
+}
+
+/// [`synthetic_font_with_advance`] with `gsub` and `gpos` features.
+pub(crate) fn synthetic_font_with(family: &str, advance: u16, gsub: &[SyntheticFeature], gpos: &[SyntheticFeature]) -> Vec<u8> {
     let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
     let glyphs: u16 = 1 + (0x7E - 0x20 + 1);
     let mut head = Vec::new();
@@ -69,7 +95,7 @@ pub(super) fn synthetic_font_with_advance(family: &str, advance: u16) -> Vec<u8>
     name.extend(storage);
     let mut post = 0x0003_0000u32.to_be_bytes().to_vec();
     post.extend_from_slice(&[0; 28]);
-    let tables: [(&[u8; 4], Vec<u8>); 9] = [
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = [
         (b"cmap", cmap),
         (b"glyf", glyf),
         (b"head", head),
@@ -79,7 +105,11 @@ pub(super) fn synthetic_font_with_advance(family: &str, advance: u16) -> Vec<u8>
         (b"maxp", maxp),
         (b"name", name),
         (b"post", post),
-    ];
+    ]
+    .into_iter()
+    .chain([(b"GSUB", gsub), (b"GPOS", gpos)].into_iter().filter(|(_, f)| !f.is_empty()).map(|(tag, f)| (tag, layout_table(f))))
+    .collect();
+    tables.sort_by_key(|(tag, _)| **tag);
     let mut font = 0x0001_0000u32.to_be_bytes().to_vec();
     for x in [tables.len() as u16, 128, 3, 16] {
         be16(&mut font, x);
@@ -97,6 +127,54 @@ pub(super) fn synthetic_font_with_advance(family: &str, advance: u16) -> Vec<u8>
         font.resize(font.len().next_multiple_of(4), 0);
     }
     font
+}
+
+/// A GSUB or GPOS table with `features` for the default script, each with its own lookup.
+fn layout_table(features: &[SyntheticFeature]) -> Vec<u8> {
+    let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
+    let mut features: Vec<_> = features.iter().collect();
+    features.sort_by_key(|f| f.0);
+    let n = features.len() as u16;
+    let mut scripts = Vec::new();
+    be16(&mut scripts, 1);
+    scripts.extend_from_slice(b"DFLT");
+    for x in [8u16, 4, 0, 0, 0xFFFF, n] {
+        be16(&mut scripts, x); // Script record offset; Script: default LangSys; LangSys
+    }
+    (0..n).for_each(|i| be16(&mut scripts, i));
+    let mut list = Vec::new();
+    be16(&mut list, n);
+    for (i, (tag, _)) in features.iter().enumerate() {
+        list.extend_from_slice(*tag);
+        be16(&mut list, 2 + 6 * n + 6 * i as u16);
+    }
+    for i in 0..n {
+        for x in [0u16, 1, i] {
+            be16(&mut list, x); // Feature: no params, one lookup, its own
+        }
+    }
+    let mut lookups = Vec::new();
+    be16(&mut lookups, n);
+    let mut at = 2 + 2 * n;
+    for (_, (_, sub)) in &features {
+        be16(&mut lookups, at);
+        at += 8 + sub.len() as u16;
+    }
+    for (_, (kind, sub)) in &features {
+        for x in [*kind, 0, 1, 8] {
+            be16(&mut lookups, x); // Lookup: type, no flags, one subtable right after
+        }
+        lookups.extend_from_slice(sub);
+    }
+    let mut table = Vec::new();
+    let feature_at = 10 + scripts.len() as u16;
+    for x in [1u16, 0, 10, feature_at, feature_at + list.len() as u16] {
+        be16(&mut table, x);
+    }
+    table.extend(scripts);
+    table.extend(list);
+    table.extend(lookups);
+    table
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -127,8 +205,14 @@ impl Drop for Fonts {
 
 /// Offer `family`'s faces as the font scan would: by style, from their files.
 fn scanned(db: &mut FontDb, family: &str, faces: &[(&str, &Path)]) {
-    let entries =
-        faces.iter().map(|(style, path)| Pending { path: path.to_path_buf(), index: 0, style: (*style).into(), postscript: None, local: None });
+    let entries = faces.iter().map(|(style, path)| Pending {
+        path: path.to_path_buf(),
+        index: 0,
+        style: (*style).into(),
+        postscript: None,
+        local: None,
+        variable: false,
+    });
     db.merge_scan(BTreeMap::from([(family.to_lowercase(), (family.to_string(), entries.collect()))]));
 }
 

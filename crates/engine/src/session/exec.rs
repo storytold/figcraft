@@ -7,6 +7,9 @@ use super::{
 /// capture to compare with the design.
 fn command_carries_import_bytes(id: &str, params: &Value) -> bool {
     match id {
+        "file.import" if params.get("files").is_some() => {
+            params["files"].as_array().is_some_and(|files| files.iter().any(|f| params::get(f, "data").is_some()))
+        }
         "file.import" | "image.replace" | "inspect.compare" => params::get(params, "data").is_some(),
         "command.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|commands| {
             commands.iter().any(|c| {
@@ -259,7 +262,8 @@ impl Session {
     }
 
     /// Instances can't gain, lose or reorder layers, nor move, resize or re-constrain the layers in
-    /// them, library copies are read-only and components can't contain their own instances: refuse
+    /// them, slots take only the content their settings allow, library copies are read-only and
+    /// components can't contain their own instances: refuse
     /// such an edit (it is rolled back).
     pub(crate) fn check_instance_structure(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
         let Some((bdoc, _, _, uid)) = before else { return Ok(()) };
@@ -275,6 +279,7 @@ impl Session {
         library::check_read_only(effective, bdoc, &ds.doc)
             .and_then(|()| components::check_structure_edit(bdoc, &ds.doc))
             .and_then(|()| components::check_override_edit(bdoc, &ds.doc))
+            .and_then(|()| components::check_slot_edit(bdoc, &ds.doc))
             .and_then(|()| components::check_component_cycles(bdoc, &ds.doc))
             .map_err(|m| EngineError::Disabled(id.to_string(), m))
     }
@@ -452,7 +457,11 @@ impl Session {
     /// synced and the step is the user's own ([`live`]); otherwise it is a snapshot of `before`.
     pub(crate) fn record(&mut self, uid: u64, label: Option<&str>, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
         if self.live_doc(uid) {
-            return self.live_edit(uid, label);
+            self.live_edit(uid, label);
+            if label.is_some() {
+                self.live_note_step_page(uid, page);
+            }
+            return;
         }
         let grouped = self.group_depth > 0;
         if let (Some(label), Some(ds)) = (label, self.docs.iter_mut().find(|d| d.uid == uid)) {

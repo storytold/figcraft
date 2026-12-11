@@ -85,11 +85,15 @@ mod code_connect_panel_tests;
 #[cfg(test)]
 mod control_async_tests;
 #[cfg(test)]
+mod design_map_tests;
+#[cfg(test)]
 mod embed_tests;
 #[cfg(test)]
 mod emoji_font_tests;
 #[cfg(test)]
 mod eraser_bar_tests;
+#[cfg(test)]
+mod find_results_tests;
 #[cfg(test)]
 mod image_double_click_tests;
 #[cfg(test)]
@@ -141,6 +145,8 @@ mod colorpicker_selection_tests;
 mod comments_tests;
 #[cfg(test)]
 mod component_conflicts_tests;
+#[cfg(test)]
+mod component_docs_link_tests;
 #[cfg(test)]
 mod component_header_tests;
 #[cfg(test)]
@@ -199,6 +205,8 @@ mod field_tests;
 mod field_wheel_tests;
 #[cfg(test)]
 mod font_menu_regrow_tests;
+#[cfg(test)]
+mod frame_add_tests;
 #[cfg(test)]
 mod frame_label_tests;
 #[cfg(test)]
@@ -292,6 +300,8 @@ mod make_slot_naming_tests;
 #[cfg(test)]
 mod markdown_panel_tests;
 #[cfg(test)]
+mod match_preview_tests;
+#[cfg(test)]
 mod measure_nudge_tests;
 #[cfg(test)]
 mod menu_aim_tests;
@@ -315,6 +325,8 @@ mod mirror_tests;
 mod missing_fonts_tests;
 #[cfg(test)]
 mod motion_animation_tests;
+#[cfg(test)]
+mod motion_audio_tests;
 #[cfg(test)]
 mod motion_timeline_tests;
 #[cfg(test)]
@@ -356,6 +368,8 @@ mod pen_mode_tests;
 mod perf_tests;
 #[cfg(test)]
 mod pixel_grid_tests;
+#[cfg(test)]
+mod place_queue_tests;
 #[cfg(test)]
 mod plugin_import_tests;
 #[cfg(test)]
@@ -527,6 +541,7 @@ pub use canvas::board_facilitate;
 pub use canvas::board_fit;
 pub use canvas::comments;
 pub use canvas::cursors;
+pub use canvas::frame_add;
 pub use canvas::frame_labels;
 pub use canvas::frame_stats;
 pub use canvas::guides;
@@ -534,6 +549,7 @@ pub use canvas::handles;
 pub use canvas::live_text;
 pub use canvas::measure_overlay;
 pub use canvas::mind_handles;
+pub use canvas::place_queue;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
@@ -611,8 +627,8 @@ pub(crate) use clock::repaint_in;
 pub use clock::{AUTO_SAVE_SECS, AUTOSAVE_SECS, FrameClock, ToastClock};
 pub(crate) use open::{drop_overlay, dropped_bytes, is_document, opens};
 pub use services::{
-    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, NoServices, ReadFuture, Services, TextFuture, browser_can_read, browser_stopped,
-    egui_copy_png, egui_copy_text, save_forgotten_on_open, save_unconfirmed, unreadable,
+    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, ManyContentsFuture, ManyFuture, NoServices, ReadFuture, Services, TextFuture,
+    ThumbnailFuture, browser_can_read, browser_stopped, egui_copy_png, egui_copy_text, save_forgotten_on_open, save_unconfirmed, unreadable,
 };
 use services::{DialogDone, PickFuture, Picked, RepaintWaker};
 pub use state::{
@@ -694,6 +710,9 @@ pub struct UiState {
     pub palette_hi: usize,
     /// The palette ignores one outside click after opening (the click that opened it).
     pub palette_armed: bool,
+    /// Shift is held on Select matching (a menu row or the palette's highlighted row): the canvas
+    /// outlines the layers it would select. Set by the menus, drawn by the canvas a frame later.
+    pub match_preview: bool,
     /// The context menu has been drawn at least once (its opening frame's press is spared).
     pub context_menu_shown: bool,
     /// This frame's Actions toolbar button rect: presses on it toggle, never dismiss.
@@ -757,6 +776,10 @@ pub struct UiState {
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
+    /// The aspect ratio chosen in crop mode's bar (`image.cropRatio`) and the box's width over
+    /// height when it took it, which resizing the layer then keeps; `None` is Free, as it becomes
+    /// once the box has another shape (an undo).
+    pub crop_ratio: Option<(&'static str, f64)>,
     /// The fill picker's preview of a video fill (play, pause, scrub), drawn on the canvas only.
     pub(crate) video_preview: Option<widgets::video_fill::VideoPreview>,
     /// The colour picker's popover while it is open (its place survives a drag).
@@ -859,7 +882,8 @@ pub struct UiState {
     /// The Design panel's Export section shows its preview.
     pub export_thumb: bool,
     pub zoom_menu: bool,
-    pub find: Option<(String, String)>,
+    /// The Find and replace window, while open.
+    pub find: Option<dialogs::FindUi>,
     /// The Rename layers dialog (several layers), while open.
     pub batch_rename: Option<dialogs::BatchRenameUi>,
     pub left_collapsed: bool,
@@ -914,6 +938,9 @@ pub struct UiState {
     pub auto_saving: Vec<(u64, AutoSaveEncoding)>,
     /// The Assets panel shows the libraries view (publish this file, enabled libraries).
     pub libraries: bool,
+    /// The Assets panel shows the design-system map (which components use which, and those
+    /// missing documentation).
+    pub design_map: bool,
     /// Keyboard navigation: the region with the keyboard, keyboard mode (F6, Tab).
     pub nav: a11y::Nav,
     /// The Manage plugins window is open.
@@ -971,6 +998,7 @@ impl Default for UiState {
             palette_tab: menus::PaletteTab::All,
             palette_hi: 0,
             palette_armed: false,
+            match_preview: false,
             context_menu_shown: false,
             actions_rect: None,
             variables: None,
@@ -1008,6 +1036,7 @@ impl Default for UiState {
             picker: None,
             picker_context: None,
             crop: None,
+            crop_ratio: None,
             video_preview: None,
             picker_popover: None,
             picker_button: None,
@@ -1085,6 +1114,7 @@ impl Default for UiState {
             auto_save_at: None,
             auto_saving: Vec::new(),
             libraries: false,
+            design_map: false,
             nav: a11y::Nav::default(),
             plugins_window: false,
             plugins_manage: plugins_ui::PluginsWindow::default(),

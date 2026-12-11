@@ -426,6 +426,9 @@ pub(crate) struct Ctx<'a> {
     /// The ids of the styles imported so far (`doc.styles` is a Vec: a lookup per reference
     /// would be quadratic in a document with many distinct references).
     style_ids: BTreeSet<String>,
+    /// The ids of the styles the file's own style nodes built (`styleDefinitions`): they hold what
+    /// the file saved for them and never take bindings from the layers that use them.
+    defined_styles: BTreeSet<String>,
     /// Instances (imported as frames until their main is resolved) with their JSON.
     instances: Vec<(NodeId, &'a Value)>,
     /// `SLOT` layers (imported as frames until their slot property is resolved) with their JSON.
@@ -475,6 +478,7 @@ impl<'a> Ctx<'a> {
             set_meta: BTreeMap::new(),
             style_meta: BTreeMap::new(),
             style_ids: BTreeSet::new(),
+            defined_styles: BTreeSet::new(),
             instances: Vec::new(),
             slots: Vec::new(),
             slot_defaults: BTreeMap::new(),
@@ -1080,7 +1084,7 @@ impl<'a> Ctx<'a> {
                         self.slot_defaults.insert((owner, name.clone()), d);
                     }
                     self.slot_notes(d);
-                    PropDef::Slot { preferred: Vec::new() }
+                    PropDef::Slot { preferred: Vec::new(), settings: Default::default() }
                 }
                 _ => {
                     self.warn("unknown component property types were skipped");
@@ -1153,6 +1157,7 @@ impl<'a> Ctx<'a> {
             self.bindings(&mut sample, node);
             let bound = sample.bound.iter().filter_map(|(k, v)| Some((style_binding(slot, k)?, v.clone()))).collect();
             self.style_ids.insert(id.to_string());
+            self.defined_styles.insert(id.to_string());
             self.doc.styles.push(Style { id: id.to_string(), name, description, kind, bound });
         }
     }
@@ -1189,7 +1194,9 @@ impl<'a> Ctx<'a> {
 
     /// Variables bound to what a layer takes from a shared style belong to the style: a style
     /// without bindings of its own takes them from the first layer that has some, and the layers
-    /// keep none on those fields (the style gives them their values, each in its own modes).
+    /// keep none on those fields (the style gives them their values, each in its own modes). A
+    /// style the file's own style node built (`styleDefinitions`) is authoritative: it never takes
+    /// a layer's bindings, and the layer keeps them.
     fn styles_take_bindings(&mut self) {
         let ids: Vec<NodeId> = self.doc.nodes().filter(|n| !n.styles.is_empty() && !n.bound.is_empty()).map(|n| n.id).collect();
         for id in ids {
@@ -1202,9 +1209,10 @@ impl<'a> Ctx<'a> {
                 if found.is_empty() {
                     continue;
                 }
-                // A style that has bindings already keeps them: only what agrees leaves the layer.
+                // A style the file's own style node built never takes a layer's binding. A style
+                // that has bindings already keeps them: only what agrees leaves the layer.
                 let Some(st) = self.doc.styles.iter_mut().find(|s| s.id == sid) else { continue };
-                let takes = st.bound.is_empty();
+                let takes = st.bound.is_empty() && !self.defined_styles.contains(sid.as_str());
                 for (key, style_key, var) in found {
                     if takes {
                         st.bound.insert(style_key, var);

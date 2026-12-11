@@ -24,6 +24,11 @@ fn click(u: &mut Ui, p: Pos2) {
 
 /// The Remove button in item `index`'s row of list `list` (found in the AccessKit tree).
 fn remove_button(u: &mut Ui, list: &str, index: usize) -> Pos2 {
+    row_button(u, list, index, "Remove")
+}
+
+/// The button labelled `label` in item `index`'s row of list `list` (found in the AccessKit tree).
+fn row_button(u: &mut Ui, list: &str, index: usize, label: &str) -> Pos2 {
     // Let the layout settle (settings just opened).
     for _ in 0..5 {
         u.frame(vec![]);
@@ -55,14 +60,14 @@ fn remove_button(u: &mut Ui, list: &str, index: usize) -> Pos2 {
         .unwrap()
         .nodes
         .into_iter()
-        .filter(|(_, n)| n.label() == Some("Remove"))
+        .filter(|(_, n)| n.label() == Some(label))
         .filter_map(|(_, n)| n.bounds())
         .map(|b| Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
         .collect();
     all.iter()
         .copied()
         .find(|p| p.y > row.min.y && p.y < row.min.y + 32.0)
-        .unwrap_or_else(|| panic!("no Remove button in {list} row {index} {row:?} {all:?}"))
+        .unwrap_or_else(|| panic!("no {label} button in {list} row {index} {row:?} {all:?}"))
 }
 
 /// Read a temporary boolean open-settings flag keyed by `salt` and row index.
@@ -287,4 +292,53 @@ fn page_colour_picker_closes_on_an_outside_press_and_reopens_at_its_control() {
     let rect = u.app.ui.picker_popover.as_ref().unwrap().rect;
     assert!((rect.max.x - (u.app.ui.right_panel_rect.unwrap().min.x - 8.0)).abs() < 1.0);
     assert!((rect.min.y - u.app.ui.picker_button.unwrap().min.y).abs() < 1.0);
+}
+
+/// Each fill row's "Hide from exports" button keeps that one paint out of exports, the other
+/// untouched, one undo step per click.
+#[test]
+fn hide_from_exports_toggles_one_fill_at_a_time() {
+    let mut s = Session::new();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap());
+    s.execute("fill.add", &json!({"ids": [r], "color": "#00FF00"})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let exported = |u: &Ui| u.app.session.doc().unwrap().node(r).unwrap().fills.iter().map(|p| p.show_in_export).collect::<Vec<_>>();
+    assert_eq!(exported(&u), [true, true]);
+    let b = row_button(&mut u, "fills", 1, "Hide from exports");
+    click(&mut u, b);
+    assert_eq!(exported(&u), [true, false], "only the clicked fill");
+    let b = row_button(&mut u, "fills", 0, "Hide from exports");
+    click(&mut u, b);
+    assert_eq!(exported(&u), [false, false]);
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(exported(&u), [true, false], "one undo step per click");
+    let b = row_button(&mut u, "fills", 1, "Hide from exports");
+    click(&mut u, b);
+    assert_eq!(exported(&u), [true, true], "a second click puts it back");
+}
+
+/// A selected text range's Fill row has the same toggle, and typing a new hex afterwards changes
+/// only the paint's colour: the range stays out of exports.
+#[test]
+fn a_text_range_stays_hidden_from_exports_through_a_colour_edit() {
+    let mut s = Session::new();
+    let t = id(s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap());
+    s.execute("text.style", &json!({"id": t, "start": 0, "end": 5, "textFills": ["#FF0000"]})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let paint = |u: &Ui| u.app.session.doc().unwrap().node(t).unwrap().kind.text().unwrap().style_at(0).fills.clone().unwrap()[0].clone();
+    let b = button(&mut u, "Hide from exports");
+    click(&mut u, b);
+    assert!(!paint(&u).show_in_export, "the toggle keeps the range out of exports");
+    let field = u.ctx.read_response(Id::unique("range_hex").with("click")).unwrap().rect.center();
+    click(&mut u, field);
+    u.frame(vec![Event::Text("0000FF".into())]);
+    u.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    let p = paint(&u);
+    assert_eq!(p.solid_color().map(|c| c.to_hex()).as_deref(), Some("0000FF"), "the colour changed");
+    assert!(!p.show_in_export, "the colour edit keeps it out of exports");
 }

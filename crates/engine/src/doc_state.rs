@@ -10,6 +10,151 @@ pub struct HistoryEntry {
     pub doc: Arc<Document>,
     pub selection: Vec<NodeId>,
     pub page: NodeId,
+    /// What the step changed, so that undo and redo of one page can take it back (or again) on
+    /// its own (#3421).
+    pub footprint: Arc<Footprint>,
+}
+
+/// What one undo step changed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Footprint {
+    /// The nodes it added, removed or changed, ascending.
+    pub nodes: Vec<NodeId>,
+    /// The pages those nodes are on (before or after the step), ascending.
+    pub pages: Vec<NodeId>,
+    /// It changed the order or the list of pages.
+    pub order: bool,
+    /// It changed the file beyond its nodes and images: styles, variables, comments, settings…
+    pub file: bool,
+    /// Every node it changed is a page itself (no layer): with `file` and the page list as it
+    /// was, a setting of the file kept on its pages, as the page it opens on.
+    pub only_pages: bool,
+    /// It changed the image store (placing an image adds to it).
+    pub images: bool,
+    /// The pages whose own settings (motion timeline) it changed, ascending: those settings are
+    /// the page's, not the file's.
+    pub timelines: Vec<NodeId>,
+    /// The main components the instances among its nodes use, on either side, ascending: a step
+    /// that changed one of them can't be taken back without this one.
+    pub mains: Vec<NodeId>,
+    /// The page shown when it was made: the step's page when none of the pages it changed is
+    /// left (deleting a page from the pages list).
+    pub made_on: NodeId,
+    /// The page shown right after it: the step's page when the one it was made on is gone too
+    /// (deleting the page shown moves to a neighbour).
+    pub landed_on: NodeId,
+}
+
+impl Footprint {
+    /// What turned `before` into `after`, made with `made_on` shown and leaving `landed_on`
+    /// shown.
+    pub fn of(before: &Document, after: &Document, made_on: NodeId, landed_on: NodeId) -> Footprint {
+        let nodes = after.changed_ids(before, usize::MAX).unwrap_or_default();
+        let timelines: BTreeSet<NodeId> =
+            before.timelines.keys().chain(after.timelines.keys()).filter(|p| before.timelines.get(*p) != after.timelines.get(*p)).copied().collect();
+        let mut pages: BTreeSet<NodeId> = nodes.iter().filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
+        pages.extend(&timelines);
+        let is_page = |id: &NodeId| after.node(*id).or_else(|| before.node(*id)).is_some_and(|n| n.is_page());
+        let mains: BTreeSet<NodeId> = nodes
+            .iter()
+            .flat_map(|id| [before.node(*id), after.node(*id)])
+            .flatten()
+            .filter_map(|n| match n.kind {
+                figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
+                _ => None,
+            })
+            .collect();
+        Footprint {
+            mains: mains.into_iter().collect(),
+            only_pages: nodes.iter().all(is_page),
+            nodes,
+            pages: pages.into_iter().collect(),
+            timelines: timelines.into_iter().collect(),
+            order: before.pages != after.pages,
+            file: !before.same_file_data(after),
+            // Images are stored by content hash: the keys say what is there.
+            images: !before.images.keys().eq(after.images.keys()),
+            made_on,
+            landed_on,
+        }
+    }
+
+    /// The pages in `doc` the step belongs to: those it changed layers on that open there (what
+    /// it changed in the file besides is part of that edit, as an image placed on a page);
+    /// with none of those left, the page it was made on, else the page shown right after it.
+    /// `None`, every page: it only changed the file (a style, a variable, a setting, the page it
+    /// opens on), or none of those pages is left.
+    pub fn owners(&self, doc: &Document) -> Option<Vec<NodeId>> {
+        // Adding or deleting a page (the opening one too, which moves the opening page) isn't
+        // such a setting: the page list changed.
+        if self.file && self.only_pages && !self.order {
+            return None;
+        }
+        let open = |p: &NodeId| doc.pages.contains(p) && !doc.is_divider(*p);
+        let on: Vec<NodeId> = self.pages.iter().copied().filter(open).collect();
+        if !on.is_empty() {
+            return Some(on);
+        }
+        let page_edit = !self.nodes.is_empty() || self.order || self.images || !self.timelines.is_empty();
+        let fallback = [self.made_on, self.landed_on].into_iter().find(open);
+        fallback.filter(|_| page_edit).map(|p| vec![p])
+    }
+
+    /// Whether the step belongs to `page` in `doc` (see [`owners`](Self::owners)).
+    pub fn belongs_to(&self, page: NodeId, doc: &Document) -> bool {
+        self.owners(doc).is_none_or(|o| o.contains(&page))
+    }
+
+    /// Whether this step can be taken back (or again) without `other`, one the history takes
+    /// before it (a later step for undo, an earlier one for redo): they changed no layer and no
+    /// page's setting in common, not both the page list, neither changed a main component the
+    /// other's instances use, and neither changed anything in the file beyond layers, images and
+    /// pages' settings (a layer may use a style or variable the other step made).
+    pub fn independent_of(&self, other: &Footprint) -> bool {
+        let uses = |a: &Footprint, b: &Footprint| a.mains.iter().any(|m| b.nodes.binary_search(m).is_ok());
+        if self.file || other.file || self.timelines.iter().any(|p| other.timelines.contains(p)) || uses(self, other) || uses(other, self) {
+            return false;
+        }
+        let (mut a, mut b) = (self.nodes.iter().peekable(), other.nodes.iter().peekable());
+        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+            match x.cmp(y) {
+                std::cmp::Ordering::Less => _ = a.next(),
+                std::cmp::Ordering::Greater => _ = b.next(),
+                std::cmp::Ordering::Equal => return false,
+            }
+        }
+        !(self.order && other.order)
+    }
+
+    /// Make in `doc` what the step changed as it is in `from` (the other side of the step). Every
+    /// image a layer in the result uses is in its store, from either side (a step that placed an
+    /// image already in the file didn't change the store, but its layer needs that image); when
+    /// the step changed the store, the images nothing uses any more go.
+    pub fn take_from(&self, doc: &mut Document, from: &Document) {
+        doc.take_nodes_from(from, &self.nodes);
+        if self.order {
+            doc.pages.clone_from(&from.pages);
+        }
+        if self.file {
+            doc.take_file_data_from(from);
+        }
+        for page in &self.timelines {
+            match from.timelines.get(page) {
+                Some(t) => doc.timelines.insert(*page, *t),
+                None => doc.timelines.remove(page),
+            };
+        }
+        let used = figcraft_doc::used_images(doc);
+        let mut images = if self.images { from.images.clone() } else { doc.images.clone() };
+        for key in &used {
+            if !images.contains_key(key)
+                && let Some(image) = doc.images.get(key).or_else(|| from.images.get(key))
+            {
+                images.insert(key.clone(), image.clone());
+            }
+        }
+        doc.images = images;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -349,7 +494,8 @@ impl DocState {
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
     pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
-        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page });
+        let footprint = Arc::new(Footprint::of(&before, &self.doc, page, self.page));
+        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page, footprint });
         if self.history.undo.len() > self.history.limit.max(1) {
             self.history.undo.remove(0);
         }

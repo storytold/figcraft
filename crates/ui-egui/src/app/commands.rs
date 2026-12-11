@@ -46,6 +46,7 @@ impl FigApp {
         if let Ok(v) = &r {
             self.note_toggle(id, v);
             self.note_skipped(id, v);
+            self.note_elsewhere(id, v);
         }
         r
     }
@@ -67,6 +68,23 @@ impl FigApp {
         if id == "text.calculate" && n > 0 {
             self.toast(crate::i18n::trn("{n} text layers aren't math and stayed as they were", n, &[]));
         }
+    }
+
+    /// Undo and redo take back only the page shown's steps: when it has none, or its step waits
+    /// for a later one on another page, say which page (#3421).
+    fn note_elsewhere(&mut self, id: &str, result: &Value) {
+        let Some(elsewhere) = result.get("elsewhere") else { return };
+        let Some(name) = elsewhere.get("name").and_then(Value::as_str) else { return };
+        let after = elsewhere.get("after").and_then(Value::as_bool).unwrap_or(false);
+        let page = [("page", &name as &dyn std::fmt::Display)];
+        let msg = match (id, after) {
+            ("edit.undo", false) => crate::i18n::trf("Nothing to undo on this page. The last change was made on {page}.", &page),
+            ("edit.redo", false) => crate::i18n::trf("Nothing to redo on this page. The next change was made on {page}.", &page),
+            ("edit.undo", true) => crate::i18n::trf("Undo the later change on {page} first: this page's change can't go before it.", &page),
+            ("edit.redo", true) => crate::i18n::trf("Redo the change on {page} first: this page's change can't come back before it.", &page),
+            _ => return,
+        };
+        self.toast(msg);
     }
 
     /// A programmatic command that changed the engine clipboard never wrote the system clipboard:
@@ -275,6 +293,13 @@ impl FigApp {
                     self.ui.left_tab = LeftTab::Assets;
                     self.ui.open_left_panel();
                     self.ui.libraries = true;
+                    self.ui.design_map = false;
+                }
+                "panel.designSystem" => {
+                    self.ui.left_tab = LeftTab::Assets;
+                    self.ui.open_left_panel();
+                    self.ui.libraries = false;
+                    self.ui.design_map = true;
                 }
                 "home" => self.ui.home = true,
                 "home.templates" => {
@@ -376,6 +401,7 @@ impl FigApp {
                         // Crop mode takes the canvas: an open colour picker would edit the same paint.
                         self.ui.picker = None;
                         self.ui.crop = target;
+                        self.ui.crop_ratio = None;
                     }
                 }
                 "canvas.renameLabel" => {

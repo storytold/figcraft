@@ -64,7 +64,37 @@ pub enum PropDef {
     Slot {
         #[serde(default)]
         preferred: Vec<NodeId>,
+        #[serde(default, skip_serializing_if = "SlotSettings::is_default")]
+        settings: SlotSettings,
     },
+}
+
+/// What a slot takes and how it shows in instances ([`PropDef::Slot`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotSettings {
+    /// The fewest layers an instance's slot content may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<u32>,
+    /// The most layers an instance's slot content may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u32>,
+    /// Only instances of the preferred components (or of variants of preferred sets) may be put in
+    /// (with none picked, nothing may).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preferred_only: bool,
+    /// Instances outline the slot while it is empty, not only when selected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_empty: bool,
+    /// Layers put in fill the slot across its auto layout direction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fill_items: bool,
+}
+
+impl SlotSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A component's properties in the order they show: the names in `order` first (as they were
@@ -94,6 +124,9 @@ pub enum NodeKind {
         /// saving writes it as the document's `current_page` instead of the page the saver was viewing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         opening: bool,
+        /// The sound files the page's Motion timeline plays (see [`AudioTrack`](crate::anim::motion::AudioTrack)).
+        #[serde(default, skip_serializing_if = "crate::anim::motion::no_audio", deserialize_with = "crate::anim::motion::read_audio")]
+        audio: crate::anim::motion::PageAudio,
     },
     Frame,
     Group,
@@ -581,6 +614,10 @@ pub struct Node {
     /// language.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub code_links: Vec<CodeLink>,
+    /// Main components and component sets: a link to their documentation (an http or https URL),
+    /// read through [`Node::docs_url`]. Shared, so the field costs a layer without one a pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<Shared<String>>,
     /// Dev resources: links for developers (docs, code, tickets…), in the order they were added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dev_resources: Vec<DevResource>,
@@ -720,6 +757,11 @@ pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
 pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
 
 impl Node {
+    /// This main component's or set's documentation link (empty when it has none).
+    pub fn docs_url(&self) -> &str {
+        self.docs_url.as_deref().map_or("", String::as_str)
+    }
+
     /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
     /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.
     pub fn drop_figma_identity(&mut self) {
@@ -811,6 +853,7 @@ impl Node {
             plugin_data: BTreeMap::new(),
             annotations: Vec::new(),
             code_links: Vec::new(),
+            docs_url: None,
             dev_resources: Vec::new(),
             measurements: Vec::new(),
             board: None,

@@ -12,14 +12,39 @@ use serde_json::{Value, json};
 use crate::control::ControlRequest;
 use crate::{FigApp, NoServices};
 
-/// `ui.render` with `params`, as the control channel runs it: the size of the PNG it answers.
-fn render(app: &mut FigApp, params: Value) -> (u32, u32) {
+/// The PNG a `ui.render` answer carries.
+fn png_of(answer: &Value) -> image::RgbaImage {
+    let png = base64::engine::general_purpose::STANDARD.decode(answer["data"].as_str().unwrap()).unwrap();
+    image::load_from_memory(&png).unwrap().to_rgba8()
+}
+
+/// `ui.render` with `params`, as the control channel runs it on a worker: its answer.
+fn render_answer(app: &mut FigApp, params: Value) -> Value {
     let (reply, rx) = channel();
     let r = ControlRequest { roots: None, id: json!(1), method: "ui.render".into(), params, reply, state: Default::default() };
     assert!(crate::control_async::try_dispatch(app, &egui::Context::default(), r).is_none(), "rendered on a worker");
-    let data = rx.recv().unwrap().result.unwrap()["data"].as_str().unwrap().to_string();
-    let png = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
-    image::load_from_memory(&png).unwrap().to_rgba8().dimensions()
+    rx.recv().unwrap().result.unwrap()
+}
+
+/// `ui.render` with `params`, as the control channel runs it: the size of the PNG it answers.
+fn render(app: &mut FigApp, params: Value) -> (u32, u32) {
+    png_of(&render_answer(app, params)).dimensions()
+}
+
+/// A render shows the design both ways the window answers it, on a worker and, while the window
+/// is hidden or minimized, on the UI thread: a fill hidden from exports is drawn, as on the canvas.
+#[test]
+fn a_render_draws_fills_hidden_from_exports_on_either_path() {
+    let mut s = Session::new();
+    let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap()["id"].clone();
+    s.execute("node.set", &json!({"ids": [f], "props": {"fills": [{"type": "solid", "color": "#FF0000", "showInExport": false}]}})).unwrap();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    let params = json!({"ids": [f]});
+    let worker = png_of(&render_answer(&mut app, params.clone()));
+    let ui_thread = png_of(&crate::control::handle(&mut app, &egui::Context::default(), "ui.render", &params).unwrap());
+    for (png, path) in [(worker, "worker"), (ui_thread, "UI thread")] {
+        assert_eq!(png.get_pixel(1, 1).0, [255, 0, 0, 255], "the {path} render draws the fill");
+    }
 }
 
 #[test]

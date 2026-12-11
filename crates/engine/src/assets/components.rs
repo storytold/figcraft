@@ -29,12 +29,15 @@
 //! instance's copy of it shows the main's default content until its layers are edited; from then
 //! on (override group `slot`) its children are the instance's own content: free to edit, kept
 //! across syncs and variant switches, and outside the instance's structure (instances placed in it
-//! stand alone).
+//! stand alone). A slot's settings ([`SlotSettings`]) limit that content: edits that leave it with
+//! too few or too many layers, or put in a layer that isn't a preferred component's instance when
+//! only those are allowed, are refused ([`check_slot_edit`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{
-    ChildLayout, ContentAlign, CrossAlign, DocError, Document, MainAlign, Node, NodeId, NodeKind, PropDef, Sizing, TextAutoResize, TextData,
+    ChildLayout, ContentAlign, CrossAlign, DocError, Document, MainAlign, Node, NodeId, NodeKind, PropDef, Sizing, SlotSettings, TextAutoResize,
+    TextData,
 };
 use figcraft_geom::Affine;
 use serde_json::Value;
@@ -43,6 +46,7 @@ mod cycles;
 mod diff;
 mod guard;
 mod instances;
+mod map;
 mod multi_edit;
 mod patch;
 mod rebase;
@@ -54,9 +58,10 @@ pub use cycles::{
 };
 pub(crate) use diff::keep_inherited_overrides;
 pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_default, variable_groups};
-pub use guard::{check_override_edit, check_structure_edit, refused_override, unlink_layers};
+pub use guard::{check_override_edit, check_slot_edit, check_structure_edit, refused_override, slot_refusal, unlink_layers};
 pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
 pub(crate) use instances::{copy_group, path_map};
+pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
 pub use multi_edit::{VariantEdit, mirror_variant_edits};
 pub use patch::sync_after_edit;
 #[cfg(test)]
@@ -168,9 +173,10 @@ pub fn mark_layer_modes(doc: &mut Document) {
     }
 }
 
-/// The slot property frame `id` stands for (its name and preferred components): a frame bound to
-/// a slot property of its component, or an instance's copy of one (followed through its sources).
-pub fn slot_def(doc: &Document, id: NodeId) -> Option<(&str, &[NodeId])> {
+/// The slot property frame `id` stands for (its name, preferred components and settings): a frame
+/// bound to a slot property of its component, or an instance's copy of one (followed through its
+/// sources).
+pub fn slot_def(doc: &Document, id: NodeId) -> Option<(&str, &[NodeId], &SlotSettings)> {
     let mut cur = id;
     for _ in 0..=MAX_DEPTH {
         let n = doc.node(cur)?;
@@ -180,7 +186,7 @@ pub fn slot_def(doc: &Document, id: NodeId) -> Option<(&str, &[NodeId])> {
         if let Some(name) = n.prop_refs.get(SLOT) {
             let NodeKind::Component { props, .. } = &doc.node(owning_component(doc, cur)?)?.kind else { return None };
             return match props.get(name) {
-                Some(PropDef::Slot { preferred }) => Some((name.as_str(), preferred.as_slice())),
+                Some(PropDef::Slot { preferred, settings }) => Some((name.as_str(), preferred.as_slice(), settings)),
                 _ => None,
             };
         }
@@ -191,7 +197,7 @@ pub fn slot_def(doc: &Document, id: NodeId) -> Option<(&str, &[NodeId])> {
 
 /// The name of the slot property frame `id` stands for ([`slot_def`]).
 pub fn slot_name(doc: &Document, id: NodeId) -> Option<String> {
-    slot_def(doc, id).map(|(name, _)| name.to_string())
+    slot_def(doc, id).map(|(name, ..)| name.to_string())
 }
 
 /// Whether `id` is a slot (in a main component, or an instance's copy of one).
@@ -271,6 +277,29 @@ pub fn instances_of(doc: &Document, component: NodeId) -> Vec<NodeId> {
 /// The component set a variant belongs to.
 pub fn variant_set(doc: &Document, component: NodeId) -> Option<NodeId> {
     doc.node(component).and_then(|c| c.parent).filter(|p| doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. })))
+}
+
+/// The description and documentation link shown for `id` (trimmed, empty when none): a component's
+/// or set's own, an instance's main component's. A variant without one takes its set's, each on
+/// its own.
+pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
+    let main = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => *component,
+        _ => id,
+    };
+    let (mut description, mut url) = (String::new(), String::new());
+    let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
+    for c in [Some(main), set].into_iter().flatten() {
+        let Some(n) = doc.node(c) else { continue };
+        let (NodeKind::Component { description: d, .. } | NodeKind::ComponentSet { description: d }) = &n.kind else { continue };
+        if description.is_empty() {
+            description = d.trim().to_string();
+        }
+        if url.is_empty() {
+            url = n.docs_url().trim().to_string();
+        }
+    }
+    (description, url)
 }
 
 /// The layer name a fresh instance of `component` gets: the set's name for variants.

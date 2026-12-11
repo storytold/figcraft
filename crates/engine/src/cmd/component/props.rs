@@ -1,4 +1,4 @@
-use figcraft_doc::ordered_props;
+use figcraft_doc::{SlotSettings, ordered_props};
 
 use super::instance::preferred_arg;
 use super::variants::{fit_set, wrap_in_set};
@@ -334,7 +334,7 @@ pub(super) fn add_prop_for(cmd: &str, s: &mut Session, p: &Value) -> Result<Valu
             if !layer_node.as_ref().is_some_and(|n| matches!(n.kind, NodeKind::Frame)) {
                 return Err(bad(cmd, "a slot is a frame inside the component: select one (or pass `layer`)"));
             }
-            PropDef::Slot { preferred: preferred_arg(cmd, doc, p)? }
+            PropDef::Slot { preferred: preferred_arg(cmd, doc, p)?, settings: SlotSettings::default() }
         }
         _ => return Err(bad(cmd, "type: boolean|text|instanceSwap|variant|slot")),
     };
@@ -544,8 +544,14 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
         },
         None => def.clone(),
     };
-    if let (Some(list), PropDef::Slot { preferred } | PropDef::InstanceSwap { preferred, .. }) = (preferred, &mut new_def) {
+    if let (Some(list), PropDef::Slot { preferred, .. } | PropDef::InstanceSwap { preferred, .. }) = (preferred, &mut new_def) {
         *preferred = list;
+    }
+    if SLOT_SETTINGS.iter().any(|k| p.get(k).is_some()) {
+        let PropDef::Slot { settings, .. } = &mut new_def else {
+            return Err(bad(cmd, format!("{} are for slot properties", SLOT_SETTINGS.map(|k| format!("`{k}`")).join(", "))));
+        };
+        slot_settings_arg(cmd, p, settings)?;
     }
     // The main's bound layers show a new text or instance swap default (before a rename, under the
     // name they're bound to now).
@@ -572,6 +578,49 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
         set_boolean_default(doc, &comps, new_name.as_deref().unwrap_or(&name), default);
     }
     ok()
+}
+
+/// The `component.editProperty` parameters that change a slot's settings.
+const SLOT_SETTINGS: [&str; 5] = ["minItems", "maxItems", "preferredOnly", "showEmpty", "fillItems"];
+
+/// Change slot `settings` by the [`SLOT_SETTINGS`] parameters given: an item limit is a whole
+/// number (0 or `null` is no limit), the others are booleans. The minimum can't exceed the maximum.
+fn slot_settings_arg(cmd: &str, p: &Value, settings: &mut SlotSettings) -> Result<()> {
+    // `null` clears a limit, so it is read as given (`get` takes it for no value).
+    let limit = |k: &str| -> Result<Option<Option<u32>>> {
+        match p.get(k) {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(None)),
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| bad(cmd, format!("`{k}`: a whole number of layers (0 = no limit)")))?;
+                Ok(Some((n > 0).then_some(n)))
+            }
+        }
+    };
+    let flag =
+        |k: &str| -> Result<Option<bool>> { get(p, k).map(|v| v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}`: true or false")))).transpose() };
+    if let Some(v) = limit("minItems")? {
+        settings.min_items = v;
+    }
+    if let Some(v) = limit("maxItems")? {
+        settings.max_items = v;
+    }
+    for (k, field) in
+        [("preferredOnly", &mut settings.preferred_only), ("showEmpty", &mut settings.show_empty), ("fillItems", &mut settings.fill_items)]
+    {
+        if let Some(v) = flag(k)? {
+            *field = v;
+        }
+    }
+    if let (Some(min), Some(max)) = (settings.min_items, settings.max_items)
+        && min > max
+    {
+        return Err(bad(cmd, format!("the minimum ({min}) is more than the maximum ({max}) layers")));
+    }
+    Ok(())
 }
 
 pub(super) fn delete_prop(s: &mut Session, p: &Value) -> Result<Value> {
@@ -615,7 +664,10 @@ fn def_json(name: &str, d: &PropDef) -> Value {
         PropDef::Text { default } => json!({"name": name, "type": "text", "default": default}),
         PropDef::InstanceSwap { default, preferred } => json!({"name": name, "type": "instanceSwap", "default": default, "preferred": preferred}),
         PropDef::Variant { options, default } => json!({"name": name, "type": "variant", "default": default, "options": options}),
-        PropDef::Slot { preferred } => json!({"name": name, "type": "slot", "preferred": preferred}),
+        PropDef::Slot { preferred, settings } => json!({
+            "name": name, "type": "slot", "preferred": preferred, "minItems": settings.min_items, "maxItems": settings.max_items,
+            "preferredOnly": settings.preferred_only, "showEmpty": settings.show_empty, "fillItems": settings.fill_items,
+        }),
     }
 }
 

@@ -278,7 +278,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.editProperty",
             "Edit component property",
-            "{id? (component or set), name, newName?, default? (variant properties: that variant takes the top-left place; boolean: the main's bound layers show or hide to match), value? + newValue? (rename a variant value), index? (variant properties: move to this place; the variants' names follow), preferred? (instance swap and slot properties: component or set ids offered first)}",
+            "{id? (component or set), name, newName?, default? (variant properties: that variant takes the top-left place; boolean: the main's bound layers show or hide to match), value? + newValue? (rename a variant value), index? (variant properties: move to this place; the variants' names follow), preferred? (instance swap and slot properties: component or set ids offered first), minItems? + maxItems? (slot properties: the fewest and most layers an instance's slot takes; 0 or null = no limit), preferredOnly? (slot properties: only instances of the preferred components go in), showEmpty? (slot properties: instances outline the slot while it is empty), fillItems? (slot properties: layers put in fill it across its auto layout direction)}",
             true,
             edit_prop
         ),
@@ -315,6 +315,27 @@ pub fn specs() -> Vec<CommandSpec> {
                     })
                     .collect(),
             ))
+            }
+        ),
+        spec!(
+            "component.map",
+            "List component dependencies",
+            "{} → {components: [{id, name, type, library?, uses: [ids of the components and sets its layers place instances of, nested instances swapped there included], usedBy: [ids], missing: [\"description\" | \"docsUrl\": the documentation it lacks; none for library copies]}]}  (components not in a set and component sets, by name; a variant counts as its set, so a variant nesting another of its set makes the set use itself; designSystem.open shows it)",
+            false,
+            |s, _| {
+                let doc = s.doc()?;
+                let rows: Vec<Value> = crate::components::dependency_map(doc)
+                    .into_iter()
+                    .filter_map(|e| {
+                        let n = doc.node(e.id)?;
+                        let mut v = json!({"id": e.id, "name": n.name, "type": n.kind.type_name(), "uses": e.uses, "usedBy": e.used_by, "missing": e.missing});
+                        if doc.is_remote(e.id) {
+                            v["library"] = json!(true);
+                        }
+                        Some(v)
+                    })
+                    .collect();
+                Ok(json!({"components": rows}))
             }
         ),
     ]
