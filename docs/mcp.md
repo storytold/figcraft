@@ -1483,8 +1483,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
 - `component.list`: each component's `folder` (the Assets panel's folders: its page, the frames
   holding it, then its name's slash parts) and `label` (the name on its tile).
 - `component.map`: the design-system map. Each component not in a set and each component set (a
-  variant counts as its set), library copies included, sorted by name, with `uses` (the components
-  and sets whose instances its layers hold, not counting layers of those nested instances),
+  variant counts as its set, so a variant nesting another of its set makes the set use itself),
+  library copies included, sorted by name, with `uses` (the components and sets whose instances
+  its layers hold, not counting layers of those nested instances unless swapped there),
   `usedBy`, and `missing` (`"description"`, `"docsUrl"`: the documentation it lacks; empty for
   library copies, which the file can't document). `designSystem.open` shows the same map in the
   Assets panel.

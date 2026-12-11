@@ -31,21 +31,26 @@ fn asset_of(doc: &Document, c: NodeId) -> NodeId {
 
 /// The file's components (not in a set) and component sets, library copies included, sorted by
 /// name. An instance counts for the component it is nearest inside, unless it is a layer of
-/// another instance (that one's main already counts it); content put into a slot counts.
+/// another instance showing the same component as the layer it mirrors (that one's main already
+/// counts it): a nested instance swapped there counts; content put into a slot counts. A variant
+/// nesting another variant of its set makes the set use itself.
 pub fn dependency_map(doc: &Document) -> Vec<MapEntry> {
     let mut uses: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
     let mut used_by: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+    let component_of = |id: NodeId| match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => Some(*component),
+        _ => None,
+    };
     for n in doc.nodes() {
         let NodeKind::Instance { component, .. } = n.kind else { continue };
-        if !doc.contains(component) || inside_instance(doc, n.id) {
+        let inherited = || n.source.is_none_or(|s| component_of(s) == Some(component));
+        if !doc.contains(component) || (inside_instance(doc, n.id) && inherited()) {
             continue;
         }
         let Some(user) = owning_component(doc, n.id).map(|c| asset_of(doc, c)) else { continue };
         let used = asset_of(doc, component);
-        if used != user {
-            uses.entry(user).or_default().insert(used);
-            used_by.entry(used).or_default().insert(user);
-        }
+        uses.entry(user).or_default().insert(used);
+        used_by.entry(used).or_default().insert(user);
     }
     let mut out: Vec<MapEntry> = doc
         .nodes()

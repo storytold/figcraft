@@ -62,3 +62,67 @@ fn the_map_shows_which_components_nest_which_and_what_lacks_documentation() {
     assert_eq!(missing(card), json!(["docsUrl"]));
     assert_eq!(missing(page), json!(["description", "docsUrl"]));
 }
+
+/// The copy of an instance of `of` that Card's nested Button instance holds.
+fn nested_copy(s: &Session, card: NodeId, of: NodeId) -> NodeId {
+    let doc = s.doc().unwrap();
+    doc.nodes()
+        .find(|n| {
+            matches!(n.kind, figcraft_doc::NodeKind::Instance { component, .. } if component == of)
+                && crate::components::owning_component(doc, n.id) == Some(card)
+                && crate::components::inside_instance(doc, n.id)
+        })
+        .map(|n| n.id)
+        .expect("the nested copy")
+}
+
+#[test]
+fn a_nested_instance_swapped_in_a_component_is_a_dependency_of_it() {
+    for by_property in [false, true] {
+        let mut s = Session::new();
+        let icon = component(&mut s, "Icon", 0.0, &[]);
+        let star = component(&mut s, "Star", 300.0, &[]);
+        let button = component(&mut s, "Button", 600.0, &[icon]);
+        let card = component(&mut s, "Card", 900.0, &[button]);
+        let uses = |s: &mut Session| ids(&row(&ok(s, "component.map", json!({})), card)["uses"]);
+        assert_eq!(uses(&mut s), [button], "Button's own Icon is Button's dependency, not Card's");
+        if by_property {
+            let in_button = nested_copy_in(&s, button, icon);
+            ok(&mut s, "component.addProperty", json!({"id": button, "name": "Glyph", "type": "instanceSwap", "layer": in_button}));
+            let inst = nested_copy_in(&s, card, button);
+            ok(&mut s, "instance.setProperties", json!({"ids": [inst], "properties": {"Glyph": star}}));
+        } else {
+            let copy = nested_copy(&s, card, icon);
+            ok(&mut s, "instance.swap", json!({"ids": [copy], "component": star}));
+        }
+        let mut got = uses(&mut s);
+        got.sort();
+        let mut want = vec![button, star];
+        want.sort();
+        assert_eq!(got, want, "Card → Star once swapped (by property: {by_property})");
+    }
+}
+
+/// The instance of `of` placed directly in main component `main`.
+fn nested_copy_in(s: &Session, main: NodeId, of: NodeId) -> NodeId {
+    let doc = s.doc().unwrap();
+    doc.nodes()
+        .find(|n| {
+            matches!(n.kind, figcraft_doc::NodeKind::Instance { component, .. } if component == of)
+                && crate::components::owning_component(doc, n.id) == Some(main)
+                && !crate::components::inside_instance(doc, n.id)
+        })
+        .map(|n| n.id)
+        .expect("the instance in the main")
+}
+
+#[test]
+fn a_variant_nesting_a_sibling_variant_makes_its_set_use_itself() {
+    let mut s = Session::new();
+    let v: Vec<NodeId> = ["Size=Small", "Size=Large"].iter().enumerate().map(|(i, n)| component(&mut s, n, 300.0 * i as f64, &[])).collect();
+    let set = idv(&ok(&mut s, "component.combineVariants", json!({"ids": v})));
+    ok(&mut s, "instance.create", json!({"component": v[0], "parent": v[1], "x": 300, "y": 0}));
+    let map = ok(&mut s, "component.map", json!({}));
+    assert_eq!(ids(&row(&map, set)["uses"]), [set], "{map}");
+    assert_eq!(ids(&row(&map, set)["usedBy"]), [set]);
+}

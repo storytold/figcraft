@@ -312,8 +312,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!(
             "component.map",
-            "Design system map",
-            "{} → {components: [{id, name, type, library?, uses: [ids of the components and sets its layers place instances of], usedBy: [ids], missing: [\"description\" | \"docsUrl\": the documentation it lacks; none for library copies]}]}  (components not in a set and component sets, by name; a variant counts as its set)",
+            "List component dependencies",
+            "{} → {components: [{id, name, type, library?, uses: [ids of the components and sets its layers place instances of, nested instances swapped there included], usedBy: [ids], missing: [\"description\" | \"docsUrl\": the documentation it lacks; none for library copies]}]}  (components not in a set and component sets, by name; a variant counts as its set, so a variant nesting another of its set makes the set use itself; designSystem.open shows it)",
             false,
             |s, _| {
                 let doc = s.doc()?;

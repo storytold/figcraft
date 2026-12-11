@@ -1,6 +1,8 @@
-//! The Assets panel's design-system map: opened by its command, it lists an undocumented component
-//! in the check list and what a component nests, and clicking a row selects that component.
+//! The Assets panel's design-system map: opened by its command (first in the Actions palette), it
+//! lists an undocumented component in the check list and what a component nests, its rows read as
+//! named, selectable list items, and clicking a row selects that component.
 
+use egui::accesskit::Role;
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use figcraft_engine::params::id_of;
@@ -29,10 +31,27 @@ fn the_map_lists_nesting_and_missing_documentation_and_selects_a_row() {
     let shapes = flat(&u.frame_output(vec![]).shapes);
     assert!(has_text(&shapes, "No description or documentation link"), "Button is in the check list");
     assert!(has_text(&shapes, "Uses Button") && has_text(&shapes, "Used by Card"), "Card → Button");
-    // Card's row by its detail line (its name is also the label on the canvas).
+    // A screen reader hears each row as its component and detail, and whether it is selected.
+    let row = |u: &mut Ui| {
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        nodes.into_iter().map(|(_, n)| n).find(|n| n.role() == Role::ListBoxOption && n.label() == Some("Card, Uses Button")).expect("Card's row")
+    };
+    assert_eq!(row(&mut u).is_selected(), Some(false));
     let at = text_center(&shapes, "Uses Button");
     u.button(at, true);
     u.button(at, false);
     u.frame(vec![]);
     assert_eq!(u.app.session.selection(), vec![card], "clicking Card's row selects it");
+    assert_eq!(row(&mut u).is_selected(), Some(true));
+}
+
+#[test]
+fn the_actions_palette_offers_the_map_first_and_opens_it() {
+    let mut u = Ui::new(Session::new());
+    let first = crate::menus::command_sections("design system map").into_iter().flat_map(|(_, rows)| rows).next().expect("a match");
+    assert_eq!(first.key, "command:designSystem.open");
+    crate::menus::run_action(&mut u.app, &first.key);
+    assert!(u.app.ui.design_map, "the map opens");
 }

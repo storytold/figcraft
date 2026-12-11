@@ -723,7 +723,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("libraries.open", "Libraries", "{}", false, |s, _| ui(s, "panel.libraries")),
         spec!(
             "designSystem.open",
-            "Open design system map",
+            "Design system map",
             "{}  (the Assets panel's view of component.map: which components use which, and those missing documentation)",
             false,
             |s, _| ui(s, "panel.designSystem")

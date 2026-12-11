@@ -6,32 +6,34 @@
 
 use std::sync::Arc;
 
-use egui::{CornerRadius, Id, Sense, Ui, pos2, vec2};
+use egui::{CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId};
 use figcraft_engine::components::{NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
 use serde_json::json;
 
 use super::assets_panel::{PAD, back_header, hint, title};
 use crate::FigApp;
-use crate::a11y::Tip;
 use crate::i18n::{tr, trf};
 use crate::theme::{Tokens, regular};
 use crate::widgets::{flip_x, rtl, start_align};
 
-/// A local component or set as listed: its name, what documentation it lacks and its links.
+/// Rows are this tall: only those in view (and one past each end, for the keyboard) are laid out.
+const ROW_H: f32 = 36.0;
+
+/// A local component or set as listed: its name and the line under it.
 struct Row {
     id: NodeId,
     name: String,
-    /// What it lacks, as shown; empty when documented.
-    missing: String,
-    /// What it uses and what uses it, as shown.
-    links: String,
+    detail: String,
 }
 
-/// The rows, for the tab (`uid`) and revision they were built from.
+/// The two lists, for the tab (`uid`) and revision they were built from.
 struct Listing {
     key: (u64, u64),
-    rows: Vec<Row>,
+    /// Those missing documentation, with what they lack.
+    undocumented: Vec<Row>,
+    /// Every one, with what it uses and what uses it.
+    dependencies: Vec<Row>,
 }
 
 fn names(doc: &Document, ids: &[NodeId]) -> String {
@@ -39,47 +41,63 @@ fn names(doc: &Document, ids: &[NodeId]) -> String {
 }
 
 fn build(doc: &Document, key: (u64, u64)) -> Listing {
-    let rows = dependency_map(doc)
-        .into_iter()
-        .filter(|e| !doc.is_remote(e.id))
-        .filter_map(|e| {
-            let name = doc.node(e.id)?.name.clone();
-            let missing = match (e.missing.contains(&NO_DESCRIPTION), e.missing.contains(&NO_DOCS_URL)) {
-                (true, true) => tr("No description or documentation link"),
-                (true, false) => tr("No description"),
-                (false, true) => tr("No documentation link"),
-                (false, false) => "",
-            };
-            let mut links = Vec::new();
-            if !e.uses.is_empty() {
-                links.push(trf("Uses {names}", &[("names", &names(doc, &e.uses))]));
-            }
-            if !e.used_by.is_empty() {
-                links.push(trf("Used by {names}", &[("names", &names(doc, &e.used_by))]));
-            }
-            let links = if links.is_empty() { tr("Uses no components, and none use it").to_string() } else { links.join(" · ") };
-            Some(Row { id: e.id, name, missing: missing.to_string(), links })
-        })
-        .collect();
-    Listing { key, rows }
+    let mut listing = Listing { key, undocumented: Vec::new(), dependencies: Vec::new() };
+    for e in dependency_map(doc).into_iter().filter(|e| !doc.is_remote(e.id)) {
+        let Some(name) = doc.node(e.id).map(|n| n.name.clone()) else { continue };
+        let missing = match (e.missing.contains(&NO_DESCRIPTION), e.missing.contains(&NO_DOCS_URL)) {
+            (true, true) => Some(tr("No description or documentation link")),
+            (true, false) => Some(tr("No description")),
+            (false, true) => Some(tr("No documentation link")),
+            (false, false) => None,
+        };
+        if let Some(m) = missing {
+            listing.undocumented.push(Row { id: e.id, name: name.clone(), detail: m.to_string() });
+        }
+        let mut links = Vec::new();
+        if !e.uses.is_empty() {
+            links.push(trf("Uses {names}", &[("names", &names(doc, &e.uses))]));
+        }
+        if !e.used_by.is_empty() {
+            links.push(trf("Used by {names}", &[("names", &names(doc, &e.used_by))]));
+        }
+        let detail = if links.is_empty() { tr("Uses no components, and none use it").to_string() } else { links.join(" · ") };
+        listing.dependencies.push(Row { id: e.id, name, detail });
+    }
+    listing
 }
 
-/// A two-line row: the component's name and `detail`. True when clicked (or Enter on it).
-fn row(ui: &mut Ui, w: f32, r: &Row, detail: &str, selected: bool) -> bool {
+/// Two-line rows (the component's name and its detail) of the list keyed `salt`; the component
+/// whose row was clicked (or had Enter pressed on it).
+fn rows(ui: &mut Ui, w: f32, salt: &str, list: &[Row], selection: &[NodeId]) -> Option<NodeId> {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-    if selected || resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, if selected { t.selected_row } else { t.hover });
-    }
+    let (all, _) = ui.allocate_exact_size(vec2(w, list.len() as f32 * ROW_H), Sense::hover());
+    let clip = ui.clip_rect();
+    let first = ((clip.min.y - all.min.y) / ROW_H).floor().max(1.0) as usize - 1;
+    let last = (((clip.max.y - all.min.y) / ROW_H).ceil().max(0.0) as usize + 1).min(list.len());
     let rtl = rtl(ui);
-    let x = flip_x(rtl, rect, rect.min.x + PAD);
-    crate::bidi::paint_name_from(ui.painter(), pos2(x, rect.min.y + 11.0), rtl, &r.name, regular(11.0), t.text, w - PAD * 2.0);
-    let detail_shown = crate::widgets::elide_font(ui, detail, w - PAD * 2.0, regular(10.0));
-    // The full detail when it was cut short.
-    let tip = if detail_shown == detail { tr("Select this component").to_string() } else { format!("{detail}\n{}", tr("Select this component")) };
-    ui.painter().text(pos2(x, rect.min.y + 26.0), start_align(rtl), detail_shown, regular(10.0), t.text_secondary);
-    crate::a11y::named_button(&resp, &format!("{}, {detail}", r.name));
-    resp.tip(&tip).clicked()
+    let mut picked = None;
+    for (i, r) in list.iter().enumerate().take(last).skip(first) {
+        let rect = Rect::from_min_size(pos2(all.min.x, all.min.y + i as f32 * ROW_H), vec2(w, ROW_H));
+        let resp = ui.interact(rect, Id::unique(salt).with(r.id), Sense::click());
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
+        let selected = selection.contains(&r.id);
+        if selected || resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, if selected { t.selected_row } else { t.hover });
+        }
+        let x = flip_x(rtl, rect, rect.min.x + PAD);
+        crate::bidi::paint_name_from(ui.painter(), pos2(x, rect.min.y + 11.0), rtl, &r.name, regular(11.0), t.text, w - PAD * 2.0);
+        let shown = crate::widgets::elide_font(ui, &r.detail, w - PAD * 2.0, regular(10.0));
+        // The full detail when it was cut short.
+        let tip = if shown == r.detail { tr("Select this component").to_string() } else { format!("{}\n{}", r.detail, tr("Select this component")) };
+        ui.painter().text(pos2(x, rect.min.y + 26.0), start_align(rtl), shown, regular(10.0), t.text_secondary);
+        crate::a11y::list_item(&resp, &format!("{}, {}", r.name, r.detail), selected);
+        if resp.on_hover_text(tip).clicked() {
+            picked = Some(r.id);
+        }
+    }
+    picked
 }
 
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
@@ -102,28 +120,19 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let selection = app.session.selection();
     let mut picked = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        if listing.rows.is_empty() {
+        if listing.dependencies.is_empty() {
             hint(ui, tr("No components in this file yet."));
             return;
         }
         title(ui, w, tr("Missing documentation"));
-        let undocumented: Vec<&Row> = listing.rows.iter().filter(|r| !r.missing.is_empty()).collect();
-        if undocumented.is_empty() {
+        if listing.undocumented.is_empty() {
             hint(ui, tr("Every component has a description and a documentation link."));
         }
-        for r in undocumented {
-            if row(ui, w, r, &r.missing, selection.contains(&r.id)) {
-                picked = Some(r.id);
-            }
-        }
+        picked = rows(ui, w, "asset_map_check", &listing.undocumented, &selection);
         crate::widgets::separator(ui);
         ui.add_space(4.0);
         title(ui, w, tr("Dependencies"));
-        for r in &listing.rows {
-            if row(ui, w, r, &r.links, selection.contains(&r.id)) {
-                picked = Some(r.id);
-            }
-        }
+        picked = rows(ui, w, "asset_map_links", &listing.dependencies, &selection).or(picked);
     });
     if let Some(id) = picked
         && app.run("select.set", json!({"ids": [id]})).is_some()
