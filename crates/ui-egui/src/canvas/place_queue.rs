@@ -6,12 +6,12 @@
 //! placed: one that can't be keeps its place, and the user is told why.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Stroke, StrokeKind, vec2};
 use figcraft_doc::{NodeId, NodeKind};
+use figcraft_geom::Point;
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -110,28 +110,26 @@ pub(super) fn input(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response
     true
 }
 
-/// The box a drag from `from` to `to` places an image of proportions `aspect` (width over height)
-/// in, on the screen: from the press towards the pointer, as large as the drag reaches across or
-/// down, whichever is further. Without the proportions, the dragged area itself.
+/// The box on the screen a drag from `from` to `to` places an image of proportions `aspect`
+/// (width over height) in: the engine's [`figcraft_engine::cmd::create::drag_box`], which places
+/// it. Without the proportions, the dragged area itself.
 pub(crate) fn drag_box(from: Pos2, to: Pos2, aspect: Option<f32>) -> Rect {
-    let d = to - from;
-    let Some(aspect) = aspect.filter(|a| a.is_finite() && *a > 0.0) else { return Rect::from_two_pos(from, to) };
-    let width = d.x.abs().max(d.y.abs() * aspect);
-    Rect::from_two_pos(from, from + vec2(width.copysign(d.x), (width / aspect).copysign(d.y)))
+    let p = |p: Pos2| Point::new(f64::from(p.x), f64::from(p.y));
+    let b = figcraft_engine::cmd::create::drag_box(p(from), p(to), aspect.map_or(0.0, f64::from));
+    Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32))
 }
 
-/// Place the next image for a press at `from` let go at `to` (screen points). It leaves the queue
-/// only once it is placed.
+/// Place the next image for a press at `from` let go at `to` (screen points). A drag hands both
+/// ends to the import, which sizes the image by its own proportions, so a drag made before the
+/// thumbnail is ready places it the same. It leaves the queue only once it is placed.
 fn place_next(app: &mut FigApp, from: Pos2, to: Pos2) {
     let target = shape_at(app, from);
-    let aspect = next_aspect(app);
     let Some(mut file) = app.canvas.placing.as_ref().and_then(|q| q.files.front().cloned()) else { return };
     if from.distance(to) > DRAG_PX {
-        let b = drag_box(from, to, aspect);
-        let (min, max) = (app.to_page(b.min), app.to_page(b.max));
-        file["x"] = json!(min.x);
-        file["y"] = json!(min.y);
-        file["width"] = json!((max.x - min.x).max(1.0));
+        let (at, end) = (app.to_page(from), app.to_page(to));
+        file["x"] = json!(at.x);
+        file["y"] = json!(at.y);
+        file["drag"] = json!([end.x, end.y]);
     } else if let Some(shape) = target {
         file["target"] = json!(shape);
     } else {
@@ -241,6 +239,7 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
 }
 
 /// The next image's proportions (width over height), once its thumbnail has read them.
+#[cfg(test)]
 pub(crate) fn next_aspect(app: &FigApp) -> Option<f32> {
     let q = app.canvas.placing.as_ref()?;
     match &q.thumb {
@@ -278,7 +277,7 @@ fn make(ctx: &egui::Context, file: Value, key: String) -> Thumb {
     let (tx, rx) = mpsc::channel();
     let (wake, side) = (ctx.clone(), f64::from(THUMB_PX * ctx.pixels_per_point()));
     let work = move || {
-        let _ = tx.send(preview(&file, &key, side));
+        let _ = tx.send(preview(&file, &key, side, u64::MAX));
         wake.request_repaint();
     };
     match std::thread::Builder::new().name("figcraft-place-thumb".into()).stack_size(figcraft_render::RENDER_STACK).spawn(work) {
@@ -287,11 +286,15 @@ fn make(ctx: &egui::Context, file: Value, key: String) -> Thumb {
     }
 }
 
-/// The browser has no threads to spare: the thumbnail is made here, from contents already read.
+/// The browser has no threads to spare, so the thumbnail is made here from contents already read,
+/// and only for a picture small enough to decode in a frame; a larger one shows its proportions
+/// without a picture.
 #[cfg(target_arch = "wasm32")]
 fn make(ctx: &egui::Context, file: Value, key: String) -> Thumb {
+    /// The most pixels a browser thumbnail decodes (about two megapixels).
+    const BROWSER_THUMB_PIXELS: u64 = 2_000_000;
     let (tx, rx) = mpsc::channel();
-    let _ = tx.send(preview(&file, &key, f64::from(THUMB_PX * ctx.pixels_per_point())));
+    let _ = tx.send(preview(&file, &key, f64::from(THUMB_PX * ctx.pixels_per_point()), BROWSER_THUMB_PIXELS));
     Thumb::Making(rx)
 }
 
@@ -301,15 +304,20 @@ fn made(ctx: &egui::Context, preview: Option<Preview>) -> Thumb {
     Thumb::Made { texture, aspect }
 }
 
-/// Queued `file`'s picture at most `side` pixels across, and its proportions.
-fn preview(file: &Value, key: &str, side: f64) -> Option<Preview> {
-    let bytes = file_bytes(file)?;
-    let (w, h) = figcraft_render::images::dimensions(&bytes).filter(|(w, h)| *w > 0 && *h > 0)?;
-    let data = figcraft_doc::ImageData::new(Arc::new(bytes), w, h);
-    let profile = figcraft_color::ColorProfile::Srgb;
-    let image = figcraft_render::images::shown(key, Some(&data), &figcraft_color::ImageFilters::default(), profile, side)
-        .map(|pix| crate::render_worker::screen_image(&pix, profile));
-    Some(Preview { image, aspect: w as f32 / h as f32 })
+/// Queued `file`'s picture at most `side` pixels across, decoded only when it has no more than
+/// `max_pixels`, and its proportions. Both come from the image as the import keeps it
+/// ([`figcraft_engine::cmd::create::image_to_place`]), so a preview has the placed image's shape.
+fn preview(file: &Value, key: &str, side: f64, max_pixels: u64) -> Option<Preview> {
+    let data = figcraft_engine::cmd::create::image_to_place(file_bytes(file)?).ok().filter(|d| d.width > 0 && d.height > 0)?;
+    let aspect = data.width as f32 / data.height as f32;
+    let image = (u64::from(data.width) * u64::from(data.height) <= max_pixels)
+        .then(|| {
+            let profile = figcraft_color::ColorProfile::Srgb;
+            figcraft_render::images::shown(key, Some(&data), &figcraft_color::ImageFilters::default(), profile, side)
+                .map(|pix| crate::render_worker::screen_image(&pix, profile))
+        })
+        .flatten();
+    Some(Preview { image, aspect })
 }
 
 /// A queued file's contents: its `data`, or the file at its `path`, read as an import reads an

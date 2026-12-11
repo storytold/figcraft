@@ -172,6 +172,33 @@ fn place_all_with_an_image_that_cannot_be_placed_keeps_the_queue() {
     assert_eq!(crate::place_queue::waiting(&u.app), 3, "the queue keeps all three");
 }
 
+/// Place all with a good image before one that can't be read places neither: the document, the
+/// selection and the queue stay as they were.
+#[test]
+fn place_all_with_a_broken_image_after_a_good_one_changes_nothing() {
+    let broken = json!({"data": base64::engine::general_purpose::STANDARD.encode(b"not an image"), "name": "broken.png"});
+    let (mut u, rect) = setup_with(vec![json!({"data": png(), "name": "a.png"}), broken]);
+    u.app.run("select.set", json!({"ids": [rect]})).unwrap();
+    let before = (layers(&u), u.app.session.ds().unwrap().selection.clone());
+    crate::place_queue::place_all(&mut u.app);
+    u.frame(vec![]);
+    assert_eq!((layers(&u), u.app.session.ds().unwrap().selection.clone()), before, "nothing was placed or selected");
+    assert_eq!(crate::place_queue::waiting(&u.app), 2, "the queue keeps both");
+}
+
+/// A drag made at once, before the thumbnail has read the image's proportions, still places it
+/// at them: as tall as a drag mostly down, and twice as wide.
+#[test]
+fn a_drag_before_the_thumbnail_is_ready_keeps_the_proportions() {
+    let (mut u, _) = setup();
+    let zoom = u.app.session.ds().unwrap().view.zoom as f32;
+    let from = u.app.canvas.rect.left_top() + vec2(60.0, 80.0);
+    drag(&mut u, from, from + vec2(10.0, 200.0));
+    let b = last_placed(&u);
+    assert!((b.height() as f32 - 200.0 / zoom).abs() < 1.0, "as tall as the drag: {b:?}");
+    assert!(b.width() > b.height() * 1.9, "at its proportions: {b:?}");
+}
+
 /// A drag mostly down places the image as tall as the drag, at its proportions, in the box its
 /// preview showed; one up and to the left places it with its far corner at the press.
 #[test]

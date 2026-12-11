@@ -381,7 +381,7 @@ const PLACE_ALL_GAP: f64 = 20.0;
 fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     const CMD: &str = "file.import";
     let files = files.as_array().filter(|f| !f.is_empty()).ok_or_else(|| bad(CMD, "`files` must be a non-empty array"))?;
-    if ["path", "data", "target", "width"].iter().any(|k| p.get(*k).is_some()) {
+    if ["path", "data", "target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad(CMD, "pass `files`, or `path` or `data` for one file"));
     }
     // Every entry is checked before any is imported: a refused list changes nothing.
@@ -437,8 +437,8 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let page = s.page()?;
     let (x, y) = (num(p, "x"), num(p, "y"));
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-    if !places_as_image(&name) && (p.get("target").is_some() || p.get("width").is_some()) {
-        return Err(bad("file.import", "`target` and `width` are for images"));
+    if !places_as_image(&name) && ["target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad("file.import", "`target`, `width` and `drag` are for images"));
     }
     match ext(&name).as_str() {
         "svg" => {
@@ -489,7 +489,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             let mut place = json!({"data": b64, "x": x.unwrap_or(center.0), "y": y.unwrap_or(center.1), "name": file_stem(&name)});
-            for key in ["target", "width"] {
+            for key in ["target", "width", "drag"] {
                 if let Some(v) = p.get(key) {
                     place[key] = v.clone();
                 }
