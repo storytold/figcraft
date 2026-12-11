@@ -159,6 +159,7 @@ fn pattern(cx: &mut Ctx, pat: &usvg::Pattern, t: Target) -> Option<Paint> {
         tile_transform: figcraft_color::IDENTITY6,
         filters: Default::default(),
         video: Default::default(),
+        alt: String::new(),
     };
     if kx.0 == kx.1 && ky.0 == ky.1 {
         // Shows once: fill, fit or a crop placing it exactly.

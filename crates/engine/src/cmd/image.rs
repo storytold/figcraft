@@ -100,6 +100,13 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             data
         ),
+        spec!(
+            "image.altText",
+            "Image alt text",
+            "{ids?, index? (an image fill; default every image fill), alt? (what the image shows, read by screen readers as its name in a presented prototype; \"\": none, the image is decoration)}  sets the alt text of the layers' image fills (each layer needs one; GIFs and videos are image fills too), or without `alt` reads the first one's → {alt}",
+            true,
+            alt_text
+        ),
         spec!("image.presets", "Image presets", "{} → {builtIn: [{id, label, filters}], saved: [{name, filters}]}", false, |s, _| {
             let built_in: Vec<Value> = ImageFilters::PRESETS.iter().map(|(id, label, f)| json!({"id": id, "label": label, "filters": f})).collect();
             Ok(json!({"builtIn": built_in, "saved": s.doc()?.image_presets}))
@@ -111,6 +118,62 @@ pub fn specs() -> Vec<CommandSpec> {
 const MAX_NAME: usize = 100;
 /// The most presets a file keeps.
 const MAX_PRESETS: usize = 500;
+
+/// The most characters an alt text keeps.
+const MAX_ALT: usize = 1000;
+
+fn alt_text(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.altText";
+    let ids = req_targets(cmd, s, p)?;
+    let index = match get(p, "index") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(req_index(cmd, p, "index")?),
+    };
+    let alt = match get(p, "alt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(a)) => Some(a.trim().chars().take(MAX_ALT).collect::<String>()),
+        Some(_) => return Err(bad(cmd, "alt: text")),
+    };
+    // Where each layer's image fills the edit goes to are (all of them, or the one at `index`).
+    let images = |fills: &[Paint]| -> Vec<usize> {
+        fills.iter().enumerate().filter(|(i, f)| index.is_none_or(|k| k == *i) && matches!(f.kind, PaintKind::Image(_))).map(|(i, _)| i).collect()
+    };
+    let doc = s.doc()?;
+    let mut targets = Vec::with_capacity(ids.len());
+    for id in ids {
+        let fills = &doc.get(id)?.fills;
+        let at = images(fills);
+        let Some(&first) = at.first() else {
+            return Err(bad(
+                cmd,
+                match index {
+                    Some(k) if k < fills.len() => format!("fill {k} of layer {id} isn't an image fill"),
+                    Some(k) => format!("layer {id} has no fill {k}"),
+                    None => format!("layer {id} has no image fill"),
+                },
+            ));
+        };
+        // Without `alt` it only reads: the document stays as it is (no undo step).
+        let Some(alt) = &alt else {
+            let read = fills.get(first).and_then(|f| match &f.kind {
+                PaintKind::Image(img) => Some(img.alt.as_str()),
+                _ => None,
+            });
+            return Ok(json!({"alt": read.unwrap_or_default()}));
+        };
+        targets.push((id, at, alt.clone()));
+    }
+    let doc = s.doc_mut()?;
+    for (id, at, alt) in targets {
+        let fills = &mut doc.get_mut(id)?.fills;
+        for k in at {
+            if let Some(PaintKind::Image(img)) = fills.get_mut(k).map(|f| &mut f.kind) {
+                img.alt.clone_from(&alt);
+            }
+        }
+    }
+    Ok(json!({"alt": alt.unwrap_or_default()}))
+}
 
 /// Whether `p` asks for strokes (`target: stroke`) rather than fills.
 fn strokes(cmd: &str, p: &Value) -> Result<bool> {

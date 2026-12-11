@@ -551,6 +551,9 @@ pub struct ImagePaint {
     /// How a video fill plays in a presented prototype (still images ignore it).
     #[serde(default, skip_serializing_if = "VideoPlayback::is_default")]
     pub video: VideoPlayback,
+    /// What the image shows, read by screen readers as its name (empty: decoration, not read).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alt: String,
 }
 
 /// A video fill's playback options in a presented prototype. Saved; the playhead isn't.
@@ -880,6 +883,7 @@ impl Paint {
                 tile_transform: IDENTITY6,
                 filters: ImageFilters::default(),
                 video: VideoPlayback::default(),
+                alt: String::new(),
             }),
             opacity: 1.0,
             visible: true,

@@ -1027,6 +1027,16 @@ pub fn image(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Image));
 }
 
+/// A picture drawn without a widget of its own (an image in a presented prototype), node `id` at
+/// `rect`, described by `label`.
+pub fn image_at(ui: &Ui, id: Id, rect: Rect, label: &str) {
+    ui.ctx().accesskit_node_builder(id, |n| {
+        n.set_role(Role::Image);
+        n.set_label(label);
+        n.set_bounds(bounds(rect));
+    });
+}
+
 /// A slider over `min`..=`max` at `value` (None = mixed).
 pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f64) {
     node(resp, label, |n| {

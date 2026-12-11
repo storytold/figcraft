@@ -504,6 +504,11 @@ whatever FigCraft's settings say, as above.
   the original file, never re-encoded. Plugins with read access may call it.
   `image.savePreset {name, filters?}` saves the current (or given) adjustments in the file,
   `image.deletePreset {name}` removes one and `image.presets` lists both kinds.
+  `image.altText {ids?, index?, alt?}` sets the alt text of the layers' image fills (every one, or
+  fill `index`; GIFs and videos included), trimmed, at most 1000 characters; `""` removes it. Without
+  `alt` it reads the first one's, as `{alt}`. A presented prototype names each visible image by its
+  alt text for screen readers; an image without any is decoration and isn't read. The Design panel
+  shows it as the Alt text field under an image fill's row.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode
   on the canvas. The crop itself is the paint's `crop` transform (`fill.set`). Crop mode's bar runs

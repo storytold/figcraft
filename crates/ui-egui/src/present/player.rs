@@ -90,6 +90,9 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         painter.rect_filled(l.screen, CornerRadius::ZERO, bg);
     }
     draw(p, &painter, &ctx, &l, now);
+    if crate::a11y::active(&ctx) {
+        alt_texts(ui, &l, p.current);
+    }
     if p.view.inspect && !chrome.pane {
         inspect_hover(p, &painter, &ctx, &l, area);
     }
@@ -182,6 +185,31 @@ fn field_editor(p: &mut Presenter, ui: &mut Ui, l: &Layout) {
     }
     if resp.lost_focus() {
         p.end_field_edit();
+    }
+}
+
+/// Screen readers read each visible image of the screen shown (the top overlay, else the frame) by
+/// its alt text; images without any are decoration and left out.
+fn alt_texts(ui: &Ui, l: &Layout, current: figcraft_doc::NodeId) {
+    let (root, place, clip) = l.active(current);
+    let doc = &l.disp;
+    let mut hidden = std::collections::HashSet::new();
+    for id in doc.subtree(root) {
+        let Some(n) = doc.node(id) else { continue };
+        if !n.visible || n.parent.is_some_and(|p| hidden.contains(&p)) {
+            hidden.insert(id);
+            continue;
+        }
+        let alt = n.fills.iter().rev().find_map(|f| match &f.kind {
+            figcraft_color::PaintKind::Image(img) if f.visible && !img.alt.is_empty() => Some(img.alt.as_str()),
+            _ => None,
+        });
+        if let (Some(alt), Some(b)) = (alt, doc.world_bounds(id)) {
+            let rect = place.rect(b).intersect(clip);
+            if rect.is_positive() {
+                crate::a11y::image_at(ui, ui.scope_id().with(("present_alt", id)), rect, alt);
+            }
+        }
     }
 }
 
