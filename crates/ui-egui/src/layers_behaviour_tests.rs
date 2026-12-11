@@ -1129,7 +1129,7 @@ fn children(u: &Ui) -> Vec<NodeId> {
 }
 
 /// Scrolled to its end, the list's last row comes clear of the toolbar reaching over the panel, and
-/// its eye takes the click.
+/// its eye and padlock take the clicks.
 #[test]
 fn the_last_rows_eye_scrolls_clear_of_the_toolbar() {
     let (mut u, ids, bar, eye) = long_list_under_the_toolbar();
@@ -1148,9 +1148,13 @@ fn the_last_rows_eye_scrolls_clear_of_the_toolbar() {
     assert!(last.y + 12.0 < bar.min.y, "the last row at {last:?} clears the toolbar {bar:?}");
     click(&mut u, Pos2::new(eye, last.y), Modifiers::NONE);
     assert!(!u.app.session.doc().unwrap().node(ids[0]).unwrap().visible, "the last row's eye hid its layer");
+    // The padlock is beside the eye, 22 nearer the name.
+    click(&mut u, Pos2::new(eye - 22.0, last.y), Modifiers::NONE);
+    assert!(u.app.session.doc().unwrap().node(ids[0]).unwrap().locked, "the last row's padlock locked its layer");
 }
 
-/// A layer dragged and released over the toolbar, where it covers rows of the list, lands nowhere.
+/// A layer dragged and released over the toolbar, where it reaches over the Layers panel, lands
+/// nowhere.
 #[test]
 fn a_layer_released_over_the_toolbar_stays_where_it_was() {
     let (mut u, ids, bar, eye) = long_list_under_the_toolbar();

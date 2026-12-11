@@ -196,6 +196,59 @@ fn the_toolbar_reaches_over_the_sidebars() {
     }
 }
 
+/// `s` in a window 800 wide with both sidebars open, where the toolbar reaches over the left one,
+/// after `open` (a tab of the left sidebar); and what the toolbar covers.
+fn sidebar_under_the_toolbar(s: Session, open: impl FnOnce(&mut crate::FigApp)) -> (Ui, Rect) {
+    let mut u = Ui::new(s);
+    u.screen = egui::vec2(800.0, 900.0);
+    open(&mut u.app);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let bar = crate::toolbar::covered(&u.app).expect("the toolbar shows");
+    assert!(bar.min.x < u.app.canvas.rect.min.x - 40.0, "the toolbar {bar:?} reaches over the left sidebar");
+    (u, bar)
+}
+
+/// Version History scrolled to its end: the oldest version's More button is clear of the toolbar
+/// reaching over the sidebar, and opens its menu.
+#[test]
+fn the_oldest_versions_menu_opens_clear_of_the_toolbar() {
+    let mut s = Session::new();
+    for i in 0..20 {
+        s.execute("shape.rectangle", &json!({"x": i * 50, "y": 0, "width": 40, "height": 40})).unwrap();
+        s.execute("file.saveVersion", &json!({"name": format!("Version {i}")})).unwrap();
+    }
+    let (mut u, bar) = sidebar_under_the_toolbar(s, crate::versions::open);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -10000.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    u.frame(vec![Event::PointerMoved(pos2(150.0, 400.0)), wheel]);
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let more = nodes(&mut u, Role::Button).into_iter().filter(|(l, _)| l == "More").map(|(_, r)| r).max_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    let more = more.expect("the versions' More buttons");
+    assert!(more.max.y < bar.min.y, "the oldest version's More {more:?} is above the toolbar {bar:?}");
+    u.button(more.center(), true);
+    u.button(more.center(), false);
+    u.frame(vec![]);
+    assert!(egui::Popup::is_any_open(&u.ctx), "the oldest version's menu opened");
+}
+
+/// The Agent sidebar's composer, pinned to its bottom, stays clear of the toolbar reaching over
+/// the sidebar: its Send button is above it.
+#[test]
+fn the_agent_composer_stays_clear_of_the_toolbar() {
+    let (mut u, bar) = sidebar_under_the_toolbar(Session::new(), |app| app.ui.left_tab = crate::LeftTab::Agent);
+    let send = bounds(&mut u, Role::Button, "Send");
+    assert!(send.max.y < bar.min.y, "Send {send:?} is above the toolbar {bar:?}");
+}
+
 /// The Move tool's middle x after a trackpad scroll of `delta` over it, on a canvas too narrow
 /// for the toolbar.
 fn move_tool_after_scroll(mirrored: bool, delta: egui::Vec2) -> (f32, f32) {

@@ -1492,11 +1492,6 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
     let mut drop: Option<(NodeId, i8)> = None;
     // The drag is over a row that takes no drop: the not-allowed cursor shows.
     let mut refused = false;
-    // Where the toolbar reaches over the panel, the list scrolls on past its end so its last row
-    // comes clear of it, and a drag released over it drops nowhere.
-    let room = ui.available_rect_before_wrap();
-    let clear = crate::toolbar::clearance(app, room.x_range(), room.max.y);
-    let toolbar = crate::toolbar::covered(app);
     // Only the rows in view are laid out and drawn; the rest is empty scroll space.
     // A mirrored list starts scrolled to its right end, where its rows start (#1904's wide rows);
     // its own scroll state, so switching the UI language doesn't leave it at the left end.
@@ -1506,7 +1501,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         let left = ui.max_rect().left();
         let total = rows.len() as f32 * pitch;
         let row_w = row_w.max(viewport.width());
-        ui.set_height((total + clear).max(viewport.height()));
+        ui.set_height(total.max(viewport.height()));
         ui.set_width(row_w);
         if let Some(i) = scroll_to {
             // The row at the width in view: revealing a layer scrolls up or down, not sideways.
@@ -1649,10 +1644,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             let slot = r.expand2(vec2(0.0, half_gap));
             let clip = ui.clip_rect();
             let in_slot = |p: egui::Pos2| {
-                slot.x_range().contains(p.x)
-                    && (slot.min.y..slot.max.y).contains(&p.y)
-                    && clip.expand2(vec2(0.0, half_gap)).contains(p)
-                    && !toolbar.is_some_and(|b| b.contains(p))
+                slot.x_range().contains(p.x) && (slot.min.y..slot.max.y).contains(&p.y) && clip.expand2(vec2(0.0, half_gap)).contains(p)
             };
             let over = dragging.is_some() && ui.input(|i| i.pointer.hover_pos()).is_some_and(in_slot);
             // What is inside the dragged layers, and inside an instance, takes no drop.

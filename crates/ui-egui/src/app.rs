@@ -495,11 +495,10 @@ impl FigApp {
                         LeftTab::Icons => i18n::tr("Icons"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
-                    layers::left_panel(self, ui)
+                    self.above_toolbar(ui, layers::left_panel)
                 });
         }
         self.ui.right_panel_rect = None;
-        self.ui.toolbar_rect = None;
         self.ui.variant_preview.clear();
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
@@ -521,7 +520,7 @@ impl FigApp {
                     let doc_uid = self.session.ds().ok().map(|d| d.uid);
                     let cur_sel = self.session.selection().to_vec();
                     widgets::update_selection_snapshot(ui.ctx(), doc_uid, cur_sel);
-                    right::right_panel(self, ui)
+                    self.above_toolbar(ui, right::right_panel)
                 });
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
@@ -537,6 +536,8 @@ impl FigApp {
             }
             canvas::show(self, ui, &mut worker);
             self.worker = Some(worker);
+            // Kept from the last frame until here: the sidebars, drawn first, keep clear of it.
+            self.ui.toolbar_rect = None;
             if !hidden && mobile.is_none() {
                 ui.scope_builder(egui::UiBuilder::new().id_salt("toolbar"), |ui| {
                     // Painted and pressed over the sidebars where the canvas is narrower than it.

@@ -241,6 +241,17 @@ impl FigApp {
         }
     }
 
+    /// Draws a sidebar's content `add` in `ui`, ended above the toolbar where the toolbar reaches
+    /// across the sidebar, so the controls pinned to its bottom and the ends of its lists stay clear
+    /// of it. (A child `Ui` whether it reaches or not, so its widgets keep their ids as it comes and
+    /// goes.)
+    pub(super) fn above_toolbar<R>(&mut self, ui: &mut egui::Ui, add: impl FnOnce(&mut Self, &mut egui::Ui) -> R) -> R {
+        let r = ui.max_rect();
+        let clear = crate::toolbar::clearance(self, r.x_range(), r.max.y);
+        let room = r.with_max_y((r.max.y - clear).max(r.min.y));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| add(self, ui)).inner
+    }
+
     /// The edge between a side panel and the canvas, at `x` down `rows`: dragging it sizes the
     /// panel (`grows`: +1 for the left panel, whose edge is on its right, −1 for the right one), a
     /// double-click puts back the default width. Returns the width asked for, when it changed.

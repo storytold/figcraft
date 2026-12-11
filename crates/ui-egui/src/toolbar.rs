@@ -232,8 +232,8 @@ pub(crate) fn covered(app: &FigApp) -> Option<Rect> {
     app.ui.toolbar_rect.map(|bar| bar.with_min_y(covered_top(app, app.canvas.rect).min(bar.min.y)))
 }
 
-/// How far up from `bottom` a sidebar list spanning `x` must scroll on past its end so its last
-/// row comes clear of the toolbar reaching across it (8 pt above it); 0 where it doesn't reach.
+/// How far above its `bottom` a sidebar spanning `x` ends its content so it comes clear of the
+/// toolbar reaching across it (8 pt above it); 0 where it doesn't reach.
 pub(crate) fn clearance(app: &FigApp, x: egui::Rangef, bottom: f32) -> f32 {
     covered(app).filter(|c| c.x_range().intersects(x)).map_or(0.0, |c| (bottom - c.min.y + 8.0).max(0.0))
 }
