@@ -77,28 +77,7 @@ fn synthetic_font_mapping(family: &str, advance: u16, gsub: &[SyntheticFeature],
     }
     let loca = vec![0; 2 * (usize::from(glyphs) + 1)];
     let glyf = vec![0; 4];
-    // cmap: a Windows Unicode BMP subtable, format 4, 0x20..=0x7E → glyphs 1.. plus the end segment;
-    // with `extra`, a full-repertoire one, format 12, with those and `extra`.
-    let mut cmap = Vec::new();
-    let subtables = 1 + u16::from(extra.is_some());
-    for x in [0u16, subtables, 3, 1, 0, 4 + 8 * subtables] {
-        be16(&mut cmap, x);
-    }
-    if extra.is_some() {
-        for x in [3u16, 10, 0, 4 + 8 * subtables + 32] {
-            be16(&mut cmap, x);
-        }
-    }
-    for x in [4u16, 32, 0, 4, 4, 1, 0, 0x7E, 0xFFFF, 0, 0x20, 0xFFFF, (1i16 - 0x20) as u16, 1, 0, 0] {
-        be16(&mut cmap, x);
-    }
-    if let Some(c) = extra {
-        let groups = [[0x20, 0x7E, 1], [c as u32, c as u32, u32::from(synthetic_gid('!'))]];
-        cmap.extend_from_slice(&[0, 12, 0, 0]); // format 12, reserved
-        for x in [16 + 12 * groups.len() as u32, 0, groups.len() as u32].into_iter().chain(groups.into_iter().flatten()) {
-            cmap.extend_from_slice(&x.to_be_bytes());
-        }
-    }
+    let cmap = synthetic_cmap(extra);
     let strings = [(1u16, family.to_string()), (2, "Regular".into()), (6, family.replace(' ', "") + "-Regular")];
     let mut name = Vec::new();
     be16(&mut name, 0);
@@ -147,6 +126,23 @@ fn synthetic_font_mapping(family: &str, advance: u16, gsub: &[SyntheticFeature],
         font.resize(font.len().next_multiple_of(4), 0);
     }
     font
+}
+
+/// A synthetic font's cmap: a Windows Unicode BMP subtable, format 4, 0x20..=0x7E → glyphs 1.. plus
+/// the end segment; with `extra`, a full-repertoire one, format 12, mapping those and `extra`.
+fn synthetic_cmap(extra: Option<char>) -> Vec<u8> {
+    const FORMAT_4: [u16; 16] = [4, 32, 0, 4, 4, 1, 0, 0x7E, 0xFFFF, 0, 0x20, 0xFFFF, 0xFFE1, 1, 0, 0];
+    let subtables = 1 + u16::from(extra.is_some());
+    let records_end = 4 + 8 * subtables;
+    let mut header = vec![0, subtables, 3, 1, 0, records_end];
+    let mut format_12 = Vec::new();
+    if let Some(c) = extra {
+        header.extend([3, 10, 0, records_end + 32]);
+        let (c, bang) = (u32::from(c), u32::from(synthetic_gid('!')));
+        // Format 12 and reserved, length, language, two groups (first char, last char, first glyph).
+        format_12 = [12 << 16, 16 + 12 * 2, 0, 2, 0x20, 0x7E, 1, c, c, bang].iter().flat_map(|x: &u32| x.to_be_bytes()).collect();
+    }
+    header.iter().chain(&FORMAT_4).flat_map(|x| x.to_be_bytes()).chain(format_12).collect()
 }
 
 /// A GSUB or GPOS table with `features` for the default script, each with its own lookup.
