@@ -68,8 +68,6 @@ pub struct CanvasState {
     window: Rect,
     /// The file ([`figcraft_engine::DocState::uid`]) and page drawn at the last pass.
     shown: Option<(u64, NodeId)>,
-    /// The files whose view the canvas has sized (their first sizing is over).
-    sized: std::collections::HashSet<u64>,
     texture: Option<egui::TextureHandle>,
     tex_pixels: Option<Arc<egui::ColorImage>>,
     tex_view: Option<figcraft_render::View>,
@@ -215,7 +213,6 @@ impl Default for CanvasState {
             rect: Rect::NOTHING,
             window: Rect::NOTHING,
             shown: None,
-            sized: Default::default(),
             texture: None,
             tex_pixels: None,
             tex_view: None,
@@ -570,17 +567,6 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     let key_box = app.ui.key_box;
     crate::a11y::canvas(&mut app.ui.nav, &resp, || key_box.map_or_else(|| describe(&app.session), describe_box));
-    // A board is never presented: its images are read by their alt text on the canvas itself.
-    if crate::a11y::active(&ctx)
-        && let Ok(ds) = app.session.ds()
-        && figcraft_engine::board::is_board(&ds.doc)
-    {
-        let at = |x, y| {
-            let (sx, sy) = ds.view.page_to_screen(x, y);
-            pos2(rect.min.x + sx as f32, rect.min.y + sy as f32)
-        };
-        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, |b| Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)));
-    }
     let shown_before = app.canvas.shown.take();
     if let Ok(ds) = app.session.ds_mut() {
         // The same file and page as on the last pass: the old canvas showed this view.
@@ -590,8 +576,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         // This view was sized to the old canvas (not to a `view.set` size).
         let laid_out =
             same_view && (ds.view.vw - f64::from(old_rect.width())).abs() <= 0.5 && (ds.view.vh - f64::from(old_rect.height())).abs() <= 0.5;
-        // The first sizing after opening re-fits: once per file, whatever size it was left at.
-        let first = app.canvas.sized.insert(ds.uid) && ds.view.vw == 1200.0 && ds.view.vh == 800.0;
+        // The first sizing after opening re-fits, once: the file keeps that it was sized, in
+        // whichever window it is drawn next.
+        let first = std::mem::take(&mut ds.fit_when_sized) && ds.view.vw == 1200.0 && ds.view.vh == 800.0;
         // When a sidebar, the rail or another panel opens or closes in the same window, the page
         // stays where it is on screen and the canvas only shows more or less of it. So does it
         // while a button is held that went down on the canvas (a click that selects shows the
@@ -609,7 +596,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             ds.view.vw = f64::from(rect.width());
             ds.view.vh = f64::from(rect.height());
             // A join link's layer (`&node=`) was selected before the canvas had a size: fit that.
-            if first && ds.fit_when_sized && !(std::mem::take(&mut ds.fit_selection_when_sized) && ds.zoom_to_selection()) {
+            if first && !(std::mem::take(&mut ds.fit_selection_when_sized) && ds.zoom_to_selection()) {
                 ds.zoom_to_fit();
             }
         }
@@ -617,6 +604,18 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             ds.view.cx += (dw / 2.0 + f64::from(rect.min.x - old_rect.min.x)) / z;
             ds.view.cy += (dh / 2.0 + f64::from(rect.min.y - old_rect.min.y)) / z;
         }
+    }
+    // A board is never presented: its images are read by their alt text on the canvas itself, at
+    // the view as just sized and corrected.
+    if crate::a11y::active(&ctx)
+        && let Ok(ds) = app.session.ds()
+        && figcraft_engine::board::is_board(&ds.doc)
+    {
+        let at = |x, y| {
+            let (sx, sy) = ds.view.page_to_screen(x, y);
+            pos2(rect.min.x + sx as f32, rect.min.y + sy as f32)
+        };
+        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, |b| Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)));
     }
     // A label rename the press took the keyboard from commits first, not into a move it begins.
     crate::frame_labels::commit_released_rename(app, &ctx);

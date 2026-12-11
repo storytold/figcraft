@@ -318,6 +318,49 @@ fn a_tab_drawn_at_1200_by_800_is_not_fitted_again_on_its_return() {
     assert_eq!((v.cx, v.cy, v.zoom), (a.cx, a.cy, a.zoom), "where it was left, not fitted");
 }
 
+/// A file last drawn at 1200 x 800 that moves to another window (a canvas that never drew it)
+/// keeps its view there: that it was sized goes with the file, not the window.
+#[test]
+fn a_file_moved_to_another_windows_canvas_is_not_fitted_again() {
+    let (mut u, _) = ui();
+    let size = u.app.canvas.rect.size();
+    u.screen += vec2(1200.0, 800.0) - size;
+    u.frame(vec![]);
+    assert_eq!(u.app.canvas.rect.size(), vec2(1200.0, 800.0));
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 40, "cy": 30}));
+    u.frame(vec![]);
+    let left = u.app.session.ds().unwrap().view.clone();
+    u.app.canvas = crate::canvas::CanvasState::default();
+    u.screen = vec2(1440.0, 900.0);
+    u.frame(vec![]);
+    let v = &u.app.session.ds().unwrap().view;
+    assert_ne!(v.vw, left.vw, "sized to the new canvas");
+    assert_eq!((v.cx, v.cy, v.zoom), (left.cx, left.cy, left.zoom), "where it was left, not fitted");
+}
+
+/// A recovery copy that takes over a tab (keeping the tab) is a fresh file: it is fitted when
+/// first drawn, though the canvas sized the file it replaces.
+#[test]
+fn a_recovered_copy_in_a_drawn_tab_is_fitted_when_first_drawn() {
+    let dir = std::env::temp_dir().join(format!("figcraft-ui-recover-fit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("A.figcraft").to_string_lossy().into_owned();
+    let (mut u, _) = ui();
+    // Big enough that a fit depends on the canvas's size (a fit never zooms past 100%).
+    u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 6000, "height": 4000}));
+    u.app.run("file.save", json!({"path": path}));
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 40, "cy": 30}));
+    u.frame(vec![]);
+    let uid = u.app.session.ds().unwrap().uid;
+    u.app.run("file.recover", json!({"path": path, "file": path}));
+    assert_eq!(u.app.session.ds().unwrap().uid, uid, "the copy took over the tab");
+    u.frame(vec![]);
+    let drawn = u.app.session.ds().map(|d| (d.view.cx, d.view.cy, d.view.zoom)).unwrap();
+    u.app.run("view.zoomFit", json!({}));
+    assert_eq!(u.app.session.ds().map(|d| (d.view.cx, d.view.cy, d.view.zoom)).unwrap(), drawn, "fitted to the canvas");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Minimized with a layer selected, the next page clears the selection and the right sidebar
 /// closes: the page switched to keeps the view it was left at, not the old page's correction.
 #[test]
