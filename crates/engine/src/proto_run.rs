@@ -29,6 +29,7 @@ pub fn literal(kind: VariableType, v: &Value) -> Option<VariableValue> {
             Value::Bool(_) | Value::Number(_) => v.to_string(),
             _ => return None,
         }),
+        VariableType::Easing => VariableValue::Easing(serde_json::from_value(v.clone()).ok()?),
     })
 }
 

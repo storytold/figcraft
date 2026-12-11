@@ -537,6 +537,7 @@ impl Programs<'_> {
                 VariableType::String => "string",
                 VariableType::Boolean => "boolean",
                 VariableType::Color => "color",
+                VariableType::Easing => "easing",
             };
             out.insert(id, json!({"c": v.collection, "k": kind, "v": values}));
         }

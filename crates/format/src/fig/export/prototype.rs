@@ -174,6 +174,7 @@ impl<'d> Exporter<'d> {
                             VariableType::Number => VariableValue::Number(value.as_f64()?),
                             VariableType::String => VariableValue::String(value.as_str()?.to_owned()),
                             VariableType::Color => VariableValue::Color(super::Color::parse_css(value.as_str()?)?),
+                            VariableType::Easing => return None,
                         };
                         literal_data(&literal)?
                     }
@@ -267,7 +268,7 @@ impl<'d> Exporter<'d> {
                 let var = self.doc.variables.get_by_id(variable)?;
                 let mode = self.mode_ids.get(&(var.collection.as_str(), mode.as_str()))?;
                 let args = vec![self.expression_alias(variable)?, variable_data("STRING", "STRING", ("textValue", s(&format!("{AUX}:{mode}"))))];
-                Some(expression_data("VAR_MODE_LOOKUP", super::common::resolved_type(var.kind), args))
+                Some(expression_data("VAR_MODE_LOOKUP", super::common::resolved_type(var.kind)?, args))
             }
             Expr::Mode { .. } | Expr::Op { .. } | Expr::InMode { .. } => None,
         }
@@ -277,7 +278,7 @@ impl<'d> Exporter<'d> {
     fn expression_alias(&self, variable: &str) -> Option<Kv<'static>> {
         let var = self.doc.variables.get_by_id(variable)?;
         let local = self.var_ids.get(variable)?;
-        Some(variable_data("ALIAS", super::common::resolved_type(var.kind), ("alias", o(vec![("guid", guid(LAYERS, *local))]))))
+        Some(variable_data("ALIAS", super::common::resolved_type(var.kind)?, ("alias", o(vec![("guid", guid(LAYERS, *local))]))))
     }
 
     /// An interaction's transition on one of its actions.

@@ -899,9 +899,21 @@ impl Node {
         regions.iter().enumerate().filter(|(_, r)| r.is_linked())
     }
 
-    /// Every variable the layer binds: its own bindings, then those of its vector regions' paints.
+    /// Every variable the layer binds: its own bindings, then those of its vector regions' paints,
+    /// then those of its interactions' timing.
     pub fn bound_variables(&self) -> impl Iterator<Item = &VariableId> {
-        self.bound.values().chain(self.linked_regions().flat_map(|(_, r)| r.bound.values()))
+        self.bound
+            .values()
+            .chain(self.linked_regions().flat_map(|(_, r)| r.bound.values()))
+            .chain(self.interactions.iter().flat_map(|it| it.bound.values()))
+    }
+
+    /// Re-point the variables its interactions' timing is bound to through `var` (`None` drops the
+    /// binding; the field keeps the value it shows).
+    pub fn map_interaction_variables(&mut self, mut var: impl FnMut(&str) -> Option<VariableId>) {
+        for it in self.interactions.iter_mut().filter(|it| !it.bound.is_empty()) {
+            it.bound = std::mem::take(&mut it.bound).into_iter().filter_map(|(f, v)| Some((f, var(&v)?))).collect();
+        }
     }
 
     /// Re-point what the regions of a vector follow: each style link through `style` and each

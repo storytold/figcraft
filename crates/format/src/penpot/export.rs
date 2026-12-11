@@ -1747,6 +1747,7 @@ impl<'a> Exporter<'a> {
                                 VariableType::Number => "number",
                                 VariableType::String => "string",
                                 VariableType::Boolean => "boolean",
+                                VariableType::Easing => continue,
                             };
                             (kind, json!(format!("{{{target_name}}}")))
                         }
@@ -1756,6 +1757,8 @@ impl<'a> Exporter<'a> {
                         }
                         // `flattened` leaves none: this format has no shape for a calculation.
                         VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
+                        // Penpot tokens have no easing type.
+                        VariableValue::Easing(_) => continue,
                         VariableValue::Number(n) => ("number", json!(num_text(*n))),
                         VariableValue::String(s) => ("string", json!(s)),
                         VariableValue::Boolean(b) => ("boolean", json!(b.to_string())),
