@@ -85,6 +85,26 @@ fn group_fits_children() {
 }
 
 #[test]
+fn group_fit_with_rotated_ellipse_keeps_its_tight_box() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let g = d.create(p, NodeKind::Group, "Group 1", 0.0, 0.0, 0.0, 0.0).unwrap();
+    let c = d.create(g, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Circle", 0.0, 0.0, 200.0, 200.0).unwrap();
+    d.fit_to_children(g).unwrap();
+    let before = d.node(g).unwrap();
+    let (w0, h0) = (before.width, before.height);
+    assert!(w0 > 0.0 && h0 > 0.0);
+    // Turn the circle about its own centre: the ellipse's tight box does not change, the box of
+    // its rotated rect would be much wider.
+    let cn = d.get_mut(c).unwrap();
+    cn.transform = figcraft_geom::set_rotation_about_center(cn.transform, cn.width, cn.height, 45.0);
+    d.fit_to_children(g).unwrap();
+    let after = d.node(g).unwrap();
+    assert!((after.width - w0).abs() < 1e-6, "width {} -> {}", w0, after.width);
+    assert!((after.height - h0).abs() < 1e-6, "height {} -> {}", h0, after.height);
+}
+
+#[test]
 fn duplicate_remaps_ids_and_interactions() {
     let mut d = Document::new("x");
     let p = page(&d);
