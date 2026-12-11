@@ -145,6 +145,46 @@ fn a_cmd_click_with_the_pencil_picks_up_a_strokes_style() {
     assert!(draw(&mut s, 600.0).stroke.brush.is_none());
 }
 
+/// The pickup takes a stroke only where it is painted: not inside a filled shape, but on the
+/// border of an unfilled frame nested in another; it takes the top solid paint under a gradient,
+/// and keeps a weight beyond the Pencil's range to that range.
+#[test]
+fn the_pencil_picks_up_only_a_painted_stroke() {
+    let mut s = Session::new();
+    let create = |s: &mut Session, p: Value| id(s.execute("node.create", &p).unwrap());
+    let shape = create(
+        &mut s,
+        json!({"type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100,
+            "props": {"fills": ["#00FF00"], "strokes": ["#0000FF"], "strokeWeight": 4, "strokeAlign": "center"}}),
+    );
+    let outer = create(&mut s, json!({"type": "frame", "x": 300, "y": 0, "width": 300, "height": 300, "props": {"fills": ["#FFFFFF"]}}));
+    create(
+        &mut s,
+        json!({"type": "frame", "parent": outer, "x": 50, "y": 50, "width": 100, "height": 100,
+            "props": {"fills": [], "strokes": ["#00FFFF"], "strokeWeight": 3, "strokeAlign": "center"}}),
+    );
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        s.tool.pencil_ink = Default::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) }).unwrap();
+        }
+        (s.tool.pencil_ink.color.map(|c| c.to_hex()), s.tool.pencil_ink.weight)
+    };
+    let untouched = (None, crate::tools::Ink::default().weight);
+    assert_eq!(pick(&mut s, 50.0, 50.0), untouched, "inside a filled shape, away from its border");
+    assert_eq!(pick(&mut s, 0.0, 50.0), (Some("0000FF".into()), 4.0), "on its border");
+    assert_eq!(pick(&mut s, 350.0, 100.0), (Some("00FFFF".into()), 3.0), "the nested frame's border");
+    assert_eq!(pick(&mut s, 400.0, 100.0), untouched, "inside the nested frame");
+    // A gradient over a solid paint: the solid one's colour; a weight past 100: 100.
+    s.execute(
+        "node.set",
+        &json!({"id": shape, "props": {"strokes": ["#FF0000", {"type": "linearGradient", "stops": ["#0000FF", "#00FF00"]}], "strokeWeight": 150}}),
+    )
+    .unwrap();
+    assert_eq!(pick(&mut s, 0.0, 50.0), (Some("FF0000".into()), *crate::board::INK_WEIGHTS.end()));
+}
+
 /// The Pencil draws black on a light page and white on a dark page or inside a dark frame, the
 /// rule new text follows (#1741; Figma: "in black, unless you're sketching on a dark canvas or
 /// frame"), and the stroke in progress previews in that colour.

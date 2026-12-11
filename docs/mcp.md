@@ -3117,9 +3117,11 @@ through the outlines of its layers.
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,
   `pressureTo`. `tool.pencilBrush {preset?, …}` sets the brush new Pencil strokes get (`null`
   clears it; no `preset` reads it). A Cmd/Ctrl-click with the Pencil on a layer's stroke (`pointer`
-  with `cmd`) draws nothing and picks up its style instead: its weight, its top solid stroke colour
-  and its brush (none for a plain stroke) become the Pencil's (`tool.ink` and `tool.pencilBrush`
-  read them back). The desktop app reads pressure from pen input on Windows; in the
+  with `cmd`) draws nothing and picks up its style instead: its weight (kept to the Pencil's 0.1 to
+  100 range), the colour of its top visible solid stroke paint (a stroke painted only with
+  gradients or images leaves the Pencil's colour as it is) and its brush (none for a plain stroke)
+  become the Pencil's (`tool.ink` and `tool.pencilBrush` read them back). Only where a stroke is
+  painted counts: a click inside a filled shape, away from its border, draws as usual. The desktop app reads pressure from pen input on Windows; in the
   browser from stylus touch events that report a force; macOS and Linux tablets report none.
 
 ### Selection colors

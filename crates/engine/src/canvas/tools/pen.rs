@@ -382,20 +382,51 @@ impl Session {
         Ok(super::handles::pencil_color(doc, parent))
     }
 
-    /// Cmd/Ctrl-click with the Pencil: the stroke under the pointer gives the Pencil its colour
-    /// (when the top visible stroke paint is solid), weight and brush (none for a plain stroke).
-    /// False when no layer with a visible stroke is there.
+    /// Cmd/Ctrl-click with the Pencil: the stroke under the pointer (where it is painted, not the
+    /// layer's fill or box) gives the Pencil its weight (kept to the ink range, 0.1 to 100), brush
+    /// (none for a plain stroke) and the colour of its top visible solid paint (a stroke painted
+    /// only with gradients or images leaves the colour as it is). False when no stroke is there.
     pub(super) fn pencil_pick_up(&mut self, ev: &PointerEvent) -> Result<bool> {
-        let page = self.page()?;
+        let root = match self.ds().ok().and_then(crate::DocState::focused) {
+            Some(f) => f,
+            None => self.page()?,
+        };
         let doc = self.doc()?;
-        let Some(n) = self.hit_pick(doc, page, ev.p(), ev.tol() * 2.0, true).and_then(|id| doc.node(id)) else { return Ok(false) };
-        let Some(paint) = n.strokes.iter().rev().find(|p| p.visible).filter(|_| n.stroke.weight > 0.0) else { return Ok(false) };
+        let Some(n) = stroke_at(doc, root, ev.p(), ev.tol() * 2.0, 0).and_then(|id| doc.node(id)) else { return Ok(false) };
         let weight = n.stroke.weight.clamp(*crate::board::INK_WEIGHTS.start(), *crate::board::INK_WEIGHTS.end());
-        let (color, brush) = (paint.solid_color().or(self.tool.pencil_ink.color), n.stroke.brush.clone());
+        let solid = n.strokes.iter().rev().filter(|p| p.visible).find_map(figcraft_color::Paint::solid_color);
+        let (color, brush) = (solid.or(self.tool.pencil_ink.color), n.stroke.brush.clone());
         self.tool.pencil_ink = super::Ink { color, weight };
         self.tool.pencil_brush = brush;
         Ok(true)
     }
+}
+
+/// The topmost visible, unlocked layer in `id` (it included) whose painted stroke is within `tol`
+/// of page point `p`; a clipping frame's layers only inside it.
+/// shortcut: a filled layer drawn over the stroke doesn't hide it; walk the fills too if that matters.
+fn stroke_at(doc: &Document, id: NodeId, p: Point, tol: f64, depth: usize) -> Option<NodeId> {
+    let n = doc.node(id).filter(|n| n.visible && !n.locked && depth < 512)?;
+    let lp = doc.world_transform(id).inverse() * p;
+    let clipped = n.clip && n.kind.is_frame_like() && !n.local_rect().contains(lp);
+    let child = if clipped { None } else { n.paint_order().rev().find_map(|c| stroke_at(doc, c, p, tol, depth + 1)) };
+    child.or_else(|| stroke_covers(n, lp, tol).then_some(id))
+}
+
+/// Whether `n`'s visible stroke, as it is painted (alignment, dashes, width profile, brush), is
+/// within `tol` of local point `lp`.
+fn stroke_covers(n: &Node, lp: Point, tol: f64) -> bool {
+    use figcraft_geom::kurbo::{ParamCurveNearest, Shape as _};
+    if matches!(n.kind, NodeKind::Text(_)) || !n.strokes.iter().any(|s| s.visible) {
+        return false;
+    }
+    let Some(path) = figcraft_doc::geometry::stroke_geometry(n) else { return false };
+    let net = match &n.kind {
+        NodeKind::Vector { network } => Some(figcraft_doc::geometry::drawn_network(network, n.corners.smoothing)),
+        _ => None,
+    };
+    let area = figcraft_pathops::stroke_outline_of(&path, &n.stroke, figcraft_doc::geometry::is_closed(n), net.as_deref());
+    area.bounding_box().inflate(tol, tol).contains(lp) && (area.contains(lp) || area.segments().any(|s| s.nearest(lp, 0.01).distance_sq <= tol * tol))
 }
 
 /// How far apart, in screen pixels, the samples of an ink stroke are kept before it is smoothed.
