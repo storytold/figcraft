@@ -928,6 +928,75 @@ fn a_font_size_on_every_selected_character_stays_in_its_variant() {
     assert_eq!(text_styling(&s, label_l), own, "the other Label's styling stays its own");
 }
 
+/// The two Labels as "Big deal", the other Label's "Big" larger (40) than the rest of it.
+fn big_deal(s: &mut Session) -> (NodeId, NodeId) {
+    let [small, large, _] = set(s);
+    let (label_s, label_l) = (layer(s, small, "Label"), layer(s, large, "Label"));
+    ex(s, "node.set", json!({"ids": [label_s, label_l], "props": {"characters": "Big deal"}}));
+    ex(s, "text.style", json!({"id": label_l, "start": 0, "end": 3, "fontSize": 40}));
+    (label_s, label_l)
+}
+
+/// The font size of each char of a text.
+fn sizes(s: &Session, id: NodeId) -> Vec<f64> {
+    let t = text(s, id);
+    (0..t.char_count()).map(|i| t.style_at(i).font_size).collect()
+}
+
+#[test]
+fn typing_into_a_word_keeps_the_counterparts_own_formatting() {
+    let mut s = Session::new();
+    let (label_s, label_l) = big_deal(&mut s);
+    let rest = sizes(&s, label_l)[4];
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::textedit::begin(&mut s, label_s, Some(2), false).unwrap();
+    crate::canvas::textedit::insert(&mut s, "o").unwrap();
+    crate::canvas::textedit::end(&mut s).unwrap();
+    assert_eq!(text(&s, label_l).characters, "Biog deal", "the other Label took the typing");
+    let got = sizes(&s, label_l);
+    assert!(got[..4].iter().all(|z| *z == 40.0) && got[4..].iter().all(|z| *z == rest), "and kept its own sizes: {got:?}");
+}
+
+#[test]
+fn typing_through_the_text_commands_takes_the_text_but_not_the_styling() {
+    let mut s = Session::new();
+    let (label_s, label_l) = big_deal(&mut s);
+    let own = sizes(&s, label_l);
+    ex(&mut s, "text.style", json!({"id": label_s, "start": 4, "end": 8, "fontSize": 20}));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "text.edit.begin", json!({"id": label_s, "caret": 6}));
+    ex(&mut s, "text.edit.insert", json!({"text": "e"}));
+    let got = sizes(&s, label_l);
+    assert_eq!(text(&s, label_l).characters, "Big deeal", "the other Label took the typing as it went");
+    assert_eq!((&got[..6], &got[7..]), (&own[..6], &own[6..]), "but none of the edited Label's sizes");
+    ex(&mut s, "text.edit.end", json!({}));
+    assert_eq!(sizes(&s, label_l), got, "nor when the editing ends");
+}
+
+#[test]
+fn styling_chars_of_a_bound_text_leaves_the_counterparts_binding() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "body", "type": "number", "value": 16}));
+    ex(&mut s, "variable.bind", json!({"ids": [label_s, label_l], "field": "fontSize", "variable": "body"}));
+    let own = node(&s, label_l).bound;
+    assert!(own.contains_key("fontSize"));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "text.style", json!({"id": label_s, "start": 0, "end": 1, "fontSize": 40}));
+    assert!(!node(&s, label_s).bound.contains_key("fontSize"), "the styled text let go of its variable");
+    assert_eq!(node(&s, label_l).bound, own, "the other Label keeps it");
+    // Styled while editing, then the editing ends.
+    ex(&mut s, "edit.undo", json!({}));
+    crate::canvas::textedit::begin(&mut s, label_s, None, false).unwrap();
+    ex(&mut s, "text.style", json!({"id": label_s, "start": 0, "end": 1, "fontSize": 40}));
+    crate::canvas::textedit::insert(&mut s, "Some").unwrap();
+    crate::canvas::textedit::end(&mut s).unwrap();
+    assert!(!node(&s, label_s).bound.contains_key("fontSize"));
+    assert_eq!(node(&s, label_l).bound, own, "the other Label keeps it when the editing ends too");
+}
+
 #[test]
 fn typing_after_styling_a_word_takes_the_text_but_not_the_styling() {
     let mut s = Session::new();

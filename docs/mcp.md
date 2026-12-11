@@ -1346,8 +1346,10 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   `start`/`end` range (`text.style`, `style.apply`, `style.detach`, `node.set`), the selected
   characters of the text being edited (even all of them), or the paragraphs a list, direction or
   wrap command edits while editing; a text style applied so stays whole, paragraph spacing
-  included, and other commands' layer-wide fields still go over. Of text edited on the canvas only
-  the typing goes over, styled as the matching text is where it lands. A library's style or variable
+  included, as do the variables such styling lets go of, and other commands' layer-wide fields
+  still go over. Of text edited on the canvas or through `text.edit.*` only the typing goes over,
+  into each matching text's own styled text (the changed characters replaced, the new ones styled
+  as where they land). A library's style or variable
   counts once per layer that takes it, and a library variable unbound counts once per layer it
   leaves. A move or turn goes to each
   layer from where it is, along the parent's axes; a new size resizes each layer as the W and H

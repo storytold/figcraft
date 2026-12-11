@@ -381,7 +381,16 @@ impl Session {
         let ranged = (RANGE_COMMANDS.contains(&id) && params.as_object().is_some_and(has_range))
             || props.is_some_and(has_range)
             || crate::textedit::selected_range(self).is_some_and(|(_, a, b)| a < b || PARAGRAPH_COMMANDS.contains(&id));
-        let edit = components::VariantEdit { text: None, paths, props, bind, styles: &links, applied, targets: &targets, ranged };
+        // Typing through the text editing commands goes over as typing on the canvas does: only the
+        // typed text, of the text being edited. One that ended the editing went over as it ended.
+        let text = match id.starts_with("text.edit.") {
+            true => match crate::textedit::selected_range(self) {
+                Some((t, _, _)) => Some(t),
+                None => return Ok(()),
+            },
+            false => None,
+        };
+        let edit = components::VariantEdit { text, paths, props, bind, styles: &links, applied, targets: &targets, ranged };
         let mirror = |s: &mut Session| {
             if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == *uid) {
                 components::mirror_variant_edits(ds.doc_mut(), bdoc, edit);

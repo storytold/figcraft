@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use super::{BTreeSet, Document, Node, NodeId, NodeKind, owning_component, refused_override, variant_set};
 use crate::cmd::{lists, styles};
+use figcraft_doc::TextData;
 
 /// Fields an edit never carries to another layer: its type, identity and place in the tree; what
 /// ties it to a main component (the main layer it mirrors, its overrides, property bindings, an
@@ -106,6 +107,8 @@ struct Plan {
     styles: Vec<(String, Option<String>)>,
     /// The edit set the layer's fills: a text counterpart's characters' own fills go.
     fills: bool,
+    /// The characters text editing left (typing): spliced into the counterpart's own text.
+    typed: Option<String>,
 }
 
 /// How a layer moved in its parent's space: turned (scaled, flipped) about its centre by `turn`,
@@ -232,19 +235,25 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         let links: &[(&str, Option<&str>)] = if named { edit.styles } else { &[] };
         let explicit: BTreeSet<&str> = bindings.iter().map(|(f, _)| *f).collect();
         let fields: BTreeSet<&str> = old.bound.keys().chain(new.bound.keys()).map(String::as_str).chain(explicit.iter().copied()).collect();
+        // Text editing and styling a range drop the bindings of what they set (a size, a font)
+        // where they did it: that stays the layer's own too.
+        let local = text.is_some() || edit.ranged;
         let mut binds: Vec<(String, Option<String>)> = fields
             .into_iter()
-            .filter(|f| old.bound.get(*f) != new.bound.get(*f) || explicit.contains(f))
+            .filter(|f| (!local && old.bound.get(*f) != new.bound.get(*f)) || explicit.contains(f))
             .map(|f| (f.to_string(), new.bound.get(f).cloned()))
             .collect();
         // Unbinding first: a binding moved to another name of the same field stays.
         binds.sort_by_key(|b| b.1.is_some());
         // What binding, unbinding or applying a style did to the paints each counterpart's own
         // operation does again to its own.
+        let typed = old.kind.text().map(|t| &t.characters) != new.kind.text().map(|t| &t.characters);
+        // Of a text edit only the typing goes over, into each counterpart's own styled text:
+        // styling the selected chars stays the layer's own, and other commands made while editing
+        // went over as they ran.
+        let typed_chars = new.kind.text().filter(|_| text.is_some() && typed).map(|t| t.characters.clone());
         let mut changes = match text {
-            // Of a text edit only the typed text goes over: styling the selected chars stays the
-            // layer's own, and commands made while editing went over as they ran.
-            Some(_) => changes(old, &typed_only(old, new)),
+            Some(_) => Vec::new(),
             None => changes(&rebound(doc, old, new, bindings, links, edit.applied), new),
         };
         if edit.ranged && new.kind.text().is_some() {
@@ -254,7 +263,6 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         // Geometry that follows from something else stays each layer's own: new characters lay a
         // text out anew, an edited path refits a vector's box, a parent's resize places its
         // children by their constraints (the counterpart's own resize places its children).
-        let typed = old.kind.text().map(|t| &t.characters) != new.kind.text().map(|t| &t.characters);
         let reshaped = reshaped(old, new) || (paths && matches!(new.kind, NodeKind::Vector { .. }));
         let parent_resized =
             new.parent.and_then(|p| before.node(p).zip(doc.node(p))).is_some_and(|(a, b)| (a.width, a.height) != (b.width, b.height));
@@ -272,7 +280,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         props.extend(corner_props(old, new, edit.props));
         props.retain(|p| !p.is_empty());
         let links: Vec<(String, Option<String>)> = links.iter().map(|(f, s)| (f.to_string(), s.map(str::to_string))).collect();
-        if changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() && links.is_empty() {
+        if changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() && links.is_empty() && typed_chars.is_none() {
             continue;
         }
         let Some(path) = name_path(before, variant, *id) else { continue };
@@ -285,7 +293,16 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             // A text edit edits only its text: a counterpart a command made while editing went
             // over to still takes the typing.
             if let Some(twin) = find(before, *other, &path).filter(|t| text.is_some() || !edited.contains(t)) {
-                plans.push(Plan { twin, changes: changes.clone(), moved, props: props.clone(), binds: binds.clone(), styles: links.clone(), fills });
+                plans.push(Plan {
+                    twin,
+                    changes: changes.clone(),
+                    moved,
+                    props: props.clone(),
+                    binds: binds.clone(),
+                    styles: links.clone(),
+                    fills,
+                    typed: typed_chars.clone(),
+                });
             }
         }
     }
@@ -304,6 +321,9 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         let taken = [(p.changes.clone(), p.moved), (unplaced, None)].into_iter().any(|(changes, moved)| {
             *doc = snapshot.clone();
             let mut n = apply(&orig, &changes, p.fills);
+            if let (Some(chars), NodeKind::Text(t)) = (&p.typed, &mut n.kind) {
+                splice(t, chars);
+            }
             if let Some(m) = moved {
                 n.transform = m.on(&orig);
             }
@@ -378,19 +398,14 @@ fn rebound(doc: &Document, old: &Node, new: &Node, binds: &[(&str, bool)], links
     out
 }
 
-/// Text `old` with only the typing that made `new`'s characters: the changed chars replaced (as
-/// one span, between what both start and end with), the typed ones styled as where they went, so
-/// chars and paragraphs styled meanwhile keep `old`'s styling.
-fn typed_only(old: &Node, new: &Node) -> Node {
-    let mut out = old.clone();
-    if let (NodeKind::Text(t), Some(n)) = (&mut out.kind, new.kind.text()) {
-        let (a, b): (Vec<char>, Vec<char>) = (t.characters.chars().collect(), n.characters.chars().collect());
-        let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-        let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
-        let typed: String = b[pre..b.len() - suf].iter().collect();
-        t.replace_range(pre, a.len() - suf, &typed);
-    }
-    out
+/// Text `t` given the characters `chars`, keeping its own styling: the chars that differ replaced
+/// (as one span, between what both start and end with), the new ones styled as where they go.
+fn splice(t: &mut TextData, chars: &str) {
+    let (a, b): (Vec<char>, Vec<char>) = (t.characters.chars().collect(), chars.chars().collect());
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let typed: String = b[pre..b.len() - suf].iter().collect();
+    t.replace_range(pre, a.len() - suf, &typed);
 }
 
 /// Whether the edit changed a vector's path other than by scaling it with its box (a resize): a
