@@ -7,6 +7,7 @@ use figcraft_color::{
     PatternTile,
 };
 use figcraft_doc::{NodeId, NodeKind};
+use figcraft_engine::contrast::Category;
 use serde_json::json;
 
 use crate::FigApp;
@@ -982,7 +983,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
     let column = adjustment_label_width(ui, &adjustments);
     for (label, val) in [
         (tr_noop("Exposure"), img.filters.exposure),
-        (tr_noop("Contrast"), img.filters.contrast),
+        (tr_noop("Contrast"), img.filters.panel_contrast()),
         (tr_noop("Saturation"), img.filters.saturation),
         (tr_noop("Temperature"), img.filters.temperature),
         (tr_noop("Tint"), img.filters.tint),
@@ -1001,7 +1002,7 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                 let f = &mut img.filters;
                 match label {
                     "Exposure" => f.exposure = v,
-                    "Contrast" => f.contrast = v,
+                    "Contrast" => f.contrast = f.model.from_panel_contrast(v),
                     "Saturation" => f.saturation = v,
                     "Temperature" => f.temperature = v,
                     "Tint" => f.tint = v,
@@ -1298,10 +1299,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
             // this alpha) that reach the level chosen from those that don't.
             let lines = match (&paint.kind, app.session.prefs.contrast_open) {
                 (PaintKind::Solid { .. }, true) => contrast_probe(app, &target)
-                    .map(|p| {
-                        let needed = p.contrast(color).needed(app.session.prefs.contrast_aaa);
-                        p.level_lines(hsb.h, color.a, needed, 48)
-                    })
+                    .map(|p| p.level_lines(hsb.h, color.a, contrast_needed(app, &p.contrast(color)), 48))
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
@@ -1368,8 +1366,23 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
             }
             if matches!(paint.kind, PaintKind::Solid { .. })
                 && let Some((id, at)) = contrast_layer(app, &target)
+                && contrast_row(app, ui, id, at, &t)
             {
-                contrast_row(app, ui, id, at, &t);
+                // The failing result was clicked: the nearest colour of this hue that passes.
+                let fix = contrast_probe(app, &target).and_then(|p| p.nearest_passing(hsb, nc.a, contrast_needed(app, &p.contrast(nc))));
+                match (fix, &mut paint.kind) {
+                    (Some(c), PaintKind::Solid { color }) => {
+                        // Opaque colour, the alpha it was searched at as the paint's opacity, as
+                        // an edit in the picker writes it.
+                        *color = c;
+                        paint.opacity = nc.a;
+                        let fixed = Hsb::from_color(c);
+                        ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, fixed.s, fixed.b, c.with_alpha(nc.a).to_rgba8())));
+                        write(app, &target, &paint, false);
+                        finish(app);
+                    }
+                    _ => app.toast(tr("No color of this hue and opacity reaches the contrast needed").to_string()),
+                }
             }
         }
         // The colours used on this page or the recent ones, as the dropdown over them chooses.
@@ -1521,24 +1534,44 @@ fn ratio_text(ratio: f32) -> String {
     figcraft_engine::contrast::floor_to(ratio, 1).to_string()
 }
 
+/// The ratio the contrast row asks of `c`: at the level chosen, for the category picked by hand
+/// or, without one, the layer's own.
+fn contrast_needed(app: &FigApp, c: &figcraft_engine::contrast::Contrast) -> f32 {
+    app.session.prefs.contrast_category.unwrap_or(c.category()).needed(app.session.prefs.contrast_aaa)
+}
+
+/// A contrast category as the contrast section names it.
+fn category_name(c: Category) -> &'static str {
+    match c {
+        Category::LargeText => tr("Large text"),
+        Category::NormalText => tr("Normal text"),
+        Category::Graphics => tr("Graphics"),
+    }
+}
+
 /// The contrast section: a header that opens and closes it, with the WCAG contrast of the edited
 /// fill against what is behind its layer at its other end and a pass or fail mark (a check or a
-/// cross, not colour alone) for the level chosen. Open, it shows what that level needs and the
-/// AA or AAA choice, and the colour area draws its lines. Both are kept in the preferences.
-fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) {
+/// cross, not colour alone) for the level chosen; a failing result is a button that asks for the
+/// nearest colour that passes (true when clicked). Open, it shows the category judged by, what
+/// it needs and the AA or AAA choice, and the colour area draws its lines. The choices are kept
+/// in the preferences.
+fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) -> bool {
     let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
     let aaa = app.session.prefs.contrast_aaa;
     let open = app.session.prefs.contrast_open;
     let level = if aaa { "AAA" } else { "AA" };
+    let mut fails = false;
     // What the header's end shows, its accessible name and description, the pass or fail mark,
     // and what the level needs.
     let (shown, name, why, mark, needs) = match contrast {
         Some(c) => {
             let ratio = ratio_text(c.ratio);
-            let pass = c.passes(aaa);
+            let needed = contrast_needed(app, &c);
+            let pass = c.ratio >= needed;
+            fails = !pass;
             let args: [(&str, &dyn std::fmt::Display); 2] = [("ratio", &ratio), ("level", &level)];
             let name = if pass { trf("Contrast {ratio}:1, passes {level}", &args) } else { trf("Contrast {ratio}:1, fails {level}", &args) };
-            let needed = ratio_text(c.needed(aaa));
+            let needed = ratio_text(needed);
             let why =
                 trf("{level} needs {needed}:1 against {backdrop}", &[("level", &level), ("needed", &needed), ("backdrop", &c.backdrop.to_css_hex())]);
             let needs = trf("{level} needs {needed}:1", &[("level", &level), ("needed", &needed)]);
@@ -1577,9 +1610,21 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
     let badge_w = level_g.as_ref().map_or(0.0, |g| 6.0 + 14.0 + 2.0 + g.size().x);
     let status_r =
         widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(inner.max.x - ratio.size().x - badge_w, row.min.y), pos2(inner.max.x, row.max.y)));
-    let status = ui.interact(status_r, Id::unique("cp_contrast_ratio"), Sense::hover());
-    crate::a11y::status(&status, &name, &why);
-    status.tip(format!("{name}\n{why}"));
+    let status = ui.interact(status_r, Id::unique("cp_contrast_ratio"), if fails { Sense::click() } else { Sense::hover() });
+    let fix_clicked = status.clicked();
+    if fails {
+        let fix = tr("Click to use the nearest color that passes");
+        crate::a11y::named_button(&status, &name);
+        crate::a11y::describe(&status, &format!("{why}. {fix}"));
+        if status.hovered() {
+            ui.painter().rect_filled(status_r.expand2(vec2(4.0, 0.0)), CornerRadius::same(4), t.hover);
+        }
+        // Named by its ratio, not the tip a clickable's `tip` would name it by.
+        status.on_hover_text(format!("{name}\n{why}\n{fix}"));
+    } else {
+        crate::a11y::status(&status, &name, &why);
+        status.tip(format!("{name}\n{why}"));
+    }
     // Laid out from the left, then mirrored: the ratio, the mark, the level.
     let mut x = inner.max.x - ratio.size().x - badge_w;
     let place = |x: f32, w: f32| widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(x, row.center().y - 7.0), vec2(w, 14.0)));
@@ -1597,9 +1642,36 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         app.save_prefs();
     }
     if !open {
-        return;
+        return fix_clicked;
     }
-    // 3. Open: what the level needs at the start, the level's choice at the end.
+    // 3. Open: the category judged by, the layer's own unless one is picked by hand.
+    let picked = app.session.prefs.contrast_category;
+    let automatic = match contrast.map(|c| c.category()) {
+        Some(c) => trf("{category} (automatic)", &[("category", &category_name(c))]),
+        None => tr("Automatic").to_string(),
+    };
+    let mut category = None;
+    widgets::start_row(ui, 16.0, |ui| {
+        let label = match picked {
+            Some(c) => category_name(c),
+            None => &automatic,
+        };
+        let resp = widgets::start_dropdown(ui, label, 208.0, None);
+        crate::a11y::combo(&resp, tr("Contrast category"), label, crate::a11y::menu_open(&resp));
+        crate::right::menu_popup(&resp).show(|ui| {
+            for (c, l) in std::iter::once((None, automatic.as_str())).chain(Category::ALL.map(|c| (Some(c), category_name(c)))) {
+                if crate::right::menu_check(ui, picked == c, l, "") {
+                    category = Some(c);
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(c) = category {
+        app.session.prefs.contrast_category = c;
+        app.save_prefs();
+    }
+    // 4. What the level needs at the start, the level's choice at the end.
     let mut chosen = None;
     widgets::start_row(ui, 16.0, |ui| {
         if let Some(needs) = &needs {
@@ -1618,6 +1690,7 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
         app.session.prefs.contrast_aaa = aaa;
         app.save_prefs();
     }
+    fix_clicked
 }
 
 /// Layers a pattern can tile: the file's components and the current page's top-level layers, but
@@ -1802,7 +1875,7 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
         .clone()
         .map(|(_, label, f)| (tr(label).to_string(), *f))
         .chain(saved.iter().cloned())
-        .find(|(_, f)| *f == filters)
+        .find(|(_, f)| f.in_model(filters.model) == filters)
         .map(|(name, _)| name)
         .unwrap_or_else(|| if filters.is_identity() { tr("No preset").into() } else { tr("Custom").into() });
     let name_id = Id::unique("cp_preset_name");
@@ -1872,7 +1945,7 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
             _ => {
                 let preset = app.session.doc().ok().and_then(|d| figcraft_engine::cmd::image::find_preset(d, &name));
                 if let (Some(f), PaintKind::Image(img)) = (preset, &mut paint.kind) {
-                    img.filters = f;
+                    img.filters = f.in_model(img.filters.model);
                     write(app, target, paint, false);
                 }
             }

@@ -283,7 +283,7 @@ const CELL: f32 = 28.0;
 pub(crate) const SWATCH: f32 = 20.0;
 pub(crate) const GAP: f32 = 4.0;
 /// The room each part takes after its controls (the divider and the gap around it).
-const PART_END: f32 = 8.0;
+pub(crate) const PART_END: f32 = 8.0;
 /// The width of the colours part, without the wheel.
 pub(crate) const COLOR_PART_W: f32 = BOARD_COLORS.len() as f32 * (SWATCH + GAP) + PART_END;
 /// The sticky size menu's width: its name ("Extra large") and the chevron.
@@ -291,7 +291,7 @@ const STICKY_W: f32 = 96.0;
 /// The language menu's width: its name ("JavaScript") and the chevron.
 const LANGUAGE_W: f32 = 104.0;
 /// The Open link button's width.
-const OPEN_W: f32 = 88.0;
+pub(crate) const OPEN_W: f32 = 88.0;
 /// The mind map layout menu's width: its name ("Both sides") and the chevron.
 const MIND_W: f32 = 92.0;
 /// The tape pattern menu's width: its name ("Striped tape") and the chevron.
@@ -577,8 +577,15 @@ fn language_part(app: &mut FigApp, ui: &mut Ui, language: CodeLanguage, at: Pos2
 }
 
 /// A text button of the bar at `at` (its left edge and middle), named `label`: runs `cmd` with
-/// `params` (Open link on a card, Crop image on an image).
-fn button_part(app: &mut FigApp, ui: &mut Ui, (key, label): (&str, &str), (cmd, params): (&str, serde_json::Value), at: Pos2, t: &Tokens) {
+/// `params` (Open link on a card, Crop image on an image); whether it ran.
+pub(crate) fn button_part(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    (key, label): (&str, &str),
+    (cmd, params): (&str, serde_json::Value),
+    at: Pos2,
+    t: &Tokens,
+) -> bool {
     let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(OPEN_W - 8.0, CELL));
     let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
     a11y::button(&resp, label);
@@ -586,9 +593,7 @@ fn button_part(app: &mut FigApp, ui: &mut Ui, (key, label): (&str, &str), (cmd, 
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, semibold(11.0), t.text);
-    if resp.clicked() {
-        app.run(cmd, params);
-    }
+    resp.clicked() && app.run(cmd, params).is_some()
 }
 
 /// The tape pattern menu at `at` (its left edge and middle), showing `pattern`:
@@ -701,7 +706,7 @@ fn mind_image_items(app: &mut FigApp, ui: &mut Ui) {
 
 /// A menu button of the bar at `at` (its left edge and middle) and that wide, named `tip` on hover
 /// and `spoken` to a screen reader (which starts with `tip`), showing `name` and a chevron.
-fn menu_button(ui: &mut Ui, (at, w): (Pos2, f32), key: &str, (tip, spoken): (&str, &str), name: &str, t: &Tokens) -> egui::Response {
+pub(crate) fn menu_button(ui: &mut Ui, (at, w): (Pos2, f32), key: &str, (tip, spoken): (&str, &str), name: &str, t: &Tokens) -> egui::Response {
     let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(w, CELL));
     let resp = ui.interact(r, ui.scope_id().with(key), Sense::click()).on_hover_text(tip);
     a11y::menu_button(&resp, spoken, a11y::menu_open(&resp));

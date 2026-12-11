@@ -156,6 +156,51 @@ fn text_run_fill_survives_outlined_export() {
 }
 
 #[test]
+fn a_dynamic_text_stroke_wobbles_as_the_canvas_strokes_it_a_style_at_a_time() {
+    for frequency in [20.0, 100.0] {
+        let (mut d, id) = two_colour_text();
+        let n = d.get_mut(id).unwrap();
+        n.strokes = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+        n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency, wiggle: 2.0, smoothing: 0.5 }));
+        // Centred in a taller box, so the layout sits lower in the layer.
+        n.height = 80.0;
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.auto_resize = figcraft_doc::TextAutoResize::None;
+            t.align_v = figcraft_doc::TextAlignV::Middle;
+        }
+        let n = d.node(id).unwrap();
+        let svg = export_svg(&d, &[id], &SvgOptions { outline_text: true, ..SvgOptions::default() }).unwrap();
+        // An element's attribute (the first follows "<path ", split away).
+        let attr = |p: &str, name: &str| format!(" {p}").split(&format!(" {name}=\"")).nth(1).and_then(|s| s.split('"').next()).map(str::to_owned);
+        let strokes: Vec<&str> = svg.split("<path ").filter(|p| p.contains("#FF0000")).collect();
+        let written: Vec<String> = strokes.iter().filter_map(|p| attr(p, "d")).collect();
+        // The canvas strokes each style's glyphs in the layout's space, in style order, then moves
+        // them down.
+        let (layout, dy) = figcraft_text::layout_node(n).unwrap();
+        assert!(dy > 1.0, "the layout sits lower: {dy}");
+        let styles: std::collections::BTreeSet<usize> = layout.glyphs.iter().map(|g| g.style).collect();
+        assert!(styles.len() > 1, "mixed styles");
+        let drawn: Vec<String> = styles
+            .iter()
+            .map(|k| {
+                let mut glyphs = BezPath::new();
+                layout.glyphs.iter().filter(|g| g.style == *k).for_each(|g| glyphs.extend(g.path()));
+                path_d(&figcraft_render::draw::stroke_area(n, &glyphs, true))
+            })
+            .collect();
+        assert_eq!(written, drawn, "frequency {frequency}");
+        // Moved down by the layout's offset in the transform, so its paint moves with it.
+        let matrix =
+            |m: String| -> Vec<f64> { m.trim_start_matches("matrix(").trim_end_matches(')').split(' ').map(|v| v.parse().unwrap()).collect() };
+        let fill = svg.split("<path ").find(|p| p.contains("#000000")).and_then(|p| attr(p, "transform")).map(matrix).unwrap();
+        for s in &strokes {
+            let m = attr(s, "transform").map(matrix).unwrap();
+            assert!((m[5] - fill[5] - dy).abs() < 1e-3 && m[..5] == fill[..5], "{m:?} against {fill:?} and {dy}");
+        }
+    }
+}
+
+#[test]
 fn text_run_fill_survives_live_text_export() {
     let (d, id) = two_colour_text();
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
@@ -245,12 +290,16 @@ fn side_strokes_on_rounded_corners_export_as_their_area() {
     n.strokes = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
     n.stroke.align = figcraft_doc::StrokeAlign::Inside;
     n.stroke.sides = Some([0.0, 0.0, 0.0, 4.0]);
-    let svg = export_svg(&d, &[f], &SvgOptions::default()).unwrap();
-    let stroke = svg.split("<path").find(|e| e.contains("#FF0000")).unwrap();
-    assert!(stroke.contains("fill-rule=\"evenodd\""), "{stroke}");
-    let data = stroke.split("d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
-    let area = figcraft_geom::BezPath::from_svg(data).unwrap().area().abs();
-    assert!((area - 240.0).abs() < 0.01, "{area}");
+    // The side weight alone paints the bar, whatever the overall weight (#3572).
+    for weight in [1.0, 0.0] {
+        d.get_mut(f).unwrap().stroke.weight = weight;
+        let svg = export_svg(&d, &[f], &SvgOptions::default()).unwrap();
+        let stroke = svg.split("<path").find(|e| e.contains("#FF0000")).unwrap();
+        assert!(stroke.contains("fill-rule=\"evenodd\""), "{stroke}");
+        let data = stroke.split("d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let area = figcraft_geom::BezPath::from_svg(data).unwrap().area().abs();
+        assert!((area - 240.0).abs() < 0.01, "{area}");
+    }
 }
 
 #[test]

@@ -10,12 +10,35 @@ pub trait Services {
     fn agent_config_path(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// Private desktop profile used for the optional paste-image connection and image cache.
+    fn design_image_dir(&self) -> Option<PathBuf> {
+        None
+    }
     fn pick_open(&mut self, _title: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
+    }
+    /// [`Services::pick_open`] for one or more files at once (Place image); never an empty list.
+    /// By default one file, through `pick_open`.
+    fn pick_open_many(&mut self, title: &str, exts: &[&str]) -> ManyFuture {
+        let one = self.pick_open(title, exts);
+        Box::pin(async move { one.await.map(|p| vec![p]) })
     }
     /// Pick a file and read it, where the platform hands over a file's name and contents rather
     /// than a path to it (the browser). `None`: the platform picks paths ([`Services::pick_open`]).
     fn pick_open_contents(&mut self, _title: &str, _exts: &[&str]) -> Option<ContentsFuture> {
+        None
+    }
+    /// [`Services::pick_open_contents`] for one or more files at once (Place image); never an
+    /// empty list. By default one file, through `pick_open_contents`.
+    fn pick_open_contents_many(&mut self, title: &str, exts: &[&str]) -> Option<ManyContentsFuture> {
+        let one = self.pick_open_contents(title, exts)?;
+        Some(Box::pin(async move { one.await.map(|file| vec![file]) }))
+    }
+    /// Encoded image `bytes` decoded at most `side` pixels on its longer side, away from the
+    /// drawing of frames (the browser's own image decoder), for a picture still to be placed;
+    /// `None` where there is no such decoder: the caller decodes it itself. The future gives `None`
+    /// when the picture couldn't be decoded.
+    fn picture_thumbnail(&mut self, _bytes: Vec<u8>, _side: u32) -> Option<ThumbnailFuture> {
         None
     }
     fn pick_save(&mut self, _title: &str, _name: &str, _exts: &[&str]) -> DialogFuture {
@@ -49,6 +72,10 @@ pub trait Services {
         Box::pin(std::future::ready(None))
     }
     fn clipboard_set_text(&mut self, _s: &str) {}
+    /// A layer copy. A desktop may offer a named SVG file alongside the same inline markup.
+    fn clipboard_set_svg(&mut self, svg: &str, _name: &str) {
+        self.clipboard_set_text(svg);
+    }
     /// Give native services access to the window context for platform clipboard output.
     fn set_egui_context(&mut self, _ctx: &egui::Context) {}
     fn clipboard_get_text(&mut self) -> Option<String> {
@@ -59,6 +86,11 @@ pub trait Services {
     /// where a read waits on the app that copied, that app can be this one.
     fn clipboard_read_text(&mut self) -> TextFuture {
         Box::pin(std::future::ready(Ok(self.clipboard_get_text())))
+    }
+    /// A native SVG flavor. With a cut-off SVG, a longer matching plain-text flavor may also
+    /// supply the missing part. Called only for an external paste with missing or damaged markup.
+    fn clipboard_get_svg(&mut self, _prefix: Option<&str>) -> Option<String> {
+        None
     }
     fn clipboard_get_html(&mut self) -> Option<String> {
         None
@@ -193,6 +225,9 @@ pub enum Delivery {
 
 pub type DialogFuture = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
 
+/// The files [`Services::pick_open_many`] picked; `None` when the picker was cancelled.
+pub type ManyFuture = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
+
 /// The clipboard's text once it's read ([`Services::clipboard_read_text`]): `Ok(None)` when it
 /// holds none, `Err` when it couldn't be read (the browser was refused, the read timed out).
 pub type TextFuture = Pin<Box<dyn Future<Output = Result<Option<String>, ()>>>>;
@@ -200,6 +235,13 @@ pub type TextFuture = Pin<Box<dyn Future<Output = Result<Option<String>, ()>>>>;
 /// A picked file's name and contents ([`Services::pick_open_contents`]); `None` when the picker
 /// was cancelled, `Err` with what to tell the user when the file couldn't be read.
 pub type ContentsFuture = Pin<Box<dyn Future<Output = Option<Result<(String, Vec<u8>), String>>>>>;
+
+/// The files [`Services::pick_open_contents_many`] picked, each read as
+/// [`ContentsFuture`]'s file is; `None` when the picker was cancelled.
+pub type ManyContentsFuture = Pin<Box<dyn Future<Output = Option<Vec<Result<(String, Vec<u8>), String>>>>>>;
+
+/// A picture [`Services::picture_thumbnail`] decoded: its size and unpremultiplied RGBA pixels.
+pub type ThumbnailFuture = Pin<Box<dyn Future<Output = Option<([usize; 2], Vec<u8>)>>>>;
 
 /// A dropped file's contents, read once they arrive (`Err`: what to tell the user when they
 /// couldn't be read).
@@ -213,20 +255,44 @@ pub(crate) type DialogDone = Box<dyn FnOnce(&mut FigApp, Picked)>;
 /// the picked file couldn't be read.
 pub(crate) enum Picked {
     Path(PathBuf),
+    /// Several files ([`Services::pick_open_many`]), never none.
+    Paths(Vec<PathBuf>),
     Contents(String, Vec<u8>),
     Unreadable(String),
+    /// Several files' names and contents ([`Services::pick_open_contents_many`]), or why each
+    /// couldn't be read.
+    Several(Vec<Result<(String, Vec<u8>), String>>),
 }
 
 impl Picked {
-    /// The file as `file.open` and `file.import` take it (`Err`: what to tell the user instead).
+    /// The file as `file.open` and `file.import` take it (`Err`: what to tell the user instead);
+    /// of several, the first.
     pub(crate) fn file_params(self) -> Result<Value, String> {
+        let (files, unread) = self.files();
+        files.into_iter().next().ok_or_else(|| unread.join("\n"))
+    }
+
+    /// Every file picked, each as [`Picked::file_params`] gives it, and what to tell the user about
+    /// those that couldn't be read.
+    pub(crate) fn files(self) -> (Vec<Value>, Vec<String>) {
+        use base64::Engine as _;
+        let path = |p: &PathBuf| json!({"path": p.to_string_lossy()});
+        let contents = |name: String, bytes: Vec<u8>| json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes), "name": name});
         match self {
-            Picked::Path(p) => Ok(json!({"path": p.to_string_lossy()})),
-            Picked::Contents(name, bytes) => {
-                use base64::Engine as _;
-                Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes), "name": name}))
+            Picked::Path(p) => (vec![path(&p)], Vec::new()),
+            Picked::Paths(paths) => (paths.iter().map(path).collect(), Vec::new()),
+            Picked::Contents(name, bytes) => (vec![contents(name, bytes)], Vec::new()),
+            Picked::Unreadable(why) => (Vec::new(), vec![why]),
+            Picked::Several(read) => {
+                let (mut files, mut unread) = (Vec::new(), Vec::new());
+                for file in read {
+                    match file {
+                        Ok((name, bytes)) => files.push(contents(name, bytes)),
+                        Err(why) => unread.push(why),
+                    }
+                }
+                (files, unread)
             }
-            Picked::Unreadable(why) => Err(why),
         }
     }
 }

@@ -1,10 +1,10 @@
 //! Code for a layer, as shown by the Inspect panel and returned by `inspect.code`: CSS for the
-//! layer itself, HTML or React for its subtree, and SwiftUI, Jetpack Compose, Android view XML,
+//! layer itself, HTML or React for its subtree, and SwiftUI, UIKit, Jetpack Compose, Android view XML,
 //! ArkUI (HarmonyOS), Flutter (stacks for auto layout, absolute offsets otherwise) or Uno Platform
 //! C# Markup.
 //! Components become components whose properties are parameters and instances become calls passing their values (see
 //! [`crate::component_codegen`]); variables bound to a layer become CSS custom properties, and
-//! their iOS and Android code syntax in SwiftUI, Compose and Android XML. The output is a starting point, not a
+//! their iOS and Android code syntax in SwiftUI, UIKit, Compose and Android XML. The output is a starting point, not a
 //! pixel-exact translation.
 
 use figcraft_color::{Color, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind};
@@ -27,6 +27,7 @@ mod flutter;
 pub(crate) mod html;
 pub(crate) mod keyframes;
 mod swift;
+mod uikit;
 mod uno;
 
 use android::android;
@@ -41,6 +42,7 @@ pub(crate) use flutter::{FLUTTER_IMPORT, Place, flutter, flutter_indent};
 use html::html;
 pub(crate) use html::{Markup, Names, class_name};
 pub(crate) use swift::swift;
+use uikit::uikit;
 pub(crate) use uno::{
     MAX_LITERAL, UnoAsset, UnoAssetSource, comment_name, cs_color, cs_ident, cs_literal, cs_param, cs_qualified, cs_unique, uno, uno_class, uno_slot,
     with_assets,
@@ -52,14 +54,14 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.code",
         "Code for layer",
-        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|compose|android|arkui|flutter|uno|raw (default css; android is layout XML: LinearLayout for auto layout, ConstraintLayout otherwise; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
+        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|uikit|compose|android|arkui|flutter|uno|raw (default css; android is layout XML: LinearLayout for auto layout, ConstraintLayout otherwise; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
         false,
         |s, p| {
             let cmd = "inspect.code";
             let id = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
             let lang = match string(p, "language") {
                 Some(l) => CodeLang::from_id(&l)
-                    .ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|compose|android|arkui|flutter|uno|raw"))?,
+                    .ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|uikit|compose|android|arkui|flutter|uno|raw"))?,
                 None => CodeLang::Css,
             };
             let rem = match string(p, "unit").map(|u| u.to_ascii_lowercase()).as_deref() {
@@ -108,6 +110,8 @@ pub enum CodeLang {
     /// A React function component styled with Tailwind CSS v4 utilities (no stylesheet).
     Tailwind,
     SwiftUi,
+    /// Swift that builds UIKit views: `UIStackView`s for auto layout, frames otherwise.
+    UiKit,
     Compose,
     /// Android layout XML: `LinearLayout` for auto layout, `ConstraintLayout` otherwise.
     AndroidXml,
@@ -123,7 +127,7 @@ pub enum CodeLang {
 }
 
 impl CodeLang {
-    pub const ALL: [CodeLang; 13] = [
+    pub const ALL: [CodeLang; 14] = [
         CodeLang::Css,
         CodeLang::Html,
         CodeLang::React,
@@ -131,6 +135,7 @@ impl CodeLang {
         CodeLang::Vue,
         CodeLang::Tailwind,
         CodeLang::SwiftUi,
+        CodeLang::UiKit,
         CodeLang::Compose,
         CodeLang::AndroidXml,
         CodeLang::ArkUi,
@@ -147,6 +152,7 @@ impl CodeLang {
             CodeLang::Vue => "vue",
             CodeLang::Tailwind => "tailwind",
             CodeLang::SwiftUi => "swiftui",
+            CodeLang::UiKit => "uikit",
             CodeLang::Compose => "compose",
             CodeLang::AndroidXml => "android",
             CodeLang::ArkUi => "arkui",
@@ -164,6 +170,7 @@ impl CodeLang {
             CodeLang::Vue => "Vue",
             CodeLang::Tailwind => "React + Tailwind",
             CodeLang::SwiftUi => "SwiftUI",
+            CodeLang::UiKit => "UIKit",
             CodeLang::Compose => "Compose",
             CodeLang::AndroidXml => "Android XML",
             CodeLang::ArkUi => "ArkUI",
@@ -320,6 +327,7 @@ pub fn code_for(doc: &Document, id: NodeId, lang: CodeLang) -> String {
             .and_then(|l| crate::code_connect::connected_code(doc, id, lang, l))
             .unwrap_or_else(|| html(doc, id)),
         CodeLang::Tailwind => crate::tailwind::code(doc, id, None),
+        CodeLang::UiKit => uikit(doc, id),
         CodeLang::React
         | CodeLang::Leptos
         | CodeLang::Vue
@@ -808,6 +816,104 @@ mod tests {
         let v = s.execute("inspect.code", &json!({"id": f, "language": "compose"})).unwrap();
         assert_eq!(v["code"].as_str().unwrap(), kt);
         assert!(s.execute("inspect.code", &json!({"id": f, "language": "cobol"})).is_err());
+    }
+
+    /// A 300 x 200 auto layout frame (gap 8) with three boxes, aligned as asked, as `lang` code.
+    fn aligned(layout: &str, main: &str, cross: &str, lang: CodeLang) -> String {
+        let mut s = Session::new();
+        let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Bar"})).unwrap()["id"]).unwrap();
+        for _ in 0..3 {
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 30, "parent": f})).unwrap();
+        }
+        s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+        let props = json!({"layout": layout, "mainAlign": main, "crossAlign": cross, "gap": 8});
+        s.execute("node.set", &json!({"id": f, "props": props})).unwrap();
+        code_for(s.doc().unwrap(), f, lang)
+    }
+
+    #[test]
+    fn compose_aligns_an_auto_layout_frame_as_the_canvas_does() {
+        for (layout, main, cross, want) in [
+            ("horizontal", "min", "min", ["horizontalArrangement = Arrangement.spacedBy(8.dp)", "verticalAlignment = Alignment.Top"]),
+            (
+                "horizontal",
+                "center",
+                "center",
+                [
+                    "horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)",
+                    "verticalAlignment = Alignment.CenterVertically",
+                ],
+            ),
+            (
+                "horizontal",
+                "max",
+                "max",
+                ["horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)", "verticalAlignment = Alignment.Bottom"],
+            ),
+            ("vertical", "min", "min", ["verticalArrangement = Arrangement.spacedBy(8.dp)", "horizontalAlignment = Alignment.Start"]),
+            (
+                "vertical",
+                "center",
+                "center",
+                [
+                    "verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)",
+                    "horizontalAlignment = Alignment.CenterHorizontally",
+                ],
+            ),
+            ("vertical", "max", "max", ["verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom)", "horizontalAlignment = Alignment.End"]),
+            // An auto gap comes from the free space, so the frame's own gap isn't written.
+            ("horizontal", "spaceBetween", "min", ["horizontalArrangement = Arrangement.SpaceBetween", "verticalAlignment = Alignment.Top"]),
+            ("vertical", "spaceAround", "min", ["verticalArrangement = Arrangement.SpaceAround", "horizontalAlignment = Alignment.Start"]),
+            ("vertical", "spaceEvenly", "min", ["verticalArrangement = Arrangement.SpaceEvenly", "horizontalAlignment = Alignment.Start"]),
+        ] {
+            let code = aligned(layout, main, cross, CodeLang::Compose);
+            for line in want {
+                assert!(code.contains(&format!("\n    {line},\n")), "{layout} {main} {cross}, {line}:\n{code}");
+            }
+            assert!(!code.contains("left out"), "{code}");
+        }
+        // Baselines are aligned child by child: the code says it doesn't.
+        let code = aligned("horizontal", "min", "baseline", CodeLang::Compose);
+        assert!(code.starts_with("// baseline alignment left out: ") && code.contains("verticalAlignment = Alignment.Top"), "{code}");
+    }
+
+    #[test]
+    fn swiftui_aligns_an_auto_layout_frame_as_the_canvas_does() {
+        for (layout, main, cross, stack, frame) in [
+            ("horizontal", "min", "min", "HStack(alignment: .top, spacing: 8)", ".topLeading"),
+            ("horizontal", "center", "center", "HStack(alignment: .center, spacing: 8)", ".center"),
+            ("horizontal", "max", "min", "HStack(alignment: .top, spacing: 8)", ".topTrailing"),
+            ("horizontal", "min", "max", "HStack(alignment: .bottom, spacing: 8)", ".bottomLeading"),
+            ("horizontal", "min", "baseline", "HStack(alignment: .firstTextBaseline, spacing: 8)", ".topLeading"),
+            ("vertical", "min", "center", "VStack(alignment: .center, spacing: 8)", ".top"),
+            ("vertical", "center", "min", "VStack(alignment: .leading, spacing: 8)", ".leading"),
+            ("vertical", "max", "max", "VStack(alignment: .trailing, spacing: 8)", ".bottomTrailing"),
+        ] {
+            let code = aligned(layout, main, cross, CodeLang::SwiftUi);
+            assert!(code.starts_with(stack), "{layout} {main} {cross}:\n{code}");
+            assert!(code.contains(&format!("alignment: {frame})")), "{layout} {main} {cross}:\n{code}");
+            assert!(!code.contains("Spacer"), "{code}");
+        }
+    }
+
+    /// The order of the boxes (`B`) and spacers (`-`) in SwiftUI `code`.
+    fn spread(code: &str) -> String {
+        code.lines()
+            .filter_map(|l| match l.trim() {
+                "Spacer(minLength: 0)" => Some('-'),
+                l if l.starts_with("RoundedRectangle(") => Some('B'),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn swiftui_spreads_an_auto_gap_with_spacers() {
+        for (main, want) in [("spaceBetween", "B-B-B"), ("spaceAround", "-B--B--B-"), ("spaceEvenly", "-B-B-B-")] {
+            let code = aligned("horizontal", main, "center", CodeLang::SwiftUi);
+            assert!(code.starts_with("HStack(alignment: .center, spacing: 0)"), "{main}:\n{code}");
+            assert_eq!(spread(&code), want, "{main}:\n{code}");
+        }
     }
 
     const ANDROID: &str = "http://schemas.android.com/apk/res/android";

@@ -1,6 +1,6 @@
 //! Prototype data: interactions (trigger → actions) with transitions, flows and overflow.
 
-use crate::{CollectionId, ModeId, NodeId, Variables};
+use crate::{CollectionId, ModeId, NodeId, VariableId, VariableType, VariableValue, Variables};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -891,9 +891,59 @@ pub struct Interaction {
     /// press and release: how long the key must be held (ms), see [`Interaction::hold_secs`].
     #[serde(default, alias = "delayMs", skip_serializing_if = "is_zero")]
     pub delay_ms: u32,
+    /// Variables bound to its timing, by [`Interaction::BINDABLE`] field: number variables (ms) for
+    /// `duration` and `delay`, an easing variable for `easing`. Resolving writes their values into
+    /// the fields above, in the modes of the layer that holds it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bound: BTreeMap<String, VariableId>,
 }
 
 impl Interaction {
+    /// The fields a variable can be bound to, with the type of variable each takes.
+    pub const BINDABLE: [(&'static str, VariableType); 3] =
+        [("duration", VariableType::Number), ("delay", VariableType::Number), ("easing", VariableType::Easing)];
+
+    /// The type of variable field `field` takes, None when it takes none.
+    pub fn bindable(field: &str) -> Option<VariableType> {
+        Self::BINDABLE.iter().find(|(f, _)| *f == field).map(|(_, t)| *t)
+    }
+
+    /// Whether it is the same interaction as `other` but for the values its bound variables wrote:
+    /// a bound field's value depends on the modes it was resolved in, not on what was set.
+    pub fn same_definition(&self, other: &Interaction) -> bool {
+        self.bound == other.bound && self.definition() == other.definition()
+    }
+
+    /// A copy with every bound field at its default, for [`Self::same_definition`].
+    fn definition(&self) -> Interaction {
+        let mut d = self.clone();
+        for field in self.bound.keys() {
+            match field.as_str() {
+                "duration" => d.duration_ms = default_duration(),
+                "delay" => d.delay_ms = 0,
+                "easing" => d.easing = Easing::default(),
+                _ => {}
+            }
+        }
+        d
+    }
+
+    /// Write the values its bound variables have in `modes` into its fields (a variable that doesn't
+    /// resolve, or to another type, leaves its field as it is). True when a field changed.
+    pub fn resolve_bound(&mut self, vars: &Variables, modes: &BTreeMap<CollectionId, ModeId>) -> bool {
+        let before = (self.duration_ms, self.delay_ms, self.easing);
+        let ms = |v: f64, max: u32| if v.is_finite() { v.round().clamp(0.0, f64::from(max)) as u32 } else { 0 };
+        for (field, var) in &self.bound {
+            match (field.as_str(), vars.resolve(var, modes)) {
+                ("duration", Some(VariableValue::Number(v))) => self.duration_ms = ms(v, MAX_DURATION_MS),
+                ("delay", Some(VariableValue::Number(v))) => self.delay_ms = ms(v, MAX_DELAY_MS),
+                ("easing", Some(VariableValue::Easing(e))) => self.easing = e,
+                _ => {}
+            }
+        }
+        before != (self.duration_ms, self.delay_ms, self.easing)
+    }
+
     /// Seconds between the gesture and the actions: the delay of a mouse enter, leave, down or up
     /// trigger (other triggers have none; "after delay" times itself).
     pub fn delay_secs(&self) -> f64 {
@@ -916,6 +966,9 @@ impl Interaction {
 
 /// Longest delay a trigger waits (ms).
 pub const MAX_DELAY_MS: u32 = 600_000;
+
+/// Longest animation an interaction plays (ms).
+pub const MAX_DURATION_MS: u32 = 60_000;
 
 fn default_duration() -> u32 {
     300
@@ -1231,4 +1284,43 @@ impl PrototypeSettings {
         let d = self.model()?;
         Some(if self.landscape() { Device { width: d.height, height: d.width, ..d } } else { d })
     }
+}
+
+/// Layer names from below `root` down to `id`, joined (the smart-animate matching key).
+pub fn name_path(doc: &crate::Document, root: NodeId, id: NodeId) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cur = id;
+    for _ in 0..1024 {
+        if cur == root {
+            parts.reverse();
+            return Some(parts.join("\u{1f}"));
+        }
+        let n = doc.node(cur)?;
+        parts.push(n.name.as_str());
+        cur = n.parent?;
+    }
+    None
+}
+
+/// Smart-animate pairs `(from layer, to layer)`: same name path below the two roots; repeated
+/// paths pair up in layer order. The player's transition and Motion's keyframes from two states
+/// both pair layers this way.
+pub fn match_layers(from: &crate::Document, from_root: NodeId, to: &crate::Document, to_root: NodeId) -> Vec<(NodeId, NodeId)> {
+    use std::collections::{HashMap, VecDeque};
+    let mut pool: HashMap<String, VecDeque<NodeId>> = HashMap::new();
+    for id in from.subtree(from_root).into_iter().skip(1) {
+        if let Some(p) = name_path(from, from_root, id) {
+            pool.entry(p).or_default().push_back(id);
+        }
+    }
+    let mut out = Vec::new();
+    for id in to.subtree(to_root).into_iter().skip(1) {
+        if let Some(p) = name_path(to, to_root, id)
+            && let Some(q) = pool.get_mut(&p)
+            && let Some(f) = q.pop_front()
+        {
+            out.push((f, id));
+        }
+    }
+    out
 }

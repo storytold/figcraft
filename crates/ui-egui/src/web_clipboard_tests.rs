@@ -136,6 +136,48 @@ fn cmd_c_then_cmd_v_pastes_the_copied_layers() {
 }
 
 #[test]
+fn clipboard_svg_keeps_exact_layer_names_on_copy_cut_and_copy_as_svg() {
+    let mut p = Page::new();
+    let rect = p.app.session.selection()[0];
+    let doc = p.app.session.doc_mut().unwrap();
+    doc.name = "Unrelated document name".into();
+    let frame = doc.create(doc.first_page().unwrap(), NodeKind::Frame, "clip1", 100.0, 0.0, 100.0, 100.0).unwrap();
+    doc.get_mut(frame).unwrap().clip = true;
+    let name = "Étude / <灯> & \"ink\"";
+    doc.get_mut(rect).unwrap().name = name.into();
+    let hidden = doc.create(frame, NodeKind::Rectangle, name, 0.0, 0.0, 40.0, 40.0).unwrap();
+    doc.get_mut(hidden).unwrap().visible = false;
+    p.app.session.execute("select.set", &json!({"ids": [frame]})).unwrap();
+    p.frame_then(vec![], |app| crate::menus::invoke(app, "edit.copyAsSvg"));
+    let svg = &p.clipboard;
+    assert!(svg.split('>').next().unwrap().contains("id=\"clip1\""), "single selection names the viewport");
+    assert_eq!(svg.matches("id=\"clip1\"").count(), 1, "the clipping frame and the viewport have unique ids");
+    let clip_id = svg.split("<clipPath id=\"").nth(1).unwrap().split('"').next().unwrap();
+    assert!(svg.contains(&format!("clip-path=\"url(#{clip_id})\"")), "the hidden child's clipping reference still resolves");
+    assert!(!svg.contains("Unrelated document name"));
+
+    p.app.session.execute("select.set", &json!({"ids": [frame, rect]})).unwrap();
+    p.copy();
+    let svg = p.clipboard.clone();
+    assert!(svg.split('>').next().unwrap().contains("id=\"Selection\""));
+    assert!(svg.contains("data-name=\"clip1\""));
+    let label = "data-name=\"Étude / &lt;灯&gt; &amp; &quot;ink&quot;\"";
+    assert_eq!(svg.matches(label).count(), 2, "duplicate labels on separate layers");
+    assert!(svg.contains(&format!("{label} display=\"none\"")), "hidden layer stays hidden");
+
+    for action in ["edit.copyAsSvg", "edit.cut"] {
+        p.clipboard.clear();
+        p.frame_then(vec![], |app| crate::menus::invoke(app, action));
+        assert_eq!(p.clipboard, svg, "{action} writes the selection's named SVG before removal");
+    }
+    assert!(p.app.session.doc().unwrap().node(frame).is_none());
+    p.paste();
+    let pasted = p.app.session.doc().unwrap();
+    assert_eq!(pasted.nodes().filter(|n| n.name == name).count(), 2);
+    assert!(pasted.nodes().any(|n| n.name == name && !n.visible), "the app's own paste restores native layers");
+}
+
+#[test]
 fn text_copied_elsewhere_after_our_copy_still_pastes_as_text() {
     let mut p = Page::new();
     p.copy();

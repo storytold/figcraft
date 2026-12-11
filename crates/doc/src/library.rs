@@ -346,7 +346,13 @@ impl Document {
         let id = self.alloc_id();
         let node = Node::new(
             id,
-            NodeKind::Page { background: figcraft_color::Color::DEFAULT_PAGE, flows: Vec::new(), prototype: Default::default(), opening: false },
+            NodeKind::Page {
+                background: figcraft_color::Color::DEFAULT_PAGE,
+                flows: Vec::new(),
+                prototype: Default::default(),
+                opening: false,
+                audio: Default::default(),
+            },
             STORE_NAME,
             0.0,
             0.0,
@@ -360,6 +366,20 @@ impl Document {
     /// Whether `id` is a remote (library) layer kept in the library store.
     pub fn is_remote(&self, id: NodeId) -> bool {
         self.library_store().is_some_and(|s| self.page_of(id) == Some(s))
+    }
+
+    /// Effective pixels and filters for display or export. Resolution and placement remain those of the original.
+    pub fn rendered_image<'a>(&self, img: &'a crate::color::ImagePaint) -> (&'a str, &'a crate::color::ImageFilters) {
+        if let Some(r) = &img.rendition
+            && r.original == img.image
+            && r.filters == img.filters
+            && let Some(original) = self.images.get(&img.image)
+            && self.images.get(&r.image).is_some_and(|data| (data.width, data.height) == (original.width, original.height) && data.bytes_available())
+        {
+            (&r.image, &crate::color::ImageFilters::NONE)
+        } else {
+            (&img.image, &img.filters)
+        }
     }
 
     /// Mutable library data (copy-on-write).
@@ -378,14 +398,16 @@ impl Document {
 pub fn paint_images<'a>(paints: impl IntoIterator<Item = &'a Paint>, out: &mut BTreeSet<String>) {
     for p in paints {
         if let PaintKind::Image(img) = &p.kind {
-            out.insert(img.image.clone());
+            out.extend(img.assets().map(str::to_owned));
         }
     }
 }
 
-/// Image hashes a node paints (fills, strokes, text and text run fills).
+/// Image hashes a node paints (fills, strokes, text and text run fills), and the audio files a
+/// page's timeline plays, which the same store keeps.
 pub fn node_images(n: &Node, out: &mut BTreeSet<String>) {
     paint_images(n.fills.iter().chain(&n.strokes), out);
+    out.extend(crate::anim::motion::audio_of(n).iter().map(|a| a.source.clone()));
     if let NodeKind::Vector { network } = &n.kind {
         for r in &network.regions {
             paint_images(r.fills.iter().flatten(), out);
@@ -406,8 +428,10 @@ pub fn used_images(doc: &Document) -> BTreeSet<String> {
         node_images(n, &mut out);
     }
     for s in &doc.styles {
-        if let StyleKind::Paint { paints } = &s.kind {
-            paint_images(paints, &mut out);
+        match &s.kind {
+            StyleKind::Paint { paints } => paint_images(paints, &mut out),
+            StyleKind::Text { style, .. } => paint_images(style.fills.iter().flatten(), &mut out),
+            _ => {}
         }
     }
     out

@@ -12,8 +12,8 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 
 use super::CommandSpec;
 use crate::library::{
-    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, import, import_styles, import_variables,
-    is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
+    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, guideline_documents, import, import_styles,
+    import_variables, is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
 };
 use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
@@ -33,14 +33,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.publish",
             "Publish library",
-            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version; save the file so other files see it",
+            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version, with the file's Markdown documents as its guidelines (but those whose name starts with . or _); save the file so other files see it",
             true,
             publish_cmd
         ),
         spec!(
             "library.list",
             "List libraries",
-            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish)}  → enabled libraries (version, updates, errors) and this file's published library",
+            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish), documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors) and this file's published library",
             false,
             list
         ),
@@ -729,6 +729,7 @@ fn assets_json(lib: &PublishedLibrary) -> Value {
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let with_assets = boolean(p, "assets").unwrap_or(false);
+    let with_documents = boolean(p, "documents").unwrap_or(false);
     let links = s.doc()?.libraries.enabled.clone();
     let mut out = Vec::new();
     for l in links {
@@ -744,6 +745,14 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Ok(lib) => e["error"] = json!(format!("the file now holds another library (\"{}\")", lib.manifest.name)),
             Err(err) => e["error"] = json!(err.to_string()),
+        }
+        // From the version this file already has when its server can't be asked for a newer one
+        // (confined to automation roots, offline).
+        if with_documents
+            && let Ok(lib) = s.load_library(&l.path)
+            && lib.manifest.id == l.id
+        {
+            e["documents"] = guideline_documents(&lib.doc).map(|(n, md)| json!({"name": n.name, "markdown": md})).collect();
         }
         out.push(e);
     }

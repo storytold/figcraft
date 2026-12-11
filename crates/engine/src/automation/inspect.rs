@@ -37,6 +37,8 @@ pub const NODE_KEYS: &[&str] = &[
     "devNote",
     "devResources",
     "devStatus",
+    "docsUrl",
+    "dynamicStroke",
     "effects",
     "endCap",
     "exports",
@@ -314,6 +316,9 @@ fn paint_props(n: &Node, o: &mut serde_json::Map<String, Value>, options: &Inspe
         if let Some(b) = &n.stroke.brush {
             insert_prop(o, options, "brush", || camel(serde_json::to_value(b).unwrap_or(Value::Null)));
         }
+        if let Some(d) = &n.stroke.dynamic {
+            insert_prop(o, options, "dynamicStroke", || json!(d));
+        }
     }
     if !n.effects.is_empty() {
         insert_prop(o, options, "effects", || camel(serde_json::to_value(&n.effects).unwrap_or(Value::Null)));
@@ -584,11 +589,16 @@ fn kind_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, 
                 insert_prop(o, options, "componentProperties", || json!(props));
             }
         }
-        NodeKind::Component { description, props, .. } => {
+        NodeKind::Component { description, .. } | NodeKind::ComponentSet { description } => {
             if !description.is_empty() {
                 insert_prop(o, options, "description", || json!(description));
             }
-            if !props.is_empty() {
+            if !n.docs_url().is_empty() {
+                insert_prop(o, options, "docsUrl", || json!(n.docs_url()));
+            }
+            if let NodeKind::Component { props, .. } = &n.kind
+                && !props.is_empty()
+            {
                 insert_prop(o, options, "componentPropertyDefinitions", || serde_json::to_value(props).unwrap_or(Value::Null));
             }
         }
@@ -624,6 +634,9 @@ fn paints(p: &[figcraft_color::Paint]) -> Value {
                     }
                     if !x.visible {
                         v["visible"] = json!(false);
+                    }
+                    if !x.show_in_export {
+                        v["showInExport"] = json!(false);
                     }
                     v
                 }

@@ -28,6 +28,9 @@ use figcraft_engine::keymap::{self, Binding, Platform};
 
 use crate::FigApp;
 
+mod canvas_paste;
+pub(crate) use canvas_paste::full_canvas_event;
+
 /// Each pass of the root window, first in `App::ui`: hands the runtime the native window it answers the hit test of
 /// (Windows) and fits the window to its monitor once.
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,6 +49,8 @@ fn ui_fonts() -> UiFonts<'static> {
 }
 
 fn install_with(ctx: &egui::Context, shell: ShellInfo, windows: Arc<dyn WindowSystem>) -> Result<(), String> {
+    // The canvas imports SVG and CSS documents larger than a text field can accept.
+    ctx.add_plugin(canvas_paste::CanvasPaste::default());
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(APP_ID);
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
 }

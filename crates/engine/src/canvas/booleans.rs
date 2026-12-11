@@ -180,9 +180,6 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
         let made = wrap_boolean(s, &json!({"ids": [item, tool]}), cmd, op)?;
         let g = id_of(&made["id"]).ok_or_else(|| bad(cmd, "no boolean group was made"))?;
         let doc = s.doc_mut()?;
-        if laid_out {
-            frame_cutter(doc, g, item, tool)?;
-        }
         let look = doc.get(item)?.clone();
         let n = doc.get_mut(g)?;
         take_look(n, &look);
@@ -195,6 +192,11 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
             let c = doc.get_mut(c)?;
             (c.bool_op, c.is_mask) = (None, false);
         }
+        if laid_out {
+            frame_cutter(doc, g, item, tool)?;
+        }
+        // The box is final only now that no operand masks the others, and images are cropped to it.
+        doc.fit_to_children(g)?;
         keep_images_in_place(doc, g, item)?;
         groups.push(g);
     }
@@ -217,18 +219,23 @@ fn layers_to_cut(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
     }
 }
 
-/// A boolean group's box covers the boxes of its operands, and an auto layout frame places, sizes
-/// and pins the group by that box: in the flow, with fill sizing, or absolutely by its constraints.
+/// A boolean group's box covers its operands ([`Node::fit_box`]), and an auto layout frame
+/// places, sizes and pins the group by that box: in the flow, with fill sizing, or absolutely by
+/// its constraints.
 /// So that the group is the size `item` was, whatever the size of the cutter `tool`, a cutter that
 /// reaches past `item` goes, as it is, into a frame of `item`'s box with nothing painted of its
 /// own. A frame's box is its own, not its layers', while as an operand it cuts with all of its
 /// layers: the result is the same, and the cutter stays the layer it was, to move or resize in the
 /// group. It scales with the frame, as it would in a group, so a resize of the group by the layout
-/// scales the cut with the layer.
+/// scales the cut with the layer. A cutter inside the layer's box needs the frame too when the
+/// layer's own fit is tighter than that box (a turned ellipse).
 fn frame_cutter(doc: &mut Document, g: NodeId, item: NodeId, tool: NodeId) -> Result<()> {
-    let box_of = |doc: &Document, id: NodeId| doc.node(id).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect()));
-    let (Some(item_box), Some(tool_box)) = (box_of(doc, item), box_of(doc, tool)) else { return Ok(()) };
-    if item_box.union(tool_box) == item_box {
+    // The layer's slot in the layout, and what the group would fit to without the frame.
+    let (Some(layer), Some(cutter)) = (doc.node(item), doc.node(tool)) else { return Ok(()) };
+    let item_box = figcraft_geom::transform_rect_bbox(layer.transform, layer.local_rect());
+    let fit = layer.fit_box(layer.transform).union(cutter.fit_box(cutter.transform));
+    // An ellipse's box is worked out from its centre, so it can miss the rect's by rounding.
+    if [fit.x0 - item_box.x0, fit.y0 - item_box.y0, fit.x1 - item_box.x1, fit.y1 - item_box.y1].iter().all(|d| d.abs() < 1e-6) {
         return Ok(());
     }
     let index = doc.index_in_parent(tool);
@@ -239,7 +246,6 @@ fn frame_cutter(doc: &mut Document, g: NodeId, item: NodeId, tool: NodeId) -> Re
     doc.insert(frame, g, index)?;
     doc.reparent(tool, fid, None)?;
     doc.get_mut(tool)?.constraints = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
-    doc.fit_to_children(g)?;
     Ok(())
 }
 

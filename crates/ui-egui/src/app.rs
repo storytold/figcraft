@@ -36,6 +36,8 @@ impl FigApp {
             session,
             canvas: canvas::CanvasState::default(),
             services,
+            #[cfg(not(target_arch = "wasm32"))]
+            design_paste: Default::default(),
             worker: None,
             fonts_installed: false,
             script_fonts: None,
@@ -167,6 +169,66 @@ impl FigApp {
         }
     }
 
+    /// The open files a prototype of plays now, in any window: presented in a window (its present
+    /// tab's file), in a window that only presents (its files), in a presentation window of its
+    /// own, or in a preview pane (over the canvas or in a window of its own). Their widget timers wait unless they asked not to.
+    pub(crate) fn presented_files(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        // The window drawing now has its state in the app; the one it swapped out (the main
+        // window's, when another window draws) is in that window's place.
+        let current = self.windows.current;
+        self.played_in(&self.ui, current, &mut out);
+        for w in &self.windows.list {
+            self.played_in(&w.pane.ui, if w.id == current { 0 } else { w.id }, &mut out);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The files whose prototypes window `window` (0: the main window), with state `ui`, plays.
+    fn played_in(&self, ui: &UiState, window: u64, out: &mut Vec<u64>) {
+        let own = || self.session.docs.iter().map(|d| d.uid).filter(|u| self.windows.of(*u) == window);
+        if ui.view_only.is_some() {
+            out.extend(own());
+        }
+        if ui.present.is_some() {
+            match ui.present_active.and_then(|id| ui.presents.iter().find(|t| t.id == id)) {
+                Some(tab) => out.push(tab.doc_uid),
+                None => out.extend(own()),
+            }
+        }
+        if let Some(pane) = &ui.preview {
+            out.push(pane.doc_uid());
+        }
+        if let Some(w) = &ui.present_window {
+            out.push(w.doc_uid);
+        }
+    }
+
+    /// Fire the widget timers due in every open file (app-wide background work, see
+    /// [`Self::background_tick`]): the windows showing the files they changed draw again, and the
+    /// main window, whose background work this is, wakes for the next one.
+    pub(crate) fn widget_timers_tick(&mut self, ctx: &egui::Context) {
+        let presented = self.presented_files();
+        let (fired, wait) = self.session.widget_timers_tick(&presented);
+        for uid in fired {
+            ctx.request_repaint_of(windows::viewport(self.windows.of(uid)));
+        }
+        if let Some(wait) = wait {
+            ctx.request_repaint_after_for(wait, egui::ViewportId::ROOT);
+        }
+    }
+
+    /// After another window's frame, which runs none of the main window's background work: wake
+    /// the main window for the next widget timer that frame asked for or let fire (a presentation
+    /// it ended), so the timer tick finds it.
+    pub(crate) fn wake_for_widget_timers(&self, ctx: &egui::Context) {
+        if let Some(wait) = self.session.widget_timers_wait(&self.presented_files()) {
+            ctx.request_repaint_after_for(wait, egui::ViewportId::ROOT);
+        }
+    }
+
     /// Draw the whole UI: the main window (the other windows draw themselves).
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -228,8 +290,15 @@ impl FigApp {
         }
     }
 
-    /// One frame of the window drawing now.
+    /// One frame of the window drawing now (the main window and every other window). Around it
+    /// and its early returns: a Motion timeline that didn't draw stops its sound in this frame.
     pub(crate) fn frame(&mut self, ui: &mut egui::Ui) {
+        motion::begin_frame(self);
+        self.frame_body(ui);
+        motion::end_frame(self);
+    }
+
+    fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Before anything reads the keys: the window's Escape, which the runtime routes to no
         // component while nothing has the keyboard, reaches FigCraft's handlers through egui.
@@ -261,6 +330,8 @@ impl FigApp {
         let paste = shortcuts::paste_events(self, &ctx);
         // A dialog that closed acts first, in the window it was opened from.
         self.poll_dialog(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::design_paste::poll(self);
         // Control requests run first so their results reflect this frame.
         crate::control::drain(self, &ctx);
         windows::requests(self, &ctx);
@@ -391,8 +462,12 @@ impl FigApp {
         }
         // The panels are as wide as asked, less in a window too small for them and the canvas.
         let left_open = !hidden && !minimized && if narrow { mobile == Some(MobilePanel::Left) } else { !self.ui.left_collapsed };
+        // The buttons floating at the canvas's top left sit inside the corner the rulers leave, not
+        // on them; a narrow window's strip beside the open panel grows by the left ruler to hold them.
+        let ruler = self.ruler_inset();
+        let strip = MOBILE_STRIP + ruler;
         let (left_w, right_w) = if narrow {
-            let w = (ui.available_width() - MOBILE_STRIP).max(0.0);
+            let w = (ui.available_width() - strip).max(0.0);
             (if left_open { w } else { 0.0 }, w)
         } else {
             fit_panels(ui.available_width(), left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
@@ -428,6 +503,7 @@ impl FigApp {
                 });
         }
         self.ui.right_panel_rect = None;
+        self.ui.variant_preview.clear();
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
         self.ui.stroke_settings_button = None;
@@ -474,12 +550,12 @@ impl FigApp {
         if narrow {
             // In the strip beside the open panel; with none open, on the Design panel's side.
             let at_right = (mobile == Some(MobilePanel::Left)) != mirrored;
-            let x = if at_right { ctx.content_rect().max.x - MOBILE_STRIP + 4.0 } else { ctx.content_rect().min.x + 4.0 };
-            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + 8.0));
+            let x = if at_right { ctx.content_rect().max.x - strip } else { ctx.content_rect().min.x } + ruler + 4.0;
+            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         } else if minimized {
             // Where the navigation bar was: on the right in a mirrored window.
-            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + 8.0 };
-            self.expand_button(&ctx, egui::pos2(x, rows.min + 8.0));
+            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + ruler + 8.0 };
+            self.expand_button(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         }
         // The panels' edges, over the canvas and the panels (drawn after them: they take the press).
         for (name, x, shown, grows) in edges {

@@ -780,6 +780,11 @@ fn test_mono_font() -> &'static str {
 
 /// The bytes of a synthetic monospaced font named `family`: a font file no other text uses.
 pub(crate) fn synthetic_mono_font(family: &str) -> Vec<u8> {
+    synthetic_mono_font_with_advance(family, 500)
+}
+
+/// [`synthetic_mono_font`] with every glyph `advance` units (of 1000) wide.
+pub(crate) fn synthetic_mono_font_with_advance(family: &str, advance: u16) -> Vec<u8> {
     let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
     let glyphs: u16 = 1 + (0x7E - 0x20 + 1);
     let mut head = Vec::new();
@@ -793,7 +798,7 @@ pub(crate) fn synthetic_mono_font(family: &str) -> Vec<u8> {
         be16(&mut head, x); // bbox, macStyle, lowestRecPPEM, direction hint, short loca, glyph format
     }
     let mut hhea = 0x0001_0000u32.to_be_bytes().to_vec();
-    for x in [800u16, (-200i16) as u16, 0, 500, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, glyphs] {
+    for x in [800u16, (-200i16) as u16, 0, advance, 0, 0, advance, 1, 0, 0, 0, 0, 0, 0, 0, glyphs] {
         be16(&mut hhea, x);
     }
     let mut maxp = 0x0001_0000u32.to_be_bytes().to_vec();
@@ -803,7 +808,7 @@ pub(crate) fn synthetic_mono_font(family: &str) -> Vec<u8> {
     }
     let mut hmtx = Vec::new();
     for _ in 0..glyphs {
-        be16(&mut hmtx, 500);
+        be16(&mut hmtx, advance);
         be16(&mut hmtx, 0);
     }
     let loca = vec![0; 2 * (usize::from(glyphs) + 1)];

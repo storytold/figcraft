@@ -25,8 +25,16 @@ fn image_layer_at(session: &mut Session, filters: ImageFilters, x: f64) -> NodeI
 fn image_picker_follows_single_selected_image_and_reads_its_filters() {
     let mut session = Session::new();
     let first = image_layer(&mut session, ImageFilters::default());
-    let next_filters =
-        ImageFilters { exposure: 0.65, contrast: -0.2, saturation: 0.35, temperature: -0.45, tint: 0.15, highlights: -0.55, shadows: 0.25 };
+    let next_filters = ImageFilters {
+        exposure: 0.65,
+        contrast: -0.2,
+        saturation: 0.35,
+        temperature: -0.45,
+        tint: 0.15,
+        highlights: -0.55,
+        shadows: 0.25,
+        ..ImageFilters::NONE
+    };
     let next = image_layer(&mut session, next_filters);
     session.set_selection(vec![first]);
     let mut app = FigApp::new(session, Box::new(crate::NoServices));

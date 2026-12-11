@@ -172,8 +172,7 @@ pub fn clipboard_svg(s: &Session) -> Option<String> {
         let map: BTreeMap<NodeId, NodeId> = nodes.iter().map(|n| (n.id, scratch.alloc_id())).collect();
         ids.push(scratch.paste_nodes(nodes, &map, *root, page, None).ok()?);
     }
-    let bytes = crate::cmd::file::export_bytes(&scratch, &ids, figcraft_doc::ExportFormat::Svg, 1.0).ok()?;
-    String::from_utf8(bytes).ok()
+    crate::cmd::file::copy_svg(&scratch, &ids)
 }
 
 /// The network of the outline of copied layer `n` in its own coordinates: a vector's segments, a

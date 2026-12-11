@@ -117,14 +117,28 @@ const MAX_TILE: f64 = 2048.0;
 /// A pattern as an image paint (see the module docs). `None` when it shows nothing or can't be
 /// placed (a rotated, skewed or spaced-out repeating image).
 fn pattern(cx: &mut Ctx, pat: &usvg::Pattern, t: Target) -> Option<Paint> {
+    if pat.root().children().is_empty() {
+        return None;
+    }
     let r = pat.rect();
     let (rw, rh) = (f64::from(r.width()), f64::from(r.height()));
     let tile = t.to_node * xf(pat.transform()) * Affine::translate((f64::from(r.x()), f64::from(r.y())));
     if !finite(tile) || tile.determinant().abs() < 1e-12 {
         return None;
     }
-    let tile_rect = Rect::new(0.0, 0.0, rw, rh).inflate(1e-3, 1e-3);
-    // One image inside the tile is used as it is; anything else is drawn into a tile image.
+    let node = figcraft_geom::transform_rect_bbox(tile.inverse(), Rect::new(0.0, 0.0, t.size.0, t.size.1));
+    // Tile indices whose content interval intersects the layer's box.
+    let copies = |lo: f64, hi: f64, ilo: f64, ihi: f64, period: f64| -> (f64, f64) {
+        let eps = 1e-6;
+        (((lo - ihi) / period + eps).ceil(), ((hi - ilo) / period - eps).floor())
+    };
+    let tile_bounds = Rect::new(0.0, 0.0, rw, rh);
+    let tile_rect = tile_bounds.inflate(1e-3, 1e-3);
+    let tx = copies(node.x0, node.x1, 0.0, rw, rw);
+    let ty = copies(node.y0, node.y1, 0.0, rh, rh);
+    // A single tile can crop a larger source image directly. Keep its original pixels and
+    // placement; only a repeating crop needs to be drawn into a new tile image.
+    let single_tile = tx.0 == tx.1 && ty.0 == ty.1;
     let lone = lone_image(pat.root(), Affine::IDENTITY, 0).and_then(|(img, m)| {
         let bytes = match img.kind() {
             usvg::ImageKind::PNG(b) | usvg::ImageKind::JPEG(b) | usvg::ImageKind::GIF(b) | usvg::ImageKind::WEBP(b) => b.clone(),
@@ -133,19 +147,16 @@ fn pattern(cx: &mut Ctx, pat: &usvg::Pattern, t: Target) -> Option<Paint> {
         let s = img.size();
         let (iw, ih) = (f64::from(s.width()), f64::from(s.height()));
         let b = figcraft_geom::transform_rect_bbox(m, Rect::new(0.0, 0.0, iw, ih));
-        (tile_rect.contains(b.origin()) && tile_rect.contains(Point::new(b.x1, b.y1))).then(|| (cx.image(bytes, iw, ih), iw, ih, m))
+        (single_tile || (tile_rect.contains(b.origin()) && tile_rect.contains(Point::new(b.x1, b.y1)))).then(|| (cx.image(bytes, iw, ih), iw, ih, m))
     });
     let (hash, iw, ih, content) = match lone {
         Some(l) => l,
         None => render_tile(cx, pat, tile)?,
     };
-    let image = figcraft_geom::transform_rect_bbox(content, Rect::new(0.0, 0.0, iw, ih));
-    let node = figcraft_geom::transform_rect_bbox(tile.inverse(), Rect::new(0.0, 0.0, t.size.0, t.size.1));
-    // The copies of the image (one per tile) that show in the layer's box.
-    let copies = |lo: f64, hi: f64, ilo: f64, ihi: f64, period: f64| -> (f64, f64) {
-        let eps = 1e-6;
-        (((lo - ihi) / period + eps).ceil(), ((hi - ilo) / period - eps).floor())
-    };
+    let image = figcraft_geom::transform_rect_bbox(content, Rect::new(0.0, 0.0, iw, ih)).intersect(tile_bounds);
+    if image.is_zero_area() {
+        return None;
+    }
     let (kx, ky) = (copies(node.x0, node.x1, image.x0, image.x1, rw), copies(node.y0, node.y1, image.y0, image.y1, rh));
     if !(kx.0 <= kx.1 && ky.0 <= ky.1) {
         return None;
@@ -158,7 +169,9 @@ fn pattern(cx: &mut Ctx, pat: &usvg::Pattern, t: Target) -> Option<Paint> {
         crop: None,
         tile_transform: figcraft_color::IDENTITY6,
         filters: Default::default(),
+        rendition: None,
         video: Default::default(),
+        alt: String::new(),
     };
     if kx.0 == kx.1 && ky.0 == ky.1 {
         // Shows once: fill, fit or a crop placing it exactly.

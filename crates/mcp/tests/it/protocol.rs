@@ -245,6 +245,32 @@ fn design_language_documents_are_listed_and_read_whole() {
 }
 
 #[test]
+fn a_file_using_a_library_reads_its_guidelines() {
+    let mut c = Client::new();
+    let dir = std::env::temp_dir().join(format!("figcraft-mcp-guidelines-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+    let button = c.create(json!({"type": "frame", "name": "Button", "width": 100, "height": 40}));
+    c.run("component.create", json!({"ids": [button]}));
+    c.run("node.create", json!({"type": "document", "name": "Voice", "markdown": "Short sentences."}));
+    c.run("library.publish", json!({}));
+    c.run("file.saveAs", json!({"path": path}));
+
+    c.run("file.new", json!({"name": "App"}));
+    let library = c.run("library.add", json!({"path": path}))["name"].clone();
+    let all = c.ok("design_documents", json!({}));
+    assert_eq!(all["documents"], json!([{"library": library, "name": "Voice", "markdown": "Short sentences."}]), "{all}");
+    assert!(all.get("unavailable").is_none(), "{all}");
+
+    // A library that can't be read any more is named, not left out silently.
+    let _ = std::fs::remove_dir_all(&dir);
+    let all = c.ok("design_documents", json!({}));
+    assert_eq!(all["documents"], json!([]), "{all}");
+    assert_eq!(all["unavailable"][0]["library"], library, "{all}");
+    assert!(all["unavailable"][0]["error"].is_string(), "{all}");
+}
+
+#[test]
 fn a_document_nested_deeper_than_an_inspection_goes_is_still_listed() {
     let mut c = Client::new();
     let mut parent = c.create(json!({"type": "frame", "name": "Level 0", "width": 600, "height": 400}));

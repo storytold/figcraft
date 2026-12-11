@@ -33,6 +33,8 @@ enum Target {
     /// Bind it to the weight of the shared text style `style`: a string variable names the face
     /// (`fontStyle`), a number one sets the weight (`fontWeight`).
     StyleWeight { style: String },
+    /// Bind it to timing `field` (duration, delay, easing) of interaction `index` of `ids`.
+    Interaction { ids: Vec<NodeId>, index: usize, field: String },
 }
 
 /// The open variable picker: what it does, the variable type (None: any), where it opens.
@@ -529,6 +531,41 @@ pub fn variable_button(ui: &mut Ui, rect: Rect, id: Id) -> bool {
     resp.clicked()
 }
 
+/// A timing control of interaction `index` of `ids` that can come from a variable (`field`:
+/// duration, delay or easing; `bound`: the variable bound to it now). While bound, the variable's
+/// chip (`width` wide) stands in for it; otherwise `control` lays it out in the current row and a
+/// variable button shows over that area on hover.
+pub fn interaction_bindable(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    (ids, index): (&[NodeId], usize),
+    field: &str,
+    bound: Option<&str>,
+    width: f32,
+    control: impl FnOnce(&mut FigApp, &mut Ui),
+) {
+    let Some(kind) = figcraft_doc::proto::Interaction::bindable(field) else { return control(app, ui) };
+    let area = Rect::from_min_size(ui.cursor().min, vec2(width, widgets::FIELD_H));
+    let key = Id::unique(("interaction_bind", field, index, ids));
+    let picker = |at| Picker { target: Target::Interaction { ids: ids.to_vec(), index, field: field.to_string() }, kind: Some(kind), at };
+    if let Some(var) = bound {
+        let name = app.session.doc().ok().and_then(|d| d.variables.get_by_id(var).map(|v| v.name.clone()));
+        let (r, _) = ui.allocate_exact_size(area.size(), Sense::hover());
+        match widgets::bound_field(ui, key, Lead::None, r, name.as_deref().unwrap_or(tr("Missing variable"))) {
+            Some(BindEvent::Open(at)) => open_picker(ui, picker(at)),
+            Some(BindEvent::Detach) => {
+                app.run("proto.interaction.bind", json!({"ids": ids, "index": index, "field": field, "variable": null}));
+            }
+            None => {}
+        }
+        return;
+    }
+    control(app, ui);
+    if variable_button(ui, area, key) {
+        open_picker(ui, picker(area.left_bottom()));
+    }
+}
+
 /// A field showing the variable `field` of `ids` is bound to, for bindings without a value field
 /// of their own (text content, visibility): `width` wide, at most the row. Nothing when unbound.
 pub fn bound_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], field: &str, kind: VariableType, lead: Lead, width: f32) {
@@ -560,7 +597,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     let (scope, own) = match &p.target {
         Target::Bind { ids, field } => (ids.first().and_then(|id| figcraft_engine::cmd::variables::field_scope(&doc, *id, field)), None),
         Target::Alias { variable, .. } => (None, doc.variables.get_by_id(variable)),
-        Target::Proto(_) | Target::Style { .. } | Target::StyleWeight { .. } => (None, None),
+        Target::Proto(_) | Target::Style { .. } | Target::StyleWeight { .. } | Target::Interaction { .. } => (None, None),
     };
     // A style's fields offer variables scoped to one of the properties the field sets.
     let style_scopes = match &p.target {
@@ -568,7 +605,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
         _ => None,
     };
     // Prototypes use this file's variables; a style's fields copy a library's in too.
-    let local_only = matches!(p.target, Target::Proto(_));
+    let local_only = matches!(p.target, Target::Proto(_) | Target::Interaction { .. });
     // A picker offering only this file's variables has no library to warn about.
     let missing = if local_only { Vec::new() } else { unconnected_libraries(app, &doc) };
     let weight_target = matches!(p.target, Target::StyleWeight { .. });
@@ -578,6 +615,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     };
     let current = match &p.target {
         Target::Bind { ids, field } => bound_id(&doc, ids, field),
+        Target::Interaction { ids, index, field } => ids.first().and_then(|i| doc.node(*i)?.interactions.get(*index)?.bound.get(field).cloned()),
         _ => None,
     };
     let keep = |lib: Option<&PublishedLibrary>, v: &Variable| {
@@ -641,6 +679,9 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                     Some(VariableType::Boolean) => {
                         (tr("No boolean variables fit here."), tr("No boolean variables yet. Create them in Local variables."))
                     }
+                    Some(VariableType::Easing) => {
+                        (tr("No easing variables fit here."), tr("No easing variables yet. Create them in Local variables."))
+                    }
                     None => (tr("No variables fit here."), tr("No variables yet. Create them in Local variables.")),
                 };
                 let msg = if groups_any_kind(&doc, &libs, p.kind) { fit } else { none };
@@ -677,6 +718,9 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                 let field = if kind == VariableType::Number { "fontWeight" } else { "fontStyle" };
                 let (cmd, params) = style_bind_command(style, field, &pick);
                 app.run(cmd, params);
+            }
+            (Target::Interaction { ids, index, field }, _) => {
+                app.run("proto.interaction.bind", json!({"ids": ids, "index": index, "field": field, "variable": pick.id}));
             }
         }
         close = true;

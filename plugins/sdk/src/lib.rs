@@ -34,6 +34,9 @@
 //! back with [`Widget::menu`] and, for a toggle or a colour, [`Widget::value`]). With API 5 a
 //! widget's callback can [`show_ui`]: the panel's callbacks then come with both [`Input::event`] and
 //! [`Input::widget`] (its state; no target, field or menu), and [`render_widget`] redraws it.
+//! With API 13 a widget's callback can ask to be called back once more after a delay
+//! ([`widget_timer`]); that call back comes with [`Widget::timer`] set. With API 14 a field can
+//! have a placeholder, a length limit and a single line ([`TextField`]).
 //!
 //! The SDK is `no_std` (it needs `alloc`); outside WebAssembly every host call fails, so a plugin's
 //! own logic can still be unit-tested on the host. See `docs/plugins.md` for the ABI underneath.
@@ -86,6 +89,8 @@ pub struct Widget {
     /// API 4: the field's new text, a toggle's new state (`true`/`false`) or the colour chosen
     /// (null for a click or an action).
     pub value: Value,
+    /// API 13: the timer that came due (see [`widget_timer`]).
+    pub timer: Option<String>,
 }
 
 /// A button pressed, a value changed or (API 10) a named image clicked in the plugin's panel.
@@ -122,6 +127,7 @@ impl Input {
                     field: name("field"),
                     menu: name("menu"),
                     value: event("value").cloned().unwrap_or(Value::Null),
+                    timer: name("timer"),
                 }
             }),
             now_ms: v.get("nowMs").and_then(Value::as_i64),
@@ -194,6 +200,85 @@ pub fn close_ui() {
 pub fn render_widget(widget: &Value) -> Result<()> {
     let spec = serde_json::to_string(widget).map_err(|e| e.to_string())?;
     if host::widget_render(spec.as_bytes()) == 0 { Ok(()) } else { Err(String::from_utf8_lossy(&host::reply()).into_owned()) }
+}
+
+/// An editable text field for a widget description (API 4; its settings, API 14): a text layer
+/// whose `field` names it, showing `value`. Add the look you want (`size`, `color`, `width`…) to
+/// the JSON [`TextField::to_value`] gives.
+///
+/// ```ignore
+/// let mut label = TextField::new("label", &value).placeholder("Add a label").max_length(40).single_line().to_value();
+/// label["size"] = json!(12);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextField {
+    /// The field's name: an edit calls back with it, and its value is kept in the state under it.
+    pub field: String,
+    /// What the field shows.
+    pub value: String,
+    /// Shown, dimmer, while the field is empty; never its value (empty: none).
+    pub placeholder: String,
+    /// Typing and pasting stop at this many characters (1–1,000), and a longer value is refused.
+    pub max_length: Option<u32>,
+    /// Enter ends the edit instead of starting a line, and pasted line breaks become spaces.
+    pub single_line: bool,
+}
+
+impl TextField {
+    /// Field `field` showing `value`, with no settings (an API 4 field).
+    pub fn new(field: &str, value: &str) -> TextField {
+        TextField { field: field.into(), value: value.into(), ..TextField::default() }
+    }
+
+    /// API 14: show `text` while the field is empty.
+    pub fn placeholder(mut self, text: &str) -> TextField {
+        self.placeholder = text.into();
+        self
+    }
+
+    /// API 14: take at most `chars` characters.
+    pub fn max_length(mut self, chars: u32) -> TextField {
+        self.max_length = Some(chars);
+        self
+    }
+
+    /// API 14: one line: Enter ends the edit.
+    pub fn single_line(mut self) -> TextField {
+        self.single_line = true;
+        self
+    }
+
+    /// The text layer, as JSON for [`render_widget`]. A value longer than `max_length` is cut
+    /// short, and a single line's line breaks become spaces, so the description fits the field.
+    pub fn to_value(&self) -> Value {
+        let mut text = if self.single_line { self.value.replace("\r\n", " ").replace(['\r', '\n'], " ") } else { self.value.clone() };
+        if let Some(n) = self.max_length {
+            text = text.chars().take(n as usize).collect();
+        }
+        let mut v = json!({"type": "text", "field": self.field, "text": text});
+        if let Some(o) = v.as_object_mut() {
+            if !self.placeholder.is_empty() {
+                o.insert("placeholder".into(), json!(self.placeholder));
+            }
+            if let Some(n) = self.max_length {
+                o.insert("maxLength".into(), json!(n));
+            }
+            if self.single_line {
+                o.insert("singleLine".into(), json!(true));
+            }
+        }
+        v
+    }
+}
+
+/// Ask for the widget being called back to be called back once more, `after_ms` milliseconds from
+/// now (100 ms to a day), with [`Widget::timer`] set to `name`. A pending timer of the same name
+/// is replaced; a widget has at most 8 pending. It waits while the file is read-only and, unless
+/// `while_presenting`, while a prototype is presented, and ends with the widget, its file or the
+/// plugin. Needs `"api": 13`; a refusal (a bad name or delay, too many timers) is an error.
+pub fn widget_timer(name: &str, after_ms: f64, while_presenting: bool) -> Result<()> {
+    let spec = serde_json::to_string(&json!({"name": name, "afterMs": after_ms, "whilePresenting": while_presenting})).map_err(|e| e.to_string())?;
+    if host::widget_timer(spec.as_bytes()) == 0 { Ok(()) } else { Err(String::from_utf8_lossy(&host::reply()).into_owned()) }
 }
 
 /// The plugin's setting `key`, as stored by [`set_setting`].
@@ -291,6 +376,7 @@ mod host {
             pub fn widget_render(ptr: *const u8, len: usize) -> i32;
             pub fn save_file(name: *const u8, name_len: usize, mime: *const u8, mime_len: usize, data: *const u8, data_len: usize) -> i32;
             pub fn http_request(ptr: *const u8, len: usize) -> i32;
+            pub fn widget_timer(ptr: *const u8, len: usize) -> i32;
         }
     }
 
@@ -342,6 +428,9 @@ mod host {
     pub fn http_request(s: &[u8]) -> i32 {
         unsafe { sys::http_request(s.as_ptr(), s.len()) }
     }
+    pub fn widget_timer(s: &[u8]) -> i32 {
+        unsafe { sys::widget_timer(s.as_ptr(), s.len()) }
+    }
 }
 
 /// Outside WebAssembly (a plugin's own unit tests) every host call fails.
@@ -379,6 +468,9 @@ mod host {
         1
     }
     pub fn http_request(_s: &[u8]) -> i32 {
+        1
+    }
+    pub fn widget_timer(_s: &[u8]) -> i32 {
         1
     }
 }
@@ -423,5 +515,15 @@ mod tests {
             .widget
             .unwrap_or_default();
         assert_eq!((m.menu.as_deref(), &m.value), (Some("color"), &json!("#FF0000")));
+        let t = Input::parse(r#"{"widget":{"id":9,"state":{},"event":{"timer":"tick"}}}"#).unwrap_or_default().widget.unwrap_or_default();
+        assert_eq!((t.timer.as_deref(), t.target.is_none()), (Some("tick"), true));
+        assert!(widget_timer("tick", 1000.0, false).is_err());
+    }
+
+    #[test]
+    fn text_fields_describe_their_settings_and_fit_their_value() {
+        assert_eq!(TextField::new("label", "Hi").to_value(), json!({"type": "text", "field": "label", "text": "Hi"}), "an API 4 field");
+        let v = TextField::new("label", "one\ntwo three").placeholder("Name").max_length(7).single_line().to_value();
+        assert_eq!(v, json!({"type": "text", "field": "label", "text": "one two", "placeholder": "Name", "maxLength": 7, "singleLine": true}));
     }
 }

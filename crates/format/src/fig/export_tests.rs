@@ -76,7 +76,7 @@ fn paint(r: &mut Lcg, image: &str) -> Paint {
             p.kind
         }
     };
-    Paint { kind, opacity: r.pick(&[1.0, 0.5, 0.25]), visible: r.chance(85), blend: r.pick(&BLENDS), color_alpha: 1.0 }
+    Paint { kind, opacity: r.pick(&[1.0, 0.5, 0.25]), visible: r.chance(85), blend: r.pick(&BLENDS), color_alpha: 1.0, show_in_export: true }
 }
 
 fn effect(r: &mut Lcg) -> Effect {
@@ -543,8 +543,15 @@ impl Gen {
                 Easing::Gentle,
                 Easing::CustomBezier { x1: 0.25, y1: 0.125, x2: 0.5, y2: 1.0 },
             ]);
-            let it =
-                Interaction { trigger, actions: vec![action], transition, duration_ms: 10 * (1 + self.r.below(100) as u32), easing, delay_ms: 0 };
+            let it = Interaction {
+                trigger,
+                actions: vec![action],
+                transition,
+                duration_ms: 10 * (1 + self.r.below(100) as u32),
+                easing,
+                delay_ms: 0,
+                bound: Default::default(),
+            };
             let fixed = self.r.chance(20);
             let n = self.doc.node_mut(id).unwrap();
             n.interactions.push(it);
@@ -827,6 +834,22 @@ fn a_boolean_groups_corner_radius_round_trips() {
     let n = back.nodes().find(|n| matches!(n.kind, NodeKind::BooleanOp { .. })).unwrap();
     assert!(n.corners.radii.iter().all(|r| (r - 20.0).abs() < 1e-4), "{:?}", n.corners);
     assert!((n.corners.smoothing - 0.6).abs() < 1e-4, "{:?}", n.corners);
+}
+
+#[test]
+fn a_fill_hidden_from_exports_is_written_with_a_warning() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut fill = Paint::solid(Color::BLACK);
+    doc.get_mut(r).unwrap().fills = vec![fill.clone()];
+    assert!(!export(&doc, None).unwrap().1.iter().any(|w| w.contains("hidden from exports")), "an ordinary fill is no loss");
+    fill.show_in_export = false;
+    doc.get_mut(r).unwrap().fills = vec![fill];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    assert_eq!(back.nodes().find(|n| n.name == "R").unwrap().fills.len(), 1, "the fill itself is kept");
 }
 
 #[test]
@@ -1182,6 +1205,7 @@ fn junk_documents_never_panic() {
                 duration_ms: u32::MAX,
                 easing: Easing::default(),
                 delay_ms: u32::MAX,
+                bound: Default::default(),
             });
             match &mut n.kind {
                 NodeKind::Vector { network } => {
@@ -1874,8 +1898,15 @@ fn video_triggers_and_actions_round_trip() {
         v(other, VideoOp::SkipBackward, 2.5),
         v(clip, VideoOp::SkipTo, 0.1),
     ];
-    let it =
-        |trigger, actions| Interaction { trigger, actions, transition: Transition::Instant, duration_ms: 300, easing: Easing::EaseOut, delay_ms: 0 };
+    let it = |trigger, actions| Interaction {
+        trigger,
+        actions,
+        transition: Transition::Instant,
+        duration_ms: 300,
+        easing: Easing::EaseOut,
+        delay_ms: 0,
+        bound: Default::default(),
+    };
     doc.node_mut(clip).unwrap().interactions = vec![
         it(Trigger::AfterVideoEnds, vec![v(other, VideoOp::Play, 0.0)]),
         it(Trigger::VideoTime { secs: 0.2 }, vec![v(clip, VideoOp::Pause, 0.0)]),

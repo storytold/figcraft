@@ -241,6 +241,7 @@ pub(crate) fn value_json(v: &VariableValue) -> Value {
         VariableValue::Number(n) => json!(n),
         VariableValue::Boolean(b) => json!(b),
         VariableValue::String(s) => json!(s),
+        VariableValue::Easing(e) => json!(e),
         VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => Value::Null,
     }
 }
@@ -771,13 +772,7 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: 
         Trigger::MouseEnter | Trigger::MouseLeave | Trigger::MouseDown | Trigger::MouseUp => {
             row(ui, 32.0, |ui| {
                 widgets::label(ui, tr("Delay"), t.text_secondary);
-                let id = Id::unique(("proto_mouse_delay", node, k));
-                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
-                    widgets::number_field(ui, id, Lead::None, Some(f64::from(it.delay_ms)), "ms", 96.0, 10.0)
-                    && v.is_finite()
-                {
-                    patch(app, node, k, json!({"delayMs": v.clamp(0.0, 600_000.0).round()}));
-                }
+                delay_field(app, ui, (node, k, it), Id::unique(("proto_mouse_delay", node, k)), 96.0);
             });
         }
         Trigger::AfterDelay { ms } => {
@@ -883,17 +878,24 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: 
                     }
                 });
                 widgets::label(ui, tr("Hold"), t.text_secondary);
-                let id = Id::unique(("proto_key_hold", node, k));
-                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
-                    widgets::number_field(ui, id, Lead::None, Some(f64::from(it.delay_ms)), "ms", 72.0, 10.0)
-                    && v.is_finite()
-                {
-                    patch(app, node, k, json!({"delayMs": v.clamp(0.0, 600_000.0).round()}));
-                }
+                delay_field(app, ui, (node, k, it), Id::unique(("proto_key_hold", node, k)), 72.0);
             });
         }
         _ => {}
     }
+}
+
+/// The delay of a mouse trigger or the hold time of a key trigger (`delayMs`), `width` wide; a
+/// number variable can set it.
+fn delay_field(app: &mut FigApp, ui: &mut Ui, (node, k, it): (NodeId, usize, &Interaction), id: Id, width: f32) {
+    timing(app, ui, (node, k, it), "delay", width, |app, ui| {
+        if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
+            widgets::number_field(ui, id, Lead::None, Some(f64::from(it.delay_ms)), "ms", width, 10.0)
+            && v.is_finite()
+        {
+            patch(app, node, k, json!({"delayMs": v.clamp(0.0, 600_000.0).round()}));
+        }
+    });
 }
 
 /// The width of the On press / On release menu under a key trigger's key.
@@ -1199,27 +1201,10 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
     }
     if !matches!(it.transition, Transition::Instant) {
         row(ui, 32.0, |ui| {
-            let resp = widgets::dropdown(ui, tr(it.easing.label()), ui.available_width() - 80.0, None);
-            menu_popup(&resp).width(220.0).show(|ui| {
-                let custom = [Easing::CUSTOM_BEZIER, Easing::CUSTOM_SPRING];
-                for (i, e) in Easing::ALL.iter().chain(custom.iter()).enumerate() {
-                    if i == 7 || i == Easing::ALL.len() {
-                        ui.separator();
-                    }
-                    let w = ui.available_width().max(200.0);
-                    let (r, rr) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
-                    if rr.hovered() {
-                        ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
-                    }
-                    let col = if rr.hovered() { Color32::WHITE } else { t.text };
-                    curve(ui.painter(), Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 4.0), vec2(28.0, 18.0)), *e, col, None);
-                    ui.painter().text(pos2(r.min.x + 42.0, r.center().y), Align2::LEFT_CENTER, tr(e.label()), regular(11.5), col);
-                    if rr.clicked() {
-                        // Keep the current custom values when re-picking the same custom kind.
-                        let same_kind = std::mem::discriminant(e) == std::mem::discriminant(&it.easing);
-                        patch(app, node, k, json!({"easing": if same_kind { it.easing } else { *e }}));
-                        ui.close();
-                    }
+            let ease_w = ui.available_width() - 80.0;
+            timing(app, ui, (node, k, it), "easing", ease_w, |app, ui| {
+                if let Some(e) = easing_dropdown(ui, it.easing, ease_w, true) {
+                    patch(app, node, k, json!({"easing": e}));
                 }
             });
             if it.easing.is_spring() {
@@ -1227,29 +1212,30 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
                 let ms = format!("{:.0} ms", it.easing.seconds(it.duration_ms) * 1000.0);
                 ui.label(egui::RichText::new(ms).font(regular(11.0)).color(t.text_secondary))
                     .tip(tr("A spring plays until it settles: its mass, stiffness and damping set how long"));
-            } else if let Some(e) =
-                widgets::number_field(ui, Id::unique(("proto_dur", node, k)), Lead::None, Some(f64::from(it.duration_ms)), "ms", 72.0, 10.0)
-            {
-                match e {
-                    FieldEdit::Set(v) => {
-                        if v.is_finite() {
-                            patch(app, node, k, json!({"durationMs": v.clamp(1.0, 10_000.0).round()}));
+            } else {
+                timing(app, ui, (node, k, it), "duration", 72.0, |app, ui| {
+                    let id = Id::unique(("proto_dur", node, k));
+                    match widgets::number_field(ui, id, Lead::None, Some(f64::from(it.duration_ms)), "ms", 72.0, 10.0) {
+                        Some(FieldEdit::Set(v)) if v.is_finite() => patch(app, node, k, json!({"durationMs": v.clamp(1.0, 10_000.0).round()})),
+                        Some(FieldEdit::Scrub(v, done)) => {
+                            let _ = app.session.begin_interaction("Edit");
+                            let _ = app.session.execute(
+                                "proto.interaction.set",
+                                &json!({"ids": targets_for(app, node), "index": k, "durationMs": v.clamp(1.0, 10_000.0).round()}),
+                            );
+                            if done {
+                                let _ = app.session.commit_interaction();
+                            }
                         }
+                        _ => {}
                     }
-                    FieldEdit::Scrub(v, done) => {
-                        let _ = app.session.begin_interaction("Edit");
-                        let _ = app.session.execute(
-                            "proto.interaction.set",
-                            &json!({"ids": targets_for(app, node), "index": k, "durationMs": v.clamp(1.0, 10_000.0).round()}),
-                        );
-                        if done {
-                            let _ = app.session.commit_interaction();
-                        }
-                    }
-                }
+                });
             }
         });
-        custom_easing_fields(app, ui, node, k, it.easing);
+        // A bound easing is edited in its variable.
+        if !it.bound.contains_key("easing") {
+            custom_easing_fields(app, ui, node, k, it.easing);
+        }
         // Curve preview, with a dot running along it: it plays when the preview shows, when the
         // easing or duration changes and while the pointer is over it; otherwise the dot rests at
         // the end (an idle window draws no frames).
@@ -1267,6 +1253,51 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
         };
         curve(ui.painter(), box_r.shrink2(vec2(10.0, 12.0)), it.easing, ACCENT, Some(phase));
     }
+}
+
+/// Timing `field` (duration, delay or easing) of interaction `k` on `node`, which a variable can
+/// set: its control, or the bound variable's chip, `width` wide.
+fn timing(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    (node, k, it): (NodeId, usize, &Interaction),
+    field: &str,
+    width: f32,
+    control: impl FnOnce(&mut FigApp, &mut Ui),
+) {
+    let ids = targets_for(app, node);
+    crate::variable_ui::interaction_bindable(app, ui, (&ids, k), field, it.bound.get(field).map(String::as_str), width, control);
+}
+
+/// The easing menu: a dropdown `width` wide showing `cur`, listing each preset (and with `custom`,
+/// the custom curves, for a place that shows their settings) drawn beside its name. The easing
+/// picked, if any (a custom kind picked again keeps its values).
+pub(crate) fn easing_dropdown(ui: &mut Ui, cur: Easing, width: f32, custom: bool) -> Option<Easing> {
+    let t = Tokens::get(ui.ctx());
+    let resp = widgets::dropdown(ui, tr(cur.label()), width, None);
+    let mut out = None;
+    menu_popup(&resp).width(220.0).show(|ui| {
+        let customs = [Easing::CUSTOM_BEZIER, Easing::CUSTOM_SPRING];
+        for (i, e) in Easing::ALL.iter().chain(customs.iter().filter(|_| custom)).enumerate() {
+            if i == 7 || i == Easing::ALL.len() {
+                ui.separator();
+            }
+            let w = ui.available_width().max(200.0);
+            let (r, rr) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+            if rr.hovered() {
+                ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
+            }
+            let col = if rr.hovered() { Color32::WHITE } else { t.text };
+            curve(ui.painter(), Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 4.0), vec2(28.0, 18.0)), *e, col, None);
+            ui.painter().text(pos2(r.min.x + 42.0, r.center().y), Align2::LEFT_CENTER, tr(e.label()), regular(11.5), col);
+            if rr.clicked() {
+                let same_kind = std::mem::discriminant(e) == std::mem::discriminant(&cur);
+                out = Some(if same_kind { cur } else { *e });
+                ui.close();
+            }
+        }
+    });
+    out
 }
 
 /// Fields for a custom bezier (x1, y1, x2, y2) or spring (mass, stiffness, damping).

@@ -66,6 +66,33 @@ fn texture_and_progressive_layer_blur_embed_the_layer_whole() {
 }
 
 #[test]
+fn clipboard_svg_keeps_a_hidden_raster_layer_named_with_its_pixels() {
+    let (mut doc, id) = layer(vec![EffectKind::Texture(Texture { radius: 3.0, ..Default::default() })]);
+    let node = doc.get_mut(id).unwrap();
+    node.name = "Texture / 雪".into();
+    let opts = SvgOptions { bounds: Some(Rect::new(0.0, 0.0, 130.0, 100.0)), clipboard_name: Some(node.name.clone()), ..Default::default() };
+    let visible = export_svg(&doc, &[id], &opts).unwrap();
+    doc.get_mut(id).unwrap().visible = false;
+    let hidden = export_svg(&doc, &[id], &opts).unwrap();
+    assert!(hidden.contains("data-name=\"Texture / 雪\" display=\"none\""));
+    assert!(hidden.contains("data:image/png;base64,"));
+    assert_eq!(hidden.replace(" display=\"none\"", ""), visible, "showing the hidden group restores the same rendered image");
+    let file = export_svg(&doc, &[id], &SvgOptions { bounds: opts.bounds, ..Default::default() }).unwrap();
+    assert!(!file.contains("<image") && !file.contains("data-name"));
+}
+
+#[test]
+fn a_hidden_clipboard_layer_retains_its_visible_grain_pixels() {
+    let (mut doc, id) = layer(vec![EffectKind::Noise(Noise { density: 0.6, ..Noise::default() })]);
+    let opts = SvgOptions { bounds: Some(Rect::new(0., 0., 130., 100.)), clipboard_name: Some("Grain".into()), ..Default::default() };
+    let visible = export_svg(&doc, &[id], &opts).unwrap();
+    doc.get_mut(id).unwrap().visible = false;
+    let hidden = export_svg(&doc, &[id], &opts).unwrap();
+    assert!(visible.contains("data:image/png;base64,"));
+    assert_eq!(hidden.replace(" display=\"none\"", ""), visible);
+}
+
+#[test]
 fn a_shader_embeds_the_layer_whole_as_the_renderer_draws_it() {
     let red_to_blue = Shader { color: Color::from_hex("FF0000").unwrap(), secondary: Color::from_hex("0000FF").unwrap(), ..Shader::default() };
     let (mut d, n) = layer(vec![EffectKind::Shader(red_to_blue.clone())]);
@@ -190,4 +217,41 @@ fn hostile_raster_effects_still_export() {
         ]);
         assert!(export_svg(&d, &[n], &SvgOptions::default()).is_some());
     }
+}
+
+#[test]
+fn clipboard_crops_each_image_into_its_own_named_layer_under_one_frame_clip() {
+    use figcraft_color::{ImageScaleMode, PaintKind};
+    use figcraft_doc::ImageData;
+
+    let mut doc = Document::new("Cropped artwork");
+    let page = doc.first_page().unwrap();
+    let frame = doc.create(page, NodeKind::Frame, "Panel", 0., 0., 48., 16.).unwrap();
+    doc.get_mut(frame).unwrap().clip = true;
+    let mut strip = Pixmap::new(32, 8).unwrap();
+    for (i, pixel) in strip.data_mut().chunks_exact_mut(4).enumerate() {
+        pixel.copy_from_slice(if i % 32 < 16 { &[255, 0, 0, 255] } else { &[0, 190, 0, 255] });
+    }
+    let key = "clipboard-two-colour-strip";
+    doc.images.insert(key.into(), ImageData::new(figcraft_render::encode_png(&strip).unwrap().into(), 32, 8));
+    for (i, name) in ["Left sample", "Right sample"].iter().enumerate() {
+        let id = doc.create(frame, NodeKind::Rectangle, name, i as f64 * 24., 0., 24., 16.).unwrap();
+        let mut paint = Paint::image(key, ImageScaleMode::Crop);
+        if let PaintKind::Image(img) = &mut paint.kind {
+            img.crop = Some([0.5, 0., 0., 1., i as f64 * 0.5, 0.]);
+        }
+        doc.get_mut(id).unwrap().fills = vec![paint];
+    }
+    let opts = SvgOptions { clipboard_name: Some("Panel".into()), ..Default::default() };
+    let svg = export_svg(&doc, &[frame], &opts).unwrap();
+    assert_eq!(svg.matches("clip-path=\"").count(), 1);
+    assert!(!svg.contains("<pattern"));
+    let centre = |name: &str| {
+        let group = svg.split_once(&format!("data-name=\"{name}\"")).unwrap().1.split("</g>").next().unwrap();
+        let encoded = group.split_once("data:image/png;base64,").unwrap().1.split('"').next().unwrap();
+        let image = Pixmap::decode_png(&base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
+        image.pixel(image.width() / 2, image.height() / 2).unwrap()
+    };
+    assert_eq!(centre("Left sample").red(), 255);
+    assert_eq!(centre("Right sample").green(), 190);
 }

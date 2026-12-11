@@ -106,6 +106,8 @@ craft-gif = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca4
 # decoders, and the Y'CbCr to RGB conversion their pictures need.
 craft-media = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42", default-features = false, features = ["isobmff", "matroska"] }
 craft-video = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42", features = ["h264-decode", "av1-decode"] }
+# Timeline audio (figcraft-format's `audio`): the sound decoders over craft-media's containers.
+craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
 craft-color = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
 
 # foundation
@@ -266,3 +268,11 @@ winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a
 # craft-libs' vendored krilla 0.8.2: decoded PNGs are capped at 1 GiB and reserved fallibly, and a
 # panic while drawing unwinds without aborting.
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
+# craft-libs' vendored PDF renderer and the rasteriser it draws with, which craft-pdf's `raster`
+# feature is built against (the PDF export's tests render their files back with it).
+hayro = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
+vello_common = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
