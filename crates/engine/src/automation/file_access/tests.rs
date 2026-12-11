@@ -304,6 +304,35 @@ fn a_root_relocated_after_roots_new_is_refused() {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_unc_anchored_write_creates_deep_parents_and_refuses_escape() {
+    // The UNC variant cannot be exercised against a real share here, but it is
+    // the same anchored traversal the share path uses; run it on a local root.
+    let f = Fixture::new("unc-anchored");
+    let roots = f.rw();
+    let root = std::fs::canonicalize(f.p("root")).unwrap();
+    let dir = &roots.write_dirs[0];
+    let deep = root.join("a/b/c.txt");
+    super::write_anchored_unc(&root, dir, &deep, b"data").unwrap();
+    assert_eq!(std::fs::read(&deep).unwrap(), b"data");
+    // Through it again: replacing the file whole works.
+    super::write_anchored_unc(&root, dir, &deep, b"data2").unwrap();
+    assert_eq!(std::fs::read(&deep).unwrap(), b"data2");
+    // A component that is a link out of the root: anchored traversal refuses
+    // and nothing is created outside.
+    if symlink_dir(&f.0.join("outside"), &f.0.join("root/escape")) {
+        let through = root.join("escape/sub/file.txt");
+        assert!(super::write_anchored_unc(&root, dir, &through, b"x").is_err());
+        assert!(!f.0.join("outside/sub").exists(), "nothing was created outside the root");
+    }
+    // And folder creation by the same traversal refuses the same escape.
+    if symlink_dir(&f.0.join("outside"), &f.0.join("root/escape2")) {
+        assert!(super::ensure_dir_anchored(dir, &root, Path::new("escape2/sub")).is_err());
+        assert!(!f.0.join("outside/sub").exists());
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_case_devices_and_streams() {
