@@ -260,7 +260,14 @@ fn a_file_using_a_library_reads_its_guidelines() {
     let library = c.run("library.add", json!({"path": path}))["name"].clone();
     let all = c.ok("design_documents", json!({}));
     assert_eq!(all["documents"], json!([{"library": library, "name": "Voice", "markdown": "Short sentences."}]), "{all}");
+    assert!(all.get("unavailable").is_none(), "{all}");
+
+    // A library that can't be read any more is named, not left out silently.
     let _ = std::fs::remove_dir_all(&dir);
+    let all = c.ok("design_documents", json!({}));
+    assert_eq!(all["documents"], json!([]), "{all}");
+    assert_eq!(all["unavailable"][0]["library"], library, "{all}");
+    assert!(all["unavailable"][0]["error"].is_string(), "{all}");
 }
 
 #[test]
