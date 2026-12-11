@@ -927,6 +927,10 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         };
         let target = Rename::Group(coll.id.clone(), g.clone());
         if view.editable() && st.rename.as_ref() == Some(&target) {
+            // A group just made (Group variables) may sit below the sidebar's view.
+            if st.rename_start {
+                scroll_to_row(ui, r);
+            }
             if let Some(new) = rename_field(ui, st, &target, label, name_r, regular(11.0))
                 && let Some(renamed) = rename_group(app, &members, g, &new, st)
             {
@@ -1024,12 +1028,12 @@ fn drop_on_group(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, 
 
 /// What renaming group `g` (of the variables `members`) to `new` does: the group's new path and
 /// each moved variable's (id, new name). `new` replaces the group's last part; a `/` in it nests
-/// the group, as in Figma ("Palette/Orange" puts it in a group Palette, made if there is none).
-/// Each part is trimmed and empty parts are dropped. The renames come deepest name first, so a
+/// the group, as in Figma ("Palette/Orange" puts it in a group Palette, made if there is none),
+/// and so does a `\` ("Palette \ Orange"). Each part is trimmed and empty parts are dropped. The renames come deepest name first, so a
 /// variable moving into the group's own new path ("Orange" to "Orange/Warm") never takes a name
 /// another moved variable still holds. None when nothing changes.
 fn group_renames(members: &[&Variable], g: &str, new: &str) -> Option<(String, Vec<(String, String)>)> {
-    let new = new.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+    let new = new.split(['/', '\\']).map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
     if new.is_empty() {
         return None;
     }
@@ -1113,10 +1117,15 @@ fn new_group(members: &[&Variable], sel: &[&Variable]) -> Option<(String, Vec<(S
 }
 
 /// Put the variables `sel` of `coll` in a new group (see [`new_group`]) as one undo step, and
-/// start renaming the group in the sidebar.
+/// start renaming the group in the sidebar. Says why when it can't (the menus offer only local
+/// variables, so that is a name growing too long).
 fn group_selection(app: &mut FigApp, view: &View, coll: &Collection, sel: &[&Variable], st: &mut Editor) {
     let members: Vec<&Variable> = view.in_collection(&coll.id).collect();
-    let Some((to, moves)) = new_group(&members, sel) else { return };
+    let Some((to, moves)) = new_group(&members, sel) else {
+        let max = figcraft_engine::cmd::variables::NAME_MAX;
+        app.toast(trf("Can't group these variables: a name would be longer than {max} characters", &[("max", &max)]));
+        return;
+    };
     let steps: Vec<Value> = moves.iter().map(|(id, name)| json!({"command": "variable.update", "params": {"variable": id, "name": name}})).collect();
     if app.run("command.batch", json!({"label": "Group variables", "commands": steps})).is_some() {
         start_rename(st, Rename::Group(coll.id.clone(), to));
@@ -2322,6 +2331,26 @@ mod tests {
         assert_eq!(grouped(&["Group/z", "Group 2", "x"], &["x"]).map(|(to, _)| to), Some("Group 3".into()), "a taken name takes the next number");
         assert_eq!(grouped(&["a/x", "b/y"], &["a/x", "b/y"]).map(|(to, _)| to), Some("Group".into()), "no shared group: the top level");
         assert_eq!(grouped(&["x"], &[]), None);
+    }
+
+    #[test]
+    fn grouping_refuses_inherited_variables_and_names_grown_too_long() {
+        let long = "a".repeat(figcraft_engine::cmd::variables::NAME_MAX - 2);
+        assert_eq!(grouped(&[&long], &[&long]), None, "`Group/` would make the name too long");
+        let mut s = figcraft_engine::Session::new();
+        s.execute("variable.createCollection", &serde_json::json!({"name": "Theme"})).unwrap();
+        s.execute("variable.create", &serde_json::json!({"collection": "Theme", "name": "x", "type": "number", "value": 1})).unwrap();
+        let mut inherited = s.doc().unwrap().variables.variables[0].clone();
+        inherited.extends = Some("VariableID:0".into());
+        assert_eq!(new_group(&[&inherited], &[&inherited]), None, "an inherited variable is named where it comes from");
+    }
+
+    #[test]
+    fn a_backslash_in_a_group_rename_nests_the_group_too() {
+        assert_eq!(
+            renames(&["a/x"], "a", "Group \\ Subgroup \\ Sub-Subgroup"),
+            Some(("Group/Subgroup/Sub-Subgroup".into(), vec![("a/x".into(), "Group/Subgroup/Sub-Subgroup/x".into())]))
+        );
     }
 
     #[test]

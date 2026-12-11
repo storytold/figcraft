@@ -566,3 +566,81 @@ fn edit_variables_is_not_offered_when_every_selected_variable_is_inherited() {
     let menu = flat(&u.frame_output(vec![]).shapes);
     assert!(!has_text(&menu, "Edit variables"), "inherited variables are edited in their own collection");
 }
+
+/// Type `text` into the field with the keyboard and press Enter.
+fn type_enter(u: &mut Ui, text: &str) {
+    u.frame(vec![Event::Text(text.into())]);
+    for pressed in [true, false] {
+        u.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+    }
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+}
+
+#[test]
+fn grouping_the_selection_makes_one_group_named_in_the_sidebar_in_one_undo_step() {
+    let mut u = window();
+    let menu = select_three_and_open_menu(&mut u);
+    let before = u.app.session.undo_labels(100).len();
+    click(&mut u, text_center(&menu, "Group 3 variables"), PointerButton::Primary, Modifiers::NONE);
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    assert_eq!(names(&u), ["alpha", "Group/bravo", "Group/charlie", "Group/delta", "echo"]);
+    assert_eq!(u.app.session.undo_labels(1), ["Group variables"]);
+    assert_eq!(u.app.session.undo_labels(100).len(), before + 1, "one undo step");
+    // The new group's name is open for typing: a `\` path nests it.
+    type_enter(&mut u, "Palette \\ Warm");
+    assert_eq!(names(&u), ["alpha", "Palette/Warm/bravo", "Palette/Warm/charlie", "Palette/Warm/delta", "echo"]);
+    u.app.session.undo().unwrap();
+    u.app.session.undo().unwrap();
+    assert_eq!(names(&u), NAMES, "undo puts the names back");
+}
+
+#[test]
+fn a_group_made_below_the_sidebars_view_is_scrolled_to_for_its_name() {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    for name in (0..40).map(|g| format!("g{g:02}/leaf")).chain(["zz/item".to_string()]) {
+        s.execute("variable.create", &json!({"collection": "Theme", "name": name, "type": "number", "value": 0})).unwrap();
+    }
+    let mut u = Ui::new(s);
+    // The window opens on a short screen, so the sidebar's groups run below its view.
+    u.screen = egui::vec2(1000.0, 500.0);
+    u.app.ui.variables = Some(Default::default());
+    for _ in 0..10 {
+        u.frame(vec![]);
+    }
+    let screen_h = u.screen.y;
+    // The table scrolls to the last row (the wheel over it); the sidebar stays at its top.
+    let over = row(&mut u, "leaf");
+    let mut p = row(&mut u, "item");
+    for _ in 0..30 {
+        if p.y < screen_h - 40.0 {
+            break;
+        }
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Unknown,
+            phase: egui::TouchPhase::Move,
+            delta: egui::vec2(0.0, -400.0),
+            modifiers: Modifiers::NONE,
+        };
+        u.frame(vec![Event::PointerMoved(over), wheel]);
+        p = row(&mut u, "item");
+    }
+    click(&mut u, p, PointerButton::Secondary, Modifiers::NONE);
+    let menu = flat(&u.frame_output(vec![]).shapes);
+    click(&mut u, text_center(&menu, "Group variable"), PointerButton::Primary, Modifiers::NONE);
+    assert!(names(&u).contains(&"zz/Group/item".to_string()));
+    // The sidebar scrolls there with an animation: a second of frames.
+    for _ in 0..60 {
+        u.frame(vec![]);
+    }
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(
+        crate::live_tests::texts(&shapes).iter().any(|(t, p, s)| t == "Group" && p.y >= 0.0 && p.y + s.y <= screen_h),
+        "the new group's name field is in view"
+    );
+    type_enter(&mut u, "small");
+    assert!(names(&u).contains(&"zz/small/item".to_string()), "typing names the new group");
+}
