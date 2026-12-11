@@ -510,7 +510,8 @@ whatever FigCraft's settings say, as above.
   Fill section lists them. A presented prototype names each image fill that shows (not hidden, not
   fully transparent, not a mask that only masks, not cut away by a clipping frame or the edge of
   the player; on a text, the fills its characters show) by its alt text for screen readers, one node
-  per fill; an image without any is decoration and isn't read. The Design panel
+  per fill; an image without any is decoration and isn't read. A board, which isn't presented, is
+  read the same way on its canvas, for the images in view. The Design panel
   shows it as the Alt text field under an image fill's row.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode

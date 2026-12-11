@@ -97,6 +97,22 @@ fn an_image_a_device_bigger_than_the_window_leaves_outside_it_isnt_read() {
     assert!(!labels.iter().any(|l| l == "Below the window"), "what the window cuts off isn't read: {labels:?}");
 }
 
+#[test]
+fn a_board_image_is_named_by_its_alt_text_on_the_canvas() {
+    use crate::layers_drag_tests::Ui;
+    let mut s = Session::new();
+    ex(&mut s, "file.newBoard", json!({"name": "Ideas"}));
+    let page = s.ds().unwrap().page;
+    let n = image_layer(&mut s, Some(page), 0.0);
+    set_alt(&mut s, n, 0, "A whiteboard sketch");
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let tree = nodes(u.frame_output(vec![]));
+    let labels: Vec<_> = tree.iter().filter(|n| n.role() == Role::Image).filter_map(|n| n.label()).collect();
+    assert!(labels.contains(&"A whiteboard sketch"), "a board can't be presented, so its canvas reads the image: {labels:?}");
+}
+
 fn set_alt(s: &mut Session, n: NodeId, index: usize, alt: &str) {
     ex(s, "image.altText", json!({"ids": [n], "index": index, "alt": alt}));
 }
