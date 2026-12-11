@@ -465,8 +465,13 @@ impl Session {
         n.transform = pw.inverse() * Affine::translate((r.x0.round(), r.y0.round()));
         n.width = r.width().round().max(1.0);
         n.height = r.height().round().max(line);
-        n.child_layout.sizing_h = Sizing::Fixed;
-        n.child_layout.sizing_v = Sizing::Fixed;
+        // A side a slot set to fill (when it took the new layer) keeps filling it.
+        let l = &mut n.child_layout;
+        for s in [&mut l.sizing_h, &mut l.sizing_v] {
+            if *s != Sizing::Fill {
+                *s = Sizing::Fixed;
+            }
+        }
         if let NodeKind::Text(t) = &mut n.kind {
             t.auto_resize = TextAutoResize::None;
         }

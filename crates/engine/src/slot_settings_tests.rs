@@ -210,11 +210,22 @@ fn pen_and_text_layers_drawn_in_a_slot_become_its_content_and_fill_it() {
     s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
     crate::textedit::insert(&mut s, "Hi").unwrap();
     crate::textedit::end(&mut s).unwrap();
+    // A text box dragged out there keeps filling across, its drawn height fixed.
+    let (x, y) = in_slot(&s, islot);
+    s.set_tool(ToolId::Text);
+    s.pointer(&PointerEvent::at(PointerKind::Down, x - 60.0, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, x - 30.0, y + 20.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, x, y + 30.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y + 30.0, 1.0)).unwrap();
+    crate::textedit::insert(&mut s, "Box").unwrap();
+    crate::textedit::end(&mut s).unwrap();
     let put: Vec<NodeId> = kids(&s, islot).into_iter().filter(|k| !held.contains(k)).collect();
-    assert_eq!(put.len(), 2, "the path and the text went into the slot");
+    assert_eq!(put.len(), 3, "the path and both texts went into the slot");
     for id in &put {
         assert_eq!(node(&s, *id).child_layout.sizing_h, Sizing::Fill, "{:?}", node(&s, *id).kind);
     }
+    let dragged = node(&s, put[2]);
+    assert!(matches!(dragged.kind, NodeKind::Text(_)) && dragged.child_layout.sizing_v == Sizing::Fixed);
     // They are the instance's own: a change of the main's slot leaves them there.
     ex(&mut s, "edit.duplicate", json!({"ids": [ph]}));
     assert!(put.iter().all(|p| kids(&s, islot).contains(p)), "{:?}", kids(&s, islot));
