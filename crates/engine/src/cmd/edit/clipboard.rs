@@ -206,7 +206,7 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
             .filter_map(|i| d.node(i))
             .any(|n| matches!(&n.kind, NodeKind::Instance { component, .. } if !d.contains(*component)));
         if unlinked {
-            warnings.push("instances of components not in this file stay unlinked (paste their main components first)".into());
+            warnings.push("instances of components not in this file stay unlinked (pasting their main components links them, now or later)".into());
         }
     }
     if !warnings.is_empty() {

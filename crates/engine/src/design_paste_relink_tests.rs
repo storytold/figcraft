@@ -458,14 +458,88 @@ fn the_first_main_with_a_library_key_takes_the_paste() {
     assert_eq!(components(&s).len(), 2, "no third component came along");
 }
 
+/// Whether the layers of instance `copy` mirror layers of `main`.
+fn layers_follow(s: &Session, copy: NodeId, main: NodeId) -> bool {
+    let doc = s.doc().unwrap();
+    let kids = &doc.node(copy).unwrap().children;
+    !kids.is_empty() && kids.iter().all(|c| doc.node(*c).unwrap().source.is_some_and(|src| doc.contains(src) && doc.is_ancestor(main, src)))
+}
+
 #[test]
-fn pasting_the_main_after_its_instance_does_not_relink_it() {
+fn pasting_the_main_after_its_instance_relinks_it() {
     let mut s = Session::new();
     let copy = ids(&paste(&mut s, html(payload_instance(20, None, true), "F1")))[0];
     let gone = instance_main(&s, copy);
-    paste(&mut s, html(payload_main(20, None), "F1"));
-    assert_eq!(instance_main(&s, copy), gone, "the earlier instance keeps pointing at its missing main");
+    let main = ids(&paste(&mut s, html(payload_main(20, None), "F1")))[0];
+    assert_eq!(instance_main(&s, copy), main, "the earlier instance shows the main pasted after it");
+    assert!(layers_follow(&s, copy, main), "its layers mirror the main's");
+    let face = s.doc().unwrap().node(copy).unwrap().children[0];
+    let source = s.doc().unwrap().node(face).unwrap().source.unwrap();
+    s.execute("node.set", &json!({"ids": [source], "props": {"visible": false}})).unwrap();
+    assert!(!s.doc().unwrap().node(face).unwrap().visible, "an edit to the main reaches the instance");
+    s.execute("select.set", &json!({"ids": [copy]})).unwrap();
+    s.execute("component.goToMain", &json!({"id": copy})).expect("goToMain succeeds");
+    // One undo takes the edit back, the next the paste of the main and the link with it.
+    assert!(s.undo().unwrap());
+    assert!(s.undo().unwrap());
+    assert!(!s.doc().unwrap().contains(main));
+    assert_eq!(instance_main(&s, copy), gone, "the instance waits for its main again");
+    s.execute("component.restoreMain", &json!({"id": copy})).expect("the main can be restored again");
+}
+
+/// The names of the layers of `id`, in order.
+fn child_names(s: &Session, id: NodeId) -> Vec<String> {
+    let doc = s.doc().unwrap();
+    doc.node(id).unwrap().children.iter().map(|c| doc.node(*c).unwrap().name.clone()).collect()
+}
+
+#[test]
+fn a_main_pasted_later_with_other_layers_relinks_its_instance() {
+    let mut s = Session::new();
+    // The instance came with a main of two layers; the main pasted later has them swapped and a third.
+    let copy = versioned(&mut s, "F2", &[("Icon", "FRAME"), ("Label", "FRAME")]);
+    let gone = instance_main(&s, copy);
+    let before = child_names(&s, copy);
+    let mut later = page_nodes();
+    later.push(node(20, Some((1, "!")), "SYMBOL", "Button", vec![("size", xy(40.0, 20.0)), ("key", Kv::Str("btn".into()))]));
+    for (i, name) in ["Label", "Icon", "Badge"].iter().enumerate() {
+        later.push(node(21 + i as u64, Some((20, ["!", "\"", "#"][i])), "FRAME", name, vec![("size", xy(10.0, 10.0))]));
+    }
+    let main = ids(&paste(&mut s, html(later, "F1")))[0];
+    assert_eq!(instance_main(&s, copy), main, "the instance shows the main pasted after it");
+    assert_eq!(child_names(&s, copy), child_names(&s, main), "its layers are the main's, in the main's order");
+    assert!(layers_follow(&s, copy, main), "each mirrors its namesake");
+    assert!(s.undo().unwrap());
+    assert!(!s.doc().unwrap().contains(main));
+    assert_eq!(instance_main(&s, copy), gone, "undo brings back the unlinked instance");
+    assert_eq!(child_names(&s, copy), before, "with its own layers");
+}
+
+#[test]
+fn a_main_pasted_later_from_another_file_relinks_only_by_library_key() {
+    let mut s = Session::new();
+    let keyed = ids(&paste(&mut s, html(payload_instance(77, Some("btn"), true), "F2")))[0];
+    let plain = ids(&paste(&mut s, html(payload_instance(20, None, true), "F2")))[0];
+    let gone = instance_main(&s, plain);
+    let main = ids(&paste(&mut s, html(payload_main(20, Some("btn")), "F1")))[0];
+    assert_eq!(instance_main(&s, keyed), main, "the library key links across files");
+    assert!(layers_follow(&s, keyed, main), "its layers pair by name path");
+    assert_eq!(instance_main(&s, plain), gone, "the same guid from another file is another component");
+}
+
+#[test]
+fn an_instance_whose_main_never_arrives_stays_unlinked_after_other_pastes() {
+    let mut s = Session::new();
+    let r = paste(&mut s, html(payload_instance(20, None, true), "F1"));
+    let copy = ids(&r)[0];
+    let gone = instance_main(&s, copy);
+    assert!(r["warnings"].to_string().contains("stay unlinked"), "{r}");
+    // Another main of the same file, and this main without a file key, link nothing.
+    paste(&mut s, html(payload_main(40, None), "F1"));
+    paste_data(&mut s, data(payload_main(20, None)), None);
+    assert_eq!(instance_main(&s, copy), gone, "the instance keeps pointing at its missing main");
     assert!(!s.doc().unwrap().contains(gone));
+    s.execute("component.restoreMain", &json!({"id": copy})).expect("the main can be restored");
 }
 
 #[test]

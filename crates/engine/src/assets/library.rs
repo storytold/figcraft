@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
-    Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
-    LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable, VariableId,
-    Variables, node_images, paint_images, used_images,
+    Collection, CollectionId, Document, FIGMA_MAIN_KEY, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection,
+    LibraryLink, LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable,
+    VariableId, Variables, node_images, paint_images, used_images,
 };
 use serde_json::Value;
 
@@ -1589,7 +1589,80 @@ pub fn adopt_pasted(doc: &mut Document, src: &Document, src_path: Option<&str>, 
             crate::components::sync_instance(doc, *mine);
         }
     }
+    // An instance whose main stays behind keeps that main's library key, so a paste of the main
+    // that comes later can find it from another file too.
+    for (theirs, mine) in map {
+        let Some(NodeKind::Instance { component, .. }) = src.node(*theirs).map(|n| &n.kind) else { continue };
+        if map.contains_key(component) || remote.contains_key(component) {
+            continue;
+        }
+        let Some(key) = src.node(*component).and_then(|m| m.plugin_data.get("fig.key")) else { continue };
+        if let Ok(n) = doc.get_mut(*mine) {
+            n.plugin_data.insert(FIGMA_MAIN_KEY.into(), key.clone());
+        }
+    }
+    link_waiting(doc, &map.values().copied().collect());
     Ok(())
+}
+
+/// Link the instances of `doc` waiting for a main pasted from a design app (their main is missing)
+/// to the mains among `pasted` (the layers this paste brought) that carry that main's identity:
+/// the main's guid (`fig.main` on the instance) from the same known file (`fig.file`, present on
+/// both), or the main's library key ([`FIGMA_MAIN_KEY`] on the instance, `fig.key` on the main)
+/// from anywhere; the first such main wins. Their layers pair with the main's by name path and keep
+/// their look (#2022). The pasted layers themselves were linked by [`adopt_pasted`].
+fn link_waiting(doc: &mut Document, pasted: &BTreeSet<NodeId>) {
+    let mut by_guid: BTreeMap<(&str, &str), NodeId> = BTreeMap::new();
+    let mut by_key: BTreeMap<&str, NodeId> = BTreeMap::new();
+    for n in pasted.iter().filter_map(|i| doc.node(*i)) {
+        if !matches!(n.kind, NodeKind::Component { .. }) || doc.is_remote(n.id) {
+            continue;
+        }
+        if let Some(g) = n.plugin_data.get("fig.guid")
+            && let Some(f) = n.plugin_data.get("fig.file")
+        {
+            by_guid.entry((f.as_str(), g.as_str())).or_insert(n.id);
+        }
+        if let Some(k) = n.plugin_data.get("fig.key") {
+            by_key.entry(k.as_str()).or_insert(n.id);
+        }
+    }
+    if by_guid.is_empty() && by_key.is_empty() {
+        return;
+    }
+    let found: Vec<(NodeId, NodeId)> = doc
+        .nodes()
+        .filter(|n| !pasted.contains(&n.id) && !doc.is_remote(n.id))
+        .filter_map(|n| {
+            let NodeKind::Instance { component, .. } = &n.kind else { return None };
+            if doc.contains(*component) {
+                return None;
+            }
+            let data = &n.plugin_data;
+            let by_file = data.get("fig.file").zip(data.get("fig.main")).and_then(|(f, m)| by_guid.get(&(f.as_str(), m.as_str())));
+            let main = by_file.or_else(|| data.get(FIGMA_MAIN_KEY).and_then(|k| by_key.get(k.as_str())))?;
+            Some((n.id, *main))
+        })
+        .filter(|(i, _)| !inside_instance(doc, *i))
+        .collect();
+    let mut linked = Vec::new();
+    for (inst, main) in found {
+        if let Ok(n) = doc.get_mut(inst)
+            && let NodeKind::Instance { component, .. } = &mut n.kind
+        {
+            *component = main;
+            linked.push(inst);
+        }
+    }
+    // Each keeps its look against its new main, innermost first (as when a file is opened). Only
+    // `source` and overrides change here: the edit's normalising rebuilds the instances from their
+    // mains afterwards, as for a swap, so layers the main has in another order or that one side
+    // lacks are taken over from the main there.
+    linked.sort_by_key(|i| std::cmp::Reverse(doc.ancestors(*i).len()));
+    let mut paths = crate::components::MainPaths::new();
+    for i in linked {
+        crate::components::rebase_instance_with(doc, i, &mut paths);
+    }
 }
 
 /// `doc`'s copies of the components among `roots` (assets of `src`) that `src` publishes as a
