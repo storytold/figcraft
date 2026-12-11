@@ -681,11 +681,10 @@ fn parent_kids(engine: EngineCall, cache: &mut HashMap<u64, Option<KidsIndex>>, 
 /// (previous) or follow (next) it; a neighbour that left or was deleted imposes
 /// nothing, so deleting a preceding sibling — which shifts `id`'s index but not its
 /// order against the survivors — never blocks it.
-fn order_holds(kids: &[u64], index: &HashMap<u64, usize>, id: u64, expected: Siblings) -> bool {
+fn order_holds(index: &HashMap<u64, usize>, id: u64, expected: Siblings) -> bool {
     let Some(&pos) = index.get(&id) else {
         return false;
     };
-    let _ = kids;
     if let Some(prev) = expected.1
         && let Some(&prev_pos) = index.get(&prev)
         && prev_pos > pos
@@ -699,6 +698,67 @@ fn order_holds(kids: &[u64], index: &HashMap<u64, usize>, id: u64, expected: Sib
         return false;
     }
     true
+}
+
+/// Whether `id`'s surviving-neighbour order still holds, from its parent's children
+/// list (one `node.get` per distinct parent, cached): `node.get` always carries the
+/// ordered children array at its fixed depth 1. When that read fails — a parent with
+/// very many children can push the reply (every sibling's name) over the host's
+/// per-string limit — the same relative order is read off one depth-first
+/// `node.find` under the parent instead (descendant order preserves sibling order,
+/// and carries ids only, no names to blow the limit). `None` when neither read
+/// answers: undecidable, counted unknown by the caller.
+fn sibling_order(
+    engine: EngineCall,
+    kids_cache: &mut HashMap<u64, Option<KidsIndex>>,
+    dfs_cache: &mut HashMap<u64, Option<HashMap<u64, usize>>>,
+    parent: u64,
+    id: u64,
+    expected: Siblings,
+) -> Option<bool> {
+    if let Some((_, index)) = parent_kids(engine, kids_cache, parent) {
+        return Some(order_holds(index, id, expected));
+    }
+    let positions = dfs_cache.entry(parent).or_insert_with(|| match engine("node.find", &json!({"root": parent, "limit": MAX_LAYERS})) {
+        Ok(found) => {
+            let ids: Vec<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+            Some(ids.iter().enumerate().map(|(i, kid)| (*kid, i)).collect())
+        }
+        Err(_) => None,
+    });
+    positions.as_ref().map(|index| order_holds(index, id, expected))
+}
+
+/// Resolves `target`'s parent by descending from `page`: at each branch, a targeted
+/// `node.find{root: branch_child, name: target_name}` says which child subtree holds
+/// the target (the engine's name filter is a case-insensitive substring, and its
+/// traversal counts the whole subtree while answering only matches), until the
+/// branch whose own children list contains the target — that branch is the parent,
+/// returned with its name and children. Descent only, for roots the bounded sweep
+/// could not reach; `None` when no branch answers.
+fn resolve_parent_descent(engine: EngineCall, page: u64, target: u64, target_name: &str) -> Option<(u64, String, Vec<u64>)> {
+    let mut branch = page;
+    for _ in 0..64 {
+        let node = engine("node.get", &json!({"id": branch, "fields": ["name", "children"]})).ok()?;
+        if node["id"].as_u64() != Some(branch) {
+            return None;
+        }
+        let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+        if kids.contains(&target) {
+            return Some((branch, node["name"].as_str().unwrap_or_default().to_string(), kids));
+        }
+        let mut next = None;
+        for kid in &kids {
+            if let Ok(found) = engine("node.find", &json!({"root": kid, "name": target_name, "limit": MAX_LAYERS}))
+                && found["ids"].as_array().is_some_and(|a| a.iter().filter_map(Value::as_u64).any(|id| id == target))
+            {
+                next = Some(*kid);
+                break;
+            }
+        }
+        branch = next?;
+    }
+    None
 }
 
 /// `id`'s membership of `root` under `sets`: present in a complete or partial set is
@@ -1065,6 +1125,44 @@ fn scan(selection: &[u64], children: bool, force_page: bool, capture: bool) -> R
                         }
                     }
                 }
+                // A selected root on the page itself has the page as its parent: the
+                // sweep lists descendants only, so it never appears as anyone's child
+                // there — read the page's own children directly for the leftovers.
+                if !unresolved.is_empty()
+                    && let Some(page) = page
+                    && let Ok(node) = call("node.get", &json!({"id": page, "fields": ["name", "children"]}))
+                {
+                    swept_names.insert(page, node["name"].as_str().unwrap_or_default().to_string());
+                    let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+                    let mut resolved_any = false;
+                    for kid in &kids {
+                        if unresolved.remove(kid) {
+                            parents.insert(*kid, page);
+                            resolved_any = true;
+                        }
+                    }
+                    if resolved_any {
+                        children_lists.push((page, kids));
+                    }
+                }
+                // Still unresolved (past the sweep's fetch limit): descend from the
+                // page by targeted name queries instead of fetching the whole page.
+                if !unresolved.is_empty()
+                    && let Some(page) = page
+                {
+                    let names: HashMap<u64, String> = layers.iter().map(|(id, name)| (*id, name.clone())).collect();
+                    for root in unresolved.clone() {
+                        let Some(name) = names.get(&root) else {
+                            continue;
+                        };
+                        if let Some((pid, pname, kids)) = resolve_parent_descent(engine_call, page, root, name) {
+                            parents.insert(root, pid);
+                            swept_names.insert(pid, pname);
+                            children_lists.push((pid, kids));
+                            unresolved.remove(&root);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1182,73 +1280,96 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
             Read::Failed => unreadable += 1,
         }
     }
-    // Membership is verified for every layer that is not its own root, matching
+    // Name/type/geometry first: only layers that pass that gate are rename
+    // candidates, and only candidates pay for membership work below — a layer whose
+    // name already changed is counted there and never queried against its page,
+    // parent or root. Sibling order is judged in that same candidate pass.
+    let current0: Vec<Current> = present
+        .iter()
+        .map(|entry| {
+            let (name, ty, geo) = &reads[&entry.0];
+            (entry.0, name.clone(), ty.clone(), *geo, true)
+        })
+        .collect();
+    let (candidates, partition_missing, mut changed) = partition_current(&present, &current0);
+    // Membership is verified for every candidate that is not its own root, matching
     // fingerprint or not: a layer moved out of its checked root (world position kept)
-    // must not rename on its name alone. Parent membership comes from the parent's
-    // own children list (one `node.get` per distinct parent, shared with the sibling
-    // order check); page membership is one full descendant fetch per page when the
-    // page fits the fetch limit, falling back to a targeted name query past it, and
-    // then to transitivity through a verified parent. `Unknown` layers are skipped
-    // and counted separately — never renamed on a guess, never called changed.
+    // must not rename on its name alone. Page membership is one full descendant fetch
+    // per page when the page fits the fetch limit, falling back to a targeted name
+    // query past it, and then to transitivity through a verified parent; parent
+    // membership is a targeted name query under the recorded parent. Fetched sets are
+    // dropped once their page group is done. `Unknown` layers are skipped and counted
+    // separately — never renamed on a guess, never called changed.
     let retained: HashSet<u64> = memberships.keys().copied().collect();
     let parents_of: HashMap<u64, Option<u64>> = scope.views.iter().map(|v| (v.0, v.6)).collect();
     let mut targeted: TargetedCache = HashMap::new();
     let mut page_sets: HashMap<u64, Membership> = HashMap::new();
     let mut kids_cache: HashMap<u64, Option<KidsIndex>> = HashMap::new();
-    let mut effective: Vec<View> = Vec::new();
-    let mut order_ok: HashMap<u64, bool> = HashMap::new();
+    let mut dfs_cache: HashMap<u64, Option<HashMap<u64, usize>>> = HashMap::new();
+    let mut layers: Vec<View> = Vec::new();
     let (mut stale_entries, mut unknown_entries) = (0, 0);
-    for entry in &present {
-        let (id, expected, root, _, _, page, parent, _, _) = entry;
-        let mut verdict = MemberState::Member;
-        let mut parent_verdict = MemberState::Member;
-        if let Some(parent) = parent {
-            parent_verdict = match parent_kids(cache.engine, &mut kids_cache, *parent) {
-                Some((kids, index)) => {
-                    if let Some(expected_sib) = entry.7 {
-                        order_ok.insert(*id, order_holds(kids, index, *id, expected_sib));
-                    }
-                    if index.contains_key(id) { MemberState::Member } else { MemberState::NotMember }
-                }
-                None => MemberState::Unknown,
-            };
-            verdict = parent_verdict;
-        }
-        if verdict == MemberState::Member
-            && let Some(page) = page
-        {
-            ensure_membership(cache.engine, &mut page_sets, *page);
-            verdict = membership_state(&page_sets, *page, *id);
-            if verdict == MemberState::Unknown {
-                verdict = targeted_state(cache.engine, &mut targeted, *page, expected, *id);
-            }
-            if verdict == MemberState::Unknown
-                && parent_verdict == MemberState::Member
-                && let (Some(parent), Some(parent_name)) = (*parent, entry.8.as_deref())
-                && targeted_state(cache.engine, &mut targeted, *page, parent_name, parent) == MemberState::Member
-            {
-                verdict = MemberState::Member;
-            }
-        }
-        if verdict == MemberState::Member && scope.children && id != root {
-            verdict = match promoted_root(entry, &parents_of, &retained) {
-                Some(ancestor) => membership_state(memberships, ancestor, *id),
-                None => MemberState::Unknown,
-            };
-        }
-        match verdict {
-            MemberState::Member => effective.push(entry.clone()),
-            MemberState::NotMember => stale_entries += 1,
-            MemberState::Unknown => unknown_entries += 1,
+    let mut page_groups: Vec<(Option<u64>, Vec<View>)> = Vec::new();
+    for entry in &candidates {
+        match page_groups.iter_mut().find(|(page, _)| *page == entry.5) {
+            Some((_, group)) => group.push(entry.clone()),
+            None => page_groups.push((entry.5, vec![entry.clone()])),
         }
     }
-    let current: Vec<Current> = effective
-        .iter()
-        .filter_map(|entry| {
-            reads.get(&entry.0).map(|(name, ty, geo)| (entry.0, name.clone(), ty.clone(), *geo, order_ok.get(&entry.0).copied().unwrap_or(true)))
-        })
-        .collect();
-    let (layers, partition_missing, changed) = partition_current(&effective, &current);
+    for (page, group) in &page_groups {
+        let mut group_parents: HashSet<u64> = HashSet::new();
+        for entry in group {
+            let (id, expected, root, _, _, _, parent, _, _) = entry;
+            let mut verdict = MemberState::Member;
+            let mut parent_verdict = MemberState::Member;
+            if let Some(parent) = parent {
+                group_parents.insert(*parent);
+                parent_verdict = targeted_state(cache.engine, &mut targeted, *parent, expected, *id);
+                verdict = parent_verdict;
+            }
+            if verdict == MemberState::Member
+                && let Some(page) = page
+            {
+                ensure_membership(cache.engine, &mut page_sets, *page);
+                verdict = membership_state(&page_sets, *page, *id);
+                if verdict == MemberState::Unknown {
+                    verdict = targeted_state(cache.engine, &mut targeted, *page, expected, *id);
+                }
+                if verdict == MemberState::Unknown
+                    && parent_verdict == MemberState::Member
+                    && let (Some(parent), Some(parent_name)) = (*parent, entry.8.as_deref())
+                    && targeted_state(cache.engine, &mut targeted, *page, parent_name, parent) == MemberState::Member
+                {
+                    verdict = MemberState::Member;
+                }
+            }
+            if verdict == MemberState::Member && scope.children && id != root {
+                verdict = match promoted_root(entry, &parents_of, &retained) {
+                    Some(ancestor) => membership_state(memberships, ancestor, *id),
+                    None => MemberState::Unknown,
+                };
+            }
+            if verdict == MemberState::Member
+                && let Some(expected_sib) = entry.7
+                && let Some(parent) = parent
+            {
+                match sibling_order(cache.engine, &mut kids_cache, &mut dfs_cache, *parent, *id, expected_sib) {
+                    Some(true) => {}
+                    Some(false) => verdict = MemberState::NotMember,
+                    None => verdict = MemberState::Unknown,
+                }
+            }
+            match verdict {
+                MemberState::Member => layers.push(entry.clone()),
+                MemberState::NotMember => stale_entries += 1,
+                MemberState::Unknown => unknown_entries += 1,
+            }
+        }
+        if let Some(page) = page {
+            page_sets.remove(page);
+        }
+        targeted.retain(|(ancestor, _), _| Some(*ancestor) != *page && !group_parents.contains(ancestor));
+    }
+    changed += stale_entries;
     let checked = layers.len();
     let views = layers.clone();
     let findings = layers
@@ -1269,7 +1390,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
             fingerprint: scope.fingerprint.clone(),
         },
         missing + partition_missing,
-        changed + stale_entries,
+        changed,
         unreadable,
         unknown_entries,
     )
@@ -1357,15 +1478,34 @@ fn report(scan: &Scan, missing: usize, changed: usize, unreadable: usize, unknow
     let omitted = scan.findings.len() - shown;
     if omitted > 0 {
         budget.emit(&format!(
-            "theme-names: …and {omitted} more finding(s) not shown here or in the returned JSON ({shown} shown) — narrow the scope and run Check again to see the rest"
+            "theme-names: …and {omitted} more finding(s) not shown here or in the returned JSON ({shown} shown) — {}",
+            omitted_advice(scan, shown)
         ));
+    }
+}
+
+/// Whether everything omitted is the scan's only finding: its own details exceed the
+/// byte budget, so narrowing the scope cannot display it either.
+fn single_oversized(scan: &Scan, shown: usize) -> bool {
+    shown == 0 && scan.findings.len() == 1
+}
+
+/// What an omitted finding's message should tell the user to do: narrow the scope —
+/// unless the only omission is the scan's single oversized finding, which stays
+/// omitted however narrow the scope gets.
+fn omitted_advice(scan: &Scan, shown: usize) -> &'static str {
+    if single_oversized(scan, shown) {
+        "its own details exceed the size limit, so it stays omitted even alone"
+    } else {
+        "narrow the scope and run Check again to see the rest"
     }
 }
 
 /// One line on a scan: how much was checked, how much is wrong, how much can be fixed.
 fn summary(scan: &Scan) -> String {
     let fixable = scan.findings.iter().filter(|f| f.suggested.is_some()).count();
-    let omitted = scan.findings.len() - reported_count(scan);
+    let shown = reported_count(scan);
+    let omitted = scan.findings.len() - shown;
     format!(
         "Checked {} layer(s) on the {}: {} problem(s), {} with a suggestion{}{}",
         scan.checked,
@@ -1373,7 +1513,13 @@ fn summary(scan: &Scan) -> String {
         scan.findings.len(),
         fixable,
         if scan.truncated { " (incomplete scan: truncated at 10,000 layers)".to_string() } else { String::new() },
-        if omitted > 0 { format!("; {omitted} more finding(s) not listed — narrow the scope to see them") } else { String::new() }
+        if single_oversized(scan, shown) {
+            "; 1 finding omitted — its own details exceed the size limit, so it stays omitted even alone".to_string()
+        } else if omitted > 0 {
+            format!("; {omitted} more finding(s) not listed — narrow the scope to see them")
+        } else {
+            String::new()
+        }
     )
 }
 
@@ -1904,6 +2050,33 @@ mod tests {
         assert!(!scope_belongs(&scope, None));
         let unbound = Scope { document: None, document_name: None, ..scope.clone() };
         assert!(!scope_belongs(&unbound, Some(7)), "a scope with no document bound belongs nowhere");
+    }
+
+    #[test]
+    fn omitted_advice_distinguishes_a_single_oversized_finding() {
+        let scan_with = |names: Vec<String>| Scan {
+            checked: names.len(),
+            findings: names.into_iter().map(|name| Finding { id: 1, name, problem: "p".into(), suggested: None }).collect(),
+            truncated: false,
+            whole_page: true,
+            views: Vec::new(),
+            document: None,
+            document_name: None,
+            children: true,
+            page: None,
+            fingerprint: fingerprint(Vec::new()),
+        };
+        // One finding, too large for the byte budget on its own: narrowing cannot help.
+        let single = scan_with(vec!["x".repeat(300_000)]);
+        assert!(super::single_oversized(&single, 0));
+        assert!(super::omitted_advice(&single, 0).contains("stays omitted even alone"));
+        // Many omitted: the usual advice stands.
+        let many = scan_with((0..5).map(|_| "x".repeat(100_000)).collect());
+        assert!(!super::single_oversized(&many, reported_count(&many)));
+        assert!(super::omitted_advice(&many, reported_count(&many)).contains("narrow the scope"));
+        // One finding but shown: nothing omitted, no oversized claim.
+        let small = scan_with(vec!["x".into()]);
+        assert!(!super::single_oversized(&small, reported_count(&small)));
     }
 
     #[test]
@@ -2730,6 +2903,81 @@ mod tests {
         let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
         assert_eq!(scan.views.iter().map(|v| v.0).collect::<Vec<_>>(), [90001], "verified transitively through its parent");
         assert_eq!((missing, changed, unreadable, unknown), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_shallow_frame_and_child_both_survive_fix() {
+        // Frame 10 and its `steps` child (11) selected with children off, nothing
+        // edited since: the child's recorded parent is the frame, whose root set was
+        // never fetched shallow — the parent check must fetch targetedly, not read
+        // the shallow (absent) set as "not a member".
+        let _guard = scope_lock();
+        fake_seed(3);
+        let scope = Scope {
+            views: vec![
+                (
+                    10,
+                    "frame_main".into(),
+                    10,
+                    Some("FRAME".into()),
+                    Some((0.0, 0.0, 100.0, 100.0)),
+                    Some(77),
+                    Some(77),
+                    Some((0, None, None, 1)),
+                    None,
+                ),
+                (
+                    11,
+                    "steps".into(),
+                    11,
+                    Some("RECTANGLE".into()),
+                    Some((5.0, 5.0, 10.0, 10.0)),
+                    Some(77),
+                    Some(10),
+                    Some((0, None, Some(12), 2)),
+                    Some("frame_main".into()),
+                ),
+            ],
+            whole_page: false,
+            truncated: false,
+            document: Some(7),
+            document_name: Some("watch.figcraft".into()),
+            children: false,
+            fingerprint: fingerprint(vec![
+                root_print(10, Some("frame_main".into()), None, Vec::new()),
+                root_print(11, Some("steps".into()), None, Vec::new()),
+            ]),
+        };
+        remember_scope(&Scan {
+            checked: scope.views.len(),
+            findings: Vec::new(),
+            truncated: false,
+            whole_page: false,
+            views: scope.views.clone(),
+            document: scope.document,
+            document_name: scope.document_name.clone(),
+            children: false,
+            page: Some(77),
+            fingerprint: scope.fingerprint.clone(),
+        });
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(1), "steps renames");
+        assert_eq!(result["missing"].as_u64(), Some(0));
+        assert_eq!(result["changed"].as_u64(), Some(0));
+        assert_eq!(result["membershipUnknown"].as_u64(), Some(0), "the shallow parent check fetched targetedly instead of reading an empty set");
+        assert_eq!(recorded_renames(), [11]);
+    }
+
+    #[test]
+    fn descent_resolves_a_parent_past_the_sweep_cutoff() {
+        // Seed 11 puts `steps` (20000) past a 10,000-id sweep under frame 10; the
+        // targeted descent from the page still walks straight to its parent.
+        let _guard = scope_lock();
+        fake_seed(11);
+        let resolved = super::resolve_parent_descent(fake_engine, 77, 20000, "steps");
+        assert_eq!(resolved.map(|(pid, pname, _)| (pid, pname)), Some((10, "frame_main".to_string())));
     }
 
     #[test]
