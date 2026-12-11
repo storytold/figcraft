@@ -225,6 +225,19 @@ pub(crate) fn covered_top(app: &FigApp, canvas: Rect) -> f32 {
     if main && groups_for(app, board).iter().any(|g| g.stand) { stand_rect(pill).min.y } else { pill.min.y }
 }
 
+/// What the toolbar shown last covers, over the canvas and the sidebars it reaches across: its pill
+/// up to [`covered_top`]. `None` while it's hidden. Read before the toolbar draws, it is the last
+/// frame's.
+pub(crate) fn covered(app: &FigApp) -> Option<Rect> {
+    app.ui.toolbar_rect.map(|bar| bar.with_min_y(covered_top(app, app.canvas.rect).min(bar.min.y)))
+}
+
+/// How far up from `bottom` a sidebar list spanning `x` must scroll on past its end so its last
+/// row comes clear of the toolbar reaching across it (8 pt above it); 0 where it doesn't reach.
+pub(crate) fn clearance(app: &FigApp, x: egui::Rangef, bottom: f32) -> f32 {
+    covered(app).filter(|c| c.x_range().intersects(x)).map_or(0.0, |c| (bottom - c.min.y + 8.0).max(0.0))
+}
+
 /// The main toolbar pill's width for the active file: the Actions palette matches it so the two
 /// read as one bar.
 pub(crate) fn bar_width(app: &FigApp) -> f32 {
@@ -279,7 +292,7 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
     let above = if stands { stand_rect(rect) } else { rect };
     crate::canvas::ink_bar::show(app, ui, above);
     return_button(app, ui, above, t);
-    help_button(app, ui, canvas, rect, t);
+    help_button(app, ui, canvas, above, t);
 }
 
 /// "Return to instance" above the toolbar pill at `pill`, after Go to main component while the main
@@ -498,12 +511,14 @@ fn pick_mode(app: &mut FigApp, i: usize) {
     }
 }
 
-/// The floating help button at the bottom right of the canvas.
-fn help_button(app: &mut FigApp, ui: &mut Ui, canvas: Rect, pill: Rect, t: &Tokens) {
+/// The floating help button at the bottom right of the canvas, clear of what the toolbar covers
+/// at `covered` (the pill, and Draw mode's standing tools above it).
+fn help_button(app: &mut FigApp, ui: &mut Ui, canvas: Rect, covered: Rect, t: &Tokens) {
     let mut hr = Rect::from_center_size(pos2(canvas.max.x - 32.0, canvas.max.y - 32.0), vec2(32.0, 32.0));
-    // Above the pill when they'd overlap (a narrow window).
-    if hr.intersects(pill) {
-        hr = hr.translate(vec2(0.0, -(pill.height() + 12.0)));
+    // Above them when they'd overlap (a narrow window), as far above as it is above the canvas's
+    // bottom edge otherwise.
+    if hr.intersects(covered) {
+        hr = hr.translate(vec2(0.0, covered.min.y - 16.0 - hr.max.y));
     }
     let hresp = ui.interact(hr, ui.scope_id().with("help"), Sense::click()).tip(tr("Help and resources"));
     ui.painter().circle_filled(hr.center() + vec2(0.0, 1.0), 17.0, Color32::from_black_alpha(20));
