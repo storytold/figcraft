@@ -147,8 +147,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// The whole document as a `.fig` file (experimental: only round trips through our own importer
 /// are verified), with the warnings about what was left out.
 pub(super) fn export_fig(s: &mut Session, p: &Value) -> Result<Value> {
-    let doc = s.doc()?;
-    let (bytes, warnings) = fig_bytes(doc)?;
+    let (bytes, warnings) = fig_bytes(s.doc()?)?;
     match string(p, "path") {
         Some(path) => {
             write(&path, &bytes)?;
@@ -196,9 +195,15 @@ pub fn penpot_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
     figcraft_format::penpot::export(doc).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// `doc` as a `.fig` file (with a thumbnail) and the warnings about what was left out.
+/// `doc` exported as a `.fig` file (with a thumbnail) and the warnings about what was left out or
+/// changed. Characters a text's font lacks name the font that draws them here.
 pub fn fig_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
-    figcraft_format::fig::export(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))
+    let (changed, notes) = super::fig_fonts::name_fallback_fonts(doc);
+    // The thumbnail is of the document as it is; only the written layers name the fallbacks.
+    let (bytes, mut warnings) =
+        figcraft_format::fig::export(changed.as_ref().unwrap_or(doc), thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))?;
+    warnings.extend(notes);
+    Ok((bytes, warnings))
 }
 
 /// The scale that gives `ids` (their export area together) `setting`'s export size.

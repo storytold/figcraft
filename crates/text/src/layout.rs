@@ -401,6 +401,8 @@ struct ShapedText {
     word_breaks: Vec<bool>,
     /// Whether a style's own family isn't installed and a stand-in draws it.
     stand_in: bool,
+    /// For each style, whether its own font is installed (`faces` then holds it, not a stand-in).
+    installed: Vec<bool>,
 }
 
 /// Zero-sized; only its address is used: a per-process seed for style fingerprints, so
@@ -528,9 +530,11 @@ fn shape_text(text: &TextData) -> ShapedText {
     let mut faces: Vec<Option<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut style_fallbacks: Vec<Vec<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut stand_in = false;
+    let mut installed = Vec::with_capacity(styles.len());
     for s in &styles {
         let own = dbw.find(&s.font_family, &s.font_style);
         stand_in |= own.is_none();
+        installed.push(own.is_some());
         faces.push(own.or_else(|| dbw.stand_in(&s.font_family, &s.font_style)));
         style_fallbacks.push(dbw.fallbacks_for(&s.font_style));
     }
@@ -643,7 +647,47 @@ fn shape_text(text: &TextData) -> ShapedText {
     }
 
     let word_breaks = crate::breaks::word_breaks(&chars);
-    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in }
+    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in, installed }
+}
+
+/// Characters a text's own font can't draw, and the fallback font that does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FallbackSpan {
+    pub start: usize,
+    pub end: usize,
+    pub family: String,
+    pub style: String,
+}
+
+/// The characters of `text` that [`layout`] draws with a font of another family than theirs, as
+/// char ranges in text order, neighbours drawn by the same font merged. Colour emoji are not
+/// listed, nor is text whose own family is missing altogether (a stand-in draws all of it).
+pub fn fallback_spans(text: &TextData) -> Vec<FallbackSpan> {
+    let shaped = shape_text(text);
+    let mut drawn: Vec<Option<(&Arc<Face>, &str)>> = vec![None; shaped.chars.len()];
+    for item in &shaped.items {
+        let Some(Some(own)) = shaped.faces.get(item.style) else { continue };
+        let missing = !shaped.installed.get(item.style).copied().unwrap_or(false);
+        if missing || is_line_break(item.ch) || item.face.family == own.family || item.face.has_color() {
+            continue;
+        }
+        let end = item.char_end.max(item.char_start.saturating_add(1)).min(drawn.len());
+        if let Some(chars) = drawn.get_mut(item.char_start..end) {
+            // The text's own style name where the font draws it (a variable font does, in the
+            // weight asked), else the name of the face that stood in.
+            let asked = shaped.styles.get(item.style).map(|s| s.font_style.as_str()).filter(|s| item.face.draws_style(s));
+            chars.fill(Some((&item.face, asked.unwrap_or(&item.face.style))));
+        }
+    }
+    let mut spans: Vec<FallbackSpan> = Vec::new();
+    for (i, face) in drawn.iter().enumerate() {
+        let Some((face, style)) = *face else { continue };
+        match spans.last_mut() {
+            Some(last) if last.end == i && last.family == face.family && last.style == style => last.end = i + 1,
+            _ => spans.push(FallbackSpan { start: i, end: i + 1, family: face.family.clone(), style: style.to_string() }),
+        }
+    }
+    spans
 }
 
 /// The face a grapheme cluster `cl` is shaped with. A letter and its marks come from one face that
@@ -1505,7 +1549,7 @@ fn condense_glyphs(glyphs: &mut [Glyph], x0: f64, k: f64) {
 /// Lay out `text` for a box of `box_width` (used when the text wraps or aligns; for auto width
 /// pass `None`). `box_height` is used for truncation only.
 pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) -> TextLayout {
-    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in } = shape_text(text);
+    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in, installed: _ } = shape_text(text);
     let rtl_para_at = |i: usize| bidi.as_ref().and_then(|b| b.rtl_para.get(i)).copied().unwrap_or(false);
 
     // List markers sit in a gutter (one more per nesting level) and wrapped lines hang at the

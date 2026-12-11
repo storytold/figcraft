@@ -24,7 +24,7 @@ pub use fontdb::{
     opt_out_of_system_fonts, rescan_system_fonts, restore_stand_in, scan_system_fonts, scan_system_fonts_on_demand, set_stand_in, stand_in_family,
     stand_in_key, system_fonts_scanned, take_wanted_local_fonts, user_stand_in, user_stand_ins, variable_families,
 };
-pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
+pub use layout::{Decoration, FallbackSpan, Glyph, Line, TextLayout, fallback_spans, layout};
 pub use onpath::OnPath;
 
 use figcraft_doc::{Node, NodeKind, TextAlignV, TextAutoResize};
