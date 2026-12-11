@@ -3125,8 +3125,9 @@ through the outlines of its layers.
   its result, a frame's border over its layers, nothing a mask or a clipping frame's outline leaves
   out): a click inside a filled shape away from its border, or on a stroke the canvas doesn't show
   there (under an opaque fill, gradient or image, behind a mask, with no opacity), draws as usual.
-  Whether a stroke shows is the renderer's answer: the canvas around the pointer changes without
-  it. The desktop app reads pressure from pen input on Windows; in the
+  Whether a stroke shows is the renderer's answer: the canvas around the pointer (only the focused
+  layer in the focus view) changes when the stroke's colours change or it is taken away. A mask
+  that isn't shown never gives its stroke. The desktop app reads pressure from pen input on Windows; in the
   browser from stylus touch events that report a force; macOS and Linux tablets report none.
 
 ### Selection colors

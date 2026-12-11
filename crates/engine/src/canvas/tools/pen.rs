@@ -388,12 +388,12 @@ impl Session {
     /// leaves the colour as it is). False when no stroke shows there.
     pub(super) fn pencil_pick_up(&mut self, ev: &PointerEvent) -> Result<bool> {
         let page = self.page()?;
-        let root = self.ds().ok().and_then(crate::DocState::focused).unwrap_or(page);
+        let focused = self.ds().ok().and_then(crate::DocState::focused);
         let doc = self.doc()?;
         let (p, tol) = (ev.p(), ev.tol() * 2.0);
         let mut near = Vec::new();
-        strokes_near(doc, root, p, tol, 0, &mut near);
-        let Some(n) = shown_stroke(doc, page, &near, p, tol, ev.zoom).and_then(|id| doc.node(id)) else { return Ok(false) };
+        strokes_near(doc, focused.unwrap_or(page), p, tol, 0, &mut near);
+        let Some(n) = shown_stroke(doc, page, focused, &near, p, tol, ev.zoom).and_then(|id| doc.node(id)) else { return Ok(false) };
         let weight = n.stroke.weight.clamp(*crate::board::INK_WEIGHTS.start(), *crate::board::INK_WEIGHTS.end());
         let solid = n.strokes.iter().rev().filter(|p| p.visible).find_map(|p| p.solid_color().filter(|c| c.a > 0.0));
         let (color, brush) = (solid.or(self.tool.pencil_ink.color), n.stroke.brush.clone());
@@ -405,9 +405,10 @@ impl Session {
 
 /// The visible layers in `id` (it included) whose stroke is within `tol` of page point `p`, added
 /// to `out` topmost first in the order the renderer paints them: a layer's stroke over its
-/// children, or under them where the layer puts it there.
+/// children, or under them where the layer puts it there. A mask that isn't shown, and what it
+/// holds, only masks: none of its strokes is drawn.
 fn strokes_near(doc: &Document, id: NodeId, p: Point, tol: f64, depth: usize, out: &mut Vec<NodeId>) {
-    let Some(n) = doc.node(id).filter(|n| n.visible && depth < 512) else { return };
+    let Some(n) = doc.node(id).filter(|n| n.visible && (!n.is_mask || n.show_mask) && depth < 512) else { return };
     let near = stroke_covers(doc, n, doc.world_transform(id).inverse() * p, tol);
     let under = n.strokes_under_children();
     if near && !under {
@@ -433,10 +434,12 @@ fn stroke_covers(doc: &Document, n: &Node, lp: Point, tol: f64) -> bool {
 }
 
 /// The first of `near` (topmost first) whose stroke shows on the canvas within `tol` of page point
-/// `p` at `zoom`: the page rendered there changes when that stroke is taken away. The renderer
+/// `p` at `zoom` (only `solo` drawn, as in the focus view): the page rendered there changes when
+/// that stroke's colours change (alpha kept, so a stroke over one of its own colour still counts)
+/// or, for paints with no colour to change (images, patterns), when it is taken away. The renderer
 /// decides, so whatever hides a stroke on the canvas (an opaque fill, gradient or image over it, a
 /// mask of any type, a clip, no opacity, a group composited before its opacity) hides it here too.
-fn shown_stroke(doc: &Document, page: NodeId, near: &[NodeId], p: Point, tol: f64, zoom: f64) -> Option<NodeId> {
+fn shown_stroke(doc: &Document, page: NodeId, solo: Option<NodeId>, near: &[NodeId], p: Point, tol: f64, zoom: f64) -> Option<NodeId> {
     if near.is_empty() {
         return None;
     }
@@ -445,19 +448,41 @@ fn shown_stroke(doc: &Document, page: NodeId, near: &[NodeId], p: Point, tol: f6
     let side = (2.0 * tol * scale).ceil().clamp(1.0, 64.0);
     let half = side / scale / 2.0;
     let view = figcraft_render::View { origin: (p.x - half, p.y - half), scale, width: side as u32, height: side as u32 };
-    let opts = figcraft_render::Options { magnified_image_pixels: true, ..Default::default() };
+    let opts = figcraft_render::Options { magnified_image_pixels: true, solo, ..Default::default() };
     let shown = figcraft_render::render_view(doc, page, &view, &opts)?;
-    // One copy, each candidate's paints taken away for its render and put back after.
-    let mut without = doc.clone();
-    near.iter().copied().find(|&id| {
-        let Ok(n) = without.get_mut(id) else { return false };
-        let strokes = std::mem::take(&mut n.strokes);
-        let changed = figcraft_render::render_view(&without, page, &view, &opts).is_some_and(|pix| pix.data() != shown.data());
-        if let Ok(n) = without.get_mut(id) {
-            n.strokes = strokes;
+    // One copy, each candidate's paints changed for its renders and put back after.
+    let mut probe = doc.clone();
+    let mut changes = |id: NodeId, strokes: Vec<figcraft_color::Paint>| {
+        let Ok(n) = probe.get_mut(id) else { return false };
+        let before = std::mem::replace(&mut n.strokes, strokes);
+        let changed = figcraft_render::render_view(&probe, page, &view, &opts).is_some_and(|pix| pix.data() != shown.data());
+        if let Ok(n) = probe.get_mut(id) {
+            n.strokes = before;
         }
         changed
+    };
+    near.iter().copied().find(|&id| {
+        let strokes = doc.node(id).map(|n| n.strokes.clone()).unwrap_or_default();
+        changes(id, strokes.iter().map(shifted).collect()) || changes(id, Vec::new())
     })
+}
+
+/// `p` with every colour it paints moved half way round each channel (never onto itself), its
+/// alpha kept; images and patterns as they are.
+fn shifted(p: &figcraft_color::Paint) -> figcraft_color::Paint {
+    use figcraft_color::PaintKind;
+    let shift = |c: &mut figcraft_color::Color| {
+        for v in [&mut c.r, &mut c.g, &mut c.b] {
+            *v = (*v + 0.5) % 1.0;
+        }
+    };
+    let mut p = p.clone();
+    match &mut p.kind {
+        PaintKind::Solid { color } => shift(color),
+        PaintKind::Gradient(g) => g.stops.iter_mut().for_each(|s| shift(&mut s.color)),
+        PaintKind::Image(_) | PaintKind::Pattern(_) => {}
+    }
+    p
 }
 
 /// Whether a point with `winding` is inside a path filled by `rule`.
