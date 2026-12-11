@@ -143,6 +143,45 @@ fn a_frames_border_outside_its_box_is_hit() {
 }
 
 #[test]
+fn a_frames_border_corners_are_hit_as_drawn() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let hit = |d: &Document, x: f64, y: f64| crate::geometry::hit_leaf(d, p, figcraft_geom::Point::new(x, y), 1.0, None);
+    let n = d.get_mut(f).unwrap();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.align) = (10.0, StrokeAlign::Outside);
+    // A miter join fills the square corner; a round one cuts it.
+    assert_eq!(hit(&d, -9.0, -9.0), Some(f));
+    d.get_mut(f).unwrap().stroke.join = crate::StrokeJoin::Round;
+    assert_eq!(hit(&d, -9.0, -9.0), None);
+    // Round corners with one wide side: past its elliptical corner nothing is painted.
+    let n = d.get_mut(f).unwrap();
+    (n.stroke.join, n.stroke.sides) = (crate::StrokeJoin::Miter, Some([0.0, 20.0, 0.0, 0.0]));
+    n.corners.radii = [20.0; 4];
+    assert_eq!(hit(&d, 112.0, 50.0), Some(f));
+    assert_eq!(hit(&d, 112.0, 1.0), None);
+}
+
+#[test]
+fn a_vector_mask_frame_masks_with_its_box_not_its_border() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let m = d.create(p, NodeKind::Frame, "M", 0.0, 0.0, 50.0, 50.0).unwrap();
+    let s = d.create(p, NodeKind::Rectangle, "S", 0.0, 0.0, 100.0, 50.0).unwrap();
+    let n = d.get_mut(m).unwrap();
+    (n.is_mask, n.mask_type) = (true, crate::MaskType::Vector);
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.align) = (10.0, StrokeAlign::Outside);
+    let hit = |d: &Document, x: f64| crate::geometry::hit_leaf(d, p, figcraft_geom::Point::new(x, 25.0), 0.0, None);
+    assert_eq!(hit(&d, 25.0), Some(s));
+    assert_ne!(hit(&d, 55.0), Some(s));
+    // An alpha mask draws its border, and what is under it shows there.
+    d.get_mut(m).unwrap().mask_type = crate::MaskType::Alpha;
+    assert_eq!(hit(&d, 55.0), Some(s));
+}
+
+#[test]
 fn hit_test_respects_z_and_clip() {
     let mut d = Document::new("x");
     let p = page(&d);

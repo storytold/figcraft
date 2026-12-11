@@ -124,14 +124,22 @@ fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
         StrokeAlign::Center => 0.5,
         StrokeAlign::Outside => 1.0,
     };
-    n.has_visible_stroke()
-        && shape_path(n).is_some_and(|path| {
-            if n.stroke.sides.is_some() && n.kind.has_independent_corners() {
-                hits_side_strokes(n, &path, lp, tol)
-            } else {
-                near_path(&path, lp, n.stroke.max_weight() * out + tol)
-            }
-        })
+    let sides = n.stroke.sides.filter(|_| n.kind.has_independent_corners());
+    let widest = sides.map_or_else(|| n.stroke.max_weight(), |sides| sides.into_iter().fold(0.0, f64::max));
+    // No border reaches past the box grown by its widest side: most points stop here.
+    let reach = widest * out + tol;
+    if !n.has_visible_stroke() || !n.local_rect().inflate(reach, reach).contains(lp) {
+        return false;
+    }
+    // Round corner style with miter joins: square corners stay square, rounded ones grow.
+    if sides.is_none() && n.corners.style.is_round() && n.stroke.join == crate::StrokeJoin::Miter && n.stroke.miter_limit >= std::f64::consts::SQRT_2
+    {
+        return figcraft_geom::border_edges(n.width, n.height, n.corners.radii, [widest; 4], out).covers(lp, tol);
+    }
+    shape_path(n).is_some_and(|path| match sides {
+        Some(_) => hits_side_strokes(n, &path, lp, tol),
+        None => near_path(&path, lp, reach),
+    })
 }
 
 /// Whether the fill of `n`, drawn as `path`, covers `lp` (vectors follow the rule of
@@ -254,16 +262,23 @@ pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
 /// Whether mask `id` lets what it masks show at `pt`: where it covers, unless it is fully
 /// transparent (a vector mask masks with its outline, whatever its opacity).
 fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
-    (n.mask_type == crate::MaskType::Vector || n.opacity > 0.0) && covers(doc, id, n, pt, depth)
+    let outline = n.mask_type == crate::MaskType::Vector;
+    (outline || n.opacity > 0.0) && covers(doc, id, n, pt, depth, outline)
 }
 
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
-/// shown masks among them, and what lies over a mask only where that mask covers the point).
-fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
+/// shown masks among them, and what lies over a mask only where that mask covers the point). In an
+/// `outline` (vector) mask a frame is its shape alone: a border outside the box masks nothing.
+fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, outline: bool) -> bool {
     if depth >= 512 {
         return false;
     }
-    if hits_node_itself(doc, id, n, pt, 0.0, false, None) {
+    let itself = if outline && n.kind.is_frame_like() {
+        in_frame_shape(n, doc.world_transform(id).inverse() * pt, 0.0)
+    } else {
+        hits_node_itself(doc, id, n, pt, 0.0, false, None)
+    };
+    if itself {
         return true;
     }
     // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one masks
@@ -276,7 +291,7 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool
             if k.visible && k.show_mask && k.opacity > 0.0 && through {
                 return true;
             }
-        } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, pt, depth + 1) {
+        } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, pt, depth + 1, outline) {
             return true;
         }
     }
@@ -376,9 +391,12 @@ fn hit_rec(
     let clips = n.clip && n.kind.is_frame_like();
     // Clipping follows the frame's shape, not its image's pixels. Nothing inside shows past it,
     // only a border drawn outside the box.
-    if clips && !in_frame_shape(n, doc.world_transform(id).inverse() * pt, 0.0) {
-        let border = !outline && hits_outer_border(n, doc.world_transform(id).inverse() * pt, tol);
-        return (border && hits_self(doc, id, n, pt, tol, outline, opts, image)).then_some(id);
+    if clips {
+        let lp = doc.world_transform(id).inverse() * pt;
+        if !in_frame_shape(n, lp, 0.0) {
+            let border = !outline && hits_outer_border(n, lp, tol);
+            return (border && hits_self(doc, id, n, pt, tol, outline, opts, image)).then_some(id);
+        }
     }
     // A boolean group is hit where its result is (without one: where an operand is). The leaf is
     // the operand under the point, so a plain click still selects the group (see `select_target`)
@@ -437,11 +455,14 @@ pub fn layers_at_opts(
         }
         let clips = n.clip && n.kind.is_frame_like();
         // As in `hit_rec`: past the shape of a clipping frame there is only its border.
-        if clips && !in_frame_shape(n, doc.world_transform(id).inverse() * pt, 0.0) {
-            if hits_outer_border(n, doc.world_transform(id).inverse() * pt, tol) {
-                out.push((id, depth));
+        if clips {
+            let lp = doc.world_transform(id).inverse() * pt;
+            if !in_frame_shape(n, lp, 0.0) {
+                if hits_outer_border(n, lp, tol) {
+                    out.push((id, depth));
+                }
+                return;
             }
-            return;
         }
         let at = out.len();
         let whole = matches!(n.kind, NodeKind::BooleanOp { .. } | NodeKind::Section { contents_hidden: true });
