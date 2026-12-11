@@ -762,6 +762,19 @@ fn prototype_interactions_and_flows_round_trip() {
     }
     let (_, warnings) = export(&doc).unwrap();
     assert!(warnings.iter().any(|warning| warning.contains("Overlay anchor") && warning.contains("screen")), "{warnings:?}");
+    // Timing from variables: each field says whether its value went out as it is, approximated or not at all.
+    let its = &mut doc.node_mut(button).unwrap().interactions;
+    its[0].easing = Easing::Bouncy;
+    for field in ["duration", "delay", "easing"] {
+        its[0].bound.insert(field.into(), "VariableID:1".into());
+    }
+    its[2].bound.insert("duration".into(), "VariableID:1".into());
+    let (_, warnings) = export(&doc).unwrap();
+    let said = |field: &str, what: &str| warnings.iter().filter(|w| w.contains(&format!("interaction {field} on 'Go'")) && w.contains(what)).count();
+    assert_eq!(said("duration", "current value"), 1, "{warnings:?}");
+    assert_eq!(said("easing", "approximated"), 1, "{warnings:?}");
+    assert_eq!(said("delay", "left out"), 1, "{warnings:?}");
+    assert_eq!(said("duration", "left out"), 1, "a back action writes no animation: {warnings:?}");
 }
 
 #[test]
