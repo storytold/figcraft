@@ -463,7 +463,8 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
             let w = (ui.available_width() - widgets::PAD_RIGHT).max(0.0);
             let (r, resp) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
             let shown = widgets::elide(ui, &values, w);
-            if let Some((i, span)) = resp.hover_pos().and_then(|p| hovered_value(ui, vals, &shown, p.x - r.min.x)) {
+            let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), crate::theme::regular(11.0), egui::Color32::WHITE).size().x;
+            if let Some((i, span)) = resp.hover_pos().and_then(|p| hovered_value(vals, &shown, p.x - r.min.x, width)) {
                 let mark = egui::Rect::from_x_y_ranges(r.min.x + span.min - 2.0..=r.min.x + span.max + 2.0, r.y_range());
                 ui.painter().rect_filled(mark, egui::CornerRadius::same(3), t.hover);
                 app.ui.variant_preview = variants_with(doc, owner, k, &vals[i]);
@@ -535,22 +536,23 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     }
 }
 
-/// Which of `vals`, drawn as `shown` (their list, maybe elided), lies under `x` from the line's
-/// start, and its span there: none over a separator, past the end or past the elision.
-fn hovered_value(ui: &Ui, vals: &[String], shown: &str, x: f32) -> Option<(usize, egui::Rangef)> {
-    let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), crate::theme::regular(11.0), egui::Color32::WHITE).size().x;
-    let end = width(shown);
-    let mut start = 0.0;
-    for i in 0..vals.len() {
-        let upto = vals[..=i].join(", ");
-        let stop = width(&upto).min(end);
-        if (start..=stop).contains(&x) {
-            return Some((i, egui::Rangef::new(start, stop)));
-        }
-        if stop >= end {
+/// Which of `vals`, drawn as `shown` (their ", "-joined list, maybe elided), lies under `x` from
+/// the line's start, and the span of its visible text, `width` measuring text: none over a
+/// separator, the ellipsis or past the end, nor for a value cut off before any of its text shows.
+pub(crate) fn hovered_value(vals: &[String], shown: &str, x: f32, width: impl Fn(&str) -> f32) -> Option<(usize, egui::Rangef)> {
+    // The elided list is a prefix of the whole one (cut at a character, then trimmed) plus "…".
+    let visible = if shown == vals.join(", ") { shown } else { shown.strip_suffix('…').unwrap_or(shown) };
+    let mut from = 0;
+    for (i, v) in vals.iter().enumerate() {
+        if from >= visible.len() {
             break;
         }
-        start = width(&format!("{upto}, "));
+        let to = (from + v.len()).min(visible.len());
+        let span = egui::Rangef::new(width(&visible[..from]), width(&visible[..to]));
+        if span.contains(x) {
+            return Some((i, span));
+        }
+        from += v.len() + ", ".len();
     }
     None
 }

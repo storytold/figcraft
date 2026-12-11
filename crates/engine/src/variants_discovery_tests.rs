@@ -225,4 +225,10 @@ fn variants_with_a_value_are_the_ones_named_with_it() {
     assert!(with("Size", "Medium").is_empty(), "a value no variant has");
     assert!(with("Colour", "Small").is_empty(), "a property the set doesn't have");
     assert!(crate::components::variants_with(doc, ids[0], "Size", "Small").is_empty(), "not a set");
+    // A plain frame holding a component named like a variant isn't a set either.
+    let holder = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 600, "width": 300, "height": 100})));
+    let lone = component(&mut s, "Size=Small", 0.0);
+    ex(&mut s, "node.reparent", json!({"ids": [lone], "parent": holder}));
+    assert_eq!(kids(&s, holder), vec![lone]);
+    assert!(crate::components::variants_with(s.doc().unwrap(), holder, "Size", "Small").is_empty(), "a frame isn't a set");
 }
