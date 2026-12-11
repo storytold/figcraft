@@ -508,7 +508,8 @@ whatever FigCraft's settings say, as above.
   fill `index`; GIFs and videos included), trimmed, at most 1000 characters; `""` removes it. Without
   `alt` it reads the first one's, as `{alt}`. A text's fills are the ones its characters show, as the
   Fill section lists them. A presented prototype names each image fill that shows (not hidden, not
-  fully transparent, not cut away by a clipping frame) by its alt text for screen readers, one node
+  fully transparent, not a mask that only masks, not cut away by a clipping frame or the edge of
+  the player; on a text, the fills its characters show) by its alt text for screen readers, one node
   per fill; an image without any is decoration and isn't read. The Design panel
   shows it as the Alt text field under an image fill's row.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to

@@ -66,6 +66,37 @@ fn the_alt_text_field_works_by_keyboard() {
     assert_eq!(alt(&u.app.session, n), "A red bicycle", "Enter starts the edit and commits it");
 }
 
+/// An image fill described by `alt`.
+fn described(hash: &str, alt: &str) -> Paint {
+    let mut p = Paint::image(hash, ImageScaleMode::Fill);
+    if let PaintKind::Image(img) = &mut p.kind {
+        img.alt = alt.into();
+    }
+    p
+}
+
+#[test]
+fn an_image_a_device_bigger_than_the_window_leaves_outside_it_isnt_read() {
+    use crate::present_tests::Ui;
+    let mut s = Session::new();
+    ex(&mut s, "proto.settings", json!({"device": "iPhone 16"}));
+    let frame = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 393, "height": 852, "name": "A"})));
+    for (y, alt) in [(150.0, "In the window"), (800.0, "Below the window")] {
+        let n = id(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": y, "width": 60, "height": 40, "parent": frame})));
+        s.doc_mut().unwrap().get_mut(n).unwrap().fills = vec![described("x", alt)];
+    }
+    let mut u = Ui::new(s);
+    u.size = egui::vec2(800.0, 500.0);
+    u.run("proto.present", json!({"start": frame}));
+    u.run("proto.presentOptions", json!({"scale": "actual"}));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let labels: Vec<String> =
+        nodes(u.frame_output(vec![])).iter().filter(|n| n.role() == Role::Image).filter_map(|n| n.label().map(String::from)).collect();
+    assert!(labels.iter().any(|l| l == "In the window"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "Below the window"), "what the window cuts off isn't read: {labels:?}");
+}
+
 fn set_alt(s: &mut Session, n: NodeId, index: usize, alt: &str) {
     ex(s, "image.altText", json!({"ids": [n], "index": index, "alt": alt}));
 }
@@ -100,6 +131,28 @@ fn a_presented_image_is_named_by_its_alt_text_where_it_shows() {
     let figcraft_doc::NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(text).unwrap().kind else { panic!("a text") };
     t.style.fills = Some(vec![Paint::image("letters", ImageScaleMode::Fill)]);
     set_alt(&mut s, text, 0, "Sunset letters");
+    // A text whose characters differ: its first two show an image of their own, the rest a solid,
+    // so the image under them all (the layer's own fill) shows nowhere.
+    let mixed = id(&ex(&mut s, "text.create", json!({"text": "Hello", "x": 100, "y": 160, "parent": frame})));
+    let n = s.doc_mut().unwrap().get_mut(mixed).unwrap();
+    n.fills = vec![described("under", "Under the letters")];
+    let figcraft_doc::NodeKind::Text(t) = &mut n.kind else { panic!("a text") };
+    t.style.fills = Some(vec![Paint::solid(figcraft_color::Color::BLACK)]);
+    let run = figcraft_doc::text::StyleRun {
+        start: 0,
+        end: 2,
+        style: figcraft_doc::text::TextStyle { fills: Some(vec![described("run", "First letters")]), ..t.style.clone() },
+    };
+    t.runs.push(run);
+    // Masks: one that only masks isn't seen, one set to show is.
+    let mask = image_layer(&mut s, Some(frame), 300.0);
+    set_alt(&mut s, mask, 0, "Mask only");
+    let shown_mask = image_layer(&mut s, Some(frame), 340.0);
+    set_alt(&mut s, shown_mask, 0, "Shown mask");
+    for (m, show) in [(mask, false), (shown_mask, true)] {
+        let n = s.doc_mut().unwrap().get_mut(m).unwrap();
+        (n.is_mask, n.show_mask) = (true, show);
+    }
 
     let mut u = Ui::new(s);
     u.run("proto.present", json!({"start": frame}));
@@ -108,10 +161,10 @@ fn a_presented_image_is_named_by_its_alt_text_where_it_shows() {
     let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
     let images: Vec<_> = update.nodes.iter().filter(|(_, n)| n.role() == Role::Image).collect();
     let labels: Vec<_> = images.iter().filter_map(|(_, n)| n.label()).collect();
-    for read in ["A red bicycle", "A blue helmet", "Sunset letters"] {
+    for read in ["A red bicycle", "A blue helmet", "Sunset letters", "First letters", "Shown mask"] {
         assert!(labels.contains(&read), "{read:?} is read: {labels:?}");
     }
-    for unread in ["Hidden picture", "Transparent layer", "Transparent fill", "Clipped away"] {
+    for unread in ["Hidden picture", "Transparent layer", "Transparent fill", "Clipped away", "Under the letters", "Mask only"] {
         assert!(!labels.contains(&unread), "{unread:?} doesn't show, so isn't read: {labels:?}");
     }
     let (node_id, named) = images.iter().find(|(_, n)| n.label() == Some("A red bicycle")).expect("the bicycle");
