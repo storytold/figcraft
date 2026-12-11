@@ -559,6 +559,17 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     let key_box = app.ui.key_box;
     crate::a11y::canvas(&mut app.ui.nav, &resp, || key_box.map_or_else(|| describe(&app.session), describe_box));
+    // A board is never presented: its images are read by their alt text on the canvas itself.
+    if crate::a11y::active(&ctx)
+        && let Ok(ds) = app.session.ds()
+        && figcraft_engine::board::is_board(&ds.doc)
+    {
+        let at = |x, y| {
+            let (sx, sy) = ds.view.page_to_screen(x, y);
+            pos2(rect.min.x + sx as f32, rect.min.y + sy as f32)
+        };
+        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, |b| Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)));
+    }
     if let Ok(ds) = app.session.ds_mut() {
         let resized = (ds.view.vw - f64::from(rect.width())).abs() > 0.5 || (ds.view.vh - f64::from(rect.height())).abs() > 0.5;
         // The first sizing after opening re-fits.

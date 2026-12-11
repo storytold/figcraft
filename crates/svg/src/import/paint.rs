@@ -171,6 +171,7 @@ fn pattern(cx: &mut Ctx, pat: &usvg::Pattern, t: Target) -> Option<Paint> {
         filters: Default::default(),
         rendition: None,
         video: Default::default(),
+        alt: String::new(),
     };
     if kx.0 == kx.1 && ky.0 == ky.1 {
         // Shows once: fill, fit or a crop placing it exactly.

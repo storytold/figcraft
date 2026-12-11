@@ -143,6 +143,7 @@ fn crop_defaults_to_fill_and_roundtrips() {
         filters: ImageFilters::default(),
         rendition: None,
         video: Default::default(),
+        alt: String::new(),
     };
     // A 200×100 image in a 100×100 box: Fill scales to 100 tall, 200 wide, centred → x from -0.5 to 1.5.
     let c = img.effective_crop(200.0, 100.0, 100.0, 100.0);
@@ -320,6 +321,7 @@ fn a_quarter_turned_crop_folds_into_the_images_rotation() {
         filters: ImageFilters::default(),
         rendition: None,
         video: Default::default(),
+        alt: String::new(),
     };
     assert!(!ImagePaint::is_upright(turned));
     let covered = ImagePaint::image_bounds(turned);
@@ -349,6 +351,7 @@ fn a_turned_and_mirrored_crop_is_kept_and_stays_mirrored() {
         filters: ImageFilters::default(),
         rendition: None,
         video: Default::default(),
+        alt: String::new(),
     };
     assert_eq!(img.effective_crop(200.0, 100.0, 100.0, 100.0), transposed, "an invertible crop holds");
     let covered = ImagePaint::image_bounds(transposed);
