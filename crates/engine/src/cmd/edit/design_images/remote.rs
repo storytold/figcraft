@@ -54,7 +54,7 @@ fn get(agent: &ureq::Agent, url: &str, token: Option<&str>, limit: usize, timeou
     response
         .body_mut()
         .with_config()
-        .limit(limit as u64)
+        .limit(limit as u64 + 1)
         .reader()
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
@@ -93,7 +93,8 @@ fn resolve(
         Ok(index) => index,
         Err(e) => return (found, Some(e)),
     };
-    download(refs, budget, start, false, |key| index.meta.images.get(key).and_then(Option::as_deref), |u, n, t| request(u, None, n, t))
+    let mut remaining = budget.min(MAX_TOTAL);
+    download(refs, &mut remaining, start, false, |key| index.meta.images.get(key).and_then(Option::as_deref), |u, n, t| request(u, None, n, t))
 }
 
 fn client() -> ureq::Agent {
@@ -108,7 +109,7 @@ fn trusted_clipboard_url(url: &str) -> bool {
 
 /// Use the expiring URLs supplied with a real layer copy. Nothing on the clipboard may choose
 /// another host. Each reference must match its downloaded bytes, even on this allowed host.
-pub fn fetch_signed(urls: &BTreeMap<String, String>, refs: &[String], budget: usize) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
+pub fn fetch_signed(urls: &BTreeMap<String, String>, refs: &[String], budget: &mut usize) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
     let agent = client();
     let supplied: Vec<_> = refs.iter().filter(|r| urls.contains_key(*r)).cloned().collect();
     download(&supplied, budget, Instant::now(), true, |key| urls.get(key).map(String::as_str), |url, n, t| get(&agent, url, None, n, t))
@@ -116,18 +117,18 @@ pub fn fetch_signed(urls: &BTreeMap<String, String>, refs: &[String], budget: us
 
 fn download<'a>(
     refs: &[String],
-    budget: usize,
+    remaining: &mut usize,
     start: Instant,
     signed: bool,
     url_for: impl Fn(&str) -> Option<&'a str>,
     mut request: impl FnMut(&str, usize, Duration) -> Result<Vec<u8>, &'static str>,
 ) -> (BTreeMap<String, Vec<u8>>, Option<&'static str>) {
     let mut found = BTreeMap::new();
-    let mut remaining = budget.min(MAX_TOTAL);
+    *remaining = (*remaining).min(MAX_TOTAL);
     let mut problem = (refs.len() > MAX_COUNT).then_some("The paste reached its image count limit.");
     for key in refs.iter().take(MAX_COUNT) {
         let time = DEADLINE.saturating_sub(start.elapsed());
-        if remaining == 0 || time.is_zero() {
+        if *remaining == 0 || time.is_zero() {
             problem = Some("The paste reached its download limit.");
             break;
         }
@@ -135,7 +136,7 @@ fn download<'a>(
             problem.get_or_insert("Some image references were missing from the source file.");
             continue;
         };
-        let limit = remaining.min(MAX_BYTES);
+        let limit = (*remaining).min(MAX_BYTES);
         if signed && (!valid_reference(key) || !trusted_clipboard_url(url)) {
             problem.get_or_insert("The clipboard image link has an unsupported address.");
             continue;
@@ -143,7 +144,7 @@ fn download<'a>(
         let result = request(url, limit, time.min(Duration::from_secs(15)));
         // Invalid pixels still consumed their bytes. A failed transfer may have consumed its
         // entire allowance before the reader detected truncation or a too-large response.
-        remaining = remaining.saturating_sub(result.as_ref().map_or(limit, Vec::len));
+        *remaining = remaining.saturating_sub(result.as_ref().map_or(limit, Vec::len));
         match result {
             Ok(bytes) if !figcraft_format::fig::image_reference(&bytes).eq_ignore_ascii_case(key) => {
                 problem.get_or_insert("The downloaded image did not match its clipboard reference.");
@@ -189,9 +190,10 @@ mod tests {
             ("5".repeat(40), "https://s3-alpha-sig.figma.com/unused"),
         ]);
         let mut used = Vec::new();
+        let mut remaining = MAX_TOTAL;
         let (images, warning) = download(
             &[key.clone(), changed, bad_host],
-            MAX_TOTAL,
+            &mut remaining,
             Instant::now(),
             true,
             |k| links.get(k).copied(),
@@ -200,6 +202,7 @@ mod tests {
                 Ok(bytes.clone())
             },
         );
+        assert_eq!(remaining, MAX_TOTAL - bytes.len() * 2);
         assert_eq!(images, BTreeMap::from([(key, bytes)]));
         assert!(warning.is_some());
         assert_eq!(used, ["https://s3-alpha-sig.figma.com/a", "https://s3-alpha-sig.figma.com/b"]);

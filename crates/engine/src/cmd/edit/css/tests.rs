@@ -157,3 +157,27 @@ fn css_visibility_and_overridden_effects_use_the_final_declarations() {
     assert!(!looks_like_design_css("padding: leave room here;"));
     assert!(!looks_like_design_css(&format!("width: 1px;{}", " ".repeat(blocks::MAX_BYTES))));
 }
+
+#[test]
+fn pasted_css_preserves_names_text_and_winning_backgrounds() {
+    assert!(has_design_css_prefix("WIDTH:20px;"));
+    assert!(looks_like_design_css(".title { content: 'Hello'; }"));
+    let blocks = blocks::read("/* A */\nwidth:20px;\n/* B */\ncolor:#123; width:30px;").unwrap();
+    assert_eq!(blocks.iter().map(|b| b.name).collect::<Vec<_>>(), ["A", "B"]);
+    let mut s = Session::new();
+    let r = s.execute(CMD, &json!({"css":"font-size:14px; content:'Hello'; border-radius:50%; line-height:18px; line-height:-1px;"})).unwrap();
+    let text = s.doc().unwrap().nodes().find_map(|n| n.kind.text()).unwrap();
+    assert_eq!(text.characters, "Hello");
+    assert_eq!(text.style.line_height, figcraft_doc::LineHeight::Pixels(18.));
+    assert!(!r["warnings"].as_array().unwrap().is_empty());
+
+    let r = s.execute(CMD, &json!({"css":"width:20px; background:#123 url(tile.png) center / cover no-repeat; background-image:none;"})).unwrap();
+    assert!(r["warnings"].as_array().unwrap().is_empty());
+    let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
+    assert_eq!(n.fills, [Paint::solid(css_color("#123").unwrap())]);
+    let r = s.execute(CMD, &json!({"css":"width:20px; background:#123 url(tile.png) center / cover no-repeat;"})).unwrap();
+    assert_eq!(r["missingImages"].as_array().unwrap().len(), 1);
+    let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
+    assert_eq!(n.fills.len(), 2);
+    assert_eq!(n.fills[0], Paint::solid(css_color("#123").unwrap()));
+}

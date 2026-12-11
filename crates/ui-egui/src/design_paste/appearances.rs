@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 // Previous cache entries were selected by sampled similarity alone.
-const FOLDER: &str = "renditions-v2";
+const FOLDER: &str = "renditions-v3";
 pub(super) fn folder(dir: &Path) -> PathBuf {
     dir.join(CACHE).join(FOLDER)
 }

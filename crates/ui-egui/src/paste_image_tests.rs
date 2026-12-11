@@ -700,14 +700,16 @@ fn a_multi_megabyte_svg_paste_keeps_the_raster_and_its_pattern_fill() {
 
 #[test]
 fn a_cut_off_external_svg_can_be_completed_from_its_native_or_html_flavor() {
-    let prefix = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><rect id="cut"#;
+    let prefix = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12">
+<rect id="cut"#;
     let full = format!("{prefix}out\" width=\"16\" height=\"12\"/></svg>");
+    let html_full = full.replace('\n', "\r\n");
     for native in [false, true] {
         let mut w = Win::new();
         *w.clip.borrow_mut() = Clip {
             text: Some(prefix.into()),
             svg: native.then(|| full.clone()),
-            html: (!native).then(|| format!("<html><body><!--StartFragment-->{full}<!--EndFragment--></body></html>")),
+            html: (!native).then(|| format!("<html><body><!--StartFragment-->{html_full}<!--EndFragment--></body></html>")),
             image: Some((2, 2, vec![255; 16])),
             ..Clip::default()
         };
@@ -751,9 +753,8 @@ fn same_prefix_canvas_pastes_keep_their_own_full_document() {
     prefix.push_str(&" ".repeat(limit - prefix.len()));
     let full = format!("{prefix}height: 43px;");
     w.frame(vec![Event::Paste(prefix), Event::Paste(full)]);
-    let mut heights: Vec<_> = w.app.session.doc().unwrap().nodes().filter(|n| n.name == "CSS layer").map(|n| n.height as u32).collect();
-    heights.sort();
-    assert_eq!(heights, [43, 100]);
+    let heights: Vec<_> = w.app.session.doc().unwrap().nodes().filter(|n| n.name == "CSS layer").map(|n| n.height as u32).collect();
+    assert_eq!(heights, [100, 43]);
 }
 
 #[test]
@@ -789,4 +790,26 @@ fn a_damaged_svg_in_dev_mode_never_reads_the_repair_flavor() {
     w.frame(vec![Event::Paste(BROKEN_SVG.into())]);
     assert_eq!(w.clip.borrow().svg_reads, 0);
     assert!(w.app.ui.toast.as_ref().is_some_and(|(s, _)| s.contains("Developer Mode")));
+}
+
+#[test]
+fn native_cut_and_paste_preserves_a_tree_too_deep_for_svg() {
+    use figcraft_doc::{Node, NodeKind};
+    let mut w = Win::new();
+    let doc = w.app.session.doc_mut().unwrap();
+    let root = doc.alloc_id();
+    doc.insert(Node::new(root, NodeKind::Frame, "Deep cut", 4., 4.), doc.pages[0], None).unwrap();
+    let mut parent = root;
+    for _ in 0..=figcraft_render::MAX_EXPORT_DEPTH {
+        let id = doc.alloc_id();
+        doc.insert(Node::new(id, NodeKind::Frame, "Level", 4., 4.), parent, None).unwrap();
+        parent = id;
+    }
+    w.app.session.execute("select.set", &json!({"ids":[root.0]})).unwrap();
+    crate::menus::invoke(&mut w.app, "edit.cut");
+    assert!(!w.app.session.doc().unwrap().contains(root));
+    assert!(w.clip.borrow().text.as_deref().unwrap().starts_with("figcraft://clipboard/"));
+    w.cmd_v();
+    assert_eq!(w.named("Deep cut"), 1);
+    assert_eq!(w.named("Level"), figcraft_render::MAX_EXPORT_DEPTH + 1);
 }

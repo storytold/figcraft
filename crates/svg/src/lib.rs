@@ -1083,12 +1083,7 @@ impl W<'_> {
         }
         // A hidden clipboard layer still needs its pixels when the receiver shows it. Enable just
         // this layer for its isolated render, leaving the backdrop and sibling renders untouched.
-        let mut doc = std::borrow::Cow::Borrowed(self.doc);
-        if !n.visible
-            && let Some(layer) = doc.to_mut().node_mut(id)
-        {
-            layer.visible = true;
-        }
+        let doc = self.visible_for_render(id, n);
         let Some(view) = figcraft_render::raster_bounds(&doc, id).and_then(|b| raster_view(b, RASTER_SCALE)) else { return false };
         // A shader recolours the backdrop effects in the layer too, as on the canvas: they are
         // drawn into the layer from what lies beneath, not placed apart under it.
@@ -1124,6 +1119,16 @@ impl W<'_> {
 
     /// Node `id`'s noise grains as images over the layer (crisp pixels, the noise's blend mode),
     /// drawn by the renderer from the layer's content (empty without noise).
+    fn visible_for_render(&self, id: NodeId, n: &Node) -> std::borrow::Cow<'_, Document> {
+        let mut doc = std::borrow::Cow::Borrowed(self.doc);
+        if !n.visible
+            && let Some(layer) = doc.to_mut().node_mut(id)
+        {
+            layer.visible = true;
+        }
+        doc
+    }
+
     fn grain_images(&self, id: NodeId, n: &Node) -> String {
         let noises: Vec<&figcraft_doc::Noise> = n
             .effects
@@ -1142,8 +1147,9 @@ impl W<'_> {
         let sc = world.determinant().abs().sqrt();
         let cell = noises.iter().map(|nz| nz.grain().0.min(nz.grain().1) * 2.0).fold(f64::INFINITY, f64::min) * sc;
         let k = if cell.is_finite() && cell > 0.0 { (2.0 / cell).clamp(RASTER_SCALE, 4.0) } else { RASTER_SCALE };
-        let Some(view) = self.doc.world_render_bounds(id).and_then(|b| raster_view(b, k)) else { return String::new() };
-        let Some(layer) = figcraft_render::render_alone(self.doc, id, &view, Alone::Plain, self.mask.is_some()) else { return String::new() };
+        let doc = self.visible_for_render(id, n);
+        let Some(view) = doc.world_render_bounds(id).and_then(|b| raster_view(b, k)) else { return String::new() };
+        let Some(layer) = figcraft_render::render_alone(&doc, id, &view, Alone::Plain, self.mask.is_some()) else { return String::new() };
         let xf = view.transform() * world;
         let mut out = String::new();
         for nz in noises {

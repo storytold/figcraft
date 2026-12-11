@@ -424,6 +424,39 @@ fn additional_cached_variants_join_the_existing_set() {
 }
 
 #[test]
+fn pasting_a_missing_main_updates_a_component_and_its_existing_follower() {
+    let mut s = Session::new();
+    let mut outer = page_nodes();
+    outer.push(node(20, Some((1, "!")), "SYMBOL", "Outer", vec![]));
+    outer.push(instance_of(25, 40, 20, "!"));
+    let main = ids(&paste(&mut s, html(outer, "F1")))[0];
+    let copy = ids(&paste(&mut s, html(payload_instance(20, None, false), "F1")))[0];
+    assert_eq!(instance_main(&s, copy), main);
+    let inner = ids(&paste(&mut s, html(payload_main(40, None), "F1")))[0];
+    let doc = s.doc().unwrap();
+    for parent in [main, copy] {
+        let nested = doc.get(parent).unwrap().children[0];
+        assert_eq!(instance_main(&s, nested), inner);
+        assert_eq!(doc.get(nested).unwrap().children.len(), 1);
+    }
+}
+
+#[test]
+fn pasting_an_instance_recovers_its_nested_main_when_outer_already_exists() {
+    let mut s = Session::new();
+    let outer = ids(&paste(&mut s, html(payload_main(20, None), "F1")))[0];
+    let mut second = payload_instance(40, None, false);
+    second.extend(main_nodes(2, 20, None));
+    second.extend(main_nodes(20, 40, None));
+    let copy = ids(&paste(&mut s, html(second, "F1")))[0];
+    let inner = instance_main(&s, copy);
+    assert_ne!(outer, inner);
+    assert!(matches!(s.doc().unwrap().get(inner).unwrap().kind, NodeKind::Component { .. }));
+    assert_eq!(components(&s).len(), 2);
+    assert_eq!(s.doc().unwrap().get(outer).unwrap().children.len(), 1);
+}
+
+#[test]
 fn a_nested_instance_inside_a_pasted_main_links_too() {
     let mut s = Session::new();
     let outer = |parent: u64| {

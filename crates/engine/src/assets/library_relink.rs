@@ -141,11 +141,11 @@ pub fn relink(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, No
     let wanted: Vec<NodeId> = found.iter().map(|(_, c)| *c).collect::<BTreeSet<_>>().into_iter().collect();
     let map = import(doc, lib, &wanted, false)?;
     let pairs = found.into_iter().filter_map(|(frame, c)| Some((frame, *map.get(&c)?))).collect();
-    Ok(link_local(doc, pairs))
+    Ok(link_local(doc, pairs, true))
 }
 
 /// Resolve frames and previously unlinked instances against genuine definitions in this document.
-pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>) -> usize {
+pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>, sync_followers: bool) -> usize {
     let mut linked = BTreeSet::new();
     let mut graph = crate::components::RelinkGraph::default();
     for (frame, main) in pairs {
@@ -177,6 +177,14 @@ pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>) -> us
     // Each new instance shows its main as the library has it, and the instances of this file's
     // mains holding one follow it.
     let outer: Vec<NodeId> = linked.iter().copied().filter(|i| !doc.ancestors(*i).iter().any(|a| linked.contains(a))).collect();
+    for i in &outer {
+        sync_instance(doc, *i);
+    }
+    // Design paste runs inside a regular edit. Normalization propagates authored changes
+    // into existing followers after the instance structure guard.
+    if !sync_followers {
+        return linked.len();
+    }
     let holders: BTreeSet<NodeId> =
         outer.iter().flat_map(|i| doc.ancestors(*i)).filter(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. }))).collect();
     let mut followers: Vec<(usize, NodeId)> = doc
@@ -185,7 +193,7 @@ pub(super) fn link_local(doc: &mut Document, pairs: Vec<(NodeId, NodeId)>) -> us
         .map(|n| (doc.ancestors(n.id).len(), n.id))
         .collect();
     followers.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for i in outer.iter().copied().chain(followers.into_iter().map(|(_, i)| i)) {
+    for (_, i) in followers {
         sync_instance(doc, i);
     }
     linked.len()

@@ -56,12 +56,12 @@ pub(super) fn apply(text: &mut TextData, key: &str, value: &str) -> Option<()> {
         "line-height" => {
             style.line_height = if value == "normal" {
                 LineHeight::Auto
-            } else if let Some(n) = value.strip_suffix('%').and_then(number) {
+            } else if let Some(n) = value.strip_suffix('%').and_then(number).filter(|n| *n >= 0.0) {
                 LineHeight::Percent(n)
-            } else if let Some(n) = number(value) {
+            } else if let Some(n) = number(value).filter(|n| *n >= 0.0) {
                 LineHeight::Percent(n * 100.0)
             } else {
-                LineHeight::Pixels(px(value)?)
+                LineHeight::Pixels(px(value).filter(|n| *n >= 0.0)?)
             }
         }
         "letter-spacing" => {

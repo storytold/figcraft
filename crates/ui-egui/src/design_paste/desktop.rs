@@ -160,15 +160,16 @@ fn read_fills(dir: Option<&Path>, source: &figcraft_engine::cmd::edit::DesignCli
         }
         map.insert(key, Value::String(STANDARD.encode(bytes)));
     };
-    let (direct, direct_issue) = design_images::fetch_signed(&source.images, &absent, budget);
+    let (direct, direct_issue) = design_images::fetch_signed(&source.images, &absent, &mut budget);
     absent.retain(|k| !direct.contains_key(k));
     for (key, bytes) in direct {
-        budget -= bytes.len();
         accept(key, bytes);
     }
     let token = dir.and_then(|d| file_access::read_capped(d.join(TOKEN), 2048).ok()).and_then(|b| String::from_utf8(b).ok());
     let token = token.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    if !absent.is_empty() {
+    if !absent.is_empty() && budget == 0 {
+        problem = problem.or(Some("The paste reached its download limit."));
+    } else if !absent.is_empty() {
         if let Some(t) = token {
             let (images, note) = design_images::fetch(&source.file, &absent, t, budget);
             problem = problem.or(note);

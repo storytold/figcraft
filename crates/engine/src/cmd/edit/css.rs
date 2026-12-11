@@ -36,7 +36,7 @@ pub fn has_design_css_prefix(text: &str) -> bool {
     }
     s.split_once(':').is_some_and(|(key, _)| {
         matches!(
-            key.trim(),
+            key.trim().to_ascii_lowercase().as_str(),
             "position"
                 | "width"
                 | "height"
@@ -46,6 +46,7 @@ pub fn has_design_css_prefix(text: &str) -> bool {
                 | "background"
                 | "background-color"
                 | "background-image"
+                | "content"
                 | "font-family"
                 | "font-size"
                 | "opacity"
@@ -355,11 +356,23 @@ fn apply_compositing(node: &mut Node, key: &str, value: &str, properties: &BTree
 fn effective_declarations<'a>(block: &'a Block<'_>) -> impl Iterator<Item = &'a (String, &'a str)> {
     let mut last = BTreeMap::new();
     for (index, (key, _)) in block.props.iter().enumerate() {
-        if matches!(key.as_str(), "filter" | "backdrop-filter" | "text-shadow" | "box-shadow") {
+        if matches!(key.as_str(), "filter" | "backdrop-filter" | "text-shadow" | "box-shadow" | "background" | "background-image") {
             last.insert(key, index);
         }
     }
     block.props.iter().enumerate().filter_map(move |(index, prop)| last.get(&prop.0).is_none_or(|winning| *winning == index).then_some(prop))
+}
+
+fn apply_radius(node: &mut Node, v: &str, wrapped: bool) -> bool {
+    if let Some(r) = sides(v) {
+        node.corners.radii = r;
+        true
+    } else if v == "50%" && !wrapped && matches!(node.kind, NodeKind::Rectangle) && node.layout.is_none() {
+        node.kind = NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 };
+        true
+    } else {
+        false
+    }
 }
 
 fn apply_declarations(
@@ -376,6 +389,7 @@ fn apply_declarations(
     let length = |v: &str| px(v).or_else(|| number(v));
     let mut transform = Affine::IDENTITY;
     let mut text_shadows = Vec::new();
+    let last_image = block.props.iter().rfind(|(k, _)| k == "background" || k == "background-image").map(|(k, _)| k.as_str());
     let mut background_color = None;
     let mut images = Vec::new();
     node.visible = get("display") != Some("none") && get("visibility") != Some("hidden");
@@ -429,20 +443,17 @@ fn apply_declarations(
                 }
                 n.is_some()
             }
-            "border-radius" => {
-                if let Some(r) = sides(v) {
-                    node.corners.radii = r;
-                    true
-                } else if v == "50%" && !wrapped && node.layout.is_none() {
-                    node.kind = NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 };
-                    true
-                } else {
-                    false
-                }
-            }
+            "border-radius" => apply_radius(node, v, wrapped),
             "background-color" => {
                 background_color = css_color(v).map(Paint::solid);
                 background_color.is_some()
+            }
+            "background" | "background-image" if last_image != Some(k) => {
+                if k == "background" {
+                    background_color =
+                        blocks::parts(v, b',').last().and_then(|layer| blocks::parts(layer, b' ').find_map(css_color)).map(Paint::solid);
+                }
+                true
             }
             "background" | "background-image" => {
                 images = paint::fills(v, doc, size, notes);

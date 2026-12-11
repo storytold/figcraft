@@ -273,11 +273,11 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             let plain = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids));
             let name = doc.map_or("Selection", |d| clipboard_selection_name(d, &ids)).to_owned();
             let svg = doc.filter(|_| !partial && plain.is_none()).and_then(|d| copy_svg(d, &ids));
-            if id == "edit.cut" && !app.control_synthetic && !partial && !ids.is_empty() && plain.is_none() && svg.is_none() {
-                app.toast(tr("Could not copy the selection as SVG. The selection is still on the canvas."));
-                return;
-            }
+            let native_cut_only = id == "edit.cut" && !app.control_synthetic && !partial && !ids.is_empty() && plain.is_none() && svg.is_none();
             let ran = app.run(id, json!({}));
+            if native_cut_only && ran.is_some() {
+                app.toast(tr("Cut to FigCraft’s clipboard. This selection could not be exported as SVG."));
+            }
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
             let refused = partial && ran.is_none();
             let svg = if partial { ran.and_then(|_| figcraft_engine::cmd::edit::clipboard_svg(&app.session)) } else { svg };

@@ -8,11 +8,11 @@ use serde_json::Value;
 
 use super::{API, DEADLINE, INDEX_LIMIT, client, get};
 use crate::cmd::edit::{
-    design_images::{MAX_TOTAL, valid_file_key, valid_node_id, valid_reference},
+    design_images::{MAX_TOTAL, valid_file_key, valid_node_id},
     source_renditions::cache_name,
 };
 
-type Settings = BTreeMap<String, BTreeSet<String>>;
+use crate::cmd::edit::source_renditions::ExportedImagePaint;
 
 fn valid_storage(url: &str) -> bool {
     let Ok(uri) = url.parse::<ureq::http::Uri>() else { return false };
@@ -31,25 +31,23 @@ fn valid_storage(url: &str) -> bool {
     }
 }
 
-fn settings(root: &Value) -> Settings {
-    let mut found = Settings::new();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        for paint in ["fills", "strokes"].into_iter().flat_map(|name| n[name].as_array().into_iter().flatten()) {
-            let Some(reference) = paint["imageRef"].as_str().filter(|r| valid_reference(r)) else { continue };
-            if paint["type"] != "IMAGE" {
-                continue;
-            }
-            let Some(filters) = paint.get("filters").and_then(|v| serde_json::from_value::<ImageFilters>(v.clone()).ok()) else { continue };
-            // The REST response uses the normalized slider. Clipboard cache keys use binary contrast and source tint.
-            let filters = ImageFilters { contrast: 0.3 * filters.contrast, ..filters };
-            if let Some(key) = cache_name(reference, filters) {
-                found.entry(reference.to_owned()).or_default().insert(key);
-            }
+// Request the version-pinned leaf's own SVG. A selected frame can contain other
+// images, including images with no adjustment settings.
+fn collect_leaves<'a>(root: &'a Value, wanted: &BTreeSet<String>, leaves: &mut BTreeMap<&'a str, ExportedImagePaint>, seen: &mut BTreeSet<String>) {
+    let mut queue = vec![root];
+    while let Some(node) = queue.pop() {
+        if leaves.len() >= super::MAX_COUNT || node["visible"] == false {
+            continue;
         }
-        stack.extend(n["children"].as_array().into_iter().flatten());
+        if let Some(paint) = ExportedImagePaint::from_leaf(node)
+            && let Some(id) = node["id"].as_str().filter(|id| valid_node_id(id))
+            && wanted.contains(paint.key())
+            && seen.insert(paint.key().to_owned())
+        {
+            leaves.insert(id, paint);
+        }
+        queue.extend(node["children"].as_array().into_iter().flatten());
     }
-    found
 }
 
 /// Call the matcher once per downloaded SVG, alongside the version-verified settings it can
@@ -59,7 +57,7 @@ pub fn fetch_appearances(
     ids: &[String],
     token: &str,
     wanted: &[(String, ImageFilters)],
-    consume: impl FnMut(Vec<u8>, &BTreeSet<String>),
+    consume: impl FnMut(Vec<u8>, &ExportedImagePaint),
 ) {
     let agent = client();
     resolve(file, ids, token, wanted, |url, t, cap, timeout| get(&agent, url, t, cap, timeout), consume);
@@ -71,41 +69,29 @@ fn resolve(
     token: &str,
     wanted: &[(String, ImageFilters)],
     mut request: impl FnMut(&str, Option<&str>, usize, Duration) -> Result<Vec<u8>, &'static str>,
-    mut consume: impl FnMut(Vec<u8>, &BTreeSet<String>),
+    mut consume: impl FnMut(Vec<u8>, &ExportedImagePaint),
 ) {
     if token.is_empty() || !valid_file_key(file) || ids.is_empty() || ids.len() > 4 || !ids.iter().all(|id| valid_node_id(id)) || wanted.is_empty() {
         return;
     }
     let start = Instant::now();
-    let mut wanted_keys = Settings::new();
-    for (r, f) in wanted {
-        if let Some(k) = cache_name(r, *f) {
-            wanted_keys.entry(r.clone()).or_default().insert(k);
-        }
-    }
+    let wanted_keys = wanted.iter().filter_map(|(r, f)| cache_name(r, *f)).collect();
     let selection = ids.join(",");
     let Ok(metadata) = request(&format!("{API}/{file}/nodes?ids={selection}"), Some(token), INDEX_LIMIT, Duration::from_secs(12)) else { return };
     let Ok(meta) = serde_json::from_slice::<Value>(&metadata) else { return };
     let Some(version) = meta["version"].as_str().filter(|v| valid_file_key(v)) else { return };
     let mut verified = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     for id in ids {
-        let n = &meta["nodes"][id]["document"];
-        if n["id"] != id.as_str() {
-            continue;
-        }
-        let permitted: BTreeSet<_> = settings(n)
-            .into_iter()
-            .filter(|(r, current)| wanted_keys.get(r).is_some_and(|w| current.is_subset(w)))
-            .flat_map(|(_, keys)| keys)
-            .collect();
-        if !permitted.is_empty() {
-            verified.insert(id, permitted);
+        let node = &meta["nodes"][id]["document"];
+        if node["id"] == id.as_str() {
+            collect_leaves(node, &wanted_keys, &mut verified, &mut seen);
         }
     }
     if verified.is_empty() {
         return;
     }
-    let ids = verified.keys().map(|id| id.as_str()).collect::<Vec<_>>().join(",");
+    let ids = verified.keys().copied().collect::<Vec<_>>().join(",");
     let url = format!("https://api.figma.com/v1/images/{file}?ids={ids}&format=svg&version={version}");
     let Ok(manifest) = request(&url, Some(token), INDEX_LIMIT, Duration::from_secs(15)) else { return };
     let Ok(index) = serde_json::from_slice::<Value>(&manifest) else { return };
@@ -146,19 +132,30 @@ mod tests {
                 assert!(timeout <= DEADLINE && limit <= MAX_TOTAL);
                 requests.push((url.to_owned(), token == Some("configured-token")));
                 if url.starts_with("https://api.figma.com/v1/files/") {
-                    Ok(serde_json::to_vec(&json!({"version":"42","nodes":{"7:14":{"document":{"id":"7:14","children":[{"fills":[{"type":"IMAGE","imageRef":REF,"filters":{"contrast":current}}]}]}}}})).unwrap())
+                    Ok(serde_json::to_vec(&json!({"version":"42","nodes":{"7:14":{"document":{"id":"7:14","children":[{"id":"7:15","type":"RECTANGLE","fills":[{"type":"IMAGE","imageRef":REF,"filters":{"contrast":current}}]}]}}}})).unwrap())
                 } else if url.starts_with("https://api.figma.com/v1/images/") {
-                    Ok(serde_json::to_vec(&json!({"images":{"7:14":destination}})).unwrap())
+                    Ok(serde_json::to_vec(&json!({"images":{"7:15":destination}})).unwrap())
                 } else {
                     Ok(b"<svg/>".to_vec())
                 }
             },
             |data, keys| {
                 assert_eq!(data, b"<svg/>");
-                accepted.extend(keys.iter().cloned());
+                accepted.push(keys.key().to_owned());
             },
         );
         (requests, accepted)
+    }
+
+    #[test]
+    fn selected_frame_with_a_hidden_adjusted_leaf_never_requests_its_visible_siblings_svg() {
+        let wanted = ImageFilters { exposure: 0.25, ..Default::default() };
+        let node = json!({"type":"FRAME","id":"2:1","children":[
+            {"type":"FRAME","visible":false,"children":[{"id":"2:2","type":"RECTANGLE","fills":[{"type":"IMAGE","imageRef":REF,"filters":{"exposure":0.25}}]}]},
+            {"id":"2:3","type":"RECTANGLE","fills":[{"type":"IMAGE","imageRef":REF}]}]});
+        let mut leaves = BTreeMap::new();
+        collect_leaves(&node, &BTreeSet::from([cache_name(REF, wanted).unwrap()]), &mut leaves, &mut BTreeSet::new());
+        assert!(leaves.is_empty());
     }
 
     #[test]
@@ -169,7 +166,7 @@ mod tests {
             calls,
             [
                 ("https://api.figma.com/v1/files/source/nodes?ids=7:14".into(), true),
-                ("https://api.figma.com/v1/images/source?ids=7:14&format=svg&version=42".into(), true),
+                ("https://api.figma.com/v1/images/source?ids=7:15&format=svg&version=42".into(), true),
                 (STORAGE.into(), false),
             ]
         );

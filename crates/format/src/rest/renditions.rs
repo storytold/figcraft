@@ -13,6 +13,10 @@ pub struct SourceRenditions {
 }
 
 impl SourceRenditions {
+    pub fn filter_keys(&self) -> std::collections::BTreeSet<[u32; 7]> {
+        self.images.values().flat_map(|variants| variants.keys().copied()).collect()
+    }
+
     pub fn contains_source(&self, source_ref: &str) -> bool {
         self.images.contains_key(source_ref)
     }
@@ -30,6 +34,9 @@ impl SourceRenditions {
     }
 
     pub fn matching(&self, source_ref: &str, original: &str, size: (u32, u32), filters: ImageFilters) -> Option<(Box<ImageRendition>, ImageData)> {
+        if filters.model.is_native() {
+            return None;
+        }
         let (hash, data) = self.images.get(source_ref)?.get(&filters.rendition_settings().with_inverted_tint().key())?;
         ((data.width, data.height) == size)
             .then(|| (Box::new(ImageRendition { original: original.to_owned(), image: hash.clone(), filters }), data.clone()))

@@ -56,7 +56,7 @@ pub(super) fn complete(
     design_images::fetch_appearances(&source.file, &source.selected_nodes, token, &wanted, |svg, verified| {
         let Ok(matched) = source_renditions::match_rows(doc, &svg, Some(verified)) else { return };
         for row in matched.rows {
-            let Some(key) = row_key(&row).filter(|k| verified.contains(k) && missing.contains(k)) else { continue };
+            let Some(key) = row_key(&row).filter(|k| verified.key() == k && missing.contains(k)) else { continue };
             if let Some(prior) = discovered.get_mut(&key) {
                 if prior.as_ref().is_some_and(|r| r != &row) {
                     *prior = None;

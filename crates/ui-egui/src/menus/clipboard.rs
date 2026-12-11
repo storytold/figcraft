@@ -296,7 +296,10 @@ fn paste_svg_flavors(app: &mut FigApp, text: Option<&str>, html: Option<&str>, p
             Err(e) => error = Some(e),
         }
     }
-    if let Some(svg) = html.and_then(|h| svg_fragment(h, text)) {
+    let normalize = |s: &str| s.contains("\r\n").then(|| s.replace("\r\n", "\n"));
+    let normalized_html = html.and_then(normalize);
+    let normalized_text = text.and_then(normalize);
+    if let Some(svg) = normalized_html.as_deref().or(html).and_then(|h| svg_fragment(h, normalized_text.as_deref().or(text))) {
         try_svg(app, svg)?;
         return Ok(true);
     }

@@ -19,12 +19,8 @@ pub(super) fn fills(value: &str, doc: &mut Document, size: (f64, f64), notes: &m
             } else {
                 notes.push("unsupported linear gradient stops or direction".into());
             }
-        } else if layer.starts_with("url(") {
-            // Only the first CSS token is the URL. Common shorthand follows it with placement,
-            // size, repeat and/or a fallback colour.
-            let mut tokens = parts(layer, b' ');
-            let url = tokens.next().and_then(|t| function(t, "url")).map(quoted).unwrap_or("");
-            let rest: Vec<_> = tokens.flat_map(|token| parts(token, b'/')).collect();
+        } else if let Some(url) = parts(layer, b' ').find_map(|token| function(token, "url")).map(quoted) {
+            let rest: Vec<_> = parts(layer, b' ').filter(|token| function(token, "url").is_none()).flat_map(|token| parts(token, b'/')).collect();
             let mode = if rest.contains(&"contain") { ImageScaleMode::Fit } else { ImageScaleMode::Fill };
             let image = url
                 .split_once(',')

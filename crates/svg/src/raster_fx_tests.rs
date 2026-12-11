@@ -82,6 +82,17 @@ fn clipboard_svg_keeps_a_hidden_raster_layer_named_with_its_pixels() {
 }
 
 #[test]
+fn a_hidden_clipboard_layer_retains_its_visible_grain_pixels() {
+    let (mut doc, id) = layer(vec![EffectKind::Noise(Noise { density: 0.6, ..Noise::default() })]);
+    let opts = SvgOptions { bounds: Some(Rect::new(0., 0., 130., 100.)), clipboard_name: Some("Grain".into()), ..Default::default() };
+    let visible = export_svg(&doc, &[id], &opts).unwrap();
+    doc.get_mut(id).unwrap().visible = false;
+    let hidden = export_svg(&doc, &[id], &opts).unwrap();
+    assert!(visible.contains("data:image/png;base64,"));
+    assert_eq!(hidden.replace(" display=\"none\"", ""), visible);
+}
+
+#[test]
 fn a_shader_embeds_the_layer_whole_as_the_renderer_draws_it() {
     let red_to_blue = Shader { color: Color::from_hex("FF0000").unwrap(), secondary: Color::from_hex("0000FF").unwrap(), ..Shader::default() };
     let (mut d, n) = layer(vec![EffectKind::Shader(red_to_blue.clone())]);

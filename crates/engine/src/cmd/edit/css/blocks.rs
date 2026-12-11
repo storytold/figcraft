@@ -97,10 +97,8 @@ impl<'a> Reader<'a> {
         let key = key.to_ascii_lowercase();
         if let Some(name) = self.label.take() {
             // Design notes between properties are common. A layer heading starts another box
-            // when its first declaration describes geometry/layout or restarts a property.
-            if !self.current.props.is_empty()
-                && (matches!(key.as_str(), "position" | "width" | "height" | "display" | "box-sizing" | "left" | "top") || self.keys.contains(&key))
-            {
+            // when a recognized declaration follows it or it restarts a property.
+            if !self.current.props.is_empty() && (super::has_design_css_prefix(text) || self.keys.contains(&key)) {
                 self.finish();
             }
             if self.current.props.is_empty() {
@@ -197,8 +195,13 @@ pub(super) fn read(text: &str) -> Option<Vec<Block<'_>>> {
                 })
         }
         "color" | "background-color" | "background" | "background-image" => {
-            super::css_color(v).is_some() || v == "none" || v.starts_with("var(") || v.starts_with("url(") || v.contains("gradient(")
+            super::css_color(v).is_some()
+                || v == "none"
+                || v.starts_with("var(")
+                || parts(v, b' ').any(|t| t.starts_with("url("))
+                || v.contains("gradient(")
         }
+        "content" => super::quoted(v).len() < v.len(),
         "font-family" => v.starts_with(['\'', '"']) || r.declarations > 1,
         "font-weight" => matches!(v, "normal" | "bold") || v.parse::<u16>().is_ok_and(|n| (1..=1000).contains(&n)),
         "border" | "box-shadow" => parts(v, b' ').any(|token| super::px(token).is_some()),
@@ -206,7 +209,7 @@ pub(super) fn read(text: &str) -> Option<Vec<Block<'_>>> {
         "padding-left" | "padding-right" | "padding-top" | "padding-bottom" | "column-gap" | "row-gap" => super::px(v).is_some_and(|n| n >= 0.0),
         "visibility" => matches!(v, "visible" | "hidden"),
         "filter" | "backdrop-filter" => v == "none" || super::paint::function(v, "blur").and_then(super::px).is_some(),
-        "line-height" => v == "normal" || super::px(v).is_some() || super::number(v.trim_end_matches('%')).is_some(),
+        "line-height" => v == "normal" || super::px(v).or_else(|| super::number(v.trim_end_matches('%'))).is_some_and(|n| n >= 0.0),
         "opacity" => super::number(v.trim_end_matches('%')).is_some(),
         _ => false,
     };

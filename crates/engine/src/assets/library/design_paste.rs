@@ -51,6 +51,42 @@ fn remember_published_keys(doc: &mut Document, src: &Document) {
     }
 }
 
+fn recover_nested_mains(
+    src: &Document,
+    mut needed: BTreeSet<NodeId>,
+    assets: &BTreeSet<NodeId>,
+    pasted: &BTreeMap<NodeId, NodeId>,
+    matched: &BTreeMap<NodeId, NodeId>,
+    trees: &mut Vec<(NodeId, Option<NodeId>, Vec<NodeId>)>,
+) {
+    // An installed outer main can predate a nested main referenced by the visible paste.
+    // Recover only dependencies that the selected layers or copied definitions actually use.
+    let mut included: BTreeSet<_> = trees.iter().flat_map(|(_, _, ids)| ids.iter().copied()).collect();
+    for id in &included {
+        if let Some(n) = src.node(*id) {
+            component_refs(src, n, &mut needed);
+        }
+    }
+    while let Some(main) = needed.pop_first() {
+        if included.contains(&main) || matched.contains_key(&main) || pasted.contains_key(&main) || !assets.contains(&main) || !src.is_remote(main) {
+            continue;
+        }
+        let mut ids = Vec::new();
+        let mut pending = vec![main];
+        while let Some(id) = pending.pop() {
+            if matched.contains_key(&id) || pasted.contains_key(&id) || !included.insert(id) {
+                continue;
+            }
+            if let Some(node) = src.node(id) {
+                ids.push(id);
+                component_refs(src, node, &mut needed);
+                pending.extend(node.children.iter().rev());
+            }
+        }
+        trees.push((main, None, ids));
+    }
+}
+
 /// Source definitions exist only in this paste's temporary document. Install their trees on an
 /// editable page and extend the same remap as the visible layers. Library copies from another
 /// native FigCraft file follow their own library import rules.
@@ -66,7 +102,7 @@ pub(crate) fn retain_design_mains(doc: &mut Document, src: &Document, pasted: &m
     let roots: BTreeSet<_> = needed.iter().filter_map(|m| asset_root(src, *m)).collect();
     let roots = closure(src, &roots.into_iter().collect::<Vec<_>>());
     // Match roots (including variant sets) and individual referenced variants, by proven identity.
-    let mut assets = needed;
+    let mut assets = needed.clone();
     for root in &roots {
         assets.insert(*root);
         assets.extend(src.subtree(*root).into_iter().filter(|id| src.node(*id).is_some_and(super::is_asset)));
@@ -105,6 +141,7 @@ pub(crate) fn retain_design_mains(doc: &mut Document, src: &Document, pasted: &m
             keep
         });
     }
+    recover_nested_mains(src, needed, &assets, pasted, &matched, &mut trees);
     let mut changed_sets = BTreeSet::new();
     let page = trees.iter().any(|(_, parent, _)| parent.is_none()).then(|| components_page(doc));
     for (_, _, ids) in &trees {
@@ -233,7 +270,9 @@ pub(crate) fn link_waiting_design_instances(doc: &mut Document) {
             NodeKind::Instance { component, .. } => !doc.contains(*component),
             _ => false,
         };
-        if !unresolved || doc.is_remote(n.id) {
+        // Mirrored children follow their authored counterparts during normalization.
+        // User-owned content in an instance slot is outside that mirror scope.
+        if !unresolved || doc.is_remote(n.id) || crate::components::inside_instance(doc, n.id) {
             continue;
         }
         let main_file = n.plugin_data.get("fig.mainFile").or_else(|| n.plugin_data.get("fig.file"));
@@ -261,6 +300,6 @@ pub(crate) fn link_waiting_design_instances(doc: &mut Document) {
     }
     waiting.extend(unscoped.into_iter().filter_map(|(id, missing)| Some((id, (*missing_ids.get(&missing)?)?))));
     if !waiting.is_empty() {
-        crate::library_relink::link_local(doc, waiting);
+        crate::library_relink::link_local(doc, waiting, false);
     }
 }

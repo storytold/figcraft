@@ -58,8 +58,24 @@ pub fn apply_renditions(doc: &mut Document, rows: &Value) -> Result<usize, &'sta
     if rows.as_array().is_some_and(Vec::is_empty) {
         return Ok(0);
     }
+    let settings = variants.filter_keys();
+    let styles = doc.styles.iter().flat_map(|style| match &style.kind {
+        StyleKind::Paint { paints } => paints.as_slice(),
+        StyleKind::Text { style, .. } => style.fills.as_deref().unwrap_or_default(),
+        _ => &[],
+    });
+    let candidates: BTreeSet<_> = doc
+        .nodes()
+        .flat_map(super::super::clipboard::layer_paints)
+        .chain(styles)
+        .filter_map(|p| {
+            let PaintKind::Image(img) = &p.kind else { return None };
+            (!img.filters.model.is_native() && settings.contains(&img.filters.rendition_settings().with_inverted_tint().key())).then_some(&img.image)
+        })
+        .collect();
     let mut originals = BTreeMap::new();
-    for (key, data) in &doc.images {
+    for key in candidates {
+        let Some(data) = doc.images.get(key) else { continue };
         let Some(raw) = data.bytes() else { continue };
         if !ImageData::is_still_png_or_jpeg(&raw) {
             continue;
