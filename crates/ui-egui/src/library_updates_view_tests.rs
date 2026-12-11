@@ -201,6 +201,17 @@ fn values_that_differ_never_read_alike() {
     };
     assert_eq!(noise(0.3), "0.3");
     assert_ne!(noise(0.3), noise(f32::from_bits(0.3_f32.to_bits() + 1)));
+    // A text style's line height and letter spacing keep their digits and units.
+    let text = |line: figcraft_doc::LineHeight, spacing: figcraft_doc::LetterSpacing| {
+        let style = figcraft_doc::TextStyle { line_height: line, letter_spacing: spacing, ..Default::default() };
+        let props = crate::style_picker::style_properties(&figcraft_doc::StyleKind::Text { style, paragraph: Default::default() });
+        let at = |label: &str| props.iter().find(|(l, _)| l == label).unwrap().1.1.clone();
+        (at("Line height"), at("Letter spacing"))
+    };
+    use figcraft_doc::{LetterSpacing as S, LineHeight as H};
+    let (a, b) = (text(H::Pixels(20.001), S::Pixels(0.001)), text(H::Pixels(20.004), S::Pixels(0.004)));
+    assert!(a.0 != b.0 && a.1 != b.1, "{a:?} and {b:?}");
+    assert_eq!(text(H::Percent(120.0), S::Percent(-2.5)), ("120%".to_string(), "-2.5%".to_string()));
 }
 
 /// A new variable that reads another new one says on its row that it brings it.

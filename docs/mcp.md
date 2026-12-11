@@ -1797,9 +1797,10 @@ name and sets them this way);
   that accepting it brings in (that it reads, binds, or that the component copies it writes
   bind; from any enabled library, as a library's copy of another's variable comes in as that
   library's, and what those new variables read in turn): it is refused unless they are named too
-  (the Assets panel shows them on its row, and its Accept takes them). A row that would bring in a
-  variable new to a collection of a library that can't be read names that library in `unchecked`,
-  and is refused until the library can be read again. A collection that lost a mode loses it
+  (the Assets panel shows them on its row, and its Accept takes them). A row that would bring another
+  library's variable into an extended collection though that library doesn't offer it (it can't be
+  read, or what was read of it is older) names that library in `unchecked`, and is refused until
+  the library offers the variable. A collection that lost a mode loses it
   from all its variables (one left with no value keeps the one it showed, in the new default
   mode), and layers set to it go back to the default.
 - **Paste between files**: instances copied from another open file (`edit.copy` there, `edit.paste`

@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.updates",
             "Library updates",
-            "{page? (true: only the assets layers of the current page use)}  → the components, styles, variable collections and variables with a newer published version, each with the `asset` id library.acceptUpdates takes, its `version` here and the library's `newVersion`, and variables new to a library collection this file extends (listed without an `id`: no copy yet); each row's `requires` lists the new variables accepting it brings in, of any library and through every step, and `unchecked` names a library that can't be read whose new variable it would bring in",
+            "{page? (true: only the assets layers of the current page use)}  → the components, styles, variable collections and variables with a newer published version, each with the `asset` id library.acceptUpdates takes, its `version` here and the library's `newVersion`, and variables new to a library collection this file extends (listed without an `id`: no copy yet); each row's `requires` lists the new variables accepting it brings in, of any library and through every step, and `unchecked` names another library whose variable it would bring into an extended collection though that library doesn't offer it (it can't be read, or what was read of it is older)",
             false,
             updates
         ),
@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.acceptUpdates",
             "Accept library updates",
-            "{ids? [library ids; all when omitted], assets? [updated assets by the `asset` library.updates gives each; only these are pulled in, and the rest, those they use included, stay as they are and stay offered; an asset is refused unless the new variables it brings in (its `requires`) are named too, and while a library it would bring a new variable of can't be read]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
+            "{ids? [library ids; all when omitted], assets? [updated assets by the `asset` library.updates gives each; only these are pulled in, and the rest, those they use included, stay as they are and stay offered; an asset is refused unless the new variables it brings in (its `requires`) are named too, and while it is `unchecked`]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
             true,
             accept
         ),
@@ -864,22 +864,16 @@ fn updates(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let links = s.doc()?.libraries.enabled.clone();
     let (mut out, mut errors, mut count) = (Vec::new(), Vec::new(), 0);
-    let (mut read, mut unread) = (Vec::new(), Vec::new());
+    let mut read = Vec::new();
     for l in links {
         match s.fetch_library(&l.path, true) {
             Ok(lib) if lib.manifest.id == l.id => read.push((l, lib)),
-            Ok(_) => {
-                errors.push(json!({"id": l.id, "name": l.name, "error": "the file now holds another library"}));
-                unread.push(l.id);
-            }
-            Err(e) => {
-                errors.push(json!({"id": l.id, "name": l.name, "error": e.to_string()}));
-                unread.push(l.id);
-            }
+            Ok(_) => errors.push(json!({"id": l.id, "name": l.name, "error": "the file now holds another library"})),
+            Err(e) => errors.push(json!({"id": l.id, "name": l.name, "error": e.to_string()})),
         }
     }
     // What one library's asset brings in can be another's new variable.
-    let offers = Offers::new(s.doc()?, read.iter().map(|(_, lib)| lib.as_ref()), unread);
+    let offers = Offers::new(s.doc()?, read.iter().map(|(_, lib)| lib.as_ref()));
     for (l, lib) in &read {
         let mut p = pending(s.doc()?, lib);
         if let Some(used) = &used {
@@ -967,17 +961,13 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
         None => s.doc()?.libraries.enabled.clone(),
     };
     // What one library's asset brings in can be any enabled library's new variable.
-    let (mut every, mut unread) = (Vec::new(), Vec::new());
+    // One that can't be read offers nothing, so what would come in from it is refused.
+    let mut every = Vec::new();
     if assets.is_some() {
         let enabled: Vec<String> = s.doc()?.libraries.enabled.iter().map(|l| l.id.clone()).collect();
-        for id in enabled {
-            match library(s, cmd, &json!({"library": id})) {
-                Ok((_, lib)) => every.push(lib),
-                Err(_) => unread.push(id),
-            }
-        }
+        every.extend(enabled.iter().filter_map(|id| library(s, cmd, &json!({"library": id})).ok().map(|(_, lib)| lib)));
     }
-    let offers = Offers::new(s.doc()?, every.iter().map(|lib| lib.as_ref()), unread);
+    let offers = Offers::new(s.doc()?, every.iter().map(|lib| lib.as_ref()));
     // Every library is read first, so an asset nothing offers fails before anything changes.
     let (mut todo, mut skipped) = (Vec::new(), Vec::new());
     for l in links {
@@ -998,7 +988,7 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
             // New variables an asset brings in are named with it, or nothing is accepted.
             for id in p.ids() {
                 let needs = offers.requires(s.doc()?, &id).map_err(|from| {
-                    bad(cmd, format!("asset `{id}` brings in a variable new to a collection of library `{from}`, which can't be read to check it"))
+                    bad(cmd, format!("asset `{id}` brings in a variable new to a collection of library `{from}` that library doesn't offer (it can't be read, or what was read of it is older): accept once that library offers it"))
                 })?;
                 let missing: Vec<String> = needs.into_iter().filter(|x| !a.contains(x)).collect();
                 if !missing.is_empty() {

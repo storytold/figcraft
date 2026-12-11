@@ -397,7 +397,7 @@ fn update_rows(
         Some(row(library::asset_id(r), v.name.clone(), (r.version, v.version), Preview::Lines(variable_lines(doc, &r.local, &lib.doc, &r.key))))
     }));
     // New variables an asset brings in are named on its row before Accept, which takes them too
-    // (one it can't check, as a library can't be read, library.acceptUpdates refuses and says why).
+    // (one whose library doesn't offer what it brings, library.acceptUpdates refuses and says why).
     let (offers, names) = offered;
     for row in &mut out {
         row.with = offers.requires(doc, &row.asset).unwrap_or_default();
@@ -456,8 +456,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64, 
     let mut used: Option<HashSet<String>> = None;
     // What one library's asset brings in can be any library's new variable.
     let read: Vec<&figcraft_doc::PublishedLibrary> = library::read_libraries(&app.session.libraries, doc).map(|(_, lib)| lib.as_ref()).collect();
-    let unread = doc.libraries.enabled.iter().filter(|l| !read.iter().any(|r| r.manifest.id == l.id)).map(|l| l.id.clone()).collect();
-    let offers = library::Offers::new(doc, read.iter().copied(), unread);
+    let offers = library::Offers::new(doc, read.iter().copied());
     let named: HashMap<String, String> = offers
         .new_variables()
         .iter()

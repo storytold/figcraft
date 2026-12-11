@@ -1119,8 +1119,18 @@ pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraf
             out.push((tr("Font").to_string(), (None, style.font_family.clone())));
             out.push((tr("Font style").to_string(), (None, style.font_style.clone())));
             num(&mut out, tr("Size").to_string(), style.font_size);
-            out.push((tr("Line height").to_string(), (None, style.line_height.label())));
-            out.push((tr("Letter spacing").to_string(), (None, style.letter_spacing.label())));
+            use figcraft_doc::{LetterSpacing, LineHeight};
+            let line_height = match style.line_height {
+                LineHeight::Auto => tr("Auto").to_string(),
+                LineHeight::Pixels(v) => exact(v),
+                LineHeight::Percent(p) => format!("{}%", exact(p)),
+            };
+            let letter_spacing = match style.letter_spacing {
+                LetterSpacing::Pixels(v) => exact(v),
+                LetterSpacing::Percent(p) => format!("{}%", exact(p)),
+            };
+            out.push((tr("Line height").to_string(), (None, line_height)));
+            out.push((tr("Letter spacing").to_string(), (None, letter_spacing)));
             rest(&mut out, "", style, &["font_family", "font_style", "font_size", "line_height", "letter_spacing", "style_id"]);
             num(&mut out, tr("Paragraph spacing").to_string(), paragraph.paragraph_spacing);
             num(&mut out, tr("Paragraph indent").to_string(), paragraph.paragraph_indent);

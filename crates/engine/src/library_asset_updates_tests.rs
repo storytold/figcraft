@@ -365,7 +365,7 @@ fn existing_assets_that_bring_new_variables_are_accepted_only_with_them() {
 #[test]
 fn a_component_bringing_another_librarys_new_variable_is_accepted_only_with_it() {
     let d = dir("two-libraries");
-    let (_, mut s, _) = tint_across_libraries(&d);
+    let (_, mut s, ..) = tint_across_libraries(&d);
     let tint = rows(&mut s, json!({}), "variables").into_iter().find(|r| r["name"] == "tint").unwrap()["asset"].clone();
     let comp = rows(&mut s, json!({}), "components").remove(0);
     assert_eq!(comp["requires"], json!([tint]), "the component names the other library's new variable");
@@ -379,8 +379,9 @@ fn a_component_bringing_another_librarys_new_variable_is_accepted_only_with_it()
 }
 
 /// Library A (tokens, `path_a`) whose Theme this file extends, and library B whose Button binds A's
-/// `base`, placed here; A then gains `tint` and B's Button binds it. Returns (A, the file, A's id).
-fn tint_across_libraries(d: &std::path::Path) -> (Session, Session, String) {
+/// `base`, placed here; A then gains `tint` and B's Button binds it. Returns (A, the file, A's id,
+/// A's file as it was before `tint`).
+fn tint_across_libraries(d: &std::path::Path) -> (Session, Session, String, Vec<u8>) {
     let (path_a, path_b) = (path_in(d, "tokens.figcraft"), path_in(d, "kit.figcraft"));
     let mut a = Session::new();
     ex(&mut a, "variable.createCollection", json!({"name": "Theme"}));
@@ -399,11 +400,12 @@ fn tint_across_libraries(d: &std::path::Path) -> (Session, Session, String) {
     ex(&mut s, "library.add", json!({"path": path_b}));
     ex(&mut s, "library.extendCollection", json!({"library": la, "collection": "Theme", "name": "Mine"}));
     ex(&mut s, "library.place", json!({"library": lb, "component": "Button", "x": 0, "y": 0}));
+    let older = std::fs::read(&path_a).unwrap();
     ex(&mut a, "variable.create", json!({"collection": "Theme", "name": "tint", "type": "color", "value": "#0000ff"}));
     republish(&mut a);
     ex(&mut b, "library.bindVariable", json!({"library": la, "variable": "tint", "field": "fill", "ids": [button]}));
     republish(&mut b);
-    (a, s, la)
+    (a, s, la, older)
 }
 
 /// A then makes `tint` an alias of a variable newer still, published after B's Button: the Button
@@ -411,7 +413,7 @@ fn tint_across_libraries(d: &std::path::Path) -> (Session, Session, String) {
 #[test]
 fn a_component_names_every_new_variable_it_brings_through_another_library() {
     let d = dir("transitive");
-    let (mut a, mut s, _) = tint_across_libraries(&d);
+    let (mut a, mut s, ..) = tint_across_libraries(&d);
     ex(&mut a, "variable.create", json!({"collection": "Theme", "name": "deep", "type": "color", "value": "#000080"}));
     ex(&mut a, "variable.set", json!({"variable": "tint", "value": {"alias": "deep"}}));
     republish(&mut a);
@@ -433,24 +435,33 @@ fn a_component_names_every_new_variable_it_brings_through_another_library() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A's file can't be read: B's Button would bring A's new variable into the collection this file
-/// extends without A to check it, so accepting the Button alone is refused and changes nothing.
+/// What this file reads of A doesn't offer the `tint` B's Button now binds (A's file can't be read,
+/// or it is a copy from before `tint`): the Button would bring it into the collection this file
+/// extends unoffered, so accepting the Button is refused and changes nothing.
 #[test]
-fn a_component_bringing_a_new_variable_of_an_unreadable_library_is_refused() {
-    let d = dir("unreadable");
-    let (_, mut s, la) = tint_across_libraries(&d);
-    std::fs::remove_file(path_in(&d, "tokens.figcraft")).unwrap();
-    let u = ex(&mut s, "library.updates", json!({}));
-    assert!(u["errors"].as_array().is_some_and(|e| !e.is_empty()), "A can't be read: {u}");
-    let comp = rows(&mut s, json!({}), "components").remove(0);
-    assert_eq!(comp["unchecked"], json!(la), "{comp}");
+fn a_component_bringing_a_variable_its_library_does_not_offer_is_refused() {
+    for stale in [false, true] {
+        let d = dir(if stale { "stale" } else { "unreadable" });
+        let (_, mut s, la, older) = tint_across_libraries(&d);
+        let path_a = path_in(&d, "tokens.figcraft");
+        if stale {
+            std::fs::write(&path_a, older).unwrap();
+        } else {
+            std::fs::remove_file(&path_a).unwrap();
+            let u = ex(&mut s, "library.updates", json!({}));
+            assert!(u["errors"].as_array().is_some_and(|e| !e.is_empty()), "A can't be read: {u}");
+        }
+        assert!(rows(&mut s, json!({}), "variables").is_empty(), "A offers no new variable");
+        let comp = rows(&mut s, json!({}), "components").remove(0);
+        assert_eq!(comp["unchecked"], json!(la), "{comp}");
 
-    let before = s.doc().unwrap().variables.variables.len();
-    let err = s.execute("library.acceptUpdates", &json!({"assets": [comp["asset"]]})).unwrap_err().to_string();
-    assert!(err.contains(&la), "{err}");
-    assert_eq!(s.doc().unwrap().variables.variables.len(), before, "nothing came in");
-    assert_eq!(rows(&mut s, json!({}), "components").len(), 1, "the Button stays offered");
-    let _ = std::fs::remove_dir_all(&d);
+        let before = s.doc().unwrap().variables.variables.len();
+        let err = s.execute("library.acceptUpdates", &json!({"assets": [comp["asset"]]})).unwrap_err().to_string();
+        assert!(err.contains(&la), "{err}");
+        assert_eq!(s.doc().unwrap().variables.variables.len(), before, "nothing came in");
+        assert_eq!(rows(&mut s, json!({}), "components").len(), 1, "the Button stays offered");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The publisher replaces a collection's only mode with another one: accepting the collection

@@ -1353,17 +1353,21 @@ pub fn asset_id(r: &ImportedRecord) -> String {
 /// Assets panel check them the same way.
 pub struct Offers<'a> {
     libs: Vec<(&'a PublishedLibrary, Pending)>,
+    /// Which of `libs` offers each asset id.
+    by_id: HashMap<String, usize>,
     /// Every library's variables new to a collection this file extends (no copy yet).
     new: Vec<ImportedRecord>,
-    /// The ids of enabled libraries that could not be read.
-    unread: Vec<String>,
+    /// This file extends a library collection: without one, nothing brings new variables in.
+    extends: bool,
 }
 
 impl<'a> Offers<'a> {
-    pub fn new(doc: &Document, libs: impl IntoIterator<Item = &'a PublishedLibrary>, unread: Vec<String>) -> Self {
+    pub fn new(doc: &Document, libs: impl IntoIterator<Item = &'a PublishedLibrary>) -> Self {
         let libs: Vec<_> = libs.into_iter().map(|lib| (lib, pending(doc, lib))).collect();
+        let by_id = libs.iter().enumerate().flat_map(|(i, (_, p))| p.ids().map(move |id| (id, i))).collect();
         let new = libs.iter().flat_map(|(_, p)| p.variables.iter().filter(|r| r.local.is_empty()).cloned()).collect();
-        Offers { libs, new, unread }
+        let extends = doc.variables.collections.iter().any(|c| c.extends.is_some());
+        Offers { libs, by_id, new, extends }
     }
 
     /// Every library's variables new to a collection this file extends (no copy yet).
@@ -1375,14 +1379,17 @@ impl<'a> Offers<'a> {
     /// brings in, of any library and through every step (a new variable can read another), as
     /// [`accept_pending`]'s imports reach them: what a variable reads, what an accepted style
     /// binds, and what the component copies an accepted component writes (with their styles)
-    /// bind. They are accepted together or not at all. Err names a library that could not be read
-    /// whose variable it would bring into a collection this file extends: what that brings in can't
-    /// be checked.
+    /// bind. They are accepted together or not at all. Err names another library whose variable
+    /// it would bring into a collection this file extends though that library doesn't offer it (it
+    /// can't be read, or what was read of it is older): that can't be accepted knowingly.
     pub fn requires(&self, doc: &Document, asset: &str) -> std::result::Result<Vec<String>, String> {
         let mut out: Vec<String> = Vec::new();
+        if !self.extends {
+            return Ok(out);
+        }
         let mut todo = vec![asset.to_string()];
         while let Some(cur) = todo.pop() {
-            let Some((lib, p)) = self.libs.iter().find(|(_, p)| p.ids().any(|id| id == cur)) else { continue };
+            let Some((lib, p)) = self.by_id.get(&cur).and_then(|i| self.libs.get(*i)) else { continue };
             for id in self.direct(doc, lib, p, &cur)? {
                 if id != asset && !out.contains(&id) && out.len() < MAX_ASSETS {
                     out.push(id.clone());
@@ -1395,9 +1402,6 @@ impl<'a> Offers<'a> {
 
     /// [`requires`](Self::requires) one step: what `asset` of `lib` (`p`: its pending updates) reads itself.
     fn direct(&self, doc: &Document, lib: &PublishedLibrary, p: &Pending, asset: &str) -> std::result::Result<Vec<String>, String> {
-        if self.new.is_empty() && self.unread.is_empty() {
-            return Ok(Vec::new());
-        }
         let src = lib.doc.as_ref();
         let lid = &lib.manifest.id;
         // A copy this file has is written only when it is the one accepted.
@@ -1435,7 +1439,7 @@ impl<'a> Offers<'a> {
             let (from, from_key, _) = origin(doc, lib, &src.libraries.variables, v, 0);
             if let Some(x) = self.new.iter().find(|x| x.library == from && x.key == from_key) {
                 out.push(asset_id(x));
-            } else if self.unread.iter().any(|u| u == from) && !copied(from, from_key) && in_extended(v) {
+            } else if from != lid.as_str() && !copied(from, from_key) && in_extended(v) {
                 return Err(from.to_string());
             }
         }
