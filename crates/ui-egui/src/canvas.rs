@@ -41,6 +41,7 @@ pub mod board_connect;
 pub mod board_facilitate;
 pub mod board_fit;
 pub mod comments;
+pub(crate) mod crop_bar;
 pub mod cursors;
 pub mod frame_labels;
 pub mod frame_stats;
@@ -517,7 +518,8 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         y: p.y,
         sx: f64::from(pos.x),
         sy: f64::from(pos.y),
-        shift: m.shift,
+        // Resizing the layer in crop mode keeps the aspect ratio chosen in its bar.
+        shift: m.shift || (app.canvas.crop_resize && app.ui.crop.is_some() && app.ui.crop_ratio.is_some()),
         alt: m.alt,
         // Crop mode, or a resize of the layer under a Crop image fill open in the colour picker
         // (#3347): resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
@@ -707,6 +709,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
     crate::stamp_wheel::emotes(app, &painter, &ctx);
     crate::board_bar::show(app, &ctx);
+    crop_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
     crate::board_fit::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);

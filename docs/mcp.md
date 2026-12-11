@@ -494,7 +494,13 @@ whatever FigCraft's settings say, as above.
   `image.deletePreset {name}` removes one and `image.presets` lists both kinds.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode
-  on the canvas. The crop itself is the paint's `crop` transform (`fill.set`).
+  on the canvas. The crop itself is the paint's `crop` transform (`fill.set`). Crop mode's bar runs
+  three more, each one undo step that keeps the picture where it is on the page:
+  `image.cropRatio {ids?, index?, ratio}` (`original`, `"w:h"` such as `"16:9"`, or a number) gives
+  the layer's box that aspect ratio at about its area, centred and kept on the image;
+  `image.cropZoom {ids?, index?, zoom}` (1–5, 1 is the image just covering the box) scales the image
+  about the middle of the box; `image.resizeToFit {ids?, index?}` sizes the layer to the image's
+  whole rectangle. A text layer's box follows its text, so the ratio and Resize to fit refuse it.
   `image.vectorize {ids?, colors? (1–32, default 8), detail? (0–1, default 0.5), keepOriginal?}`
   traces each layer's visible image fills, as they draw in its box, into a group of filled vector
   layers in its place, one per colour, the largest area at the bottom and each reaching under the

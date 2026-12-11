@@ -493,6 +493,67 @@ fn in_crop_mode_the_images_corners_scale_freely_and_with_shift_in_proportion() {
     }
 }
 
+/// Crop mode's bar: 1:1 from its ratio menu makes the box square and resizing the layer keeps it
+/// so, its slider zooms the image within the box and Resize to fit sizes the layer to the image,
+/// each one undo step, all without leaving crop mode.
+#[test]
+fn crop_modes_bar_sets_a_ratio_zooms_the_image_and_resizes_to_fit() {
+    let (mut u, layer, _) = setup();
+    u.app.run("image.crop", json!({}));
+    u.frame(vec![]);
+    let size = |u: &Ui| {
+        let n = u.app.session.doc().unwrap().node(layer).unwrap();
+        (n.width, n.height)
+    };
+    let image = |u: &Ui| {
+        let (_, Some(c)) = mode(u, layer) else { panic!("a crop") };
+        figcraft_color::ImagePaint::crop_rect(c)
+    };
+    let steps = |u: &Ui| u.app.session.ds().unwrap().history.undo.len();
+    let click = |u: &mut Ui, text: &str| {
+        // A menu just opened lays itself out first.
+        u.frame(vec![]);
+        let at = text_center(&flat(&u.frame_output(vec![]).shapes), text);
+        u.button(at, true);
+        u.button(at, false);
+        at
+    };
+    let before = steps(&u);
+    click(&mut u, "Free");
+    // Menu rows lead with their check mark's room.
+    click(&mut u, "    1:1");
+    let (w, h) = size(&u);
+    assert!((w - h).abs() < 1e-6, "square: {w}×{h}");
+    assert_eq!(steps(&u), before + 1, "one undo step");
+    assert_eq!(u.app.ui.crop, Some((layer, 0)), "still cropping");
+    // Its right edge dragged in: the box stays square.
+    let n = u.app.session.doc().unwrap().node(layer).unwrap().clone();
+    let (x, y) = (n.transform.as_coeffs()[4] + w, n.transform.as_coeffs()[5] + h / 2.0);
+    let (from, to) = (u.app.to_screen(x, y), u.app.to_screen(x - 20.0, y));
+    u.drag_to(from, to);
+    u.button(to, false);
+    let (w2, h2) = size(&u);
+    assert!(w2 < w && (w2 - h2).abs() < 1e-6, "kept square: {w2}×{h2}");
+    // The slider, just left of Resize to fit, dragged right: the image grows within the box.
+    let fit = text_center(&flat(&u.frame_output(vec![]).shapes), "Resize to fit");
+    let (before, zoom) = (steps(&u), image(&u));
+    let slider_end = fit.x - (crate::board_bar::OPEN_W - 8.0) / 2.0 - 16.0;
+    u.drag_to(Pos2::new(slider_end - 100.0, fit.y), Pos2::new(slider_end - 40.0, fit.y));
+    u.button(Pos2::new(slider_end - 40.0, fit.y), false);
+    let zoomed = image(&u);
+    assert!(zoomed.2 - zoomed.0 > zoom.2 - zoom.0, "the image grew: {zoom:?} -> {zoomed:?}");
+    assert_eq!(size(&u), (w2, h2), "the box stays");
+    assert_eq!(steps(&u), before + 1, "a slider drag is one undo step");
+    // Resize to fit: the layer takes the image's proportions.
+    let before = steps(&u);
+    click(&mut u, "Resize to fit");
+    let ((x0, y0, x1, y1), (w3, h3)) = (zoomed, size(&u));
+    assert!(((x1 - x0) * w2 / ((y1 - y0) * h2) - w3 / h3).abs() < 1e-6, "the image's proportions: {w3}×{h3}");
+    assert_eq!(steps(&u), before + 1, "one undo step");
+    assert_eq!(u.app.ui.crop, Some((layer, 0)), "still cropping");
+    assert_eq!(u.app.ui.crop_ratio, None, "back to Free: the box has the image's shape now");
+}
+
 #[test]
 fn in_auto_layout_a_side_dragged_past_the_image_leaves_no_empty_strip() {
     let mut s = Session::new();

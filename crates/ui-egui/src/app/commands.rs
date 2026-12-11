@@ -393,6 +393,7 @@ impl FigApp {
                         // Crop mode takes the canvas: an open colour picker would edit the same paint.
                         self.ui.picker = None;
                         self.ui.crop = target;
+                        self.ui.crop_ratio = None;
                     }
                 }
                 "canvas.renameLabel" => {

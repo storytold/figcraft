@@ -270,3 +270,94 @@ fn a_double_click_on_a_shape_without_an_image_still_edits_its_points() {
     assert!(s.ds().unwrap().vector_edit.is_some(), "a plain shape enters vector edit");
     assert!(s.ui_requests.iter().all(|u| u.kind != "image.crop"));
 }
+
+/// The image's rectangle on the page `[x0, y0, x1, y1]` (fill 0, an upright crop).
+fn image_on_page(s: &Session, id: NodeId) -> [f64; 4] {
+    let doc = s.doc().unwrap();
+    let n = doc.node(id).unwrap();
+    let PaintKind::Image(img) = &n.fills[0].kind else { panic!("image fill") };
+    let (x0, y0, x1, y1) = figcraft_color::ImagePaint::crop_rect(img.crop.unwrap());
+    let w = doc.world_transform(id);
+    let (a, b) = (w * figcraft_geom::Point::new(x0 * n.width, y0 * n.height), w * figcraft_geom::Point::new(x1 * n.width, y1 * n.height));
+    [a.x, a.y, b.x, b.y]
+}
+
+fn size(s: &Session, id: NodeId) -> (f64, f64) {
+    let n = s.doc().unwrap().node(id).unwrap();
+    (n.width, n.height)
+}
+
+fn close(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// Crop mode's aspect ratios (`image.cropRatio`): the layer's box takes the ratio, on the image,
+/// which stays where it is on the page; one undo step each. A ratio that isn't one is refused.
+#[test]
+fn a_crop_ratio_reshapes_the_box_and_leaves_the_image_in_place() {
+    let mut s = Session::new();
+    let layer = image_layer(&mut s);
+    ex(&mut s, "image.crop", json!({"ids": [layer]}));
+    let image = image_on_page(&s, layer);
+    for (ratio, want) in [(json!("1:1"), 1.0), (json!("16:9"), 16.0 / 9.0), (json!(0.5), 0.5), (json!("original"), 2.0)] {
+        let steps = undo_steps(&s);
+        ex(&mut s, "image.cropRatio", json!({"ids": [layer], "ratio": ratio}));
+        let (w, h) = size(&s, layer);
+        assert!((w / h - want).abs() < 1e-6, "{ratio}: {w}×{h}");
+        assert!(close(image_on_page(&s, layer), image), "{ratio}: the image stays where it is");
+        let t = s.doc().unwrap().world_transform(layer);
+        let (a, b) = (t * figcraft_geom::Point::ZERO, t * figcraft_geom::Point::new(w, h));
+        assert!(
+            a.x >= image[0] - 1e-6 && a.y >= image[1] - 1e-6 && b.x <= image[2] + 1e-6 && b.y <= image[3] + 1e-6,
+            "{ratio}: the box stays on the image"
+        );
+        assert_eq!(undo_steps(&s), steps + 1, "{ratio}: one undo step");
+    }
+    let doc = s.doc().unwrap().clone();
+    for bad in [json!("free"), json!("1:0"), json!(-1), json!(null)] {
+        assert!(s.execute("image.cropRatio", &json!({"ids": [layer], "ratio": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc().unwrap(), &doc, "a refused ratio changes nothing");
+}
+
+/// Crop mode's slider (`image.cropZoom`): the image grows within the box, which stays as it is, and
+/// keeps covering it; zoom 1 is the image just covering the box. One undo step.
+#[test]
+fn crop_zoom_scales_the_image_within_the_box() {
+    let mut s = Session::new();
+    let layer = image_layer(&mut s);
+    ex(&mut s, "image.crop", json!({"ids": [layer]}));
+    let (before, boxed, steps) = (image_on_page(&s, layer), size(&s, layer), undo_steps(&s));
+    ex(&mut s, "image.cropZoom", json!({"ids": [layer], "zoom": 2}));
+    let zoomed = image_on_page(&s, layer);
+    assert!(zoomed[2] - zoomed[0] > before[2] - before[0] && zoomed[3] - zoomed[1] > before[3] - before[1], "the image grows");
+    assert_eq!(size(&s, layer), boxed, "the box stays");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+    ex(&mut s, "image.cropZoom", json!({"ids": [layer], "zoom": 1}));
+    let covers = image_on_page(&s, layer);
+    assert!(covers[0] <= 1e-6 && covers[1] <= 1e-6 && covers[2] >= boxed.0 - 1e-6 && covers[3] >= boxed.1 - 1e-6, "{covers:?} covers the box");
+    assert!((covers[3] - covers[1] - boxed.1).abs() < 1e-6 || (covers[2] - covers[0] - boxed.0).abs() < 1e-6, "just covers it");
+    assert!(s.execute("image.cropZoom", &json!({"ids": [layer], "zoom": "big"})).is_err());
+}
+
+/// Resize to fit (`image.resizeToFit`): the layer takes the image's whole rectangle, so it has the
+/// image's proportions and the picture stays where it is on the page. One undo step. A layer
+/// without an image fill is refused.
+#[test]
+fn resize_to_fit_sizes_the_layer_to_the_image() {
+    let mut s = Session::new();
+    let layer = image_layer(&mut s);
+    ex(&mut s, "image.crop", json!({"ids": [layer]}));
+    ex(&mut s, "image.cropRatio", json!({"ids": [layer], "ratio": "1:1"}));
+    let (image, steps) = (image_on_page(&s, layer), undo_steps(&s));
+    ex(&mut s, "image.resizeToFit", json!({"ids": [layer]}));
+    let (w, h) = size(&s, layer);
+    assert!(((image[2] - image[0]) / (image[3] - image[1]) - w / h).abs() < 1e-6, "the image's proportions: {w}×{h}");
+    assert!(close(image_on_page(&s, layer), image), "the image stays where it is");
+    let origin = s.doc().unwrap().world_transform(layer) * figcraft_geom::Point::ZERO;
+    assert!((origin.x - image[0]).abs() < 1e-6 && (origin.y - image[1]).abs() < 1e-6, "the box is the image's");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+    let rect = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 400, "y": 0, "width": 50, "height": 50}))["id"]).unwrap();
+    let err = s.execute("image.resizeToFit", &json!({"ids": [rect]})).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Disabled(..)), "{err}");
+}
