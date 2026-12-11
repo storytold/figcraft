@@ -157,6 +157,10 @@ pub struct Prefs {
     /// The colour picker's contrast section is open: its level choice shows, and lines on the
     /// colour area part the colours that pass from those that fail.
     pub contrast_open: bool,
+    /// What the colour picker's contrast row judges every layer as, picked by hand. Missing:
+    /// each layer's own (its text by size, else graphics).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_contrast_category")]
+    pub contrast_category: Option<crate::contrast::Category>,
     /// The View menu's toggles turned on or off (rulers, pixel grid, snapping…), by command id:
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -223,6 +227,11 @@ fn read_connect_agents_at<'de, D: serde::Deserializer<'de>>(d: D) -> std::result
 /// Reads `connectAgents`; anything but true or false reads as never set.
 fn read_connect_agents<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
     Ok(Value::deserialize(d)?.as_bool())
+}
+
+/// Reads `contrast_category`; anything but a known category reads as each layer's own.
+fn read_contrast_category<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::contrast::Category>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
 /// The agent settings every Craft app saves (camelCase: `allowAgentControl`, `controlPort`,
@@ -297,6 +306,7 @@ impl Default for Prefs {
             home_order: "desc".into(),
             contrast_aaa: false,
             contrast_open: false,
+            contrast_category: None,
             view: BTreeMap::new(),
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),

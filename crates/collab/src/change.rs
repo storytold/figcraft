@@ -190,6 +190,7 @@ node_props! {
     Motion => motion,
     ShowMask => show_mask,
     Markdown => markdown,
+    DocsUrl => docs_url,
     // Appended, so earlier postcard discriminants stay as they are.
     Repeat => repeat,
 }
@@ -483,5 +484,5 @@ fn a_new_property_keeps_the_wire_tags_older_clients_know() {
     let tag = |p: Prop| postcard::to_allocvec(&p).unwrap()[0];
     // Markdown's tag as builds before repeats sent it.
     assert_eq!(tag(Prop::Markdown), 49);
-    assert!(tag(Prop::Repeat) > tag(Prop::Markdown));
+    assert!(tag(Prop::Repeat) > tag(Prop::Markdown) && tag(Prop::Repeat) > tag(Prop::DocsUrl));
 }

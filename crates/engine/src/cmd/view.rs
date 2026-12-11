@@ -44,10 +44,12 @@ const TOGGLES: &[(&str, Slot, bool)] = &[
     ("view.snapGeometry", |v| &mut v.snap_geometry, true),
     ("view.snapObjects", |v| &mut v.snap_objects, true),
     ("view.snapPixel", |v| &mut v.snap_pixel, true),
+    // A working mode of the file's window, not a View menu item: it ends with the window.
+    ("component.multiEditVariants", |v| &mut v.variant_multi_edit, false),
 ];
 
 /// View toggle `id`: the file's view changes, and the preferences remember a kept one.
-fn toggle(s: &mut Session, p: &Value, id: &str) -> Result<Value> {
+pub(super) fn toggle(s: &mut Session, p: &Value, id: &str) -> Result<Value> {
     let Some(&(_, f, keep)) = TOGGLES.iter().find(|(k, ..)| *k == id) else { return Err(bad(id, "not a View toggle")) };
     let r = flag(s, p, f)?;
     if keep && let Some(on) = r.get("on").and_then(Value::as_bool) {
@@ -722,6 +724,13 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("libraries.open", "Libraries", "{}", false, |s, _| ui(s, "panel.libraries")),
         spec!(
+            "designSystem.open",
+            "Design system map",
+            "{}  (the Assets panel's view of component.map: which components use which, and those missing documentation)",
+            false,
+            |s, _| ui(s, "panel.designSystem")
+        ),
+        spec!(
             "tool.set",
             "Choose tool",
             "{tool: move|scale|hand|frame|section|slice|rectangle|line|arrow|ellipse|polygon|star|pen|pencil|text|document|comment|annotation|shapeBuilder | on boards: sticky|shape|connector|marker|highlighter|eraser|stamp|mindMap|codeBlock}",
@@ -792,7 +801,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "tool.pencilBrush",
             "Pencil brush",
-            "{preset? (taper|ink|ribbon|bristle|dots|stars|confetti|leaves | null: plain), spacing?, sizeJitter?, rotationJitter?, scatter?, seed?} (the brush new Pencil strokes get; omit `preset` to read it)",
+            "{preset? (taper|ink|ribbon|bristle|dots|stars|confetti|leaves | null: plain), spacing?, sizeJitter?, rotationJitter?, scatter?, seed?, reversed?} (the brush new Pencil strokes get; omit `preset` to read it)",
             false,
             |s, p| {
                 // `null` (unlike a missing preset) clears the brush.

@@ -141,6 +141,7 @@ fn crop_defaults_to_fill_and_roundtrips() {
         crop: None,
         tile_transform: IDENTITY6,
         filters: ImageFilters::default(),
+        rendition: None,
         video: Default::default(),
     };
     // A 200×100 image in a 100×100 box: Fill scales to 100 tall, 200 wide, centred → x from -0.5 to 1.5.
@@ -317,6 +318,7 @@ fn a_quarter_turned_crop_folds_into_the_images_rotation() {
         crop: Some(turned),
         tile_transform: IDENTITY6,
         filters: ImageFilters::default(),
+        rendition: None,
         video: Default::default(),
     };
     assert!(!ImagePaint::is_upright(turned));
@@ -345,6 +347,7 @@ fn a_turned_and_mirrored_crop_is_kept_and_stays_mirrored() {
         crop: Some(transposed),
         tile_transform: IDENTITY6,
         filters: ImageFilters::default(),
+        rendition: None,
         video: Default::default(),
     };
     assert_eq!(img.effective_crop(200.0, 100.0, 100.0, 100.0), transposed, "an invertible crop holds");
@@ -354,4 +357,16 @@ fn a_turned_and_mirrored_crop_is_kept_and_stays_mirrored() {
     assert!(folded[1].abs() < 1e-12 && folded[2].abs() < 1e-12, "the turn is the image's own now: {folded:?}");
     assert!(!ImagePaint::is_upright(folded), "still mirrored: {folded:?}");
     assert_eq!(ImagePaint::image_bounds(folded), covered, "the picture covers the same part of the box");
+}
+
+#[test]
+fn show_in_export_defaults_on_and_is_written_only_when_off() {
+    let on = Paint::solid(Color::BLACK);
+    let v = serde_json::to_value(&on).unwrap();
+    assert!(v.get("showInExport").is_none(), "older files and readers see no new key");
+    assert!(serde_json::from_value::<Paint>(v).unwrap().show_in_export, "a paint without the key exports");
+    let off = Paint { show_in_export: false, ..on.clone() };
+    let back: Paint = serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap();
+    assert!(!back.show_in_export);
+    assert_ne!(back, on, "the flag is part of what a paint is");
 }

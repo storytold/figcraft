@@ -9,6 +9,9 @@ use figcraft_engine::{Prefs, Session};
 use figcraft_ui_egui::{DialogFuture, FigApp, Services};
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
+mod svg_clipboard;
+
 pub struct Desktop {
     clipboard: Option<arboard::Clipboard>,
     egui_ctx: Option<egui::Context>,
@@ -105,6 +108,8 @@ fn seed(to: &Path, from: &Path) {
 impl Desktop {
     /// `x11_window`: the window opens through X11 even on a Wayland session (the pen, #1180).
     pub fn load(recovery: crate::recovery::Shared, x11_window: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        svg_clipboard::prune_old_copies();
         let mut svc = Self::load_from(config_dir(), recovery);
         svc.no_cursor_theme = !x11_window && crate::cursor_theme::missing();
         svc
@@ -797,6 +802,10 @@ pub(crate) fn remembering(last: Arc<Mutex<Option<PathBuf>>>, pick: DialogFuture,
 }
 
 impl Services for Desktop {
+    fn design_image_dir(&self) -> Option<PathBuf> {
+        self.dir.clone()
+    }
+
     fn agent_config_path(&self) -> Option<std::path::PathBuf> {
         crate::services::config_dir().map(|d| d.join("agents.json"))
     }
@@ -804,6 +813,17 @@ impl Services for Desktop {
     fn pick_open(&mut self, title: &str, exts: &[&str]) -> DialogFuture {
         let pick = picked(self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_file());
         remembering(self.last_folder.clone(), pick, false)
+    }
+    fn pick_open_many(&mut self, title: &str, exts: &[&str]) -> figcraft_ui_egui::ManyFuture {
+        let pick = self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_files();
+        let last = self.last_folder.clone();
+        Box::pin(async move {
+            let paths: Vec<PathBuf> = pick.await?.iter().map(|f| f.path().to_path_buf()).collect();
+            if let (Some(folder), Ok(mut last)) = (paths.first().and_then(|p| folder_to_remember(p, false)), last.lock()) {
+                *last = Some(folder);
+            }
+            (!paths.is_empty()).then_some(paths)
+        })
     }
     fn pick_save(&mut self, title: &str, name: &str, exts: &[&str]) -> DialogFuture {
         let mut dialog = self.dialog_in_last_folder(title).set_file_name(name);
@@ -820,6 +840,12 @@ impl Services for Desktop {
     fn clipboard_set_text(&mut self, s: &str) {
         if let Some(ctx) = &self.egui_ctx {
             ctx.copy_text(s.to_string());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn clipboard_set_svg(&mut self, svg: &str, name: &str) {
+        if !svg_clipboard::publish(svg, name) {
+            self.clipboard_set_text(svg);
         }
     }
     fn set_egui_context(&mut self, ctx: &egui::Context) {
@@ -851,6 +877,32 @@ impl Services for Desktop {
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
         Box::pin(std::future::ready(self.clipboard.as_mut().ok_or(()).and_then(|c| clipboard_text(c.get_text()))))
+    }
+    #[cfg(target_os = "macos")]
+    fn clipboard_get_svg(&mut self, prefix: Option<&str>) -> Option<String> {
+        let board = objc2_app_kit::NSPasteboard::generalPasteboard();
+        // The UTF-8 flavor can contain the full source even if the event carried a preview.
+        // egui-winit normalizes CRLF in the paste event; compare like with like.
+        let plain_text = prefix.map(|_| "public.utf8-plain-text");
+        std::iter::once("public.svg-image").chain(plain_text).find_map(|ty| {
+            let data = board.dataForType(&objc2_foundation::NSString::from_str(ty))?;
+            if data.len() > figcraft_engine::svg_input_byte_limit() {
+                return None;
+            }
+            let mut text = String::from_utf8(data.to_vec()).ok()?;
+            if !figcraft_engine::looks_like_svg(&text) {
+                return None;
+            }
+            if let Some(prefix) = prefix {
+                if !text.starts_with(prefix) && text.contains("\r\n") {
+                    text = text.replace("\r\n", "\n");
+                }
+                if text.len() <= prefix.len() || !text.starts_with(prefix) {
+                    return None;
+                }
+            }
+            Some(text)
+        })
     }
     fn clipboard_get_html(&mut self) -> Option<String> {
         read_clipboard(self.clipboard.as_mut()?, |c| c.get().html().ok())

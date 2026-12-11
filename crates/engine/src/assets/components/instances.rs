@@ -33,6 +33,8 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
     root.prop_refs.clear();
     root.annotations.clear();
     root.code_links.clear();
+    // The main's documentation link shows on its instances without being copied.
+    root.docs_url = None;
     // The main's dev resources show on its instances without being copied.
     root.dev_resources.clear();
     // Measurements belong to the layer they were placed on.

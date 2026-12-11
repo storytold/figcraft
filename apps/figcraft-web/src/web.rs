@@ -2,7 +2,7 @@
 
 use figcraft_engine::Session;
 use figcraft_engine::cmd::file::FileSnapshot;
-use figcraft_ui_egui::{ContentsFuture, Delivery, FigApp, Services, TextFuture};
+use figcraft_ui_egui::{ContentsFuture, Delivery, FigApp, ManyContentsFuture, Services, TextFuture, ThumbnailFuture};
 use wasm_bindgen::JsCast as _;
 
 const CANVAS_ID: &str = "figcraft_canvas";
@@ -397,6 +397,24 @@ impl Services for WebServices {
             })
         }))
     }
+    /// [`Self::pick_open_contents`] with the input taking several files.
+    fn pick_open_contents_many(&mut self, _title: &str, exts: &[&str]) -> Option<ManyContentsFuture> {
+        let accept = exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(",");
+        Some(Box::pin(async move {
+            pick_files(&accept, true).await.unwrap_or_else(|e| {
+                log::error!("couldn't open files: {e:?}");
+                None
+            })
+        }))
+    }
+    fn picture_thumbnail(&mut self, bytes: Vec<u8>, side: u32) -> Option<ThumbnailFuture> {
+        Some(Box::pin(async move {
+            picture_thumbnail(&bytes, side).await.unwrap_or_else(|e| {
+                log::error!("couldn't make a thumbnail: {e:?}");
+                None
+            })
+        }))
+    }
     fn downloads(&self) -> bool {
         true
     }
@@ -538,23 +556,70 @@ impl Services for WebServices {
 /// name; `None` when the picker is cancelled, `Some(Err)` with what to tell the user when the file
 /// can't be read.
 async fn pick_file(accept: &str) -> Result<Option<Result<(String, Vec<u8>), String>>, wasm_bindgen::JsValue> {
+    Ok(pick_files(accept, false).await?.and_then(|files| files.into_iter().next()))
+}
+
+/// [`pick_file`] for one or, when `multiple`, several files: each read in turn, in the order the
+/// picker lists them; `None` when the picker is cancelled or picked nothing.
+async fn pick_files(accept: &str, multiple: bool) -> Result<Option<Vec<Result<(String, Vec<u8>), String>>>, wasm_bindgen::JsValue> {
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
     let body = document.body().ok_or("no body")?;
     let input: web_sys::HtmlInputElement = document.create_element("input")?.dyn_into()?;
     input.set_type("file");
     input.set_accept(accept);
+    input.set_multiple(multiple);
     input.set_hidden(true);
     // Some browsers (older Safari) open the picker only for an input in the page.
     body.append_child(&input)?;
     let (closed, picker) = PickerClosed::new(&window, input.clone());
     input.click();
     let result = wasm_bindgen_futures::JsFuture::from(closed).await;
-    let file = input.files().and_then(|files| files.get(0));
+    let files: Vec<web_sys::File> = input.files().map(|files| (0..files.length()).filter_map(|i| files.get(i)).collect()).unwrap_or_default();
     drop(picker);
     result?;
-    let Some(file) = file else { return Ok(None) };
-    Ok(Some(read_file(&file).await.map(|bytes| (file.name(), bytes))))
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut read = Vec::with_capacity(files.len());
+    for file in &files {
+        read.push(read_file(file).await.map(|bytes| (file.name(), bytes)));
+    }
+    Ok(Some(read))
+}
+
+/// Image `bytes` decoded by the browser (`createImageBitmap`, which decodes away from the page's
+/// thread) and drawn at most `side` pixels on its longer side, at the size
+/// [`figcraft_ui_egui::place_queue::thumbnail_size`] gives; `None` when the browser can't
+/// decode them.
+async fn picture_thumbnail(bytes: &[u8], side: u32) -> Result<Option<([usize; 2], Vec<u8>)>, wasm_bindgen::JsValue> {
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen_futures::JsFuture;
+    let call = |target: &JsValue, name: &str, args: &[JsValue]| -> Result<JsValue, JsValue> {
+        let f: js_sys::Function = js_sys::Reflect::get(target, &name.into())?.dyn_into()?;
+        f.apply(target, &args.iter().collect::<js_sys::Array>())
+    };
+    let window = web_sys::window().ok_or("no window")?;
+    let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&js_sys::Uint8Array::from(bytes)))?;
+    let Ok(bitmap) = JsFuture::from(js_sys::Promise::from(call(&window, "createImageBitmap", &[blob.into()])?)).await else { return Ok(None) };
+    let size = |key: &str| js_sys::Reflect::get(&bitmap, &key.into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let (w, h) = (size("width"), size("height"));
+    if w < 1.0 || h < 1.0 {
+        return Ok(None);
+    }
+    let [tw, th] = figcraft_ui_egui::place_queue::thumbnail_size(w, h, side);
+    let canvas: web_sys::HtmlCanvasElement = window.document().ok_or("no document")?.create_element("canvas")?.dyn_into()?;
+    canvas.set_width(tw);
+    canvas.set_height(th);
+    let ctx: JsValue = canvas.get_context("2d")?.ok_or("no 2d context")?.into();
+    js_sys::Reflect::set(&ctx, &"imageSmoothingQuality".into(), &"high".into())?;
+    let (tw_js, th_js) = (JsValue::from(tw), JsValue::from(th));
+    let drawn = call(&ctx, "drawImage", &[bitmap.clone(), 0.into(), 0.into(), tw_js.clone(), th_js.clone()]);
+    call(&bitmap, "close", &[])?;
+    drawn?;
+    let image = call(&ctx, "getImageData", &[0.into(), 0.into(), tw_js, th_js])?;
+    let data: js_sys::Uint8ClampedArray = js_sys::Reflect::get(&image, &"data".into())?.dyn_into()?;
+    Ok(Some(([tw as usize, th as usize], data.to_vec())))
 }
 
 /// The contents of a file the browser handed over, or why they can't be read.

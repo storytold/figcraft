@@ -117,6 +117,7 @@ delta_fields! {
         Board(Option<BoardItem>) => board via eq_opt_exact,
         ShowMask(bool) => show_mask via eq_plain,
         Markdown(Option<Shared<String>>) => markdown via eq_plain,
+        DocsUrl(Option<Shared<String>>) => docs_url via eq_plain,
         // Appended, so earlier postcard discriminants stay as they are; delta snapshots go only to
         // peers that announce `repeat` (`crate::message::REPEAT`).
         Repeat(Option<Box<Repeat>>) => repeat via eq_plain,
@@ -174,6 +175,7 @@ fn every_node_field_visited(n: &Node) {
         plugin_data: _,
         annotations: _,
         code_links: _,
+        docs_url: _,
         dev_resources: _,
         measurements: _,
         board: _,
@@ -236,7 +238,12 @@ fn eq_opt_exact<T: Serialize + PartialEq>(a: &Option<T>, b: &Option<T>) -> bool 
 }
 
 fn eq_paint(a: &Paint, b: &Paint) -> bool {
-    if a.visible != b.visible || a.blend != b.blend || !eq_f32(&a.opacity, &b.opacity) || !eq_f32(&a.color_alpha, &b.color_alpha) {
+    if a.visible != b.visible
+        || a.show_in_export != b.show_in_export
+        || a.blend != b.blend
+        || !eq_f32(&a.opacity, &b.opacity)
+        || !eq_f32(&a.color_alpha, &b.color_alpha)
+    {
         return false;
     }
     match (&a.kind, &b.kind) {
@@ -301,5 +308,5 @@ fn a_new_field_keeps_the_wire_tags_older_clients_know() {
     let (markdown, repeat) = (tag(FieldDelta::Markdown(None)), tag(FieldDelta::Repeat(None)));
     // Markdown's tag as builds before repeats sent it.
     assert_eq!(markdown, 45);
-    assert!(repeat > markdown);
+    assert!(repeat > markdown && repeat > tag(FieldDelta::DocsUrl(None)));
 }

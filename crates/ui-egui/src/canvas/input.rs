@@ -391,6 +391,10 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         pan_view(app, &ctx, pos, &mods, middle_down);
         return true;
     }
+    // Images waiting to be placed take the pointer from the tools.
+    if crate::place_queue::input(app, &ctx, resp, pos) {
+        return true;
+    }
     // A handle drag whose button went up ends first, wherever on the canvas the pointer is: over a
     // ruler or a comment pin, which take the pointer below, or over something drawn above the
     // canvas (the colour picker, a card). The handle had the press, so it has the release too.

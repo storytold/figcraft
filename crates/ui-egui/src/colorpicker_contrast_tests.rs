@@ -43,9 +43,10 @@ fn nodes(u: &mut Ui) -> Vec<Node> {
     u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes.into_iter().map(|(_, n)| n).collect()
 }
 
-/// The contrast the section reports ("Contrast 4.4:1, fails AA"), not its "Contrast" header.
+/// The contrast the section reports ("Contrast 4.4:1, fails AA"), not its "Contrast" header or
+/// its category menu.
 fn contrast_names(u: &mut Ui) -> Vec<String> {
-    nodes(u).iter().filter_map(|n| n.label().filter(|l| l.starts_with("Contrast ") || l.starts_with("Contrast:")).map(str::to_string)).collect()
+    nodes(u).iter().filter_map(|n| n.label().filter(|l| l.starts_with("Contrast") && l.contains(':')).map(str::to_string)).collect()
 }
 
 fn center_of(n: &Node) -> Pos2 {
@@ -89,6 +90,57 @@ fn grey_text_fails_aa_and_the_level_switches_to_aaa() {
     click(&mut u, "AAA");
     assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AAA"]);
     assert!(u.app.session.prefs.contrast_aaa, "the level is kept in the preferences");
+}
+
+#[test]
+fn a_category_picked_by_hand_changes_what_passes() {
+    let mut u = picker_on_grey_text(None, None);
+    click(&mut u, "Contrast");
+    let shows = |u: &mut Ui, text: &str| nodes(u).iter().any(|n| n.label() == Some(text) || n.value() == Some(text));
+    assert!(shows(&mut u, "AA needs 4.5:1"), "normal text by its size");
+    click(&mut u, "Contrast category");
+    click(&mut u, "Graphics");
+    assert_eq!(u.app.session.prefs.contrast_category, Some(figcraft_engine::contrast::Category::Graphics), "kept in the preferences");
+    assert!(shows(&mut u, "AA needs 3:1"), "graphics need less");
+    assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, passes AA"]);
+}
+
+#[test]
+fn a_click_on_a_failing_result_moves_the_colour_to_one_that_passes() {
+    let mut u = picker_on_grey_text(None, None);
+    let before = u.app.session.doc().unwrap().clone();
+    click(&mut u, "Contrast 4.4:1, fails AA");
+    let names = contrast_names(&mut u);
+    assert!(names.len() == 1 && names[0].ends_with("passes AA"), "{names:?}");
+    assert_ne!(u.app.session.doc().unwrap(), &before, "the fill changed");
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(contrast_names(&mut u), ["Contrast 4.4:1, fails AA"], "one undo step puts it back");
+}
+
+#[test]
+fn the_fix_keeps_a_translucent_fills_opacity() {
+    let mut u = picker_on_grey_text(None, None);
+    let Some(PickerTarget::Paint { ids, .. }) = &u.app.ui.picker else { panic!("the picker edits the text's fill") };
+    let t = ids[0];
+    // Light grey at 90% alpha in its colour and 90% paint opacity: failing on white, while darker
+    // greys at that alpha pass.
+    let paint = json!({"type": "solid", "color": "#AAAAAAE6", "opacity": 0.9});
+    u.app.session.execute("node.set", &json!({"id": t, "fills": [paint]})).unwrap();
+    let fill = |u: &Ui| u.app.session.doc().unwrap().node(t).unwrap().fills[0].clone();
+    let colour_alpha = |p: &figcraft_color::Paint| match &p.kind {
+        figcraft_color::PaintKind::Solid { color } => color.a,
+        _ => 1.0,
+    };
+    assert!(colour_alpha(&fill(&u)) < 1.0 && fill(&u).opacity < 1.0, "the alpha is in both the colour and the paint: {:?}", fill(&u));
+    // The alpha that shows: the paint's opacity folded into its colour's.
+    let alpha = |u: &Ui| fill(u).solid_color().unwrap().a;
+    let before = alpha(&u);
+    let names = contrast_names(&mut u);
+    assert!(names.len() == 1 && names[0].ends_with("fails AA"), "{names:?}");
+    click(&mut u, &names[0]);
+    assert!((alpha(&u) - before).abs() < 1e-3, "the fill's opacity is kept: {} vs {before}", alpha(&u));
+    let names = contrast_names(&mut u);
+    assert!(names.len() == 1 && names[0].ends_with("passes AA"), "{names:?}");
 }
 
 #[test]

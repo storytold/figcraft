@@ -598,6 +598,9 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
         if let Some(v) = boolean(p, "visible") {
             slot.visible = v;
         }
+        if let Some(v) = boolean(p, "showInExport") {
+            slot.show_in_export = v;
+        }
         if let Some(b) = blend(p, "blend") {
             slot.blend = b;
         }
@@ -709,7 +712,7 @@ pub(super) fn paint_copy(s: &mut Session, p: &Value, fills: bool) -> Result<Valu
     let ids = targets(s, p);
     let id = ids.first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
     let at = opt_index(cmd, p, "index")?;
-    let (paint, stroke) = {
+    let (mut paint, stroke) = {
         let doc = s.doc()?;
         let n = doc.get(id)?;
         // Regions selected in vector edit mode (in any of the edited layers): their own fills, as
@@ -728,11 +731,18 @@ pub(super) fn paint_copy(s: &mut Session, p: &Value, fills: bool) -> Result<Valu
     // An image paint names its data by key: take the data along, so a paste into another file has
     // it too. A pattern names a layer in this file, so the file is recorded with the copy.
     let mut images = std::collections::BTreeMap::new();
-    if let figcraft_color::PaintKind::Image(img) = &paint.kind
-        && let Some(d) = s.doc()?.images.get(&img.image)
-    {
-        let pinned = d.materialize().ok_or_else(|| bad(cmd, "copied image data is unavailable"))?;
-        images.insert(img.image.clone(), pinned);
+    if let figcraft_color::PaintKind::Image(img) = &mut paint.kind {
+        let doc = s.doc()?;
+        if let Some(data) = doc.images.get(&img.image) {
+            images.insert(img.image.clone(), data.materialize().ok_or_else(|| bad(cmd, "copied image data is unavailable"))?);
+        }
+        if let Some(r) = &img.rendition {
+            if let Some(data) = doc.images.get(&r.image).and_then(|d| d.materialize()) {
+                images.insert(r.image.clone(), data);
+            } else {
+                img.rendition = None;
+            }
+        }
     }
     s.clipboard.paint_images = images;
     s.clipboard.paint_source_doc = s.ds()?.uid;
@@ -767,30 +777,40 @@ pub(super) fn paint_paste(s: &mut Session, p: &Value, fills: bool) -> Result<Val
     }
     // An image paint names its data by key; a copy from another file brings the data with it.
     if let figcraft_color::PaintKind::Image(img) = &mut paint.kind {
-        let copied = img.image.clone();
-        if let Some(d) = s.clipboard.paint_images.get(&copied).cloned() {
-            let Some(raw) = d.bytes() else {
-                return Err(bad(cmd, "copied image data is unavailable"));
-            };
-            let d = figcraft_doc::ImageData::new(raw.clone(), d.width, d.height);
-            let doc = s.doc_mut()?;
-            // The destination may already use that key for different data (other layers keep
-            // that image): the pasted paint takes the copied data's content hash instead. That key
-            // can be taken too — images are usually keyed by their hash, so the copied key often
-            // is that hash — and then a numbered variant of it. Image keys become archive member
-            // names, which keep only letters and digits, so the number is appended plainly.
-            let base = if doc.images.get(&copied).is_some_and(|existing| existing != &d) { figcraft_format::image_hash(&raw) } else { copied };
-            let mut key = base.clone();
-            let mut n = 0u32;
-            while doc.images.get(&key).is_some_and(|existing| existing != &d) {
-                n = n.saturating_add(1);
-                if n > 999 {
-                    return Err(bad(cmd, "no free image key for the copied image"));
+        let mut place = |copied: String| -> Result<String> {
+            if let Some(d) = s.clipboard.paint_images.get(&copied).cloned() {
+                let Some(raw) = d.bytes() else {
+                    return Err(bad(cmd, "copied image data is unavailable"));
+                };
+                let d = figcraft_doc::ImageData::new(raw.clone(), d.width, d.height);
+                let doc = s.doc_mut()?;
+                // The destination may already use that key for different data (other layers keep
+                // that image): the pasted paint takes the copied data's content hash instead. That key
+                // can be taken too — images are usually keyed by their hash, so the copied key often
+                // is that hash — and then a numbered variant of it. Image keys become archive member
+                // names, which keep only letters and digits, so the number is appended plainly.
+                let base = if doc.images.get(&copied).is_some_and(|existing| existing != &d) { figcraft_format::image_hash(&raw) } else { copied };
+                let mut key = base.clone();
+                let mut n = 0u32;
+                while doc.images.get(&key).is_some_and(|existing| existing != &d) {
+                    n = n.saturating_add(1);
+                    if n > 999 {
+                        return Err(bad(cmd, "no free image key for the copied image"));
+                    }
+                    key = format!("{base}{n}");
                 }
-                key = format!("{base}{n}");
+                doc.images.entry(key.clone()).or_insert(d);
+                return Ok(key);
             }
-            doc.images.entry(key.clone()).or_insert(d);
-            img.image = key;
+            Ok(copied)
+        };
+        let previous = img.image.clone();
+        img.image = place(previous.clone())?;
+        if let Some(r) = &mut img.rendition {
+            if r.original == previous {
+                r.original = img.image.clone();
+            }
+            r.image = place(r.image.clone())?;
         }
     }
     let mut q = json!({"ids": ids, "paint": serde_json::to_value(paint).map_err(|e| bad(cmd, e.to_string()))?});

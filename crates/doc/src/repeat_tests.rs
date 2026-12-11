@@ -181,3 +181,20 @@ fn an_export_expands_only_the_repeats_it_draws() {
     );
     assert!(applied.node(hidden).is_none(), "hidden layers aren't copied");
 }
+
+/// A writer that keeps hidden layers (to show later) gets their repeats expanded too; one that
+/// leaves them out doesn't copy them at all.
+#[test]
+fn hidden_repeats_are_expanded_only_for_writers_that_keep_hidden_layers() {
+    let (mut d, groups, _) = nested(3, 1);
+    let page = d.first_page().unwrap();
+    d.get_mut(groups[0]).unwrap().visible = false;
+    // A shown repeat, so the export copy is made at all.
+    let other = d.create(page, NodeKind::Group, "Other", 0.0, 80.0, 10.0, 10.0).unwrap();
+    d.create(other, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(other).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 2, offset: 0.0 }));
+    let kept = d.with_repeats_applied_to(&[page], true).unwrap();
+    let hidden = kept.node(groups[0]).unwrap();
+    assert_eq!((hidden.repeat_shown(), hidden.children.len(), hidden.visible), (None, 3, false), "expanded, still hidden");
+    assert!(d.with_repeats_applied(&[page]).unwrap().node(groups[0]).is_none());
+}

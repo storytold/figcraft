@@ -212,7 +212,13 @@ impl Document {
     /// fitted, so the grain and pattern cells of the groups stay as drawn. Itself when there are
     /// none. Refuses to make more than [`MAX_APPLIED_LAYERS`] layers.
     pub fn with_repeats_applied(&self, roots: &[NodeId]) -> DocResult<Cow<'_, Document>> {
-        let shown = |i: &NodeId| self.node(*i).is_some_and(|n| n.visible);
+        self.with_repeats_applied_to(roots, false)
+    }
+
+    /// [`Document::with_repeats_applied`] for writers that also keep the hidden layers (to show
+    /// later) when `with_hidden`: those are kept and expanded too.
+    pub fn with_repeats_applied_to(&self, roots: &[NodeId], with_hidden: bool) -> DocResult<Cow<'_, Document>> {
+        let shown = |i: &NodeId| self.node(*i).is_some_and(|n| with_hidden || n.visible);
         // The layers drawn and the tops they are drawn from, and the hidden layers among them.
         let (mut drawn, mut hidden) = (HashSet::new(), Vec::new());
         let (mut todo, mut tops) = (roots.to_vec(), Vec::new());
@@ -259,7 +265,7 @@ impl Document {
                 made += d.expand_repeat(id, MAX_APPLIED_LAYERS - made)?;
                 let Some(n) = d.node(id) else { continue };
                 let next: Vec<NodeId> =
-                    n.children.iter().copied().filter(|c| d.node(*c).is_some_and(|c| c.visible)).chain(drawn_sources(&d, n)).collect();
+                    n.children.iter().copied().filter(|c| d.node(*c).is_some_and(|c| with_hidden || c.visible)).chain(drawn_sources(&d, n)).collect();
                 walk.extend(next);
             }
         }

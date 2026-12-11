@@ -452,7 +452,16 @@ fn library_keys(msg: &Kv, json: &mut Value) {
                 "FRAME" => n.get("isStateGroup").and_then(Kv::bool) == Some(true),
                 _ => false,
             };
-            let key = n.get("key").and_then(Kv::str).filter(|k| main && !k.is_empty() && k.len() <= 256)?;
+            if !main {
+                return None;
+            }
+            // A native copy names a published main with componentKey. Older exports used key.
+            // sourceLibraryKey identifies the whole library and cannot identify one of its assets.
+            let key = n
+                .get("componentKey")
+                .and_then(Kv::str)
+                .filter(|k| k.len() == 40 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+                .or_else(|| n.get("key").and_then(Kv::str).filter(|k| !k.is_empty() && k.len() <= 256))?;
             Some((origin(n.get("guid")?)?, key))
         })
         .collect();

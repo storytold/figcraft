@@ -232,6 +232,44 @@ fn colours_at(s: &Session, ids: &[NodeId], points: &[(f64, f64)]) -> Vec<[u8; 4]
     points.iter().map(|(x, y)| at(*x, *y).map_or([0; 4], |c| [c.red(), c.green(), c.blue(), c.alpha()])).collect()
 }
 
+/// A cut mask's image stays where it was: the group's box is only final once its operands stop
+/// masking, and the picture is cropped to that box. In a layout a turned circle gets a cut area for
+/// a cutter inside it; outside one, a cutter reaching past a mask grows the group.
+#[test]
+fn a_cut_mask_keeps_its_image_where_it_was() {
+    // (in an auto layout frame, the cutter's x, y, width and height from the circle's centre)
+    for (laid_out, [x, y, w, h]) in [(true, [-10.0, -10.0, 20.0, 20.0]), (false, [20.0, -10.0, 150.0, 20.0])] {
+        let why = format!("laid out {laid_out}");
+        let mut s = Session::new();
+        let image = image_layer(&mut s);
+        let fills = s.doc().unwrap().node(image).unwrap().fills.clone();
+        ex(&mut s, "node.set", json!({"id": image, "props": {"visible": false}}));
+        let mut circle = json!({"x": 0, "y": 0, "width": 100, "height": 100});
+        if laid_out {
+            let frame = ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 200, "props": {"layout": "horizontal"}}));
+            circle["parent"] = json!(id_of(&frame["id"]).unwrap().0);
+        }
+        let circle = id_of(&ex(&mut s, "shape.ellipse", circle)["id"]).unwrap();
+        ex(&mut s, "node.set", json!({"id": circle, "props": {"fills": fills, "rotation": 45}}));
+        let centre = s.doc().unwrap().world_bounds(circle).unwrap().center();
+        let points = [(-30.0, 0.0), (0.0, -30.0), (0.0, 30.0), (-20.0, 20.0)].map(|(dx, dy)| (centre.x + dx, centre.y + dy));
+        let before = colours_at(&s, &[circle], &points);
+        assert!(before.iter().all(|c| c[3] == 255), "{why}: the points are on the picture: {before:?}");
+        ex(&mut s, "node.set", json!({"id": circle, "props": {"isMask": true}}));
+        let cutter = ex(&mut s, "shape.rectangle", json!({"x": centre.x + x, "y": centre.y + y, "width": w, "height": h}));
+        let cutter = id_of(&cutter["id"]).unwrap();
+        let g = id_of(&ex(&mut s, "bool.subtractEach", json!({"ids": [cutter, circle]}))["ids"][0]).unwrap();
+        assert!(s.doc().unwrap().node(g).unwrap().is_mask, "{why}");
+        // Drawn as a plain layer, to look at its pixels.
+        ex(&mut s, "node.set", json!({"id": g, "props": {"isMask": false}}));
+        let after = colours_at(&s, &[g], &points);
+        for ((p, b), a) in points.iter().zip(&before).zip(&after) {
+            let close = b.iter().zip(a).all(|(b, a)| b.abs_diff(*a) <= 3);
+            assert!(close, "{why}: at {p:?} the result shows the picture as it was: {b:?} became {a:?}");
+        }
+    }
+}
+
 /// How the image layer of a case is drawn before the boolean operation.
 #[derive(Clone, Copy, Debug)]
 enum Picture {

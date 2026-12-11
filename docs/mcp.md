@@ -460,6 +460,18 @@ whatever FigCraft's settings say, as above.
   `isolation:isolate`, a PDF isolated group). Plus darker is exact in renders and pixel exports;
   PDF has no such mode (multiply) and SVG writes the CSS `plus-darker` keyword. Inspecting a layer
   reports a paint's `blend` when it isn't normal.
+- **Fills hidden from exports**: a fill with `showInExport: false` (`fill.set {index,
+  showInExport}`, also on a vector's `regions`, or in a paint passed to `node.set {fills}` or a
+  text's `textFills`) still draws on the canvas, but the PNG, JPG, WebP, SVG, PDF and Vector
+  Drawable exports, the Export panel's preview and Copy as PNG leave it out, so an export of a
+  frame is transparent where that fill was (white in a JPG). Screenshots (`screenshot`), the
+  component playground's preview and an offline prototype (`file.exportPrototypeHtml`) show it,
+  as the canvas does. Each fill row, and the Fill row of a selected text range, has a "Hide from
+  exports" toggle button for it. Inspecting a layer reports the flag on such a fill, so a fill read
+  and written back keeps it. A Penpot export keeps it for a frame whose fills are all hidden from
+  exports, through Penpot's frame setting, and a Penpot import reads that setting back. `.fig` files
+  have no such setting, and Penpot has none for other layers or for some of a frame's fills: those
+  exports write the fill as an ordinary one and say so in their `warnings`.
 - **Drop shadows** hide behind what their layer covers, its fills (translucent and 0% ones too)
   and strokes, unless the effect has `showBehind: true`; groups, and layers whose pixels a layer
   blur or texture moves, hide them behind their pixels instead. SVG exports cut them out the same
@@ -494,7 +506,16 @@ whatever FigCraft's settings say, as above.
   `image.deletePreset {name}` removes one and `image.presets` lists both kinds.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode
-  on the canvas. The crop itself is the paint's `crop` transform (`fill.set`).
+  on the canvas. The crop itself is the paint's `crop` transform (`fill.set`). Crop mode's bar runs
+  three more, each one undo step that keeps the picture where it is on the page:
+  `image.cropRatio {ids?, index?, ratio}` (`original`, `"w:h"` such as `"16:9"`, or a number) gives
+  the layer's box that aspect ratio at about its area, centred and kept on the image;
+  `image.cropZoom {ids?, index?, zoom}` (1–5, 1 is the image just covering the box) scales the image
+  about the middle of the box; `image.resizeToFit {ids?, index?}` sizes the layer to the image's
+  whole rectangle. The ratio and Resize to fit return `{width, height}`, the size the layer took;
+  like a resize they set a fixed size and let go of a size bound to a variable. They refuse a text
+  layer (its box follows its text), a box its auto layout won't let it take (a minimum or maximum
+  size) and a ratio too far out to draw, and then change nothing.
   `image.vectorize {ids?, colors? (1–32, default 8), detail? (0–1, default 0.5), keepOriginal?}`
   traces each layer's visible image fills, as they draw in its box, into a group of filled vector
   layers in its place, one per colour, the largest area at the bottom and each reaching under the
@@ -846,7 +867,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), a group's repeat (`repeat: {kind: radial\|horizontal\|vertical, count, offset}` or `null`: its layers drawn `count` times around a circle `offset` below its centre or in a row or column `offset` apart; repeats inside repeats draw at most 10,000 copies together, and an edit that would take one past that (a new repeat, a move into a repeated group) is refused; `get_node` shows `repeat.drawn: false` for one a file brings in; `run_command` `object.applyRepeat` makes the copies real layers, the copies of several layers each in a group of their own, outer repeats before the ones in them (refused when holding the copies would change the box of a group a pattern tiles), and `object.ungroup` refuses a repeated group until then; SVG and PDF export write the copies of the layers they export as those layers), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
-| `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; `id` reads that one as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
+| `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; the guideline documents of enabled libraries follow as `{library, name, markdown}`; `id` reads one of the file's as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
 | `export_assets {ids?, dir?, dryRun?}` | Write the selection's images and vectors into `dir` as files named by their content: see [Asset handoff](#asset-handoff). |
 | `compare_design {image, id?, density?, tolerance?}` | Compare a capture of the built page with a frame, on this computer: see [Visual verification](#visual-verification). |
@@ -995,7 +1016,7 @@ without these options the output stays sparse. `outline: true` cannot be combine
 An agent can start from a template instead of an empty page. `run_command {command: "template.list"}`
 returns the starter templates, each `{id, name, description, kind, size}` (`kind`: `app`, `website`,
 `kit` or `media`): `mobile-app`, `landing-page`, `dashboard`, `design-system`, `wireframe-kit`,
-`social-posts`, `slides` and `icon-set`. `run_command {command: "file.newFromTemplate", params:
+`social-posts`, `slides`, `icon-set` and `watch-face`. `run_command {command: "file.newFromTemplate", params:
 {template, name?}}` builds one as a new, unsaved document, makes it the active one and returns
 `{index, template}`; open documents are left alone. The templates are built in code from the same
 commands an agent uses (frames with auto layout, components and instances, colour and text styles,
@@ -1367,6 +1388,15 @@ when), so agents read them whole: the `design_documents` tool, and a `figcraft:/
 resource per document in `resources/list`. The in-app agent is sent them with every conversation
 ([harness](harness.md)).
 
+A library carries its file's documents as guidelines: `library.publish` takes every document with
+text along (but those whose name starts with `.` or `_`), and an edit of one alone is a change to
+publish. In a file that enables the library, `design_documents` lists them after the file's own,
+each as `{library, name, markdown}` with the library's name, and `unavailable: [{library, error}]`
+names a library whose guidelines couldn't be read. `library.list {documents: true}` gives each
+enabled library's `documents: [{name, markdown}]`; when a team library's server can't be asked
+(confined to automation roots, offline) they come from the version the file already has. The
+Assets panel's publish form lists the documents that go along under Guidelines.
+
 ### Sections, handoff and arrow keys
 
 `run_command` with `object.wrapInSection {ids?, name?}` (Wrap in new section: layers on the page or
@@ -1424,6 +1454,51 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   given, are or are in; default the selection) out of the library the file publishes, or let them
   back in (`on: false`; without `on` it toggles). The sign of it is the name: hiding puts a `.`
   before it, showing takes the leading `.` and `_` away. Returns `{ids, hidden}`; one undo step.
+- `component.multiEditVariants {on?}` → `{on}` (Alt+Shift+Cmd/Ctrl+M): edit matching layers in
+  all variants. While on, an edit to a layer inside a variant also goes to the layer at the same
+  name path in every other variant of its set: the same names from the variant down, and the same
+  place among layers of the same name beside it. Variants without one are left alone. Only the
+  fields the edit changed go over (a stroke weight leaves the stroke's alignment and dashes alone, a
+  font size the letter spacing, a variable bound to one field the other bindings), and only those
+  the matching layer has, whatever its type (auto layout only to frames, corner radii only where
+  corners round, a corner style and one corner's radius only to rectangular layers; a radius rounds
+  a vector's points; the radius field sets every corner, one corner's field or canvas handle leaves the others). A
+  colour goes over whole, and so does a fill or stroke changed into another kind (a colour into a
+  gradient); a fill or stroke list unlike the edited layer's (another length, a gradient where a
+  colour was edited) takes the edited layer's list. A fill set this way takes the matching layer's
+  fill off its variable and reaches every one of its characters. A variable bound or unbound goes
+  to the same field, whichever name the matching layer binds it by, and each paint keeps its own
+  opacity (a text's own character fills included). A variable bound again goes over too, though
+  the edited layer had it already, and so does an unbinding where it had none; a binding goes only
+  from the layers the command named, not from layers a new layer's `props` or a resize touched. A
+  style applied to whole layers (`style.apply`, `library.applyStyle`, or a style property such as
+  `fillStyle` set with `node.set`, `null` unlinking) is applied to each matching layer, its paints
+  and what it unbinds included; a text style goes only from the text layers that took it whole, not
+  from other layers in the selection. Styling characters or paragraphs stays in its variant: a
+  `start`/`end` range (`text.style`, `style.apply`, `style.detach`, `node.set`), the selected
+  characters of the text being edited (even all of them), or the paragraphs a list, direction or
+  wrap command edits while editing; a text style applied so stays whole, paragraph spacing
+  included, as do the variables such styling lets go of, and other commands' layer-wide fields
+  still go over. Of text edited on the canvas or through `text.edit.*` only the typing goes over,
+  into each matching text's own styled text: each changed span is replaced on its own, the new
+  characters styled as where they land, and the characters both keep keep their styling and
+  variables (only a variable bound to the text itself lets go). A library's style or variable
+  counts once per layer that takes it, and a library variable unbound counts once per layer it
+  leaves. A move or turn goes to each
+  layer from where it is, along the parent's axes; a new size resizes each layer as the W and H
+  fields do (an auto-width text or a hugging frame becomes fixed, a vector's path scales, children
+  move by their constraints). Size and place that follow from something else stay each layer's
+  own: new text, a vector's points edited (vector edit mode, path commands, a new `path`), a
+  parent's resize,
+  hugging or filling. It is
+  the same undo step as the edit, for commands, canvas drags and resizes, and text typed on the
+  canvas (the other variants take the text when the edit ends). A layer inside an instance takes
+  only what an instance overrides (its fill, not its place). What changes the tree stays in its
+  variant: adding, removing or reordering layers, detaching or swapping an instance, changing a
+  layer's type, a vector's path, and file, version, branch, live-session and library commands
+  (applying a library's style or variable to a layer, `library.applyStyle` and
+  `library.bindVariable`, is an edit like any other and goes over). A
+  mode of the file's window, never saved; without `on` it toggles.
 - New files and pages: `file.new` gives its page the colour `#F5F5F5`. Only the app with its dark
   theme showing makes it `#1E1E1E`; headless sessions (the CLI, this server) have no theme.
   `page.add` gives the new page the current page's colour, wherever it runs. Text made with `text.create` or `node.create` is black whatever the page here; in the
@@ -1464,6 +1539,13 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   with the file and opens it for everyone, whichever page the saver was on).
 - `component.list`: each component's `folder` (the Assets panel's folders: its page, the frames
   holding it, then its name's slash parts) and `label` (the name on its tile).
+- `component.map`: the design-system map. Each component not in a set and each component set (a
+  variant counts as its set, so a variant nesting another of its set makes the set use itself),
+  library copies included, sorted by name, with `uses` (the components and sets whose instances
+  its layers hold, not counting layers of those nested instances unless swapped there),
+  `usedBy`, and `missing` (`"description"`, `"docsUrl"`: the documentation it lacks; empty for
+  library copies, which the file can't document). `designSystem.open` shows the same map in the
+  Assets panel.
 - `view.contextMenu` (`Shift+F10`): the selection's context menu, at its layer row when the layers
   panel has the keyboard (after F6 or a click on a row), else on the canvas below the selection; the
   menu takes the keyboard and gives it back when it closes (no-op headless).
@@ -3110,15 +3192,17 @@ through the outlines of its layers.
 
 ### Brushes and pen pressure
 
-- `stroke.brush {ids?, preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}` draws a
+- `stroke.brush {ids?, preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?, reversed?}` draws a
   layer's stroke with a brush (`preset: null` back to a plain stroke; a layer without a stroke gets
   a black one); `node.set {brush}` takes the same (a preset id, an object or `null`) and `get_node`
   shows `brush`. Stretch brushes bend one shape along each subpath: `taper`, `ink`, `ribbon`,
   `bristle`. Scatter brushes drop copies along it every `spacing` stroke weights (default 1.5; at
   most 5,000 copies a path): `dots`, `stars`, `confetti`, `leaves`, varied by `sizeJitter` (0–1),
   `rotationJitter` (0–1, up to half a turn) and `scatter` (0–4 weights off the path), repeatably
-  from `seed`. The stroke weight sets the brush's size and a width profile scales it along the
-  path. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
+  from `seed`. `reversed: true` draws the brush from the path's end to its start: a stretch shape
+  turned end for end, scatter copies laid from the end and pointing back (the stroke panel's
+  direction button next to the brush). The stroke weight sets the brush's size and a width profile
+  scales it along the path, staying with the path when the brush is reversed. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
   flattens them; dashes don't apply to brushes. The layer's caps and joins don't change a brush,
   but a point's own (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) do: a stretch brush draws a
   point's join on the outside of a bend there, on each strand of the brush and as far out as the
@@ -3173,16 +3257,25 @@ characters still inherit. Each mutating command is one undo step (an interaction
 
 ### Colour contrast
 
-`inspect.contrast {id, at?}` reads what the colour picker's contrast row shows: the WCAG 2 ratio of
-a layer's fills against the nearest solid colour behind it (a layer painted below it, its frame or
-the page). The fills are composited by their alpha, paint opacity and layer opacity first; `at` (a
-character index) reads a text range's fill and size. It returns `{ratio, color, backdrop, text,
-needed: {AA, AAA}, passes: {AA, AAA}}`: `ratio` rounded down to two decimals, `color` the fill as it
-shows, `text` `normal`, `large` (24 px, or 18.66 px at weight 700 or more) or null for a layer that
-isn't text. Text needs 4.5:1 at AA and 7:1 at AAA (large text 3:1 and 4.5:1); other layers 3:1 at
-both levels. When there is no single colour to compare (a gradient, image or blend mode in the fills
-or behind the layer, or characters in different colours) it fails instead of guessing. It changes
-nothing.
+`inspect.contrast {id, at?, category?, fill?}` reads what the colour picker's contrast row shows: the WCAG 2
+ratio of a layer's fills against the nearest solid colour behind it (a layer painted below it, its
+frame or the page). The fills are composited by their alpha, paint opacity and layer opacity first;
+`at` (a character index) reads a text range's fill and size. It returns `{ratio, color, backdrop,
+text, category, needed: {AA, AAA}, passes: {AA, AAA}, nearest: {AA, AAA}}`: `ratio` rounded down to
+two decimals, `color` the fill as it shows, `text` `normal`, `large` (24 px, or 18.66 px at weight
+700 or more) or null for a layer that isn't text. `category` is what the ratio is judged as:
+`large`, `normal` or `graphics`, by default the layer's own (its text by size, anything else
+graphics), or the one passed, as the picker's category menu picks it by hand. Normal text needs
+4.5:1 at AA and 7:1 at AAA, large text 3:1 and 4.5:1, graphics 3:1 at both levels. `nearest` gives,
+for each level, the hex colour a fill would need to pass: with `fill` (an index), that fill of the
+layer with the others kept, as the picker edits it; without, one fill in place of the layer's (or
+the range's). The hex carries the fill's alpha with its paint opacity folded in, so set it with
+the paint's opacity at 1. Of the same hue and alpha, it is the step nearest the current colour on
+the colour area's saturation by brightness square (1% steps), what a click on a failing result in
+the picker applies; the current colour when it already passes as hex, null when no colour of that
+hue does or that fill isn't a visible solid colour. When there is no
+single colour to compare (a gradient, image or blend mode in the fills or behind the layer, or
+characters in different colours) it fails instead of guessing. It changes nothing.
 
 ### Paint, effect and layout grid lists
 

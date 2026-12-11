@@ -16,6 +16,11 @@ pub trait ImageLoader: Send + Sync + std::fmt::Debug {
     /// single member on demand). Returns `None` if missing, over cap, or hash-mismatched.
     fn load(&self, key: &str) -> Option<Arc<Vec<u8>>>;
 
+    /// Whether this member has readable bytes in the current backing store.
+    fn available(&self, key: &str) -> bool {
+        self.load(key).is_some()
+    }
+
     /// Stream the encoded bytes for `key` directly into `out` without retaining them in the
     /// store's LRU cache. Returns `Ok(true)` if the member was streamed, `Ok(false)` if absent.
     fn stream_to(&self, key: &str, out: &mut dyn Write) -> std::io::Result<bool>;
@@ -81,6 +86,28 @@ impl PartialEq for ImageData {
 }
 
 impl ImageData {
+    /// Formats for which an authored still preserves the source's playback behavior.
+    pub fn is_still_png_or_jpeg(bytes: &[u8]) -> bool {
+        if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            return true;
+        }
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return false;
+        }
+        let mut chunks = &bytes[8..];
+        while let Some(header) = chunks.get(..8) {
+            let Ok(len) = <[u8; 4]>::try_from(&header[..4]) else { return false };
+            match &header[4..] {
+                b"acTL" => return false,
+                b"IDAT" => return true,
+                _ => {}
+            }
+            let Some(rest) = chunks.get((u32::from_be_bytes(len) as usize).saturating_add(12)..) else { return false };
+            chunks = rest;
+        }
+        false
+    }
+
     /// Largest encoded image a document takes from outside: an image member of a `.fig` or
     /// `.sketch` file, an image file a REST import reads, an image entry from a live session.
     pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -100,6 +127,14 @@ impl ImageData {
         match &self.source {
             ImageSource::InMemory(b) => Some(Arc::clone(b)),
             ImageSource::Lazy { key, loader, .. } => loader.load(key),
+        }
+    }
+
+    /// Verify availability without retaining the bytes for every render pass.
+    pub fn bytes_available(&self) -> bool {
+        match &self.source {
+            ImageSource::InMemory(_) => true,
+            ImageSource::Lazy { key, loader, .. } => loader.available(key),
         }
     }
 

@@ -46,11 +46,14 @@ mod cycles;
 mod diff;
 mod guard;
 mod instances;
+mod map;
+mod multi_edit;
 mod patch;
 mod rebase;
 mod sync;
 mod variants;
 
+pub(crate) use cycles::RelinkGraph;
 pub use cycles::{
     break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, would_contain_itself,
 };
@@ -59,6 +62,8 @@ pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_defa
 pub use guard::{check_override_edit, check_slot_edit, check_structure_edit, refused_override, slot_refusal, unlink_layers};
 pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
 pub(crate) use instances::{copy_group, path_map};
+pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
+pub use multi_edit::{VariantEdit, mirror_variant_edits};
 pub use patch::sync_after_edit;
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};
@@ -66,7 +71,9 @@ pub(crate) use patch::{FULL_REBUILD, PATCHED};
 use rebase::RebaseSources;
 pub use rebase::{MainPaths, rebase_instance, rebase_instance_with};
 pub use sync::keep_text_overrides;
-pub use variants::{default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props};
+pub use variants::{
+    default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props, variants_with,
+};
 
 /// Nesting limit for instances inside instances.
 const MAX_DEPTH: usize = 16;
@@ -106,6 +113,14 @@ fn is_instance(doc: &Document, id: NodeId) -> bool {
 /// A slot (inside an instance) whose children are the instance's own content.
 pub(crate) fn holds_content(n: &Node) -> bool {
     n.overrides.contains(SLOT)
+}
+
+/// Detaching an instance is an explicit choice. Its frame must not be relinked by a later
+/// design paste or an enabled component library.
+pub(crate) fn forget_pasted_main(n: &mut Node) {
+    for key in ["fig.main", "fig.mainFile", figcraft_doc::FIGMA_MAIN_KEY, figcraft_doc::FIGMA_MAIN_PROPS] {
+        n.plugin_data.remove(key);
+    }
 }
 
 /// `id` and its ancestors, up to the nearest slot above it that holds an instance's own content:
@@ -273,6 +288,29 @@ pub fn instances_of(doc: &Document, component: NodeId) -> Vec<NodeId> {
 /// The component set a variant belongs to.
 pub fn variant_set(doc: &Document, component: NodeId) -> Option<NodeId> {
     doc.node(component).and_then(|c| c.parent).filter(|p| doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. })))
+}
+
+/// The description and documentation link shown for `id` (trimmed, empty when none): a component's
+/// or set's own, an instance's main component's. A variant without one takes its set's, each on
+/// its own.
+pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
+    let main = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => *component,
+        _ => id,
+    };
+    let (mut description, mut url) = (String::new(), String::new());
+    let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
+    for c in [Some(main), set].into_iter().flatten() {
+        let Some(n) = doc.node(c) else { continue };
+        let (NodeKind::Component { description: d, .. } | NodeKind::ComponentSet { description: d }) = &n.kind else { continue };
+        if description.is_empty() {
+            description = d.trim().to_string();
+        }
+        if url.is_empty() {
+            url = n.docs_url().trim().to_string();
+        }
+    }
+    (description, url)
 }
 
 /// The layer name a fresh instance of `component` gets: the set's name for variants.

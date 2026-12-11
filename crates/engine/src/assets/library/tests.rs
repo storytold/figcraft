@@ -889,3 +889,51 @@ fn a_code_shader_in_an_effect_style_carries_through_a_library() {
     assert!(matches!(sh.code(), Some(Ok(p)) if p.reads(figcraft_doc::ShaderInput::Time)), "it still plays");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A library carries its file's guideline documents (but those named to stay private); a file
+/// using it reads them, and a guideline edit alone is a change worth a new version.
+#[test]
+fn guideline_documents_go_with_the_library() {
+    let d = dir("guidelines");
+    let path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    kit(&mut lib);
+    let voice = idv(&ex(&mut lib, "node.create", json!({"type": "document", "name": "Voice", "markdown": "Short sentences."})));
+    ex(&mut lib, "node.create", json!({"type": "document", "name": "_Notes", "markdown": "Not ready."}));
+    publish_to(&mut lib, &path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    assert!(ex(&mut s, "library.list", json!({}))["libraries"][0].get("documents").is_none(), "only when asked");
+    let docs = ex(&mut s, "library.list", json!({"documents": true}))["libraries"][0]["documents"].clone();
+    assert_eq!(docs, json!([{"name": "Voice", "markdown": "Short sentences."}]));
+
+    ex(&mut lib, "node.set", json!({"id": voice, "props": {"markdown": "Short sentences. No jargon."}}));
+    assert_eq!(ex(&mut lib, "library.publish", json!({}))["version"], 2, "a guideline edit alone publishes");
+    ex(&mut lib, "file.save", json!({}));
+    let docs = ex(&mut s, "library.list", json!({"documents": true}))["libraries"][0]["documents"].clone();
+    assert_eq!(docs[0]["markdown"], "Short sentences. No jargon.");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Confined to automation roots, a team library's server isn't asked for a newer version, but the
+/// guidelines of the version this file already has are still read.
+#[test]
+fn a_cached_team_library_gives_its_guidelines_when_confined() {
+    let mut lib = Session::new();
+    kit(&mut lib);
+    ex(&mut lib, "node.create", json!({"type": "document", "name": "Voice", "markdown": "Short sentences."}));
+    ex(&mut lib, "library.publish", json!({}));
+    let published = lib.doc().unwrap().published.clone().unwrap();
+    let link = "figcraft://library.test/guidelines";
+    let mut s = Session::new();
+    s.libraries.insert(link, Ok(published));
+    ex(&mut s, "library.add", json!({"path": link}));
+    let d = dir("guidelines-confined");
+    let roots = Arc::new(crate::file_access::Roots::new(&[], &[path_str(&d)]).unwrap());
+    let l = crate::file_access::confined(Some(&roots), || ex(&mut s, "library.list", json!({"documents": true})));
+    let entry = &l["libraries"][0];
+    assert!(entry["error"].as_str().is_some_and(|e| e.contains(crate::file_access::NETWORK_REFUSED)), "{l}");
+    assert_eq!(entry["documents"], json!([{"name": "Voice", "markdown": "Short sentences."}]), "{l}");
+    let _ = std::fs::remove_dir_all(&d);
+}

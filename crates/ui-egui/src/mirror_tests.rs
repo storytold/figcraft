@@ -378,6 +378,7 @@ struct AssetsLayout {
     search_field: (f32, f32),
     search_text: f32,
     libraries_button: f32,
+    map_button: f32,
     folder_chevron: (f32, f32),
     folder_name: f32,
     tile: (f32, f32),
@@ -405,10 +406,12 @@ fn assets_layout(u: &mut Ui) -> AssetsLayout {
     let (style_name, brand) = text_span(u, &shapes, "Brand");
     let style_swatch = marks_at(u, &shapes, brand.center().y, 30.0);
     let libraries = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Libraries").expect("the Libraries button");
+    let map = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Design system map").expect("the map button");
     AssetsLayout {
         search_field,
         search_text,
         libraries_button: from_start(u, libraries.x),
+        map_button: from_start(u, map.x),
         folder_chevron,
         folder_name,
         tile,
@@ -427,12 +430,13 @@ fn the_assets_panel_mirrors_from_its_right_end() {
     let mut english = assets_ui(false);
     let ltr = assets_layout(&mut english);
     // English, from the panel's left edge (its 1 pt border first), as before: the search field
-    // with its magnifier and hint, the Libraries button after it, the folder's chevron and name,
-    // the first tile and its name, the style's swatch and name.
+    // with its magnifier and hint, the design-system map and Libraries buttons after it, the
+    // folder's chevron and name, the first tile and its name, the style's swatch and name.
     let english_layout = AssetsLayout {
-        search_field: (13.0, 194.0),
+        search_field: (13.0, 166.0),
         search_text: 37.0,
         libraries_button: 212.0,
+        map_button: 184.0,
         folder_chevron: (19.0, 25.0),
         folder_name: 34.0,
         tile: (17.0, 115.5),

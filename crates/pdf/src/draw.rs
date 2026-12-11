@@ -542,16 +542,17 @@ impl<'a> Exporter<'a> {
     /// The PDF image for an image paint and its pixel size (cached per image + adjustments).
     fn image(&mut self, img: &ImagePaint) -> Option<(Image, u32, u32)> {
         let ink = self.ink();
-        let key = format!("{}|{:?}|{ink:?}", img.image, img.filters);
+        let (hash, filters) = self.doc.rendered_image(img);
+        let key = format!("{hash}|{filters:?}|{ink:?}");
         if let Some(i) = self.images.get(&key) {
             return i.clone();
         }
-        let data = self.doc.images.get(&img.image);
+        let data = self.doc.images.get(hash);
         // Decoding through the renderer checks the image is readable and applies adjustments.
-        let made = figcraft_render::images::get(&img.image, data, &img.filters, self.doc.color_profile).map(|pm| {
+        let made = figcraft_render::images::get(hash, data, filters, self.doc.color_profile).map(|pm| {
             let (pw, ph) = (pm.width(), pm.height());
             // Unadjusted RGB images embed their original bytes (JPEG stays JPEG).
-            let original = data.filter(|_| img.filters.is_identity() && ink == Ink::Rgb).and_then(|d| {
+            let original = data.filter(|_| filters.is_identity() && ink == Ink::Rgb).and_then(|d| {
                 let raw = d.bytes()?;
                 let kind = sniff(&raw);
                 let bytes = krilla::Data::from(raw);

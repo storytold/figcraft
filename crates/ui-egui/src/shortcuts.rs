@@ -227,7 +227,10 @@ pub(crate) fn handle_input(
                 }
             }
             Event::Cut => cut(app, ctx.input(|i| i.modifiers)),
-            Event::Paste(text) if !paste.drop_text => crate::menus::paste(app, Some(text), None),
+            Event::Paste(text) if !paste.drop_text => {
+                let (full, allow_css) = crate::framework::full_canvas_event(app, ctx, text);
+                crate::menus::paste_event(app, Some(full.as_deref().unwrap_or(text)), None, allow_css);
+            }
             Event::Key { key, physical_key, pressed: true, modifiers, repeat }
                 if key_event(app, *key, *physical_key, *modifiers, *repeat, now, ctx) =>
             {
@@ -511,6 +514,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         return true;
     }
     if key == Key::Escape && crate::selection_spacing::cancel(app, ctx) {
+        return true;
+    }
+    // Images waiting to be placed: Escape drops the rest.
+    if key == Key::Escape && crate::place_queue::cancel(app) {
         return true;
     }
     // The colour picker open: Escape closes it here, before the binding deselects — unless one of

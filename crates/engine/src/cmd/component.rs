@@ -184,6 +184,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             hide_when_publishing
         ),
+        spec!(
+            "component.multiEditVariants",
+            "Edit matching layers in all variants",
+            "{on? (default: toggle)}  while on, an edit to a layer inside a variant also goes to the layers with the same name path in every other variant of its set (only the fields it changed, where the matching layer has them; variants without one are left alone), in the same undo step; what changes the tree (adding, removing, reordering, detaching, swapping, changing a layer's type) stays in its variant. A mode of this file's window, not saved → {on}",
+            false,
+            |s, p| super::view::toggle(s, p, "component.multiEditVariants")
+        ),
         spec!("component.detach", "Detach instance", "{ids?}", true, detach),
         spec!("component.resetInstance", "Reset all changes", "{ids?}", true, reset_instance),
         spec!(
@@ -308,6 +315,27 @@ pub fn specs() -> Vec<CommandSpec> {
                     })
                     .collect(),
             ))
+            }
+        ),
+        spec!(
+            "component.map",
+            "List component dependencies",
+            "{} → {components: [{id, name, type, library?, uses: [ids of the components and sets its layers place instances of, nested instances swapped there included], usedBy: [ids], missing: [\"description\" | \"docsUrl\": the documentation it lacks; none for library copies]}]}  (components not in a set and component sets, by name; a variant counts as its set, so a variant nesting another of its set makes the set use itself; designSystem.open shows it)",
+            false,
+            |s, _| {
+                let doc = s.doc()?;
+                let rows: Vec<Value> = crate::components::dependency_map(doc)
+                    .into_iter()
+                    .filter_map(|e| {
+                        let n = doc.node(e.id)?;
+                        let mut v = json!({"id": e.id, "name": n.name, "type": n.kind.type_name(), "uses": e.uses, "usedBy": e.used_by, "missing": e.missing});
+                        if doc.is_remote(e.id) {
+                            v["library"] = json!(true);
+                        }
+                        Some(v)
+                    })
+                    .collect();
+                Ok(json!({"components": rows}))
             }
         ),
     ]

@@ -352,6 +352,10 @@ fn command_row(id: &str, label: String) -> ActionRow {
 /// Most rows a search shows (the best matches).
 const MAX_HITS: usize = 60;
 
+/// Commands that only return data, which a palette row would drop, for automation alone; each
+/// has a command that shows the same in the app (`component.map`: `designSystem.open`).
+const DATA_ONLY: &[&str] = &["component.map"];
+
 /// Commands grouped by top-level menu, filtered by the query. Without one, the menus' items in
 /// catalog order; a search covers every command (the engine's and the UI's own, "Other" for those
 /// no menu lists, except those that need parameters or read like a menu item), best matches first
@@ -370,6 +374,7 @@ pub(crate) fn command_sections(q: &str) -> Vec<(String, Vec<ActionRow>)> {
     let engine = figcraft_engine::all_commands()
         .iter()
         .filter(|c| !figcraft_engine::cmd::needs_params(c.id) || super::ASKED_IN_UI.contains(&c.id))
+        .filter(|c| !DATA_ONLY.contains(&c.id))
         .map(|c| (c.id, c.label));
     let candidates: Box<dyn Iterator<Item = (&str, &str)>> = if ql.is_empty() { Box::new(menu_items) } else { Box::new(menu_items.chain(engine)) };
     let mut seen = std::collections::HashSet::new();

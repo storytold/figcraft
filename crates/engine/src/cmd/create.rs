@@ -113,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.place",
             "Place image",
-            "{data (base64) | path, x?, y?, width?, height?, parent?, name? (default Image), target? (an existing layer: the image is added on top of its fills instead of making a layer), mode? (fill|fit|crop|tile)} → {id, image, width, height, imageProfile (its embedded colour profile; null: taken as sRGB)}",
+            "{data (base64) | path, x?, y?, width?, height?, drag? ([x, y] where a drag from x, y ended: the image takes the box the drag spans at its proportions, in place of width and height), parent?, name? (default Image), target? (an existing layer: the image is added on top of its fills instead of making a layer), mode? (fill|fit|crop|tile)} → {id, image, width, height, imageProfile (its embedded colour profile; null: taken as sRGB)}",
             true,
             place_image
         ),
@@ -648,6 +648,38 @@ fn add_image_fill(node: &mut Node, image: String, mode: ImageScaleMode) {
     node.styles.fill = None;
 }
 
+/// The box a drag from `from` to `to` places an image of proportions `aspect` (width over height)
+/// in: from the press towards where it ended, as large as the drag reaches across or down,
+/// whichever is further. A preview of the drag draws the same box. Without proportions (`aspect`
+/// not a positive number), the dragged area itself.
+pub fn drag_box(from: Point, to: Point, aspect: f64) -> figcraft_geom::Rect {
+    if !(aspect.is_finite() && aspect > 0.0) {
+        return figcraft_geom::Rect::from_points(from, to);
+    }
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let width = dx.abs().max(dy.abs() * aspect);
+    figcraft_geom::Rect::from_points(from, Point::new(from.x + width.copysign(dx), from.y + (width / aspect).copysign(dy)))
+}
+
+/// `drag` ([x, y], where a drag from `x`, `y` ended), refused with `width` or `height`.
+fn drag_end(cmd: &str, p: &Value) -> Result<Option<Point>> {
+    let Some(drag) = p.get("drag") else { return Ok(None) };
+    let xy = drag.as_array().map(|a| a.iter().map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
+    match xy[..] {
+        _ if p.get("width").is_some() || p.get("height").is_some() => Err(bad(cmd, "pass `drag`, or `width` and `height`, not both")),
+        [Some(x), Some(y)] if x.is_finite() && y.is_finite() => Ok(Some(Point::new(x, y))),
+        _ => Err(bad(cmd, "`drag` is [x, y]")),
+    }
+}
+
+/// Image `bytes` as placing one takes them: prepared as the document keeps them (a camera raw file
+/// developed), with their pixel size, which give a placed layer its proportions. A preview of an
+/// image still to place shows these.
+pub fn image_to_place(bytes: Vec<u8>) -> std::result::Result<figcraft_doc::ImageData, String> {
+    let (bytes, w, h) = figcraft_format::prepare_image(bytes).map_err(|e| e.to_string())?;
+    Ok(figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), w, h))
+}
+
 /// Place an image as a rectangle with an image fill (Figma's image layer).
 pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "image.place";
@@ -658,6 +690,7 @@ pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`target` must be a layer that can have a fill"));
         }
     }
+    let drag = drag_end(cmd, p)?;
     let bytes = image_bytes(cmd, p)?;
     let mode = match string(p, "mode").unwrap_or_default().to_ascii_lowercase().as_str() {
         "fit" => ImageScaleMode::Fit,
@@ -681,12 +714,22 @@ pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
     let (hash, iw, ih) = add_readable_image(doc, bytes).map_err(crate::EngineError::Other)?;
     let profile = figcraft_render::images::profile_name(&hash, doc.images.get(&hash));
     let (placed_w, placed_h) = figcraft_format::placed_size(iw, ih, density, PLACED_IMAGE_MAX_SIDE);
-    let w = num(p, "width").unwrap_or(placed_w);
-    let h = num(p, "height").unwrap_or(if num(p, "width").is_some() { w * f64::from(ih) / f64::from(iw).max(1.0) } else { placed_h });
+    let mut at = Point::new(num_or(p, "x", 0.0), num_or(p, "y", 0.0));
+    let (w, h) = match drag {
+        Some(to) => {
+            let b = drag_box(at, to, placed_w / placed_h.max(f64::MIN_POSITIVE));
+            at = Point::new(b.x0, b.y0);
+            (b.width().max(1.0), b.height().max(1.0))
+        }
+        None => {
+            let w = num(p, "width").unwrap_or(placed_w);
+            (w, num(p, "height").unwrap_or(if num(p, "width").is_some() { w * f64::from(ih) / f64::from(iw).max(1.0) } else { placed_h }))
+        }
+    };
     let nid = doc.alloc_id();
     let name = string(p, "name").unwrap_or_else(|| "Image".into());
     let mut node = Node::new(nid, NodeKind::Rectangle, name, w, h);
-    node.transform = figcraft_geom::Affine::translate((num_or(p, "x", 0.0), num_or(p, "y", 0.0)));
+    node.transform = figcraft_geom::Affine::translate((at.x, at.y));
     node.fills = vec![Paint::image(hash.clone(), mode)];
     doc.insert(node, parent, None)?;
     ds.selection = vec![nid];
