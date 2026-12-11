@@ -901,6 +901,12 @@ impl FontDb {
         self.families_where(|faces, pending| faces.iter().any(|f| f.is_variable()) || pending.iter().any(|e| e.variable))
     }
 
+    /// Some fonts the browser named aren't read yet, so whether they are variable isn't known
+    /// ([`variable_families`](Self::variable_families) leaves them out until text uses them).
+    pub fn has_unread_browser_fonts(&self) -> bool {
+        self.pending.values().any(|(_, v)| v.iter().any(|e| e.local.is_some()))
+    }
+
     /// The [`families`](Self::families) with a face installed on this computer or loaded from a
     /// file, not only faces the app embeds.
     pub fn installed_families(&self) -> Vec<String> {
@@ -1973,6 +1979,11 @@ pub fn family_names() -> Vec<String> {
 /// [`FontDb::variable_families`] of the global db.
 pub fn variable_families() -> Vec<String> {
     db().read().unwrap_or_else(std::sync::PoisonError::into_inner).variable_families()
+}
+
+/// [`FontDb::has_unread_browser_fonts`] of the global db.
+pub fn has_unread_browser_fonts() -> bool {
+    db().read().unwrap_or_else(std::sync::PoisonError::into_inner).has_unread_browser_fonts()
 }
 
 /// [`FontDb::installed_families`] of the global db.

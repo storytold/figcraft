@@ -62,12 +62,20 @@ pub fn missing(doc: &Document) -> Vec<Missing> {
         .collect()
 }
 
-/// The families `doc` names ([`each_font`]), each once in its first spelling, sorted by name.
+/// The families `doc`'s text is set in, each once in its first spelling, sorted by name: each text
+/// layer's characters as they draw (a layer's own style only where no range overrides it; bound
+/// variables as their current mode wrote them). Text styles no layer uses don't count.
 pub fn families(doc: &Document) -> Vec<String> {
     let mut named: BTreeMap<String, String> = BTreeMap::new();
-    each_font(doc, |family, _, _| {
-        named.entry(family.to_lowercase()).or_insert_with(|| family.to_string());
-    });
+    for n in doc.nodes() {
+        let NodeKind::Text(t) = &n.kind else { continue };
+        for (_, _, style) in t.spans() {
+            let family = style.font_family.trim();
+            if !family.is_empty() {
+                named.entry(family.to_lowercase()).or_insert_with(|| family.to_string());
+            }
+        }
+    }
     named.into_values().collect()
 }
 

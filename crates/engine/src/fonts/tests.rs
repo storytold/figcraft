@@ -751,3 +751,41 @@ fn families_lists_each_used_family_once() {
     assert!(used.contains(&"FigCraft Missing A".to_string()) && installed.is_none_or(|f| used.contains(&f)));
     assert_eq!(used.iter().filter(|f| f.eq_ignore_ascii_case("FigCraft Missing A")).count(), 1);
 }
+
+/// "In this file" counts only what the text draws in: not a text style no layer uses, not a
+/// layer's own family where a range covers all of its text, not a bound variable's value in a
+/// mode the layer isn't in.
+#[test]
+fn families_leave_out_fonts_the_text_does_not_draw_in() {
+    let mut s = Session::new();
+    let covered = text(&mut s, "FigCraft Base Covered");
+    if let NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(covered).unwrap().kind {
+        let style = TextStyle { font_family: "FigCraft Range".into(), ..t.style.clone() };
+        let n = t.char_count();
+        t.runs.push(StyleRun { start: 0, end: n, style });
+    }
+    let bound = text(&mut s, "FigCraft Unbound");
+    s.doc_mut().unwrap().styles.push(Style {
+        id: "S:1".into(),
+        name: "Unused".into(),
+        description: String::new(),
+        kind: StyleKind::Text {
+            style: TextStyle { font_family: "FigCraft Unused Style".into(), ..TextStyle::default() },
+            paragraph: Default::default(),
+        },
+        bound: Default::default(),
+    });
+    s.execute("variable.createCollection", &json!({"name": "Type", "modes": ["Light", "Dark"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Type", "name": "Family", "type": "string", "value": "FigCraft Light Mode"})).unwrap();
+    s.execute("variable.set", &json!({"variable": "Family", "mode": "Dark", "value": "FigCraft Dark Mode"})).unwrap();
+    let var = s.doc().unwrap().variables.get("Family").unwrap().id.clone();
+    let doc = s.doc_mut().unwrap();
+    doc.get_mut(bound).unwrap().bound.insert("fontFamily".into(), var);
+    crate::cmd::styles::apply_bindings(doc);
+
+    let used = super::families(s.doc().unwrap());
+    assert!(used.contains(&"FigCraft Range".to_string()) && used.contains(&"FigCraft Light Mode".to_string()), "{used:?}");
+    for unused in ["FigCraft Base Covered", "FigCraft Unbound", "FigCraft Unused Style", "FigCraft Dark Mode"] {
+        assert!(!used.contains(&unused.to_string()), "{unused} in {used:?}");
+    }
+}

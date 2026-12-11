@@ -51,7 +51,7 @@ enum Filter {
     /// The installed families, recent first, and those the font store has when searching.
     #[default]
     All,
-    /// The families the file's text and text styles use, installed or not.
+    /// The families the file's text is set in, installed or not, as the menu opened.
     InFile,
     Variable,
     /// Those installed on this computer or loaded from a file, not only built into the app.
@@ -89,16 +89,23 @@ fn filter_dropdown(ui: &mut Ui, filter: Filter) -> Filter {
     // Open by its own flag: egui keeps one popup open by memory, and that one is the font menu.
     let open_id = Id::unique(FILTER_OPEN);
     let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) != resp.clicked();
-    let mut picked = filter;
+    let mut picked = None;
     egui::Popup::menu(&resp).width(resp.rect.width()).style(crate::right::menu_style).open_bool(&mut open).show(|ui| {
         for f in Filter::OFFERED {
             if crate::right::menu_check(ui, *f == filter, f.label(), "") {
-                picked = *f;
+                picked = Some(*f);
             }
         }
     });
+    if picked.is_some() {
+        // Enter or Space picks without a click, which is what closes a popup by itself.
+        open = false;
+        resp.request_focus();
+    }
     ui.data_mut(|d| d.insert_temp(open_id, open));
-    picked
+    // The dropdown tells its menu open by egui's popup memory, which this one doesn't use.
+    crate::a11y::combo(&resp, "", filter.label(), open);
+    picked.unwrap_or(filter)
 }
 
 /// What the menu's header worked out for its list.
@@ -175,8 +182,15 @@ fn picker(
     let search_id = Id::unique("font_search");
     let filter_id = Id::unique("font_filter");
     let filter_open = Id::unique(FILTER_OPEN);
+    let in_file_id = Id::unique("font_in_file");
     if just_opened {
         ui.data_mut(|d| d.remove::<bool>(filter_open));
+        // Worked out as the menu opens: hovering a family previews it in the document, which
+        // would change this list under the pointer.
+        if store {
+            let in_file = doc.map(figcraft_engine::fonts::families).unwrap_or_default();
+            ui.data_mut(|d| d.insert_temp(in_file_id, in_file));
+        }
     }
     let filtering = ui.data(|d| d.get_temp::<bool>(filter_open)).unwrap_or(false);
     crate::combo_menu::Menu::new(ui, anchor)
@@ -195,11 +209,16 @@ fn picker(
                     q.clear();
                     ui.data_mut(|d| d.remove::<(String, usize)>(hi_id));
                 }
-                // Taken before the search field sees them (it would move its cursor).
-                let step = ui.input_mut(|i| {
-                    i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
-                        - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64
-                });
+                // Taken before the search field sees them (it would move its cursor), unless the
+                // filter's menu is open: they move through that.
+                let step = if filtering {
+                    0
+                } else {
+                    ui.input_mut(|i| {
+                        i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
+                            - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64
+                    })
+                };
                 let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), egui::Sense::hover());
                 let search = widgets::search_box(ui, field, search_id, &mut q, tr("Search fonts"));
                 if just_opened {
@@ -217,12 +236,19 @@ fn picker(
                             d.remove::<(String, usize)>(hi_id);
                         });
                     }
+                    if filter == Filter::Variable && figcraft_text::has_unread_browser_fonts() {
+                        // Not shown as non-variable without saying so.
+                        widgets::label(ui, tr("Fonts from this computer show here once text uses them"), t.text_tertiary);
+                    }
                 }
                 let ql = q.trim().to_lowercase();
                 let all = figcraft_text::family_names();
                 let listed = match filter {
                     Filter::All => None,
-                    Filter::InFile => Some(doc.map(figcraft_engine::fonts::families).unwrap_or_default()),
+                    Filter::InFile => Some(
+                        ui.data(|d| d.get_temp::<Vec<String>>(in_file_id))
+                            .unwrap_or_else(|| doc.map(figcraft_engine::fonts::families).unwrap_or_default()),
+                    ),
                     Filter::Variable => Some(figcraft_text::variable_families()),
                     Filter::Installed => Some(figcraft_text::installed_families()),
                     Filter::ToDownload => Some(Vec::new()),
@@ -290,7 +316,10 @@ fn picker(
                     None => ui.data_mut(|d| d.remove::<(String, usize)>(hi_id)),
                 }
                 let mut entered = None;
-                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // Enter in the search field gives up its focus; Tab to the filter dropdown hands
+                // it on, and an Enter there is the dropdown's.
+                let enter_in_search = search.lost_focus() && ui.memory(|m| m.focused().is_none());
+                if enter_in_search && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let first = rows.iter().find_map(|r| match r {
                         PickRow::Family(f) => Some(f.clone()),
                         PickRow::Header(_) => None,
@@ -475,5 +504,51 @@ mod tests {
         // A click outside closes the font menu as before.
         let (_, shown) = click(&ctx, doc, pos2(600.0, 500.0));
         assert!(drawn_at(&shown, tr("In this file")).is_none());
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// Hovering a family previews it in the document: In this file keeps listing what the file used
+    /// as the menu opened, so the rows don't move under the pointer.
+    #[test]
+    fn a_preview_does_not_change_the_in_this_file_list() {
+        let before = doc_with_text();
+        let mut previewed = doc_with_text();
+        let id = previewed.doc().unwrap().nodes().find(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_))).map(|n| n.id).unwrap();
+        if let figcraft_doc::NodeKind::Text(t) = &mut previewed.doc_mut().unwrap().get_mut(id).unwrap().kind {
+            t.style.font_family = "FigCraft Previewed".into();
+        }
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("font_filter"), Filter::InFile));
+        frame(&ctx, before.doc().unwrap(), vec![]);
+        click(&ctx, before.doc().unwrap(), FIELD.center());
+        let (_, shown) = frame(&ctx, previewed.doc().unwrap(), vec![]);
+        assert!(drawn_at(&shown, "FigCraft Missing Filter").is_some(), "the file's font stays listed");
+        assert!(drawn_at(&shown, "FigCraft Previewed").is_none(), "the previewed font doesn't join the list");
+    }
+
+    /// The filter's menu works from the keyboard: Tab to the dropdown, Enter opens it, Tab to a
+    /// filter and Enter picks it; its menu closes and the font menu stays open on the new list.
+    #[test]
+    fn a_filter_is_picked_from_the_keyboard() {
+        let s = doc_with_text();
+        let doc = s.doc().unwrap();
+        let ctx = egui::Context::default();
+        frame(&ctx, doc, vec![]);
+        click(&ctx, doc, FIELD.center());
+        frame(&ctx, doc, vec![key(egui::Key::Tab)]);
+        frame(&ctx, doc, vec![key(egui::Key::Enter)]);
+        let (_, shown) = frame(&ctx, doc, vec![]);
+        assert!(drawn_at(&shown, tr("In this file")).is_some(), "Enter opens the filter's menu");
+        frame(&ctx, doc, vec![key(egui::Key::Tab)]);
+        frame(&ctx, doc, vec![key(egui::Key::Tab)]);
+        frame(&ctx, doc, vec![key(egui::Key::Enter)]);
+        let (_, shown) = frame(&ctx, doc, vec![]);
+        assert_eq!(ctx.data(|d| d.get_temp::<Filter>(Id::unique("font_filter"))), Some(Filter::InFile));
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(Id::unique(FILTER_OPEN))), Some(false), "the filter's menu closes");
+        assert!(drawn_at(&shown, tr("Variable fonts")).is_none());
+        assert!(drawn_at(&shown, "FigCraft Missing Filter").is_some(), "the font menu stays open on the new list");
     }
 }
