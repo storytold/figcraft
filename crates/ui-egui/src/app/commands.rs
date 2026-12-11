@@ -16,6 +16,7 @@ pub(crate) const TOGGLE_NOTES: &[(&str, &str, &str)] = &[
     ("view.snapGeometry", tr_noop("Snap to geometry on"), tr_noop("Snap to geometry off")),
     ("view.snapObjects", tr_noop("Snap to objects on"), tr_noop("Snap to objects off")),
     ("view.snapPixel", tr_noop("Snap to pixel grid on"), tr_noop("Snap to pixel grid off")),
+    ("component.multiEditVariants", tr_noop("Editing matching layers in all variants"), tr_noop("Editing one variant at a time")),
     ("pref.liveDrag", tr_noop("Redraw layers while dragging on"), tr_noop("Redraw layers while dragging off: only the outline moves")),
 ];
 

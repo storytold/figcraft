@@ -1322,6 +1322,14 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   given, are or are in; default the selection) out of the library the file publishes, or let them
   back in (`on: false`; without `on` it toggles). The sign of it is the name: hiding puts a `.`
   before it, showing takes the leading `.` and `_` away. Returns `{ids, hidden}`; one undo step.
+- `component.multiEditVariants {on?}` → `{on}` (Alt+Shift+Cmd/Ctrl+M): edit matching layers in
+  all variants. While on, an edit to a layer inside a variant also goes to the layer with the same
+  name path (`Frame/Label`, `#n` for same-named siblings) in every other variant of its set, when
+  it is of the same type; variants without one are left alone. The changed fields take the edited
+  layer's new value, and a move, turn or resize goes to each layer from where it is. It is the same
+  undo step as the edit. Adding, removing or reordering layers stays in their variant, and so do
+  canvas drags and file, version, branch, live-session and library commands. A mode of the file's
+  window, never saved; without `on` it toggles.
 - New files and pages: `file.new` gives its page the colour `#F5F5F5`. Only the app with its dark
   theme showing makes it `#1E1E1E`; headless sessions (the CLI, this server) have no theme.
   `page.add` gives the new page the current page's colour, wherever it runs. Text made with `text.create` or `node.create` is black whatever the page here; in the

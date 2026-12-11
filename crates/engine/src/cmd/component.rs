@@ -184,6 +184,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             hide_when_publishing
         ),
+        spec!(
+            "component.multiEditVariants",
+            "Edit matching layers in all variants",
+            "{on? (default: toggle)}  while on, an edit to a layer inside a variant also goes to the layers with the same name path in every other variant of its set (same layer type only; layers without one are left alone), in the same undo step; adding, removing and moving layers in the tree stay in their variant. A mode of this file's window, not saved → {on}",
+            false,
+            |s, p| super::view::toggle(s, p, "component.multiEditVariants")
+        ),
         spec!("component.detach", "Detach instance", "{ids?}", true, detach),
         spec!("component.resetInstance", "Reset all changes", "{ids?}", true, reset_instance),
         spec!(

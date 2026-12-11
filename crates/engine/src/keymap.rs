@@ -359,6 +359,7 @@ pub static KEYS: &[Binding] = &[
     k(Components, "component.create", &["Alt+Cmd+K"]),
     k(Components, "component.detach", &["Alt+Cmd+B"]),
     k(Components, "component.goToMain", &["Ctrl+Alt+Cmd+K"]).win(&["Ctrl+Alt+Shift+K"]),
+    k(Components, "component.multiEditVariants", &["Alt+Shift+Cmd+M"]),
     k(Components, "view.assets", &["Shift+I"]).label("Insert a component (Assets)"),
     // Prototype
     k(Prototype, "proto.present", &["Alt+Cmd+Enter"]).label("Present"),

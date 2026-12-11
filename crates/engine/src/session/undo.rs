@@ -1,6 +1,6 @@
 use super::{
     Arc, BatchScope, BatchStep, DocState, Document, EngineError, HistoryEntry, Interaction, NodeId, PREVIEW_READ_ONLY, Result, Session, UiRequest,
-    Value, cmd, figcraft_collab, json, normalize, textpreview,
+    Value, cmd, components, figcraft_collab, json, normalize, textpreview,
 };
 
 struct GroupDocCheckpoint {
@@ -86,6 +86,9 @@ impl Session {
         let res = f(&mut doc, &mut sel);
         if res.is_ok() {
             cmd::styles::detach_edited(&mut doc, &before);
+            if ds.view.variant_multi_edit {
+                components::mirror_variant_edits(&mut doc, &it.doc);
+            }
             normalize(&mut doc, &it.doc);
             // The same preview again (a handle held still) keeps the document: a new one would
             // re-render the canvas for nothing.

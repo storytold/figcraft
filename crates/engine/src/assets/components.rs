@@ -43,6 +43,7 @@ mod cycles;
 mod diff;
 mod guard;
 mod instances;
+mod multi_edit;
 mod patch;
 mod rebase;
 mod sync;
@@ -56,6 +57,7 @@ pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_defa
 pub use guard::{check_override_edit, check_structure_edit, refused_override, unlink_layers};
 pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
 pub(crate) use instances::{copy_group, path_map};
+pub use multi_edit::mirror_variant_edits;
 pub use patch::sync_after_edit;
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};

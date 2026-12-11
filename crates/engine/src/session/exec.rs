@@ -140,6 +140,13 @@ impl Session {
         let group_depth_before = self.group_depth;
         let pending_events_before = self.pending_events.len();
         let result = guard::run(id, || (spec.run)(self, params))
+            // Before the checks, so the variants the edit reached are checked too.
+            .and_then(|v| {
+                guard::run(id, || {
+                    self.mirror_variant_edits(spec, &before);
+                    Ok(v)
+                })
+            })
             .and_then(|v| self.check_instance_structure(id, &before).map(|()| v))
             .and_then(|v| self.check_preview(id, &before).map(|()| v))
             .and_then(|v| self.check_live_access(id, &before).map(|()| v))
@@ -270,6 +277,22 @@ impl Session {
             .and_then(|()| components::check_override_edit(bdoc, &ds.doc))
             .and_then(|()| components::check_component_cycles(bdoc, &ds.doc))
             .map_err(|m| EngineError::Disabled(id.to_string(), m))
+    }
+
+    /// With "Edit matching layers in all variants" on in the file the command edited, carry its
+    /// edits inside variants to the set's other variants ([`components::mirror_variant_edits`]), in
+    /// the same undo step. Undoable edits only: file, version, branch, live-session and library
+    /// commands put back or bring in documents rather than edit layers.
+    fn mirror_variant_edits(&mut self, spec: &CommandSpec, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
+        const NOT_EDITS: &[&str] = &["file.", "version.", "branch.", "collab.", "library."];
+        let Some((bdoc, _, _, uid)) = before else { return };
+        if !spec.history || NOT_EDITS.iter().any(|p| spec.id.starts_with(p)) {
+            return;
+        }
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
+        if ds.view.variant_multi_edit && !Arc::ptr_eq(&ds.doc, bdoc) {
+            components::mirror_variant_edits(ds.doc_mut(), bdoc);
+        }
     }
 
     /// Normalise what a command changed in the document it ran on (text boxes, groups, instances,
