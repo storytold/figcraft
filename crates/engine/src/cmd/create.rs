@@ -600,10 +600,10 @@ pub fn drag_box(from: Point, to: Point, aspect: f64) -> figcraft_geom::Rect {
 /// `drag` ([x, y], where a drag from `x`, `y` ended), refused with `width` or `height`.
 fn drag_end(cmd: &str, p: &Value) -> Result<Option<Point>> {
     let Some(drag) = p.get("drag") else { return Ok(None) };
-    let xy: Vec<f64> = drag.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+    let xy = drag.as_array().map(|a| a.iter().map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     match xy[..] {
         _ if p.get("width").is_some() || p.get("height").is_some() => Err(bad(cmd, "pass `drag`, or `width` and `height`, not both")),
-        [x, y] if x.is_finite() && y.is_finite() => Ok(Some(Point::new(x, y))),
+        [Some(x), Some(y)] if x.is_finite() && y.is_finite() => Ok(Some(Point::new(x, y))),
         _ => Err(bad(cmd, "`drag` is [x, y]")),
     }
 }

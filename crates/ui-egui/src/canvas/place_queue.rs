@@ -7,7 +7,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+use std::task::{Context as TaskContext, Poll, Waker};
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Stroke, StrokeKind, vec2};
 use figcraft_doc::{NodeId, NodeKind};
@@ -38,20 +39,21 @@ pub struct Queue {
     placed: usize,
 }
 
-/// A queued image's thumbnail: made on a thread of its own, so a large file doesn't hold up the
-/// canvas, then kept.
+/// A queued image's thumbnail: made away from the drawing of frames, so a large file doesn't hold
+/// up the canvas, then kept.
 enum Thumb {
+    /// Made on a thread of its own.
     Making(mpsc::Receiver<Option<Preview>>),
+    /// Decoded by the platform's image decoder ([`crate::Services::picture_thumbnail`]), its
+    /// proportions already read; `file` and `key` make it as [`Thumb::Making`] does if it can't.
+    Decoding { picture: crate::ThumbnailFuture, aspect: f32, file: Value, key: String },
     /// `texture`: `None` when the picture can't be shown; `aspect` (width over height): `None`
     /// when its size can't be read.
-    Made {
-        texture: Option<egui::TextureHandle>,
-        aspect: Option<f32>,
-    },
+    Made { texture: Option<egui::TextureHandle>, aspect: Option<f32> },
 }
 
 /// What a thumbnail is made from: the picture at thumbnail size, and the image's proportions.
-struct Preview {
+pub(crate) struct Preview {
     image: Option<egui::ColorImage>,
     aspect: f32,
 }
@@ -244,6 +246,27 @@ pub(crate) fn next_aspect(app: &FigApp) -> Option<f32> {
     let q = app.canvas.placing.as_ref()?;
     match &q.thumb {
         Some((placed, Thumb::Made { aspect, .. })) if *placed == q.placed => *aspect,
+        Some((placed, Thumb::Decoding { aspect, .. })) if *placed == q.placed => Some(*aspect),
+        _ => None,
+    }
+}
+
+/// Keep the next image's thumbnail being made, its proportions unread, until the sender is dropped.
+#[cfg(test)]
+pub(crate) fn hold_thumbnail(app: &mut FigApp) -> mpsc::Sender<Option<Preview>> {
+    let (tx, rx) = mpsc::channel();
+    if let Some(q) = app.canvas.placing.as_mut() {
+        q.thumb = Some((q.placed, Thumb::Making(rx)));
+    }
+    tx
+}
+
+/// The size of the next image's thumbnail picture, once made.
+#[cfg(test)]
+pub(crate) fn thumbnail_size(app: &FigApp) -> Option<[usize; 2]> {
+    let q = app.canvas.placing.as_ref()?;
+    match &q.thumb {
+        Some((placed, Thumb::Made { texture: Some(t), .. })) if *placed == q.placed => Some(t.size()),
         _ => None,
     }
 }
@@ -255,9 +278,19 @@ fn thumb(app: &mut FigApp, ctx: &egui::Context) -> (Option<egui::TextureHandle>,
         let Some(file) = q.files.front().cloned() else { return (None, None) };
         // Its own cache key: a queued file isn't one of the document's images.
         let key = format!("place-queue/{}/{}", q.serial, q.placed);
-        q.thumb = Some((q.placed, make(ctx, file, key)));
+        q.thumb = Some((q.placed, start_thumb(app.services.as_mut(), ctx, file, key)));
     }
     let Some((_, t)) = q.thumb.as_mut() else { return (None, None) };
+    if let Thumb::Decoding { picture, aspect, file, key } = t {
+        let waker = Waker::from(Arc::new(crate::RepaintWaker(ctx.clone())));
+        *t = match picture.as_mut().poll(&mut TaskContext::from_waker(&waker)) {
+            Poll::Pending => return (None, Some(*aspect)),
+            Poll::Ready(picture) => match picture.and_then(|(size, rgba)| decoded(size, &rgba, *aspect)) {
+                Some(image) => Thumb::Made { texture: Some(texture(ctx, image)), aspect: Some(*aspect) },
+                None => make(ctx, std::mem::take(file), std::mem::take(key)),
+            },
+        };
+    }
     if let Thumb::Making(rx) = t {
         *t = match rx.try_recv() {
             Ok(preview) => made(ctx, preview),
@@ -267,8 +300,62 @@ fn thumb(app: &mut FigApp, ctx: &egui::Context) -> (Option<egui::TextureHandle>,
     }
     match t {
         Thumb::Made { texture, aspect } => (texture.clone(), *aspect),
-        Thumb::Making(_) => (None, None),
+        Thumb::Making(_) | Thumb::Decoding { .. } => (None, None),
     }
+}
+
+/// Start the thumbnail of queued `file`: a file whose contents are at hand (the browser's) goes to
+/// the platform's image decoder where there is one, without its EXIF segments, so the decoder
+/// draws it as stored, as the document does; otherwise it is made as [`make`] makes it.
+fn start_thumb(services: &mut dyn crate::Services, ctx: &egui::Context, file: Value, key: String) -> Thumb {
+    if file["data"].is_string()
+        && let Some(data) = file_bytes(&file).and_then(|b| figcraft_engine::cmd::create::image_to_place(b).ok())
+        && data.width > 0
+        && data.height > 0
+        && let Some(bytes) = data.bytes()
+        && let Some(picture) = services.picture_thumbnail(as_stored(&bytes), (THUMB_PX * ctx.pixels_per_point()).ceil() as u32)
+    {
+        return Thumb::Decoding { picture, aspect: data.width as f32 / data.height as f32, file, key };
+    }
+    make(ctx, file, key)
+}
+
+/// A picture the platform decoded, as a texture's image: unless its pixels don't fill its size, or
+/// its proportions aren't `aspect` (it was drawn turned).
+fn decoded(size: [usize; 2], rgba: &[u8], aspect: f32) -> Option<egui::ColorImage> {
+    let [w, h] = size;
+    let fits = w > 0 && h > 0 && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(rgba.len());
+    // A thumbnail's sides are whole pixels: its proportions are the image's within a pixel.
+    let shaped = ((w as f32 / aspect) - h as f32).abs() <= 1.0 && ((h as f32 * aspect) - w as f32).abs() <= 1.0;
+    (fits && shaped).then(|| egui::ColorImage::from_rgba_unmultiplied(size, rgba))
+}
+
+/// JPEG `bytes` without their EXIF segments: the orientation in them is one FigCraft doesn't
+/// apply ([`figcraft_format::keeps_stored_orientation`]), but another decoder may. Any other
+/// image as it is.
+pub(crate) fn as_stored(bytes: &[u8]) -> Vec<u8> {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return bytes.to_vec();
+    }
+    let mut out = bytes[..2].to_vec();
+    let mut at = 2;
+    // The segments before the picture: a marker, then a length that counts itself.
+    while let Some(&[0xFF, marker, hi, lo]) = bytes.get(at..at + 4)
+        && !matches!(marker, 0xDA | 0xD9 | 0xFF)
+    {
+        let len = usize::from(u16::from_be_bytes([hi, lo]));
+        let Some(segment) = bytes.get(at..at + 2 + len).filter(|_| len >= 2) else { break };
+        if !(marker == 0xE1 && segment[4..].starts_with(b"Exif\0")) {
+            out.extend_from_slice(segment);
+        }
+        at += 2 + len;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    out
+}
+
+fn texture(ctx: &egui::Context, image: egui::ColorImage) -> egui::TextureHandle {
+    ctx.load_texture("place-queue-thumb", image, egui::TextureOptions::LINEAR)
 }
 
 /// Start the thumbnail of queued `file` on a thread of its own; the window is woken once it's made.
@@ -286,9 +373,9 @@ fn make(ctx: &egui::Context, file: Value, key: String) -> Thumb {
     }
 }
 
-/// The browser has no threads to spare, so the thumbnail is made here from contents already read,
-/// and only for a picture small enough to decode in a frame; a larger one shows its proportions
-/// without a picture.
+/// The browser has no threads to spare: what its own decoder couldn't draw ([`start_thumb`]) is
+/// made here from contents already read, and only for a picture small enough to decode in a
+/// frame; a larger one shows its proportions without a picture.
 #[cfg(target_arch = "wasm32")]
 fn make(ctx: &egui::Context, file: Value, key: String) -> Thumb {
     /// The most pixels a browser thumbnail decodes (about two megapixels).
@@ -300,7 +387,7 @@ fn make(ctx: &egui::Context, file: Value, key: String) -> Thumb {
 
 fn made(ctx: &egui::Context, preview: Option<Preview>) -> Thumb {
     let aspect = preview.as_ref().map(|p| p.aspect);
-    let texture = preview.and_then(|p| p.image).map(|img| ctx.load_texture("place-queue-thumb", img, egui::TextureOptions::LINEAR));
+    let texture = preview.and_then(|p| p.image).map(|img| texture(ctx, img));
     Thumb::Made { texture, aspect }
 }
 

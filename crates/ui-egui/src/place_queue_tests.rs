@@ -193,7 +193,12 @@ fn a_drag_before_the_thumbnail_is_ready_keeps_the_proportions() {
     let (mut u, _) = setup();
     let zoom = u.app.session.ds().unwrap().view.zoom as f32;
     let from = u.app.canvas.rect.left_top() + vec2(60.0, 80.0);
-    drag(&mut u, from, from + vec2(10.0, 200.0));
+    let to = from + vec2(10.0, 200.0);
+    let _held = crate::place_queue::hold_thumbnail(&mut u.app);
+    u.drag_to(from, to);
+    assert_eq!(crate::place_queue::next_aspect(&u.app), None, "the proportions are still unread");
+    u.button(to, false);
+    u.frame(vec![]);
     let b = last_placed(&u);
     assert!((b.height() as f32 - 200.0 / zoom).abs() < 1.0, "as tall as the drag: {b:?}");
     assert!(b.width() > b.height() * 1.9, "at its proportions: {b:?}");
@@ -236,6 +241,64 @@ fn a_click_on_a_boolean_shape_fills_it() {
     click(&mut u, p);
     let fill = u.app.session.doc().unwrap().node(union).unwrap().fills.last().map(|f| f.kind.clone());
     assert!(matches!(fill, Some(PaintKind::Image(_))), "the boolean takes the image");
+}
+
+/// A platform image decoder that draws every picture `size` large, once asked.
+struct Decoder([usize; 2]);
+
+impl crate::Services for Decoder {
+    fn picture_thumbnail(&mut self, _bytes: Vec<u8>, _side: u32) -> Option<crate::ThumbnailFuture> {
+        let [w, h] = self.0;
+        Some(Box::pin(std::future::ready(Some(([w, h], vec![200; w * h * 4])))))
+    }
+}
+
+/// A large image (well over the pixels decoded in a browser frame) gets its thumbnail from the
+/// platform's decoder; one the decoder draws turned is made as without it, at its own proportions.
+#[test]
+fn the_platforms_decoder_makes_a_large_images_thumbnail() {
+    let big = image::RgbaImage::from_pixel(3000, 1000, image::Rgba([10, 120, 200, 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    big.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let big = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+    for drawn in [[64, 21], [21, 64]] {
+        let (mut u, _) = setup_with(vec![json!({"data": big, "name": "big.png"}), json!({"data": png(), "name": "p.png"})]);
+        u.app.services = Box::new(Decoder(drawn));
+        let p = spot(&u, 0);
+        wait_for_thumbnail(&mut u, p);
+        let mut size = None;
+        for _ in 0..500 {
+            u.frame(vec![Event::PointerMoved(p)]);
+            size = crate::place_queue::thumbnail_size(&u.app);
+            if size.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let [w, h] = size.unwrap_or_else(|| panic!("{drawn:?}: no thumbnail"));
+        assert!(w > h * 2, "{drawn:?}: the thumbnail has the image's proportions, {w}×{h}");
+        if drawn[0] > drawn[1] {
+            assert_eq!([w, h], drawn, "the decoder's picture is the one shown");
+        }
+    }
+}
+
+/// A JPEG handed to another decoder loses the EXIF orientation FigCraft doesn't apply, and only it.
+#[test]
+fn a_jpeg_for_another_decoder_keeps_its_stored_orientation() {
+    let image = image::RgbImage::from_pixel(40, 20, image::Rgb([200, 40, 40]));
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+    let jpeg = jpeg.into_inner();
+    // APP1 "Exif": a little-endian TIFF header and one IFD entry, Orientation (0x0112) = 6.
+    let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+    exif.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
+    let turned = [&jpeg[..2], &[0xFF, 0xE1, len[0], len[1]], &exif[..], &jpeg[2..]].concat();
+    assert_eq!(figcraft_render::images::dimensions(&turned), Some((20, 40)), "a decoder that applies it turns the photo");
+    let stored = crate::place_queue::as_stored(&turned);
+    assert_eq!(stored, jpeg, "only the EXIF segment goes");
+    assert_eq!(crate::place_queue::as_stored(b"\x89PNG not a jpeg"), b"\x89PNG not a jpeg");
 }
 
 /// The browser hands over the files' contents.

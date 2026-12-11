@@ -30,6 +30,13 @@ pub trait Services {
         let one = self.pick_open_contents(title, exts)?;
         Some(Box::pin(async move { one.await.map(|file| vec![file]) }))
     }
+    /// Encoded image `bytes` decoded at most `side` pixels on its longer side, away from the
+    /// drawing of frames (the browser's own image decoder), for a picture still to be placed;
+    /// `None` where there is no such decoder: the caller decodes it itself. The future gives `None`
+    /// when the picture couldn't be decoded.
+    fn picture_thumbnail(&mut self, _bytes: Vec<u8>, _side: u32) -> Option<ThumbnailFuture> {
+        None
+    }
     fn pick_save(&mut self, _title: &str, _name: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
     }
@@ -219,6 +226,9 @@ pub type ContentsFuture = Pin<Box<dyn Future<Output = Option<Result<(String, Vec
 /// The files [`Services::pick_open_contents_many`] picked, each read as
 /// [`ContentsFuture`]'s file is; `None` when the picker was cancelled.
 pub type ManyContentsFuture = Pin<Box<dyn Future<Output = Option<Vec<Result<(String, Vec<u8>), String>>>>>>;
+
+/// A picture [`Services::picture_thumbnail`] decoded: its size and unpremultiplied RGBA pixels.
+pub type ThumbnailFuture = Pin<Box<dyn Future<Output = Option<([usize; 2], Vec<u8>)>>>>;
 
 /// A dropped file's contents, read once they arrive (`Err`: what to tell the user when they
 /// couldn't be read).

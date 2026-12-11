@@ -73,6 +73,9 @@ fn a_drag_sizes_the_image_by_its_proportions_in_any_direction() {
     let b = s.ds().unwrap().doc.world_bounds(id_of(&out["id"]).unwrap()).unwrap();
     assert!((b.x1 - 500.0).abs() < 1e-6 && (b.y1 - 500.0).abs() < 1e-6 && (b.width() - 150.0).abs() < 1e-6, "{b:?}");
     assert!(s.execute("file.import", &json!({"data": png(), "name": "p.png", "drag": [1, 2], "width": 10})).is_err());
+    for drag in [json!([1, 2, "x"]), json!([1, "2"]), json!([1, 2, 3]), json!([1]), json!({"x": 1, "y": 2})] {
+        assert!(s.execute("file.import", &json!({"data": png(), "name": "p.png", "drag": drag})).is_err(), "{drag}");
+    }
 }
 
 /// A 40×20 JPEG whose EXIF orientation (6) says to show it turned a quarter.
