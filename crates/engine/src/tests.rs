@@ -311,6 +311,39 @@ fn a_layer_alone_on_the_page_has_nothing_to_align_to() {
 }
 
 #[test]
+fn per_parent_align_puts_each_layer_at_its_own_frame() {
+    let mut s = sess();
+    let make = |s: &mut Session, p: Value| id(&s.execute("node.create", &p).unwrap());
+    let fa = make(&mut s, json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 200}));
+    let fb = make(&mut s, json!({"type": "frame", "x": 300, "y": 50, "width": 200, "height": 200}));
+    let al = make(&mut s, json!({"type": "frame", "x": 0, "y": 400, "width": 200, "height": 100}));
+    s.execute("node.set", &json!({"id": al, "props": {"layout": "horizontal", "padding": 10}})).unwrap();
+    let rect = |parent: NodeId, x: i32| json!({"type": "rectangle", "parent": parent, "x": x, "y": 40, "width": 20, "height": 20});
+    let a = make(&mut s, rect(fa, 60));
+    let b = make(&mut s, rect(fb, 90));
+    let flow = make(&mut s, rect(al, 0));
+    let loose = make(&mut s, json!({"type": "rectangle", "x": 700, "y": 0, "width": 20, "height": 20}));
+    let ids = [a, b, flow, loose];
+    let bounds = |s: &Session| ids.map(|i| s.doc().unwrap().world_bounds(i).unwrap());
+    let frame_x = |s: &Session, f| s.doc().unwrap().world_bounds(f).unwrap().x0;
+    let before = bounds(&s);
+    let depth = s.undo_depth().0;
+    s.execute("align.left", &json!({"ids": ids, "perParent": true})).unwrap();
+    let after = bounds(&s);
+    assert_eq!(after[0].x0, frame_x(&s, fa), "at its own frame's left edge");
+    assert_eq!(after[1].x0, frame_x(&s, fb), "at its own frame's left edge");
+    assert_eq!((after[0].y0, after[1].y0), (before[0].y0, before[1].y0), "left only moves across");
+    assert_eq!(after[2], before[2], "its auto layout frame places it");
+    assert_eq!(after[3], before[3], "the page is no frame to align to");
+    assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
+    s.undo().unwrap();
+    assert_eq!(bounds(&s), before);
+    // Without the mode, the layers align to their combined bounds.
+    s.execute("align.left", &json!({"ids": [a, b]})).unwrap();
+    assert_eq!(bounds(&s)[1].x0, before[0].x0);
+}
+
+#[test]
 fn send_to_back_across_frames_counts_per_parent() {
     let mut s = sess();
     let make = |s: &mut Session, p: Value| id(&s.execute("node.create", &p).unwrap());
