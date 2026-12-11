@@ -458,8 +458,12 @@ impl FigApp {
         }
         // The panels are as wide as asked, less in a window too small for them and the canvas.
         let left_open = !hidden && !minimized && if narrow { mobile == Some(MobilePanel::Left) } else { !self.ui.left_collapsed };
+        // The buttons floating at the canvas's top left sit inside the corner the rulers leave, not
+        // on them; a narrow window's strip beside the open panel grows by the left ruler to hold them.
+        let ruler = self.ruler_inset();
+        let strip = MOBILE_STRIP + ruler;
         let (left_w, right_w) = if narrow {
-            let w = (ui.available_width() - MOBILE_STRIP).max(0.0);
+            let w = (ui.available_width() - strip).max(0.0);
             (if left_open { w } else { 0.0 }, w)
         } else {
             fit_panels(ui.available_width(), left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
@@ -541,12 +545,10 @@ impl FigApp {
         if narrow {
             // In the strip beside the open panel; with none open, on the Design panel's side.
             let at_right = (mobile == Some(MobilePanel::Left)) != mirrored;
-            let x = if at_right { ctx.content_rect().max.x - MOBILE_STRIP + 4.0 } else { ctx.content_rect().min.x + 4.0 };
-            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + 8.0));
+            let x = if at_right { ctx.content_rect().max.x - strip } else { ctx.content_rect().min.x } + ruler + 4.0;
+            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         } else if minimized {
-            // Where the navigation bar was: on the right in a mirrored window. Inside the corner the
-            // rulers leave, not on them (they run along the canvas's top and left edges).
-            let ruler = self.ruler_inset();
+            // Where the navigation bar was: on the right in a mirrored window.
             let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + ruler + 8.0 };
             self.expand_button(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         }
