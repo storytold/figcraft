@@ -379,6 +379,83 @@ fn moving_a_point_leaves_the_counterparts_path_and_box_alone() {
     assert_eq!(node(&s, icon_l), before, "the other vector is as it was");
 }
 
+/// "Size=S" and "Size=L" each with a straight "Line" vector; with vector edit mode on the "Size=S"
+/// one, `edit` changes its points as a drag of points does. Returns the two lines, the "Size=L" one
+/// before the edit and the "Size=S" one after it.
+fn edit_points(edit: impl Fn(&mut figcraft_doc::VectorNetwork)) -> (figcraft_doc::Node, figcraft_doc::Node, figcraft_doc::Node) {
+    let mut s = Session::new();
+    let [small, large] = set_of(&mut s, |s, v, k| {
+        let x = 10.0 + 20.0 * k as f64;
+        ex(s, "vector.create", json!({"points": [[x, 10.0], [x + 40.0, 10.0]], "closed": false, "parent": v, "name": "Line"}));
+    });
+    let (line_s, line_l) = (layer(&s, small, "Line"), layer(&s, large, "Line"));
+    let before = node(&s, line_l);
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::vectoredit::begin(&mut s, line_s).unwrap();
+    s.begin_interaction("Move points").unwrap();
+    s.preview(|d, _| {
+        if let figcraft_doc::NodeKind::Vector { network } = &mut d.node_mut(line_s).unwrap().kind {
+            edit(network);
+        }
+        crate::vectoredit::refit(d, line_s)?;
+        Ok(())
+    })
+    .unwrap();
+    s.commit_interaction().unwrap();
+    (node(&s, line_l), before, node(&s, line_s))
+}
+
+#[test]
+fn moving_a_straight_lines_end_leaves_the_counterpart_alone() {
+    // The line twice as long is also what doubling its width makes.
+    let (other, before, edited) = edit_points(|net| {
+        let end = net.vertices.iter_mut().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        end.x += 40.0;
+    });
+    assert!(edited.width > before.width, "the edited line grew");
+    assert_eq!(other, before, "the other line is as it was");
+}
+
+#[test]
+fn moving_all_points_leaves_the_counterpart_in_place() {
+    let (other, before, edited) = edit_points(|net| net.vertices.iter_mut().for_each(|p| p.x += 15.0));
+    assert_ne!(edited.transform, before.transform, "the edited line moved");
+    assert_eq!(other, before, "the other line stayed");
+}
+
+#[test]
+fn binding_a_translucent_colour_keeps_each_counterparts_own_opacity() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    s.ds_mut().unwrap().doc_mut().node_mut(bg_l).unwrap().fills[0].opacity = 0.5;
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "veil", "type": "color", "value": "#11111180"}));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    let opacity = |s: &Session, id| node(s, id).fills[0].opacity;
+
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": "veil"}));
+    assert!(node(&s, bg_l).bound.contains_key("fill"));
+    assert_eq!(opacity(&s, bg_l), 0.5, "its own opacity stays");
+
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": null}));
+    assert!(node(&s, bg_l).bound.is_empty());
+    assert!((opacity(&s, bg_l) - opacity(&s, bg_s) * 0.5).abs() < 1e-6, "half the edited layer's, as before: {}", opacity(&s, bg_l));
+}
+
+#[test]
+fn one_corners_radius_leaves_the_counterparts_other_corners() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "node.set", json!({"id": bg_l, "props": {"cornerRadius": [1, 2, 3, 4]}}));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "node.set", json!({"id": bg_s, "props": {"topLeftRadius": 9}}));
+    assert_eq!(node(&s, bg_l).corners.radii, [9.0, 2.0, 3.0, 4.0], "only the top-left corner went over");
+    ex(&mut s, "node.set", json!({"id": bg_s, "props": {"cornerRadius": 5}}));
+    assert_eq!(node(&s, bg_l).corners.radii, [5.0; 4], "the radius of every corner goes to every corner");
+}
+
 #[test]
 fn corners_go_to_counterparts_as_far_as_they_take_them() {
     let mut s = Session::new();

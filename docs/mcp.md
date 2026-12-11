@@ -1329,16 +1329,19 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   fields the edit changed go over (a stroke weight leaves the stroke's alignment and dashes alone, a
   font size the letter spacing, a variable bound to one field the other bindings), and only those
   the matching layer has, whatever its type (auto layout only to frames, corner radii only where
-  corners round, a corner style only to rectangular layers; a radius rounds a vector's points). A
+  corners round, a corner style and one corner's radius only to rectangular layers; a radius rounds
+  a vector's points, and one corner's radius leaves the other corners alone). A
   colour goes over whole, and so does a fill or stroke changed into another kind (a colour into a
   gradient); a fill or stroke list unlike the edited layer's (another length, a gradient where a
   colour was edited) takes the edited layer's list. A fill set this way takes the matching layer's
   fill off its variable and reaches every one of its characters. A variable bound or unbound goes
-  to the same field, whichever name the matching layer binds it by. A move or turn goes to each
+  to the same field, whichever name the matching layer binds it by, and each paint keeps its own
+  opacity. A move or turn goes to each
   layer from where it is, along the parent's axes; a new size resizes each layer as the W and H
   fields do (an auto-width text or a hugging frame becomes fixed, a vector's path scales, children
   move by their constraints). Size and place that follow from something else stay each layer's
-  own: new text, a vector's edited points, a parent's resize, hugging or filling. It is
+  own: new text, a vector's points edited (vector edit mode, path commands), a parent's resize,
+  hugging or filling. It is
   the same undo step as the edit, for commands, canvas drags and resizes, and text typed on the
   canvas (the other variants take the text when the edit ends). A layer inside an instance takes
   only what an instance overrides (its fill, not its place). What changes the tree stays in its

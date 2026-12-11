@@ -132,8 +132,10 @@ impl Move {
 /// field; a move or turn goes to each counterpart from where it is. A layer the edit added,
 /// removed, moved in the tree or changed into another type, a layer the edit changed itself and
 /// the variants themselves are left alone, as is what a counterpart inside an instance takes from
-/// its main. With `text` (a text edit of that layer), only that layer's fields go over.
-pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<NodeId>) {
+/// its main. With `text` (a text edit of that layer), only that layer's fields go over. With
+/// `paths` (the edit moved points: vector edit mode, a path command), a vector's box and place
+/// follow from its points and stay each vector's own.
+pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<NodeId>, paths: bool) {
     // shortcut: an edit of more layers than this (a file replaced whole) isn't mirrored; raise it if
     // a real variant edit ever goes past it.
     let Some(changed) = doc.changed_ids(before, 10_000) else { return };
@@ -156,12 +158,19 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
         let (Some(old), Some(new)) = (before.node(*id), doc.node(*id)) else { continue };
         let Some(variant) = owning_component(before, *id).filter(|v| v != id) else { continue };
         let Some(set) = variant_set(before, variant) else { continue };
-        let changes = changes(old, new);
+        let fields: BTreeSet<&String> = old.bound.keys().chain(new.bound.keys()).collect();
+        let mut binds: Vec<(String, Option<String>)> =
+            fields.into_iter().filter(|f| old.bound.get(*f) != new.bound.get(*f)).map(|f| (f.clone(), new.bound.get(f).cloned())).collect();
+        // Unbinding first: a binding moved to another name of the same field stays.
+        binds.sort_by_key(|b| b.1.is_some());
+        // What binding or unbinding did to a paint's opacity the binding does again to each
+        // counterpart's own paint.
+        let changes = changes(&rebound(old, new), new);
         // Geometry that follows from something else stays each layer's own: new characters lay a
         // text out anew, an edited path refits a vector's box, a parent's resize places its
         // children by their constraints (the counterpart's own resize places its children).
         let typed = old.kind.text().map(|t| &t.characters) != new.kind.text().map(|t| &t.characters);
-        let reshaped = reshaped(old, new);
+        let reshaped = reshaped(old, new) || (paths && matches!(new.kind, NodeKind::Vector { .. }));
         let parent_resized =
             new.parent.and_then(|p| before.node(p).zip(doc.node(p))).is_some_and(|(a, b)| (a.width, a.height) != (b.width, b.height));
         let derived = text.is_some() || typed || reshaped || parent_resized;
@@ -177,11 +186,6 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
         let mut props = vec![size];
         props.extend(corner_props(old, new));
         props.retain(|p| !p.is_empty());
-        let fields: BTreeSet<&String> = old.bound.keys().chain(new.bound.keys()).collect();
-        let mut binds: Vec<(String, Option<String>)> =
-            fields.into_iter().filter(|f| old.bound.get(*f) != new.bound.get(*f)).map(|f| (f.clone(), new.bound.get(f).cloned())).collect();
-        // Unbinding first: a binding moved to another name of the same field stays.
-        binds.sort_by_key(|b| b.1.is_some());
         if changes.is_empty() && moved.is_none() && props.is_empty() && binds.is_empty() {
             continue;
         }
@@ -219,7 +223,9 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
                 *slot = n;
             }
             for props in &p.props {
-                if props.keys().any(|k| k.starts_with("corner")) && !orig.kind.has_corner_radius() {
+                let corners = props.keys().any(|k| k.starts_with("corner"));
+                let one_corner = props.keys().any(|k| CORNERS.contains(&k.as_str()));
+                if (corners && !orig.kind.has_corner_radius()) || (one_corner && !orig.kind.has_independent_corners()) {
                     continue;
                 }
                 // What the counterpart can't take (a corner style on a polygon) isn't set.
@@ -236,6 +242,24 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, text: Option<
     }
     // A field the edit set drops the counterpart's binding, which would write its old value back.
     styles::detach_edited(doc, &bound);
+}
+
+/// `old` with its paints as binding or unbinding their colours as in `new` leaves them
+/// ([`styles::bind_variable`]: a bound colour's alpha moves out of the opacity, an unbound one's
+/// back into it), so that is no edit of their own.
+fn rebound(old: &Node, new: &Node) -> Node {
+    let mut out = old.clone();
+    for (fills, len) in [(true, old.fills.len()), (false, old.strokes.len())] {
+        for i in 0..len {
+            let var = |n: &Node| lists::paint_binding_key(n, fills, i).and_then(|k| n.bound.get(k)).cloned();
+            let (was, now) = (var(old), var(new));
+            if was != now {
+                let field = format!("{}/{i}/color", if fills { "fills" } else { "strokes" });
+                styles::rebind_paint_alpha(&mut out.fills, &mut out.strokes, &field, now.is_some());
+            }
+        }
+    }
+    out
 }
 
 /// Whether the edit changed a vector's path other than by scaling it with its box (a resize): a
@@ -263,21 +287,30 @@ fn follows(n: &Node, is_w: bool) -> bool {
 
 /// The `node.set` corner properties of the corners `new` has where they differ from `old`'s, each
 /// on its own, so a counterpart that can't take one (a corner style on a polygon) takes the rest.
-/// A vector's radius rounds its points, as the radius field does it.
+/// A radius edit of every corner is the radius field's (a vector's radius rounds its points); of
+/// some corners, those corners' own fields, and the other corners stay the counterpart's.
 fn corner_props(old: &Node, new: &Node) -> Vec<Map<String, Value>> {
     let (a, b) = (&old.corners, &new.corners);
     let r = b.radii;
-    let radius = if r.iter().all(|x| *x == r[0]) { Value::from(r[0]) } else { Value::from(r.to_vec()) };
+    let edited: Vec<usize> = (0..4).filter(|i| a.radii[*i] != r[*i]).collect();
+    let uniform = |r: &[f64; 4]| r.iter().all(|x| *x == r[0]);
+    let mut out = Vec::new();
+    if edited.len() == 4 || (!edited.is_empty() && uniform(&a.radii) && uniform(&r)) {
+        out.push(Map::from_iter([("cornerRadius".to_string(), if uniform(&r) { Value::from(r[0]) } else { Value::from(r.to_vec()) })]));
+    } else if !edited.is_empty() {
+        out.push(edited.iter().map(|i| (CORNERS[*i].to_string(), Value::from(r[*i]))).collect());
+    }
     let style = serde_json::to_value(b.style).ok();
-    [
-        ("cornerRadius", a.radii != b.radii, Some(radius)),
-        ("cornerSmoothing", a.smoothing != b.smoothing, Some(b.smoothing.into())),
-        ("cornerStyle", a.style != b.style, style),
-    ]
-    .into_iter()
-    .filter_map(|(k, changed, v)| Some(Map::from_iter([(k.to_string(), v.filter(|_| changed)?)])))
-    .collect()
+    out.extend(
+        [("cornerSmoothing", a.smoothing != b.smoothing, Some(b.smoothing.into())), ("cornerStyle", a.style != b.style, style)]
+            .into_iter()
+            .filter_map(|(k, changed, v)| Some(Map::from_iter([(k.to_string(), v.filter(|_| changed)?)]))),
+    );
+    out
 }
+
+/// The `node.set` fields of the four corners' radii, in the order of [`figcraft_doc::Corners`].
+const CORNERS: [&str; 4] = ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"];
 
 /// The fields of `new` that differ from `old`, each as deep as both still have the same shape.
 fn changes(old: &Node, new: &Node) -> Vec<Change> {

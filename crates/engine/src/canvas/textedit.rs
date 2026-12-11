@@ -191,7 +191,7 @@ pub fn end(s: &mut Session) -> Result<()> {
     {
         let typed = ds.doc.clone();
         let doc = ds.doc_mut();
-        crate::components::mirror_variant_edits(doc, &start, Some(te.id));
+        crate::components::mirror_variant_edits(doc, &start, Some(te.id), false);
         crate::normalize(doc, &typed);
     }
     s.commit_interaction()?;

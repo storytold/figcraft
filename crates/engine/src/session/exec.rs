@@ -291,7 +291,9 @@ impl Session {
         }
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
         if ds.view.variant_multi_edit && !Arc::ptr_eq(&ds.doc, bdoc) {
-            components::mirror_variant_edits(ds.doc_mut(), bdoc, None);
+            // Path commands and vector edit mode edit points: a vector's box follows from them.
+            let paths = ds.vector_edit.is_some() || spec.id.starts_with("vector.");
+            components::mirror_variant_edits(ds.doc_mut(), bdoc, None, paths);
         }
     }
 
