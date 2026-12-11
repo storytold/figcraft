@@ -245,10 +245,10 @@ fn windows_and_tabs_come_back_as_they_were_left() {
     let c = r.app.session.docs[2].uid;
     crate::windows::take_tabs(&mut r.app, w, &[c], Some(c));
     r.app.ui.right_tab = RightTab::Inspect;
-    // A is zoomed in on a corner.
+    r.app.set_panel_widths(300.0, 320.0);
+    // A is zoomed in on a corner (after the panels' change, which keeps the page where it is).
     r.frame(0.1);
     (r.app.session.docs[0].view.cx, r.app.session.docs[0].view.zoom) = (77.0, 3.0);
-    r.app.set_panel_widths(300.0, 320.0);
     r.main = Some(([10.0, 20.0, 1100.0, 760.0], false));
     r.frame(2.0);
     let mut prefs = r.app.session.prefs.clone();

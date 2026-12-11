@@ -1,8 +1,8 @@
 //! The side panels' widths, driven through egui headless: dragging a panel's edge sizes it within
 //! its limits, a double-click puts back the default, the widths are kept in the preferences (when
-//! the drag ends) and come back with them, the view's centre stays where it was, Minimize UI
-//! hides the panels without losing their widths, and a window at its smallest size still has a
-//! canvas.
+//! the drag ends) and come back with them, the page stays where it is on screen, Minimize UI
+//! hides the panels without losing their widths or moving the page, and a window at its smallest
+//! size still has a canvas.
 
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +37,14 @@ fn ui() -> (Ui, Kept) {
 /// The x of the left panel's edge (the canvas's left) and of the right panel's (its right).
 fn edges(u: &Ui) -> (f32, f32) {
     (u.app.canvas.rect.min.x, u.app.canvas.rect.max.x)
+}
+
+/// Where the page's (0, 0) shows on screen, to the nearest point.
+fn page_on_screen(u: &Ui) -> (f64, f64) {
+    let v = &u.app.session.ds().unwrap().view;
+    let (ox, oy) = v.origin();
+    let min = u.app.canvas.rect.min;
+    ((f64::from(min.x) - ox * v.zoom).round(), (f64::from(min.y) - oy * v.zoom).round())
 }
 
 fn widths(u: &Ui) -> (f32, f32) {
@@ -103,14 +111,11 @@ fn panels_fit_the_window() {
 }
 
 #[test]
-fn dragging_an_edge_sizes_its_panel_within_its_limits_and_keeps_the_views_centre() {
+fn dragging_an_edge_sizes_its_panel_within_its_limits_and_keeps_the_page_in_place() {
     let (mut u, kept) = ui();
     assert_eq!(widths(&u), (PANEL_DEFAULT, PANEL_DEFAULT));
     let (left, right) = edges(&u);
-    let centre = {
-        let v = &u.app.session.ds().unwrap().view;
-        (v.cx, v.cy, v.zoom)
-    };
+    let (shown, zoom) = (page_on_screen(&u), u.app.session.ds().unwrap().view.zoom);
     // The left panel's edge, 60 to the right: 60 wider, and the canvas starts 60 further on.
     drag(&mut u, pos2(left, 400.0), pos2(left + 60.0, 400.0));
     assert_eq!(widths(&u), (300.0, 240.0));
@@ -119,9 +124,10 @@ fn dragging_an_edge_sizes_its_panel_within_its_limits_and_keeps_the_views_centre
     drag(&mut u, pos2(right, 400.0), pos2(right - 40.0, 400.0));
     assert_eq!(widths(&u), (300.0, 280.0));
     assert_eq!(edges(&u), (left + 60.0, right - 40.0));
-    // The view keeps its centre and zoom: the page doesn't jump, the canvas is just narrower.
+    // The page stays where it was on screen at the same zoom: the canvas just shows less of it.
+    assert_eq!(page_on_screen(&u), shown);
     let v = u.app.session.ds().unwrap().view.clone();
-    assert_eq!((v.cx, v.cy, v.zoom), centre);
+    assert_eq!(v.zoom, zoom);
     assert_eq!(v.vw, f64::from(right - left - 100.0));
     // Kept in the preferences, once per drag (not on every move).
     assert_eq!(u.app.session.prefs.panel_widths, (300.0, 280.0));
@@ -217,19 +223,32 @@ fn minimize_ui_hides_the_panels_and_keeps_their_widths() {
     u.app.run("view.panelWidths", json!({"left": 320, "right": 400}));
     u.frame(vec![]);
     let shown = edges(&u);
+    let page = page_on_screen(&u);
     u.app.run("view.toggleUi", json!({}));
     u.frame(vec![]);
     assert_eq!(edges(&u), (0.0, 1440.0), "the canvas has the window");
+    assert_eq!(page_on_screen(&u), page, "the page doesn't move with the panels");
     // No edge to drag where the panels were.
     drag(&mut u, pos2(shown.0, 400.0), pos2(shown.0 + 80.0, 400.0));
     assert_eq!(widths(&u), (320.0, 400.0));
     u.app.run("view.toggleUi", json!({}));
     u.frame(vec![]);
     assert_eq!((edges(&u), widths(&u)), (shown, (320.0, 400.0)), "back as they were");
+    assert_eq!(page_on_screen(&u), page);
     // The left sidebar alone: its edge goes with it, the right panel stays.
     u.app.run("view.leftSidebar", json!({}));
     u.frame(vec![]);
     assert_eq!(edges(&u), (56.0, shown.1));
+    assert_eq!(page_on_screen(&u), page);
+    u.app.run("view.minimize", json!({"on": true}));
+    u.frame(vec![]);
+    assert_ne!(edges(&u), (56.0, shown.1), "minimized, the canvas has more of the window");
+    assert_eq!(page_on_screen(&u), page);
+    // A resized window keeps the view's centre instead.
+    let centre = u.app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap();
+    u.screen = vec2(1200.0, 800.0);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap(), centre);
 }
 
 /// The middle of the accessible control with `role` and `label`, if one shows.
