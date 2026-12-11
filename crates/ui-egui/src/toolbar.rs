@@ -64,7 +64,7 @@ fn glyph_rect(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), vec2(GLYPH, GLYPH))
 }
 
-struct Group {
+pub(crate) struct Group {
     key: &'static str,
     /// The flyout button's name for screen readers.
     name: &'static str,
@@ -171,27 +171,73 @@ fn remembered(ui: &Ui, key: &str, default: ToolId) -> ToolId {
     ui.data(|d| d.get_temp::<u8>(egui::Id::unique(("tb_last", key)))).and_then(|i| ToolId::ALL.get(i as usize).copied()).unwrap_or(default)
 }
 
-pub fn show(app: &mut FigApp, ui: &mut Ui) {
+/// The pill the toolbar shows. Taken once a frame, before the sidebars make room for it, so they and
+/// the toolbar agree on it even when the canvas changes the mode under it (a double-click that ends
+/// vector edit): the new pill shows the next frame.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    /// A file you can't edit now (view only, or on its way to a server), and why: moving around only.
+    ViewOnly(&'static str),
+    /// Vector edit mode swaps the tools for the edit tools, with the one in use.
+    Edit(VTool),
+    /// So does the shape builder, for its merge/remove modes.
+    Builder,
+    /// The main tools: these groups, and whether the file is a board.
+    Main(&'static [Group], bool),
+}
+
+/// The pill the toolbar shows for the app as it is now.
+pub(crate) fn kind(app: &FigApp) -> Kind {
+    if let Some(why) = app.session.active_read_only() {
+        Kind::ViewOnly(why)
+    } else if let Some(tool) = app.session.ds().ok().and_then(|d| d.vector_edit.as_ref()).map(|v| v.tool) {
+        Kind::Edit(tool)
+    } else if app.session.tool.tool == ToolId::ShapeBuilder {
+        Kind::Builder
+    } else {
+        let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        Kind::Main(groups_for(app, board), board)
+    }
+}
+
+/// Whether `drawn` is still the pill for the app as it is now.
+fn current(app: &FigApp, drawn: Kind) -> bool {
+    match (drawn, kind(app)) {
+        (Kind::ViewOnly(a), Kind::ViewOnly(b)) => a == b,
+        (Kind::Edit(a), Kind::Edit(b)) => a == b,
+        (Kind::Builder, Kind::Builder) => true,
+        (Kind::Main(a, x), Kind::Main(b, y)) => std::ptr::eq(a, b) && x == y,
+        _ => false,
+    }
+}
+
+/// Draws the pill `kind` (the frame's [`kind`]), and another frame when the app has moved on from it.
+pub(crate) fn show(app: &mut FigApp, ui: &mut Ui, kind: Kind) {
     let t = Tokens::get(ui.ctx());
     let canvas = app.canvas.rect;
     app.ui.actions_rect = None;
-    // A file you can't edit now (view only, or on its way to a server): moving around only.
-    if let Some(why) = app.session.active_read_only() {
-        view_only_toolbar(app, ui, why);
-        return;
+    match kind {
+        Kind::ViewOnly(why) => view_only_toolbar(app, ui, why),
+        Kind::Edit(tool) => edit_toolbar(app, ui, tool),
+        Kind::Builder => builder_toolbar(app, ui),
+        Kind::Main(groups, board) => main_toolbar(app, ui, canvas, &t, groups, board),
     }
-    // Vector edit mode swaps the tools for the edit tools.
-    if let Some(tool) = app.session.ds().ok().and_then(|d| d.vector_edit.as_ref()).map(|v| v.tool) {
-        edit_toolbar(app, ui, tool);
-        return;
+    if !current(app, kind) {
+        ui.ctx().request_repaint();
     }
-    // So does the shape builder, for its merge/remove modes.
-    if app.session.tool.tool == ToolId::ShapeBuilder {
-        builder_toolbar(app, ui);
-        return;
+}
+
+/// How wide the pill `kind` asks to be, measured before it draws.
+fn width(kind: Kind, app: &FigApp, ctx: &egui::Context) -> f32 {
+    match kind {
+        Kind::ViewOnly(why) => {
+            let (tools, label, _) = view_only_parts(why);
+            view_only_width(tools.len(), badge_text(ctx, label).size().x)
+        }
+        Kind::Edit(_) => edit_width(),
+        Kind::Builder => builder_width(builder_hint(ctx, app).size().x),
+        Kind::Main(groups, board) => main_width(groups, board),
     }
-    let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-    main_toolbar(app, ui, canvas, &t, board);
 }
 
 /// Whether the toolbar is in Draw mode: chosen in the mode switcher, and only while designing.
@@ -212,17 +258,26 @@ fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
     }
 }
 
-/// The top of what the toolbar covers on the canvas at `canvas`: the pill's top edge, or with the
+/// The top of what the pill `kind` covers on the canvas at `canvas`: the pill's top edge, or with the
 /// main toolbar's standing drawing tools shown (Draw mode), the top of the room they take above it.
-pub(crate) fn covered_top(app: &FigApp, canvas: Rect) -> f32 {
-    let pill = pill_rect(canvas, 0.0);
-    // The main toolbar is shown unless the file is read only, or vector edit or the shape builder
-    // swaps it for their own pills (see `show`).
-    let main = app.session.active_read_only().is_none()
-        && app.session.ds().ok().is_none_or(|d| d.vector_edit.is_none())
-        && app.session.tool.tool != ToolId::ShapeBuilder;
-    let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-    if main && groups_for(app, board).iter().any(|g| g.stand) { stand_rect(pill).min.y } else { pill.min.y }
+pub(crate) fn covered_top(kind: Kind, canvas: Rect) -> f32 {
+    let pill = pill_rect(canvas, canvas, 0.0);
+    let stands = matches!(kind, Kind::Main(groups, _) if groups.iter().any(|g| g.stand));
+    if stands { stand_rect(pill).min.y } else { pill.min.y }
+}
+
+/// What the pill `kind` covers under the canvas at `canvas` in the window `ctx` shows, over the canvas
+/// and the sidebars it reaches across, up to [`covered_top`]. Measured, so it works before the
+/// toolbar draws, for the canvas's place this frame.
+pub(crate) fn covered(kind: Kind, app: &FigApp, ctx: &egui::Context, canvas: Rect) -> Rect {
+    let pill = pill_rect(canvas, ctx.content_rect(), width(kind, app, ctx));
+    pill.with_min_y(covered_top(kind, canvas).min(pill.min.y))
+}
+
+/// How far above its `bottom` a sidebar spanning `x` ends its content so it comes clear of what the
+/// toolbar `covered` (8 pt above it); 0 where it doesn't reach, or isn't shown.
+pub(crate) fn clearance(covered: Option<Rect>, x: egui::Rangef, bottom: f32) -> f32 {
+    covered.filter(|c| c.x_range().intersects(x)).map_or(0.0, |c| (bottom - c.min.y + 8.0).max(0.0))
 }
 
 /// The main toolbar pill's width for the active file: the Actions palette matches it so the two
@@ -244,8 +299,7 @@ fn main_width(groups: &[Group], board: bool) -> f32 {
 
 /// The main toolbar pill: the tool groups with their flyouts, Actions, then the
 /// Draw · Design · Prototype · Animation · Inspect mode switcher (on a board, its two buttons).
-fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: bool) {
-    let groups = groups_for(app, board);
+fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, groups: &'static [Group], board: bool) {
     let width = main_width(groups, board);
     let rect = pill(ui, &mut app.ui.nav, canvas, width, t);
     let row = Row::new(app, rect);
@@ -279,7 +333,7 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
     let above = if stands { stand_rect(rect) } else { rect };
     crate::canvas::ink_bar::show(app, ui, above);
     return_button(app, ui, above, t);
-    help_button(app, ui, canvas, rect, t);
+    help_button(app, ui, canvas, above, t);
 }
 
 /// "Return to instance" above the toolbar pill at `pill`, after Go to main component while the main
@@ -498,12 +552,14 @@ fn pick_mode(app: &mut FigApp, i: usize) {
     }
 }
 
-/// The floating help button at the bottom right of the canvas.
-fn help_button(app: &mut FigApp, ui: &mut Ui, canvas: Rect, pill: Rect, t: &Tokens) {
+/// The floating help button at the bottom right of the canvas, clear of what the toolbar covers
+/// at `covered` (the pill, and Draw mode's standing tools above it).
+fn help_button(app: &mut FigApp, ui: &mut Ui, canvas: Rect, covered: Rect, t: &Tokens) {
     let mut hr = Rect::from_center_size(pos2(canvas.max.x - 32.0, canvas.max.y - 32.0), vec2(32.0, 32.0));
-    // Above the pill when they'd overlap (a narrow window).
-    if hr.intersects(pill) {
-        hr = hr.translate(vec2(0.0, -(pill.height() + 12.0)));
+    // Above them when they'd overlap (a narrow window), as far above as it is above the canvas's
+    // bottom edge otherwise.
+    if hr.intersects(covered) {
+        hr = hr.translate(vec2(0.0, covered.min.y - 16.0 - hr.max.y));
     }
     let hresp = ui.interact(hr, ui.scope_id().with("help"), Sense::click()).tip(tr("Help and resources"));
     ui.painter().circle_filled(hr.center() + vec2(0.0, 1.0), 17.0, Color32::from_black_alpha(20));
@@ -533,23 +589,44 @@ fn help_button(app: &mut FigApp, ui: &mut Ui, canvas: Rect, pill: Rect, t: &Toke
 /// The pill shown for a file you can't edit now: Move and Hand (and Comment with a comment link),
 /// and a badge saying why ("View only", "Can comment", or "Publishing…" until the file is on the
 /// server).
+/// A file you can't edit's pill, by `why`: its tools (Move and Hand, and Comment with a comment
+/// link), and its badge's words and mark.
+fn view_only_parts(why: &str) -> (&'static [(ToolId, Icon)], &'static str, Icon) {
+    const MOVING: [(ToolId, Icon); 3] = [(ToolId::Move, Icon::Move), (ToolId::Hand, Icon::Hand), (ToolId::Comment, Icon::Comment)];
+    match why {
+        figcraft_engine::live::PUBLISHING => (&MOVING[..2], tr("Publishing…"), Icon::Eye),
+        figcraft_engine::live::COMMENT_ONLY => (&MOVING[..], tr("Can comment"), Icon::Comment),
+        _ => (&MOVING[..2], tr("View only"), Icon::Eye),
+    }
+}
+
+/// A file you can't edit's badge words, `label`.
+fn badge_text(ctx: &egui::Context, label: &str) -> std::sync::Arc<egui::Galley> {
+    let t = Tokens::get(ctx);
+    ctx.fonts_mut(|f| f.layout_no_wrap(label.to_string(), crate::theme::semibold(11.5), t.text))
+}
+
+/// A file you can't edit's badge, around its words `words` wide.
+fn badge_width(words: f32) -> f32 {
+    12.0 + 14.0 + 6.0 + words + 12.0
+}
+
+/// A file you can't edit's pill: `tools` and the badge around its words `words` wide.
+fn view_only_width(tools: usize, words: f32) -> f32 {
+    PAD * 2.0 + tools as f32 * (TOOL_CELL + GAP) + DIVIDER + GAP + badge_width(words)
+}
+
 fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
     let t = Tokens::get(ui.ctx());
     // The editing tools are off: the tool falls back to moving around.
-    if !figcraft_engine::live::tool_left(why, app.session.tool.tool) {
+    // Still can't: the pill is the frame's, from before the canvas's input.
+    if app.session.active_read_only() == Some(why) && !figcraft_engine::live::tool_left(why, app.session.tool.tool) {
         app.run("tool.set", json!({"tool": "move"}));
     }
-    let comment = why == figcraft_engine::live::COMMENT_ONLY;
-    let moving = [(ToolId::Move, Icon::Move), (ToolId::Hand, Icon::Hand), (ToolId::Comment, Icon::Comment)];
-    let tools = if comment { &moving[..] } else { &moving[..2] };
-    let (label, badge_icon) = match why {
-        figcraft_engine::live::PUBLISHING => (tr("Publishing…"), Icon::Eye),
-        _ if comment => (tr("Can comment"), Icon::Comment),
-        _ => (tr("View only"), Icon::Eye),
-    };
-    let text = ui.painter().layout_no_wrap(label.to_string(), crate::theme::semibold(11.5), t.text);
-    let badge_w = 12.0 + 14.0 + 6.0 + text.size().x + 12.0;
-    let width = PAD * 2.0 + tools.len() as f32 * (TOOL_CELL + GAP) + DIVIDER + GAP + badge_w;
+    let (tools, label, badge_icon) = view_only_parts(why);
+    let text = badge_text(ui.ctx(), label);
+    let badge_w = badge_width(text.size().x);
+    let width = view_only_width(tools.len(), text.size().x);
     let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, width, &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
@@ -580,12 +657,16 @@ fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
     return_button(app, ui, rect, &t);
 }
 
+/// The vector edit pill's width: the edit tools and Done.
+fn edit_width() -> f32 {
+    VTool::ALL.len() as f32 * (TOOL_CELL + GAP) + PAD * 2.0 + DIVIDER + GAP + DONE_W
+}
+
 /// The pill shown in vector edit mode: the edit tools and Done.
 fn edit_toolbar(app: &mut FigApp, ui: &mut Ui, current: VTool) {
     let t = Tokens::get(ui.ctx());
     let canvas = app.canvas.rect;
-    let width = VTool::ALL.len() as f32 * (TOOL_CELL + GAP) + PAD * 2.0 + DIVIDER + GAP + DONE_W;
-    let rect = pill(ui, &mut app.ui.nav, canvas, width, &t);
+    let rect = pill(ui, &mut app.ui.nav, canvas, edit_width(), &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -623,22 +704,32 @@ fn edit_toolbar(app: &mut FigApp, ui: &mut Ui, current: VTool) {
     }
 }
 
-/// The pill shown while the shape builder is active: Merge and Remove modes, a hint and Done.
-fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let remove = app.session.tool.builder_remove;
+/// The shape builder pill's hint: what a click or drag does now.
+fn builder_hint(ctx: &egui::Context, app: &FigApp) -> std::sync::Arc<egui::Galley> {
+    let t = Tokens::get(ctx);
     let has_regions = figcraft_engine::shapebuilder::current(&app.session).is_some_and(|a| !a.regions.is_empty());
     let alt = pretty_shortcut("Alt");
     let hint = if !has_regions {
         tr("Select overlapping shapes").to_string()
-    } else if remove {
+    } else if app.session.tool.builder_remove {
         trf("Click or drag to remove · {alt} merges", &[("alt", &alt)])
     } else {
         trf("Click or drag to merge · {alt} removes", &[("alt", &alt)])
     };
-    let galley = ui.painter().layout_no_wrap(hint, regular(12.0), t.text_secondary);
-    let width = PAD * 2.0 + 2.0 * (TOOL_CELL + GAP) + 2.0 * (DIVIDER + GAP) + galley.size().x + GAP + DONE_W;
-    let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, width, &t);
+    ctx.fonts_mut(|f| f.layout_no_wrap(hint, regular(12.0), t.text_secondary))
+}
+
+/// The shape builder pill's width: Merge and Remove, a hint `hint` wide and Done.
+fn builder_width(hint: f32) -> f32 {
+    PAD * 2.0 + 2.0 * (TOOL_CELL + GAP) + 2.0 * (DIVIDER + GAP) + hint + GAP + DONE_W
+}
+
+/// The pill shown while the shape builder is active: Merge and Remove modes, a hint and Done.
+fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let remove = app.session.tool.builder_remove;
+    let galley = builder_hint(ui.ctx(), app);
+    let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, builder_width(galley.size().x), &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -664,11 +755,21 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
     }
 }
 
-/// Where a toolbar pill `width` wide sits: centred 12 px above the canvas's bottom edge.
-/// (Never wider than the canvas less a margin: on a phone the main toolbar scrolls inside it.)
-pub(crate) fn pill_rect(canvas: Rect, width: f32) -> Rect {
-    let width = width.min((canvas.width() - 16.0).max(0.0));
-    Rect::from_center_size(pos2(canvas.center().x, canvas.max.y - 12.0 - PILL_H / 2.0), vec2(width, PILL_H))
+/// Where a toolbar pill `width` wide sits: centred 12 px above the canvas's bottom edge. A canvas
+/// narrower than the pill doesn't shrink it: it reaches over the sidebars, moved along to stay 8 px
+/// inside the `window`. (Never wider than the window less that margin: on a phone the main toolbar
+/// scrolls inside it.)
+pub(crate) fn pill_rect(canvas: Rect, window: Rect, width: f32) -> Rect {
+    let width = width.min((window.width() - 16.0).max(0.0));
+    let half = width / 2.0;
+    // `max` then `min`, not `clamp`: a window under 16 px wide has its bounds crossed.
+    let x = canvas.center().x.max(window.min.x + 8.0 + half).min(window.max.x - 8.0 - half);
+    Rect::from_center_size(pos2(x, canvas.max.y - 12.0 - PILL_H / 2.0), vec2(width, PILL_H))
+}
+
+/// The main toolbar pill's rect for the active file in the window `ctx` shows.
+pub(crate) fn bar_rect(app: &FigApp, ctx: &egui::Context) -> Rect {
+    pill_rect(app.canvas.rect, ctx.content_rect(), bar_width(app))
 }
 
 /// The toolbar pill's height.
@@ -677,7 +778,7 @@ const PILL_H: f32 = 48.0;
 /// The floating pill (shadow, panel, border) `width` wide at the bottom centre of the canvas: the
 /// toolbar region keyboard navigation moves through.
 fn pill(ui: &Ui, nav: &mut Nav, canvas: Rect, width: f32, t: &Tokens) -> Rect {
-    let rect = pill_rect(canvas, width);
+    let rect = pill_rect(canvas, ui.ctx().content_rect(), width);
     // The pill takes the press and the drag over it: its buttons sense clicks only, and egui gives
     // a drag the canvas under them would sense to the canvas, so the pen placed an anchor there.
     // Not focusable: the keyboard walks the buttons, not the pill.
@@ -944,14 +1045,33 @@ mod tests {
     fn pill_never_outgrows_a_phone_canvas() {
         let full = main_width(GROUPS, false);
         let phone = Rect::from_min_size(pos2(0.0, 0.0), vec2(375.0, 700.0));
-        let pill = pill_rect(phone, full);
+        let pill = pill_rect(phone, phone, full);
         assert!(pill.width() <= phone.width() - 16.0 && pill.min.x >= 8.0 && pill.max.x <= phone.max.x - 8.0, "{pill:?}");
         // Narrower than its items, so it scrolls under a drag or the wheel (#1209).
         assert!(full > pill.width(), "{full} in {}", pill.width());
         // A desktop canvas keeps the full width, and a degenerate one doesn't go negative.
         let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 800.0));
-        assert_eq!(pill_rect(wide, full).width(), full);
-        assert_eq!(pill_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(4.0, 4.0)), full).width(), 0.0);
+        assert_eq!(pill_rect(wide, wide, full).width(), full);
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(4.0, 4.0));
+        assert_eq!(pill_rect(tiny, tiny, full).width(), 0.0);
+    }
+
+    /// A canvas narrower than the pill between two sidebars doesn't shrink it: it reaches over
+    /// them, centred on the canvas, and is moved along only as far as keeps it inside the window.
+    #[test]
+    fn the_pill_reaches_over_the_sidebars() {
+        let full = main_width(GROUPS, false);
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(full + 100.0, 800.0));
+        let between = Rect::from_x_y_ranges(300.0..=full - 100.0, 40.0..=800.0);
+        assert!(between.width() < full, "the canvas is narrower than the pill");
+        let pill = pill_rect(between, window, full);
+        assert_eq!(pill.width(), full, "full width over the sidebars");
+        assert!(pill.min.x < between.min.x && pill.max.x > between.max.x, "{pill:?} over both sides of {between:?}");
+        assert!(window.shrink(8.0).x_range().contains(pill.min.x) && window.shrink(8.0).x_range().contains(pill.max.x), "{pill:?} inside the window");
+        // A canvas off to one side: the pill moves in rather than leaving the window.
+        let off = Rect::from_x_y_ranges(window.max.x - 200.0..=window.max.x, 40.0..=800.0);
+        let pill = pill_rect(off, window, full);
+        assert!(pill.max.x <= window.max.x - 8.0 && pill.center().x < off.center().x, "{pill:?}");
     }
 
     /// The width the pill asks for is the width its items take — the groups, Actions and the end (the mode switcher, or a board's two buttons), PAD in from either end and one
@@ -960,7 +1080,7 @@ mod tests {
     fn the_pill_is_as_wide_as_its_items() {
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 800.0));
         for (groups, board) in [(GROUPS, false), (DEV_GROUPS, false), (BOARD_GROUPS, true)] {
-            let pill = pill_rect(canvas, main_width(groups, board));
+            let pill = pill_rect(canvas, canvas, main_width(groups, board));
             let mut x = pill.min.x + PAD;
             for g in groups {
                 x += TOOL_CELL + if g.has_flyout() { FLYOUT_GAP + FLYOUT_W } else { 0.0 } + GAP;

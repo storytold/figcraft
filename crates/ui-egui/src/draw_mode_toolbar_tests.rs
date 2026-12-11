@@ -118,6 +118,30 @@ fn draw_mode_drawing_tools_stand_above_the_pill_and_the_ink_bar_clears_them() {
     assert!(on(&mut u, "Draw"));
 }
 
+/// Where the toolbar reaches the Help button's corner, Help moves above the standing tools too, not
+/// only above the pill: a click at the top of the Pen or the Pencil picks it, at any window width,
+/// mirrored or not.
+#[test]
+fn help_keeps_clear_of_the_standing_tools() {
+    for mirrored in [false, true] {
+        for width in (856..=1000).step_by(8) {
+            let mut u = Ui::new(Session::new());
+            u.app.ui.mirrored = mirrored;
+            u.screen = egui::vec2(width as f32, 900.0);
+            click(&mut u, "Draw");
+            for (label, tool) in [("Pen", ToolId::Pen), ("Pencil", ToolId::Pencil)] {
+                let all = all_buttons(&mut u);
+                let r = all.iter().find(|(n, _)| n == label).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {label} button"));
+                let p = pos2(r.center().x, r.min.y + 2.0);
+                u.button(p, true);
+                u.button(p, false);
+                u.frame(vec![]);
+                assert_eq!(u.app.session.tool.tool, tool, "mirrored: {mirrored}, {width} wide: the top of the {label} at {p:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_pencil_chosen_in_design_mode_stays_in_design_mode() {
     let mut u = Ui::new(Session::new());
@@ -186,10 +210,10 @@ fn the_pencils_lead_shows_both_automatic_colours_or_the_chosen_one() {
 fn a_swipe_starting_on_a_standing_tool_scrolls_a_narrow_toolbar() {
     let mut u = Ui::new(Session::new());
     click(&mut u, "Draw");
-    u.screen = egui::vec2(800.0, 900.0);
+    u.screen = egui::vec2(420.0, 900.0);
     u.frame(vec![]);
     u.frame(vec![]);
-    assert!(crate::toolbar::bar_width(&u.app) > u.app.canvas.rect.width(), "the toolbar overflows the canvas");
+    assert!(crate::toolbar::bar_width(&u.app) > u.screen.x, "the toolbar overflows the window");
     let pen = find(&mut u, "Pen").expect("the Pen shows").0;
     let to = pen - egui::vec2(80.0, 0.0);
     u.drag_to(pen, to);
