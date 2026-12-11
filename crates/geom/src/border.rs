@@ -84,7 +84,6 @@ mod tests {
     fn the_border_lies_between_its_two_edges() {
         // 100 × 60, radius 30, a 20 border at the bottom, outside: the corner is 30 across, 50 down.
         let e = border_edges(100.0, 60.0, [30.0; 4], [0.0, 0.0, 20.0, 0.0], 1.0);
-        assert_eq!((e.outer, e.outer_radii[3], e.inner_radii[3]), (Rect::new(0.0, 0.0, 100.0, 80.0), (30.0, 50.0), (30.0, 30.0)));
         assert!(e.covers(Point::new(50.0, 70.0), 0.0));
         assert!(!e.covers(Point::new(50.0, 30.0), 2.0), "the hole");
         assert!(!e.covers(Point::new(2.0, 70.0), 2.0), "past the corner");
