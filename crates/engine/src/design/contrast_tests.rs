@@ -203,6 +203,42 @@ fn the_nearest_passing_colour_passes_and_no_passing_step_is_nearer() {
 }
 
 #[test]
+fn a_nearest_colour_just_over_the_threshold_still_passes_once_rounded_to_hex() {
+    use figcraft_color::{Color, Hsb};
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let rect = id(&ex(
+        &mut s,
+        "node.create",
+        json!({"type": "rectangle", "parent": f, "x": 10, "y": 10, "width": 20, "height": 20, "props": {"fill": "#777777"}}),
+    ));
+    let probe = super::contrast::probe(s.doc().unwrap(), rect, None, Some(0)).unwrap();
+    // Grey at 0.465 passes 4.5:1 on white, but rounds to #777777, which doesn't.
+    let from = Hsb { h: 0.0, s: 0.0, b: 0.465 };
+    assert!(probe.contrast(from.to_color()).ratio >= 4.5 && probe.contrast(Color::from_hex("#777777").unwrap()).ratio < 4.5);
+    let fixed = probe.nearest_passing(from, 1.0, 4.5).unwrap();
+    let [r, g, b, _] = fixed.to_rgba8();
+    assert_eq!(fixed, Color::from_rgba8(r, g, b, 255), "an 8-bit colour");
+    assert!(probe.contrast(fixed).ratio >= 4.5, "{fixed:?} passes as hex keeps it");
+}
+
+#[test]
+fn the_nearest_colour_of_one_fill_keeps_the_fills_over_it() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Hi", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#000000"}})));
+    // Dark grey under a faint white fill reads as mid grey on white: it fails.
+    let over = json!({"type": "solid", "color": "#FFFFFF", "opacity": 0.3});
+    ex(&mut s, "node.set", json!({"id": t, "fills": ["#555555", over]}));
+    let r = ex(&mut s, "inspect.contrast", json!({"id": t, "fill": 0}));
+    assert_eq!(r["passes"]["AA"].as_bool(), Some(false), "{r}");
+    let hex = r["nearest"]["AA"].as_str().unwrap().to_string();
+    ex(&mut s, "node.set", json!({"id": t, "fills": [hex, over]}));
+    assert_eq!(contrast(&mut s, t)["passes"]["AA"].as_bool(), Some(true), "{hex} under the faint white fill passes");
+    assert!(s.execute("inspect.contrast", &json!({"id": t, "fill": "top"})).is_err(), "a fill that isn't an index is refused");
+}
+
+#[test]
 fn no_nearest_colour_when_none_of_its_hue_passes() {
     let mut s = Session::new();
     let f = frame(&mut s, "#808080");

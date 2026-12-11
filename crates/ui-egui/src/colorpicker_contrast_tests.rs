@@ -118,6 +118,26 @@ fn a_click_on_a_failing_result_moves_the_colour_to_one_that_passes() {
 }
 
 #[test]
+fn the_fix_keeps_a_translucent_fills_opacity() {
+    let mut u = picker_on_grey_text(None, None);
+    let Some(PickerTarget::Paint { ids, .. }) = &u.app.ui.picker else { panic!("the picker edits the text's fill") };
+    let t = ids[0];
+    // Light grey at 80% alpha in its colour: failing on white, while darker greys at it pass.
+    u.app.session.execute("node.set", &json!({"id": t, "fills": ["#AAAAAACC"]})).unwrap();
+    let alpha = |u: &Ui| {
+        let p = &u.app.session.doc().unwrap().node(t).unwrap().fills[0];
+        p.solid_color().unwrap().a * p.opacity
+    };
+    let before = alpha(&u);
+    let names = contrast_names(&mut u);
+    assert!(names.len() == 1 && names[0].ends_with("fails AA"), "{names:?}");
+    click(&mut u, &names[0]);
+    assert!((alpha(&u) - before).abs() < 1e-3, "the fill's opacity is kept: {} vs {before}", alpha(&u));
+    let names = contrast_names(&mut u);
+    assert!(names.len() == 1 && names[0].ends_with("passes AA"), "{names:?}");
+}
+
+#[test]
 fn an_open_section_draws_where_colours_pass_on_the_colour_area() {
     let mut u = picker_on_grey_text(None, None);
     nodes(&mut u);

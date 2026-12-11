@@ -1372,7 +1372,10 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                 let fix = contrast_probe(app, &target).and_then(|p| p.nearest_passing(hsb, nc.a, contrast_needed(app, &p.contrast(nc))));
                 match (fix, &mut paint.kind) {
                     (Some(c), PaintKind::Solid { color }) => {
+                        // Opaque colour, the alpha it was searched at as the paint's opacity, as
+                        // an edit in the picker writes it.
                         *color = c;
+                        paint.opacity = nc.a;
                         let fixed = Hsb::from_color(c);
                         ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, fixed.s, fixed.b, c.with_alpha(nc.a).to_rgba8())));
                         write(app, &target, &paint, false);

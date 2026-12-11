@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "inspect.contrast",
             "Check color contrast",
-            "{id, at?: character index (a text range's colour), category?: large|normal|graphics (default: the layer's own: its text by size, else graphics)} → {ratio, color, backdrop, text: normal|large|null (null: not a text layer), category, needed: {AA, AAA}, passes: {AA, AAA}, nearest: {AA, AAA} (hex or null)}  the WCAG 2 contrast of a layer's fill, composited by its alpha and opacity, against the nearest solid colour behind it (a layer or the page); normal text needs 4.5 (AA) / 7 (AAA), large text 3 / 4.5, graphics 3:1; nearest: the colour of the same hue, nearest on the saturation by brightness square, that one fill in place of the layer's (keeping its opacity) would need to pass, null when none does or the fill isn't one solid colour; fails when that can't be told without guessing (a gradient, image or blend mode in the fills or behind the layer); changes nothing",
+            "{id, at?: character index (a text range's colour), category?: large|normal|graphics (default: the layer's own: its text by size, else graphics), fill?: index of the fill `nearest` is for (default: one fill replacing them all)} → {ratio, color, backdrop, text: normal|large|null (null: not a text layer), category, needed: {AA, AAA}, passes: {AA, AAA}, nearest: {AA, AAA} (hex or null)}  the WCAG 2 contrast of a layer's fill, composited by its alpha and opacity, against the nearest solid colour behind it (a layer or the page); normal text needs 4.5 (AA) / 7 (AAA), large text 3 / 4.5, graphics 3:1; nearest: the hex colour, of the same hue and alpha (the paint's opacity folded in), nearest on the saturation by brightness square, that fill `fill` (the others kept) or one fill in place of the layer's would need to pass, null when none does or that fill isn't a visible solid colour; fails when that can't be told without guessing (a gradient, image or blend mode in the fills or behind the layer); changes nothing",
             false,
             contrast_cmd
         ),
@@ -105,6 +105,7 @@ fn contrast_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(CMD, "`at` must be a character index"))?),
     };
     let category = params::parse::<contrast::Category>(CMD, p, "category")?;
+    let fill = params::opt_index(CMD, p, "fill")?;
     let doc = s.doc()?;
     if doc.node(id).is_none() {
         return Err(EngineError::NoNode(id));
@@ -113,12 +114,14 @@ fn contrast_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         bad(CMD, "no single solid colour to compare: the fill, or what is behind the layer, is a gradient, image, blend mode or mixed")
     })?;
     let category = category.unwrap_or(c.category());
-    // The colour one fill replacing the layer's (the characters' at `at`) would need, keeping its
-    // opacity: what the colour picker's fix writes.
-    let probe = contrast::probe(doc, id, at, None);
+    // The colour fill `fill` (the others kept), or one fill replacing the layer's (the characters'
+    // at `at`), would need at its alpha: what the colour picker's fix writes. The alpha is searched
+    // at 8 bits, as the hex carrying it keeps it.
+    let probe = contrast::probe(doc, id, at, fill);
     let nearest = |aaa: bool| {
         let p = probe.as_ref()?;
-        p.nearest_passing(figcraft_color::Hsb::from_color(p.fill), p.fill.a, category.needed(aaa)).map(|c| c.to_css_hex())
+        let alpha = (p.fill.a * 255.0).round() / 255.0;
+        p.nearest_passing(figcraft_color::Hsb::from_color(p.fill), alpha, category.needed(aaa)).map(|c| c.with_alpha(alpha).to_css_hex())
     };
     Ok(json!({
         "ratio": contrast::floor_to(c.ratio, 2),

@@ -3137,7 +3137,7 @@ characters still inherit. Each mutating command is one undo step (an interaction
 
 ### Colour contrast
 
-`inspect.contrast {id, at?, category?}` reads what the colour picker's contrast row shows: the WCAG 2
+`inspect.contrast {id, at?, category?, fill?}` reads what the colour picker's contrast row shows: the WCAG 2
 ratio of a layer's fills against the nearest solid colour behind it (a layer painted below it, its
 frame or the page). The fills are composited by their alpha, paint opacity and layer opacity first;
 `at` (a character index) reads a text range's fill and size. It returns `{ratio, color, backdrop,
@@ -3147,10 +3147,13 @@ two decimals, `color` the fill as it shows, `text` `normal`, `large` (24 px, or 
 `large`, `normal` or `graphics`, by default the layer's own (its text by size, anything else
 graphics), or the one passed, as the picker's category menu picks it by hand. Normal text needs
 4.5:1 at AA and 7:1 at AAA, large text 3:1 and 4.5:1, graphics 3:1 at both levels. `nearest` gives,
-for each level, the hex colour one fill in place of the layer's (or the range's) would need to pass,
-keeping its opacity: of the same hue, the step nearest the current colour on the colour area's
-saturation by brightness square (1% steps), what a click on a failing result in the picker applies;
-the current colour when it already passes, null when no colour of that hue does. When there is no
+for each level, the hex colour a fill would need to pass: with `fill` (an index), that fill of the
+layer with the others kept, as the picker edits it; without, one fill in place of the layer's (or
+the range's). The hex carries the fill's alpha with its paint opacity folded in, so set it with
+the paint's opacity at 1. Of the same hue and alpha, it is the step nearest the current colour on
+the colour area's saturation by brightness square (1% steps), what a click on a failing result in
+the picker applies; the current colour when it already passes as hex, null when no colour of that
+hue does or that fill isn't a visible solid colour. When there is no
 single colour to compare (a gradient, image or blend mode in the fills or behind the layer, or
 characters in different colours) it fails instead of guessing. It changes nothing.
 

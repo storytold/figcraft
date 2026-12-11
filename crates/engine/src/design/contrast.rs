@@ -176,21 +176,21 @@ impl FillProbe {
     }
 
     /// The opaque colour to paint the edited fill with, at `alpha`, so the layer's contrast reaches
-    /// `needed`: `from` itself when it already does, else the step of hue `from.h` nearest `from`
-    /// on the saturation by brightness square (1% steps each way) that does, rounded to 8 bits a
-    /// channel as hex keeps it. `None` when no colour of that hue and alpha does.
+    /// `needed`, rounded to 8 bits a channel as hex keeps it: `from` itself when it already does
+    /// once rounded, else the step of hue `from.h` nearest `from` on the saturation by brightness
+    /// square (1% steps each way) that does. `None` when no colour of that hue and alpha does.
     pub fn nearest_passing(&self, from: Hsb, alpha: f32, needed: f32) -> Option<Color> {
         const STEPS: u8 = 100;
         let passes = |c: Color| self.contrast(c.with_alpha(alpha)).ratio >= needed;
-        if passes(from.to_color()) {
-            return Some(from.to_color());
-        }
-        let step = |i: u8| f32::from(i) / f32::from(STEPS);
-        let far = |c: &Hsb| (c.s - from.s).powi(2) + (c.b - from.b).powi(2);
         let rounded = |c: Hsb| {
             let [r, g, b, _] = c.to_color().to_rgba8();
             Color::from_rgba8(r, g, b, 255)
         };
+        if passes(rounded(from)) {
+            return Some(rounded(from));
+        }
+        let step = |i: u8| f32::from(i) / f32::from(STEPS);
+        let far = |c: &Hsb| (c.s - from.s).powi(2) + (c.b - from.b).powi(2);
         (0..=STEPS)
             .flat_map(|i| (0..=STEPS).map(move |k| Hsb { h: from.h, s: step(i), b: step(k) }))
             .filter(|c| passes(rounded(*c)))
