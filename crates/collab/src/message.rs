@@ -51,6 +51,11 @@ pub const DESIGN_REVIEW: &str = "design-review";
 pub const PLUGIN_DATA: &str = "plugin-data";
 
 /// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`DocProp::Brushes`](crate::DocProp::Brushes): a server keeps saved-brush changes out of what
+/// it sends to clients that don't say so (older ones couldn't decode the variant).
+pub const BRUSHES: &str = "brushes";
+
+/// The word a client puts in its [`Hello::client_version`] when it reads
 /// [`CatchUp::DeltaSnapshot`]: a server sends a direct value-checked mirror-delta + vector-dedup
 /// compressed snapshot instead of `Vec<Change>` (#1819, #2041).
 pub const DELTA_SNAPSHOT: &str = "delta-snapshot";
@@ -120,7 +125,7 @@ pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES} {BRUSHES}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -173,6 +178,11 @@ pub fn reads_design_review(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`PLUGIN_DATA`].
 pub fn reads_plugin_data(client_version: &str) -> bool {
     announces(client_version, PLUGIN_DATA)
+}
+
+/// A [`Hello::client_version`] that announces [`BRUSHES`].
+pub fn reads_brushes(client_version: &str) -> bool {
+    announces(client_version, BRUSHES)
 }
 
 /// A [`Hello::client_version`] that announces [`BRANCHES`].

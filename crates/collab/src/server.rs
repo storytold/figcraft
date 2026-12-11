@@ -787,8 +787,7 @@ impl Server {
     /// and the peer's own accounting included) with those edits left out and everything else in
     /// order.
     fn relay_changes(&self, acc: Accepted) -> Vec<Outgoing> {
-        let oldest = Reads { design_review: false, plugin_data: false };
-        if acc.changes.iter().all(|c| oldest.reads(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
+        if acc.changes.iter().all(|c| Reads::OLDEST.reads(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
             return vec![Outgoing::All(ServerMsg::Changes(acc))];
         }
         // Every peer hears the batch, even one with nothing left for it: the batch still carries

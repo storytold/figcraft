@@ -330,6 +330,7 @@ fn full_metadata_and_design_review_roundtrip_matches_legacy_json() {
     doc.vote_history.push(VoteRecord { vote, ballots: doc.votes.clone(), names: BTreeMap::new(), ended: 1_700_000_000 });
     doc.libraries = Arc::new(Libraries::default());
     doc.image_presets.push(ImagePreset { name: "Warm".into(), filters: Default::default() });
+    doc.brushes.push(figcraft_doc::BrushShape { name: "Star".into(), scatter: true, path: "M0 -0.5L0.3 0.4L-0.3 0.4Z".into() });
     doc.images.insert("logo_1".into(), ImageData::new(Arc::new(b"png-bytes".to_vec()), 32, 32));
     doc.design_review = DesignReview { radii: vec![4.0; figcraft_doc::MAX_RADII + 10], ..DesignReview::default() };
     doc.take_dirty();

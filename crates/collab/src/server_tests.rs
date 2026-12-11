@@ -555,6 +555,39 @@ fn a_review_only_batch_is_an_empty_delta_for_a_peer_that_was_away() {
     assert_eq!(old.document().node(frame).map(|n| n.children.len()), Some(2), "both nodes are there");
 }
 
+/// Saved brushes reach the peers that read them; one built before them gets the same batch without
+/// them, still in step.
+#[test]
+fn saved_brushes_reach_only_the_peers_that_read_them() {
+    let (d, _, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let other = join(&mut s);
+    let older = client_version().replace(" brushes", "");
+    assert!(!crate::message::reads_brushes(&older) && crate::message::reads_brushes(&client_version()));
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+
+    let star = figcraft_doc::BrushShape { name: "Star".into(), scatter: true, path: "M0 -0.5L0.3 0.4L-0.3 0.4Z".into() };
+    let msg = edit(&mut capable, |d| {
+        d.name = "Renamed".into();
+        d.brushes.push(star.clone());
+    });
+    let out = s.receive(capable.id(), msg);
+    let is_brushes = |c: &&Change| matches!(c, Change::SetDoc { prop: DocProp::Brushes, .. });
+    let to_old = for_client(&out, old.id());
+    assert!(!accepted_changes(&to_old).iter().any(is_brushes), "{to_old:?}");
+    assert!(accepted_changes(&for_client(&out, other.id())).iter().any(is_brushes));
+    for m in to_old {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!((old.seq(), old.document().name.as_str()), (s.seq(), "Renamed"));
+    assert!(old.document().brushes.is_empty());
+    assert_eq!(s.document().brushes, vec![star]);
+    assert_eq!(join(&mut s).document().brushes, s.document().brushes, "a newcomer gets them in its catch-up");
+}
+
 /// Document plugin data reaches the peers that read it, never one built before it (which gets the
 /// same batch without it, still in step), and a store past the limits is refused.
 #[test]

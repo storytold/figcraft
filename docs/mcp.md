@@ -3125,6 +3125,17 @@ through the outlines of its layers.
   brush is wide there, and a point's cap where an open path starts or ends on it, as wide as the
   brush is at that end (a pointed end, as the taper's, stays pointed). A scatter brush draws no joins,
   and a point's cap as a whole disc or square a weight wide, centred on the path's end. A point's own arrow cap puts an arrowhead there.
+- **Brushes of your own**: `stroke.saveBrush {ids? (one layer), name? (default the layer's name),
+  scatter?}` keeps a layer's closed outline (a shape, or a vector's filled areas; at most 1,024 path
+  elements) in the file as a brush, stretched along the path (`scatter: false`, the default; fitted
+  to the length and one weight across) or scattered along it (`scatter: true`; fitted within a
+  circle one weight across). The same name replaces it; a built-in id can't be used and an open
+  path or one with no area is refused. `stroke.brush`, `node.set {brush}` and `tool.pencilBrush`
+  take its name as `preset`, and the stroke carries the shape (`brush.custom`), so it draws the
+  same in any file, on the canvas, in PNG, SVG and PDF, after a save and reopen, and after
+  `stroke.deleteBrush {name}`. `stroke.brushes` lists the built-in brushes, then the saved ones. In
+  the Design panel, Stroke settings ▸ Brush lists the saved brushes after the built-in ones, and
+  *Save as stretch brush* and *Save as scatter brush* save the one selected layer, under its name.
 - **Pen pressure**: the Pencil records pressure into the stroke's width profile (up to 32 points by
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,

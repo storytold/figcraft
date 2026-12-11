@@ -792,13 +792,15 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "tool.pencilBrush",
             "Pencil brush",
-            "{preset? (taper|ink|ribbon|bristle|dots|stars|confetti|leaves | null: plain), spacing?, sizeJitter?, rotationJitter?, scatter?, seed?} (the brush new Pencil strokes get; omit `preset` to read it)",
+            "{preset? (taper|ink|ribbon|bristle|dots|stars|confetti|leaves, or a brush saved in the file | null: plain), spacing?, sizeJitter?, rotationJitter?, scatter?, seed?} (the brush new Pencil strokes get; omit `preset` to read it)",
             false,
             |s, p| {
                 // `null` (unlike a missing preset) clears the brush.
                 if let Some(v) = p.get("preset") {
                     let v = if v.is_null() { Value::Null } else { p.clone() };
-                    s.tool.pencil_brush = super::props::brush_of(&v).ok_or_else(|| bad("tool.pencilBrush", super::props::BRUSH_HELP))?;
+                    let saved = s.doc().map(|d| d.brushes.as_slice()).unwrap_or_default();
+                    let brush = super::props::brush_of(saved, &v).ok_or_else(|| bad("tool.pencilBrush", super::props::BRUSH_HELP))?;
+                    s.tool.pencil_brush = brush;
                 }
                 Ok(json!({"brush": s.tool.pencil_brush}))
             }

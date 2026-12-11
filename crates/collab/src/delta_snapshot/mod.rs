@@ -117,6 +117,8 @@ struct WireMeta {
     color_profile: ColorProfile,
     #[serde(default)]
     image_presets: Vec<ImagePreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    brushes: Vec<figcraft_doc::BrushShape>,
     #[serde(default)]
     design_review: DesignReview,
     #[serde(default)]

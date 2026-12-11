@@ -1,7 +1,8 @@
 //! Brushes: strokes drawn with a shape instead of a band. A stretch brush bends one shape along
 //! each subpath; a scatter brush drops copies of a shape along it, spaced by the stroke weight and
 //! jittered in size, rotation and distance from the path by a seeded (repeatable) sequence. The
-//! shapes are the built-in presets below, drawn in code. A width profile (pen pressure) scales the
+//! shapes are the built-in presets below, drawn in code, or a closed vector layer's outline the
+//! brush carries ([`normalized`] into brush units). A width profile (pen pressure) scales the
 //! brush along the path. The result may overlap itself; fill it with the non-zero rule.
 
 use crate::width::{Polyline, polylines};
@@ -42,9 +43,65 @@ const STRETCH_STEPS: usize = 512;
 /// Along-path steps of a stretched shape over the whole path (many subpaths get fewer each).
 const MAX_STRETCH_STEPS: usize = 65_536;
 
+/// The most path elements a brush made from a vector layer may have (more draw as no brush).
+pub const MAX_CUSTOM_ELEMENTS: usize = 1_024;
+/// The longest saved outline of a brush made from a vector layer, in bytes of path data.
+const MAX_CUSTOM_PATH: usize = 256 * 1024;
+/// The most shape elements a scatter brush draws along a whole path (fewer copies of a detailed
+/// shape).
+const MAX_SCATTER_ELEMENTS: usize = 200_000;
+
 /// The built-in brush `id`.
 pub fn preset(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
+}
+
+/// What `brush` draws: its kind and its shape in brush units (see [`shape`]), a built-in one or
+/// the one it carries. `None` for an unknown preset or a carried shape that is no brush shape.
+pub fn unit(brush: &Brush) -> Option<(BrushKind, BezPath)> {
+    match &brush.custom {
+        Some(c) => {
+            let kind = if c.scatter { BrushKind::Scatter } else { BrushKind::Stretch };
+            if c.path.len() > MAX_CUSTOM_PATH {
+                return None;
+            }
+            // Fitted again: a shape from a file or a script draws within the brush's reach too.
+            Some((kind, normalized(&BezPath::from_svg(&c.path).ok()?, kind)?))
+        }
+        None => preset(&brush.preset).and_then(|p| Some((p.kind, shape(p.id)?))),
+    }
+}
+
+/// `path`, a closed outline, fitted to brush units: a stretch shape to x 0..1 along the path and
+/// y -0.5..0.5 across it (one stroke weight), a scatter shape centred on the origin within a
+/// circle one unit across. `None` when it isn't closed, has no area or more than
+/// [`MAX_CUSTOM_ELEMENTS`] elements.
+pub fn normalized(path: &BezPath, kind: BrushKind) -> Option<BezPath> {
+    let els = path.elements();
+    if els.is_empty() || els.len() > MAX_CUSTOM_ELEMENTS {
+        return None;
+    }
+    // Every subpath closed: each move comes after a close (or first), and the path ends closed.
+    let closed = els.windows(2).all(|w| !matches!(w[1], PathEl::MoveTo(_)) || matches!(w[0], PathEl::ClosePath))
+        && matches!(els.last(), Some(PathEl::ClosePath));
+    let b = path.bounding_box();
+    if !closed || !b.is_finite() || b.width() <= 1e-9 || b.height() <= 1e-9 || path.area().abs() < 1e-9 * b.area() {
+        return None;
+    }
+    let xf = match kind {
+        BrushKind::Stretch => Affine::scale_non_uniform(1.0 / b.width(), 1.0 / b.height()) * Affine::translate((-b.x0, -b.center().y)),
+        BrushKind::Scatter => {
+            let c = b.center();
+            let mut r: f64 = 0.0;
+            kurbo::flatten(path.iter(), 1e-3 * b.width().max(b.height()), |el| {
+                if let PathEl::MoveTo(q) | PathEl::LineTo(q) = el {
+                    r = r.max((q - c).hypot());
+                }
+            });
+            Affine::scale(0.5 / r.max(1e-12)) * Affine::translate(-c.to_vec2())
+        }
+    };
+    Some(xf * path)
 }
 
 /// A preset's shape: stretch shapes span x 0..1 along the path and y -0.5..0.5 across it (one
@@ -137,8 +194,7 @@ pub fn outline(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush) -
 /// it; a scatter brush, which has no edges to join, draws the caps only, each a whole disc or
 /// square centred on the end.
 pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, brush: &Brush, marks: Option<&Marks>) -> Option<BezPath> {
-    let p = preset(&brush.preset)?;
-    let unit = shape(p.id)?;
+    let (kind, unit) = unit(brush)?;
     // Each line's own caps and joins (none when `marks` doesn't describe this path).
     let (lines, marked) = match marks {
         Some(m) => {
@@ -152,7 +208,7 @@ pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, br
     let profile = props.profile().map(|pr| pr.sanitized());
     let scale = |t: f64| width * profile.as_ref().map_or(1.0, |pr| pr.scale_at(t));
     let mut out = BezPath::new();
-    match p.kind {
+    match kind {
         BrushKind::Stretch => {
             let steps = (MAX_STRETCH_STEPS / lines.len().max(1)).clamp(8, STRETCH_STEPS);
             for (k, line) in lines.iter().enumerate() {
@@ -526,7 +582,8 @@ fn stretch(out: &mut BezPath, unit: &BezPath, line: &Polyline, steps: usize, sca
 fn scatter(out: &mut BezPath, unit: &BezPath, lines: &[Polyline], width: f64, brush: &Brush, scale: &dyn Fn(f64) -> f64) {
     let total: f64 = lines.iter().map(Polyline::length).sum();
     let b = brush.sanitized();
-    let step = (b.spacing * width).max(total / MAX_COPIES as f64).max(1e-3);
+    let copies = MAX_COPIES.min(MAX_SCATTER_ELEMENTS / unit.elements().len().max(1)).max(1);
+    let step = (b.spacing * width).max(total / copies as f64).max(1e-3);
     let mut i = 0u64;
     for line in lines {
         let len = line.length();

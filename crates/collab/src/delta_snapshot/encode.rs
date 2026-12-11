@@ -224,6 +224,7 @@ fn build_meta(doc: &Document) -> Result<WireMeta, Error> {
         libraries: (*doc.libraries).clone(),
         color_profile: doc.color_profile,
         image_presets: doc.image_presets.clone(),
+        brushes: doc.brushes.clone(),
         design_review: doc.design_review.clone(),
         annotation_categories: doc.annotation_categories.clone(),
         dev_snapshots: doc.dev_snapshots.iter().map(|(k, v)| (*k, (**v).clone())).collect(),

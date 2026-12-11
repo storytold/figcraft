@@ -174,6 +174,7 @@ pub(super) fn est_meta_bytes(meta: &WireMeta) -> usize {
         .saturating_add(plugin_data)
         .saturating_add(meta.vote_history.len().saturating_mul(128))
         .saturating_add(meta.image_presets.len().saturating_mul(64))
+        .saturating_add(meta.brushes.iter().fold(0usize, |a, b| a.saturating_add(b.name.len()).saturating_add(b.path.len()).saturating_add(64)))
         .saturating_add(meta.document_colors.len().saturating_mul(32))
 }
 
@@ -421,6 +422,7 @@ fn apply_meta(doc: &mut Document, mut meta: WireMeta) {
     doc.libraries = Arc::new(meta.libraries);
     doc.color_profile = meta.color_profile;
     doc.image_presets = meta.image_presets;
+    doc.brushes = meta.brushes;
     clamp_design_review_config(&mut meta.design_review);
     doc.design_review = meta.design_review;
     doc.annotation_categories = meta.annotation_categories;

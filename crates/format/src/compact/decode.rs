@@ -14,8 +14,8 @@ use figcraft_doc::anim::motion::TimelineSettings;
 use figcraft_doc::color::{BlendMode, Color, ColorProfile};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::{
-    AnnotationCategory, Ballots, BoardTimer, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, Libraries, Node,
-    NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
+    AnnotationCategory, Ballots, BoardTimer, BrushShape, Comment, DesignReview, DevSnapshot, Document, FileKind, FontRecord, ImagePreset, Libraries,
+    Node, NodeId, NodeKind, Shared, Style, Variables, VectorNetwork, Vote, VoteRecord,
 };
 use serde::de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -90,6 +90,7 @@ struct CompactDocWire {
     libraries: Arc<Libraries>,
     color_profile: ColorProfile,
     image_presets: Vec<ImagePreset>,
+    brushes: Vec<BrushShape>,
     design_review: DesignReview,
     annotation_categories: Option<Vec<AnnotationCategory>>,
     dev_snapshots: BTreeMap<NodeId, Arc<DevSnapshot>>,
@@ -165,6 +166,7 @@ struct DocParseState {
     libraries: Option<Arc<Libraries>>,
     color_profile: Option<ColorProfile>,
     image_presets: Option<Vec<ImagePreset>>,
+    brushes: Option<Vec<BrushShape>>,
     design_review: Option<DesignReview>,
     annotation_categories: Option<Option<Vec<AnnotationCategory>>>,
     dev_snapshots: Option<BTreeMap<NodeId, Arc<DevSnapshot>>>,
@@ -196,6 +198,7 @@ impl DocParseState {
             libraries: self.libraries.unwrap_or_default(),
             color_profile: self.color_profile.unwrap_or_default(),
             image_presets: self.image_presets.unwrap_or_default(),
+            brushes: self.brushes.unwrap_or_default(),
             design_review: self.design_review.unwrap_or_default(),
             annotation_categories: self.annotation_categories.unwrap_or(None),
             dev_snapshots: self.dev_snapshots.unwrap_or_default(),
@@ -226,6 +229,7 @@ fn read_doc_field<'de, A: MapAccess<'de>>(key: &str, map: &mut A, s: &mut DocPar
         "libraries" => s.libraries = Some(map.next_value()?),
         "color_profile" => s.color_profile = Some(map.next_value()?),
         "image_presets" => s.image_presets = Some(map.next_value()?),
+        "brushes" => s.brushes = Some(map.next_value()?),
         "design_review" => s.design_review = Some(map.next_value()?),
         "annotation_categories" => s.annotation_categories = Some(map.next_value()?),
         "dev_snapshots" => s.dev_snapshots = Some(map.next_value()?),
@@ -479,6 +483,7 @@ fn materialize(wire: CompactDocWire, budget: usize) -> Result<Document, FormatEr
     doc.libraries = wire.libraries;
     doc.color_profile = wire.color_profile;
     doc.image_presets = wire.image_presets;
+    doc.brushes = wire.brushes;
     doc.design_review = wire.design_review;
     doc.annotation_categories = wire.annotation_categories;
     doc.dev_snapshots = wire.dev_snapshots;

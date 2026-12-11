@@ -1,7 +1,7 @@
 use super::menu::{menu_item, menu_item_with, menu_popup};
 use super::{
-    Brush, Color32, Document, FigApp, Icon, Id, Lead, NodeId, NodeKind, Pos2, Rect, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeProps, Tokens,
-    Ui, Value, WidthPoint, WidthPreset, WidthProfile, a11y, common, icons, json, pos2, tr, widgets,
+    Brush, BrushShape, Color32, Document, FigApp, Icon, Id, Lead, NodeId, NodeKind, Pos2, Rect, Stroke, StrokeAlign, StrokeCap, StrokeJoin,
+    StrokeProps, Tokens, Ui, Value, WidthPoint, WidthPreset, WidthProfile, a11y, common, icons, json, pos2, tr, widgets,
 };
 
 /// A width profile drawn as a filled band across `rect` (thickest point = full height); `None`
@@ -82,14 +82,13 @@ fn width_profile_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], profile: Opt
 }
 
 /// A brush drawn along a short line across `rect`, as outlines (egui fills only convex shapes).
-pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, preset: &str, col: Color32) {
+pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col: Color32) {
     use figcraft_geom::kurbo::{self, PathEl};
     let mut line = figcraft_geom::BezPath::new();
     line.move_to((0.0, 0.0));
     line.line_to((f64::from(rect.width()), 0.0));
-    let brush = Brush::new(preset);
     let props = StrokeProps { weight: f64::from(rect.height()), align: StrokeAlign::Center, brush: Some(brush.clone()), ..Default::default() };
-    let Some(out) = figcraft_pathops::brush::outline(&line, props.weight, &props, &brush) else { return };
+    let Some(out) = figcraft_pathops::brush::outline(&line, props.weight, &props, brush) else { return };
     for sub in figcraft_geom::split_subpaths(&out) {
         let mut pts = Vec::new();
         kurbo::flatten(sub.iter(), 0.25, |el| {
@@ -101,19 +100,29 @@ pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, preset: &str, col: 
     }
 }
 
-/// Stroke settings ▸ Brush: a plain stroke, a stretch brush or a scatter brush, each with its look,
-/// and a scatter brush's spacing and jitter.
-fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option<Brush>>) {
-    use figcraft_pathops::brush::{PRESETS, preset};
+/// Stroke settings ▸ Brush: a plain stroke, a stretch brush or a scatter brush, each with its look
+/// (the built-in ones, then those `saved` in the file), saving the selected layer as a brush, and a
+/// scatter brush's spacing and jitter.
+fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option<Brush>>, saved: &[BrushShape]) {
+    use figcraft_pathops::brush::{BrushKind, PRESETS, preset, unit};
     let t = Tokens::get(ui.ctx());
     let label = match &brush {
-        None => tr("Mixed"),
-        Some(b) => b.as_ref().and_then(|b| preset(&b.preset)).map_or(tr("None"), |p| tr(p.label)),
+        None => tr("Mixed").to_string(),
+        Some(None) => tr("None").to_string(),
+        // A saved brush goes by its own name.
+        Some(Some(b)) => preset(&b.preset).filter(|_| b.custom.is_none()).map_or_else(|| b.preset.clone(), |p| tr(p.label).to_string()),
+    };
+    let label = label.as_str();
+    // Each menu row's look, at the right of the row.
+    let art_of = |b: Brush| {
+        move |pt: &egui::Painter, r: Rect, col: Color32| {
+            brush_art(pt, Rect::from_min_max(pos2(r.max.x - 8.0 - 64.0, r.center().y - 5.0), pos2(r.max.x - 8.0, r.center().y + 5.0)), &b, col);
+        }
     };
     widgets::setting_row(ui, tr("Brush"), |ui| {
         // A brush shows its look across the label area (its name on hover), as the width profile does.
         let resp = match &brush {
-            Some(Some(b)) => widgets::dropdown_art(ui, label, widgets::SETTING_CONTROL, |pt, r| brush_art(pt, r, &b.preset, t.icon_secondary)),
+            Some(Some(b)) => widgets::dropdown_art(ui, label, widgets::SETTING_CONTROL, |pt, r| brush_art(pt, r, b, t.icon_secondary)),
             _ => widgets::dropdown(ui, label, widgets::SETTING_CONTROL, None),
         };
         a11y::combo(&resp, tr("Brush"), label, a11y::menu_open(&resp));
@@ -123,25 +132,40 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
                 ui.close();
             }
             for p in PRESETS {
-                let art = |pt: &egui::Painter, r: Rect, col: Color32| {
-                    brush_art(
-                        pt,
-                        Rect::from_min_max(pos2(r.max.x - 8.0 - 64.0, r.center().y - 5.0), pos2(r.max.x - 8.0, r.center().y + 5.0)),
-                        p.id,
-                        col,
-                    );
-                };
-                if menu_item_with(ui, tr(p.label), "", 8.0 + 64.0, art) {
+                if menu_item_with(ui, tr(p.label), "", 8.0 + 64.0, art_of(Brush::new(p.id))) {
                     app.run("stroke.brush", json!({"ids": ids, "preset": p.id}));
                     ui.close();
+                }
+            }
+            if !saved.is_empty() {
+                ui.separator();
+            }
+            for c in saved {
+                if menu_item_with(
+                    ui,
+                    &c.name,
+                    "",
+                    8.0 + 64.0,
+                    art_of(Brush { preset: c.name.clone(), custom: Some(Box::new(c.clone())), ..Brush::default() }),
+                ) {
+                    app.run("stroke.brush", json!({"ids": ids, "preset": c.name}));
+                    ui.close();
+                }
+            }
+            // The selected layer's outline as a new brush, named after the layer.
+            if let [id] = ids {
+                ui.separator();
+                for (text, scatter) in [(tr("Save as stretch brush"), false), (tr("Save as scatter brush"), true)] {
+                    if menu_item(ui, text, "") {
+                        app.run("stroke.saveBrush", json!({"ids": [id], "scatter": scatter}));
+                        ui.close();
+                    }
                 }
             }
         });
     });
     // A scatter brush's spacing and jitter.
-    let Some(Some(b)) =
-        brush.filter(|b| b.as_ref().and_then(|b| preset(&b.preset)).is_some_and(|p| p.kind == figcraft_pathops::brush::BrushKind::Scatter))
-    else {
+    let Some(Some(b)) = brush.filter(|b| b.as_ref().and_then(unit).is_some_and(|(k, _)| k == BrushKind::Scatter)) else {
         return;
     };
     let with = |f: &dyn Fn(&mut Brush)| {
@@ -481,7 +505,7 @@ fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], 
     // Each row compares only its own setting, so layers that differ elsewhere don't read "Mixed".
     let profile = common(doc, sel, |n| n.stroke.profile().cloned());
     if *brush {
-        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()));
+        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()), &doc.brushes);
         width_profile_row(app, ui, &ids, profile);
         return;
     }

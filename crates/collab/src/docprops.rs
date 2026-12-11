@@ -417,6 +417,7 @@ doc_scalars! {
     Vote => vote,
     VoteHistory => vote_history,
     DesignReview => design_review,
+    Brushes => brushes,
 }
 
 /// Keyed maps (no order): changed and added entries are put, missing ones removed.

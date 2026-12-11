@@ -232,6 +232,9 @@ impl Serialize for CompactDocument<'_> {
         if !d.image_presets.is_empty() {
             st.serialize_field("image_presets", &d.image_presets)?;
         }
+        if !d.brushes.is_empty() {
+            st.serialize_field("brushes", &d.brushes)?;
+        }
         if !d.design_review.is_default() {
             st.serialize_field("design_review", &d.design_review)?;
         }

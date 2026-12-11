@@ -390,9 +390,9 @@ pub(super) fn width_profile(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn stroke_brush(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "stroke.brush";
     let v = if get(p, "preset").is_none_or(Value::is_null) { Value::Null } else { p.clone() };
-    let brush = crate::cmd::props::brush_of(&v).ok_or_else(|| bad(cmd, crate::cmd::props::BRUSH_HELP))?;
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
+    let brush = crate::cmd::props::brush_of(&doc.brushes, &v).ok_or_else(|| bad(cmd, crate::cmd::props::BRUSH_HELP))?;
     for i in ids {
         let n = doc.get_mut(i)?;
         if brush.is_some() && n.strokes.is_empty() {
@@ -401,6 +401,50 @@ pub(super) fn stroke_brush(s: &mut Session, p: &Value) -> Result<Value> {
         n.stroke.brush = brush.clone();
     }
     ok()
+}
+
+/// The longest name a saved brush may have.
+const MAX_BRUSH_NAME: usize = 100;
+/// The most brushes a file keeps.
+const MAX_BRUSHES: usize = 200;
+
+/// `stroke.saveBrush`: one layer's closed outline, fitted to brush units, kept in the file under a
+/// name (the same name replaces it).
+pub(super) fn save_brush(s: &mut Session, p: &Value) -> Result<Value> {
+    use figcraft_pathops::brush::{BrushKind, normalized, preset};
+    let cmd = "stroke.saveBrush";
+    let [id] = req_targets(cmd, s, p)?[..] else { return Err(bad(cmd, "select one layer")) };
+    let scatter = boolean(p, "scatter").unwrap_or(false);
+    let doc = s.doc_mut()?;
+    let n = doc.get(id)?;
+    let name = string(p, "name").unwrap_or_else(|| n.name.clone()).trim().to_string();
+    if name.is_empty() || name.chars().count() > MAX_BRUSH_NAME {
+        return Err(bad(cmd, format!("name: 1–{MAX_BRUSH_NAME} characters")));
+    }
+    if preset(&name).is_some() {
+        return Err(bad(cmd, format!("`{name}` is a built-in brush")));
+    }
+    let kind = if scatter { BrushKind::Scatter } else { BrushKind::Stretch };
+    let path = figcraft_doc::geometry::is_closed(n)
+        .then(|| figcraft_doc::geometry::shape_path(n))
+        .flatten()
+        .and_then(|path| normalized(&path, kind))
+        .ok_or_else(|| {
+            bad(cmd, format!("a brush needs one closed shape with area and at most {} path points", figcraft_pathops::brush::MAX_CUSTOM_ELEMENTS))
+        })?;
+    let shape = figcraft_doc::BrushShape { name: name.clone(), scatter, path: path.to_svg() };
+    // Drawn as a stroke would draw it, so a saved brush always draws.
+    if figcraft_pathops::brush::unit(&figcraft_doc::Brush { custom: Some(Box::new(shape.clone())), ..Default::default() }).is_none() {
+        return Err(bad(cmd, "the outline is too detailed for a brush"));
+    }
+    if let Some(x) = doc.brushes.iter_mut().find(|x| x.name == name) {
+        *x = shape;
+    } else if doc.brushes.len() >= MAX_BRUSHES {
+        return Err(bad(cmd, format!("a file keeps at most {MAX_BRUSHES} brushes")));
+    } else {
+        doc.brushes.push(shape);
+    }
+    Ok(json!({"name": name, "scatter": scatter}))
 }
 
 pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) -> Result<Value> {

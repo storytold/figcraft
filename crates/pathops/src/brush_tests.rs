@@ -278,3 +278,40 @@ fn a_segment_with_no_length_before_a_bend_keeps_its_join() {
     let (plain, joined) = (ribbon_through(&pts, None), ribbon_through(&pts, Some(2)));
     assert!(reach(&joined, corner, out) > reach(&plain, corner, out) + 0.5);
 }
+
+/// A closed outline becomes a brush shape fitted to brush units; an open, flat or overly detailed
+/// one doesn't, and a stroke carrying a shape that isn't one draws no brush.
+#[test]
+fn a_closed_outline_becomes_a_brush_shape() {
+    use crate::brush::{MAX_CUSTOM_ELEMENTS, normalized, unit};
+    use figcraft_doc::BrushShape;
+    let star = BezPath::from_svg("M50 0 L61 35 L98 35 L68 57 L79 91 L50 70 L21 91 L32 57 L2 35 L39 35 Z").unwrap();
+    let stretch = normalized(&star, BrushKind::Stretch).unwrap().bounding_box();
+    assert!(stretch.x0.abs() < 1e-9 && (stretch.x1 - 1.0).abs() < 1e-9 && (stretch.y0 + 0.5).abs() < 1e-9 && (stretch.y1 - 0.5).abs() < 1e-9);
+    let scatter = normalized(&star, BrushKind::Scatter).unwrap().bounding_box();
+    assert!(scatter.width() <= 1.0 + 1e-9 && scatter.height() <= 1.0 + 1e-9 && scatter.contains(Point::ZERO), "{scatter:?}");
+    let mut open = star.clone();
+    open.truncate(open.elements().len() - 1);
+    assert!(normalized(&open, BrushKind::Stretch).is_none(), "open");
+    assert!(normalized(&BezPath::from_svg("M0 0 L10 0 L20 0 Z").unwrap(), BrushKind::Scatter).is_none(), "no area");
+    let mut busy = BezPath::new();
+    for i in 0..MAX_CUSTOM_ELEMENTS {
+        let x = i as f64 * 3.0;
+        busy.move_to((x, 0.0));
+        busy.line_to((x + 1.0, 0.0));
+        busy.line_to((x, 1.0));
+        busy.close_path();
+    }
+    assert!(normalized(&busy, BrushKind::Scatter).is_none(), "too detailed");
+    // A stroke carries its shape: it draws inside the brush's reach, either way.
+    for scatter in [false, true] {
+        let b = Brush { custom: Some(Box::new(BrushShape { name: "Star".into(), scatter, path: star.to_svg() })), ..brush("Star") };
+        assert_eq!(unit(&b).map(|(k, _)| k == BrushKind::Scatter), Some(scatter));
+        let k = props(10.0, &b);
+        let bb = outline(&line(200.0), 10.0, &k, &b).unwrap().bounding_box();
+        let reach = k.max_weight() / 2.0;
+        assert!(bb.y0 >= -reach && bb.y1 <= reach && bb.x0 >= -reach && bb.x1 <= 200.0 + reach, "{bb:?}");
+    }
+    let junk = Brush { custom: Some(Box::new(BrushShape { name: "x".into(), scatter: false, path: "M0 0 L1".into() })), ..brush("taper") };
+    assert!(outline(&line(10.0), 1.0, &props(1.0, &junk), &junk).is_none(), "a carried shape wins over the preset name");
+}

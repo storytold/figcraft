@@ -289,6 +289,9 @@ pub struct Document {
     /// Image adjustment presets saved in this file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_presets: Vec<ImagePreset>,
+    /// Brushes made from vector layers, listed after the built-in ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brushes: Vec<BrushShape>,
     /// The design system and rules this file's review follows (`design.configure`).
     #[serde(default, skip_serializing_if = "DesignReview::is_default")]
     pub design_review: DesignReview,
@@ -359,6 +362,7 @@ impl Document {
             published: None,
             color_profile: ColorProfile::Srgb,
             image_presets: Vec::new(),
+            brushes: Vec::new(),
             design_review: DesignReview::default(),
             annotation_categories: None,
             dev_snapshots: BTreeMap::new(),

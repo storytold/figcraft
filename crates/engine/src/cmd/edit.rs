@@ -32,7 +32,7 @@ pub use clipboard::{CLIP_CLOSE, CLIP_OPEN, copy_to_clipboard, design_clipboard_b
 use clipboard::{copy, copy_props, copy_props_of, cut, paste, paste_design_layers, paste_over, paste_props, paste_replace};
 use props::{
     batch_rename, effect_add, effect_copy, effect_paste, effect_result, find_replace, paint_copy, paint_list, paint_paste, paint_set, pattern_fill,
-    reparent, set, stroke_brush, width_profile,
+    reparent, save_brush, set, stroke_brush, width_profile,
 };
 use select::{
     hide_others, layers_at, nudge, nudge_size, opacity_keys, select_all, select_area, select_children, select_inverse, select_matching,
@@ -473,10 +473,34 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "stroke.brush",
             "Brush",
-            "{ids?, preset (taper|ink|ribbon|bristle: stretched along the path; dots|stars|confetti|leaves: scattered along it | null: plain), spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?}  layers without a stroke get a black one",
+            "{ids?, preset (taper|ink|ribbon|bristle: stretched along the path; dots|stars|confetti|leaves: scattered along it; or the name of a brush saved in the file | null: plain), spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?}  layers without a stroke get a black one; a saved brush's shape goes with the stroke",
             true,
             stroke_brush
         ),
+        spec!(
+            "stroke.saveBrush",
+            "Save as brush",
+            "{ids? (one layer with a closed outline: a shape, or a vector with filled areas), name? (default the layer's name), scatter? (default false: stretched along the path; true: copies scattered along it)} → {name, scatter}  kept in the file and listed after the built-in brushes; a brush with the same name is replaced",
+            true,
+            save_brush
+        ),
+        spec!("stroke.deleteBrush", "Delete brush", "{name}  strokes drawn with it keep its shape", true, |s, p| {
+            let name = req_string("stroke.deleteBrush", p, "name")?;
+            let doc = s.doc_mut()?;
+            let before = doc.brushes.len();
+            doc.brushes.retain(|x| x.name != name);
+            if doc.brushes.len() == before {
+                return Err(bad("stroke.deleteBrush", format!("no brush named `{name}`")));
+            }
+            ok()
+        }),
+        spec!("stroke.brushes", "Brushes", "{} → {builtIn: [{id, label, scatter}], saved: [{name, scatter}]}", false, |s, _| {
+            use figcraft_pathops::brush::{BrushKind, PRESETS};
+            let built_in: Vec<Value> =
+                PRESETS.iter().map(|p| json!({"id": p.id, "label": p.label, "scatter": p.kind == BrushKind::Scatter})).collect();
+            let saved: Vec<Value> = s.doc()?.brushes.iter().map(|b| json!({"name": b.name, "scatter": b.scatter})).collect();
+            Ok(json!({"builtIn": built_in, "saved": saved}))
+        }),
         spec!(
             "effect.add",
             "Add effect",

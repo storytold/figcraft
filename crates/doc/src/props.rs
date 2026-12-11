@@ -104,12 +104,17 @@ pub struct StrokeProps {
 }
 
 /// A brush stroke: the stroke drawn with a built-in brush shape (`preset`, an id of
-/// `figcraft_pathops::brush::PRESETS`), stretched along the path or scattered along it every
-/// `spacing` stroke weights with repeatable jitter from `seed`. A width profile scales it.
+/// `figcraft_pathops::brush::PRESETS`) or a brush made from a vector layer (`custom`; `preset` is
+/// then its name), stretched along the path or scattered along it every `spacing` stroke weights
+/// with repeatable jitter from `seed`. A width profile scales it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Brush {
     pub preset: String,
+    /// The shape of a brush made from a vector layer, carried by the stroke so it draws the same
+    /// in any file and after the saved brush is deleted. Boxed, so a layer without one stays small.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom: Option<Box<BrushShape>>,
     /// Scatter: distance between copies, in stroke weights.
     pub spacing: f64,
     /// Scatter: how much copies vary in size, 0..1.
@@ -123,8 +128,21 @@ pub struct Brush {
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { preset: String::new(), spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0 }
+        Self { preset: String::new(), custom: None, spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0 }
     }
+}
+
+/// A brush made from a closed vector layer and saved in the file (`Document::brushes`): its
+/// outline as SVG path data, in brush units (`figcraft_pathops::brush::normalized`: a stretch
+/// shape spans x 0..1 along the path and y -0.5..0.5 across it, a scatter shape fits a unit circle
+/// around the origin).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrushShape {
+    pub name: String,
+    /// Scattered copies along the path rather than one shape stretched along it.
+    #[serde(default)]
+    pub scatter: bool,
+    pub path: String,
 }
 
 impl Brush {
@@ -138,6 +156,7 @@ impl Brush {
         let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
         Self {
             preset: self.preset.clone(),
+            custom: self.custom.clone(),
             spacing: c(self.spacing, 0.1, 100.0, 1.5),
             size_jitter: c(self.size_jitter, 0.0, 1.0, 0.0),
             rotation_jitter: c(self.rotation_jitter, 0.0, 1.0, 0.0),

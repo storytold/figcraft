@@ -241,6 +241,10 @@ pub enum DocProp {
     /// Kept last: the wire encodes a variant's position, so adding one before it would shift the
     /// existing properties.
     DesignReview,
+    /// Brushes made from vector layers, saved in the file (whole). Added after
+    /// [`DocProp::DesignReview`], for the same reason; read only by peers that announce
+    /// [`crate::message::BRUSHES`].
+    Brushes,
 }
 
 /// A document-level entry, by id.
@@ -367,19 +371,29 @@ pub(crate) struct Reads {
     pub design_review: bool,
     /// [`Entry::PluginData`] ([`crate::message::PLUGIN_DATA`]).
     pub plugin_data: bool,
+    /// [`DocProp::Brushes`] ([`crate::message::BRUSHES`]).
+    pub brushes: bool,
 }
 
 impl Reads {
-    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true };
+    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true, brushes: true };
+    /// What a peer that announces none of the newer words reads.
+    pub(crate) const OLDEST: Reads = Reads { design_review: false, plugin_data: false, brushes: false };
 
     pub(crate) fn of(client_version: &str) -> Self {
-        Reads { design_review: crate::message::reads_design_review(client_version), plugin_data: crate::message::reads_plugin_data(client_version) }
+        use crate::message::{reads_brushes, reads_design_review, reads_plugin_data};
+        Reads {
+            design_review: reads_design_review(client_version),
+            plugin_data: reads_plugin_data(client_version),
+            brushes: reads_brushes(client_version),
+        }
     }
 
     /// Whether the peer can decode `change`.
     pub(crate) fn reads(self, change: &Change) -> bool {
         match change {
             c if c.is_design_review() => self.design_review,
+            Change::SetDoc { prop: DocProp::Brushes, .. } => self.brushes,
             Change::Put { entry: Entry::PluginData(..), .. } | Change::Remove { entry: Entry::PluginData(..) } => self.plugin_data,
             _ => true,
         }

@@ -2,8 +2,8 @@
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
-    AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight, ListStyle,
-    MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Sizing, StrokeCap, StrokeProps, TextAutoResize, TextCase, TextData, TextDecoration,
+    AutoLayout, Brush, BrushShape, ChildLayout, DecorationStyle, DevStatus, Document, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight,
+    ListStyle, MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Sizing, StrokeCap, StrokeProps, TextAutoResize, TextCase, TextData, TextDecoration,
     TextPosition, WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
 };
 use figcraft_geom::{Affine, Point};
@@ -231,18 +231,23 @@ pub(crate) const WIDTH_PROFILE_HELP: &str = "widthProfile: a preset (uniform|wed
 /// The stroke caps `strokeCap`, `startCap` and `endCap` take (every [`StrokeCap`]).
 pub(crate) const STROKE_CAP_HELP: &str = "none|round|square|lineArrow|triangleArrow|reversedTriangle|circleFilled|diamondFilled";
 
-pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?}, or null (a plain stroke)";
+pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered) or the name of a brush saved in the file (stroke.saveBrush), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?}, or null (a plain stroke)";
 
-/// A brush from a preset id, `{preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}`
-/// or null. `Some(None)` = no brush; `None` = not a brush (or an unknown preset).
-pub fn brush_of(v: &Value) -> Option<Option<Brush>> {
-    let b = match v {
+/// A brush from a preset id or the name of one of the `saved` brushes,
+/// `{preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}` (or a brush carrying its
+/// shape, as a stroke serializes it) or null. `Some(None)` = no brush; `None` = not a brush (an
+/// unknown name, or a carried shape that is no brush shape).
+pub fn brush_of(saved: &[BrushShape], v: &Value) -> Option<Option<Brush>> {
+    let mut b = match v {
         Value::Null => return Some(None),
         Value::String(id) => Brush::new(id.as_str()),
         Value::Object(_) => serde_json::from_value::<Brush>(snake(v)).ok()?,
         _ => return None,
     };
-    figcraft_pathops::brush::preset(&b.preset).map(|_| Some(b.sanitized()))
+    if b.custom.is_none() && figcraft_pathops::brush::preset(&b.preset).is_none() {
+        b.custom = Some(Box::new(saved.iter().find(|x| x.name == b.preset)?.clone()));
+    }
+    figcraft_pathops::brush::unit(&b).map(|_| Some(b.sanitized()))
 }
 
 /// A width profile from a preset name, points (`[[t, scale] | [t, left, right], ...]` or
@@ -711,7 +716,10 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
             doc.get_mut(id)?.stroke.dash_cap = cap;
         }
         "widthProfile" => doc.get_mut(id)?.stroke.width_profile = width_profile_of(v).ok_or_else(|| bad(cmd, WIDTH_PROFILE_HELP))?,
-        "brush" | "strokeBrush" => doc.get_mut(id)?.stroke.brush = brush_of(v).ok_or_else(|| bad(cmd, BRUSH_HELP))?,
+        "brush" | "strokeBrush" => {
+            let b = brush_of(&doc.brushes, v).ok_or_else(|| bad(cmd, BRUSH_HELP))?;
+            doc.get_mut(id)?.stroke.brush = b;
+        }
         _ => return Ok(false),
     }
     Ok(true)

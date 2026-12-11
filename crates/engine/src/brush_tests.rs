@@ -271,6 +271,78 @@ fn pdf_paths(pdf: &[u8]) -> BezPath {
     path
 }
 
+/// A star saved as a brush is kept in the file, listed after the built-in ones and drawn along a
+/// stroke the same on the canvas and in PNG, SVG and PDF, before and after a save and reopen; the
+/// stroke keeps drawing it once the saved brush is deleted.
+#[test]
+fn a_brush_from_a_star_draws_everywhere_and_survives_a_reopen() {
+    use figcraft_doc::ExportFormat;
+    let mut s = Session::new();
+    let v = line(&mut s);
+    let star = id(s.execute("node.create", &json!({"type": "star", "x": 500, "y": 500, "width": 40, "height": 40, "name": "Star"})).unwrap());
+    // An open line has no outline to make a brush of, and a built-in id stays the built-in brush.
+    assert!(s.execute("stroke.saveBrush", &json!({"ids": [v]})).is_err());
+    assert!(s.execute("stroke.saveBrush", &json!({"ids": [star], "name": "dots"})).is_err());
+    let saved = s.execute("stroke.saveBrush", &json!({"ids": [star], "scatter": true})).unwrap();
+    assert_eq!(saved["name"], "Star");
+    let list = s.execute("stroke.brushes", &json!({})).unwrap();
+    assert_eq!(list["saved"], json!([{"name": "Star", "scatter": true}]));
+    assert_eq!(list["builtIn"].as_array().map(Vec::len), Some(figcraft_pathops::brush::PRESETS.len()));
+    s.execute("stroke.brush", &json!({"ids": [v], "preset": "Star", "spacing": 2})).unwrap();
+
+    // Page points over the stroke that the canvas paints fully or not at all, each with whether it is painted.
+    let samples = |s: &Session| -> Vec<(Point, bool)> {
+        (0..=60)
+            .flat_map(|i| (0..=12).map(move |j| Point::new(f64::from(i) * 0.5, f64::from(j) - 6.0)))
+            .filter_map(|q| match alpha(s, q.x, q.y) {
+                255 => Some((q, true)),
+                0 => Some((q, false)),
+                _ => None,
+            })
+            .collect()
+    };
+    let check = |s: &Session| {
+        let doc = s.doc().unwrap();
+        let painted = samples(s);
+        assert!(painted.iter().any(|(_, p)| *p) && painted.iter().any(|(_, p)| !*p), "a star with gaps around it");
+        let svg = String::from_utf8(crate::cmd::file::export_bytes(doc, &[v], ExportFormat::Svg, 1.0).unwrap()).unwrap();
+        let d = svg.split(" d=\"").nth(1).and_then(|x| x.split('"').next()).unwrap();
+        let svg_path = BezPath::from_svg(d).unwrap();
+        let pdf = pdf_paths(&crate::cmd::file::export_bytes(doc, &[v], ExportFormat::Pdf, 1.0).unwrap());
+        for (q, p) in &painted {
+            // `alpha` reads the pixel whose top-left corner is `q`.
+            let centre = *q + Vec2::new(0.5, 0.5);
+            assert_eq!(svg_path.winding(centre) != 0, *p, "SVG at {centre:?}");
+            assert_eq!(pdf.winding(centre) != 0, *p, "PDF at {centre:?}");
+        }
+        // The PNG covers as much as the SVG's stars (spaced apart, so their areas add up).
+        let png = image::load_from_memory(&crate::cmd::file::export_bytes(doc, &[v], ExportFormat::Png, 1.0).unwrap()).unwrap().to_rgba8();
+        let covered: f64 = png.pixels().map(|p| f64::from(p[3]) / 255.0).sum();
+        let area = svg_path.area().abs();
+        assert!((covered - area).abs() < area * 0.05, "PNG {covered} against {area}");
+        painted
+    };
+    let before = check(&s);
+    // Not the dots it is fitted like: the star leaves gaps a dot covers.
+    let mut dots = Session::new();
+    let d = line(&mut dots);
+    dots.execute("stroke.brush", &json!({"ids": [d], "preset": "dots", "spacing": 2})).unwrap();
+    let count = |v: &[(Point, bool)]| v.iter().filter(|(_, p)| *p).count();
+    assert!(count(&samples(&dots)) > count(&before), "a star covers less than a dot");
+
+    // Saved and reopened: the brush is still listed and the stroke draws the same.
+    let bytes = crate::cmd::file::file_bytes(s.ds().unwrap()).unwrap();
+    let (doc, _) = figcraft_format::load_bytes(&bytes).unwrap();
+    let mut back = Session::with_document(doc);
+    assert_eq!(back.execute("stroke.brushes", &json!({})).unwrap()["saved"], list["saved"]);
+    assert_eq!(check(&back), before);
+    // Deleting the saved brush leaves the strokes drawn with it as they are.
+    back.execute("stroke.deleteBrush", &json!({"name": "Star"})).unwrap();
+    assert!(back.execute("stroke.deleteBrush", &json!({"name": "Star"})).is_err());
+    assert!(back.execute("stroke.brush", &json!({"ids": [v], "preset": "Star"})).is_err(), "no longer saved");
+    assert_eq!(check(&back), before);
+}
+
 /// A point's own cap and join on a stretch brush show on the canvas, in SVG and PDF (whose paths
 /// keep the layer's own coordinates), and after Outline stroke; without them none of it is drawn.
 #[test]
