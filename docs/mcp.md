@@ -1725,6 +1725,18 @@ a variable) or `{op: {op, args}}` with `add` (text joins when a string is involv
 of its collection whichever mode is chosen, and `{mode: {collection}}` gives the name of the mode a
 collection is in where the interaction runs (as text; it follows set variable mode actions).
 Variables, collections and modes may be given by name; they are stored by id.
+An interaction's timing can come from variables: `proto.interaction.bind {id?, index, field, variable}`
+binds `duration` or `delay` (the delay or hold time) to a number variable, in milliseconds, or
+`easing` to an easing variable (`variable.create {type: "easing"}`, values written as an
+interaction's `easing`); `variable: null` unbinds. The interaction takes the variable's value in the
+modes of the layer that holds it, an instance's inherited interactions in the instance's, so a mode
+chosen on a frame or switched by a set variable mode action re-times the animation the player plays.
+A duration, delay or easing given to `proto.interaction.set` replaces its variable, and deleting or
+unbinding a variable keeps the value it gave. In the app, the interaction editor's easing menu,
+duration and delay fields take a variable from the variable button that shows on hover; the bound
+variable's chip stands in for the field (click it to pick another or detach it). `.fig`, Penpot and
+HTML prototype exports write the values of the current modes and say so; other token and code
+exports leave easing variables out.
 `proto.evaluate {expression | expr, id?}` computes an expression without changing anything, with
 variables in the modes where layer `id`'s interaction would run (default: the default modes) →
 `{value, type, text}`; it fails with what's wrong, like the interaction commands. Expressions can also

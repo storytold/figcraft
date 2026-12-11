@@ -176,14 +176,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.create",
             "Create variable",
-            "{collection, name, type: color|number|string|boolean, value (default mode) | values {modeName: value}, description?}  a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly), each alone in its object",
+            "{collection, name, type: color|number|string|boolean|easing, value (default mode) | values {modeName: value}, description?}  an easing value is written as an interaction's easing (linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}; proto.interaction.bind binds one to an interaction); a value may also be {alias: variable} (same type); a colour value may also be {alpha: {variable, opacity 0..1}} (that variable's colour with its alpha replaced by the opacity) or {mix: {from, to, t}} (operands {variable: variable} or {literal: colour}; t is 0..1, 0 gives from and 1 to; blended per channel over the stored values, in the document's colour profile, including alpha; converting the profile keeps a mix's ends exact and moves its colours in between slightly), each alone in its object",
             true,
             var_create
         ),
         spec!(
             "variable.set",
             "Set variable value",
-            "{variable, mode? (name or id; default first), value | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops)}",
+            "{variable, mode? (name or id; default first), value (an easing variable's as in variable.create) | {alias: variable} (same type, no loops) | {alpha} | {mix} (colour variables; shapes as in variable.create; no loops)}",
             true,
             var_set
         ),
@@ -1405,7 +1405,7 @@ pub fn apply_bindings_to(doc: &mut Document, only: Option<&std::collections::BTr
 
 /// Interactions whose duration, delay or easing is bound to a variable take its value in the modes
 /// of the layer that holds them (a prototype's mode change re-times its animations).
-fn apply_interaction_bindings(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
+pub(crate) fn apply_interaction_bindings(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
     let has = |n: &Node| n.interactions.iter().any(|it| !it.bound.is_empty());
     let bound: Vec<NodeId> = match only {
         Some(ids) => ids.iter().copied().filter(|i| doc.node(*i).is_some_and(has)).collect(),

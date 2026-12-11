@@ -911,6 +911,9 @@ fn links_of(
         if it.delay_secs() > 0.0 {
             left_out.insert("delays (links act at once)".into());
         }
+        if !it.bound.is_empty() {
+            left_out.insert("timing from variables (each animation keeps the timing of the file's current modes)".into());
+        }
         if run.contains(&on) {
             if !links.iter().any(|(o, _)| *o == on) {
                 // A click's mouse down runs on the press, its mouse up on the release, and the

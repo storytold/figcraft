@@ -138,7 +138,8 @@ pub fn play_interactions(doc: &mut Document) {
             let NodeKind::Instance { component, .. } = &n.kind else { return None };
             let main = doc.node(*component)?;
             let variants = crate::components::variant_set(doc, *component).and_then(|s| doc.node(s)).map_or(vec![*component], |s| s.children.clone());
-            let copied = |it: &Interaction| variants.iter().filter_map(|v| doc.node(*v)).any(|v| v.interactions.contains(it));
+            let copied =
+                |it: &Interaction| variants.iter().filter_map(|v| doc.node(*v)).any(|v| v.interactions.iter().any(|x| x.same_definition(it)));
             let own: Vec<&Interaction> = n.interactions.iter().filter(|it| !copied(it)).collect();
             let plays: Vec<Interaction> = own
                 .iter()
@@ -181,6 +182,9 @@ pub fn play_interactions(doc: &mut Document) {
             n.interactions = its;
         }
     }
+    // Inherited interactions came with the timing their variables have in the main's modes: they
+    // play in the instance's.
+    crate::cmd::styles::apply_interaction_bindings(doc, None);
 }
 
 /// Whether `cur` or any node along its `source` chain equals `target`.

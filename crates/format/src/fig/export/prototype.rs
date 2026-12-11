@@ -60,6 +60,9 @@ impl<'d> Exporter<'d> {
 
     /// Encode the trigger and the actions that can be represented in the export.
     fn interaction(&mut self, it: &Interaction, extra_depth: usize) -> Option<Kv<'static>> {
+        if !it.bound.is_empty() {
+            self.warn("interaction timing bound to variables was written as its current values, unbound");
+        }
         let mut event: Fields = Vec::new();
         let ty = match &it.trigger {
             Trigger::OnClick => "ON_CLICK",

@@ -756,6 +756,63 @@ mod tests {
         assert!(matches!(it(&s).easing, Easing::CustomBezier { .. }));
     }
 
+    /// Two tempos for one number variable: Calm 800, Lively 150.
+    fn speed(s: &mut Session) {
+        s.execute("variable.createCollection", &json!({"name": "Motion", "modes": ["Calm", "Lively"]})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Motion", "name": "speed", "type": "number", "values": {"Calm": 800, "Lively": 150}}))
+            .unwrap();
+    }
+
+    fn timed(s: &mut Session, id: NodeId, trigger: Value) {
+        s.execute("proto.interaction.add", &json!({"id": id, "trigger": trigger, "action": {"type": "back"}})).unwrap();
+        s.execute("proto.interaction.bind", &json!({"id": id, "index": 0, "field": "duration", "variable": "speed"})).unwrap();
+    }
+
+    #[test]
+    fn instances_time_their_interactions_in_their_own_modes_without_overriding() {
+        let mut s = Session::new();
+        speed(&mut s);
+        let card = frame(&mut s, 0.0);
+        let r = s.execute("node.create", &json!({"type": "rectangle", "x": 10, "y": 10, "width": 20, "height": 20, "parent": card})).unwrap();
+        let button = id_of(&r["id"]).unwrap();
+        timed(&mut s, card, json!({"type": "mouseEnter"}));
+        timed(&mut s, button, json!({"type": "onClick"}));
+        let main = id_of(&s.execute("component.create", &json!({"ids": [card]})).unwrap()["id"]).unwrap();
+        let holder = frame(&mut s, 400.0);
+        let inst = id_of(&s.execute("instance.create", &json!({"component": main, "parent": holder})).unwrap()["id"]).unwrap();
+        s.execute("variable.setMode", &json!({"collection": "Motion", "mode": "Lively", "ids": [holder]})).unwrap();
+        let doc = s.doc().unwrap();
+        let copy = doc.node(doc.node(inst).unwrap().children[0]).unwrap();
+        let (calm, lively) = (doc.node(button).unwrap().interactions[0].duration_ms, copy.interactions[0].duration_ms);
+        assert!(lively < calm, "the copy in the instance follows the instance's mode");
+        assert!(!copy.overrides.contains("interactions"), "a mode is no edit of the instance: {:?}", copy.overrides);
+        // An edit of the main's interaction still reaches the instance.
+        s.execute("proto.interaction.set", &json!({"id": button, "index": 0, "easing": "linear"})).unwrap();
+        let doc = s.doc().unwrap();
+        let copy = doc.node(doc.node(inst).unwrap().children[0]).unwrap();
+        assert_eq!((copy.interactions[0].easing, copy.interactions[0].duration_ms), (Easing::Linear, lively));
+        // In the presenter, the instance plays the main's own interaction in the instance's mode.
+        let mut played = doc.clone();
+        crate::proto_run::play_interactions(&mut played);
+        let inherited = &played.node(inst).unwrap().interactions;
+        assert_eq!(inherited.len(), 1, "{inherited:?}");
+        assert_eq!((inherited[0].duration_ms, played.node(main).unwrap().interactions[0].duration_ms), (lively, calm));
+    }
+
+    #[test]
+    fn a_pasted_interaction_whose_variable_is_gone_keeps_its_timing_unbound() {
+        let mut s = Session::new();
+        speed(&mut s);
+        let a = frame(&mut s, 0.0);
+        timed(&mut s, a, json!({"type": "onClick"}));
+        s.execute("edit.copy", &json!({"ids": [a]})).unwrap();
+        s.execute("variable.deleteCollection", &json!({"collection": "Motion"})).unwrap();
+        let r = s.execute("edit.paste", &json!({})).unwrap();
+        let pasted = &s.doc().unwrap().node(id_of(&r["ids"][0]).unwrap()).unwrap().interactions[0];
+        assert!(pasted.bound.is_empty(), "{:?}", pasted.bound);
+        assert_eq!(pasted.duration_ms, 800);
+    }
+
     #[test]
     fn fractional_index_is_rejected() {
         let mut s = Session::new();

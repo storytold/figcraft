@@ -374,6 +374,8 @@ fn drop_dangling_bindings(doc: &mut Document, pasted: impl Iterator<Item = NodeI
         let known: std::collections::BTreeSet<String> = doc.variables.variables.iter().map(|v| v.id.clone()).collect();
         if let Ok(n) = doc.get_mut(id) {
             n.bound = kept;
+            // Interactions keep the timing they had.
+            n.map_interaction_variables(|v| known.get(v).cloned());
             // A vector region's paints, as the layer's.
             if let figcraft_doc::NodeKind::Vector { network } = &mut n.kind
                 && network.regions.iter().any(|r| r.bound.values().any(|v| !known.contains(v)))

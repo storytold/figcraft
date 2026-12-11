@@ -1935,7 +1935,9 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
         }
         VariableValue::Easing(e) => {
             let mut child = ui.new_child(UiBuilder::new().max_rect(body));
-            if let Some(n) = crate::panels::proto_panel::easing_dropdown(&mut child, *e, body.width()) {
+            // The cell has no room for a custom curve's settings: presets only (a custom value set
+            // by command shows by name).
+            if let Some(n) = crate::panels::proto_panel::easing_dropdown(&mut child, *e, body.width(), false) {
                 set(app, v, mode, json!(n));
             }
         }

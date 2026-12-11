@@ -908,6 +908,26 @@ impl Interaction {
         Self::BINDABLE.iter().find(|(f, _)| *f == field).map(|(_, t)| *t)
     }
 
+    /// Whether it is the same interaction as `other` but for the values its bound variables wrote:
+    /// a bound field's value depends on the modes it was resolved in, not on what was set.
+    pub fn same_definition(&self, other: &Interaction) -> bool {
+        self.bound == other.bound && self.definition() == other.definition()
+    }
+
+    /// A copy with every bound field at its default, for [`Self::same_definition`].
+    fn definition(&self) -> Interaction {
+        let mut d = self.clone();
+        for field in self.bound.keys() {
+            match field.as_str() {
+                "duration" => d.duration_ms = default_duration(),
+                "delay" => d.delay_ms = 0,
+                "easing" => d.easing = Easing::default(),
+                _ => {}
+            }
+        }
+        d
+    }
+
     /// Write the values its bound variables have in `modes` into its fields (a variable that doesn't
     /// resolve, or to another type, leaves its field as it is). True when a field changed.
     pub fn resolve_bound(&mut self, vars: &Variables, modes: &BTreeMap<CollectionId, ModeId>) -> bool {

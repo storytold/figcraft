@@ -1203,7 +1203,7 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
         row(ui, 32.0, |ui| {
             let ease_w = ui.available_width() - 80.0;
             timing(app, ui, (node, k, it), "easing", ease_w, |app, ui| {
-                if let Some(e) = easing_dropdown(ui, it.easing, ease_w) {
+                if let Some(e) = easing_dropdown(ui, it.easing, ease_w, true) {
                     patch(app, node, k, json!({"easing": e}));
                 }
             });
@@ -1269,15 +1269,16 @@ fn timing(
     crate::variable_ui::interaction_bindable(app, ui, (&ids, k), field, it.bound.get(field).map(String::as_str), width, control);
 }
 
-/// The easing menu: a dropdown `width` wide showing `cur`, listing each preset and custom curve
-/// drawn beside its name. The easing picked, if any (a custom kind picked again keeps its values).
-pub(crate) fn easing_dropdown(ui: &mut Ui, cur: Easing, width: f32) -> Option<Easing> {
+/// The easing menu: a dropdown `width` wide showing `cur`, listing each preset (and with `custom`,
+/// the custom curves, for a place that shows their settings) drawn beside its name. The easing
+/// picked, if any (a custom kind picked again keeps its values).
+pub(crate) fn easing_dropdown(ui: &mut Ui, cur: Easing, width: f32, custom: bool) -> Option<Easing> {
     let t = Tokens::get(ui.ctx());
     let resp = widgets::dropdown(ui, tr(cur.label()), width, None);
     let mut out = None;
     menu_popup(&resp).width(220.0).show(|ui| {
-        let custom = [Easing::CUSTOM_BEZIER, Easing::CUSTOM_SPRING];
-        for (i, e) in Easing::ALL.iter().chain(custom.iter()).enumerate() {
+        let customs = [Easing::CUSTOM_BEZIER, Easing::CUSTOM_SPRING];
+        for (i, e) in Easing::ALL.iter().chain(customs.iter().filter(|_| custom)).enumerate() {
             if i == 7 || i == Easing::ALL.len() {
                 ui.separator();
             }

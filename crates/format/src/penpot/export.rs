@@ -1492,6 +1492,9 @@ impl<'a> Exporter<'a> {
     }
 
     fn animation(&mut self, interaction: &Interaction, overlay: bool) -> Option<Value> {
+        if !interaction.bound.is_empty() {
+            self.warn("Interaction timing bound to variables was written as its current values, unbound");
+        }
         let easing = match interaction.easing {
             Easing::Linear => "linear",
             Easing::EaseIn => "ease-in",
