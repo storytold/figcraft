@@ -728,7 +728,7 @@ whatever FigCraft's settings say, as above.
   opening page too) belongs to the page shown when it was made, or, when that was the page
   deleted, to the page shown right after it; a step that only changed the
   file (a style, a variable, a setting, the page it opens on) belongs to every page. A step that changed styles, variables or settings goes back
-  only after the later steps, in a live session too, and a main component goes back only after
+  only after the later steps and comes back before the earlier ones, in a live session too, and a main component goes back only after
   the later steps that made or changed its instances. With nothing to take back they return
   `{undone: false, elsewhere: {id, name, after}}` (`redone` for redo): the page the file's next
   step is on, or with `after: true` the page of a later step that has to be undone (or redone)

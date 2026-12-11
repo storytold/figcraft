@@ -105,13 +105,14 @@ impl Footprint {
         self.owners(doc).is_none_or(|o| o.contains(&page))
     }
 
-    /// Whether this step can be taken back (or again) without `other`, a later one: they changed
-    /// no layer and no page's setting in common, not both the page list, neither changed a main
-    /// component the other's instances use, and this one changed nothing in the file beyond
-    /// layers, images and pages' settings (a later layer may use a style or variable it made).
+    /// Whether this step can be taken back (or again) without `other`, one the history takes
+    /// before it (a later step for undo, an earlier one for redo): they changed no layer and no
+    /// page's setting in common, not both the page list, neither changed a main component the
+    /// other's instances use, and neither changed anything in the file beyond layers, images and
+    /// pages' settings (a layer may use a style or variable the other step made).
     pub fn independent_of(&self, other: &Footprint) -> bool {
         let uses = |a: &Footprint, b: &Footprint| a.mains.iter().any(|m| b.nodes.binary_search(m).is_ok());
-        if self.file || self.timelines.iter().any(|p| other.timelines.contains(p)) || uses(self, other) || uses(other, self) {
+        if self.file || other.file || self.timelines.iter().any(|p| other.timelines.contains(p)) || uses(self, other) || uses(other, self) {
             return false;
         }
         let (mut a, mut b) = (self.nodes.iter().peekable(), other.nodes.iter().peekable());

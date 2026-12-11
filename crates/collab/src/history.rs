@@ -320,16 +320,16 @@ impl Step {
         made.chain(turned).collect()
     }
 
-    /// Whether `self` can be undone or redone without `other`, a later step: they changed nothing
-    /// in common (no layer, no file-wide value); neither changed a parent the other's layers go
-    /// under (a layer moved out of a frame that was deleted next goes back only once the frame is
-    /// back) nor a main component the other's instances use; and `self` changed nothing in the
-    /// file beyond layers and pages' settings (a later layer may use a style, variable or image
-    /// it made), as for a file of your own.
+    /// Whether `self` can be undone or redone without `other`, a step the history takes before it
+    /// (a later one for undo, an earlier one for redo): they changed nothing in common (no layer,
+    /// no file-wide value); neither changed a parent the other's layers go under (a layer moved
+    /// out of a frame that was deleted next goes back only once the frame is back) nor a main
+    /// component the other's instances use; and neither changed anything in the file beyond
+    /// layers and pages' settings (a layer may use a style, variable or image the other made),
+    /// as for a file of your own.
     pub fn independent_of(&self, other: &Step) -> bool {
-        let file = |s: &Step| s.writes.keys().filter(|t| !matches!(t, Target::Node(..))).cloned().collect::<BTreeSet<_>>();
-        let mine_file = file(self);
-        if mine_file.iter().any(|t| !matches!(t, Target::Entry(Entry::Timeline(_)))) {
+        let wide = |s: &Step| s.writes.keys().any(|t| !matches!(t, Target::Node(..) | Target::Entry(Entry::Timeline(_))));
+        if wide(self) || wide(other) {
             return false;
         }
         let (mine, theirs) = (self.layers(), other.layers());
@@ -338,7 +338,7 @@ impl Step {
             && other.parents().is_disjoint(&mine)
             && self.mains().is_disjoint(&theirs)
             && other.mains().is_disjoint(&mine)
-            && mine_file.is_disjoint(&file(other))
+            && self.writes.keys().filter(|t| matches!(t, Target::Entry(_))).all(|t| !other.writes.contains_key(t))
     }
 
     /// The batches since this step are unknown (a reconnect brought a snapshot): every target

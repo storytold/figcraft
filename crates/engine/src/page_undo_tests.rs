@@ -616,6 +616,58 @@ fn live_a_style_used_on_another_page_waits_for_that_page() {
     assert!(room.server.document().styles.iter().any(|st| st.name == "Brand"), "the style stays for everyone");
 }
 
+/// Makes a style from a layer on `one`, applies it to a layer on `two` and undoes both (the
+/// file's history), leaving `two` shown.
+fn style_used_on_another_page_undone(s: &mut Session, one: NodeId, two: NodeId, on_one: NodeId, on_two: NodeId) {
+    select(s, one);
+    ex(s, "style.create", json!({"type": "paint", "name": "Brand", "from": on_one}));
+    select(s, two);
+    ex(s, "style.apply", json!({"ids": [on_two], "style": "Brand"}));
+    ex(s, "edit.undo", json!({"scope": "file"}));
+    ex(s, "edit.undo", json!({"scope": "file"}));
+    select(s, two);
+}
+
+/// What redo on the page shown answers when an earlier step on `after` has to come back first.
+fn redo_waits_for(s: &mut Session, after: NodeId) {
+    let r = ex(s, "edit.redo", json!({}));
+    assert_eq!((r["redone"].clone(), id_of(&r["elsewhere"]), r["elsewhere"]["after"].clone()), (json!(false), after, json!(true)));
+}
+
+/// Redo of a layer that uses a style waits for the style's redo, so the layer never comes back
+/// using a style that isn't there.
+#[test]
+fn a_style_s_use_on_another_page_is_redone_after_the_style() {
+    let (mut s, one, two) = two_pages();
+    let on_one = rect(&mut s, 0.0);
+    select(&mut s, two);
+    let on_two = rect(&mut s, 0.0);
+    s.ds_mut().unwrap().history.undo.clear();
+    style_used_on_another_page_undone(&mut s, one, two, on_one, on_two);
+    redo_waits_for(&mut s, one);
+    assert!(s.doc().unwrap().styles.iter().all(|st| st.name != "Brand"), "nothing came back");
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true, "the style first");
+    select(&mut s, two);
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], true, "then its use");
+}
+
+/// The same in a live session.
+#[test]
+fn live_a_style_s_use_on_another_page_is_redone_after_the_style() {
+    let (mut s, one, two) = two_pages();
+    let on_one = rect(&mut s, 0.0);
+    select(&mut s, two);
+    let on_two = rect(&mut s, 0.0);
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 23);
+    style_used_on_another_page_undone(room.s(0), one, two, on_one, on_two);
+    room.settle();
+    redo_waits_for(room.s(0), one);
+    room.settle();
+    room.check();
+    assert!(room.server.document().styles.iter().all(|st| st.name != "Brand"), "nothing came back for anyone");
+}
+
 /// In a live session too, a page's timeline is undone on that page only.
 #[test]
 fn live_a_page_s_timeline_is_undone_only_on_that_page() {
