@@ -203,6 +203,9 @@ fn writing_creates_the_missing_parents_inside_a_root() {
     confined(Some(&Arc::new(f.rw())), || {
         super::write(&f.p("root/a/b/c.png"), b"png").unwrap();
         assert_eq!(std::fs::read(f.p("root/a/b/c.png")).unwrap(), b"png");
+        // Writing the same confined file again replaces it whole.
+        super::write(&f.p("root/a/b/c.png"), b"png2").unwrap();
+        assert_eq!(std::fs::read(f.p("root/a/b/c.png")).unwrap(), b"png2");
         super::create_dir_all(f.p("root/x/y")).unwrap();
         assert!(f.0.join("root/x/y").is_dir());
         // A file in the way of a folder stays an error, and nothing is created past it.
@@ -226,6 +229,27 @@ fn writing_through_a_link_that_stays_inside_the_root_still_works() {
         // is created through.
         super::write(&f.p("root/alias/new/deep.png"), b"png").unwrap();
         assert_eq!(std::fs::read(f.p("root/sub/new/deep.png")).unwrap(), b"png");
+    });
+}
+
+#[test]
+fn writing_through_a_file_link_outside_the_root_to_a_target_inside_it() {
+    // The regression behind #3559's first review: an existing output-file link
+    // that sits *outside* the write root but points to a file *inside* it must
+    // be allowed (the complete destination is authorized first), and the write
+    // must land on the target — not be refused for its parent being outside,
+    // and not touch anything outside.
+    let f = Fixture::new("file-link-in");
+    std::fs::write(f.p("root/target.png"), b"old").unwrap();
+    if !symlink_file(&f.0.join("root/target.png"), &f.0.join("outside/link.png")) {
+        eprintln!("skipped: this system doesn't let tests make symbolic links");
+        return;
+    }
+    confined(Some(&Arc::new(f.rw())), || {
+        super::write(&f.p("outside/link.png"), b"new").unwrap();
+        assert_eq!(std::fs::read(f.p("root/target.png")).unwrap(), b"new");
+        // Nothing but the link itself exists outside.
+        assert_eq!(std::fs::read_dir(f.p("outside")).unwrap().count(), 2, "secret.txt and the link");
     });
 }
 

@@ -40,6 +40,10 @@ web-time = "1.1.0"
 # Downloading a missing font (desktop only; the web keeps its built-in fonts). The bundled index
 # (~620 KB) lets the Missing fonts window tell which fonts can be downloaded without a request.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Confined (automation-rooted) writes create folders and stage files through a directory
+# handle anchored at the write root, so a concurrent symlink swap can't redirect them
+# outside it (#3559).
+cap-std = "3"
 # `motion.export {format: "mp4"}`: the H.264 encoder, left out of the browser build's size.
 figcraft-format = { workspace = true, features = ["mp4-encode"] }
 craft-font-store = { workspace = true, features = ["bundled-index"] }
