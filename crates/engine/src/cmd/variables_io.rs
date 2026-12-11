@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.export",
             "Export variables",
-            "{collections? [ids or names; default every collection of this file, not library copies], format? (json (default): the local variables JSON that variable.import reads, colour calculations as the colour they show in each mode with other collections in their default modes | css: custom properties, the default mode on :root and each other mode on [data-<collection>=\"<mode>\"], colour calculations as the colour they show in that mode with other collections in their default modes; numbers in px unless layers or scopes use them as opacity or font weight | tailwind: a Tailwind CSS v4 stylesheet, the default mode as an @theme block named the way inspect.code's tailwind utilities read them: --color-*, --radius-*, --text-*, --spacing-*, --font-*, unique per file; each other mode as in css; colour calculations as the colour they show in that mode, other collections in their default modes) | dart: a Dart file for Flutter, a class of constants per collection and mode (Color, double, String, bool), aliases and colour calculations resolved | uno: a C# file for Uno Platform, a ResourceDictionary class whose Light and Dark theme dictionaries hold the collections of two or more modes (each theme the mode of its name, else the first mode the other theme doesn't take; other modes left out with a warning) and which holds collections of one mode itself (a variable of one that reads a themed variable goes in both themes); colours as SolidColorBrush and corner radii as CornerRadius (other numbers double, strings string, booleans bool); keys are PascalCase variable names unique per file; aliases and colour calculations resolved in each theme; warnings name what was left out or cut | dtcg: design tokens in the DTCG format (2025.10), a group per collection and a token per variable (color, dimension in px or number where layers use it unitless, aliases as {group.token}, colour calculations as the colour they show), strings, booleans and every mode's value under $extensions, which variable.import reads back), mode? (dtcg: the mode whose values are the tokens' $value, by name; collections without it, and every collection by default, in their default mode), path? (write it there)}  → {text, warnings? (dtcg, uno: what was left out)}, or {path, warnings?} when written; the json format adds a top-level `textStyles` array (this file's text styles as style.list returns them, `bound` holding the ids `meta.variables` is keyed by), a FigCraft extension beside the REST-compatible `meta`",
+            "{collections? [ids or names; default every collection of this file, not library copies], format? (json (default): the local variables JSON that variable.import reads, colour calculations as the colour they show in each mode with other collections in their default modes | css: custom properties, the default mode on :root and each other mode on [data-<collection>=\"<mode>\"], colour calculations as the colour they show in that mode with other collections in their default modes; numbers in px unless layers or scopes use them as opacity or font weight | tailwind: a Tailwind CSS v4 stylesheet, the default mode as an @theme block named the way inspect.code's tailwind utilities read them: --color-*, --radius-*, --text-*, --spacing-*, --font-*, unique per file; each other mode as in css; colour calculations as the colour they show in that mode, other collections in their default modes) | dart: a Dart file for Flutter, a class of constants per collection and mode (Color, double, String, bool), aliases and colour calculations resolved | uno: a C# file for Uno Platform, a ResourceDictionary class whose Light and Dark theme dictionaries hold the collections of two or more modes (each theme the mode of its name, else the first mode the other theme doesn't take; other modes left out with a warning) and which holds collections of one mode itself (a variable of one that reads a themed variable goes in both themes); colours as SolidColorBrush and corner radii as CornerRadius (other numbers double, strings string, booleans bool); keys are PascalCase variable names unique per file; aliases and colour calculations resolved in each theme; warnings name what was left out or cut | dtcg: design tokens in the DTCG format (2025.10), a group per collection and a token per variable (color, dimension in px or number where layers use it unitless, aliases as {group.token}, colour calculations as the colour they show), strings, booleans and every mode's value under $extensions, which variable.import reads back), mode? (dtcg: the mode whose values are the tokens' $value, by name; collections without it, and every collection by default, in their default mode), path? (write it there)}  → {text, warnings? (what was left out: easing variables, which only FigCraft files hold, and in dtcg and uno what else the warnings name)}, or {path, warnings?} when written; the json format adds a top-level `textStyles` array (this file's text styles as style.list returns them, `bound` holding the ids `meta.variables` is keyed by), a FigCraft extension beside the REST-compatible `meta`",
             false,
             export
         ),
@@ -45,7 +45,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let pretty = |v: &Value| serde_json::to_string_pretty(v).map_err(|e| EngineError::Other(e.to_string()));
     let mut warnings = Vec::new();
-    let text = match string(p, "format").as_deref().unwrap_or("json") {
+    let format = string(p, "format").unwrap_or_else(|| "json".into());
+    let text = match format.as_str() {
         "json" => {
             let mut out = figcraft_format::rest::export_variables(&doc.variables, &colls);
             if let Value::Object(m) = &mut out {
@@ -67,6 +68,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(cmd, "format: json|css|tailwind|dart|uno|dtcg")),
     };
+    // Design tokens name their own; the other formats have no easing type at all.
+    if format != "dtcg" {
+        let ids: BTreeSet<&str> = colls.iter().map(|c| c.id.as_str()).collect();
+        warnings.extend(
+            doc.variables
+                .variables
+                .iter()
+                .filter(|v| v.kind == figcraft_doc::VariableType::Easing && ids.contains(v.collection.as_str()))
+                .map(|v| format!("`{}` was left out: easing variables have no {format} form", v.name)),
+        );
+    }
     let mut out = match string(p, "path") {
         Some(path) => {
             super::file::write(&path, text.as_bytes())?;
@@ -231,7 +243,7 @@ fn css(doc: &Document, colls: &[&Collection], tailwind: bool) -> String {
                         Some(t) => format!("var({})", name(t)),
                         None => continue,
                     },
-                    Some(VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. }) | None => continue,
+                    Some(VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. }) | None => continue,
                 };
                 out.push_str(&format!("  {}: {value};\n", name(v)));
             }
@@ -442,7 +454,8 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
         |out: &mut String, c: &Collection, m: &Mode| out.push_str(&format!("        // {} · {}\n", comment_name(&c.name), comment_name(&m.name)));
     let (mut plain, mut themed) = (String::new(), [String::new(), String::new()]);
     for c in colls {
-        let in_c = || vars.variables.iter().filter(|v| v.collection == c.id);
+        // Easing variables are named once by the export, not per theme.
+        let in_c = || vars.variables.iter().filter(|v| v.collection == c.id && v.kind != figcraft_doc::VariableType::Easing);
         if let Some(pair) = uno_themes(c) {
             for (t, m) in pair.iter().enumerate() {
                 header(&mut themed[t], c, m);

@@ -315,8 +315,7 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
         const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
         let mut resized = BTreeSet::new();
         for n in doc.nodes() {
-            let regions = n.linked_regions().any(|(_, r)| r.bound.values().any(|v| revalued.contains(v)));
-            if !n.bound.values().any(|v| revalued.contains(v)) && !regions && !style_vars::uses_any(n, &styles) {
+            if !n.bound_variables().any(|v| revalued.contains(v)) && !style_vars::uses_any(n, &styles) {
                 continue;
             }
             out.insert(n.id);

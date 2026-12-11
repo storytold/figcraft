@@ -136,12 +136,7 @@ pub fn default_value(vars: &Variables, id: &str) -> Option<VariableValue> {
 
 /// A starting value for a variable of `kind`.
 pub fn placeholder(kind: VariableType) -> VariableValue {
-    match kind {
-        VariableType::Number => VariableValue::Number(0.0),
-        VariableType::String => VariableValue::String(String::new()),
-        VariableType::Boolean => VariableValue::Boolean(true),
-        VariableType::Color => VariableValue::Color(figcraft_color::Color::BLACK),
-    }
+    VariableValue::default_for(kind)
 }
 
 /// What a condition or a set variable starts with for variable `v`: its value in the default
