@@ -180,6 +180,8 @@ pub fn fig_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
 
 /// The scale that gives `ids` (their export area together) `setting`'s export size.
 pub fn export_scale(doc: &Document, ids: &[NodeId], setting: &ExportSetting) -> f64 {
+    // Measured as [`export_file`] draws it, fills hidden from exports left out.
+    let doc = &*doc.for_export();
     // Size-based exports ask for bounds before encoding. Let encoding report the depth error
     // without entering a recursive bounds walk here; SVG/PDF do not use this raster scale.
     if setting.format.is_vector() && figcraft_render::check_export_depth(doc, ids).is_err() {

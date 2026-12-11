@@ -388,13 +388,18 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// [`export_bytes_with`] and what the export changed or left out (Android Vector Drawable only;
-/// empty for the other formats).
+/// empty for the other formats). Fills hidden from exports are left out.
 pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
+    encode_file(&doc.for_export(), ids, setting, scale)
+}
+
+/// [`export_file`] with every fill drawn as the canvas draws it, fills hidden from exports
+/// included: for what shows the design rather than exporting it (an offline prototype's screens).
+fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
     let nothing = || EngineError::Disabled("file.export".into(), "nothing to export".into());
     if ids.is_empty() {
         return Err(nothing());
     }
-    let doc = &*doc.for_export();
     let drawn = drawn_layers(doc, ids, setting);
     if setting.format.is_vector() {
         figcraft_render::check_export_depth(doc, &drawn).map_err(|e| EngineError::Other(e.to_string()))?;

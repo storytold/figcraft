@@ -24,6 +24,11 @@ fn click(u: &mut Ui, p: Pos2) {
 
 /// The Remove button in item `index`'s row of list `list` (found in the AccessKit tree).
 fn remove_button(u: &mut Ui, list: &str, index: usize) -> Pos2 {
+    row_button(u, list, index, "Remove")
+}
+
+/// The button labelled `label` in item `index`'s row of list `list` (found in the AccessKit tree).
+fn row_button(u: &mut Ui, list: &str, index: usize, label: &str) -> Pos2 {
     // Let the layout settle (settings just opened).
     for _ in 0..5 {
         u.frame(vec![]);
@@ -55,14 +60,14 @@ fn remove_button(u: &mut Ui, list: &str, index: usize) -> Pos2 {
         .unwrap()
         .nodes
         .into_iter()
-        .filter(|(_, n)| n.label() == Some("Remove"))
+        .filter(|(_, n)| n.label() == Some(label))
         .filter_map(|(_, n)| n.bounds())
         .map(|b| Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
         .collect();
     all.iter()
         .copied()
         .find(|p| p.y > row.min.y && p.y < row.min.y + 32.0)
-        .unwrap_or_else(|| panic!("no Remove button in {list} row {index} {row:?} {all:?}"))
+        .unwrap_or_else(|| panic!("no {label} button in {list} row {index} {row:?} {all:?}"))
 }
 
 /// Read a temporary boolean open-settings flag keyed by `salt` and row index.
@@ -289,26 +294,27 @@ fn page_colour_picker_closes_on_an_outside_press_and_reopens_at_its_control() {
     assert!((rect.min.y - u.app.ui.picker_button.unwrap().min.y).abs() < 1.0);
 }
 
-/// A frame's "Show in exports" checkbox keeps every one of its fills out of exports, in one undo
-/// step, and puts them back.
+/// Each fill row's "Hide from exports" button keeps that one paint out of exports, the other
+/// untouched, one undo step per click.
 #[test]
-fn show_in_exports_toggles_every_frame_fill_in_one_step() {
+fn hide_from_exports_toggles_one_fill_at_a_time() {
     let mut s = Session::new();
-    let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
-    s.execute("fill.add", &json!({"ids": [f], "color": "#00FF00"})).unwrap();
-    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let r = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap());
+    s.execute("fill.add", &json!({"ids": [r], "color": "#00FF00"})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
     let mut u = Ui::new(s);
     u.ctx.enable_accesskit();
-    let exported = |u: &Ui| u.app.session.doc().unwrap().node(f).unwrap().fills.iter().map(|p| p.show_in_export).collect::<Vec<_>>();
+    let exported = |u: &Ui| u.app.session.doc().unwrap().node(r).unwrap().fills.iter().map(|p| p.show_in_export).collect::<Vec<_>>();
     assert_eq!(exported(&u), [true, true]);
-    let b = button(&mut u, "Show in exports");
+    let b = row_button(&mut u, "fills", 1, "Hide from exports");
+    click(&mut u, b);
+    assert_eq!(exported(&u), [true, false], "only the clicked fill");
+    let b = row_button(&mut u, "fills", 0, "Hide from exports");
     click(&mut u, b);
     assert_eq!(exported(&u), [false, false]);
     u.app.session.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(exported(&u), [true, true], "one undo step");
-    for want in [false, true] {
-        let b = button(&mut u, "Show in exports");
-        click(&mut u, b);
-        assert_eq!(exported(&u), [want, want], "each click flips every fill");
-    }
+    assert_eq!(exported(&u), [true, false], "one undo step per click");
+    let b = row_button(&mut u, "fills", 1, "Hide from exports");
+    click(&mut u, b);
+    assert_eq!(exported(&u), [true, true], "a second click puts it back");
 }

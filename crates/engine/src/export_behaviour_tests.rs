@@ -600,6 +600,11 @@ fn a_fill_hidden_from_exports_shows_on_the_canvas_only() {
     assert_eq!(canvas.get_pixel(2, 2).0, [255, 0, 0, 255], "the canvas draws the fill");
     assert_eq!(exported.get_pixel(2, 2).0[3], 0, "the export is transparent where the fill was");
     assert_eq!(exported.get_pixel(20, 20).0, canvas.get_pixel(20, 20).0, "the frame's contents still export");
+    // JPG has no alpha: where the fill was is its plain white background (JPG is lossy: near).
+    let jpg = pixels(&export(&mut s, json!({"ids": [f], "format": "jpg"})));
+    assert!(jpg.get_pixel(2, 2).0[..3].iter().all(|c| *c > 230), "the JPG is white where the fill was");
+    let [r, _, b, _] = jpg.get_pixel(20, 20).0;
+    assert!(b > 200 && r < 60, "the JPG keeps the frame's contents");
     let vectors = |s: &mut Session| ["svg", "pdf"].map(|format| export(s, json!({"ids": [f], "format": format})));
     let hidden = vectors(&mut s);
     assert!(!text(&hidden[0]).to_ascii_lowercase().contains("ff0000"), "the SVG leaves the fill out");
@@ -614,4 +619,59 @@ fn a_fill_hidden_from_exports_shows_on_the_canvas_only() {
     let shown = vectors(&mut s);
     assert!(text(&shown[0]).to_ascii_lowercase().contains("ff0000"), "turned back on, the SVG has the fill");
     assert_ne!(shown[1], hidden[1], "turned back on, the PDF has the fill");
+}
+
+/// How many pixels of `img` are opaque red.
+fn red_pixels(img: &image::RgbaImage) -> usize {
+    img.pixels().filter(|p| p.0[0] > 200 && p.0[1] < 60 && p.0[2] < 60 && p.0[3] > 200).count()
+}
+
+/// A vector region's own fill hidden from exports draws on the canvas and stays out of the
+/// export, like a layer's own fill (a text's character fills: `figcraft_doc`'s colour tests).
+#[test]
+fn a_region_fill_hidden_from_exports_stays_out() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 100.0, 100.0, true);
+    let v = id(&ex(&mut s, "vector.create", json!({"points": [[0, 0], [40, 0], [40, 40], [0, 40]], "closed": true, "parent": f})));
+    ex(&mut s, "fill.set", json!({"ids": [v], "regions": [0], "paint": {"type": "solid", "color": "#FF0000", "showInExport": false}}));
+    let own = match &s.doc().unwrap().node(v).unwrap().kind {
+        figcraft_doc::NodeKind::Vector { network } => network.regions.iter().filter_map(|r| r.fills.as_ref()).flatten().count(),
+        _ => 0,
+    };
+    assert_eq!(own, 1, "the region has a fill of its own");
+    let (exported, canvas) = export_vs_canvas(s.doc().unwrap(), &[f]);
+    assert!(red_pixels(&canvas) > 0, "the canvas draws the region's fill");
+    assert_eq!(red_pixels(&exported), 0, "the export leaves it out");
+    let svg = text(&export(&mut s, json!({"ids": [f], "format": "svg"}))).to_ascii_lowercase();
+    assert!(!svg.contains("ff0000"), "the SVG leaves it out");
+}
+
+/// A width asked for is the width that comes out, when hiding a fill from exports shrinks what
+/// the export covers.
+#[test]
+fn a_fixed_width_export_measures_without_the_hidden_fills() {
+    let mut s = Session::new();
+    let small = rect(&mut s, 0.0, 0.0, 20.0, 20.0, "#0000FF", None);
+    let big = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#FF0000", None);
+    ex(&mut s, "fill.set", json!({"ids": [big], "index": 0, "showInExport": false}));
+    let g = id(&ex(&mut s, "object.group", json!({"ids": [small, big]})));
+    let d = s.doc().unwrap();
+    let setting = figcraft_doc::ExportSetting::default();
+    let area = |d: &figcraft_doc::Document| crate::cmd::file::export_area(d, &[g], &setting).map(|b| b.width().round());
+    assert_eq!((area(d), area(&d.for_export())), (Some(100.0), Some(20.0)), "the hidden fill is what made the group wider");
+    assert_eq!(png_size(&export(&mut s, json!({"ids": [g], "size": "40w"}))), (40, 40));
+}
+
+/// An offline prototype shows its screens as the canvas does: a frame fill hidden from exports
+/// stays in its screen.
+#[test]
+fn an_offline_prototype_keeps_fills_hidden_from_exports() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 40.0, 40.0, true);
+    set(&mut s, &[f], json!({"fills": [{"type": "solid", "color": "#FF0000", "showInExport": false}]}));
+    let html = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = text(&base64::engine::general_purpose::STANDARD.decode(html["data"].as_str().unwrap()).unwrap());
+    let png = html.split("data:image/png;base64,").nth(1).and_then(|r| r.split('"').next()).unwrap();
+    let screen = pixels(&base64::engine::general_purpose::STANDARD.decode(png).unwrap());
+    assert_eq!(screen.get_pixel(2, 2).0, [255, 0, 0, 255], "the screen shows the frame's fill");
 }

@@ -421,24 +421,6 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             }
         }
     }
-    // A frame's fills can stay on the canvas but out of its exports (each paint's own flag).
-    if fills
-        && !region
-        && let Some(l) = list.as_ref().filter(|l| !l.is_empty())
-        && crate::selection_cache::every(doc, sel, |n| n.kind.is_frame_like())
-    {
-        let on = l.iter().filter(|p| p.show_in_export).count();
-        let shown = (on == 0 || on == l.len()).then_some(on > 0);
-        row(ui, 32.0, |ui| {
-            if widgets::checkbox_tri(ui, shown, tr("Show in exports")) {
-                let _ = app.session.begin_interaction("Show in exports");
-                for i in 0..l.len() {
-                    let _ = app.session.execute("fill.set", &json!({"ids": ids, "index": i, "showInExport": shown != Some(true)}));
-                }
-                let _ = app.session.commit_interaction();
-            }
-        });
-    }
     if !fills && !empty {
         let weight = common(doc, sel, |n| n.stroke.weight);
         let align = common(doc, sel, |n| n.stroke.align);
@@ -576,7 +558,8 @@ fn paint_row(
         None => shown.map_or_else(|| p.clone(), |c| Paint { kind: PaintKind::Solid { color: c }, ..p.clone() }),
     };
     let resp = row_target(ui, 32.0, highlight, |ui| {
-        let w = ui.available_width() - 60.0 - if animated { 32.0 } else { 0.0 };
+        // A fill row has a third button (hide from exports), 28 more with its gap.
+        let w = ui.available_width() - 60.0 - if fills { 28.0 } else { 0.0 } - if animated { 32.0 } else { 0.0 };
         let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), &display, w, |child, text_r| {
             let r = child.max_rect();
             // The variable bound to this paint's colour (its key on the layers: `fill` or `fills/<i>/color`).
@@ -648,13 +631,24 @@ fn paint_row(
             }
             None => {}
         }
-        // The row's two buttons are one group on the grid: 24 each, 4 between them.
-        let (toggle, remove) = widgets::tight_end(ui, |ui| {
+        // The row's buttons are one group on the grid: 24 each, 4 between them. A fill's first
+        // one keeps it on the canvas but out of exports: pressed while it is.
+        let (export, toggle, remove) = widgets::tight_end_n(ui, if fills { 3 } else { 2 }, |ui| {
+            let export = fills.then(|| {
+                let label = tr("Hide from exports");
+                let r = icons::button(ui, Icon::Export, 24.0, !p.show_in_export, label);
+                crate::a11y::toggle(&r, label, !p.show_in_export);
+                r.clicked()
+            });
             (
+                export.unwrap_or(false),
                 icons::button(ui, if p.visible { Icon::Eye } else { Icon::EyeOff }, 24.0, false, tr("Toggle visibility")).clicked(),
                 icons::button(ui, Icon::Minus, 24.0, false, tr("Remove")).clicked(),
             )
         });
+        if export {
+            app.run(cmd, json!({"ids": ids, "index": i, "showInExport": !p.show_in_export}));
+        }
         if toggle {
             app.run(cmd, json!({"ids": ids, "index": i, "visible": !p.visible}));
         }
