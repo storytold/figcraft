@@ -811,6 +811,20 @@ fn unsupported_paints_and_effects_are_reported() {
 }
 
 #[test]
+fn a_fill_hidden_from_exports_is_reported() {
+    let mut doc = Document::new("Lossy");
+    let p = page(&doc);
+    let id = add(&mut doc, p, NodeKind::Rectangle, "Lossy", 0.0, 0.0, 10.0, 10.0);
+    let mut fill = Paint::solid(Color::BLACK);
+    doc.node_mut(id).unwrap().fills = vec![fill.clone()];
+    assert!(!export(&doc).unwrap().1.iter().any(|w| w.contains("hidden from exports")), "an ordinary fill is no loss");
+    fill.show_in_export = false;
+    doc.node_mut(id).unwrap().fills = vec![fill];
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+}
+
+#[test]
 fn a_coloured_run_does_not_recolour_the_rest_of_the_text() {
     let mut text = TextData::new("plain red");
     text.style.fills = Some(vec![Paint::solid(Color::BLACK)]);

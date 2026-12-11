@@ -830,6 +830,22 @@ fn a_boolean_groups_corner_radius_round_trips() {
 }
 
 #[test]
+fn a_fill_hidden_from_exports_is_written_with_a_warning() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut fill = Paint::solid(Color::BLACK);
+    doc.get_mut(r).unwrap().fills = vec![fill.clone()];
+    assert!(!export(&doc, None).unwrap().1.iter().any(|w| w.contains("hidden from exports")), "an ordinary fill is no loss");
+    fill.show_in_export = false;
+    doc.get_mut(r).unwrap().fills = vec![fill];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    assert_eq!(back.nodes().find(|n| n.name == "R").unwrap().fills.len(), 1, "the fill itself is kept");
+}
+
+#[test]
 fn a_shader_effect_is_left_out_with_a_warning_and_the_others_kept() {
     let mut doc = Document::new("t");
     let page = doc.first_page().unwrap();

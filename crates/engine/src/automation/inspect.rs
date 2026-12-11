@@ -625,6 +625,9 @@ fn paints(p: &[figcraft_color::Paint]) -> Value {
                     if !x.visible {
                         v["visible"] = json!(false);
                     }
+                    if !x.show_in_export {
+                        v["showInExport"] = json!(false);
+                    }
                     v
                 }
                 _ => serde_json::to_value(x).unwrap_or(Value::Null),

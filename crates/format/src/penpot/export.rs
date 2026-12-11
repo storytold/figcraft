@@ -978,6 +978,9 @@ impl<'a> Exporter<'a> {
                 self.warn("Hidden fills have no Penpot equivalent and were left out");
                 continue;
             }
+            if !paint.show_in_export {
+                self.warn("Fills hidden from exports have no Penpot equivalent; exported as ordinary fills");
+            }
             if let Some(mut fields) = self.paint_fields(paint, stroke) {
                 if stroke && !paint.visible {
                     fields.insert("hidden".into(), json!(true));

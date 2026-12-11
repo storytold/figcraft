@@ -467,7 +467,9 @@ whatever FigCraft's settings say, as above.
   frame is transparent where that fill was (white in a JPG). Screenshots (`screenshot`), the
   component playground's preview and an offline prototype (`file.exportPrototypeHtml`) show it,
   as the canvas does. Each fill row, and the Fill row of a selected text range, has a "Hide from
-  exports" toggle button for it.
+  exports" toggle button for it. Inspecting a layer reports the flag on such a fill, so a fill read
+  and written back keeps it. `.fig` and Penpot files have no such setting: those exports write the
+  fill as an ordinary one and say so in their `warnings`.
 - **Drop shadows** hide behind what their layer covers, its fills (translucent and 0% ones too)
   and strokes, unless the effect has `showBehind: true`; groups, and layers whose pixels a layer
   blur or texture moves, hide them behind their pixels instead. SVG exports cut them out the same

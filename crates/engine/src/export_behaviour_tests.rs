@@ -701,3 +701,18 @@ fn a_text_run_hidden_from_exports_stays_out_and_the_other_run_exports() {
     assert_eq!(red_pixels(&exported), 0, "the export leaves the hidden run out");
     assert_eq!(blue(&exported), blue(&canvas), "the other run exports as it draws");
 }
+
+/// Inspecting a layer reports a solid fill hidden from exports, and writing what it reports back
+/// keeps the fill out of exports; an ordinary fill reports no such key.
+#[test]
+fn inspect_reports_a_fill_hidden_from_exports_and_it_writes_back() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0, "#FF0000", None);
+    let b = rect(&mut s, 40.0, 0.0, 20.0, 20.0, "#0000FF", None);
+    assert!(crate::inspect::node_json(s.doc().unwrap(), b, 0)["fills"][0].get("showInExport").is_none(), "an ordinary fill");
+    ex(&mut s, "fill.set", json!({"ids": [a], "index": 0, "showInExport": false}));
+    let reported = crate::inspect::node_json(s.doc().unwrap(), a, 0)["fills"].clone();
+    assert_eq!(reported[0]["showInExport"], false, "{reported}");
+    set(&mut s, &[b], json!({"fills": reported}));
+    assert!(!s.doc().unwrap().node(b).unwrap().fills[0].show_in_export, "written back, it stays out of exports");
+}
