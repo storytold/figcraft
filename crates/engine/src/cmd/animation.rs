@@ -100,7 +100,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format, path?, svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg), scale? (webm: pixels per unit, default 1), size? (webm, instead of scale: 2x, 512w or 512h, of the area the whole video covers)} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: json: the page's timeline (or `node`'s) as a versioned JSON file for developers, every animated layer by id and name with its keyframe tracks (time, value, each segment's easing as bezier control points or a spring's mass, stiffness and damping) and its clips (from, to, delay, duration, repeat, yoyo, easing), each track and clip with `visible` (hidden ones are kept); a page with no track or clip is refused; written to `path`, else returned as `text` → {format, layers} | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)} | `format`: webm: a VP9 video of the node's export (the whole page without `node`), one frame per frame of the timeline at its frame rate, every keyframe track and clip played (pictures only: the page's audio tracks are left out and listed in `warnings`), over one area that holds the layers all through, what isn't opaque over white; at most 3600 frames, 8192 px a side and 2 billion pixels in all; the browser version refuses it (no video encoder); written to `path`, else returned as base64 `data` → {format, frames, fps, width, height, warnings}",
+            "{page?, node?, format, path?, scale? (mp4, webm: pixels per unit, default 1), size? (webm, instead of scale: 2x, 512w or 512h, of the area the whole video covers), svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg; contentsOnly and includeBoundingBox also for webm)} (`format`: mp4: H.264 video of the page's top-level layers, or of `node`, one frame per frame of the timeline at its fps for its duration, drawn as a PNG export draws them at `scale` (default 1) over an area that holds every frame, on white; refused with the reason when nothing there is animated, past 3600 frames or 2 billion pixels in all, a side past 8192 pixels, or in the browser version; written to `path`, else returned as base64 `data` → {format, frames, fps, duration (ms), width, height} | `format`: webm: the same frames as mp4, as file.export draws a PNG with `contentsOnly` and `includeBoundingBox`, as a VP9 video in a WebM file (BT.709, each frame 1/fps long), pictures only: the page's audio tracks are left out and listed in `warnings`; refused for the same reasons as mp4; written to `path`, else returned as base64 `data` → {format, frames, fps, width, height, warnings} | `format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: json: the page's timeline (or `node`'s) as a versioned JSON file for developers, every animated layer by id and name with its keyframe tracks (time, value, each segment's easing as bezier control points or a spring's mass, stiffness and damping) and its clips (from, to, delay, duration, repeat, yoyo, easing), each track and clip with `visible` (hidden ones are kept); a page with no track or clip is refused; written to `path`, else returned as `text` → {format, layers} | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)}",
             false,
             motion_export
         ),
@@ -220,9 +220,8 @@ fn audio_delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 mod json;
 mod smil;
-mod video;
-
-pub use video::webm;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod video;
 
 /// The properties [`from_states`] keys: what smart animate tweens, plus stroke and text.
 const STATE_PROPERTIES: [AnimProperty; 12] = [
@@ -712,11 +711,18 @@ fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
     if format.trim().eq_ignore_ascii_case("svg") {
         return smil::export(s, p);
     }
-    if format.trim().eq_ignore_ascii_case("webm") {
-        return video::export(s, p);
+    let kind = format.trim();
+    if kind.eq_ignore_ascii_case("mp4") || kind.eq_ignore_ascii_case("webm") {
+        #[cfg(not(target_arch = "wasm32"))]
+        return if kind.eq_ignore_ascii_case("mp4") { video::export(s, p) } else { video::export_webm(s, p) };
+        #[cfg(target_arch = "wasm32")]
+        return Err(bad(
+            CMD,
+            format!("{} export needs the desktop app or figcraft-cli: the browser version has no video encoder", kind.to_ascii_uppercase()),
+        ));
     }
     if !as_json && !format.trim().eq_ignore_ascii_case("css") {
-        return Err(bad(CMD, format!("`format` must be css, json, svg or webm, not `{format}`")));
+        return Err(bad(CMD, format!("`format` must be css, json, svg, mp4 or webm, not `{format}`")));
     }
     let doc = s.doc()?;
     let node = opt_id(CMD, p, "node")?;

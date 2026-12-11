@@ -185,7 +185,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
             }
             // The browser version has no video encoder: no row it would refuse.
             let tip = tr("Every frame of the timeline at its frame rate, as a WebM video");
-            if figcraft_format::video::no_encoder().is_none() && row_tip(ui, tr("Motion timeline as WebM video"), Some(tip)) {
+            if cfg!(not(target_arch = "wasm32")) && row_tip(ui, tr("Motion timeline as WebM video"), Some(tip)) {
                 choice = Some(ExportChoice::Motion("webm"));
             }
             divider(ui);

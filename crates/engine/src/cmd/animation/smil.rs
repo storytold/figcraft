@@ -49,7 +49,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if !format.eq_ignore_ascii_case("svg") {
         return Err(bad(CMD, format!("`format` must be svg, not {format}")));
     }
-    let (page, ids) = targets(s, p)?;
+    let (page, ids) = exported(s, p)?;
     let doc = s.doc()?;
     let mut setting = export_setting(p, "svg")?;
     setting.format = ExportFormat::Svg;
@@ -70,9 +70,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(res)
 }
 
-/// The page `p` exports and the layers drawn: `node` alone, else every top-level layer of `page`
-/// (default: the page of `node`, else the current page).
-pub(super) fn targets(s: &Session, p: &Value) -> Result<(NodeId, Vec<NodeId>)> {
+/// The page an export plays the timeline of (`page`, else `node`'s, else the current one) and the
+/// layers it draws: `node`, or the page's top-level layers.
+pub(super) fn exported(s: &Session, p: &Value) -> Result<(NodeId, Vec<NodeId>)> {
     let doc = s.doc()?;
     let node = opt_id(CMD, p, "node")?;
     let page = match (opt_id(CMD, p, "page")?, node) {

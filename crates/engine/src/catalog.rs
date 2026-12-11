@@ -49,8 +49,8 @@ pub static MENU: &[MenuItem] = &[
     m!("File", "Export frames to PDF…", "file.exportFramesPdf"),
     // FigCraft's own (in `OWN`): the prototype as one HTML file to open offline.
     m!("File", "Export prototype as HTML…", "file.exportPrototypeHtml"),
-    // In `OWN`: the page's Motion timeline as a video; where the reference menu has it isn't recorded here.
-    m!("File", "Export animation as WebM…", "motion.export"),
+    // In `OWN`: the page's Motion timeline as a video (the UI asks where to save it).
+    m!("File", "Export animation as MP4…", "motion.export"),
     // In `OWN`: where the reference menu has it isn't recorded here.
     m!("File", "Export document as Markdown…", "file.exportMarkdown"),
     m!("File", "Export selection as SVG…", "file.exportSvg"),

@@ -140,7 +140,12 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,
         "file.exportFramesPdf" => export_page_file(app, id, "pdf", json!({})),
         "file.exportPrototypeHtml" => export_page_file(app, id, "html", json!({})),
-        "motion.export" => export_page_file(app, id, "webm", json!({"format": "webm"})),
+        // Rendered and encoded off the UI thread: a long animation would freeze the window.
+        #[cfg(not(target_arch = "wasm32"))]
+        "motion.export" => {
+            let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
+            app.pick_save(tr("Export"), &format!("{name}.mp4"), &["mp4"], crate::control_async::spawn_video_export);
+        }
         "file.exportMarkdown" => {
             let sel = app.session.selection();
             let doc = app.session.doc().ok();
@@ -318,7 +323,7 @@ pub fn available(id: &str) -> bool {
 }
 
 /// Commands this platform can't run, left out of its menus: the browser can neither start another
-/// app nor see the file it saves, and has no video encoder for a timeline's video.
+/// app nor see the file it saves, and has no video encoder.
 fn platform_hides(id: &str) -> bool {
     cfg!(target_arch = "wasm32") && matches!(id, "image.editInPhotoCraft" | "motion.export")
 }

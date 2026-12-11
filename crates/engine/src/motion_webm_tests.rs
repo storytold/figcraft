@@ -70,6 +70,7 @@ fn a_timeline_with_audio_exports_its_pictures_and_warns_the_sound_is_left_out() 
 fn an_odd_sized_export_reports_the_size_it_encoded() {
     let mut s = Session::new();
     let id = ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 21, "height": 13}))["id"].as_u64().expect("id");
+    ex(&mut s, "motion.keyframe", json!({"ids": [id], "property": "Opacity", "time": 0, "value": {"Scalar": 0.5}}));
     ex(&mut s, "motion.timeline", json!({"duration": 100, "fps": 10}));
     let out = ex(&mut s, "motion.export", json!({"node": id, "format": "webm"}));
     let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");

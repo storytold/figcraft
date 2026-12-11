@@ -198,7 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.findReplace",
             "Find and replace",
-            "{find, replace? (text layers), layerNames? (bool), picked? ([result ids]: replace in these results only), select? (default true)} → {matches, results: [{id, name, page, pageName, field: text|name, text (the match with context), at (char index of the match in text)}]}",
+            "{find, replace? (text layers), layerNames? (bool), scope? (page (default) | all: every page), type? (text | frame | group | section | component | instance | image | shape | vector: only layers of that type), picked? ([result ids]: replace in these results only), select? (default true: the matches on the current page)} → {matches, results: [{id, name, page, pageName, field: text|name, text (the match with context), at (char index of the match in text)}]}",
             true,
             find_replace
         ),
@@ -828,7 +828,7 @@ pub(super) fn mains_as_instances(cmd: &str, p: &Value) -> Result<bool> {
     }
 }
 
-fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let as_instances = mains_as_instances("edit.duplicate", p)?;
     duplicate_as("edit.duplicate", s, p, as_instances)
 }

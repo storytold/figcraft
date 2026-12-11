@@ -164,7 +164,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -209,11 +209,16 @@ are identical.
   Layers opened from a `.penpot` keep their Penpot ids, and unchanged text, layouts, interactions
   and tokens are written back from the original. What Penpot cannot represent is printed as
   `note:` lines.
-- `--format webm` (or an `<out>` ending in `.webm`) writes the page's Motion timeline as a VP9
-  video, one frame per frame of the timeline at its frame rate, drawn at `--scale`; with `--node`,
-  only that layer. Every frame shows one area, which holds the layers all through the timeline.
-  A video holds at most 3600 frames, 8192 pixels a side and 2 billion pixels in all. It holds
-  pictures only: the page's audio tracks are left out, with a `note:` line saying so.
+- `--format mp4` (or an `<out>` ending in `.mp4`) writes the page's Motion timeline as an H.264
+  video, e.g. `figcraft-cli export promo.figcraft --page Intro -o intro.mp4 --scale 2`: one frame
+  per frame of the timeline at its frame rate, for its duration, drawn as a PNG export draws the
+  page's top-level layers (or `--node`) over an area that holds every frame, on white. `--node`
+  plays its own page's timeline (with `--page`, it must be on that page). A page with
+  nothing animated, more than 3600 frames, more than 2 billion pixels in all or a side past 8192
+  pixels is refused with the reason. It is `motion.export {format: "mp4"}` (see `docs/mcp.md`).
+- `--format webm` (or an `<out>` ending in `.webm`) writes the same frames as a VP9 video in a
+  WebM file, refused for the same reasons. It holds pictures only: the page's audio tracks are
+  left out, with a `note:` line saying so. It is `motion.export {format: "webm"}`.
 - `--strict` (with `fig`, `jam`, `penpot`, `xml` or `webm`, the formats that report what they can't hold) turns
   those notes into a failure: when the export would leave out or change anything, nothing is
   written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of
