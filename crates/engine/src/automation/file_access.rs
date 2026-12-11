@@ -58,6 +58,22 @@ impl PartialEq for Roots {
 
 impl Eq for Roots {}
 
+/// The path a write root's handle is opened under. Authorization keeps the canonical
+/// (verbatim `\?\`) spelling, but cap-primitives builds wrong paths from a verbatim UNC
+/// root (`\\?\UNC\server\share\...`): directory creation, rename and removal strip the
+/// prefix and produce a path Windows rejects, leaving staging files behind on authorized
+/// network shares. Opening the handle under the plain UNC spelling (`\\server\share\...`)
+/// keeps every path cap-std builds from it valid; operations stay relative to the handle,
+/// and comparisons keep using the canonical spelling. Other paths are unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+fn ambient_root_path(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(rest) = p.to_string_lossy().strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    p.to_path_buf()
+}
+
 impl Roots {
     /// Roots from the folders given (relative ones against the working directory). Each must be an
     /// existing folder.
@@ -78,7 +94,7 @@ impl Roots {
         let write_dirs = write
             .iter()
             .map(|p| {
-                cap_std::fs::Dir::open_ambient_dir(p, cap_std::ambient_authority())
+                cap_std::fs::Dir::open_ambient_dir(ambient_root_path(p), cap_std::ambient_authority())
                     .map(Arc::new)
                     .map_err(|e| format!("--automation-write-root {}: {e}", p.display()))
             })
@@ -1013,11 +1029,20 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
             .strip_prefix(root)
             .map_err(|_| EngineError::Other(format!("automation path rejected: {} is outside its write root", shown(path))))?;
         if rel.as_os_str().is_empty() {
-            // The folder asked for is the root itself: the retained handle
-            // says whether it is still there to create nothing in.
+            // The folder asked for is the root itself. The retained handle
+            // alone can't say the root is still at its authorized pathname
+            // (a removed folder's handle still describes it), so check both:
+            // the handle's folder, and the pathname resolving to the root.
             let meta = dir.metadata(".").map_err(io(path))?;
             if !meta.is_dir() {
                 return Err(EngineError::Other(format!("{}: not a folder", shown(path))));
+            }
+            let at_path = std::fs::metadata(root).map_err(io(path))?;
+            if !at_path.is_dir() {
+                return Err(EngineError::Other(format!("{}: not a folder", shown(path))));
+            }
+            if std::fs::canonicalize(root).map_err(io(path))? != *root {
+                return Err(EngineError::Other(format!("automation path rejected: {} is no longer the authorized write root", shown(path))));
             }
             return Ok(());
         }
