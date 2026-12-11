@@ -33,6 +33,18 @@ fn a_new_star_is_saved_as_a_brush_from_the_context_menu() {
     assert_eq!(LABELS.map(|l| has_text(&shapes, l)), [false, false], "text makes no brush");
     u.app.ui.context_menu = None;
 
+    // Developer Mode only inspects: neither row saves a brush.
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    for label in LABELS {
+        let shapes = open_menu(&mut u, star);
+        let at = text_center(&shapes, label);
+        u.button(at, true);
+        u.button(at, false);
+        u.app.ui.context_menu = None;
+        assert!(u.app.session.doc().unwrap().brushes.is_empty(), "{label} in Developer Mode");
+    }
+    u.app.ui.right_tab = crate::RightTab::Design;
+
     let shapes = open_menu(&mut u, star);
     assert_eq!(LABELS.map(|l| has_text(&shapes, l)), [true, true]);
     let at = text_center(&shapes, "Save as scatter brush");

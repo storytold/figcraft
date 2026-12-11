@@ -3127,8 +3127,9 @@ through the outlines of its layers.
   and a point's cap as a whole disc or square a weight wide, centred on the path's end. A point's own arrow cap puts an arrowhead there.
 - **Brushes of your own**: `stroke.saveBrush {ids? (one layer), name? (default the layer's name),
   scatter?}` keeps a layer's closed outline in the file as a brush: a rectangle, ellipse, polygon or
-  star, or the silhouette of a vector's filled areas, each by its own fill rule (an even-odd hole
-  stays a hole); at most 1,024 path elements. It is stretched along the path (`scatter: false`, the
+  star, or the silhouette of a vector's filled areas as the layer draws them (a hole it shows stays a
+  hole: areas with paints of their own each by their own fill rule, otherwise all of them by one,
+  even-odd when any area is); at most 1,024 path elements. It is stretched along the path (`scatter: false`, the
   default; fitted to the length and one weight across, every side bending with the path) or
   scattered along it (`scatter: true`; fitted within a circle one weight across). The same name
   replaces it; a built-in id can't be used, and text, frames, groups, lines and outlines with no

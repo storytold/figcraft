@@ -244,19 +244,29 @@ pub fn can_be_brush(n: &Node) -> bool {
 }
 
 /// The outline a brush made of `n` draws, filled by the non-zero rule: the shape's own, or the
-/// silhouette of a vector's filled areas, each by its own fill rule (a hole an even-odd area
-/// leaves stays a hole). `None` for a layer [`can_be_brush`] refuses.
+/// silhouette of a vector's filled areas as the layer draws them (a hole it shows stays a hole).
+/// Areas with paints of their own are filled each by its own rule; otherwise the whole network
+/// fills by one, even-odd when any area is. `None` for a layer [`can_be_brush`] refuses.
 pub fn brush_outline(n: &Node) -> Option<figcraft_geom::BezPath> {
+    use figcraft_doc::WindingRule;
     if !can_be_brush(n) {
         return None;
     }
     let NodeKind::Vector { network } = &n.kind else { return figcraft_doc::geometry::shape_path(n) };
     let net = figcraft_doc::geometry::drawn_network(network, n.corners.smoothing);
+    // As the renderer fills it (`figcraft_render` node fill path).
+    if !network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) {
+        let even_odd = network.regions.iter().any(|r| r.winding == WindingRule::EvenOdd);
+        return figcraft_pathops::simplify_with_rule(&net.fill_path(), even_odd).ok();
+    }
     let mut areas = figcraft_geom::BezPath::new();
     for (i, region) in net.regions.iter().enumerate() {
+        // An area painted with nothing visible shows as a hole.
+        if !region.fills.as_deref().unwrap_or(&n.fills).iter().any(|p| p.visible) {
+            continue;
+        }
         let Some(path) = net.region_path(i) else { continue };
-        let even_odd = region.winding == figcraft_doc::WindingRule::EvenOdd;
-        let path = figcraft_pathops::simplify_with_rule(&path, even_odd).ok()?;
+        let path = figcraft_pathops::simplify_with_rule(&path, region.winding == WindingRule::EvenOdd).ok()?;
         areas.extend(path.elements().iter().copied());
     }
     figcraft_pathops::simplify(&areas).ok()

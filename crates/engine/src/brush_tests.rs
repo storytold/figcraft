@@ -368,6 +368,17 @@ fn a_brush_keeps_the_holes_of_a_vectors_filled_areas() {
     assert_ne!(ring.winding(Point::new(0.1, 0.0)), 0);
     assert_eq!(ring.winding(Point::new(0.5, 0.0)), 0, "the even-odd hole stays a hole");
     assert_ne!(solid.winding(Point::new(0.5, 0.0)), 0, "non-zero fills it");
+    // Each square an area of its own: without paints of their own the layer fills them together by
+    // one rule, so the inner one still cuts a hole in the outer.
+    if let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().get_mut(v).unwrap().kind {
+        let r = network.regions.remove(0);
+        assert_eq!(r.loops.len(), 2);
+        network.regions = r.loops.iter().map(|l| figcraft_doc::Region { loops: vec![l.clone()], ..r.clone() }).collect();
+    }
+    let (ring, solid) = (shape(&mut s, true), shape(&mut s, false));
+    assert_eq!(ring.winding(Point::new(0.5, 0.0)), 0, "two even-odd areas: the hole stays a hole");
+    assert_ne!(ring.winding(Point::new(0.1, 0.0)), 0);
+    assert_ne!(solid.winding(Point::new(0.5, 0.0)), 0, "non-zero fills it");
 
     let text = id(s.execute("text.create", &json!({"x": 0, "y": 200, "text": "Brush"})).unwrap());
     let line = id(s.execute("vector.create", &json!({"path": "M0 0 L100 0", "x": 0, "y": 300})).unwrap());

@@ -754,7 +754,10 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                             let p = app.to_page(pos);
                             paste(app, None, Some((p.x, p.y)));
                         } else if *id == SCATTER_BRUSH {
-                            app.run("stroke.saveBrush", json!({"scatter": true}));
+                            // Developer Mode refuses it as it does the stretch row (`invoke`).
+                            if !dev_mode_refuses(app, "stroke.saveBrush") {
+                                app.run("stroke.saveBrush", json!({"scatter": true}));
+                            }
                         } else {
                             invoke(app, id);
                         }
