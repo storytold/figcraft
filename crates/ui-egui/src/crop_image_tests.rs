@@ -637,7 +637,8 @@ fn an_edit_during_a_zoom_drag_is_a_step_of_its_own() {
 }
 
 /// A slider drag whose crop mode ends under it, or that moves to another fill of the layer, leaves
-/// nothing behind: the zoom it showed goes, with no undo step and no gesture open.
+/// nothing behind: the zoom it showed goes, with no undo step and no gesture open, and the rest of
+/// the drag and its release change nothing.
 #[test]
 fn a_zoom_drag_cut_short_leaves_no_zoom_or_step() {
     for switch_fill in [false, true] {
@@ -664,6 +665,12 @@ fn a_zoom_drag_cut_short_leaves_no_zoom_or_step() {
         assert_eq!(layer_fills(&u, layer), fills, "switch {switch_fill}: the zoom shown is gone");
         assert_eq!(steps(&u), before, "switch {switch_fill}: no undo step");
         assert!(u.app.session.ds().unwrap().interaction.is_none(), "switch {switch_fill}: no gesture open");
+        // The drag held on and let go moves neither fill: it was the other fill's.
+        let to = from + vec2(90.0, 0.0);
+        u.frame(vec![egui::Event::PointerMoved(to)]);
+        u.button(to, false);
+        assert_eq!(layer_fills(&u, layer), fills, "switch {switch_fill}: the drag carried on zooms nothing");
+        assert_eq!(steps(&u), before, "switch {switch_fill}: and its release adds no step");
     }
 }
 

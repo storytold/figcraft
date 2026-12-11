@@ -65,9 +65,12 @@ pub(crate) fn show(app: &mut FigApp, ctx: &egui::Context) {
         let x = divider(x + RATIO_W);
         let zoom = crop_zoom_of(rect).clamp(1.0, CROP_ZOOM_MAX);
         let field = Rect::from_min_size(pos2(x, cy - 12.0), vec2(SLIDER_W, 24.0));
+        // The slider is its file's, layer's and fill's: a drag begun on one never moves another.
+        let file = app.session.ds().map_or(0, |d| d.uid);
+        let slider_id = Id::unique(("crop_zoom", file, id, index));
         let slid = ui
             .scope_builder(UiBuilder::new().max_rect(field), |ui| {
-                widgets::slider(ui, Id::unique("crop_zoom"), 1.0..=CROP_ZOOM_MAX, None, Some(zoom), SLIDER_W, tr("Zoom"))
+                widgets::slider(ui, slider_id, 1.0..=CROP_ZOOM_MAX, None, Some(zoom), SLIDER_W, tr("Zoom"))
             })
             .inner;
         if let Some((v, done)) = slid {
