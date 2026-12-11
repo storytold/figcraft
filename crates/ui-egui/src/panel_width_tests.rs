@@ -295,6 +295,53 @@ fn switching_tabs_keeps_each_files_view() {
     assert_eq!((v.cx, v.cy, v.zoom), (a.cx, a.cy, a.zoom));
 }
 
+/// A file last drawn at 1200 x 800, left for another tab while the window changes size, keeps its
+/// view when it comes back: its first sizing was over, so it isn't fitted again.
+#[test]
+fn a_tab_drawn_at_1200_by_800_is_not_fitted_again_on_its_return() {
+    let (mut u, _) = ui();
+    let size = u.app.canvas.rect.size();
+    u.screen += vec2(1200.0, 800.0) - size;
+    u.frame(vec![]);
+    assert_eq!(u.app.canvas.rect.size(), vec2(1200.0, 800.0));
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 40, "cy": 30}));
+    u.frame(vec![]);
+    let a = u.app.session.ds().unwrap().view.clone();
+    u.app.run("file.new", json!({"name": "B"}));
+    u.frame(vec![]);
+    u.screen = vec2(1440.0, 900.0);
+    u.frame(vec![]);
+    u.app.run("doc.switch", json!({"index": 0}));
+    u.frame(vec![]);
+    let v = &u.app.session.ds().unwrap().view;
+    assert_ne!(v.vw, a.vw, "sized to the bigger window");
+    assert_eq!((v.cx, v.cy, v.zoom), (a.cx, a.cy, a.zoom), "where it was left, not fitted");
+}
+
+/// Minimized with a layer selected, the next page clears the selection and the right sidebar
+/// closes: the page switched to keeps the view it was left at, not the old page's correction.
+#[test]
+fn a_page_switch_that_closes_the_right_sidebar_keeps_the_new_pages_view() {
+    let (mut u, _) = ui();
+    u.app.run("view.minimize", json!({"on": true}));
+    u.app.run("page.add", json!({}));
+    u.app.run("view.nextPage", json!({}));
+    u.frame(vec![]);
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 500, "cy": 400}));
+    u.frame(vec![]);
+    let left_at = u.app.session.ds().map(|d| (d.page, d.view.cx, d.view.cy, d.view.zoom)).unwrap();
+    u.app.run("view.prevPage", json!({}));
+    u.app.run("select.all", json!({}));
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let with_panel = u.app.canvas.rect;
+    u.app.run("view.nextPage", json!({}));
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_ne!(u.app.canvas.rect, with_panel, "the right sidebar closed");
+    assert_eq!(u.app.session.ds().map(|d| (d.page, d.view.cx, d.view.cy, d.view.zoom)).unwrap(), left_at);
+}
+
 /// The middle of the accessible control with `role` and `label`, if one shows.
 pub(crate) fn control(u: &mut Ui, role: egui::accesskit::Role, label: &str) -> Option<Pos2> {
     u.ctx.enable_accesskit();

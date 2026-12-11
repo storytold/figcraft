@@ -65,8 +65,10 @@ pub struct CanvasState {
     /// The window's content rect at the last pass: a canvas that changes inside the same window
     /// changed with the panels around it.
     window: Rect,
-    /// The file ([`figcraft_engine::DocState::uid`]) drawn at the last pass.
-    doc: Option<u64>,
+    /// The file ([`figcraft_engine::DocState::uid`]) and page drawn at the last pass.
+    shown: Option<(u64, NodeId)>,
+    /// The files whose view the canvas has sized (their first sizing is over).
+    sized: std::collections::HashSet<u64>,
     texture: Option<egui::TextureHandle>,
     tex_pixels: Option<Arc<egui::ColorImage>>,
     tex_view: Option<figcraft_render::View>,
@@ -211,7 +213,8 @@ impl Default for CanvasState {
         Self {
             rect: Rect::NOTHING,
             window: Rect::NOTHING,
-            doc: None,
+            shown: None,
+            sized: Default::default(),
             texture: None,
             tex_pixels: None,
             tex_view: None,
@@ -566,17 +569,17 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     let key_box = app.ui.key_box;
     crate::a11y::canvas(&mut app.ui.nav, &resp, || key_box.map_or_else(|| describe(&app.session), describe_box));
-    let shown_before = app.canvas.doc.take();
+    let shown_before = app.canvas.shown.take();
     if let Ok(ds) = app.session.ds_mut() {
-        app.canvas.doc = Some(ds.uid);
+        // The same file and page as on the last pass: the old canvas showed this view.
+        let same_view = shown_before == Some((ds.uid, ds.page));
+        app.canvas.shown = Some((ds.uid, ds.page));
         let resized = (ds.view.vw - f64::from(rect.width())).abs() > 0.5 || (ds.view.vh - f64::from(rect.height())).abs() > 0.5;
-        // This file's view was sized to the old canvas on the last pass (not another tab's or a
-        // `view.set` size, whatever its numbers).
-        let laid_out = shown_before == Some(ds.uid)
-            && (ds.view.vw - f64::from(old_rect.width())).abs() <= 0.5
-            && (ds.view.vh - f64::from(old_rect.height())).abs() <= 0.5;
-        // The first sizing after opening re-fits.
-        let first = !laid_out && ds.view.vw == 1200.0 && ds.view.vh == 800.0;
+        // This view was sized to the old canvas (not to a `view.set` size).
+        let laid_out =
+            same_view && (ds.view.vw - f64::from(old_rect.width())).abs() <= 0.5 && (ds.view.vh - f64::from(old_rect.height())).abs() <= 0.5;
+        // The first sizing after opening re-fits: once per file, whatever size it was left at.
+        let first = app.canvas.sized.insert(ds.uid) && ds.view.vw == 1200.0 && ds.view.vh == 800.0;
         // When a sidebar, the rail or another panel opens or closes in the same window, the page
         // stays where it is on screen and the canvas only shows more or less of it. So does it
         // while a button is held that went down on the canvas (a click that selects shows the
@@ -584,8 +587,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         // can appear too) even as the window changes: the gesture's own pointer events would
         // otherwise map to another page point and the move handling would take that for a drag.
         // `to_page` is `origin + (p - rect.min) / z` with `origin = c - vw / 2 / z`, so the
-        // centre moves by half the size change plus the rect's own move, over the zoom.
-        let in_place = ((same_window && laid_out) || resp.is_pointer_button_down_on()) && !first && old_rect.is_finite();
+        // centre moves by half the size change plus the rect's own move, over the zoom. Another
+        // file or page (a tab or page switched to) keeps its own view.
+        let in_place = same_view && ((same_window && laid_out) || resp.is_pointer_button_down_on()) && !first && old_rect.is_finite();
         let z = ds.view.zoom.max(1e-9);
         let (dw, dh) = if resized { (f64::from(rect.width()) - ds.view.vw, f64::from(rect.height()) - ds.view.vh) } else { (0.0, 0.0) };
         if resized {
