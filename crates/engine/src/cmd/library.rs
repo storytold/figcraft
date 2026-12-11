@@ -12,8 +12,8 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 
 use super::CommandSpec;
 use crate::library::{
-    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, import, import_styles, import_variables,
-    is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
+    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, guideline_documents, import, import_styles,
+    import_variables, is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
 };
 use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.list",
             "List libraries",
-            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish)}  → enabled libraries (version, updates, errors) and this file's published library",
+            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish), documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}])}  → enabled libraries (version, updates, errors) and this file's published library",
             false,
             list
         ),
@@ -729,6 +729,7 @@ fn assets_json(lib: &PublishedLibrary) -> Value {
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let with_assets = boolean(p, "assets").unwrap_or(false);
+    let with_documents = boolean(p, "documents").unwrap_or(false);
     let links = s.doc()?.libraries.enabled.clone();
     let mut out = Vec::new();
     for l in links {
@@ -740,6 +741,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 e["updates"] = json!(pending(s.doc()?, &lib).count());
                 if with_assets && let (Value::Object(e), Value::Object(a)) = (&mut e, assets_json(&lib)) {
                     e.extend(a);
+                }
+                if with_documents {
+                    e["documents"] = guideline_documents(&lib.doc).map(|(n, md)| json!({"name": n.name, "markdown": md})).collect();
                 }
             }
             Ok(lib) => e["error"] = json!(format!("the file now holds another library (\"{}\")", lib.manifest.name)),
