@@ -7,10 +7,18 @@ on:
     - cron: "40 1 * * *"
   push:
     branches: [release]
+  # Publishing the draft (in the UI) pushes its staged Flatpak OCI images: nothing reaches
+  # ghcr.io/storytold/figcraft, and stable-<arch> does not move, while the release is a draft.
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
         description: "Version override for a test run, e.g. 0.2.0-rc.1 (empty: Cargo.toml)"
+        type: string
+        default: ""
+      flatpak-oci-tag:
+        description: "Only push the staged Flatpak OCI images of this published release, e.g. v0.2.0 (empty: build)"
         type: string
         default: ""
 
@@ -23,12 +31,14 @@ concurrency:
 jobs:
   # Regenerates contributors/contributors.json for the release commit; every build bundles it.
   credits:
+    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
     permissions:
       contents: read
       pull-requests: read
     uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@main
   # The DMG round trip with an ad-hoc signed fixture (#387): no signing secrets.
   dmg-test:
+    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
     name: macOS DMG integrity
     runs-on: macos-15
     timeout-minutes: 10
@@ -45,6 +55,7 @@ jobs:
       - name: Test signed fixture and installation copy
         run: bash packaging/macos/dmg-test.sh
   release:
+    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
     needs: [credits, dmg-test]
     permissions:
       contents: write
@@ -53,6 +64,8 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/release.yml@main
     with:
       dry-run: ${{ github.event_name == 'schedule' }}
+      # Build and sign the Flatpak OCI layout, but push it only from the flatpak-oci job below.
+      stage-flatpak-oci: true
       app-name: figcraft
       app-title: FigCraft
       macos-runner: macos-15
@@ -82,3 +95,12 @@ jobs:
       AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
       LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
       ARTCRAFT_SERVICES_DISPATCH_TOKEN: ${{ secrets.ARTCRAFT_SERVICES_DISPATCH_TOKEN }}
+  flatpak-oci:
+    if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    uses: storytold/craft-common-actions/.github/workflows/publish-flatpak-oci.yml@main
+    with:
+      tag: ${{ github.event.release.tag_name || inputs.flatpak-oci-tag }}
