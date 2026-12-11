@@ -32,11 +32,11 @@ use props::{
     batch_rename, effect_add, effect_copy, effect_paste, effect_result, find_replace, paint_copy, paint_list, paint_paste, paint_set, pattern_fill,
     reparent, set, stroke_brush, width_profile,
 };
-pub use select::opacity_from_digits;
 use select::{
     hide_others, layers_at, nudge, nudge_size, opacity_keys, select_all, select_area, select_children, select_inverse, select_matching,
     select_parent, select_same, select_sibling, toggle, unlock_all,
 };
+pub use select::{matching_layers, opacity_from_digits};
 
 /// The layer types `node.find` takes, as `NodeKind::type_name` spells them.
 const LAYER_TYPES: [&str; 16] = [
