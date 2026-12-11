@@ -83,12 +83,8 @@ fn node_find_other_page_requires_root_and_does_not_switch_pages() {
 fn node_find_instances_match_main_name_and_visit_actual_children_only() {
     let mut s = Session::new();
     let page = s.page().unwrap();
-    let main = add(
-        &mut s,
-        page,
-        NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
-        "CAFÉ [Button]",
-    );
+    let main =
+        add(&mut s, page, NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() }, "CAFÉ [Button]");
     let original = add(&mut s, main, NodeKind::Text(TextData::new("Original").into()), "Original");
     let inst = idv(&ex(&mut s, "instance.create", json!({"component": main})));
     let child = s.doc().unwrap().get(inst).unwrap().children[0];
@@ -114,18 +110,9 @@ fn deleting_a_component_reports_only_the_instances_it_leaves_orphaned() {
     let mut s = Session::new();
     let page = s.page().unwrap();
     let frame = add(&mut s, page, NodeKind::Frame, "With a main");
-    let main = add(
-        &mut s,
-        frame,
-        NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
-        "Main",
-    );
-    let other_main = add(
-        &mut s,
-        page,
-        NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
-        "Other",
-    );
+    let main = add(&mut s, frame, NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() }, "Main");
+    let other_main =
+        add(&mut s, page, NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() }, "Other");
     let deleted = idv(&ex(&mut s, "instance.create", json!({"component": main, "parent": frame})));
     let survivor = idv(&ex(&mut s, "instance.create", json!({"component": main})));
     let linked = idv(&ex(&mut s, "instance.create", json!({"component": other_main})));
@@ -157,8 +144,8 @@ fn node_find_accepts_every_canonical_type() {
         NodeKind::Vector { network: Default::default() },
         NodeKind::Text(TextData::new("Text").into()),
         NodeKind::BooleanOp { op: BoolOp::Union },
-        NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
-        NodeKind::ComponentSet { description: String::new(), docs_url: String::new() },
+        NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() },
+        NodeKind::ComponentSet { description: String::new() },
         NodeKind::Instance { component: NodeId(u64::MAX), props: Default::default() },
         NodeKind::Slice,
     ];

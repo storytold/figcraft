@@ -84,7 +84,7 @@ pub fn large_document(layers: usize) -> DocResult<(Document, NodeId)> {
     // The shared button component (3 layers), above the screens.
     let button = doc.create(
         page,
-        NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
+        NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() },
         "Button",
         0.0,
         -120.0,

@@ -1144,7 +1144,7 @@ fn apply_shape(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) ->
             }
         }
         "description" => match &mut doc.get_mut(id)?.kind {
-            NodeKind::Component { description, .. } | NodeKind::ComponentSet { description, .. } => *description = string_val(v).unwrap_or_default(),
+            NodeKind::Component { description, .. } | NodeKind::ComponentSet { description } => *description = string_val(v).unwrap_or_default(),
             _ => return Err(bad(cmd, "description applies to components")),
         },
         "docsUrl" => {
@@ -1155,10 +1155,11 @@ fn apply_shape(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) ->
                 Value::String(s) => crate::doc_urls::check_docs_url(s).map_err(|e| bad(cmd, format!("docsUrl: {e}")))?,
                 _ => return Err(bad(cmd, "docsUrl is an https:// or http:// link")),
             };
-            match &mut doc.get_mut(id)?.kind {
-                NodeKind::Component { docs_url, .. } | NodeKind::ComponentSet { docs_url, .. } => *docs_url = url,
-                _ => return Err(bad(cmd, "docsUrl applies to components")),
+            let n = doc.get_mut(id)?;
+            if !matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }) {
+                return Err(bad(cmd, "docsUrl applies to components"));
             }
+            n.docs_url = (!url.is_empty()).then(|| figcraft_doc::Shared::new(url));
         }
         "pluginData" => {
             let n = doc.get_mut(id)?;

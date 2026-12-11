@@ -45,7 +45,7 @@ fn an_unclipped_frames_shadow_ignores_its_spread() {
         ("a frame that doesn't clip", NodeKind::Frame, false, false),
         (
             "a component that doesn't clip",
-            NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
+            NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() },
             false,
             false,
         ),

@@ -282,16 +282,13 @@ pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
     let (mut description, mut url) = (String::new(), String::new());
     let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
     for c in [Some(main), set].into_iter().flatten() {
-        let Some(NodeKind::Component { description: d, docs_url: u, .. } | NodeKind::ComponentSet { description: d, docs_url: u }) =
-            doc.node(c).map(|n| &n.kind)
-        else {
-            continue;
-        };
+        let Some(n) = doc.node(c) else { continue };
+        let (NodeKind::Component { description: d, .. } | NodeKind::ComponentSet { description: d }) = &n.kind else { continue };
         if description.is_empty() {
             description = d.trim().to_string();
         }
         if url.is_empty() {
-            url = u.trim().to_string();
+            url = n.docs_url().trim().to_string();
         }
     }
     (description, url)

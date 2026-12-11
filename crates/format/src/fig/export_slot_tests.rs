@@ -33,17 +33,8 @@ fn slots_document_with(own_slot: bool) -> Document {
         ("Visible".to_string(), PropDef::Boolean { default: true }),
         ("Content".to_string(), PropDef::Slot { preferred: Vec::new() }),
     ]);
-    let main = doc
-        .create(
-            page,
-            NodeKind::Component { description: String::new(), props, prop_order: Vec::new(), docs_url: String::new() },
-            "Card",
-            0.0,
-            0.0,
-            300.0,
-            160.0,
-        )
-        .unwrap();
+    let main =
+        doc.create(page, NodeKind::Component { description: String::new(), props, prop_order: Vec::new() }, "Card", 0.0, 0.0, 300.0, 160.0).unwrap();
     let label = doc.create(main, NodeKind::Text(TextData::new("Title").into()), "Label", 0.0, 0.0, 200.0, 20.0).unwrap();
     doc.node_mut(label).unwrap().prop_refs.insert("characters".into(), "Label".into());
     let slot = doc.create(main, NodeKind::Frame, "Content", 0.0, 30.0, 280.0, 100.0).unwrap();
@@ -98,21 +89,12 @@ fn instance_slot(doc: &Document) -> &figcraft_doc::Node {
 fn set_slots_document() -> Document {
     let mut doc = Document::new("Set slots");
     let page = doc.first_page().unwrap();
-    let set =
-        doc.create(page, NodeKind::ComponentSet { description: String::new(), docs_url: String::new() }, "Panel", 0.0, 0.0, 300.0, 100.0).unwrap();
+    let set = doc.create(page, NodeKind::ComponentSet { description: String::new() }, "Panel", 0.0, 0.0, 300.0, 100.0).unwrap();
     let mut variants = Vec::new();
     for (i, name) in ["Size=Small", "Size=Large"].into_iter().enumerate() {
         let props = BTreeMap::from([("Content".to_string(), PropDef::Slot { preferred: Vec::new() })]);
         let v = doc
-            .create(
-                set,
-                NodeKind::Component { description: String::new(), props, prop_order: Vec::new(), docs_url: String::new() },
-                name,
-                0.0,
-                60.0 * i as f64,
-                100.0,
-                100.0,
-            )
+            .create(set, NodeKind::Component { description: String::new(), props, prop_order: Vec::new() }, name, 0.0, 60.0 * i as f64, 100.0, 100.0)
             .unwrap();
         let slot = doc.create(v, NodeKind::Frame, "Content", 0.0, 0.0, 90.0, 60.0).unwrap();
         doc.node_mut(slot).unwrap().prop_refs.insert("slot".into(), "Content".into());

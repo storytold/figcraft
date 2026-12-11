@@ -38,16 +38,16 @@ pub fn instance_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[No
     let Some(n) = doc.node(*id) else { return };
     match &n.kind {
         NodeKind::Instance { .. } => instance_ui(app, ui, doc, n),
-        NodeKind::ComponentSet { description, docs_url } => {
+        NodeKind::ComponentSet { description } => {
             properties_ui(app, ui, doc, n.id);
-            description_ui(app, ui, n.id, description, docs_url);
+            description_ui(app, ui, n.id, description, n.docs_url());
         }
-        NodeKind::Component { description, docs_url, .. } => {
+        NodeKind::Component { description, .. } => {
             match variant_set(doc, n.id) {
                 Some(set) => current_variant_ui(app, ui, doc, n, set),
                 None => properties_ui(app, ui, doc, n.id),
             }
-            description_ui(app, ui, n.id, description, docs_url);
+            description_ui(app, ui, n.id, description, n.docs_url());
         }
         _ => {}
     }

@@ -39,7 +39,7 @@ fn build_component_instances_doc(instances: usize, layers_per_component: usize, 
     let comp = doc
         .create(
             page,
-            NodeKind::Component { description: "Card".into(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
+            NodeKind::Component { description: "Card".into(), props: Default::default(), prop_order: Vec::new() },
             "Card",
             0.0,
             0.0,
@@ -137,7 +137,7 @@ fn mirror_deltas_preserve_default_overrides_negative_zero_color_alpha_and_nested
     let comp = doc
         .create(
             page,
-            NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
+            NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() },
             "C",
             0.0,
             0.0,
@@ -316,7 +316,7 @@ fn bench_compact_format() {
             let comp = doc
                 .create(
                     page,
-                    NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new(), docs_url: String::new() },
+                    NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() },
                     "Card",
                     0.0,
                     0.0,
