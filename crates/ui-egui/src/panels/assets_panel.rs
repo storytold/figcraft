@@ -186,6 +186,16 @@ struct UpdateRow {
     preview: Preview,
     /// Layers of the current page use it.
     on_page: bool,
+    /// The updates that come in with it, so its Accept takes them too (a new variable's new
+    /// variables it reads), by asset id.
+    with: Vec<String>,
+}
+
+impl UpdateRow {
+    /// What its Accept takes: it, and what comes in with it.
+    fn assets(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::once(self.asset.clone()).chain(self.with.iter().cloned())
+    }
 }
 
 /// What the panel lists; rebuilt only when the document, the page, the search or a library
@@ -344,6 +354,7 @@ fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, 
         name,
         versions,
         preview,
+        with: Vec::new(),
     };
     let modes = |d: &Document, id: &str| {
         d.variables.collection_by_id(id).map(|c| (None, c.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")))
@@ -366,7 +377,16 @@ fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, 
     }));
     out.extend(p.variables.iter().filter_map(|r| {
         let v = m.variable(&r.key)?;
-        Some(row(library::asset_id(r), v.name.clone(), (r.version, v.version), Preview::Lines(variable_lines(doc, &r.local, &lib.doc, &r.key))))
+        let mut lines = variable_lines(doc, &r.local, &lib.doc, &r.key);
+        // A new variable reading other new ones brings them in: its row says so before Accept.
+        let with = library::requires(lib, p, r);
+        if !with.is_empty() {
+            let name =
+                |id: &String| p.variables.iter().find(|x| library::asset_id(x) == *id).and_then(|x| m.variable(&x.key)).map(|x| x.name.clone());
+            let names: Vec<String> = with.iter().filter_map(name).collect();
+            lines.push(Line { label: tr("Also accepts").to_string(), old: None, new: Some((None, names.join(", "))) });
+        }
+        Some(UpdateRow { with, ..row(library::asset_id(r), v.name.clone(), (r.version, v.version), Preview::Lines(lines)) })
     }));
     out
 }
@@ -389,10 +409,9 @@ fn variable_lines(doc: &Document, local: &str, lib: &Document, key: &str) -> Vec
 /// A style's properties here (copy `local`) and in the library (`key` there), paired by what they
 /// are: the ones that differ, or the first when none of them does.
 fn style_lines(doc: &Document, local: &str, lib: &Document, key: &str) -> Vec<Line> {
-    let style = |d: &Document, id: &str| d.styles.iter().find(|s| s.id == id).map(|s| s.kind.clone());
-    let (mine, theirs) = (style(doc, local), style(lib, key));
-    let props = |k: &Option<StyleKind>| k.as_ref().map(crate::style_picker::style_properties).unwrap_or_default();
-    let (old, new) = (props(&mine), props(&theirs));
+    let props =
+        |d: &Document, id: &str| d.styles.iter().find(|s| s.id == id).map(|s| crate::style_picker::style_properties(&s.kind)).unwrap_or_default();
+    let (old, new) = (props(doc, local), props(lib, key));
     let mut labels: Vec<&String> = new.iter().map(|(l, _)| l).collect();
     for (l, _) in &old {
         if !labels.contains(&l) {
@@ -400,12 +419,7 @@ fn style_lines(doc: &Document, local: &str, lib: &Document, key: &str) -> Vec<Li
         }
     }
     let at = |side: &[(String, Shown)], l: &str| side.iter().find(|(x, _)| x == l).map(|(_, v)| v.clone());
-    let mut lines = differing(labels.into_iter().map(|l| Line { label: l.clone(), old: at(&old, l), new: at(&new, l) }).collect());
-    // A change in what no line shows (a blend mode, a decoration) is still told.
-    if mine != theirs && lines.iter().all(|l| l.old == l.new) {
-        lines.push(Line { label: tr("Other settings").to_string(), old: None, new: Some((None, tr("Changed").to_string())) });
-    }
-    lines
+    differing(labels.into_iter().map(|l| Line { label: l.clone(), old: at(&old, l), new: at(&new, l) }).collect())
 }
 
 /// The lines whose two sides differ, or the first line when none do.
@@ -596,7 +610,7 @@ fn updates_controls(ui: &mut Ui, shown: &[&UpdateRow], on_page: bool, act: &mut 
     start_row(ui, |ui| {
         if crate::widgets::button(ui, tr("Accept all"), true, !shown.is_empty()).clicked() {
             // Filtered, only what shows; else everything, as the banner counts it.
-            let assets = on_page.then(|| shown.iter().map(|r| r.asset.clone()).collect());
+            let assets = on_page.then(|| shown.iter().flat_map(|r| r.assets()).collect::<HashSet<_>>().into_iter().collect());
             *act = Some(Act::Accept(assets, None));
         }
     });
@@ -641,7 +655,9 @@ fn update_list(
             builder = builder.layout(egui::Layout::left_to_right(egui::Align::Min));
         }
         if crate::widgets::button(&mut ui.new_child(builder), tr("Accept"), false, true).clicked() {
-            *act = Some(Act::Accept(Some(vec![row.asset.clone()]), Some(row.name.clone())));
+            // With what comes in with it, the toast counts them all instead of naming one.
+            let name = row.with.is_empty().then(|| row.name.clone());
+            *act = Some(Act::Accept(Some(row.assets().collect()), name));
         }
         // This file's version beside the library's.
         let cells = Rect::from_min_size(pos2(all.min.x, head.max.y), vec2(w, cell_h));

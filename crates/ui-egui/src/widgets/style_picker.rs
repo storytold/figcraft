@@ -12,8 +12,8 @@
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_color::{Paint, PaintKind};
 use figcraft_doc::{
-    Document, EffectKind, GridKind, ListStyle, Node, NodeId, ParagraphStyle, PublishedLibrary, Style, StyleKind, TextStyle, VariableType, WrapStyle,
-    trim_num,
+    Document, EffectKind, GridAlign, GridKind, ListStyle, Node, NodeId, ParagraphStyle, PublishedLibrary, Style, StyleKind, TextStyle, VariableType,
+    WrapStyle, trim_num,
 };
 use figcraft_engine::library;
 use figcraft_engine::selection_colors::{self, PaintTarget};
@@ -1058,13 +1058,47 @@ pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraf
         let all = labels.len();
         labels.iter().enumerate().map(|(i, l)| if count(all, l) > 1 { format!("{} {}", tr(l), count(i + 1, l)) } else { tr(l).to_string() }).collect()
     }
+    // Every other setting of `v` (an object, by its stored names), a line each, so a change to
+    // one no line above names still shows with its values.
+    fn rest(out: &mut Props, name: &str, v: impl serde::Serialize, shown: &[&str]) {
+        let Ok(Value::Object(map)) = serde_json::to_value(v) else { return };
+        for (k, val) in map.into_iter().filter(|(k, _)| k != "type" && !shown.contains(&k.as_str())) {
+            let words = k.replace('_', " ");
+            let mut label: String = words.chars().flat_map(|c| if c.is_uppercase() { vec![' ', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+            if let Some(first) = label.get(..1) {
+                label = first.to_uppercase() + &label[1..];
+            }
+            let label = if name.is_empty() { tr(&label).to_string() } else { format!("{name} · {}", tr(&label)) };
+            match (serde_json::from_value::<figcraft_color::Color>(val.clone()), &val) {
+                (Ok(c), Value::Object(_)) => colour(out, label, c),
+                (_, Value::Number(n)) => num(out, label, n.as_f64().unwrap_or_default()),
+                (_, Value::Bool(b)) => out.push((label, (None, if *b { tr("On") } else { tr("Off") }.to_string()))),
+                (_, Value::String(s)) => out.push((label, (None, s.clone()))),
+                (_, Value::Null) => out.push((label, (None, "–".to_string()))),
+                _ => out.push((label, (None, val.to_string()))),
+            }
+        }
+    }
     let of = |name: &str, prop: &str| format!("{name} · {}", tr(prop));
     let mut out: Props = Vec::new();
     match kind {
         StyleKind::Paint { paints } => {
             for (i, p) in paints.iter().enumerate() {
                 let label = if paints.len() > 1 { trf("Paint {n}", &[("n", &(i + 1))]) } else { String::new() };
-                out.push((label, (p.solid_color(), widgets::paint_name(p))));
+                // A gradient by its stops ("Gradient: 1E88E5 0%, 000000 100%"), its first one's swatch.
+                let shown = match &p.kind {
+                    PaintKind::Gradient(g) => {
+                        let stops: Vec<String> = g
+                            .stops
+                            .iter()
+                            .map(|s| format!("{} {}%", widgets::paint_name(&Paint::solid(s.color)), (s.position * 100.0).round()))
+                            .collect();
+                        (g.stops.first().map(|s| s.color), format!("{}: {}", tr("Gradient"), stops.join(", ")))
+                    }
+                    _ => (p.solid_color(), widgets::paint_name(p)),
+                };
+                out.push((label.clone(), shown));
+                rest(&mut out, &label, p, &["color", "stops"]);
             }
         }
         StyleKind::Text { style, paragraph } => {
@@ -1073,12 +1107,22 @@ pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraf
             num(&mut out, tr("Size").to_string(), style.font_size);
             out.push((tr("Line height").to_string(), (None, style.line_height.label())));
             out.push((tr("Letter spacing").to_string(), (None, style.letter_spacing.label())));
+            rest(&mut out, "", style, &["font_family", "font_style", "font_size", "line_height", "letter_spacing", "style_id"]);
             num(&mut out, tr("Paragraph spacing").to_string(), paragraph.paragraph_spacing);
             num(&mut out, tr("Paragraph indent").to_string(), paragraph.paragraph_indent);
+            rest(&mut out, "", paragraph, &["paragraph_spacing", "paragraph_indent"]);
         }
         StyleKind::Effect { effects } => {
             for (fx, name) in effects.iter().zip(names(effects.iter().map(|fx| fx.label()).collect())) {
                 out.push((name.clone(), (None, tr(if fx.visible { "Visible" } else { "Hidden" }).to_string())));
+                let shown: &[&str] = match &fx.kind {
+                    EffectKind::DropShadow(_) | EffectKind::InnerShadow(_) => &["color", "offset", "radius", "spread"],
+                    EffectKind::LayerBlur(_) | EffectKind::BackgroundBlur(_) => &["blur_type", "radius", "start_radius"],
+                    EffectKind::Noise(_) => &["mode", "size", "density", "color"],
+                    EffectKind::Texture(_) => &["size", "radius"],
+                    EffectKind::Glass(_) => &["light_angle", "light_intensity", "refraction", "depth", "dispersion", "frost", "splay"],
+                    EffectKind::Shader(_) => &["pattern", "scale", "angle", "color"],
+                };
                 match &fx.kind {
                     EffectKind::DropShadow(s) | EffectKind::InnerShadow(s) => {
                         colour(&mut out, of(&name, "Color"), s.color);
@@ -1117,6 +1161,7 @@ pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraf
                         colour(&mut out, of(&name, "Color"), s.color);
                     }
                 }
+                rest(&mut out, &name, &fx.kind, shown);
             }
         }
         StyleKind::Grid { grids } => {
@@ -1134,12 +1179,27 @@ pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraf
                         num(&mut out, of(&name, "Size"), g.size);
                         num(&mut out, of(&name, "Gutter"), g.gutter);
                         num(&mut out, of(&name, "Offset"), g.offset);
+                        let align = match (g.align, g.kind) {
+                            (GridAlign::Stretch, _) => "Stretch",
+                            (GridAlign::Min, GridKind::Rows) => "Top",
+                            (GridAlign::Min, _) => "Left",
+                            (GridAlign::Center, _) => "Center",
+                            (GridAlign::Max, GridKind::Rows) => "Bottom",
+                            (GridAlign::Max, _) => "Right",
+                        };
+                        out.push((of(&name, "Alignment"), (None, tr(align).to_string())));
                     }
                 }
                 colour(&mut out, of(&name, "Color"), g.color);
+                out.push((of(&name, "Visible"), (None, tr(if g.visible { "Visible" } else { "Hidden" }).to_string())));
+                rest(&mut out, &name, g, &["kind", "size", "count", "gutter", "offset", "align", "color", "visible"]);
             }
         }
-        StyleKind::Animation { .. } => out.push((String::new(), style_shown(kind))),
+        StyleKind::Animation { animation } => {
+            out.push((String::new(), style_shown(kind)));
+            // The easing by its settings too (a curve's points).
+            rest(&mut out, "", animation, &["kind", "delay_ms", "duration_ms"]);
+        }
     }
     out
 }

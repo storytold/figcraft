@@ -248,10 +248,10 @@ fn new_variables_of_two_libraries_with_alike_ids_are_accepted_apart() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A library collection this file extends gains two variables, one an alias of the other:
-/// accepting the alias brings the variable it reads along, and the result counts both.
+/// A library collection this file extends gains two variables, one an alias of the other: the
+/// alias lists the variable it reads as required, and is accepted only together with it.
 #[test]
-fn accepting_a_new_alias_counts_the_new_variable_it_brings() {
+fn a_new_alias_is_accepted_only_with_the_new_variable_it_reads() {
     let d = dir("new-alias");
     let path = path_in(&d, "kit.figcraft");
     let mut lib = Session::new();
@@ -268,10 +268,15 @@ fn accepting_a_new_alias_counts_the_new_variable_it_brings() {
     republish(&mut lib);
     let new = rows(&mut s, json!({}), "variables");
     assert_eq!(new.len(), 2, "{new:?}");
-    let pad = new.iter().find(|r| r["name"] == "pad").unwrap()["asset"].clone();
+    let row = |name: &str| new.iter().find(|r| r["name"] == name).unwrap().clone();
+    let (pad, gap) = (row("pad"), row("gap"));
+    assert_eq!(pad["requires"], json!([gap["asset"]]), "the alias names what comes in with it");
+    assert_eq!(gap["requires"], json!([]));
 
-    let r = ex(&mut s, "library.acceptUpdates", json!({"assets": [pad]}));
-    assert_eq!(r["variables"], 2, "what came along is counted: {r}");
+    assert!(s.execute("library.acceptUpdates", &json!({"assets": [pad["asset"]]})).is_err(), "not without what it reads");
+    assert_eq!(rows(&mut s, json!({}), "variables").len(), 2, "nothing was accepted");
+    let r = ex(&mut s, "library.acceptUpdates", json!({"assets": [pad["asset"], gap["asset"]]}));
+    assert_eq!(r["variables"], 2, "{r}");
     assert!(rows(&mut s, json!({}), "variables").is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -307,6 +312,78 @@ fn accepting_a_collection_that_lost_a_mode_takes_layers_off_it() {
     assert!(bg.values.keys().all(|m| modes.iter().any(|x| x.id == *m)), "no value is left for a mode the collection lacks");
     assert_eq!(fill(&s, frame), "FFFFFF", "the value keeps its version");
     assert_eq!(rows(&mut s, json!({}), "variables").len(), 1, "and stays offered");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The publisher replaces a collection's only mode with another one: accepting the collection
+/// alone leaves the kept variable its value (in the new mode), still offered.
+#[test]
+fn accepting_a_collection_whose_only_mode_was_replaced_keeps_the_values() {
+    let d = dir("replaced-mode");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Theme", "modes": ["Light"]}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "bg", "type": "color", "value": "#ffffff"}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "library.bindVariable", json!({"library": lid, "variable": "bg", "field": "fill", "ids": [frame]}));
+    ex(&mut lib, "variable.addMode", json!({"collection": "Theme", "name": "Brand"}));
+    ex(&mut lib, "variable.removeMode", json!({"collection": "Theme", "mode": "Light"}));
+    ex(&mut lib, "variable.set", json!({"variable": "bg", "value": "#00ff00"}));
+    republish(&mut lib);
+    let coll = rows(&mut s, json!({}), "collections");
+    assert_eq!(coll.len(), 1, "{coll:?}");
+
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [coll[0]["asset"]]}));
+    let doc = s.doc().unwrap();
+    let bg = doc.variables.variables.iter().find(|v| v.name == "bg").unwrap();
+    let modes = &doc.variables.collection_by_id(&bg.collection).unwrap().modes;
+    assert!(!bg.values.is_empty() && bg.values.keys().all(|m| modes.iter().any(|x| x.id == *m)), "a value in a mode the collection has");
+    assert_eq!(fill(&s, frame), "FFFFFF", "the value it had, not the library's new one");
+    assert_eq!(rows(&mut s, json!({}), "variables").len(), 1, "which stays offered");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A Card holds two Buttons, one at the Button's size and one the publisher made wider. A new
+/// version widens only the Button's main: accepting the Card alone keeps the first at this file's
+/// Button size (no size of its own) and the second at its own width.
+#[test]
+fn a_held_instance_takes_the_kept_mains_size_and_keeps_its_own() {
+    let d = dir("held-size");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    let b = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    let button = idv(&ex(&mut lib, "component.create", json!({"ids": [b]})));
+    let c = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 100, "width": 200, "height": 60, "name": "Card"})));
+    ex(&mut lib, "instance.create", json!({"component": button, "x": 10, "y": 10, "parent": c}));
+    let wide = idv(&ex(&mut lib, "instance.create", json!({"component": button, "x": 10, "y": 35, "parent": c})));
+    ex(&mut lib, "node.set", json!({"id": wide, "props": {"width": 80}}));
+    let card = idv(&ex(&mut lib, "component.create", json!({"ids": [c]})));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let card_inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Card", "x": 0, "y": 0})));
+    ex(&mut lib, "node.set", json!({"id": button, "props": {"width": 60}}));
+    ex(&mut lib, "node.set", json!({"id": card, "props": {"fill": "#0000ff"}}));
+    republish(&mut lib);
+    let width = |s: &Session, id: NodeId| s.doc().unwrap().node(id).unwrap().width;
+    let held = |s: &Session| s.doc().unwrap().node(card_inst).unwrap().children.clone();
+
+    let card_asset = rows(&mut s, json!({}), "components").into_iter().find(|r| r["name"] == "Card").unwrap()["asset"].clone();
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [card_asset]}));
+    let h = held(&s);
+    assert_eq!((width(&s, h[0]), width(&s, h[1])), (40.0, 80.0), "this file's Button size, and the one the publisher set");
+    healthy(&s);
+    let button_asset = rows(&mut s, json!({}), "components")[0]["asset"].clone();
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [button_asset]}));
+    let h = held(&s);
+    assert_eq!((width(&s, h[0]), width(&s, h[1])), (60.0, 80.0), "the Button's new size follows; the set one stays");
     healthy(&s);
     let _ = std::fs::remove_dir_all(&d);
 }

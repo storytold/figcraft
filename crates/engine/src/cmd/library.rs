@@ -13,7 +13,7 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 use super::CommandSpec;
 use crate::library::{
     Pending, Selection, absolute_path, accept_pending, asset_id, asset_root, default_selection, find_link, import, import_styles, import_variables,
-    is_remote_variable, page_uses, pending, prune, publish, publishable, published_collections, published_variables,
+    is_remote_variable, page_uses, pending, prune, publish, publishable, published_collections, published_variables, requires,
 };
 use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.updates",
             "Library updates",
-            "{page? (true: only the assets layers of the current page use)}  → the components, styles, variable collections and variables with a newer published version, each with the `asset` id library.acceptUpdates takes, its `version` here and the library's `newVersion`, and variables new to a library collection this file extends (listed without an `id`: no copy yet)",
+            "{page? (true: only the assets layers of the current page use)}  → the components, styles, variable collections and variables with a newer published version, each with the `asset` id library.acceptUpdates takes, its `version` here and the library's `newVersion`, and variables new to a library collection this file extends (listed without an `id`: no copy yet; `requires` lists the new variables one reads, which come in with it)",
             false,
             updates
         ),
@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.acceptUpdates",
             "Accept library updates",
-            "{ids? [library ids; all when omitted], assets? [updated assets by the `asset` library.updates gives each; only these are pulled in, and the rest, those they use included, stay as they are and stay offered; new variables an accepted new variable reads come along and are counted]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
+            "{ids? [library ids; all when omitted], assets? [updated assets by the `asset` library.updates gives each; only these are pulled in, and the rest, those they use included, stay as they are and stay offered; a new variable is refused unless the new variables it reads (its `requires`) are named too]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
             true,
             accept
         ),
@@ -876,7 +876,8 @@ fn updates(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        let mut p = pending(s.doc()?, &lib);
+        let all = pending(s.doc()?, &lib);
+        let mut p = all.clone();
         if let Some(used) = &used {
             p.retain(|id| used.contains(id));
         }
@@ -899,6 +900,11 @@ fn updates(s: &mut Session, p: &Value) -> Result<Value> {
             .components
             .iter()
             .map(|r| json!({"id": r.root, "key": r.key, "asset": r.root.0.to_string(), "name": name(r), "version": r.version, "newVersion": m.component(r.key).map(|a| a.version)}));
+        let mut variables = rows(&p.variables, &|k| m.variable(k).map(|x| (x.name.clone(), x.version)));
+        // New variables it reads come in with a new variable: acceptUpdates takes them together.
+        for (row, r) in variables.iter_mut().zip(&p.variables) {
+            row["requires"] = json!(requires(&lib, &all, r));
+        }
         out.push(json!({
             "id": l.id,
             "name": m.name,
@@ -906,7 +912,7 @@ fn updates(s: &mut Session, p: &Value) -> Result<Value> {
             "components": components.collect::<Vec<_>>(),
             "styles": rows(&p.styles, &|k| m.style(k).map(|x| (x.name.clone(), x.version))),
             "collections": rows(&p.collections, &|k| m.collection(k).map(|x| (x.name.clone(), x.version))),
-            "variables": rows(&p.variables, &|k| m.variable(k).map(|x| (x.name.clone(), x.version))),
+            "variables": variables,
         }));
     }
     Ok(json!({"count": count, "libraries": out, "errors": errors}))
@@ -959,9 +965,18 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut p = pending(s.doc()?, &lib);
         if let Some(a) = &assets {
+            let all = p.clone();
             p.retain(|id| a.contains(id));
             if p.is_empty() {
                 continue;
+            }
+            // A new variable brings the new variables it reads: they are named with it, or nothing is accepted.
+            for r in &p.variables {
+                let missing: Vec<String> = requires(&lib, &all, r).into_iter().filter(|x| !a.contains(x)).collect();
+                if !missing.is_empty() {
+                    let msg = format!("asset `{}` reads new variables that come in with it: name them too ({})", asset_id(r), missing.join(", "));
+                    return Err(bad(cmd, msg));
+                }
             }
         }
         todo.push((lib, p));

@@ -103,6 +103,70 @@ fn a_style_update_shows_the_property_that_changed() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A gradient whose second stop changed and a column grid whose alignment changed: each shows
+/// the changed value here beside the library's.
+#[test]
+fn gradient_and_grid_alignment_updates_show_their_values() {
+    let (d, path) = library_path("gradient-grid");
+    let mut lib = Session::new();
+    let gradient = |end: &str| {
+        json!([{"type": "gradient", "kind": "linear", "from": [0, 0.5], "to": [1, 0.5], "width": [0, 0],
+            "stops": [{"position": 0, "color": "#ff0000"}, {"position": 1, "color": end}]}])
+    };
+    ex(&mut lib, "style.create", json!({"type": "paint", "name": "Sunset", "value": gradient("#0000ff")}));
+    let grid = |align: &str| json!([{"kind": "columns", "count": 4, "size": 60, "gutter": 20, "align": align}]);
+    ex(&mut lib, "style.create", json!({"type": "grid", "name": "Columns", "value": grid("stretch")}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].clone();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let f = ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200}))["id"].clone();
+    ex(&mut s, "select.set", json!({"ids": [f]}));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Sunset"}));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Columns"}));
+    ex(&mut lib, "style.update", json!({"style": "Sunset", "value": gradient("#00ff00")}));
+    ex(&mut lib, "style.update", json!({"style": "Columns", "value": grid("center")}));
+    republish(&mut lib);
+
+    let mut u = review(s);
+    let s = shapes(&mut u);
+    assert!(
+        has_text(&s, "Gradient: FF0000 0%, 0000FF 100%") && has_text(&s, "Gradient: FF0000 0%, 00FF00 100%"),
+        "the stops, here and in the library"
+    );
+    assert!(has_text(&s, "Columns · Alignment") && has_text(&s, "Stretch") && has_text(&s, "Center"), "the alignment, here and in the library");
+    assert!(!has_text(&s, "Columns · Gutter"), "what didn't change isn't listed");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A new variable that reads another new one says on its row that it brings it.
+#[test]
+fn a_new_alias_row_names_the_new_variable_it_brings() {
+    let (d, path) = library_path("requires");
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "size", "type": "number", "value": 1}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].clone();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    ex(&mut s, "library.extendCollection", json!({"library": lid, "collection": "Theme", "name": "Mine"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "gap", "type": "number", "value": 8}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "pad", "type": "number", "value": 0}));
+    ex(&mut lib, "variable.set", json!({"variable": "pad", "value": {"alias": "gap"}}));
+    republish(&mut lib);
+
+    let mut u = review(s);
+    let s = shapes(&mut u);
+    assert!(has_text(&s, "pad") && has_text(&s, "Also accepts"), "the alias's row says it brings another");
+    assert_eq!(texts_of(&s, "gap"), 2, "the variable it brings, as its own row and on the alias's");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn texts_of(shapes: &[Shape], s: &str) -> usize {
+    crate::live_tests::texts(shapes).iter().filter(|(t, _, _)| t == s).count()
+}
+
 /// A long list of component updates renders thumbnails only for the rows near the view, as the
 /// asset tiles do, so the cache stays bounded however many updates there are.
 #[test]

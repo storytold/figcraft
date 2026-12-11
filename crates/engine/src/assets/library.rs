@@ -990,7 +990,8 @@ pub fn import_variables<'a>(
     let colls: BTreeSet<&CollectionId> = collections.iter().chain(vars.iter().filter_map(|v| src.get_by_id(v)).map(|v| &v.collection)).collect();
     let mut out = VariableMap::default();
     // Refreshed collections (local id) with the modes their new version no longer has.
-    let mut dropped: Vec<(CollectionId, Vec<String>)> = Vec::new();
+    // And the mode that was their default.
+    let mut dropped: Vec<(CollectionId, Vec<String>, Option<String>)> = Vec::new();
     // Collections first: the variables name theirs.
     for key in colls {
         let Some(c) = src.collections.iter().find(|c| c.id == *key) else { continue };
@@ -1004,7 +1005,7 @@ pub fn import_variables<'a>(
                     && let Some(slot) = doc.variables.collections.iter_mut().find(|x| x.id == r.local)
                 {
                     let gone = slot.modes.iter().filter(|m| !c.modes.iter().any(|x| x.id == m.id)).map(|m| m.id.clone()).collect();
-                    dropped.push((r.local.clone(), gone));
+                    dropped.push((r.local.clone(), gone, slot.default_mode().cloned()));
                     *slot = Collection { id: r.local.clone(), extends: None, ..c.clone() };
                     set_record(&mut doc.libraries_mut().collections, ImportedRecord { version, ..r.clone() });
                 }
@@ -1070,9 +1071,18 @@ pub fn import_variables<'a>(
     }
     // A mode the publisher deleted goes as `variable.removeMode` takes one away: from the copies
     // kept at their version too (their other values stay), and layers on it go back to the default.
-    for (cid, gone) in dropped.into_iter().filter(|(_, g)| !g.is_empty()) {
+    // A kept copy left with no value at all (every mode it had was replaced) keeps the value it
+    // showed, in the collection's new default mode.
+    for (cid, gone, was_default) in dropped.into_iter().filter(|(_, g, _)| !g.is_empty()) {
+        let default = doc.variables.collection_by_id(&cid).and_then(|c| c.default_mode().cloned());
         for v in doc.variables.variables.iter_mut().filter(|v| v.collection == cid) {
+            let shown = was_default.as_ref().and_then(|m| v.values.get(m)).or_else(|| v.values.values().next()).cloned();
             v.values.retain(|m, _| !gone.contains(m));
+            if v.values.is_empty()
+                && let (Some(val), Some(mode)) = (shown, default.clone())
+            {
+                v.values.insert(mode, val);
+            }
         }
         let users: Vec<NodeId> = doc.nodes().filter(|n| n.var_modes.get(&cid).is_some_and(|m| gone.contains(m))).map(|n| n.id).collect();
         for id in users {
@@ -1238,6 +1248,7 @@ pub fn import<'a>(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], u
     // instances of them are rebuilt from those copies (with the publisher's own overrides), the
     // copies it uses first.
     if write.len() < units.len() {
+        let published: BTreeMap<NodeId, NodeId> = map.iter().map(|(theirs, here)| (*here, *theirs)).collect();
         for root in dependencies_first(src, &roots_written).into_iter().filter_map(|u| map.get(&u).copied()) {
             let held: Vec<NodeId> = doc
                 .subtree(root)
@@ -1245,11 +1256,39 @@ pub fn import<'a>(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], u
                 .filter(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. })) && !inside_instance(doc, *i))
                 .collect();
             for i in held {
+                kept_main_size(doc, src, i, published.get(&i).copied());
                 crate::components::sync_instance(doc, i);
             }
         }
     }
     Ok(map)
+}
+
+/// Instance `inst` (copied from `src`'s `theirs`) is about to be rebuilt from a main kept at an
+/// older version: on an axis where it had its library main's size, it takes the kept main's, so a
+/// size the publisher gave only the main isn't kept as the instance's own. A size the publisher
+/// gave the instance itself stays.
+fn kept_main_size(doc: &mut Document, src: &Document, inst: NodeId, theirs: Option<NodeId>) {
+    let main_of = |d: &Document, id: NodeId| match d.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => d.node(*component).map(|m| (m.width, m.height)),
+        _ => None,
+    };
+    let Some(t) = theirs.and_then(|t| src.node(t)) else { return };
+    let (Some(published), Some(kept)) = (main_of(src, t.id), main_of(doc, inst)) else { return };
+    let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let (w, h) = (same(t.width, published.0), same(t.height, published.1));
+    if let Some(n) = doc.node_mut(inst) {
+        if w {
+            n.width = kept.0;
+        }
+        if h {
+            n.height = kept.1;
+        }
+        // At its main's size on both axes it has no size of its own: it follows its main's.
+        if w && h {
+            n.overrides.remove("size");
+        }
+    }
 }
 
 /// `units` (asset roots of `src`), each after the ones of `units` it uses.
@@ -1312,6 +1351,16 @@ impl Pending {
 /// libraries' own ids can be alike). A component is named by its copy's root layer id.
 pub fn asset_id(r: &ImportedRecord) -> String {
     if r.local.is_empty() { format!("{}:{}", r.library, r.key) } else { r.local.clone() }
+}
+
+/// The asset ids of the other variables new to an extended collection (in `p`, `lib`'s pending
+/// updates) that new variable `r` reads: they come in with it, so they are accepted together.
+pub fn requires(lib: &PublishedLibrary, p: &Pending, r: &ImportedRecord) -> Vec<String> {
+    if !r.local.is_empty() {
+        return Vec::new();
+    }
+    let reads = alias_closure(&lib.doc.variables, [r.key.clone()]);
+    p.variables.iter().filter(|x| x.local.is_empty() && x.library == r.library && x.key != r.key && reads.contains(&x.key)).map(asset_id).collect()
 }
 
 /// The asset ids (as [`Pending::ids`]) of the library copies layers of `page` use: the components
