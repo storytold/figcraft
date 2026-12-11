@@ -81,21 +81,37 @@ fn width_profile_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], profile: Opt
     });
 }
 
+/// Brush previews kept between frames, newest last: (brush and size, outlines at screen resolution).
+type BrushArtCache = Vec<(Id, std::sync::Arc<Vec<Vec<egui::Vec2>>>)>;
+/// The most brush previews kept; the least recently drawn goes first.
+const BRUSH_ART_CACHED: usize = 64;
+
 /// A brush drawn along a short line across `rect`, as outlines (egui fills only convex shapes).
-/// Its outlines are kept between frames, by brush and size: a detailed saved brush is outlined
-/// once, not every frame its menu is open.
+/// The outlines are thinned to the screen's resolution and kept for the last few previews drawn,
+/// by brush and size: a detailed saved brush is outlined once, not every frame its menu is open.
+/// A preview scrolled out of view isn't outlined or drawn.
 pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col: Color32) {
     use figcraft_geom::kurbo::{self, PathEl};
+    if !painter.clip_rect().intersects(rect) {
+        return;
+    }
     let b = brush;
-    let key = egui::Id::unique((
-        "brush_art",
+    let key = Id::unique((
         &b.preset,
         b.custom.as_ref().map(|c| (&c.path, c.scatter)),
         (b.spacing.to_bits(), b.size_jitter.to_bits(), b.rotation_jitter.to_bits(), b.scatter.to_bits(), b.seed, b.reversed),
         (rect.width().to_bits(), rect.height().to_bits()),
     ));
-    let outlines = painter.ctx().memory_mut(|m| m.data.get_temp::<std::sync::Arc<Vec<Vec<egui::Vec2>>>>(key));
-    let outlines = outlines.unwrap_or_else(|| {
+    let cache = Id::unique("brush_art");
+    let hit = painter.ctx().memory_mut(|m| {
+        let kept = m.data.get_temp_mut_or_default::<BrushArtCache>(cache);
+        let at = kept.iter().position(|(k, _)| *k == key)?;
+        let entry = kept.remove(at);
+        let outlines = entry.1.clone();
+        kept.push(entry);
+        Some(outlines)
+    });
+    let outlines = hit.unwrap_or_else(|| {
         let mut line = figcraft_geom::BezPath::new();
         line.move_to((0.0, 0.0));
         line.line_to((f64::from(rect.width()), 0.0));
@@ -103,18 +119,27 @@ pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col:
         let out = figcraft_pathops::brush::outline(&line, props.weight, &props, brush).unwrap_or_default();
         let subs: Vec<Vec<egui::Vec2>> = figcraft_geom::split_subpaths(&out)
             .iter()
-            .map(|sub| {
-                let mut pts = Vec::new();
+            .filter_map(|sub| {
+                // Points closer than half a point to the last kept one don't show.
+                let mut pts: Vec<egui::Vec2> = Vec::new();
                 kurbo::flatten(sub.iter(), 0.25, |el| {
                     if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
-                        pts.push(egui::vec2(p.x as f32, p.y as f32));
+                        let v = egui::vec2(p.x as f32, p.y as f32);
+                        if pts.last().is_none_or(|l| (*l - v).length_sq() >= 0.25) {
+                            pts.push(v);
+                        }
                     }
                 });
-                pts
+                (pts.len() >= 3).then_some(pts)
             })
             .collect();
         let subs = std::sync::Arc::new(subs);
-        painter.ctx().memory_mut(|m| m.data.insert_temp(key, subs.clone()));
+        painter.ctx().memory_mut(|m| {
+            let kept = m.data.get_temp_mut_or_default::<BrushArtCache>(cache);
+            kept.push((key, subs.clone()));
+            let over = kept.len().saturating_sub(BRUSH_ART_CACHED);
+            kept.drain(..over);
+        });
         subs
     });
     let origin = pos2(rect.min.x, rect.center().y);
@@ -732,6 +757,25 @@ mod tests {
             assert_eq!(parse_dashes(" ; ", code), None);
             assert_eq!(parse_dashes("", code), None);
         }
+    }
+
+    /// Previews of more brushes than are kept keep only the latest; one out of view isn't outlined.
+    #[test]
+    fn brush_previews_keep_a_bounded_cache() {
+        use super::{BRUSH_ART_CACHED, Brush, BrushArtCache, Color32, Id, brush_art, pos2};
+        let ctx = egui::Context::default();
+        let kept = || ctx.memory_mut(|m| m.data.get_temp_mut_or_default::<BrushArtCache>(Id::unique("brush_art")).len());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().with_clip_rect(egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(100.0, 100.0)));
+            let rect = |y: f32| egui::Rect::from_min_size(pos2(10.0, y), egui::vec2(64.0, 10.0));
+            brush_art(&painter, rect(500.0), &Brush::new("dots"), Color32::WHITE);
+            assert_eq!(kept(), 0, "out of view: not outlined");
+            for seed in 0..(BRUSH_ART_CACHED as u32 + 10) {
+                brush_art(&painter, rect(10.0), &Brush { seed, ..Brush::new("dots") }, Color32::WHITE);
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(kept(), BRUSH_ART_CACHED);
     }
 
     #[test]

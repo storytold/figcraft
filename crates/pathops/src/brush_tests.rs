@@ -309,7 +309,7 @@ fn a_segment_with_no_length_before_a_bend_keeps_its_join() {
 /// stretch budget over one subpath and over many.
 #[test]
 fn a_detailed_stretch_brush_stays_within_its_budget() {
-    use crate::brush::MAX_STRETCH_POINTS;
+    use crate::brush::{MAX_STRETCH_POINTS, MIN_STRETCH_SHARE};
     use figcraft_doc::BrushShape;
     let mut saw = String::from("M0 0");
     for i in 0..500 {
@@ -317,16 +317,34 @@ fn a_detailed_stretch_brush_stays_within_its_budget() {
     }
     saw.push_str(" L-10 500 Z");
     let b = Brush { custom: Some(Box::new(BrushShape { name: "Saw".into(), scatter: false, path: saw })), ..brush("Saw") };
-    let mut many = BezPath::new();
-    for k in 0..300 {
-        many.move_to((0.0, f64::from(k) * 20.0));
-        many.line_to((200.0, f64::from(k) * 20.0));
+    // Every line is drawn, whatever its share: each has some of the stroke over its middle.
+    let drawn = |out: &BezPath, rows: usize| {
+        assert!(out.elements().len() <= MAX_STRETCH_POINTS.max(rows * MIN_STRETCH_SHARE), "{rows} lines: {} elements", out.elements().len());
+        let mut hit = vec![false; rows];
+        for p in out.elements().iter().filter_map(|e| e.end_point()) {
+            let k = (p.y / 20.0).round();
+            if (p.y - k * 20.0).abs() < 8.0 && k >= 0.0 && (k as usize) < rows {
+                hit[k as usize] = true;
+            }
+        }
+        assert!(hit.iter().all(|h| *h), "{rows} lines: line {:?} is not drawn", hit.iter().position(|h| !h));
+    };
+    for rows in [1, 300, 20_000] {
+        let mut many = BezPath::new();
+        for k in 0..rows {
+            many.move_to((0.0, k as f64 * 20.0));
+            many.line_to((200.0, k as f64 * 20.0));
+        }
+        drawn(&outline(&many, 10.0, &props(10.0, &b), &b).unwrap(), rows);
     }
-    for path in [line(200.0), many] {
-        let out = outline(&path, 10.0, &props(10.0, &b), &b).unwrap();
-        assert!(!out.elements().is_empty());
-        assert!(out.elements().len() <= 2 * MAX_STRETCH_POINTS, "{} elements", out.elements().len());
+    // Round caps and a round join at every bend of a long zigzag: they come out of the same budget.
+    let zigzag: Vec<Point> = (0..400).map(|i| Point::new(f64::from(i) * 4.0, f64::from(i % 2) * 4.0)).collect();
+    let mut net = VectorNetwork::from_points(&zigzag, false);
+    for v in &mut net.vertices {
+        (v.cap, v.join) = (Some(StrokeCap::Round), Some(StrokeJoin::Round));
     }
+    let out = crate::stroke_outline_of(&net.stroke_path(), &props(10.0, &b), false, Some(&net));
+    assert!(!out.elements().is_empty() && out.elements().len() <= MAX_STRETCH_POINTS, "{} elements", out.elements().len());
 }
 
 /// A closed outline becomes a brush shape fitted to brush units; an open, flat or overly detailed

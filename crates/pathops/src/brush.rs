@@ -40,9 +40,14 @@ pub const PRESETS: &[Preset] = &[
 pub const MAX_COPIES: usize = 5_000;
 /// Along-path steps of a stretched shape, per subpath.
 const STRETCH_STEPS: usize = 512;
-/// Points a stretched shape adds over the whole path: a detailed shape or many subpaths get
-/// fewer steps along it each.
+/// Path elements a stretch brush draws over the whole path, caps and joins included: each subpath
+/// gets an even share, so a detailed shape or many subpaths get fewer steps along it each (and a
+/// coarser outline when even one step is too many).
 pub const MAX_STRETCH_POINTS: usize = 131_072;
+/// The smallest share of [`MAX_STRETCH_POINTS`] a subpath gets: enough for a plain band, so paths
+/// with more subpaths than the budget has shares for still draw every one (and stay within this
+/// many elements per subpath).
+pub const MIN_STRETCH_SHARE: usize = 16;
 
 /// The most path elements a brush made from a vector layer may have (more draw as no brush).
 pub const MAX_CUSTOM_ELEMENTS: usize = 1_024;
@@ -216,25 +221,28 @@ pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, br
     let mut out = BezPath::new();
     match kind {
         BrushKind::Stretch => {
-            // A line takes a point per outline edge plus `steps` per unit the outline travels
-            // along x: sized so the whole path stays within the budget.
-            let flat = flattened(&unit);
+            // Each line gets an even share of the budget: half for the bent outline (an element
+            // per outline point and subpath, plus `steps` per unit the outline travels along x),
+            // the rest for its caps and joins.
+            let share = (MAX_STRETCH_POINTS / lines.len().max(1)).max(MIN_STRETCH_SHARE);
+            let room = share / 2;
+            let flat = coarse(&flattened(&unit), room);
+            let used = flat.len() + flat.iter().filter(|f| f.0).count();
             let travel: f64 = flat.windows(2).map(|w| (w[1].1.x - w[0].1.x).abs()).sum();
-            let per_line = MAX_STRETCH_POINTS / lines.len().max(1);
-            let steps = (per_line.saturating_sub(flat.len()) as f64 / travel.max(1e-9)).floor().clamp(1.0, STRETCH_STEPS as f64) as usize;
+            let steps = (room.saturating_sub(used) as f64 / travel.max(1e-9)).floor().clamp(1.0, STRETCH_STEPS as f64) as usize;
             for (k, line) in lines.iter().enumerate() {
-                // shortcut: subpaths past the budget (more than it has points for the outline
-                // itself) are left undrawn; spread it over them if such paths turn up.
-                if out.elements().len() >= MAX_STRETCH_POINTS {
-                    break;
-                }
+                let limit = out.elements().len() + share;
                 stretch(&mut out, &flat, line, steps, &scale);
                 if let Some(lm) = marked.get(k) {
-                    stretch_joins(&mut out, &unit, line, lm, props.miter_limit.clamp(1.0, 100.0), &scale);
+                    // Caps first: where the share runs out, the last joins are the ones left out.
+                    let mut extra = BezPath::new();
                     for (at_end, cap) in [(false, lm.caps[0]), (true, lm.caps[1])] {
                         let x = if at_end { 1.0 - EDGE } else { EDGE };
-                        end_cap(&mut out, line, cap, at_end, &section(&unit, x), false, &scale);
+                        end_cap(&mut extra, line, cap, at_end, &section(&unit, x), false, &scale);
                     }
+                    let left = limit.saturating_sub(out.elements().len());
+                    stretch_joins(&mut extra, &unit, line, lm, props.miter_limit.clamp(1.0, 100.0), &scale, left);
+                    append_within(&mut out, &extra, limit);
                 }
             }
         }
@@ -425,12 +433,16 @@ fn push_wound(out: &mut BezPath, mut pts: Vec<Point>, inside: Point, winding: i3
 /// The joins of the points where the stretched brush along `line` bends (`lm`), each drawn by
 /// [`corner`] on the brush's cross-section there. Where a closed line comes back to its start the
 /// brush ends and starts again: that corner joins both its end's and its start's cross-sections.
-fn stretch_joins(out: &mut BezPath, unit: &BezPath, line: &Polyline, lm: &LineMarks, miter_limit: f64, scale: &dyn Fn(f64) -> f64) {
+/// Joins stop once `out` holds `limit` elements.
+fn stretch_joins(out: &mut BezPath, unit: &BezPath, line: &Polyline, lm: &LineMarks, miter_limit: f64, scale: &dyn Fn(f64) -> f64, limit: usize) {
     let len = line.length();
     if len <= 1e-9 {
         return;
     }
     for &(i, join) in &lm.joins {
+        if out.elements().len() >= limit {
+            return;
+        }
         let (Some(&a), Some(&p), Some(&b), Some(&at)) =
             (i.checked_sub(1).and_then(|j| line.points.get(j)), line.points.get(i), line.points.get(i + 1), line.lengths.get(i))
         else {
@@ -440,7 +452,7 @@ fn stretch_joins(out: &mut BezPath, unit: &BezPath, line: &Polyline, lm: &LineMa
         corner(out, [a, p, b], join, miter_limit, &section(unit, t), scale(t));
     }
     let n = line.points.len();
-    if let Some(join) = lm.seam.filter(|_| line.closed)
+    if let Some(join) = lm.seam.filter(|_| line.closed && out.elements().len() < limit)
         && let (Some(&a), Some(&p), Some(&b)) = (n.checked_sub(2).and_then(|j| line.points.get(j)), line.points.first(), line.points.get(1))
     {
         // Both ends' pieces, wound alike: they overlap each other, and only touch the brush.
@@ -583,6 +595,39 @@ fn flattened(unit: &BezPath) -> Vec<(bool, Point)> {
         _ => {}
     });
     out
+}
+
+/// `flat` ([`flattened`]) within `room` elements once stretched a single step along x (a point
+/// each and a close per subpath): as it is when it fits, else every few points of each subpath
+/// (subpaths that no longer fit, or would have no area, left out), else a plain band.
+fn coarse(flat: &[(bool, Point)], room: usize) -> Vec<(bool, Point)> {
+    let cost = |f: &[(bool, Point)]| f.len() + f.iter().filter(|p| p.0).count();
+    if cost(flat) <= room {
+        return flat.to_vec();
+    }
+    let stride = cost(flat).div_ceil(room.max(1)) + 1;
+    let mut out = Vec::new();
+    for sub in flat.chunk_by(|_, b| !b.0) {
+        // Its start, every `stride`-th point, and its last (back at the start).
+        let kept: Vec<_> = sub.iter().enumerate().filter(|(i, _)| i % stride == 0 || *i + 1 == sub.len()).map(|(_, p)| *p).collect();
+        if kept.len() >= 4 && cost(&out) + kept.len() < room {
+            out.extend(kept);
+        }
+    }
+    if out.is_empty() {
+        out = [(0.0, -0.5), (1.0, -0.5), (1.0, 0.5), (0.0, 0.5), (0.0, -0.5)].iter().enumerate().map(|(i, &p)| (i == 0, p.into())).collect();
+    }
+    out
+}
+
+/// Appends whole subpaths of `extra` to `out`, in order, while `out` stays within `limit` elements.
+fn append_within(out: &mut BezPath, extra: &BezPath, limit: usize) {
+    for sub in extra.elements().chunk_by(|_, b| !matches!(b, PathEl::MoveTo(_))) {
+        if out.elements().len() + sub.len() > limit {
+            break;
+        }
+        out.extend(sub.iter().copied());
+    }
 }
 
 /// The outline `flat` ([`flattened`]) bent along `line` in at most `steps` steps along it per unit
