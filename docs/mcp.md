@@ -3147,15 +3147,17 @@ through the outlines of its layers.
 
 ### Brushes and pen pressure
 
-- `stroke.brush {ids?, preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}` draws a
+- `stroke.brush {ids?, preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?, reversed?}` draws a
   layer's stroke with a brush (`preset: null` back to a plain stroke; a layer without a stroke gets
   a black one); `node.set {brush}` takes the same (a preset id, an object or `null`) and `get_node`
   shows `brush`. Stretch brushes bend one shape along each subpath: `taper`, `ink`, `ribbon`,
   `bristle`. Scatter brushes drop copies along it every `spacing` stroke weights (default 1.5; at
   most 5,000 copies a path): `dots`, `stars`, `confetti`, `leaves`, varied by `sizeJitter` (0–1),
   `rotationJitter` (0–1, up to half a turn) and `scatter` (0–4 weights off the path), repeatably
-  from `seed`. The stroke weight sets the brush's size and a width profile scales it along the
-  path. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
+  from `seed`. `reversed: true` draws the brush from the path's end to its start: a stretch shape
+  turned end for end, scatter copies laid from the end and pointing back (the stroke panel's
+  direction button next to the brush). The stroke weight sets the brush's size and a width profile
+  scales it along the path, staying with the path when the brush is reversed. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
   flattens them; dashes don't apply to brushes. The layer's caps and joins don't change a brush,
   but a point's own (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) do: a stretch brush draws a
   point's join on the outside of a bend there, on each strand of the brush and as far out as the

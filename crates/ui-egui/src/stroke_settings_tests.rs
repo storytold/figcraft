@@ -343,6 +343,39 @@ fn the_width_profile_shows_on_both_tabs() {
 }
 
 #[test]
+fn the_brush_rows_direction_button_reverses_the_brush() {
+    let (mut h, _) = Harness::new();
+    let a = id(h.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap());
+    h.app.session.execute("stroke.add", &json!({"ids": [a]})).unwrap();
+    h.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    h.frames(3);
+    let btn = h.app.ui.stroke_settings_button.expect("the stroke row shows its advanced settings button");
+    h.click(btn.center());
+    h.frames(2);
+    let (_, tab) = texts(&h.frames(1)).into_iter().find(|(t, _)| t == "Brush").expect("the Brush tab");
+    h.click(tab.center());
+    h.frames(2);
+    // Without a brush the dropdown reads "None"; the direction button ends the row's control.
+    let shown = texts(&h.frames(1));
+    let (_, row) = shown.iter().filter(|(t, _)| t == "Brush").nth(1).cloned().expect("the brush row");
+    let (_, none) = shown.iter().find(|(t, r)| t == "None" && (r.center().y - row.center().y).abs() < 6.0).cloned().expect("the brush dropdown");
+    let flip = egui::pos2(none.min.x - 8.0 + crate::widgets::SETTING_CONTROL - 12.0, none.center().y);
+    let reversed = |h: &Harness| h.app.session.doc().unwrap().node(a).and_then(|n| n.stroke.brush.as_ref()).map(|b| b.reversed);
+    h.click(flip);
+    h.frames(2);
+    assert_eq!(reversed(&h), None, "without a brush there is nothing to reverse");
+    h.app.session.execute("stroke.brush", &json!({"ids": [a], "preset": "ink"})).unwrap();
+    h.frames(2);
+    h.click(flip);
+    h.frames(2);
+    assert_eq!(reversed(&h), Some(true), "the button reverses the brush");
+    assert_eq!(h.app.session.doc().unwrap().node(a).and_then(|n| n.stroke.brush.as_ref()).map(|b| &*b.preset), Some("ink"), "and keeps it");
+    h.click(flip);
+    h.frames(2);
+    assert_eq!(reversed(&h), Some(false), "a second press runs it forward again");
+}
+
+#[test]
 fn a_press_on_the_popovers_labels_reaches_nothing_under_it() {
     let (mut h, _) = Harness::new();
     let a = id(h.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap());
