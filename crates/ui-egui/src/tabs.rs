@@ -20,29 +20,58 @@ pub const HEIGHT: f32 = 40.0;
 pub struct Fit {
     pub height: f32,
     pub inset: f32,
+    /// The lights, and so the inset, are at the window's right end (a right-to-left system language).
+    pub lights_right: bool,
+}
+
+impl Fit {
+    /// The inset at the strip's start edge: the left one, or the right one in a mirrored window.
+    pub fn start_inset(&self, mirrored: bool) -> f32 {
+        if self.lights_right == mirrored { self.inset } else { 0.0 }
+    }
 }
 
 impl Default for Fit {
     fn default() -> Self {
-        Self { height: HEIGHT, inset: 0.0 }
+        Self { height: HEIGHT, inset: 0.0, lights_right: false }
     }
 }
 
 /// The bar for the traffic lights AppKit drew (macOS inset windows): as tall as the band the lights
 /// are centred in and starting where they end, the Craft apps' convention. Without lights (full
-/// screen, other systems) the usual height and no inset.
-pub fn fit(lights: Option<craft_window::policy::MacInset>) -> Fit {
-    lights.map_or_else(Fit::default, |l| Fit { height: 2.0 * l.centre_from_top, inset: l.leading })
+/// screen, other systems) the usual height and no inset. The lights are measured in the screen's
+/// points and the bar is laid out in egui's, which the interface size `zoom` scales.
+pub fn fit(lights: Option<craft_window::policy::MacInset>, zoom: f32) -> Fit {
+    lights.map_or_else(Fit::default, |l| Fit { height: 2.0 * l.centre_from_top / zoom, inset: l.leading / zoom, lights_right: l.lights_right })
+}
+
+/// Whether this window's bar sits beside macOS's own traffic lights.
+fn beside_lights(app: &FigApp) -> bool {
+    cfg!(target_os = "macos") && app.ui.title_bar == TitleBar::Inset
+}
+
+fn fullscreen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
 }
 
 /// This window's [`Fit`]: measured on macOS in an inset window, [`Fit::default`] elsewhere.
 fn measure_fit(app: &mut FigApp, ctx: &egui::Context) -> Fit {
-    if !cfg!(target_os = "macos") || app.ui.title_bar != TitleBar::Inset {
+    if !beside_lights(app) {
         return Fit::default();
     }
-    let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
     use craft_window::mac;
-    fit(app.ui.mac_lights.inset(ctx.pixels_per_point(), fullscreen, mac::os_default, mac::measure))
+    fit(app.ui.mac_lights.inset(ctx.pixels_per_point(), fullscreen(ctx), mac::os_default, mac::measure), ctx.zoom_factor())
+}
+
+/// The bar a tab dragged off the strip gets in its new window, which never opens full screen: this
+/// window's own, or the lights' default one when this window is full screen and has none.
+fn detached_fit(app: &FigApp, ctx: &egui::Context) -> Fit {
+    if beside_lights(app) && fullscreen(ctx) {
+        let lights = craft_window::mac::os_default().with_lights_right(app.ui.mac_lights.lights_right());
+        fit(Some(lights), ctx.zoom_factor())
+    } else {
+        app.ui.tab_bar
+    }
 }
 const MIN_TAB_WIDTH: f32 = 96.0;
 const OVERFLOW_WIDTH: f32 = 32.0;
@@ -154,8 +183,10 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let rtl = app.ui.mirrored;
         let flip = |r: Rect| crate::widgets::flip_rect(rtl, rect, r);
         let fx = |x: f32| crate::widgets::flip_x(rtl, rect, x);
-        let inset = bar.inset;
-        let (start_w, end_w) = if rtl { (buttons_w, left_w + inset) } else { (left_w + inset, buttons_w) };
+        // macOS's lights are at the window's left, or its right in a right-to-left system language.
+        let (lights_left, lights_right) = if bar.lights_right { (0.0, bar.inset) } else { (bar.inset, 0.0) };
+        let (left, right) = (left_w + lights_left, buttons_w + lights_right);
+        let (start_w, end_w) = if rtl { (right, left) } else { (left, right) };
         let mut x = rect.min.x + start_w + 8.0;
         x += home_tab(app, ui, &t, x, rect);
         // How far the first file tab is from the strip's start edge: a tab dragged off the strip
@@ -631,7 +662,11 @@ fn detach_tab(app: &mut FigApp, ui: &Ui, i: usize, at: Option<egui::Pos2>, tabs_
         // The new window is placed by its outer corner: its title bar and borders, as this
         // window's, come before the inside that holds the tab.
         let frame = outer.map_or(Vec2::ZERO, |o| inner.min - o.min);
-        inner.min + p.to_vec2() - grab_offset(inner.width(), rtl, tabs_from_start, app.ui.tab_bar.height) - frame
+        // The tab sits where the new window's own bar puts it, which can differ from this one's.
+        let (here, there) = (app.ui.tab_bar, detached_fit(app, ui.ctx()));
+        inner.min + p.to_vec2()
+            - grab_offset(inner.width(), rtl, tabs_from_start - here.start_inset(rtl) + there.start_inset(rtl), there.height)
+            - frame
     });
     if let Err(e) = crate::windows::open(app, ui.ctx(), Some(i), None, at) {
         app.toast(e);
@@ -1118,12 +1153,25 @@ mod layout_tests {
         use craft_window::policy::MacInset;
         for centre in [14.0, 16.0] {
             let lights = MacInset { leading: 70.0 + centre, centre_from_top: centre, lights_right: false };
-            let fit = super::fit(Some(lights));
+            let fit = super::fit(Some(lights), 1.0);
             assert_eq!(fit.height / 2.0, centre, "the lights' centre is the bar's centre");
             assert!(fit.inset >= 70.0, "the content starts past the buttons");
+            // A larger or smaller interface size keeps the lights on the centre line on screen.
+            for zoom in [0.75, 1.25] {
+                let scaled = super::fit(Some(lights), zoom);
+                assert!((scaled.height * zoom / 2.0 - centre).abs() < 1e-3, "at {zoom}x the bar's centre on screen is the lights'");
+                assert!((scaled.inset * zoom - fit.inset).abs() < 1e-3, "at {zoom}x the content starts past the buttons on screen");
+            }
         }
-        let none = super::fit(None);
-        assert_eq!((none.height, none.inset), (super::HEIGHT, 0.0));
-        assert!(super::fit(Some(MacInset::default())).height < none.height, "the macOS bar is the shorter one");
+        // Lights at the right (a right-to-left system language) leave the start of an unmirrored
+        // strip free and push the start of a mirrored one.
+        let right = super::fit(Some(MacInset { leading: 86.0, centre_from_top: 16.0, lights_right: true }), 1.0);
+        let left = super::fit(Some(MacInset { leading: 86.0, centre_from_top: 16.0, lights_right: false }), 1.0);
+        assert!(right.start_inset(false) < left.start_inset(false));
+        assert!(right.start_inset(true) > left.start_inset(true));
+        for zoom in [0.75, 1.0, 1.25] {
+            let none = super::fit(None, zoom);
+            assert_eq!((none.height, none.inset), (super::HEIGHT, 0.0), "no lights: the usual bar at {zoom}x");
+        }
     }
 }
