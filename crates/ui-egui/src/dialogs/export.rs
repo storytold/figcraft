@@ -70,6 +70,8 @@ enum ExportChoice {
     Fig,
     /// A board as FigJam's `.jam` (experimental).
     Jam,
+    /// The page's Motion timeline as JSON (`motion.export {format: "json"}`).
+    Motion,
 }
 
 /// The app project layouts the Export dialog offers: `layout`, its row and the files it writes.
@@ -91,6 +93,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
     };
     let (doc, page) = (ds.doc.clone(), ds.page);
     let board = figcraft_engine::board::is_board(&doc);
+    let animated = !figcraft_doc::anim::motion::animated_nodes(&doc, page).is_empty();
     let ids = if sel.is_empty() { doc.node(page).map(|p| p.children.clone()).unwrap_or_default() } else { sel.clone() };
     // With nothing selected, every layer on the page that has export settings.
     let with_settings = if sel.is_empty() { exportable_layers(&doc, page) } else { sel };
@@ -171,6 +174,15 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
             }
         }
         divider(ui);
+        if animated {
+            caption(ui, tr("This page's animation"));
+            ui.add_space(4.0);
+            let tip = tr("Every animated layer's keyframes, easing and clips, for developers");
+            if row_tip(ui, tr("Motion timeline as JSON"), Some(tip)) {
+                choice = Some(ExportChoice::Motion);
+            }
+            divider(ui);
+        }
         caption(ui, tr("The whole file"));
         ui.add_space(4.0);
         if row(ui, tr(".fig (experimental)")) {
@@ -197,6 +209,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         Some(ExportChoice::Once(_) | ExportChoice::App(_)) => app.toast(tr("Nothing to export")),
         Some(ExportChoice::Fig) => save_fig(app, &doc.name, "fig"),
         Some(ExportChoice::Jam) => save_fig(app, &doc.name, "jam"),
+        Some(ExportChoice::Motion) => crate::menus::export_page_file(app, "motion.export", "json", json!({"format": "json"})),
         None => {}
     }
     if close {
