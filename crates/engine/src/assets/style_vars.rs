@@ -188,6 +188,8 @@ pub fn settle(doc: &mut Document) {
 /// A document just read from a file: styles with bindings hold their default-mode values and the
 /// layers using them show their own modes' (files give a styled layer the style's stored value).
 pub fn after_load(doc: &mut Document) {
+    // Importers link text layers, not their chars, and the chars are what follows a style.
+    doc.link_layer_text_styles();
     // Layers first, while the styles still hold the stored values their chars were written with.
     refresh(doc, None, None);
     settle(doc);

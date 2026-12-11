@@ -9,10 +9,11 @@ fn node_kind_stays_compact_with_shared_text_and_vector_payloads() {
     use std::mem::size_of;
     // Before wrapping TextData (352 B) and VectorNetwork (72 B) in Shared<T>, NodeKind was 352 B
     // and Node was 1608 B. Node then sat at 1400 B; keyframe animation added `motion` (two empty
-    // `Vec`s, 48 B, kept inline so a layer without animation allocates nothing). A document's
-    // Markdown source added one shared pointer (8 B).
+    // `Vec`s, 48 B, kept inline so a layer without animation allocates nothing). A page's audio
+    // tracks then added one pointer (8 B) to the page kind, the largest variant, and a document's
+    // Markdown source another shared pointer (8 B).
     assert!(size_of::<NodeKind>() <= 144, "NodeKind grew unexpectedly: {} bytes", size_of::<NodeKind>());
-    assert!(size_of::<Node>() <= 1456, "Node grew unexpectedly: {} bytes", size_of::<Node>());
+    assert!(size_of::<Node>() <= 1464, "Node grew unexpectedly: {} bytes", size_of::<Node>());
 }
 
 #[test]

@@ -1,4 +1,5 @@
-//! Animation commands: keyframes, clips, a layer's motion and its timeline settings.
+//! Animation commands: keyframes, clips, a layer's motion, and a page's timeline settings and
+//! audio tracks.
 //!
 //! The playback itself lives in `figcraft_doc::anim`; these commands are the one way the editor, the
 //! control channel and MCP change a document's animation, so an edit is an undo step, a read-only
@@ -69,6 +70,27 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             motion_timeline
         ),
         spec!(
+            "motion.audio",
+            "Add audio",
+            "{path | data, name?, page?, start?} (a sound file, by `path` or base64 `data` named by `name`, kept as it is and played by the page's timeline from `start` ms; WAV, AIFF, MP3, M4A, Ogg and Opus, up to the longest timeline; returns the track)",
+            true,
+            audio_add
+        ),
+        spec!(
+            "motion.audioUpdate",
+            "Edit audio track",
+            "{id, page?, start?, trimIn?, trimOut?, volume?} (moves the track to `start` ms on the timeline, plays the file from `trimIn` to `trimOut` ms, at `volume` 0–1; returns the track as kept)",
+            true,
+            audio_update
+        ),
+        spec!(
+            "motion.audioDelete",
+            "Delete audio track",
+            "{id, page?} (the file leaves the document with the last track that plays it)",
+            true,
+            audio_delete
+        ),
+        spec!(
             "motion.fromStates",
             "Keyframes from two states",
             "{from, to, time?, duration?, ease?} (two top-level frames: every layer of `from` whose name path matches a layer of `to`, as smart animate pairs them, gets keyframes on each property that differs, its own value at `time` (0) and its match's at `time + duration` (300 ms), the segment eased by `ease` (EaseOut); the page's timeline grows to fit; refused when such a track already has a key inside the span; returns the keys added, the layers keyed and the layers left without a match)",
@@ -83,6 +105,117 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             motion_export
         ),
     ]
+}
+
+/// The page a `motion.audio*` command names, or the current one; refused when it isn't a page.
+fn audio_page(cmd: &str, s: &Session, p: &Value) -> Result<figcraft_doc::NodeId> {
+    let page = match opt_id(cmd, p, "page")? {
+        Some(page) => page,
+        None => s.page()?,
+    };
+    if !s.doc()?.node(page).is_some_and(|n| n.is_page()) {
+        return Err(bad(cmd, format!("{} is not a page", page.0)));
+    }
+    Ok(page)
+}
+
+/// A track as a command returns it: every field, the volume too (a file leaves out a full one).
+fn track_json(track: &motion::AudioTrack) -> Value {
+    let mut out = json!(track);
+    out["volume"] = json!(track.volume);
+    out
+}
+
+/// A non-negative whole number of ms from `key`, when given.
+fn ms_param(p: &Value, key: &str) -> Option<u32> {
+    num(p, key).map(|v| v.clamp(0.0, f64::from(u32::MAX)) as u32)
+}
+
+fn audio_add(s: &mut Session, p: &Value) -> Result<Value> {
+    let page = audio_page("motion.audio", s, p)?;
+    let bytes = super::create::image_bytes("motion.audio", p)?;
+    let length = figcraft_format::audio::length_ms(&bytes).map_err(|e| bad("motion.audio", e))?;
+    let name = string(p, "name")
+        .or_else(|| string(p, "path").and_then(|path| std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned())))
+        .unwrap_or_else(|| "Audio".into());
+    let source = figcraft_format::image_hash(&bytes);
+    let doc = s.doc_mut()?;
+    doc.images.entry(source.clone()).or_insert_with(|| figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), 0, 0));
+    let tracks = audio_mut(doc, page)?;
+    let mut track = motion::AudioTrack::new(motion::next_audio_id(tracks), name, source, length);
+    track.start_ms = ms_param(p, "start").unwrap_or(0);
+    keep_within_longest_timeline(&mut track);
+    let (out, end) = (track_json(&track), track.end_ms());
+    tracks.push(track);
+    fit_timeline(doc, page, end);
+    doc.mark_dirty([page]);
+    Ok(out)
+}
+
+/// A track's `id`: a whole number a track can have (no casting -1 or 0.5 to 0, which is a track).
+fn track_id(cmd: &str, p: &Value) -> Result<u32> {
+    let id = req_num(cmd, p, "id")?;
+    // `req_num` reads `false` and `true` as 0 and 1.
+    if p["id"].is_boolean() || !(0.0..=f64::from(u32::MAX)).contains(&id) || id.fract() != 0.0 {
+        return Err(bad(cmd, "`id` must be a whole number from 0"));
+    }
+    Ok(id as u32)
+}
+
+/// Moves `track` back so it ends within the longest timeline a page can have.
+fn keep_within_longest_timeline(track: &mut motion::AudioTrack) {
+    track.start_ms = track.start_ms.min(motion::TimelineSettings::MAX_DURATION_MS.saturating_sub(track.played_ms()));
+}
+
+/// Lengthens the page's timeline to `end_ms` when shorter, so a whole track shows and plays.
+fn fit_timeline(doc: &mut figcraft_doc::Document, page: figcraft_doc::NodeId, end_ms: u32) {
+    let mut settings = doc.timelines.get(&page).copied().unwrap_or_default();
+    if end_ms > settings.duration_ms {
+        settings.duration_ms = end_ms;
+        doc.timelines.insert(page, settings.sanitized());
+    }
+}
+
+fn audio_update(s: &mut Session, p: &Value) -> Result<Value> {
+    let page = audio_page("motion.audioUpdate", s, p)?;
+    let id = track_id("motion.audioUpdate", p)?;
+    let doc = s.doc_mut()?;
+    let Some(track) = audio_mut(doc, page)?.iter_mut().find(|a| a.id == id) else {
+        return Err(bad("motion.audioUpdate", format!("page {} has no audio track {id}", page.0)));
+    };
+    if let Some(v) = ms_param(p, "start") {
+        track.start_ms = v;
+    }
+    if let Some(v) = ms_param(p, "trimIn") {
+        track.trim_in_ms = v;
+    }
+    if let Some(v) = ms_param(p, "trimOut") {
+        track.trim_out_ms = v;
+    }
+    if let Some(v) = num(p, "volume") {
+        track.volume = v as f32;
+    }
+    track.sanitize();
+    keep_within_longest_timeline(track);
+    let (out, end) = (track_json(track), track.end_ms());
+    fit_timeline(doc, page, end);
+    doc.mark_dirty([page]);
+    Ok(out)
+}
+
+fn audio_delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let page = audio_page("motion.audioDelete", s, p)?;
+    let id = track_id("motion.audioDelete", p)?;
+    let doc = s.doc_mut()?;
+    let tracks = audio_mut(doc, page)?;
+    let Some(i) = tracks.iter().position(|a| a.id == id) else { return Ok(json!({"removed": false})) };
+    let source = tracks.remove(i).source;
+    // The file stays while another track (or a fill) still uses it; undo brings both back.
+    if !figcraft_doc::used_images(doc).contains(&source) {
+        doc.images.remove(&source);
+    }
+    doc.mark_dirty([page]);
+    Ok(json!({"removed": true}))
 }
 
 mod json;
@@ -231,6 +364,11 @@ fn mode_of(name: &str) -> Option<ClipMode> {
         "custom" => Some(ClipMode::Custom),
         _ => None,
     }
+}
+
+/// The page's audio tracks, or an error naming the page that isn't there.
+fn audio_mut(doc: &mut figcraft_doc::Document, page: figcraft_doc::NodeId) -> Result<&mut Vec<motion::AudioTrack>> {
+    doc.node_mut(page).and_then(motion::audio_of_mut).ok_or(EngineError::NoNode(page))
 }
 
 /// The layer's motion, or an error naming the layer that isn't there.
@@ -878,6 +1016,122 @@ mod tests {
         assert!((px(layer0) - auto_px).abs() < 1e-9 && (px(run0) - 20.0).abs() < 1e-9, "{layer0:?} {run0:?}");
         let (layer1, run1) = at(1000.0);
         assert!((px(layer1) - (auto_px + 5.0)).abs() < 1e-9 && (px(run1) - 25.0).abs() < 1e-9, "{layer1:?} {run1:?}");
+    }
+
+    /// A sound file added to the page's timeline: kept as it is, moved, trimmed, saved and loaded,
+    /// and its file gone with its last track.
+    #[test]
+    fn an_audio_track_is_added_moved_trimmed_and_kept_with_the_file() {
+        use base64::Engine as _;
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let wav = figcraft_format::audio::test_wav(2000, 8000);
+        let data = base64::engine::general_purpose::STANDARD.encode(&wav);
+        let undo_depth = s.ds().expect("ds").history.undo.len();
+        let added = s.execute("motion.audio", &json!({"data": data, "name": "Tune.wav", "start": 250})).expect("add");
+        assert_eq!(s.ds().expect("ds").history.undo.len(), undo_depth + 1, "one undo step");
+        assert_eq!((added["name"].as_str(), added["start_ms"].as_u64(), added["length_ms"].as_u64()), (Some("Tune.wav"), Some(250), Some(2000)));
+        let id = added["id"].clone();
+        let source = added["source"].as_str().expect("source").to_string();
+        assert_eq!(s.doc().expect("doc").images.get(&source).and_then(|i| i.bytes()).as_deref(), Some(&wav), "the file kept as it is");
+
+        // Moved and trimmed; a trim past the file's end stops there.
+        let t = s.execute("motion.audioUpdate", &json!({"id": id, "start": 1000, "trimIn": 500, "trimOut": 99_999, "volume": 3})).expect("edit");
+        assert_eq!(
+            (t["start_ms"].as_u64(), t["trim_in_ms"].as_u64(), t["trim_out_ms"].as_u64(), t["volume"].as_f64()),
+            (Some(1000), Some(500), Some(2000), Some(1.0))
+        );
+        assert!(s.execute("motion.audioUpdate", &json!({"id": 7, "start": 0})).is_err(), "no such track");
+
+        // Saved and loaded: the track and its file come back.
+        let bytes = figcraft_format::save_bytes(s.doc().expect("doc"), None).expect("save");
+        let (back, _) = figcraft_format::load_bytes(&bytes).expect("load");
+        assert_eq!(
+            figcraft_doc::anim::motion::audio_of(back.node(page).expect("page")),
+            figcraft_doc::anim::motion::audio_of(s.doc().expect("doc").node(page).expect("page"))
+        );
+        assert_eq!(back.images.get(&source).and_then(|i| i.bytes()).as_deref(), Some(&wav));
+
+        assert_eq!(s.execute("motion.audioDelete", &json!({"id": id})).expect("delete")["removed"], true);
+        assert!(!s.doc().expect("doc").images.contains_key(&source), "the file went with its last track");
+        s.undo().expect("undo");
+        assert!(s.doc().expect("doc").images.contains_key(&source), "and comes back with it");
+    }
+
+    /// A duplicated page plays the same sound, from the same file, which stays while either page
+    /// still has a track on it.
+    #[test]
+    fn a_duplicated_page_keeps_its_audio_on_the_same_file() {
+        use base64::Engine as _;
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(500, 8000));
+        let added = s.execute("motion.audio", &json!({"data": data, "start": 100})).expect("add");
+        let source = added["source"].as_str().expect("source").to_string();
+        let copy = s.execute("page.duplicate", &json!({"id": page.0})).expect("duplicate")["id"].clone();
+        let copy = figcraft_doc::NodeId(copy.as_u64().expect("id"));
+        let doc = s.doc().expect("doc");
+        let audio = |p| figcraft_doc::anim::motion::audio_of(doc.node(p).expect("page")).to_vec();
+        assert_eq!(audio(copy), audio(page), "the copy has the same tracks");
+
+        s.execute("motion.audioDelete", &json!({"id": added["id"], "page": page.0})).expect("delete");
+        assert!(s.doc().expect("doc").images.contains_key(&source), "the copy still plays the file");
+        s.execute("motion.audioDelete", &json!({"id": added["id"], "page": copy.0})).expect("delete");
+        assert!(!s.doc().expect("doc").images.contains_key(&source), "gone with the last track on it");
+    }
+
+    #[test]
+    fn what_is_not_a_sound_file_is_refused_and_nothing_is_kept() {
+        let mut s = Session::new();
+        let err = s.execute("motion.audio", &json!({"data": "bm90IHNvdW5k", "name": "notes.txt"})).expect_err("refused");
+        assert!(err.to_string().contains("can't be read"), "{err}");
+        let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone();
+        assert!(s.execute("motion.audio", &json!({"page": rect, "data": "bm90IHNvdW5k"})).is_err(), "only a page takes audio");
+        assert!(s.doc().expect("doc").images.is_empty());
+    }
+
+    /// A track longer than the timeline, or moved past its end, lengthens it so all of it plays;
+    /// never past the longest timeline a page can have.
+    #[test]
+    fn the_timeline_grows_to_hold_a_long_or_moved_track() {
+        use base64::Engine as _;
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let duration = |s: &Session| s.doc().expect("doc").timelines.get(&page).copied().unwrap_or_default().duration_ms;
+        let before = duration(&s);
+        let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(before + 3000, 8000));
+        let added = s.execute("motion.audio", &json!({"data": data})).expect("add");
+        let end = |t: &serde_json::Value| {
+            t["start_ms"].as_u64().unwrap_or(0) + t["trim_out_ms"].as_u64().unwrap_or(0) - t["trim_in_ms"].as_u64().unwrap_or(0)
+        };
+        assert!(u64::from(duration(&s)) >= end(&added) && end(&added) > u64::from(before), "a long import fits");
+
+        let moved = s.execute("motion.audioUpdate", &json!({"id": added["id"], "start": duration(&s) + 5000})).expect("move");
+        assert!(u64::from(duration(&s)) >= end(&moved), "a move past the end fits");
+
+        let far = s.execute("motion.audioUpdate", &json!({"id": added["id"], "start": u32::MAX})).expect("move far");
+        let max = figcraft_doc::anim::motion::TimelineSettings::MAX_DURATION_MS;
+        assert!(end(&far) <= u64::from(max) && duration(&s) == max, "kept within the longest timeline");
+    }
+
+    /// An `id` that is not a whole track number is refused, not read as track 0.
+    #[test]
+    fn an_invalid_track_id_changes_nothing() {
+        use base64::Engine as _;
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(500, 8000));
+        assert_eq!(s.execute("motion.audio", &json!({"data": data})).expect("add")["id"], 0);
+        let kept = |s: &Session| {
+            let doc = s.doc().expect("doc");
+            (figcraft_doc::anim::motion::audio_of(doc.node(page).expect("page")).to_vec(), doc.images.len())
+        };
+        let before = kept(&s);
+        for id in [json!(-1), json!(0.5), json!(1e12), json!(false), json!(true)] {
+            assert!(s.execute("motion.audioUpdate", &json!({"id": id, "start": 300})).is_err(), "update {id}");
+            assert!(s.execute("motion.audioDelete", &json!({"id": id})).is_err(), "delete {id}");
+        }
+        assert_eq!(kept(&s), before);
     }
 
     /// Two frames holding a "Card" that moves, widens and fades, and an "Extra" only the first has.

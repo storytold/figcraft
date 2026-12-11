@@ -787,6 +787,25 @@ whatever FigCraft's settings say, as above.
   ends the preview first, so running the command for real commits it as one undo step.
 - Every mutation is one undo step (`batch` makes several one step). A failing command leaves the
   document as it was.
+- The `undo` and `redo` tools work on the file's whole history, on whichever page a step was
+  made; in a file of your own they show that page, in a live session the page shown stays
+  (unless it is gone or became a divider). The commands `edit.undo` / `edit.redo`, which Cmd/Ctrl+Z and the Edit
+  menu run, work on the page shown by default and stay on it. They take back the newest step
+  that changed layers on that page, on its own when steps on other pages came after it (those
+  stay). A layer moved to another page counts on both pages, and a page's motion timeline
+  (`motion.timeline`) belongs to that page. What a step changes in the file besides its layers
+  (an image placed on a page) is part of that page's step; a step whose pages are gone (a page deleted from the pages list, the
+  opening page too) belongs to the page shown when it was made, or, when that was the page
+  deleted, to the page shown right after it; a step that only changed the
+  file (a style, a variable, a setting, the page it opens on) belongs to every page. A step that changed styles, variables or settings goes back
+  only after the later steps and comes back before the earlier ones, in a live session too, and a main component goes back only after
+  the later steps that made or changed its instances. With nothing to take back they return
+  `{undone: false, elsewhere: {id, name, after}}` (`redone` for redo): the page the file's next
+  step is on, or with `after: true` the page of a later step that has to be undone (or redone)
+  first. Every image a layer uses stays in the file, whichever steps are undone or redone in
+  which order. In a live session the same goes
+  for your own steps, and the page shown never becomes a divider.
+  `scope: "file"` gives them the file's history, as the `undo` and `redo` tools have it.
 - Programmatic calls never open dialogs.
 - Verify your work: `inspect_document` / `get_node` for numbers, `screenshot` for pixels.
 
@@ -1740,6 +1759,32 @@ The presenter's Options menu offers Responsive next to the size options (without
 Responsive / Fixed size (on one), the same `proto.settings {responsive}`; its flow picker lists each
 flow with its description.
 
+### Motion audio
+
+Each page's Motion timeline can carry sound. Drop a sound file (WAV, AIFF, MP3, AAC or ALAC in
+M4A, Opus, Ogg Vorbis; at most 10 minutes) on the open timeline and it becomes an audio track
+starting where it was let go. Its row, below the layers, shows the file's name, its volume (a
+percentage field) and its waveform: drag the middle of the bar to move the track in time, drag an
+end to trim the part of the file that plays, and press Delete with the track picked to remove it.
+Each edit is one undo step, and a duplicated page keeps its tracks. The file is kept in the document
+exactly as it was given and goes with the last track that uses it.
+
+The tracks play with the preview in the desktop app on Windows and macOS, and the sound keeps the
+playhead with it. Elsewhere they keep their place and timing but are silent, and the row says so:
+"Silent in this build" (Linux and FreeBSD), "Silent in the browser" (the web build, which can't
+add sound files either) or "Silent: no sound output" (no output device, or it stopped). A file
+that can't be decoded says "Can't be played", as does one that doesn't fit in the memory the preview
+keeps for decoded sound (256 MiB, about 11 minutes of 48 kHz sound across a page's tracks); it
+plays once deleting other tracks makes room. Sound isn't part of any export yet.
+
+`motion.audio {path | data, name?, page?, start?}` adds a track (`data` is base64; `page` is the
+current page when left out; `start` in ms), `motion.audioUpdate {id, page?, start?, trimIn?,
+trimOut?, volume?}` edits one (times in ms of the timeline and of the file, `volume` 0–1; values
+are kept inside the file), and `motion.audioDelete {id, page?}` removes one. Each returns the track
+as it now is (or `removed`). A track that ends past the timeline lengthens it to the track's end,
+up to the longest timeline (10 minutes), and one moved further starts early enough to end there.
+`id` is a whole number; anything else is refused.
+
 ### Local libraries
 
 A `.figcraft` file can be published as a library and used from other files (library files here;
@@ -1996,8 +2041,17 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
 - **Text on a path**: `text.onPath {text?, path?, start?, flip?}` (default: the selected text layer
   and the other selected layer) puts a text layer on a vector's or shape's path: the text takes the
   path layer's place, transform and box, and the path layer is removed (`edit.undo` brings it back).
-  The text also takes the path layer's effects when it has any, and its fills when one of them
-  shows, each with its style and variable bindings; otherwise the text keeps its own.
+  The text also takes the path layer's effects when it has any, and its fills when text in them
+  shows where it goes: the fills it draws (a fill at no opacity, or a gradient whose stops are all
+  clear, draws nothing), laid bottom to top over what the canvas draws behind the path layer at 32
+  places along the way the text runs from `start` (the other way with `flip`; centred or
+  right-aligned text from half or all of its width before it; only as far as the text reaches when
+  a font lays it out), each sampled a quarter and half a
+  font size above the path on the side the glyphs stand, come out at least
+  0.15 away from it in OKLab at each of four places within the first two font sizes and at nine in
+  ten of them all. A
+  gradient or image is judged by the colour it paints at each of those places, as it would on the
+  text, which takes the path layer's box; a fill in a blend mode other than normal never counts. The fills go with their style and variable bindings; otherwise the text keeps its own.
   The baseline follows the path from `start` (0..1 of its length); the text's horizontal alignment
   places it there (left starts, centre centres, right ends at it); `flip` runs it on the other side
   the other way. Glyphs past an open path's end are hidden; a closed path (ellipse, rectangle) wraps
@@ -2008,7 +2062,8 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   (PDF too: not selectable); underline and strikethrough aren't drawn on a path. With the tool
   `tool.textOnPath`, a `pointer` press within 6 screen pixels of a shape's or vector's first
   subpath puts a new, empty text layer on it, starting at the press, and starts typing: the text
-  also takes the path layer's constraints and effects, and its fills when one of them shows. Ending
+  also takes the path layer's constraints and effects, and its fills by the same rule (else the
+  usual text fill: black, or white where most of what is drawn behind the first glyphs is dark). Ending
   the edit with nothing typed puts the path layer back with no undo step. Locked layers and layers
   inside instances are skipped.
 - **Pattern fills**: `fill.pattern {source (layer id), ids?, index?, tile? (grid|horizontalHex|
