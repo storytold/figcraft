@@ -698,15 +698,73 @@ whatever FigCraft's settings say, as above.
   includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a `path` ending in
   `.webm`, or File ▸ Export animation as WebM…) renders every frame of the page's timeline at its
   frame rate, with every track played, and writes them as a VP9 video in a WebM file, BT.709,
-  each frame lasting 1/fps so the file's duration counts the last one. A frame is the layer's export (the
-  whole page's without `node`) as a PNG export draws it at `scale` (default 1), or at `size` (`2x`, `512w`, `512h`, taken over `scale`
-  as `file.export` takes it, the width or height being the whole video's), in sRGB, with what
-  isn't opaque shown over white; all frames show one area, which holds the layers all through the
-  timeline. A video holds at most 3600 frames of up to 8192 pixels a side, and 2 billion pixels in
-  all: a longer, faster or larger one is refused with what to lower. The browser version has no
-  video encoder and refuses it. Returns `{format, frames, fps, width, height}` (the size encoded:
-  an odd side is one pixel larger than the render, its edge repeated), with `path` and
-  `bytes`, or the file as base64 `data` without `path`.
+  each frame lasting 1/fps so the file's duration counts the last one. A frame is the layer's
+  export (the whole page's without `node`) as a PNG export draws it at `scale` (default 1), or at
+  `size` (`2x`, `512w`, `512h`, taken over `scale` as `file.export` takes it, the width or height
+  being the whole video's), in sRGB, with what isn't opaque shown over white; all frames show one
+  area, which holds the layers all through the timeline. A video holds at most 3600 frames of up
+  to 8192 pixels a side, and 2 billion pixels in all: a longer, faster or larger one is refused
+  with what to lower. The browser version has no video encoder and refuses it. Returns
+  `{format, frames, fps, width, height}` (the size encoded: an odd side is one pixel larger than
+  the render, its edge repeated), with `path` and `bytes`, or the file as base64 `data` without
+  `path`.
+- **Motion as JSON**: `motion.export {format: "json", page?, node?, path?}` writes the page's
+  timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the
+  app, File ▸ Export… lists it as Motion timeline as JSON when the page has an animation. It
+  returns `{format: "json", layers}` with the file as `text`, or `path` and `bytes` when written.
+  A page (or `node`) with no keyframe track or clip is refused,
+  saying so. The file, version 1:
+
+  ```json
+  {
+    "format": "figcraft.motion",
+    "version": 1,
+    "page": {"id": 1, "name": "Page 1"},
+    "timeline": {"duration_ms": 3000, "fps": 60, "loop": false},
+    "layers": [{
+      "id": 2, "name": "Card",
+      "tracks": [{
+        "property": "Opacity", "visible": true,
+        "keyframes": [
+          {"time_ms": 0, "value": 0, "easing": {"type": "bezier", "name": "Ease out", "points": [0, 0, 0.58, 1]}},
+          {"time_ms": 400, "value": 1}
+        ]
+      }],
+      "clips": [{
+        "id": 0, "kind": "Position", "mode": "in", "from": {"x": 0, "y": 100}, "to": {"x": 0, "y": 0},
+        "delay_ms": 100, "duration_ms": 500, "repeat": 1, "yoyo": false, "visible": true,
+        "easing": {"type": "spring", "name": "Bouncy", "mass": 1, "stiffness": 572.99585, "damping": 14.3624, "elasticity": 0.7}
+      }]
+    }]
+  }
+  ```
+
+  - `version` goes up only when a reader of an older version would misread the file; new keys
+    may appear without it. Layers come in layer order (parents before children), with
+    all their tracks and clips. Each track and clip has `visible`: a hidden one (its eye turned
+    off in the timeline) is kept with `false` and plays nothing.
+  - `property` is the timeline row's name, as the `motion.*` commands take it (`Position`,
+    `Corner radius`, `Stop 1 color`…). `Line height` and `Letter spacing` tracks add `unit`
+    (`px` or `%`).
+  - `value` is a number, `{x, y}` (position and size in px, scale as a factor, gradient handles in
+    the layer's unit box) or a colour `{r, g, b, a}` with components from 0 to 1. Rotation is in
+    degrees, counter-clockwise positive; opacity runs from 0 to 1.
+  - A keyframe's `easing` shapes the segment from it to the next keyframe, so the last keyframe
+    has none. `type` is `bezier` (`points` are the CSS `cubic-bezier()` control points
+    `[x1, y1, x2, y2]`; linear is `[0, 0, 1, 1]`), `spring` or `hold` (the value jumps at the next
+    keyframe). `name` is the preset's name, or Custom bezier or Custom spring.
+  - A spring's `mass`, `stiffness` and `damping` take the segment's length as the unit of time:
+    the value follows the spring's step response from 0 to 1 over the segment, settled to 0.1% at
+    its end (and nudged onto the next value there). For a segment of `d` seconds, a simulation
+    in seconds takes the same mass, `stiffness / d²` and `damping / d`. `elasticity` is the
+    single setting they come from.
+  - A clip plays from `from` to `to` over `duration_ms`, starting `delay_ms` into the timeline,
+    `repeat` times (a number, or `"infinite"` until the timeline ends); with `yoyo`, every
+    second cycle plays backwards. Its easing applies to each cycle, with a spring's time unit the
+    cycle. A clip changes the layer as it is, or as its tracks animate it: Position adds `{x, y}`
+    in px, Scale and Size multiply (a factor per axis), Rotation adds degrees and Opacity
+    multiplies the opacity (`from` and `to` are numbers for those two). `mode` (`in`, `out`,
+    `custom`) says how the clip was set up: in ends at the layer as it is, out starts there.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

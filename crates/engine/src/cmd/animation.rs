@@ -78,13 +78,14 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format, path?, svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg), scale? (webm: pixels per unit, default 1), size? (webm, instead of scale: 2x, 512w or 512h, of the area the whole video covers)} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)} | `format`: webm: a VP9 video of the node's export (the whole page without `node`), one frame per frame of the timeline at its frame rate, every track played, over one area that holds the layers all through, what isn't opaque over white; at most 3600 frames, 8192 px a side and 2 billion pixels in all; the browser version refuses it (no video encoder); written to `path`, else returned as base64 `data` → {format, frames, fps, width, height}",
+            "{page?, node?, format, path?, svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg), scale? (webm: pixels per unit, default 1), size? (webm, instead of scale: 2x, 512w or 512h, of the area the whole video covers)} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: json: the page's timeline (or `node`'s) as a versioned JSON file for developers, every animated layer by id and name with its keyframe tracks (time, value, each segment's easing as bezier control points or a spring's mass, stiffness and damping) and its clips (from, to, delay, duration, repeat, yoyo, easing), each track and clip with `visible` (hidden ones are kept); a page with no track or clip is refused; written to `path`, else returned as `text` → {format, layers} | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)} | `format`: webm: a VP9 video of the node's export (the whole page without `node`), one frame per frame of the timeline at its frame rate, every track played, over one area that holds the layers all through, what isn't opaque over white; at most 3600 frames, 8192 px a side and 2 billion pixels in all; the browser version refuses it (no video encoder); written to `path`, else returned as base64 `data` → {format, frames, fps, width, height}",
             false,
             motion_export
         ),
     ]
 }
 
+mod json;
 mod smil;
 mod video;
 
@@ -567,14 +568,15 @@ fn motion_timeline(s: &mut Session, p: &Value) -> Result<Value> {
 fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "motion.export";
     let format = req_string(CMD, p, "format")?;
+    let as_json = format.trim().eq_ignore_ascii_case("json");
     if format.trim().eq_ignore_ascii_case("svg") {
         return smil::export(s, p);
     }
     if format.trim().eq_ignore_ascii_case("webm") {
         return video::export(s, p);
     }
-    if !format.trim().eq_ignore_ascii_case("css") {
-        return Err(bad(CMD, format!("`format` must be css, svg or webm, not `{format}`")));
+    if !as_json && !format.trim().eq_ignore_ascii_case("css") {
+        return Err(bad(CMD, format!("`format` must be css, json, svg or webm, not `{format}`")));
     }
     let doc = s.doc()?;
     let node = opt_id(CMD, p, "node")?;
@@ -596,6 +598,21 @@ fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(n) => vec![n],
         None => motion::animated_nodes(doc, page),
     };
+    if as_json {
+        let file = json::timeline(doc, page, node, &ids)?;
+        let layers = file["layers"].as_array().map_or(0, Vec::len);
+        let text = serde_json::to_string_pretty(&file).map_err(|e| EngineError::Other(e.to_string()))?;
+        let mut r = json!({"format": "json", "layers": layers});
+        match string(p, "path") {
+            Some(path) => {
+                super::file::write(&path, text.as_bytes())?;
+                r["path"] = json!(path);
+                r["bytes"] = json!(text.len());
+            }
+            None => r["text"] = json!(text),
+        }
+        return Ok(r);
+    }
     let out = crate::codegen::keyframes::motion_css(doc, page, &ids);
     if out.layers == 0 && out.warnings.is_empty() {
         let why = node.map_or_else(|| "nothing on this page has an animation".to_string(), |n| format!("layer {} has no animation", n.0));
@@ -1295,6 +1312,92 @@ mod tests {
         let r = s.execute("motion.export", &json!({"format": "css"})).expect("the warnings, not an error");
         assert_eq!((r["layers"].as_u64(), r["text"].as_str()), (Some(0), Some("")));
         assert!(r["warnings"].to_string().contains("Gradient start"), "{r}");
+    }
+
+    fn json_of(s: &mut Session, p: serde_json::Value) -> serde_json::Value {
+        let r = s.execute("motion.export", &p).expect("export");
+        assert_eq!(r["format"], "json");
+        serde_json::from_str(r["text"].as_str().expect("text")).expect("valid JSON")
+    }
+
+    #[test]
+    fn json_carries_every_keyframe_easing_and_clip_with_its_layer() {
+        let (mut s, id) = card();
+        s.execute("shape.rectangle", &json!({"x": 200, "y": 0, "width": 10, "height": 10})).expect("still layer");
+        key(&mut s, &id, "Opacity", 0, json!({"Scalar": 0.0}));
+        key(&mut s, &id, "Opacity", 400, json!({"Scalar": 1.0}));
+        ease(&mut s, &id, "Opacity", json!({"CustomBezier": [0.25, 0.1, 0.25, 1.0]}));
+        for (t, v) in [(0, 0.0), (300, 45.0), (600, 90.0)] {
+            key(&mut s, &id, "Rotation", t, json!({"Scalar": v}));
+        }
+        ease(&mut s, &id, "Rotation", json!({"CustomSpring": {"elasticity": 0.5, "mass": 2.0}}));
+        let cid = s.execute("motion.clip", &json!({"ids": [id], "kind": "Position", "time": 100})).expect("clip")["clips"][0]["id"].clone();
+        let node = figcraft_doc::NodeId(id.as_u64().expect("id"));
+        let mut c = s.doc().expect("doc").node(node).expect("layer").motion.clips[0].clone();
+        (c.repeat, c.yoyo) = (figcraft_doc::anim::motion::ClipRepeat::Times(3), true);
+        s.execute("motion.clipUpdate", &json!({"node": id, "id": cid, "clip": c})).expect("clip update");
+
+        let out = json_of(&mut s, json!({"format": "json"}));
+        assert_eq!(out["format"], "figcraft.motion");
+        assert!(out["version"].as_u64().is_some_and(|v| v >= 1));
+        assert_eq!(out["timeline"]["duration_ms"], 1000);
+        let layers = out["layers"].as_array().expect("layers");
+        assert_eq!(layers.len(), 1, "only the animated layer");
+        let l = &layers[0];
+        assert_eq!((&l["id"], l["name"].as_str()), (&id, Some("Card")));
+
+        let track = |name: &str| l["tracks"].as_array().and_then(|t| t.iter().find(|t| t["property"] == name)).cloned().expect(name);
+        let keys = track("Opacity")["keyframes"].as_array().cloned().expect("keys");
+        let times: Vec<_> = keys.iter().map(|k| (k["time_ms"].as_u64(), k["value"].as_f64())).collect();
+        assert_eq!(times, [(Some(0), Some(0.0)), (Some(400), Some(1.0))]);
+        assert_eq!(keys[0]["easing"]["type"], "bezier");
+        assert_eq!(keys[0]["easing"]["points"], json!([0.25, 0.1, 0.25, 1.0]));
+        assert!(keys[1].get("easing").is_none(), "the last key starts no segment");
+
+        let keys = track("Rotation")["keyframes"].as_array().cloned().expect("keys");
+        assert_eq!(keys.len(), 3);
+        let spring = &keys[0]["easing"];
+        assert_eq!((spring["type"].as_str(), spring["mass"].as_f64()), (Some("spring"), Some(2.0)));
+        assert!(spring["stiffness"].as_f64().is_some_and(|k| k > 0.0) && spring["damping"].as_f64().is_some_and(|c| c > 0.0));
+        assert_eq!(keys[1]["easing"]["type"], "bezier", "an unset segment is linear");
+
+        let clips = l["clips"].as_array().expect("clips");
+        assert_eq!(clips.len(), 1);
+        let c = &clips[0];
+        assert_eq!((&c["id"], c["kind"].as_str(), c["delay_ms"].as_u64()), (&cid, Some("Position"), Some(100)));
+        assert_eq!((c["repeat"].as_u64(), c["yoyo"].as_bool()), (Some(3), Some(true)));
+        assert!(c["duration_ms"].as_u64().is_some_and(|d| d > 0) && c["easing"]["type"].is_string());
+        assert_ne!(c["from"], c["to"], "a slide moves the layer");
+    }
+
+    #[test]
+    fn json_refuses_an_empty_timeline_keeps_hidden_tracks_and_clips_and_writes_to_a_path() {
+        let (mut s, id) = card();
+        let err = s.execute("motion.export", &json!({"format": "json"})).expect_err("nothing animates").to_string();
+        assert!(err.contains("nothing on this page has an animation"), "{err}");
+        key(&mut s, &id, "Opacity", 0, json!({"Scalar": 0.0}));
+        key(&mut s, &id, "Opacity", 400, json!({"Scalar": 1.0}));
+        s.execute("motion.track", &json!({"node": id, "property": "Opacity", "visible": false})).expect("hide");
+        let cid = s.execute("motion.clip", &json!({"ids": [id], "kind": "Scale"})).expect("clip")["clips"][0]["id"].clone();
+        let node = figcraft_doc::NodeId(id.as_u64().expect("id"));
+        let mut c = s.doc().expect("doc").node(node).expect("layer").motion.clips[0].clone();
+        c.visible = false;
+        s.execute("motion.clipUpdate", &json!({"node": id, "id": cid, "clip": c})).expect("hide clip");
+        let out = json_of(&mut s, json!({"format": "json"}));
+        let l = &out["layers"][0];
+        let track = &l["tracks"][0];
+        assert_eq!((&l["id"], track["property"].as_str(), track["visible"].as_bool()), (&id, Some("Opacity"), Some(false)));
+        assert_eq!(track["keyframes"].as_array().map(Vec::len), Some(2), "a hidden track keeps its keyframes");
+        assert_eq!((&l["clips"][0]["id"], l["clips"][0]["visible"].as_bool()), (&cid, Some(false)));
+
+        let dir = std::env::temp_dir().join(format!("figcraft-motion-json-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("motion.json");
+        let r = s.execute("motion.export", &json!({"format": "JSON", "path": path.to_string_lossy()})).expect("write");
+        assert!(r.get("text").is_none());
+        let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).expect("written")).expect("valid JSON");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(file["layers"][0]["id"], id);
     }
 
     #[test]

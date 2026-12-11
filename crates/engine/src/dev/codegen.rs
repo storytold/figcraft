@@ -818,6 +818,104 @@ mod tests {
         assert!(s.execute("inspect.code", &json!({"id": f, "language": "cobol"})).is_err());
     }
 
+    /// A 300 x 200 auto layout frame (gap 8) with three boxes, aligned as asked, as `lang` code.
+    fn aligned(layout: &str, main: &str, cross: &str, lang: CodeLang) -> String {
+        let mut s = Session::new();
+        let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Bar"})).unwrap()["id"]).unwrap();
+        for _ in 0..3 {
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 30, "parent": f})).unwrap();
+        }
+        s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+        let props = json!({"layout": layout, "mainAlign": main, "crossAlign": cross, "gap": 8});
+        s.execute("node.set", &json!({"id": f, "props": props})).unwrap();
+        code_for(s.doc().unwrap(), f, lang)
+    }
+
+    #[test]
+    fn compose_aligns_an_auto_layout_frame_as_the_canvas_does() {
+        for (layout, main, cross, want) in [
+            ("horizontal", "min", "min", ["horizontalArrangement = Arrangement.spacedBy(8.dp)", "verticalAlignment = Alignment.Top"]),
+            (
+                "horizontal",
+                "center",
+                "center",
+                [
+                    "horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)",
+                    "verticalAlignment = Alignment.CenterVertically",
+                ],
+            ),
+            (
+                "horizontal",
+                "max",
+                "max",
+                ["horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)", "verticalAlignment = Alignment.Bottom"],
+            ),
+            ("vertical", "min", "min", ["verticalArrangement = Arrangement.spacedBy(8.dp)", "horizontalAlignment = Alignment.Start"]),
+            (
+                "vertical",
+                "center",
+                "center",
+                [
+                    "verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)",
+                    "horizontalAlignment = Alignment.CenterHorizontally",
+                ],
+            ),
+            ("vertical", "max", "max", ["verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom)", "horizontalAlignment = Alignment.End"]),
+            // An auto gap comes from the free space, so the frame's own gap isn't written.
+            ("horizontal", "spaceBetween", "min", ["horizontalArrangement = Arrangement.SpaceBetween", "verticalAlignment = Alignment.Top"]),
+            ("vertical", "spaceAround", "min", ["verticalArrangement = Arrangement.SpaceAround", "horizontalAlignment = Alignment.Start"]),
+            ("vertical", "spaceEvenly", "min", ["verticalArrangement = Arrangement.SpaceEvenly", "horizontalAlignment = Alignment.Start"]),
+        ] {
+            let code = aligned(layout, main, cross, CodeLang::Compose);
+            for line in want {
+                assert!(code.contains(&format!("\n    {line},\n")), "{layout} {main} {cross}, {line}:\n{code}");
+            }
+            assert!(!code.contains("left out"), "{code}");
+        }
+        // Baselines are aligned child by child: the code says it doesn't.
+        let code = aligned("horizontal", "min", "baseline", CodeLang::Compose);
+        assert!(code.starts_with("// baseline alignment left out: ") && code.contains("verticalAlignment = Alignment.Top"), "{code}");
+    }
+
+    #[test]
+    fn swiftui_aligns_an_auto_layout_frame_as_the_canvas_does() {
+        for (layout, main, cross, stack, frame) in [
+            ("horizontal", "min", "min", "HStack(alignment: .top, spacing: 8)", ".topLeading"),
+            ("horizontal", "center", "center", "HStack(alignment: .center, spacing: 8)", ".center"),
+            ("horizontal", "max", "min", "HStack(alignment: .top, spacing: 8)", ".topTrailing"),
+            ("horizontal", "min", "max", "HStack(alignment: .bottom, spacing: 8)", ".bottomLeading"),
+            ("horizontal", "min", "baseline", "HStack(alignment: .firstTextBaseline, spacing: 8)", ".topLeading"),
+            ("vertical", "min", "center", "VStack(alignment: .center, spacing: 8)", ".top"),
+            ("vertical", "center", "min", "VStack(alignment: .leading, spacing: 8)", ".leading"),
+            ("vertical", "max", "max", "VStack(alignment: .trailing, spacing: 8)", ".bottomTrailing"),
+        ] {
+            let code = aligned(layout, main, cross, CodeLang::SwiftUi);
+            assert!(code.starts_with(stack), "{layout} {main} {cross}:\n{code}");
+            assert!(code.contains(&format!("alignment: {frame})")), "{layout} {main} {cross}:\n{code}");
+            assert!(!code.contains("Spacer"), "{code}");
+        }
+    }
+
+    /// The order of the boxes (`B`) and spacers (`-`) in SwiftUI `code`.
+    fn spread(code: &str) -> String {
+        code.lines()
+            .filter_map(|l| match l.trim() {
+                "Spacer(minLength: 0)" => Some('-'),
+                l if l.starts_with("RoundedRectangle(") => Some('B'),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn swiftui_spreads_an_auto_gap_with_spacers() {
+        for (main, want) in [("spaceBetween", "B-B-B"), ("spaceAround", "-B--B--B-"), ("spaceEvenly", "-B-B-B-")] {
+            let code = aligned("horizontal", main, "center", CodeLang::SwiftUi);
+            assert!(code.starts_with("HStack(alignment: .center, spacing: 0)"), "{main}:\n{code}");
+            assert_eq!(spread(&code), want, "{main}:\n{code}");
+        }
+    }
+
     const ANDROID: &str = "http://schemas.android.com/apk/res/android";
     const APP: &str = "http://schemas.android.com/apk/res-auto";
 

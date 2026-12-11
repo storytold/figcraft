@@ -1,10 +1,10 @@
 use super::swift::one_line;
 use super::{
-    CodeLang, Color, Ctx, GradientKind, ImageScaleMode, LayoutMode, Node, NodeId, NodeKind, PADDING, Paint, PaintKind, crop_frame, drop_shadow,
-    first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, num6, paints_a_box, pattern_notes,
-    radius, stroke_color, text_paints, tile_scale, visible_fills,
+    CodeLang, Color, CrossAlign, Ctx, GradientKind, ImageScaleMode, LayoutMode, MainAlign, Node, NodeId, NodeKind, PADDING, Paint, PaintKind,
+    crop_frame, drop_shadow, first_fill, gradient_axis, gradient_stops, image_asset, indent, literal, named, native_gradient_kind, num, num6,
+    paints_a_box, pattern_notes, radius, stroke_color, text_paints, tile_scale, visible_fills,
 };
-use figcraft_doc::Document;
+use figcraft_doc::{AutoLayout, Document};
 
 // ------------------------------------------------------------------ Jetpack Compose
 
@@ -147,6 +147,34 @@ fn modifier(doc: &Document, n: &Node, shape: &str, padding: bool) -> String {
     m
 }
 
+/// A `Row` or `Column`'s arrangement: its children `gap` apart and packed where the main alignment
+/// puts them, or spread over the free space by an auto gap.
+fn arrangement(l: &AutoLayout, gap: &str) -> String {
+    let packed = match (l.main_align, l.mode) {
+        (MainAlign::Min, _) => return format!("Arrangement.spacedBy({gap})"),
+        (MainAlign::SpaceBetween, _) => return "Arrangement.SpaceBetween".into(),
+        (MainAlign::SpaceAround, _) => return "Arrangement.SpaceAround".into(),
+        (MainAlign::SpaceEvenly, _) => return "Arrangement.SpaceEvenly".into(),
+        (MainAlign::Center, LayoutMode::Vertical) => "CenterVertically",
+        (MainAlign::Center, _) => "CenterHorizontally",
+        (MainAlign::Max, LayoutMode::Vertical) => "Bottom",
+        (MainAlign::Max, _) => "End",
+    };
+    format!("Arrangement.spacedBy({gap}, Alignment.{packed})")
+}
+
+/// A `Row`'s vertical or a `Column`'s horizontal alignment. Baseline reads as the start.
+fn cross_alignment(l: &AutoLayout) -> &'static str {
+    match (l.cross_align, l.mode) {
+        (CrossAlign::Min | CrossAlign::Baseline, LayoutMode::Vertical) => "Alignment.Start",
+        (CrossAlign::Min | CrossAlign::Baseline, _) => "Alignment.Top",
+        (CrossAlign::Center, LayoutMode::Vertical) => "Alignment.CenterHorizontally",
+        (CrossAlign::Center, _) => "Alignment.CenterVertically",
+        (CrossAlign::Max, LayoutMode::Vertical) => "Alignment.End",
+        (CrossAlign::Max, _) => "Alignment.Bottom",
+    }
+}
+
 /// Jetpack Compose for a layer and its subtree at `depth`. A layer a boolean parameter shows sits
 /// in an `if`.
 pub(crate) fn compose(ctx: &Ctx, id: NodeId, depth: usize, out: &mut String) {
@@ -227,17 +255,23 @@ fn compose_layer(ctx: &Ctx, n: &Node, depth: usize, out: &mut String) {
         NodeKind::Rectangle => out.push_str(&format!("{pad}Box(modifier = {})\n", modifier(doc, n, &shape, false))),
         k if k.is_frame_like() || matches!(k, NodeKind::Group) => {
             let children = ctx.kids(n);
-            let open = match n.layout.as_ref().map(|l| (l.mode, l)) {
-                Some((LayoutMode::Vertical, l)) => format!(
-                    "Column(\n{pad}    modifier = {},\n{pad}    verticalArrangement = Arrangement.spacedBy({}),\n{pad}) {{",
-                    modifier(doc, n, &shape, true),
-                    bound_dp(doc, n, &["gap"], l.gap)
-                ),
-                Some((_, l)) => format!(
-                    "Row(\n{pad}    modifier = {},\n{pad}    horizontalArrangement = Arrangement.spacedBy({}),\n{pad}    verticalAlignment = Alignment.CenterVertically,\n{pad}) {{",
-                    modifier(doc, n, &shape, true),
-                    bound_dp(doc, n, &["gap"], l.gap)
-                ),
+            let open = match &n.layout {
+                Some(l) => {
+                    let (tag, main, cross) = match l.mode {
+                        LayoutMode::Vertical => ("Column", "verticalArrangement", "horizontalAlignment"),
+                        _ => ("Row", "horizontalArrangement", "verticalAlignment"),
+                    };
+                    // Compose aligns baselines child by child, so the code leaves it out and says so.
+                    if l.cross_align == CrossAlign::Baseline && l.mode != LayoutMode::Vertical {
+                        out.push_str(&format!("{pad}// baseline alignment left out: add Modifier.alignByBaseline() to each child for it\n"));
+                    }
+                    format!(
+                        "{tag}(\n{pad}    modifier = {},\n{pad}    {main} = {},\n{pad}    {cross} = {},\n{pad}) {{",
+                        modifier(doc, n, &shape, true),
+                        arrangement(l, &bound_dp(doc, n, &["gap"], l.gap)),
+                        cross_alignment(l)
+                    )
+                }
                 None => format!("Box(modifier = {}) {{", modifier(doc, n, &shape, false)),
             };
             out.push_str(&format!("{pad}{open}\n"));

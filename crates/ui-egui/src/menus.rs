@@ -283,10 +283,11 @@ pub fn invoke(app: &mut FigApp, id: &str) {
     }
 }
 
-/// Every visible top-level frame of the page in one file (`id` writes it, `ext` names it), through
-/// a save dialog or a browser download: a PDF page each, or the prototype as HTML; or the selected
-/// document's Markdown. The toast counts what was left out.
-fn export_page_file(app: &mut FigApp, id: &str, ext: &str, params: Value) {
+/// Every visible top-level frame of the page in one file (`id` writes it with `params`, `ext` names
+/// it), through a save dialog or a browser download: a PDF page each, or the prototype as HTML; the
+/// selected document's Markdown, or the page's Motion timeline as JSON or a WebM video. The toast
+/// counts what was left out.
+pub(crate) fn export_page_file(app: &mut FigApp, id: &str, ext: &str, params: Value) {
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
     let file = format!("{name}.{ext}");
     if app.services.downloads() {

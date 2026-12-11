@@ -366,6 +366,14 @@ figcraft-cli run start.json --out dashboard.figcraft
 figcraft-cli export dashboard.figcraft -o dashboard.png
 ```
 
+A step can export too. This writes the first page's Motion timeline as JSON for developers (the
+format is under Motion as JSON in [MCP server](mcp.md)):
+
+```sh
+echo '[{"command": "motion.export", "params": {"format": "json", "path": "motion.json"}}]' > export-motion.json
+figcraft-cli run export-motion.json --in app.figcraft
+```
+
 ### Confining a run: `--automation-read-root DIR` / `--automation-write-root DIR`
 
 `info`, `diff`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they
