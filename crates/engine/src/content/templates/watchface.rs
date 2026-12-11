@@ -9,7 +9,7 @@
 
 use serde_json::json;
 
-use super::kit::{Kit, H};
+use super::kit::{H, Kit};
 use crate::Result;
 use figcraft_doc::NodeId;
 
@@ -21,12 +21,7 @@ fn hand(kit: &mut Kit, parent: NodeId, name: &str, len: f64, tail: f64, wid: f64
     let total = len + tail;
     let d = len - total / 2.0;
     let a = ang.to_radians();
-    kit.rect(
-        parent,
-        name,
-        [C + d * a.sin() - wid / 2.0, C - d * a.cos() - total / 2.0, wid, total],
-        json!({"fill": color, "rotation": -ang}),
-    )
+    kit.rect(parent, name, [C + d * a.sin() - wid / 2.0, C - d * a.cos() - total / 2.0, wid, total], json!({"fill": color, "rotation": -ang}))
 }
 
 /// Centred text of `chars` in text style `style` at (`x`, `y`) in a box of `width`.
@@ -45,10 +40,7 @@ pub fn build(kit: &mut Kit) -> Result<()> {
         ("Dial/Track", "#33506B"),
         ("Dial/Index", "#DCE6F0"),
     ])?;
-    kit.type_styles(&[
-        ("Time/Date", 16.0, "Regular", 22.0),
-        ("Data/Line", 15.0, "Regular", 20.0),
-    ])?;
+    kit.type_styles(&[("Time/Date", 16.0, "Regular", 22.0), ("Data/Line", 15.0, "Regular", 20.0)])?;
 
     let page = kit.page()?;
 
@@ -104,8 +96,8 @@ pub fn build(kit: &mut Kit) -> Result<()> {
     let row = kit.stack(face, "comp_stats", H, 24.0, json!(0.0), json!({"mainAlign": "center", "sizingH": "fixed"}))?;
     kit.set(row, json!({"x": 0.0, "y": 348.0, "width": 466.0}))?;
     for (name, chars) in [("comp_steps", "7,645 STEPS"), ("comp_hr", "97 BPM"), ("comp_battery", "80%")] {
-        kit.text(row, chars, "Data/Line", "Dial/Muted")?;
-        let _ = name;
+        let id = kit.text(row, chars, "Data/Line", "Dial/Muted")?;
+        kit.set(id, json!({"name": name}))?;
     }
 
     // AOD twin: same layout language at a fraction of the brightness — grey
