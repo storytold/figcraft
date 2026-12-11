@@ -96,11 +96,9 @@ const GLYPH_HEIGHTS: [f64; 2] = [0.25, 0.5];
 /// How many of [`colours_along`]'s colours are where the first glyphs go.
 const NEAR_POINTS: usize = NEAR_SAMPLES * GLYPH_HEIGHTS.len();
 
-/// How many colours along a gradient [`fills_show_on`] tries.
-const GRADIENT_SAMPLES: usize = 17;
-
 /// The colours drawn behind `path` (the layer text goes onto) along its first subpath, where the
-/// text runs: the page drawn without `path`, sampled first at [`NEAR_SAMPLES`] places where the
+/// text runs, each with what text taking `path`'s fills (and its box, which places a gradient or
+/// image) draws there over it: the page drawn without `path`, sampled first at [`NEAR_SAMPLES`] places where the
 /// first glyphs of text `size` go, then at [`ALONG_SAMPLES`] places along the rest of the way the
 /// text runs from `start` (0..1 by length; a closed path goes round, an open one ends; `flip` runs
 /// it the other way, as `figcraft_text::onpath` lays it out). `size` and `shift` (how far before
@@ -111,7 +109,14 @@ const GRADIENT_SAMPLES: usize = 17;
 /// whatever its shape (an ellipse, a turned layer, one that covers part of the path). Empty when it
 /// can't be drawn. Sample once and pass the colours to [`fills_show_on`] and
 /// [`readable_text_fills_over`].
-pub(crate) fn colours_along(doc: &Document, path: &figcraft_doc::Node, start: f64, flip: bool, size: f64, shift: f64) -> Vec<figcraft_color::Color> {
+pub(crate) fn colours_along(
+    doc: &Document,
+    path: &figcraft_doc::Node,
+    start: f64,
+    flip: bool,
+    size: f64,
+    shift: f64,
+) -> Vec<(figcraft_color::Color, figcraft_color::Color)> {
     let (Some(page), Some(geom)) = (doc.page_of(path.id), figcraft_doc::geometry::stroke_geometry(path)) else { return Vec::new() };
     let Some(line) = figcraft_geom::measure::polylines(&geom).and_then(|l| l.into_iter().next()) else { return Vec::new() };
     let len = line.length().max(1e-9);
@@ -152,72 +157,58 @@ pub(crate) fn colours_along(doc: &Document, path: &figcraft_doc::Node, start: f6
     let Ok(n) = without.get_mut(path.id) else { return Vec::new() };
     n.visible = false;
     let Some(pix) = figcraft_render::render_view(&without, page, &view, &figcraft_render::Options::default()) else { return Vec::new() };
-    let rgba = figcraft_render::to_rgba8(&pix);
+    let mut filled = pix.clone();
+    let to_pixmap = Affine::scale(scale) * Affine::translate((-x0, -y0)) * world;
+    if !figcraft_render::paint::fill_over(&mut filled, &path.fills, path.width, path.height, to_pixmap, doc) {
+        return Vec::new();
+    }
+    let (behind, over) = (figcraft_render::to_rgba8(&pix), figcraft_render::to_rgba8(&filled));
+    let colour = |rgba: &[u8], i: usize| Some(figcraft_color::Color::from_rgba8(*rgba.get(i)?, *rgba.get(i + 1)?, *rgba.get(i + 2)?, 255));
     points
         .iter()
         .filter_map(|p| {
             let x = (((p.x - x0) * scale) as u32).min(view.width - 1);
             let y = (((p.y - y0) * scale) as u32).min(view.height - 1);
             let i = ((y * view.width + x) * 4) as usize;
-            Some(figcraft_color::Color::from_rgba8(*rgba.get(i)?, *rgba.get(i + 1)?, *rgba.get(i + 2)?, 255))
+            Some((colour(&behind, i)?, colour(&over, i)?))
         })
         .collect()
 }
 
 /// Whether text painted with the fills of `path` (the layer text goes onto) shows where it runs:
-/// the fills that are drawn ([`drawn`]), laid bottom to top over each colour `behind` the path
-/// ([`colours_along`]), come out [`SEEN_DIFFERENCE`] or more away from it at each of the first
-/// [`NEAR_POINTS`] and at [`SHOWN_SHARE`] of all of them. A gradient is tried at
-/// [`GRADIENT_SAMPLES`] colours along it, with its stops' alpha and the paint's opacity, and must
-/// show at every one, as any of them may fall on a glyph. An image or pattern shows unless an
-/// opaque fill above it covers it. Not when nothing is drawn, nor with a fill in a blend mode other
-/// than normal (its colour depends on what is behind, which this doesn't model). When nothing
-/// behind can be drawn, drawn fills are taken to show. Text on a path takes the fills of the shape it goes onto by this test: a shape's fill
-/// is often about the colour of the page behind it (a new shape's grey on a light page), and text
-/// in it could not be seen (#3352).
-pub(crate) fn fills_show_on(path: &figcraft_doc::Node, behind: &[figcraft_color::Color]) -> bool {
+/// the colour its fills draw over what is behind the path at each sample of [`colours_along`] (a
+/// gradient's or image's colour where it falls there, at its opacity) comes out [`SEEN_DIFFERENCE`]
+/// or more away from what is behind at each of the first [`NEAR_POINTS`] and at [`SHOWN_SHARE`] of
+/// all of them. Not when no fill is drawn ([`drawn`]), nor with a fill in a blend mode other than
+/// normal (not taken on trust). When nothing behind can be drawn, drawn fills are taken to show.
+/// Text on a path takes the fills of the shape it goes onto by this test: a shape's fill is often
+/// about the colour of the page behind it (a new shape's grey on a light page), and text in it
+/// could not be seen (#3352).
+pub(crate) fn fills_show_on(path: &figcraft_doc::Node, samples: &[(figcraft_color::Color, figcraft_color::Color)]) -> bool {
     use figcraft_color::BlendMode;
     let fills: Vec<_> = path.fills.iter().filter(|p| drawn(p)).collect();
     if fills.is_empty() || fills.iter().any(|p| !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough)) {
         return false;
     }
-    // The colour of a fill `t` (0..1) along it, with the paint's opacity; None for an image or pattern.
-    let colour = |p: &figcraft_color::Paint, t: f32| match &p.kind {
-        figcraft_color::PaintKind::Gradient(g) => {
-            let c = g.sample(t);
-            Some(c.with_alpha(c.a * p.opacity))
-        }
-        _ => p.solid_color(),
-    };
-    let ts = (0..GRADIENT_SAMPLES).map(|i| i as f32 / (GRADIENT_SAMPLES - 1) as f32);
-    // An image or pattern is drawn and no opaque fill above has covered it yet.
-    let uncovered = fills.iter().fold(false, |u, p| match colour(p, 0.0) {
-        Some(_) => u && ts.clone().any(|t| colour(p, t).is_some_and(|c| c.a < 1.0)),
-        None => true,
-    });
-    if uncovered || behind.is_empty() {
-        return true;
-    }
-    // shortcut: stacked gradients are tried at the same `t`, not every mix of theirs; try each pair if a file shows the need.
-    let shown = |bg: &figcraft_color::Color| {
-        ts.clone().all(|t| {
-            let top = fills.iter().filter_map(|p| colour(p, t)).fold(*bg, |c, f| c.lerp(f.with_alpha(1.0), f.a));
-            oklab_distance(top, *bg) >= SEEN_DIFFERENCE
-        })
-    };
-    behind.iter().take(NEAR_POINTS).all(shown) && behind.iter().filter(|bg| shown(bg)).count() as f64 >= behind.len() as f64 * SHOWN_SHARE
+    let shown = |(behind, over): &&(figcraft_color::Color, figcraft_color::Color)| oklab_distance(*over, *behind) >= SEEN_DIFFERENCE;
+    samples.iter().take(NEAR_POINTS).all(|s| shown(&s)) && samples.iter().filter(shown).count() as f64 >= samples.len() as f64 * SHOWN_SHARE
 }
 
 /// The fill text takes when the fills of the path it goes onto don't show there
 /// ([`fills_show_on`]): white where most of what is drawn `behind` the path where typing starts
 /// (the first [`NEAR_POINTS`] of [`colours_along`]) is dark (None: the model's default, black);
 /// when nothing behind can be drawn, as [`readable_text_fills`] decides for `parent`.
-pub(crate) fn readable_text_fills_over(doc: &Document, behind: &[figcraft_color::Color], parent: NodeId) -> Option<Vec<figcraft_color::Paint>> {
-    if behind.is_empty() {
+pub(crate) fn readable_text_fills_over(
+    doc: &Document,
+    samples: &[(figcraft_color::Color, figcraft_color::Color)],
+    parent: NodeId,
+) -> Option<Vec<figcraft_color::Paint>> {
+    if samples.is_empty() {
         return readable_text_fills(doc, parent);
     }
-    let near = &behind[..behind.len().min(NEAR_POINTS)];
-    (near.iter().filter(|c| c.is_dark()).count() * 2 > near.len()).then(|| vec![figcraft_color::Paint::solid(figcraft_color::Color::WHITE)])
+    let near = &samples[..samples.len().min(NEAR_POINTS)];
+    (near.iter().filter(|(behind, _)| behind.is_dark()).count() * 2 > near.len())
+        .then(|| vec![figcraft_color::Paint::solid(figcraft_color::Color::WHITE)])
 }
 
 /// The fill new text takes to be readable where it is drawn, in `parent`: white on a dark

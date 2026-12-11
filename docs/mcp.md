@@ -1914,9 +1914,8 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   font size above the path on the side the glyphs stand, come out at least
   0.15 away from it in OKLab at each of four places within the first two font sizes and at nine in
   ten of them all. A
-  gradient is judged at 17 colours along it, with its stops' alpha and its opacity, and must show at
-  every one; an image counts as showing unless an opaque fill above it covers it; a fill in a
-  blend mode other than normal never does. The fills go with their style and variable bindings; otherwise the text keeps its own.
+  gradient or image is judged by the colour it paints at each of those places, as it would on the
+  text, which takes the path layer's box; a fill in a blend mode other than normal never counts. The fills go with their style and variable bindings; otherwise the text keeps its own.
   The baseline follows the path from `start` (0..1 of its length); the text's horizontal alignment
   places it there (left starts, centre centres, right ends at it); `flip` runs it on the other side
   the other way. Glyphs past an open path's end are hidden; a closed path (ellipse, rectangle) wraps

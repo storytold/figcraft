@@ -308,6 +308,23 @@ fn text_on_the_top_edge_of_a_dark_layer_judges_the_page_its_glyphs_stand_on() {
 }
 
 #[test]
+fn text_on_a_gradient_judges_the_part_of_it_the_glyphs_take() {
+    // A black-to-white gradient top to bottom on a path along the bottom of its box (a short
+    // stroke marks the top), on a black layer: the glyphs stand just above that line, where the
+    // gradient paints near white, so it reads there though its black end wouldn't.
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 300, "height": 300, "props": {"fill": "#000000"}})).unwrap();
+    let r = id(s.execute("vector.create", &json!({"path": "M0 100 L200 100 M0 0 L1 0", "x": 100, "y": 100})).unwrap());
+    let gradient = json!([{"type": "linearGradient", "stops": ["#000000", "#FFFFFF"]}]);
+    s.execute("node.set", &json!({"id": r, "fills": gradient})).unwrap();
+    let paints = s.doc().unwrap().node(r).unwrap().fills.clone();
+    assert!(matches!(paints.as_slice(), [g] if g.solid_color().is_none()), "a gradient: {paints:?}");
+    let t = id(s.execute("text.create", &json!({"text": "Along", "x": 0, "y": 400, "props": {"fill": "#000000"}})).unwrap());
+    s.execute("text.onPath", &json!({"text": t, "path": r})).unwrap();
+    assert_eq!(s.doc().unwrap().node(t).unwrap().fills, paints, "the gradient's light end, where the glyphs go, goes to the text");
+}
+
+#[test]
 fn text_on_a_path_judges_what_is_drawn_along_the_path() {
     let mut s = Session::new();
     // A near-black square over a black circle of the same box: along the square's outline the
