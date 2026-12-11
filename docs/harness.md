@@ -41,6 +41,19 @@ offers a few example requests, or the connection choices when nothing is connect
   build with them (`{$var}`, `fillStyle`, `textStyle`, `effectStyle`, `instance.create`) and to
   say when a raw value was needed. It goes once per conversation and again only when it changed
   (a hash of the text), so it does not cost tokens on every turn.
+- **Design-language documents.** The file's Markdown documents (the Document tool's layers, where
+  a team writes its rules: voice, spacing, which component to use when) go with the design system,
+  on the same terms, with an instruction to follow them (`crates/agent/src/documents.rs`). Each is
+  sent whole under its id and name while all of them, names and notes included, fit their room:
+  16,000 characters at most, and never more than what the smallest request a model takes (60,000
+  characters) leaves after the person's words, the attached images a model that reads images is
+  sent, the skills, the design system, the pages and the
+  layers' context. Past that each gets an even share, shortened in the middle, and the agent reads
+  a shortened one with the `design_documents` tool. With more documents than fit at all, the rest
+  are only counted. An edit anywhere in a document, a part left out included, sends them again. A
+  file with documents and no design system still sends them. The in-app agent sees at most
+  60,000 characters of any one tool result, so it reads a longer document as both ends with the
+  middle left out; an MCP client gets every source whole.
 - **Screenshot to layers.** With an image attached and the box empty, *Rebuild as editable
   layers* sends a short request; the model also gets fixed instructions (a new frame beside the
   content, nested auto layout, real text, the file's design system, then a screenshot to compare
@@ -203,6 +216,16 @@ holds API keys. A connection left with neither a key nor a model (an older, half
 is dropped when the file is read. Connections are not read from environment variables; a proxy
 environment variable is honoured by `ureq` as usual.
 
+An `https` endpoint's certificate is always verified, against the authorities live sessions trust
+([server.md](server.md#behind-a-reverse-proxy-tls)): Mozilla's roots, the operating system's
+certificate store (unless `FIGCRAFT_NO_SYSTEM_ROOTS` is set) and the PEM file `FIGCRAFT_CA_FILE`
+names. A model server behind a private or company authority works once that authority is added to
+the computer's trusted certificates or named in the variable. An unknown authority's error names
+both ways; an unreadable `FIGCRAFT_CA_FILE`, or one with no certificate the app can use, fails
+every request rather than trusting less. The authorities (or that error) are read once, the first
+time the agent needs them, and kept until FigCraft quits: after adding an authority to the
+computer or setting or fixing `FIGCRAFT_CA_FILE`, restart FigCraft.
+
 ## Step limit
 
 Through an API-key connection, one request may take up to 60 model steps (each step may run
@@ -221,6 +244,39 @@ Command-line agents (Claude Code, Codex, OpenCode) run their own loop and are no
 
 A provider is ready when it has a base URL and a model id; a subscription is always ready (an
 empty model means the program's default).
+
+**Model limits.** On the first request to a connection (dialect, endpoint, key and model), the
+agent reads the selected model's entry from `GET {base}/models`: its context window
+(`context_window`, `context_length`, `max_input_tokens` or `max_context_length`) and its output
+limit (`max_output_tokens`, `max_completion_tokens`, `top_provider.max_completion_tokens` or
+`max_tokens`). Where the endpoint lists neither, or the lookup fails, the connection's stored
+`contextWindow` / `maxTokens` (128,000 / 8,192 by default) apply; a failed lookup is tried again
+after a minute, and at once when the connection changes. A lookup that takes longer than ten
+seconds counts as failed, and Stop ends the request at once while it waits. The answer may use the reported output
+limit up to 32,768 tokens (or a higher `maxTokens` saved on the connection), never more than half
+the context window nor half of what the instructions and tool definitions leave of it, so a small
+model still has room for the request; an OpenAI-compatible request sends it as `max_tokens` only when the endpoint
+reported one. The conversation is sized at about three characters a token, and each image as
+about 1,600 tokens, which is what providers charge for a scaled-down image whatever its encoded
+size: the window less the
+answer's output limit (and at least 24,000 characters where half the window has them) and less the
+instructions and tool definitions every request carries, up to 800,000 characters. A request
+larger than that is refused before it is sent, and a window with no room left at all refuses
+every request with a message saying so. Older tool output is left out of the conversation to fit,
+the last eight messages stay whole where they can: when the older ones are not enough, the end of
+recent tool output and of the design context attached to recent requests is clipped too (every
+tool call keeps its result, and the person's own words are never shortened there), and a
+conversation that still does not fit is refused before it is sent. The attached context travels
+in a block of its own beside the person's words, so older context is left out before any of them,
+and the newest request is refused as too large only when its words and images alone do not fit:
+its attached context is clipped to the room the model has, or left out with a note when not even
+its start fits. The check runs on a shortened copy, so a refused request leaves the conversation as it
+was. The conversation itself is shortened only once the model's limits are known: a
+reopened one is not trimmed when it is loaded, and while a lookup has failed each request sends a
+shortened copy, so the conversation keeps every step for when the lookup succeeds. For a model that
+reads no images, the images are left out before the conversation is sized, and its requests are
+shortened on a copy only, so images it never gets cost the conversation no text. A failed lookup
+is logged without the endpoint's answer.
 
 ## Tools and permissions
 

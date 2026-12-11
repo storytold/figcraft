@@ -11,7 +11,7 @@ pub mod widget;
 
 pub use manifest::{API_VERSION, Access, MANIFEST_FILE, Manifest, Network, Panel, Param, ParamKind, Permissions, Placement, PluginCommand};
 pub use sandbox::{ENTRY, Host, IMPORT_MODULE, Instance, Limits, PluginError, RunOutput, UiChange, check_module, run};
-pub use widget::{MenuItem, MenuKind, WidgetHover, WidgetKind, WidgetNode, WidgetRender};
+pub use widget::{FieldOptions, MenuItem, MenuKind, WidgetHover, WidgetKind, WidgetNode, WidgetRender, WidgetTimer};
 
 #[cfg(test)]
 mod bundle_tests;

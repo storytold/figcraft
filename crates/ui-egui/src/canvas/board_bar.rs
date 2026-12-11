@@ -3,7 +3,9 @@
 //! board tools' flyouts share.
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use figcraft_doc::{BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, Stamp, Sticker, StrokeCap, TapePattern};
+use figcraft_doc::{
+    BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, StackLayout, Stamp, Sticker, StrokeCap, TapePattern,
+};
 use figcraft_engine::ToolId;
 use figcraft_engine::board::{BoardTool, MindSides, STICKY_SIZES, TEXT_SIZES};
 use figcraft_engine::board_grid::GridStyle;
@@ -175,6 +177,8 @@ struct Has {
     mind: Option<MindSides>,
     /// The first selected strip of tape's pattern, and the selected strips: the pattern menu.
     tape: Option<(TapePattern, Vec<NodeId>)>,
+    /// One sticky stack selected, and how it lies: the bar ends in the stack menu.
+    stack: Option<StackLayout>,
 }
 
 /// The selected connectors' line as the bar shows it (the first one's), and their ids.
@@ -250,8 +254,15 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.color = true;
                 h.tape.get_or_insert_with(|| (*pattern, Vec::new())).1.push(n.id);
             }
+            Some(BoardItem::Stack { layout }) => {
+                // A stack's colour is its stickies'.
+                h.color = true;
+                if ds.selection.len() == 1 {
+                    h.stack = Some(*layout);
+                }
+            }
             None if ds.selection.len() == 1 && n.kind.is_shape() && figcraft_engine::cmd::image::top_image_fill(n).is_some() => h.crop = Some(n.id),
-            Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Link { .. }) | None => {}
+            Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Link { .. } | BoardItem::StackCount) | None => {}
         }
     }
     h.only_lines = h.connector.is_some() && !others;
@@ -263,7 +274,8 @@ fn has(app: &FigApp) -> Option<Has> {
         || h.link.is_some()
         || h.crop.is_some()
         || h.mind.is_some()
-        || h.tape.is_some())
+        || h.tape.is_some()
+        || h.stack.is_some())
     .then_some(h)
 }
 
@@ -284,6 +296,8 @@ const OPEN_W: f32 = 88.0;
 const MIND_W: f32 = 92.0;
 /// The tape pattern menu's width: its name ("Striped tape") and the chevron.
 const TAPE_W: f32 = 104.0;
+/// The stack menu's width: its name ("Fan out") and the chevron.
+const STACK_W: f32 = 84.0;
 
 impl Has {
     /// The bar's width for these parts.
@@ -321,6 +335,9 @@ impl Has {
         }
         if self.tape.is_some() {
             w += TAPE_W + PART_END;
+        }
+        if self.stack.is_some() {
+            w += STACK_W + PART_END;
         }
         w
     }
@@ -384,6 +401,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         }
         if let Some((pattern, ids)) = &h.tape {
             x = tape_part(app, ui, *pattern, ids, pos2(x, cy), &t);
+        }
+        if let Some(layout) = h.stack {
+            x = stack_part(app, ui, layout, pos2(x, cy), &t);
         }
         if let Some(line) = &h.connector {
             line_part(app, ui, line, pos2(x, cy), &t);
@@ -625,6 +645,36 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
     divider(at.x + MIND_W)
 }
 
+/// The name the stack menu shows for `layout`.
+fn stack_label(layout: StackLayout) -> &'static str {
+    match layout {
+        StackLayout::Pile => tr_noop("Piled"),
+        StackLayout::Fan => tr_noop("Fan out"),
+    }
+}
+
+/// The sticky stack menu at `at` (its left edge and middle), showing how the selected stack lies:
+/// pile it up or fan it out (`board.stackLayout`), or spread it into a grid of loose stickies
+/// (`board.spreadStack`); where the next part starts.
+fn stack_part(app: &mut FigApp, ui: &mut Ui, layout: StackLayout, at: Pos2, t: &Tokens) -> f32 {
+    let (tip, name) = (tr("Stack"), tr(stack_label(layout)));
+    let resp = menu_button(ui, (at, STACK_W), "bb_stack", (tip, &format!("{tip} {name}")), name, t);
+    crate::right::menu_popup(&resp).show(|ui| {
+        for l in [StackLayout::Pile, StackLayout::Fan] {
+            if crate::right::menu_check(ui, l == layout, tr(stack_label(l)), "") {
+                app.run("board.stackLayout", json!({"layout": l.id()}));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if crate::right::menu_check(ui, false, tr("Spread into a grid"), "") {
+            app.run("board.spreadStack", json!({}));
+            ui.close();
+        }
+    });
+    divider(at.x + STACK_W)
+}
+
 /// The layout menu's picture entries for the selected mind map node: a picture from a file above
 /// its text (`board.mindMapImage`, in place of the one it has), and Remove image when it has one.
 fn mind_image_items(app: &mut FigApp, ui: &mut Ui) {
@@ -676,20 +726,24 @@ const WEIGHTS: [f64; 4] = [1.0, 2.0, 4.0, 6.0];
 /// A dashed connector's dashes and gaps.
 const DASHES: [f64; 2] = [8.0, 6.0];
 
+/// The connector types, as the bar and the "+" picker offer them: icon, translated name, routing.
+pub(crate) fn routings() -> [(Icon, &'static str, Routing); 3] {
+    [
+        (Icon::Line, tr("Straight"), Routing::Straight),
+        (Icon::Connector, tr("Elbow"), Routing::Elbow),
+        (Icon::CurvedConnector, tr("Curved"), Routing::Curved),
+    ]
+}
+
 /// A connector's routing (straight, elbow, curved), its start and end points and its line style at
 /// `at`, as they are now (`line`): `board.setStyle`, and the stroke's dashes and weight.
 fn line_part(app: &mut FigApp, ui: &mut Ui, line: &Line, at: Pos2, t: &Tokens) {
-    let cells = [
-        (Icon::Line, tr("Straight"), Routing::Straight, "straight"),
-        (Icon::Connector, tr("Elbow"), Routing::Elbow, "elbow"),
-        (Icon::CurvedConnector, tr("Curved"), Routing::Curved, "curved"),
-    ];
     let mut x = at.x;
     if !line.branch {
-        for (i, (icon, tip, routing, id)) in cells.into_iter().enumerate() {
+        for (i, (icon, tip, routing)) in routings().into_iter().enumerate() {
             let r = Rect::from_center_size(pos2(x + CELL / 2.0, at.y), vec2(CELL, CELL));
             if crate::toolbar::tool_cell(ui, t, r, ("bb_line", i), icon, line.routing == routing, tip).clicked() {
-                app.run("board.setStyle", json!({"style": id}));
+                app.run("board.setStyle", json!({"style": routing.id()}));
             }
             x += CELL + 2.0;
         }

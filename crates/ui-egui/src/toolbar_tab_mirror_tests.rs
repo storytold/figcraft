@@ -263,7 +263,7 @@ fn a_tab_dragged_off_the_strip_is_held_by_its_new_windows_tab() {
             let from = bounds(&mut u, Role::Tab, "B").center();
             let to = from + egui::vec2(-150.0, 300.0);
             // Measured, the drag runs as in the desktop app: other windows are windows of their
-            // own, and no screen reader reads the tree (with one, files stay tabs).
+            // own.
             u.ctx = crate::framework::headless_context();
             u.ctx.set_embed_viewports(false);
             frame_in(&mut u, window, vec![]);

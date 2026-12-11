@@ -9,6 +9,10 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
     let ppp = f64::from(ctx.pixels_per_point());
     let px = l.scale * ppp;
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    p.pointers = ctx
+        .input(|i| i.pointer.hover_pos())
+        .map(|q| std::iter::once((p.current, l.place.page(q))).chain(l.overlays.iter().map(|(id, place, _)| (*id, place.page(q)))).collect())
+        .unwrap_or_default();
     // While Smart Animate plays every frame is rendered from both screens, so the screen it lands
     // on is only rendered once it is shown: rendered up front, it would hold up the transition's
     // first frames.
@@ -151,9 +155,11 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
     // second) would show only a frame or two of it. The in-between frames come at the resolution
     // that renders in time; the screen it lands on is drawn sharp.
     let detail = p.anim_detail;
+    // Its code shaders play on through the transition, as on the screen it lands on.
+    let (live, _) = p.frame_clock(ctx, &tmp, p.current, now);
     let mut drawn = false;
     if let Some(b) = bounds
-        && let Some(pix) = figcraft_render::render_node(&tmp, p.current, texture_scale(ctx, b, px) * detail)
+        && let Some(pix) = figcraft_render::render_node_at(&tmp, p.current, texture_scale(ctx, b, px) * detail, live)
     {
         let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
         #[cfg(test)]

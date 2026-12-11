@@ -116,4 +116,25 @@ for method in GET HEAD; do
     check "$method" figcraft-web-later_bg.wasm 200
 done
 
+# Framing: other sites may frame only the embed view (the editor itself, served at /app/embed);
+# every other page, the editor opened with an edit link included, only this site.
+header() {
+    awk -v name="$1" '/^$/ { exit } tolower($0) ~ "^" name ":" { sub(/^[^:]*:[ \t]*/, ""); print }' "$WORK/clean"
+}
+for path in /app/ /app/index.html; do
+    request GET "$path" || fail "GET $path request failed"
+    [ "$(status)" = 200 ] || fail "GET $path: expected HTTP 200, got $(status)"
+    [ "$(header content-security-policy)" = "frame-ancestors 'self'" ] || fail "GET $path: other sites may frame it"
+    [ "$(header x-frame-options)" = SAMEORIGIN ] || fail "GET $path: no X-Frame-Options for older browsers"
+    checks=$((checks + 1))
+    printf 'PASS: GET %s framed by this site only\n' "$path"
+done
+request GET /app/embed || fail 'GET /app/embed request failed'
+[ "$(status)" = 200 ] || fail "GET /app/embed: expected HTTP 200, got $(status)"
+cmp -s "$WORK/body" "$WORK/web/index.html" || fail 'GET /app/embed: not the editor page'
+[ -z "$(header content-security-policy)$(header x-frame-options)" ] || fail 'GET /app/embed: other sites cannot frame the embed view'
+[ "$(cache)" = no-cache ] || fail 'GET /app/embed: the page must be revalidated like index.html'
+checks=$((checks + 1))
+printf 'PASS: GET /app/embed framed by any site\n'
+
 printf 'Caddy browser asset caching: %s checks passed (%s)\n' "$checks" "$("$CADDY" version)"

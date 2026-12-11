@@ -2,11 +2,12 @@
 //! own client space; merging is one synced edit (and one step of the author's undo history) that
 //! everyone receives; peers' edits on main while the branch is open merge against the branch's own
 //! base, and conflicts with them resolve as offline; update from main takes them in; a view link
-//! still refuses merging; a branch made outside the session that adds layers is refused instead
-//! of being sent for the server to refuse. Plus a fuzz test with random real commands.
+//! and a comment link still refuse merging; a branch made outside the session that adds layers,
+//! styles, variables or comments merges under new ids in the merging person's own space. Plus a
+//! fuzz test with random real commands, on branches made in and outside the session.
 
 use figcraft_collab::sim::Rng;
-use figcraft_doc::ids::space_of;
+use figcraft_doc::ids::{COLLECTION_ID_PREFIX, STYLE_ID_PREFIX, VARIABLE_ID_PREFIX, id_number, id_space, space_of};
 use figcraft_doc::{Document, NodeId};
 use serde_json::{Map, Value, json};
 
@@ -14,7 +15,7 @@ use crate::Session;
 use crate::branch_tests::{base_with_lists, random_edit};
 use crate::collab_live_tests::{Room, frame_and_rect};
 use crate::collab_tests::base;
-use crate::live::{Access, Event, Role, VIEW_ONLY};
+use crate::live::{Access, COMMENT_ONLY, Event, Role, VIEW_ONLY};
 use crate::live_tests::{info, push, relay, serve_as, session};
 
 fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
@@ -120,91 +121,548 @@ fn update_from_main_takes_in_peers_edits_and_shows_in_the_branch_history() {
 }
 
 #[test]
-fn a_view_link_still_refuses_merging() {
-    let (mut s, script) = session();
-    s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
-    let mut doc = Document::new("Shared");
-    let page = doc.first_page().unwrap();
-    let card = doc.create(page, figcraft_doc::NodeKind::Rectangle, "Card", 0.0, 0.0, 10.0, 10.0).unwrap();
-    let (_server, id, welcome) = serve_as(&doc, Access::View);
-    let mut you = info(Role::Guest, id);
-    you.access = Access::View;
-    push(&script, vec![Event::Welcome { info: you, peers: vec![] }, welcome]);
-    s.live_poll();
-    assert_eq!(s.active_read_only(), Some(VIEW_ONLY));
-    // The branch is yours to edit; merging it would edit the file you may only view.
-    ok(&mut s, "branch.create", json!({}));
-    ok(&mut s, "node.set", json!({"id": card, "props": {"name": "Mine"}}));
-    ok(&mut s, "branch.updateFromMain", json!({}));
-    match s.execute("branch.merge", &json!({})) {
-        Err(crate::EngineError::Disabled(_, why)) => assert_eq!(why, VIEW_ONLY),
-        other => panic!("expected a refusal, got {other:?}"),
+fn view_and_comment_links_still_refuse_merging() {
+    for (access, reason) in [(Access::View, VIEW_ONLY), (Access::Comment, COMMENT_ONLY)] {
+        let (mut s, script) = session();
+        s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
+        let mut doc = Document::new("Shared");
+        let page = doc.first_page().unwrap();
+        let card = doc.create(page, figcraft_doc::NodeKind::Rectangle, "Card", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let (_server, id, welcome) = serve_as(&doc, access);
+        let mut you = info(Role::Guest, id);
+        you.access = access;
+        push(&script, vec![Event::Welcome { info: you, peers: vec![] }, welcome]);
+        s.live_poll();
+        assert_eq!(s.active_read_only(), Some(reason));
+        // The branch is yours to edit; merging it would edit the file you may only view or
+        // comment on.
+        ok(&mut s, "branch.create", json!({}));
+        ok(&mut s, "node.set", json!({"id": card, "props": {"name": "Mine"}}));
+        ok(&mut s, "branch.updateFromMain", json!({}));
+        match s.execute("branch.merge", &json!({})) {
+            Err(crate::EngineError::Disabled(_, why)) => assert_eq!(why, reason),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(script.lock().unwrap().msgs.is_empty(), "nothing was sent");
     }
-    assert!(script.lock().unwrap().msgs.is_empty(), "nothing was sent");
 }
 
 #[test]
-fn a_branch_made_outside_the_session_merges_edits_but_not_new_layers() {
+fn a_branch_made_outside_the_session_merges_its_edits_and_new_layers() {
     let (mut s, script) = session();
     let r = NodeId(ok(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap());
     let edits = ok(&mut s, "branch.create", json!({"name": "Edits"}))["id"].as_str().unwrap().to_string();
     ok(&mut s, "node.set", json!({"id": r, "props": {"name": "Edited before the session"}}));
     ok(&mut s, "doc.switch", json!({"index": 0}));
     let adds = ok(&mut s, "branch.create", json!({"name": "Adds"}))["id"].as_str().unwrap().to_string();
-    ok(&mut s, "shape.ellipse", json!({"x": 90, "y": 0, "width": 20, "height": 20}));
+    let offline = NodeId(ok(&mut s, "shape.ellipse", json!({"x": 90, "y": 0, "width": 20, "height": 20}))["id"].as_u64().unwrap());
     ok(&mut s, "doc.switch", json!({"index": 0}));
     s.execute("collab.host", &json!({})).unwrap();
     let (mut server, id, welcome) = serve_as(s.doc().unwrap(), Access::Edit);
     push(&script, vec![welcome]);
     s.live_poll();
     assert!(s.live().syncing());
-    // Its new layer is in another id space: refused here rather than by the server.
-    match s.execute("branch.merge", &json!({"id": adds})) {
-        Err(crate::EngineError::Disabled(_, why)) => assert!(why.contains("outside this live session"), "{why}"),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-    assert_eq!(s.doc().unwrap().node_count(), server.document().node_count(), "nothing merged");
-    // Edits of layers everyone has go through.
+    assert_ne!(space_of(offline.0), me(&s), "the branch made its layer in another id space");
+    // Edits of layers everyone has go through, and so does the new layer: under an id in your
+    // own space, which the server takes.
     ok(&mut s, "branch.merge", json!({"id": edits}));
+    ok(&mut s, "branch.merge", json!({"id": adds}));
     let answers = relay(&script, &mut server, id);
     push(&script, answers);
     s.live_poll();
-    assert_eq!(server.document().node(r).unwrap().name, "Edited before the session");
-    assert!(*s.doc().unwrap() == *server.document());
+    let doc = server.document();
+    assert_eq!(doc.node(r).unwrap().name, "Edited before the session");
+    assert!(!doc.contains(offline));
+    let ellipse = doc.nodes().find(|n| matches!(n.kind, figcraft_doc::NodeKind::Ellipse { .. })).expect("the ellipse merged");
+    assert_eq!(space_of(ellipse.id.0), me(&s));
+    assert!(*s.doc().unwrap() == *doc);
+}
+
+/// A branch of `main` made outside any session: a frame with a pinned comment and a prototype
+/// link to it, a component and an instance of it, a new variable collection with a variable bound
+/// to a new layer, and a style from that layer.
+fn offline_branch_that_adds_everything(main: &Document) -> figcraft_format::Branch {
+    let (mut o, uid) = offline_branch_session(main);
+    ok(&mut o, "doc.switch", json!({"index": 0}));
+    crate::branches::current(&o, uid).remove(0)
+}
+
+/// [`offline_branch_that_adds_everything`] in a session of its own, its tab shown: (the session,
+/// the main file's tab uid).
+fn offline_branch_session(main: &Document) -> (Session, u64) {
+    let mut o = Session::with_document(main.clone());
+    let uid = o.ds().unwrap().uid;
+    ok(&mut o, "branch.create", json!({"name": "Made offline"}));
+    let frame = ok(&mut o, "frame.create", json!({"x": 900, "y": 0, "width": 200, "height": 160, "name": "Offline screen"}))["id"].clone();
+    let card =
+        ok(&mut o, "shape.rectangle", json!({"x": 920, "y": 20, "width": 60, "height": 40, "parent": frame, "name": "Offline card"}))["id"].clone();
+    ok(&mut o, "variable.createCollection", json!({"name": "Offline brand"}));
+    ok(&mut o, "variable.create", json!({"collection": "Offline brand", "name": "accent", "type": "color", "value": "#AA3355"}));
+    ok(&mut o, "style.create", json!({"type": "paint", "name": "Offline accent", "from": card}));
+    let swatch =
+        ok(&mut o, "shape.rectangle", json!({"x": 1000, "y": 20, "width": 40, "height": 40, "parent": frame, "name": "Offline swatch"}))["id"]
+            .clone();
+    ok(&mut o, "variable.bind", json!({"ids": [swatch], "field": "fill", "variable": "accent"}));
+    let tile = ok(&mut o, "frame.create", json!({"x": 900, "y": 300, "width": 80, "height": 80, "name": "Offline tile"}))["id"].clone();
+    let comp = ok(&mut o, "component.create", json!({"ids": [tile]}))["id"].clone();
+    ok(&mut o, "instance.create", json!({"component": comp, "x": 1100, "y": 300}));
+    let link = ok(&mut o, "shape.rectangle", json!({"x": 1100, "y": 0, "width": 40, "height": 40, "name": "Offline link"}))["id"].clone();
+    ok(&mut o, "proto.interaction.add", json!({"id": link, "dest": frame}));
+    ok(&mut o, "comment.add", json!({"x": 950, "y": 100, "text": "Made offline", "anchor": frame}));
+    (o, uid)
+}
+
+#[test]
+fn an_offline_branch_that_adds_layers_styles_variables_and_comments_merges_into_a_session() {
+    let mut room = Room::new(base(), 3, 13);
+    room.settle();
+    // Person 1 brings a branch made while the file was outside the session.
+    let branch = offline_branch_that_adds_everything(room.s(1).doc().unwrap());
+    let (id, theirs) = (branch.id.clone(), branch.client);
+    room.s(1).ds_mut().unwrap().branches_mut().push(branch);
+    let you = me(room.s(1));
+    assert_ne!(theirs, you, "the branch's ids are in another space");
+    // Someone edits main meanwhile.
+    let (f, _) = frame_and_rect(room.server.document());
+    ok(room.s(2), "node.set", json!({"id": f, "props": {"name": "Renamed by a peer"}}));
+    room.settle();
+    let before = room.server.document().clone();
+    assert_eq!(ok(room.s(1), "branch.merge", json!({"id": id}))["merged"], true);
+    room.settle();
+    room.check();
+    let doc = room.server.document().clone();
+    let named = |name: &str| doc.nodes().find(|n| n.name == name).unwrap_or_else(|| panic!("{name} merged"));
+    let (screen, card, link, tile) = (named("Offline screen"), named("Offline card"), named("Offline link"), named("Offline tile"));
+    for n in doc.nodes().filter(|n| !before.contains(n.id)) {
+        assert_eq!(space_of(n.id.0), you, "{} has an id in the merging person's space", n.name);
+    }
+    // Parents, the instance's main, the binding, the style, the prototype link and the comment
+    // follow the new ids.
+    assert_eq!(card.parent, Some(screen.id));
+    assert!(doc.nodes().any(|n| matches!(&n.kind, figcraft_doc::NodeKind::Instance { component, .. } if *component == tile.id)));
+    let var = doc.variables.variables.iter().find(|v| v.name == "accent").expect("the variable merged");
+    let coll = doc.variables.collections.iter().find(|c| c.name == "Offline brand").expect("the collection merged");
+    assert_eq!(id_space(&var.id, VARIABLE_ID_PREFIX), you);
+    assert_eq!(id_space(&coll.id, COLLECTION_ID_PREFIX), you);
+    assert_eq!(var.collection, coll.id);
+    assert!(coll.modes.iter().all(|m| m.id.starts_with(&format!("{}/", coll.id))), "{:?}", coll.modes);
+    assert!(var.values.keys().all(|m| coll.modes.iter().any(|cm| cm.id == *m)), "the values follow the collection's modes");
+    let swatch = serde_json::to_string(named("Offline swatch")).unwrap();
+    assert!(swatch.contains(&format!("\"{}\"", var.id)), "the binding follows: {swatch}");
+    let style = doc.styles.iter().find(|st| st.name == "Offline accent").expect("the style merged");
+    assert_eq!(id_space(&style.id, STYLE_ID_PREFIX), you);
+    assert_eq!(card.styles.fill.as_deref(), Some(style.id.as_str()), "the style link follows");
+    let actions = serde_json::to_string(&link.interactions).unwrap();
+    assert!(actions.contains(&screen.id.0.to_string()), "{actions}");
+    let comment = doc.comments.iter().find(|c| c.first.text == "Made offline").expect("the comment merged");
+    assert_eq!(space_of(comment.id), you);
+    assert_eq!(comment.anchor, Some(screen.id));
+    assert_eq!(doc.node(f).unwrap().name, "Renamed by a peer", "the peer's edit stays");
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+    // One step of the author's undo history takes it back, for everyone.
+    ok(room.s(1), "edit.undo", json!({}));
+    room.settle();
+    room.check();
+    let undone = room.server.document();
+    assert!(!undone.contains(screen.id) && !undone.contains(card.id));
+    assert!(undone.styles.iter().all(|st| st.name != "Offline accent"));
+    assert!(undone.variables.variables.iter().all(|v| v.name != "accent"));
+    assert!(undone.comments.iter().all(|c| c.first.text != "Made offline"));
+    assert_eq!(undone.node(f).unwrap().name, "Renamed by a peer");
+}
+
+/// A branch of `main` made outside any session, with its tab shown: (the session, main's tab uid).
+fn offline_session(main: &Document) -> (Session, u64) {
+    let mut o = Session::with_document(main.clone());
+    let uid = o.ds().unwrap().uid;
+    ok(&mut o, "branch.create", json!({"name": "Made offline"}));
+    (o, uid)
+}
+
+/// Bring the branch of `o`'s file to person `i`'s copy of the session file → its id.
+fn bring(room: &mut Room, i: usize, o: &Session, uid: u64) -> String {
+    let branch = crate::branches::current(o, uid).remove(0);
+    let id = branch.id.clone();
+    room.s(i).ds_mut().unwrap().branches_mut().push(branch);
+    id
+}
+
+#[test]
+fn renaming_an_offline_branchs_ids_leaves_names_text_comments_variables_and_plugin_data_alone() {
+    let mut room = Room::new(base(), 2, 17);
+    room.settle();
+    let (mut o, uid) = offline_session(room.s(1).doc().unwrap());
+    let frame = NodeId(ok(&mut o, "frame.create", json!({"x": 900, "y": 0, "width": 100, "height": 100, "name": "Offline"}))["id"].as_u64().unwrap());
+    ok(&mut o, "style.create", json!({"type": "paint", "name": "Tone", "from": frame}));
+    let style = o.doc().unwrap().styles.iter().find(|st| st.name == "Tone").unwrap().id.clone();
+    // Content that reads like the ids about to be renamed.
+    let said = format!("{} {style}", frame.0);
+    ok(&mut o, "shape.rectangle", json!({"x": 900, "y": 200, "width": 10, "height": 10, "name": frame.0.to_string()}));
+    let named = NodeId(ok(&mut o, "shape.rectangle", json!({"x": 920, "y": 200, "width": 10, "height": 10, "name": style}))["id"].as_u64().unwrap());
+    ok(&mut o, "text.create", json!({"text": said, "x": 900, "y": 300}));
+    ok(&mut o, "comment.add", json!({"x": 950, "y": 50, "text": said, "anchor": frame}));
+    ok(&mut o, "variable.createCollection", json!({"name": "Words"}));
+    ok(&mut o, "variable.create", json!({"collection": "Words", "name": "said", "type": "string", "value": said}));
+    o.doc_mut().unwrap().node_mut(named).unwrap().plugin_data.insert("ids".into(), said.clone());
+    ok(&mut o, "doc.switch", json!({"index": 0}));
+    let id = bring(&mut room, 1, &o, uid);
+    ok(room.s(1), "branch.merge", json!({"id": id}));
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    let screen = doc.nodes().find(|n| n.name == "Offline").unwrap();
+    assert_ne!(screen.id, frame, "the frame has a new id");
+    assert!(doc.styles.iter().all(|st| st.id != style), "the style has a new id");
+    assert!(doc.nodes().any(|n| n.name == frame.0.to_string()), "a name like a layer id stays");
+    let like_style = doc.nodes().find(|n| n.name == style).expect("a name like a style id stays");
+    assert_eq!(like_style.plugin_data.get("ids"), Some(&said), "plugin data stays");
+    let text = doc.nodes().find(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_)) && !base().contains(n.id)).unwrap();
+    assert!(serde_json::to_string(&text.kind).unwrap().contains(&said), "text stays");
+    let comment = doc.comments.iter().find(|c| c.anchor == Some(screen.id)).expect("the comment's pin follows");
+    assert_eq!(comment.first.text, said, "the comment's text stays");
+    let var = doc.variables.variables.iter().find(|v| v.name == "said").unwrap();
+    assert!(var.values.values().all(|v| *v == figcraft_doc::VariableValue::String(said.clone())), "{:?}", var.values);
+}
+
+#[test]
+fn an_offline_branch_in_the_merging_persons_own_space_takes_ids_above_the_window() {
+    // Merged as it is, or first updated from main in the session (which takes its base from the
+    // session) and edited further; with the layer main made under the same id deleted, or kept.
+    for (update, keep) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut room = Room::new(base(), 2, 19);
+        room.settle();
+        let you = me(room.s(0));
+        // You make a layer on main (and delete it): its id was used in the session.
+        let gone = NodeId(
+            ok(room.s(0), "shape.rectangle", json!({"x": 700, "y": 700, "width": 10, "height": 10, "name": "On main"}))["id"].as_u64().unwrap(),
+        );
+        if !keep {
+            ok(room.s(0), "edit.delete", json!({"ids": [gone]}));
+        }
+        room.settle();
+        // A branch made outside the session from the file as it was, in the same id space as
+        // yours: its first layer and style take the very numbers main used.
+        let (mut o, uid) = offline_session(&base());
+        let made =
+            NodeId(ok(&mut o, "shape.ellipse", json!({"x": 800, "y": 0, "width": 20, "height": 20, "name": "Same space"}))["id"].as_u64().unwrap());
+        ok(&mut o, "style.create", json!({"type": "paint", "name": "Same space", "from": made}));
+        assert_eq!(space_of(made.0), you, "the branch made its ids in your space");
+        assert_eq!(made, gone, "and the same id main deleted");
+        // A version of the branch as it was made, with those ids.
+        ok(&mut o, "file.saveVersion", json!({"name": "As made offline"}));
+        ok(&mut o, "doc.switch", json!({"index": 0}));
+        let id = bring(&mut room, 0, &o, uid);
+        let floor = gone.0 + (1 << 24);
+        if update {
+            assert_eq!(ok(room.s(0), "branch.updateFromMain", json!({"id": id}))["updated"], true, "update {update}");
+            ok(room.s(0), "branch.open", json!({"id": id}));
+            let doc = room.s(0).doc().unwrap().clone();
+            let renamed = doc.nodes().find(|n| n.name == "Same space").unwrap().id;
+            assert!(renamed.0 >= floor, "updating gave it an id above the window: {renamed}");
+            let later = NodeId(
+                ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 800, "width": 10, "height": 10, "name": "Later"}))["id"].as_u64().unwrap(),
+            );
+            assert!(space_of(later.0) == you && later.0 >= floor, "the branch goes on above the window: {later}");
+            // Restoring the version saved before the update brings back what the branch added
+            // as additions, never under the id main used (and may still have).
+            let versions = ok(room.s(0), "version.list", json!({}));
+            let saved = versions.as_array().unwrap().iter().find(|v| v["name"] == "As made offline").unwrap()["id"].clone();
+            ok(room.s(0), "version.restore", json!({"id": saved}));
+            let restored = room.s(0).doc().unwrap().nodes().find(|n| n.name == "Same space").unwrap().id;
+            assert!(restored != gone && restored.0 >= floor, "keep {keep}: the restored layer is above the window: {restored}");
+            let after = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 850, "width": 10, "height": 10}))["id"].as_u64().unwrap());
+            assert!(after.0 > restored.0, "keep {keep}: the restored branch goes on above it: {after}");
+            // The version keeps its design as saved, from before main's layer: review shows the
+            // branch without that layer (as with anything else the update brought in) and the
+            // restored layer as one of its own, never as an edit of main's.
+            assert!(!room.s(0).doc().unwrap().contains(gone), "keep {keep}: the version is as saved");
+            let review = ok(room.s(0), "branch.review", json!({"id": id}));
+            let layers = review["branch"]["layers"].as_array().unwrap();
+            let change = |n: NodeId| layers.iter().find(|l| l["id"] == json!(n.0)).map(|l| l["change"].as_str().unwrap().to_string());
+            assert_eq!(change(gone).as_deref(), keep.then_some("removed"), "keep {keep}: {layers:?}");
+            assert_eq!(change(restored).as_deref(), Some("added"), "keep {keep}: {layers:?}");
+        }
+        let before = room.server.document().clone();
+        ok(room.s(0), "branch.merge", json!({"id": id}));
+        room.settle();
+        room.check();
+        let doc = room.server.document().clone();
+        let ellipse = doc.nodes().find(|n| n.name == "Same space").unwrap();
+        assert_ne!(ellipse.id, gone);
+        assert!(ellipse.id.0 >= floor, "update {update}: {} is above the window", ellipse.id);
+        // Main's own layer under that id is never taken for the branch's: it stays as it was
+        // (unless the restored version, from before it, removed it on the branch).
+        let on_main = doc.node(gone);
+        assert_eq!(on_main.is_some(), keep && !update, "update {update} keep {keep}");
+        if let Some(n) = on_main {
+            assert_eq!(n, before.node(gone).unwrap(), "update {update}: main's layer stays as it was");
+            assert_eq!(n.name, "On main");
+        }
+        let style = doc.styles.iter().find(|st| st.name == "Same space").unwrap();
+        assert!(id_number(&style.id, STYLE_ID_PREFIX).is_some_and(|n| n >= floor), "update {update}: {}", style.id);
+        for n in doc.ids().filter(|n| !before.contains(*n)) {
+            assert_eq!(space_of(n.0), you);
+            assert!(n.0 >= floor, "update {update}: {n} is above the window");
+        }
+        // A later branch made in the session starts above what the merge brought in, even once
+        // the merge is undone.
+        ok(room.s(0), "edit.undo", json!({}));
+        room.settle();
+        ok(room.s(0), "branch.create", json!({}));
+        let next = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 0, "y": 900, "width": 10, "height": 10}))["id"].as_u64().unwrap());
+        assert!(next.0 > ellipse.id.0, "update {update} keep {keep}: {next} is above {}", ellipse.id);
+    }
+}
+
+#[test]
+fn updating_an_offline_branch_leaves_its_saved_versions_designs_as_they_were() {
+    let mut room = Room::new(base(), 2, 41);
+    room.settle();
+    let (_, r) = frame_and_rect(&base());
+    let (mut o, uid) = offline_session(&base());
+    ok(&mut o, "shape.ellipse", json!({"x": 900, "y": 0, "width": 20, "height": 20, "name": "Added"}));
+    ok(&mut o, "file.saveVersion", json!({"name": "Before main changed"}));
+    ok(&mut o, "doc.switch", json!({"index": 0}));
+    let id = bring(&mut room, 0, &o, uid);
+    // Main recolours a layer the version has, then the branch is updated from main.
+    ok(room.s(0), "fill.set", json!({"ids": [r], "color": "#FF0000"}));
+    room.settle();
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    ok(room.s(0), "branch.open", json!({"id": id}));
+    assert_ne!(room.s(0).doc().unwrap().node(r), base().node(r), "the branch has main's colour");
+    let versions = ok(room.s(0), "version.list", json!({}));
+    let saved = versions.as_array().unwrap().iter().find(|v| v["name"] == "Before main changed").unwrap()["id"].clone();
+    ok(room.s(0), "version.restore", json!({"id": saved}));
+    assert_eq!(room.s(0).doc().unwrap().node(r), base().node(r), "the version keeps the colour it was saved with");
+}
+
+#[test]
+fn a_layer_keeps_one_id_and_its_comment_across_an_offline_branchs_versions() {
+    let mut room = Room::new(base(), 2, 37);
+    room.settle();
+    let (mut o, uid) = offline_session(&base());
+    let card = NodeId(ok(&mut o, "shape.rectangle", json!({"x": 900, "y": 0, "width": 40, "height": 40, "name": "Card"}))["id"].as_u64().unwrap());
+    ok(&mut o, "file.saveVersion", json!({"name": "With the card"}));
+    ok(&mut o, "comment.add", json!({"x": 910, "y": 10, "text": "On the card", "anchor": card}));
+    ok(&mut o, "doc.switch", json!({"index": 0}));
+    let id = bring(&mut room, 0, &o, uid);
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    ok(room.s(0), "branch.open", json!({"id": id}));
+    let card = room.s(0).doc().unwrap().nodes().find(|n| n.name == "Card").unwrap().id;
+    let pinned = |s: &mut Session| s.doc().unwrap().comments.iter().find(|c| c.first.text == "On the card").and_then(|c| c.anchor);
+    assert_eq!(pinned(room.s(0)), Some(card));
+    // The version has the card under the id the branch gave it: its comment stays on it.
+    let versions = ok(room.s(0), "version.list", json!({}));
+    let saved = versions.as_array().unwrap().iter().find(|v| v["name"] == "With the card").unwrap()["id"].clone();
+    ok(room.s(0), "version.restore", json!({"id": saved}));
+    let doc = room.s(0).doc().unwrap();
+    assert_eq!(doc.nodes().filter(|n| n.name == "Card").map(|n| n.id).collect::<Vec<_>>(), [card], "one card, under one id");
+    assert_eq!(pinned(room.s(0)), Some(card), "the comment stays on the card");
+    ok(room.s(0), "branch.merge", json!({"id": id}));
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    let merged = doc.nodes().find(|n| n.name == "Card").unwrap().id;
+    assert_eq!(doc.comments.iter().find(|c| c.first.text == "On the card").and_then(|c| c.anchor), Some(merged), "and merges on it");
+}
+
+#[test]
+fn a_pattern_fill_on_a_text_range_follows_its_source_layers_new_id() {
+    let mut room = Room::new(base(), 2, 31);
+    room.settle();
+    let (mut o, uid) = offline_session(&base());
+    let tile = NodeId(ok(&mut o, "shape.ellipse", json!({"x": 900, "y": 0, "width": 20, "height": 20, "name": "Tile"}))["id"].as_u64().unwrap());
+    let text = NodeId(ok(&mut o, "text.create", json!({"text": "Tiled words", "x": 900, "y": 100}))["id"].as_u64().unwrap());
+    // The first five characters filled with a pattern of the new layer.
+    if let figcraft_doc::NodeKind::Text(t) = &mut o.doc_mut().unwrap().node_mut(text).unwrap().kind {
+        let mut style = t.style.clone();
+        style.fills = Some(vec![figcraft_color::Paint::pattern(tile.0)]);
+        t.runs = vec![figcraft_doc::StyleRun { start: 0, end: 5, style }];
+    }
+    ok(&mut o, "doc.switch", json!({"index": 0}));
+    let id = bring(&mut room, 1, &o, uid);
+    ok(room.s(1), "branch.merge", json!({"id": id}));
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    let merged = doc.nodes().find(|n| n.name == "Tile").unwrap().id;
+    assert_ne!(merged, tile, "the source layer has a new id");
+    let t = doc
+        .nodes()
+        .find_map(|n| match &n.kind {
+            figcraft_doc::NodeKind::Text(t) if t.characters == "Tiled words" => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    let sources: Vec<u64> = t
+        .runs
+        .iter()
+        .flat_map(|r| r.style.fills.iter().flatten())
+        .filter_map(|p| if let figcraft_color::PaintKind::Pattern(pt) = &p.kind { Some(pt.source) } else { None })
+        .collect();
+    assert_eq!(sources, [merged.0], "the range's pattern tiles the merged layer");
+}
+
+#[test]
+fn a_pattern_paint_style_follows_its_source_layers_new_id() {
+    let mut room = Room::new(base(), 2, 29);
+    room.settle();
+    let (mut o, uid) = offline_session(&base());
+    let tile = NodeId(ok(&mut o, "shape.ellipse", json!({"x": 900, "y": 0, "width": 20, "height": 20, "name": "Tile"}))["id"].as_u64().unwrap());
+    let swatch =
+        NodeId(ok(&mut o, "shape.rectangle", json!({"x": 950, "y": 0, "width": 40, "height": 40, "name": "Swatch"}))["id"].as_u64().unwrap());
+    o.doc_mut().unwrap().node_mut(swatch).unwrap().fills = vec![figcraft_color::Paint::pattern(tile.0)];
+    ok(&mut o, "style.create", json!({"type": "paint", "name": "Tiles", "from": swatch}));
+    ok(&mut o, "doc.switch", json!({"index": 0}));
+    let id = bring(&mut room, 1, &o, uid);
+    ok(room.s(1), "branch.merge", json!({"id": id}));
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    let merged = doc.nodes().find(|n| n.name == "Tile").unwrap().id;
+    assert_ne!(merged, tile, "the source layer has a new id");
+    let style = doc.styles.iter().find(|st| st.name == "Tiles").unwrap();
+    let figcraft_doc::StyleKind::Paint { paints } = &style.kind else { panic!("a paint style") };
+    let sources: Vec<u64> =
+        paints.iter().filter_map(|p| if let figcraft_color::PaintKind::Pattern(pt) = &p.kind { Some(pt.source) } else { None }).collect();
+    assert_eq!(sources, [merged.0], "the style's pattern tiles the merged layer");
+}
+
+#[test]
+fn review_shows_the_conflicts_merging_or_updating_an_offline_branch_goes_by() {
+    // The review's conflicts are what Merge asks for, and what Update from main asks for.
+    for cmd in ["branch.merge", "branch.updateFromMain"] {
+        let mut room = Room::new(base(), 2, 23);
+        room.settle();
+        let (_, r) = frame_and_rect(room.server.document());
+        // Person 0 makes a frame on main and links the rectangle to it.
+        let theirs = ok(room.s(0), "frame.create", json!({"x": 900, "y": 0, "width": 100, "height": 100}))["id"].clone();
+        ok(room.s(0), "proto.interaction.add", json!({"id": r, "dest": theirs}));
+        room.settle();
+        // A branch made outside the session in person 0's id space does the same: the same frame
+        // id, the same link, until it is given its frame a new id.
+        let (mut o, uid) = offline_session(&base());
+        let mine = ok(&mut o, "frame.create", json!({"x": 900, "y": 0, "width": 100, "height": 100}))["id"].clone();
+        assert_eq!(mine, theirs);
+        ok(&mut o, "proto.interaction.add", json!({"id": r, "dest": mine}));
+        ok(&mut o, "doc.switch", json!({"index": 0}));
+        let id = bring(&mut room, 1, &o, uid);
+        let keys = conflict_keys(room.s(1), &id);
+        assert!(!keys.is_empty(), "the review shows the link as a conflict");
+        match room.s(1).execute(cmd, &json!({"id": id})) {
+            Err(crate::EngineError::Disabled(_, why)) => {
+                for k in &keys {
+                    assert!(why.contains(k.as_str()), "{cmd}: {why} names {k}");
+                }
+            }
+            other => panic!("expected {cmd} to ask for the same conflicts, got {other:?}"),
+        }
+        let picks: Map<String, Value> = keys.iter().map(|k| (k.clone(), json!("branch"))).collect();
+        ok(room.s(1), cmd, json!({"id": id, "resolutions": picks}));
+        if cmd == "branch.updateFromMain" {
+            // The branch has main's frame and its own, under a new id, and links to its own.
+            let s = room.s(1);
+            let main_uid = s.docs[crate::branches::file_tab(s)].uid;
+            let head = crate::branches::current(s, main_uid).into_iter().find(|b| b.id == id).unwrap().head;
+            let frames: Vec<NodeId> =
+                head.nodes().filter(|n| !base().contains(n.id) && matches!(n.kind, figcraft_doc::NodeKind::Frame)).map(|n| n.id).collect();
+            assert_eq!(frames.len(), 2, "both frames are on the branch");
+            let own = frames.iter().find(|f| f.0 != theirs.as_u64().unwrap()).unwrap();
+            assert!(serde_json::to_string(&head.node(r).unwrap().interactions).unwrap().contains(&own.0.to_string()));
+            assert_eq!(conflict_keys(room.s(1), &id), Vec::<String>::new());
+            ok(room.s(1), "branch.merge", json!({"id": id}));
+        }
+        room.settle();
+        room.check();
+        let doc = room.server.document();
+        let frames: Vec<NodeId> =
+            doc.nodes().filter(|n| !base().contains(n.id) && matches!(n.kind, figcraft_doc::NodeKind::Frame)).map(|n| n.id).collect();
+        assert_eq!(frames.len(), 2, "{cmd}: both frames are there");
+        let link = serde_json::to_string(&doc.node(r).unwrap().interactions).unwrap();
+        let new_frame = frames.iter().find(|f| f.0 != theirs.as_u64().unwrap()).unwrap();
+        assert!(link.contains(&new_frame.0.to_string()), "{cmd}: the branch's link goes to its own frame: {link}");
+    }
 }
 
 /// The live fuzz test: three people edit with random real commands (export settings and guides
-/// included) while one of them works on a branch; every conflict resolved for a random side, the
-/// merge goes through the server as it is and everyone converges on it.
+/// included) while one of them works on a branch, made in the session or (every other seed) made
+/// outside it with new layers, styles, variables and comments of its own; every conflict resolved
+/// for a random side, the merge goes through the server as it is and everyone converges on it.
 #[test]
 fn random_edits_on_a_branch_merge_into_a_live_session() {
-    let (mut created, mut conflicted) = (0, 0);
-    for seed in 0..8 {
+    let (mut created, mut conflicted, mut offline_merges) = (0, 0, 0);
+    for seed in 0..12 {
         let mut room = Room::new(base_with_lists(), 3, seed);
         let mut rng = Rng::new(seed + 50);
-        let id = ok(room.s(0), "branch.create", json!({}))["id"].as_str().unwrap().to_string();
+        // A branch made outside the session is brought by a random person: its id space may be
+        // theirs or another's.
+        let offline = seed % 2 == 1;
+        let who = if offline { rng.below(3) } else { 0 };
+        let mut away = offline.then(|| offline_branch_session(room.s(who).doc().unwrap()));
+        let id = match &away {
+            Some((o, uid)) => crate::branches::current(o, *uid)[0].id.clone(),
+            None => ok(room.s(0), "branch.create", json!({}))["id"].as_str().unwrap().to_string(),
+        };
         for _ in 0..30 {
             let i = rng.below(3);
-            let (cmd, params) = random_edit(room.s(i).doc().unwrap(), &mut rng, true);
-            let _ = room.s(i).execute(cmd, &params);
+            // The branch's author edits the branch: on its own tab, in the session or outside it.
+            let s = match &mut away {
+                Some((o, _)) if i == who => o,
+                _ => room.s(i),
+            };
+            let (cmd, params) = random_edit(s.doc().unwrap(), &mut rng, true);
+            let _ = s.execute(cmd, &params);
             if rng.chance(0.3) {
                 room.settle();
             }
         }
         room.settle();
-        let keys = conflict_keys(room.s(0), &id);
+        if let Some((o, uid)) = &away {
+            let branch = crate::branches::current(o, *uid).remove(0);
+            room.s(who).ds_mut().unwrap().branches_mut().push(branch);
+        }
+        let keys = conflict_keys(room.s(who), &id);
         conflicted += usize::from(!keys.is_empty());
         let picks: Map<String, Value> = keys.into_iter().map(|k| (k, json!(if rng.chance(0.5) { "branch" } else { "main" }))).collect();
         let before = room.server.document().clone();
-        ok(room.s(0), "branch.merge", json!({"id": id, "resolutions": picks}));
-        let merged = room.s(0).doc().unwrap().clone();
+        let s = room.s(who);
+        let main_uid = s.docs[crate::branches::file_tab(s)].uid;
+        let branch_base = crate::branches::current(s, main_uid).into_iter().find(|b| b.id == id).unwrap().base;
+        if let Err(e) = room.s(who).execute("branch.merge", &json!({"id": id, "resolutions": picks})) {
+            panic!("seed {seed}: {e}");
+        }
+        let merged = room.s(who).doc().unwrap().clone();
         assert!(merged.validate().is_empty(), "seed {seed}: {:?}", merged.validate());
         created += usize::from(merged.ids().any(|n| !before.contains(n)));
+        offline_merges += usize::from(offline);
         room.settle();
         room.check();
         assert!(*room.server.document() == merged, "seed {seed}: the server took the merge as it is");
+        // What the branch made (not what it brought back from its base) is in the merging
+        // person's space.
+        let you = me(room.s(who));
+        // (Outside the session, what it brings back from its base too.)
+        let in_base = |n: NodeId| !offline && branch_base.contains(n);
+        for n in merged.ids().filter(|n| !before.contains(*n) && !in_base(*n)) {
+            assert_eq!(space_of(n.0), you, "seed {seed}: layer {n} is in the merging person's space");
+        }
+        let had = |d: &Document, st: &str| d.styles.iter().any(|x| x.id == st);
+        for st in merged.styles.iter().filter(|st| !had(&before, &st.id) && !had(&branch_base, &st.id)) {
+            assert!([0, you].contains(&id_space(&st.id, STYLE_ID_PREFIX)), "seed {seed}: style {}", st.id);
+        }
+        let new_var = |id: &str| before.variables.get_by_id(id).is_none() && branch_base.variables.get_by_id(id).is_none();
+        for v in merged.variables.variables.iter().filter(|v| new_var(&v.id)) {
+            assert!([0, you].contains(&id_space(&v.id, VARIABLE_ID_PREFIX)), "seed {seed}: variable {}", v.id);
+        }
+        let commented = |d: &Document, n: u64| d.comments.iter().any(|c| c.id == n);
+        for c in merged.comments.iter().filter(|c| !commented(&before, c.id) && !commented(&branch_base, c.id)) {
+            assert!([0, you].contains(&space_of(c.id)), "seed {seed}: comment {}", c.id);
+        }
     }
-    assert!(created >= 3 && conflicted >= 2, "{created} merges added layers, {conflicted} had conflicts");
+    assert!(
+        created >= 5 && conflicted >= 2 && offline_merges == 6,
+        "{created} merges added layers, {conflicted} had conflicts, {offline_merges} offline"
+    );
 }
 
 /// No branch command panics on junk parameters in a live session, from the main file's tab or

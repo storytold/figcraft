@@ -117,7 +117,7 @@ fn encode(doc: &Document, pix: &figcraft_render::Pixmap, e: &str) -> CliResult<V
 /// `--strict` has something to hold it to.
 pub(crate) fn export_reports_losses(format: Option<&str>, out: &str) -> bool {
     let format = format.map_or_else(|| ext(out), str::to_ascii_lowercase);
-    matches!(format.as_str(), "fig" | "penpot" | "xml")
+    matches!(format.as_str(), "fig" | "jam" | "penpot" | "xml")
 }
 
 /// Whether `export` to `out` (in `format`, else by its extension) writes Android Vector Drawables.
@@ -125,10 +125,10 @@ pub(crate) fn export_writes_xml(format: Option<&str>, out: &str) -> bool {
     format.map_or_else(|| ext(out), str::to_ascii_lowercase) == "xml"
 }
 
-/// Whether writing a document to `out` reports what it leaves out (.fig, .penpot) or keeps
+/// Whether writing a document to `out` reports what it leaves out (.fig, .jam, .penpot) or keeps
 /// everything (.figcraft), so `--strict` has something to hold it to.
 pub(crate) fn save_reports_losses(out: &str) -> bool {
-    matches!(ext(out).as_str(), "figcraft" | "fig" | "penpot")
+    matches!(ext(out).as_str(), "figcraft" | "fig" | "jam" | "penpot")
 }
 
 /// What writing `out` left out or changed: a note each on stderr or, when `strict`, the failure that
@@ -167,10 +167,24 @@ pub fn write_doc(doc: &Document, page: NodeId, out: &str, strict: bool, io: &mut
         "png" | "jpg" | "jpeg" | "webp" => encode(doc, &render_page(doc, page, 1.0)?, &e)?,
         "pdf" => page_pdf(doc, page, &PrintSettings::default())?,
         "fig" => fig_bytes(doc, out, strict, io)?,
+        "jam" => jam_bytes(doc, out, strict, io)?,
         "penpot" => penpot_bytes(doc, out, strict, io)?,
-        other => return Err(CliError::Usage(format!("unknown output format `.{other}` (figcraft, json, svg, png, jpg, webp, pdf, fig, penpot)"))),
+        other => {
+            return Err(CliError::Usage(format!("unknown output format `.{other}` (figcraft, json, svg, png, jpg, webp, pdf, fig, jam, penpot)")));
+        }
     };
     write(out, &bytes)
+}
+
+/// Board `doc` as a FigJam `.jam` file (experimental) for `out`, with [`notes`] on what was left
+/// out or written as plain layers. A design file is refused.
+fn jam_bytes(doc: &Document, out: &str, strict: bool, io: &mut Io) -> CliResult<Vec<u8>> {
+    if doc.kind != figcraft_doc::FileKind::Board {
+        return Err(CliError::Failed(format!("{out} wasn't written: only a board exports as .jam; export a design file as .fig")));
+    }
+    let (bytes, warnings) = figcraft_engine::cmd::file::jam_bytes(doc).map_err(|e| CliError::Failed(e.to_string()))?;
+    notes(out, warnings, strict, io)?;
+    Ok(bytes)
 }
 
 /// `doc` as a `.fig` file (experimental) for `out`, with [`notes`] on what was left out.
@@ -293,7 +307,7 @@ pub struct Target {
     pub print: PrintSettings,
     /// Android Vector Drawable (XML) only.
     pub vd_compat: VdCompat,
-    /// Fail, writing nothing, when the export would leave something out (`.fig`, `.penpot` and XML).
+    /// Fail, writing nothing, when the export would leave something out (`.fig`, `.jam`, `.penpot` and XML).
     pub strict: bool,
     /// An app project's folder layout (`file.exportLayers`): flat, flutter, ios or android.
     pub layout: Option<String>,
@@ -311,9 +325,9 @@ fn folder_ids(doc: &Document, page: NodeId, target: Option<NodeId>) -> Vec<NodeI
 
 pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> {
     let layout = t.layout.as_deref().filter(|l| *l != "flat");
-    // A layout writes a folder: an image, `.fig` or `.penpot` file name would write something else.
+    // A layout writes a folder: an image, `.fig`, `.jam` or `.penpot` file name would write something else.
     if let Some(layout) = layout
-        && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "penpot"))
+        && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "jam" | "penpot"))
     {
         return Err(CliError::Usage(format!("--layout {layout} writes a folder: give --out a folder, not {out}")));
     }
@@ -321,6 +335,12 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     // `.fig`: the whole file.
     if t.format.as_deref().map_or(ext(out) == "fig", |f| f.eq_ignore_ascii_case("fig")) {
         write(out, &fig_bytes(&doc, out, t.strict, io)?)?;
+        outln!(io, "{out}");
+        return Ok(0);
+    }
+    // `.jam`: the whole board.
+    if t.format.as_deref().map_or(ext(out) == "jam", |f| f.eq_ignore_ascii_case("jam")) {
+        write(out, &jam_bytes(&doc, out, t.strict, io)?)?;
         outln!(io, "{out}");
         return Ok(0);
     }
@@ -333,7 +353,7 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     let (scale, node, print) = (t.scale, t.node.as_deref(), &t.print);
     let fmt = match t.format.as_deref() {
         Some(f) => image_format(&f.to_ascii_lowercase())
-            .ok_or_else(|| CliError::Usage(format!("unknown --format `{f}` (png|jpg|svg|webp|pdf|xml|fig|penpot)")))?,
+            .ok_or_else(|| CliError::Usage(format!("unknown --format `{f}` (png|jpg|svg|webp|pdf|xml|fig|jam|penpot)")))?,
         None => image_format(&ext(out)).unwrap_or(ExportFormat::Png),
     };
     let target = node.map(|q| find_node(&doc, page, q)).transpose()?;
