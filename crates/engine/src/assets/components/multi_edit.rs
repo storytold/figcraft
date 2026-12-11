@@ -309,7 +309,8 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
     // Outer layers first: a resize places the children by their constraints, and their own edits
     // start from there.
     plans.sort_by_key(|p| before.ancestors(p.twin).len());
-    let twins: Vec<NodeId> = plans.iter().map(|p| p.twin).collect();
+    // Typing sets a text's chars, not its typography: only its text variable lets go (below).
+    let twins: Vec<NodeId> = plans.iter().filter(|p| p.typed.is_none()).map(|p| p.twin).collect();
     let bound = styles::bound_before(doc, &twins);
     for p in plans {
         let twin = p.twin;
@@ -323,6 +324,9 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
             let mut n = apply(&orig, &changes, p.fills);
             if let (Some(chars), NodeKind::Text(t)) = (&p.typed, &mut n.kind) {
                 splice(t, chars);
+                if orig.kind.text().is_some_and(|o| o.characters != t.characters) {
+                    n.bound.remove("characters");
+                }
             }
             if let Some(m) = moved {
                 n.transform = m.on(&orig);
@@ -398,14 +402,90 @@ fn rebound(doc: &Document, old: &Node, new: &Node, binds: &[(&str, bool)], links
     out
 }
 
-/// Text `t` given the characters `chars`, keeping its own styling: the chars that differ replaced
-/// (as one span, between what both start and end with), the new ones styled as where they go.
+/// Text `t` given the characters `chars`, keeping its own styling: each span of chars that differs
+/// replaced on its own (the chars both keep stay as they are), the new ones styled as where they go.
 fn splice(t: &mut TextData, chars: &str) {
     let (a, b): (Vec<char>, Vec<char>) = (t.characters.chars().collect(), chars.chars().collect());
     let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
-    let typed: String = b[pre..b.len() - suf].iter().collect();
-    t.replace_range(pre, a.len() - suf, &typed);
+    let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    // shortcut: past this many edits in one go the middle is replaced as one span; raise it if a
+    // real session types more apart.
+    let spans = kept(am, bm, 2_000).map_or_else(|| vec![(0, am.len(), 0, bm.len())], |keep| changed_spans(&keep, am.len(), bm.len()));
+    // Last first: the earlier spans keep their places.
+    for (a0, a1, b0, b1) in spans.into_iter().rev() {
+        t.replace_range(pre + a0, pre + a1, &bm[b0..b1].iter().collect::<String>());
+    }
+}
+
+/// The chars `a` and `b` have in common, in order, as pairs of their indices: a longest common
+/// subsequence (Myers' diff), or None when they differ by more than `max` chars inserted or removed.
+fn kept(a: &[char], b: &[char], max: usize) -> Option<Vec<(usize, usize)>> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    // For each number of edits `d`, the furthest `x` reached on each diagonal `k` (-d..=d).
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let at = |v: &Vec<isize>, d: isize, k: isize| v[(k + d) as usize];
+    for d in 0..=max.min(a.len() + b.len()) as isize {
+        let mut v = vec![0isize; 2 * d as usize + 1];
+        for k in (-d..=d).step_by(2) {
+            let mut x = match trace.last() {
+                None => 0,
+                Some(p) if k == -d || (k != d && at(p, d - 1, k - 1) < at(p, d - 1, k + 1)) => at(p, d - 1, k + 1),
+                Some(p) => at(p, d - 1, k - 1) + 1,
+            };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                (x, y) = (x + 1, y + 1);
+            }
+            v[(k + d) as usize] = x;
+            if x >= n && y >= m {
+                trace.push(v);
+                return Some(backtrack(&trace, n, m));
+            }
+        }
+        trace.push(v);
+    }
+    None
+}
+
+/// The common chars [`kept`] found, walked back from the end of both.
+fn backtrack(trace: &[Vec<isize>], n: isize, m: isize) -> Vec<(usize, usize)> {
+    let at = |d: isize, k: isize| trace[d as usize][(k + d) as usize];
+    let (mut x, mut y) = (n, m);
+    let mut keep = Vec::new();
+    for d in (0..trace.len() as isize).rev() {
+        // Where this edit's run of common chars starts, and where the previous edit ended.
+        let ((sx, sy), prev) = if d == 0 {
+            ((0, 0), (0, 0))
+        } else {
+            let k = x - y;
+            let down = k == -d || (k != d && at(d - 1, k - 1) < at(d - 1, k + 1));
+            let pk = if down { k + 1 } else { k - 1 };
+            let (px, py) = (at(d - 1, pk), at(d - 1, pk) - pk);
+            // The edit: one char of `b` inserted (down) or one of `a` removed.
+            (if down { (px, py + 1) } else { (px + 1, py) }, (px, py))
+        };
+        while x > sx && y > sy {
+            (x, y) = (x - 1, y - 1);
+            keep.push((x as usize, y as usize));
+        }
+        (x, y) = prev;
+    }
+    keep.reverse();
+    keep
+}
+
+/// The spans between the chars kept (`keep`, from [`kept`]): `a[a0..a1]` becomes `b[b0..b1]`.
+fn changed_spans(keep: &[(usize, usize)], n: usize, m: usize) -> Vec<(usize, usize, usize, usize)> {
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    for &(x, y) in keep.iter().chain(std::iter::once(&(n, m))) {
+        if x > i || y > j {
+            out.push((i, x, j, y));
+        }
+        (i, j) = (x + 1, y + 1);
+    }
+    out
 }
 
 /// Whether the edit changed a vector's path other than by scaling it with its box (a resize): a
@@ -690,6 +770,24 @@ fn find(doc: &Document, root: NodeId, path: &[(String, usize)]) -> Option<NodeId
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_changed_spans_turn_one_text_into_the_other_and_keep_what_both_have() {
+        let cases = [("Big deal", "ABig deal!"), ("Big deal", "deal"), ("", "new"), ("old", ""), ("Label", "Total"), ("a b c", "x b y c z")];
+        for (a, b) in cases {
+            let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+            let keep = kept(&ac, &bc, 100).unwrap();
+            assert!(keep.iter().all(|&(x, y)| ac[x] == bc[y]), "{a} → {b}: kept chars match");
+            let mut out = ac.clone();
+            for (a0, a1, b0, b1) in changed_spans(&keep, ac.len(), bc.len()).into_iter().rev() {
+                out.splice(a0..a1, bc[b0..b1].iter().copied());
+            }
+            assert_eq!(out, bc, "{a} → {b}");
+        }
+        let kept_both_ends = kept(&"Big deal".chars().collect::<Vec<_>>(), &"ABig deal!".chars().collect::<Vec<_>>(), 100).unwrap();
+        assert_eq!(kept_both_ends.len(), 8, "typing at both ends keeps every char between");
+        assert!(kept(&['a'; 50], &['b'; 50], 10).is_none(), "past the limit there is no answer");
+    }
 
     #[test]
     fn a_name_holding_a_separator_is_not_a_nested_layer() {

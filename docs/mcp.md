@@ -1348,8 +1348,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   wrap command edits while editing; a text style applied so stays whole, paragraph spacing
   included, as do the variables such styling lets go of, and other commands' layer-wide fields
   still go over. Of text edited on the canvas or through `text.edit.*` only the typing goes over,
-  into each matching text's own styled text (the changed characters replaced, the new ones styled
-  as where they land). A library's style or variable
+  into each matching text's own styled text: each changed span is replaced on its own, the new
+  characters styled as where they land, and the characters both keep keep their styling and
+  variables (only a variable bound to the text itself lets go). A library's style or variable
   counts once per layer that takes it, and a library variable unbound counts once per layer it
   leaves. A move or turn goes to each
   layer from where it is, along the parent's axes; a new size resizes each layer as the W and H

@@ -958,6 +958,43 @@ fn typing_into_a_word_keeps_the_counterparts_own_formatting() {
 }
 
 #[test]
+fn typing_at_both_ends_keeps_the_counterparts_formatting_between() {
+    let mut s = Session::new();
+    let (label_s, label_l) = big_deal(&mut s);
+    let rest = sizes(&s, label_l)[4];
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::textedit::begin(&mut s, label_s, Some(0), false).unwrap();
+    crate::canvas::textedit::insert(&mut s, "A").unwrap();
+    crate::canvas::textedit::set_caret(&mut s, 9, false).unwrap();
+    crate::canvas::textedit::insert(&mut s, "!").unwrap();
+    crate::canvas::textedit::end(&mut s).unwrap();
+    assert_eq!(text(&s, label_l).characters, "ABig deal!", "the other Label took both");
+    let got = sizes(&s, label_l);
+    assert!(got[1..4].iter().all(|z| *z == 40.0) && got[4..9].iter().all(|z| *z == rest), "and kept its own sizes between: {got:?}");
+}
+
+#[test]
+fn deleting_a_word_leaves_the_counterparts_font_size_variable() {
+    let mut s = Session::new();
+    let (label_s, label_l) = big_deal(&mut s);
+    // The other Label's "Big" stays a range of its own: underlined.
+    ex(&mut s, "text.style", json!({"id": label_l, "start": 0, "end": 3, "textDecoration": "underline"}));
+    ex(&mut s, "variable.createCollection", json!({"name": "T"}));
+    ex(&mut s, "variable.create", json!({"collection": "T", "name": "body", "type": "number", "value": 16}));
+    ex(&mut s, "variable.bind", json!({"ids": [label_l], "field": "fontSize", "variable": "body"}));
+    assert!(node(&s, label_l).bound.contains_key("fontSize") && !text(&s, label_l).runs.is_empty());
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::textedit::begin(&mut s, label_s, Some(0), false).unwrap();
+    crate::canvas::textedit::set_caret(&mut s, 4, true).unwrap();
+    crate::canvas::textedit::key(&mut s, "Backspace", false, false, false).unwrap();
+    crate::canvas::textedit::end(&mut s).unwrap();
+    assert_eq!(text(&s, label_l).characters, "deal", "the other Label lost the word");
+    assert!(node(&s, label_l).bound.contains_key("fontSize"), "but kept its variable");
+    ex(&mut s, "variable.set", json!({"variable": "body", "value": 20}));
+    assert!(sizes(&s, label_l).iter().all(|z| *z == 20.0), "which still sizes it: {:?}", sizes(&s, label_l));
+}
+
+#[test]
 fn typing_through_the_text_commands_takes_the_text_but_not_the_styling() {
     let mut s = Session::new();
     let (label_s, label_l) = big_deal(&mut s);
