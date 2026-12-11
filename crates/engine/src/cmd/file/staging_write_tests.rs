@@ -88,9 +88,10 @@ fn a_failed_write_leaves_the_destination_alone_and_cleans_up() {
     assert!(write(&taken.to_string_lossy(), b"payload").is_err());
     assert!(taken.is_dir());
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no staging file left behind");
-    // A missing parent directory fails without creating anything anywhere.
-    assert!(write(&d.join("no").join("such.svg").to_string_lossy(), b"payload").is_err());
-    assert!(!d.join("no").exists());
+    // A missing parent directory is created by the write (#3559): the file
+    // lands where the caller asked, with the payload intact.
+    assert!(write(&d.join("no").join("such.svg").to_string_lossy(), b"payload").is_ok());
+    assert_eq!(std::fs::read(d.join("no").join("such.svg")).unwrap(), b"payload");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
