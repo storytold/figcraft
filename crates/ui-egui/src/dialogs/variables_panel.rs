@@ -175,13 +175,18 @@ fn bulk_run(app: &mut FigApp, label: &str, vars: &[&Variable], step: impl Fn(&Va
     }
 }
 
-/// The context menu of a row that is part of a selection of several: delete, move to a group and
-/// scope act on all of them.
-fn bulk_menu(app: &mut FigApp, ui: &mut Ui, st: &mut Editor, coll_groups: &[String], vars: &[&Variable]) {
+/// The context menu of a row that is part of a selection of several: group, delete, move to a
+/// group and scope act on all of them.
+fn bulk_menu(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st: &mut Editor, vars: &[&Variable]) {
     let n = vars.len();
+    let coll_groups = groups(view.in_collection(&coll.id).map(|x| x.name.as_str()));
     if menu_item(ui, tr("Edit variables"), "") {
         st.bulk_edit = vars.iter().map(|v| v.id.clone()).collect();
         st.bulk_tab = 0;
+        ui.close();
+    }
+    if menu_item(ui, &trn("Group {n} variables", n, &[]), "") {
+        group_selection(app, view, coll, vars, st);
         ui.close();
     }
     if menu_item(ui, &trn("Delete {n} variables", n, &[]), "") {
@@ -1083,6 +1088,41 @@ fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec
     distinct.then_some((to, moves))
 }
 
+/// What grouping the variables `sel` (of the collection's variables `members`) does: a new group
+/// "Group" (the next free number when taken) in the deepest group holding all of them, and each
+/// one's (id, new name), keeping its path below that group ("a/x" and "a/b/y" become "a/Group/x"
+/// and "a/Group/b/y"). None when `sel` is empty or inherited (named in the collection it extends),
+/// or when a new name would be too long.
+fn new_group(members: &[&Variable], sel: &[&Variable]) -> Option<(String, Vec<(String, String)>)> {
+    if sel.is_empty() || sel.iter().any(|v| v.extends.is_some()) {
+        return None;
+    }
+    let mut parent = group_of(&sel[0].name);
+    while !sel.iter().all(|v| parent.is_empty() || v.name.starts_with(&format!("{parent}/"))) {
+        parent = group_of(parent);
+    }
+    let path = |n: &str| if parent.is_empty() { n.to_string() } else { format!("{parent}/{n}") };
+    let leaf = unique("Group", |n| {
+        let full = path(n);
+        members.iter().any(|v| v.name == full || v.name.starts_with(&format!("{full}/")))
+    });
+    let to = path(&leaf);
+    let rest = |v: &Variable| if parent.is_empty() { v.name.clone() } else { v.name[parent.len() + 1..].to_string() };
+    let moves: Vec<(String, String)> = sel.iter().map(|v| (v.id.clone(), format!("{to}/{}", rest(v)))).collect();
+    (!moves.iter().any(|(_, n)| too_long(n))).then_some((to, moves))
+}
+
+/// Put the variables `sel` of `coll` in a new group (see [`new_group`]) as one undo step, and
+/// start renaming the group in the sidebar.
+fn group_selection(app: &mut FigApp, view: &View, coll: &Collection, sel: &[&Variable], st: &mut Editor) {
+    let members: Vec<&Variable> = view.in_collection(&coll.id).collect();
+    let Some((to, moves)) = new_group(&members, sel) else { return };
+    let steps: Vec<Value> = moves.iter().map(|(id, name)| json!({"command": "variable.update", "params": {"variable": id, "name": name}})).collect();
+    if app.run("command.batch", json!({"label": "Group variables", "commands": steps})).is_some() {
+        start_rename(st, Rename::Group(coll.id.clone(), to));
+    }
+}
+
 /// Whether `name` is longer than a variable's name can be: `variable.update` would cut it, so a
 /// drop refuses it instead.
 fn too_long(name: &str) -> bool {
@@ -1676,8 +1716,7 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
         }
         let closed = crate::right::row_menu(&resp, r, |ui| {
             if let Some(vars) = bulk_ids(view, st, v) {
-                let coll_groups = groups(view.in_collection(&coll.id).map(|x| x.name.as_str()));
-                bulk_menu(app, ui, st, &coll_groups, &vars);
+                bulk_menu(app, ui, view, coll, st, &vars);
                 return;
             }
             if menu_item(ui, tr("Edit variable"), "") {
@@ -1694,6 +1733,10 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
             }
             if menu_item(ui, tr("Duplicate"), "") {
                 app.run("variable.duplicate", json!({"variable": v.id}));
+                ui.close();
+            }
+            if !inherited && menu_item(ui, tr("Group variable"), "") {
+                group_selection(app, view, coll, &[v], st);
                 ui.close();
             }
             move_items(app, ui, "variable.move", |down| step_move(view, coll, st, v, down));
@@ -2126,7 +2169,7 @@ fn bulk_details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Edit
 
 #[cfg(test)]
 mod tests {
-    use super::{Sort, SortKeys, drop_plan, group_drop, group_renames, groups, header_widths, sort_keys, sort_rows, tri};
+    use super::{Sort, SortKeys, drop_plan, group_drop, group_renames, groups, header_widths, new_group, sort_keys, sort_rows, tri};
     use figcraft_engine::Session;
     use serde_json::json;
 
@@ -2241,6 +2284,44 @@ mod tests {
         let (renamed, moves) = group_renames(&members, g, new)?;
         let by_name = |id: &str| vars.iter().find(|v| v.id == id).unwrap().name.clone();
         Some((renamed, moves.into_iter().map(|(id, n)| (by_name(&id), n)).collect()))
+    }
+
+    /// What grouping the variables named `sel` among `names` (numbers in one collection) does, by name.
+    fn grouped(names: &[&str], sel: &[&str]) -> Option<(String, Vec<(String, String)>)> {
+        let mut s = figcraft_engine::Session::new();
+        s.execute("variable.createCollection", &serde_json::json!({"name": "Theme"})).unwrap();
+        for n in names {
+            s.execute("variable.create", &serde_json::json!({"collection": "Theme", "name": n, "type": "number", "value": 1})).unwrap();
+        }
+        let vars = &s.doc().unwrap().variables.variables;
+        let members: Vec<_> = vars.iter().collect();
+        let picked: Vec<_> = vars.iter().filter(|v| sel.contains(&v.name.as_str())).collect();
+        let (to, moves) = new_group(&members, &picked)?;
+        let by_name = |id: &str| vars.iter().find(|v| v.id == id).unwrap().name.clone();
+        Some((to, moves.into_iter().map(|(id, n)| (by_name(&id), n)).collect()))
+    }
+
+    #[test]
+    fn grouping_variables_nests_them_in_a_free_group_where_they_all_are() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            grouped(&["x", "y", "z"], &["x", "y"]),
+            Some(("Group".into(), vec![pair("x", "Group/x"), pair("y", "Group/y")])),
+            "ungrouped variables group at the top level"
+        );
+        assert_eq!(
+            grouped(&["a/x", "a/b/y", "Group/z"], &["a/x", "a/b/y"]),
+            Some(("a/Group".into(), vec![pair("a/x", "a/Group/x"), pair("a/b/y", "a/Group/b/y")])),
+            "inside the deepest group holding them all, keeping their subgroups"
+        );
+        assert_eq!(
+            grouped(&["Group/z", "Group 2", "a/x"], &["a/x"]).map(|(to, _)| to),
+            Some("a/Group".into()),
+            "a single variable groups inside its own group"
+        );
+        assert_eq!(grouped(&["Group/z", "Group 2", "x"], &["x"]).map(|(to, _)| to), Some("Group 3".into()), "a taken name takes the next number");
+        assert_eq!(grouped(&["a/x", "b/y"], &["a/x", "b/y"]).map(|(to, _)| to), Some("Group".into()), "no shared group: the top level");
+        assert_eq!(grouped(&["x"], &[]), None);
     }
 
     #[test]
