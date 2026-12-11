@@ -374,6 +374,27 @@ fn a_rounded_shape_strokes_only_the_side_asked_for() {
     }
 }
 
+/// #3572: a stroke set on one side paints when the overall stroke weight is 0.
+#[test]
+fn one_sided_stroke_paints_at_zero_weight() {
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.align = StrokeAlign::Inside;
+    n.stroke.weight = 0.0;
+    n.stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+    let pix = render_view(&d, p, &view(120, 80), &Options::default()).unwrap();
+    // The 1 px bar on the bottom edge paints; no other edge is stroked.
+    for x in 0..100 {
+        assert_eq!(px(&pix, x, 59), [0, 0, 0, 255], "x {x}");
+    }
+    for (x, y) in [(50, 0), (0, 30), (99, 30), (50, 58)] {
+        assert_eq!(px(&pix, x, y), [255, 255, 255, 255], "({x}, {y})");
+    }
+}
 #[test]
 fn mask_clips_siblings() {
     let mut d = figcraft_doc::Document::new("t");

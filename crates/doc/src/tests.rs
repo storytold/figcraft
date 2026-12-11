@@ -1163,3 +1163,36 @@ fn remove_children_removes_every_subtree_and_keeps_the_parent() {
     assert!(!doc.contains(inner) && !doc.contains(leaf));
     assert!(doc.get(frame).unwrap().children.is_empty());
 }
+/// #3572: a per-side stroke weight makes the stroke show at a zero overall weight on the kinds that
+/// paint per-side strokes; on the other kinds a weight of 0 stays invisible.
+#[test]
+fn zero_weight_stroke_is_visible_only_with_side_weights() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let frame = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let line = d.create(p, NodeKind::Line, "L", 0.0, 0.0, 100.0, 0.0).unwrap();
+    let ellipse = d.create(p, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "E", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let paint = |d: &mut Document, id: NodeId| {
+        let n = d.get_mut(id).unwrap();
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::from_hex("FF0000").unwrap())];
+        n.stroke.weight = 0.0;
+    };
+    for id in [frame, line, ellipse] {
+        paint(&mut d, id);
+        assert!(!d.get(id).unwrap().has_visible_stroke(), "{id:?}: weight 0 with no sides");
+    }
+    // A side weight shows on a box-like kind at a zero overall weight.
+    d.get_mut(frame).unwrap().stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+    assert!(d.get(frame).unwrap().has_visible_stroke());
+    // The other kinds draw no per-side strokes: weight 0 stays invisible however the sides read.
+    for id in [line, ellipse] {
+        d.get_mut(id).unwrap().stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+        assert!(!d.get(id).unwrap().has_visible_stroke(), "{id:?}: sides are not drawn");
+    }
+    // All sides zero: nothing paints, even on a box-like kind.
+    d.get_mut(frame).unwrap().stroke.sides = Some([0.0; 4]);
+    assert!(!d.get(frame).unwrap().has_visible_stroke());
+    // An overall weight still shows on every kind.
+    d.get_mut(line).unwrap().stroke.weight = 2.0;
+    assert!(d.get(line).unwrap().has_visible_stroke());
+}
