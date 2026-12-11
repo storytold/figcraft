@@ -464,6 +464,11 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     if crate::widgets::checkbox(ui, app.ui.find_all_pages, tr("All pages")) {
                         app.ui.find_all_pages = !app.ui.find_all_pages;
                     }
+                    if crate::widgets::checkbox(ui, app.ui.find_names, tr("Layer names")) {
+                        app.ui.find_names = !app.ui.find_names;
+                    }
+                });
+                ui.horizontal(|ui| {
                     let shown = tr(FIND_TYPES.iter().find(|(id, _)| *id == app.ui.find_type).map_or("All types", |(_, label)| label));
                     let resp = crate::widgets::dropdown(ui, shown, 120.0, None);
                     crate::a11y::combo(&resp, tr("Layer type"), shown, crate::a11y::menu_open(&resp));
@@ -489,7 +494,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             && !find.is_empty()
         {
             let scope = if app.ui.find_all_pages { "all" } else { "page" };
-            let mut p = json!({"find": find, "layerNames": !rep, "scope": scope, "type": app.ui.find_type});
+            // Find and Replace all search the same layers, so Replace all changes what Find shows.
+            let mut p = json!({"find": find, "layerNames": app.ui.find_names, "scope": scope, "type": app.ui.find_type});
             if rep {
                 p["replace"] = json!(replace);
             }
@@ -670,5 +676,49 @@ fn interface_size(app: &mut FigApp, ui: &mut egui::Ui, chosen: f64) {
             &[("size", &crate::ui_scale::percent(chosen as f32)), ("drawn", &crate::ui_scale::percent(app.ui.ui_scale.zoom))],
         );
         crate::widgets::label(ui, &note, t.text_secondary);
+    }
+}
+
+#[cfg(test)]
+mod find_window_tests {
+    use egui::accesskit::Role;
+    use egui::pos2;
+    use figcraft_doc::NodeId;
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    use crate::layers_drag_tests::Ui;
+
+    fn create(s: &mut Session, cmd: &str, p: serde_json::Value) -> NodeId {
+        NodeId(s.execute(cmd, &p).unwrap()["id"].as_u64().unwrap())
+    }
+
+    /// Clicks the button named `label`, found in the AccessKit tree.
+    fn click(u: &mut Ui, label: &str) {
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let b = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Button && n.label() == Some(label)).and_then(|n| n.bounds()).expect(label);
+        let p = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        u.button(p, true);
+        u.button(p, false);
+        u.frame(vec![]);
+    }
+
+    /// With a frame filter, Replace all renames the frames Find shows and leaves text layers alone.
+    #[test]
+    fn replace_all_changes_the_filtered_layers_find_shows() {
+        let mut s = Session::new();
+        let t = create(&mut s, "text.create", json!({"text": "Card", "x": 0, "y": 0}));
+        let f = create(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 50, "height": 50, "name": "Card"}));
+        let mut u = Ui::new(s);
+        u.app.ui.find = Some(("card".into(), "Tile".into()));
+        u.app.ui.find_type = "frame";
+        click(&mut u, "Find");
+        assert_eq!(u.app.session.ds().unwrap().selection, vec![f], "Find shows the frame");
+        click(&mut u, "Replace all");
+        let doc = u.app.session.doc().unwrap();
+        assert_eq!(doc.node(f).unwrap().name, "Tile", "Replace all renames what Find showed");
+        assert_eq!(doc.node(t).unwrap().kind.text().unwrap().characters, "Card", "the filter keeps text layers out");
     }
 }

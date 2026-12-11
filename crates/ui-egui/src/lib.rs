@@ -864,6 +864,8 @@ pub struct UiState {
     pub find_all_pages: bool,
     /// Find and replace's layer type (an `edit.findReplace` `type`); empty for all types.
     pub find_type: &'static str,
+    /// Find and replace also matches (and Replace all renames) layer names, not only text.
+    pub find_names: bool,
     /// The Rename layers dialog (several layers), while open.
     pub batch_rename: Option<dialogs::BatchRenameUi>,
     pub left_collapsed: bool,
@@ -1067,6 +1069,7 @@ impl Default for UiState {
             find: None,
             find_all_pages: false,
             find_type: "",
+            find_names: true,
             batch_rename: None,
             left_collapsed: false,
             nav_bar_out: false,

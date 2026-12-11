@@ -737,8 +737,14 @@ fn find_replace_type_filter_limits_matches() {
     assert_eq!(find(&mut s, "frame"), json!([f]));
     assert_eq!(find(&mut s, "text"), json!([t]));
     assert_eq!(find(&mut s, "instance"), json!([]));
-    assert!(s.execute("edit.findReplace", &json!({"find": "card", "type": "bogus"})).is_err());
-    assert!(s.execute("edit.findReplace", &json!({"find": "card", "scope": "bogus"})).is_err());
+    let bad = [json!({"type": "bogus"}), json!({"scope": "bogus"}), json!({"type": ["frame"]}), json!({"type": {}}), json!({"scope": ["all"]})];
+    for extra in bad {
+        let mut p = json!({"find": "card", "replace": "x", "layerNames": true});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(s.execute("edit.findReplace", &p).is_err(), "{extra} is refused");
+        assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters, "Card", "{extra} changes nothing");
+        assert_eq!(s.doc().unwrap().node(f).unwrap().name, "Card", "{extra} changes nothing");
+    }
 }
 
 /// Damaged and too-old `.sketch` data sent to the file commands (which the junk sweep skips) fail

@@ -61,13 +61,14 @@ pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     // Line breaks stored as the editor stores them (CRLF, CR, U+2028 and U+2029 become LF).
     let replace = string(p, "replace").map(|r| crate::cmd::props::normalize_line_endings(&r));
     let names = boolean(p, "layerNames").unwrap_or(false);
-    let kind = string(p, "type").filter(|t| !t.is_empty() && t != "all");
+    // `parse` refuses a `type` or `scope` that is not a string, so a malformed filter never widens the search.
+    let kind = parse::<String>("edit.findReplace", p, "type")?.filter(|t| !t.is_empty() && t != "all");
     if let Some(t) = &kind
         && !FIND_TYPES.contains(&t.as_str())
     {
         return Err(bad("edit.findReplace", format!("unknown `type` {t:?}: one of {}", FIND_TYPES.join(", "))));
     }
-    let pages = match string(p, "scope").as_deref() {
+    let pages = match parse::<String>("edit.findReplace", p, "scope")?.as_deref() {
         None | Some("page") => vec![s.page()?],
         Some("all") => s.doc()?.pages.clone(),
         Some(o) => return Err(bad("edit.findReplace", format!("unknown `scope` {o:?}: page or all"))),
