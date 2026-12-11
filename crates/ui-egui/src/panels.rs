@@ -9,6 +9,7 @@ pub mod icons_panel;
 pub mod layers;
 pub mod layout_panel;
 pub mod list_drag;
+pub mod markdown_panel;
 pub mod mind_outline;
 pub mod proto_editor;
 pub mod proto_media;

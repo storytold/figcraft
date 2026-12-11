@@ -29,6 +29,10 @@ pub struct Prefs {
     pub nudge_small: f64,
     pub nudge_big: f64,
     pub keep_tool: bool,
+    /// Rectangles, ellipses, polygons and stars drawn with their tools take the top solid fill of
+    /// the selected layer instead of the default grey (`pref.shapeColorFromSelection`, off by
+    /// default).
+    pub shape_color_from_selection: bool,
     pub rename_duplicates: bool,
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
@@ -166,6 +170,9 @@ pub struct Prefs {
     /// The saved pens for board ink (`tool.pens`), at most [`crate::board::MAX_PENS`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_pens")]
     pub ink_pens: Vec<crate::board::InkPen>,
+    /// The music this computer plays while a board's timer runs (`board.timerMusic`).
+    #[serde(deserialize_with = "crate::timer_music::read")]
+    pub timer_music: crate::timer_music::TimerMusic,
     /// Recently run actions (the Actions palette's Recents), newest first, at most
     /// [`MAX_RECENT_ACTIONS`]. Entries are `command:<id>`, `plugin:<plugin>/<command>` or
     /// `widget:<plugin>`.
@@ -249,6 +256,7 @@ impl Default for Prefs {
             nudge_small: 1.0,
             nudge_big: 10.0,
             keep_tool: false,
+            shape_color_from_selection: false,
             rename_duplicates: false,
             highlight_on_hover: true,
             number_keys_opacity: true,
@@ -293,6 +301,7 @@ impl Default for Prefs {
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             ink_pens: Vec::new(),
+            timer_music: Default::default(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),

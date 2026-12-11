@@ -81,6 +81,26 @@ Every subcommand takes `--no-system-fonts` (or set `FIGCRAFT_NO_SYSTEM_FONTS=1`,
 app honours too) to use only the built-in fonts, for renders that come out the same on every
 machine, e.g. in CI.
 
+Text set in a family that isn't installed draws in a stand-in: a close installed family for
+well-known UI and code families (SF Pro in Inter, Menlo in a monospaced font), else the default
+face. `FIGCRAFT_FONT_STAND_INS` names stand-ins of your own, checked before the built-in ones. It
+is read once, when fonts are first indexed, by the CLI, the MCP server and the desktop app alike:
+
+```sh
+FIGCRAFT_FONT_STAND_INS="SF Pro=Pretendard,Inter;Menlo=JetBrains Mono" figcraft-cli render design.fig -o out.png
+```
+
+Each `;`-separated entry is a missing family, `=`, then the installed families to draw it with, best
+first, separated by `,`. Names are matched however they are spelt (case, spaces and hyphens). The
+text draws in the first of them that is installed; when none is, the built-in stand-in and then
+the default face apply. Only what draws changes: the family is still reported as missing (`info`
+prints its `missing font` line, naming the stand-in) and the layers keep its name. Entries that
+aren't `Family=A,B`, name an empty or overlong family, or name the family for itself are ignored;
+`text.standIns` lists why under `notes`, and also notes an entry none of whose families is
+installed (it is kept, so a family installed later draws). In a script, `text.standIn`, `text.standIns` and
+`text.clearStandIn` set, list and clear them for the rest of the run
+([mcp.md](mcp.md) describes them, beside `text.missingFonts`).
+
 On Linux and other Unix systems except macOS, user fonts are read from
 `$XDG_DATA_HOME/fonts`, or `$HOME/.local/share/fonts` when `XDG_DATA_HOME` is unset,
 empty or relative. The legacy `$HOME/.fonts` directory is also scanned.
@@ -340,6 +360,14 @@ them and `file.newFromTemplate` opens one as the document the following steps (a
 echo '[{"command": "file.newFromTemplate", "params": {"template": "dashboard"}}]' > start.json
 figcraft-cli run start.json --out dashboard.figcraft
 figcraft-cli export dashboard.figcraft -o dashboard.png
+```
+
+A step can export too. This writes the first page's Motion timeline as JSON for developers (the
+format is under Motion as JSON in [MCP server](mcp.md)):
+
+```sh
+echo '[{"command": "motion.export", "params": {"format": "json", "path": "motion.json"}}]' > export-motion.json
+figcraft-cli run export-motion.json --in app.figcraft
 ```
 
 ### Confining a run: `--automation-read-root DIR` / `--automation-write-root DIR`

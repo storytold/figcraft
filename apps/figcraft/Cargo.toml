@@ -21,6 +21,8 @@ figcraft-text = { workspace = true }
 craft-window = { workspace = true }
 # The suite's settings folder: `FIGCRAFT_CONFIG_DIR`, a portable marker, then the platform folder.
 craft-settings = { workspace = true }
+# The project library's file: replaced atomically and flushed with its folder (src/projects_store.rs).
+craft-atomic = { workspace = true }
 # Shared nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { workspace = true }
 # The control channel's token and the ArtCraft Launcher's agents switch (src/agents.rs).
@@ -41,6 +43,12 @@ arboard = { workspace = true, features = ["image-data", "wayland-data-control"] 
 webbrowser = { workspace = true }
 image = { workspace = true }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+
+# The board timer's music (src/sound.rs): the default sound output through WASAPI on Windows and
+# Core Audio on macOS (Apache-2.0). Linux and the BSDs use `pulseaudio` below instead, as cpal's
+# ALSA backend would need the system's ALSA development library to build.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal = { version = "0.18", default-features = false }
 
 # The system's reduce-motion setting (UISettings.AnimationsEnabled), interface language
 # (GlobalizationPreferences.Languages), controllers for prototypes (Gaming.Input.Gamepad) and the
@@ -72,6 +80,11 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 # which account this process runs as. `getuid` through `libc` needs unsafe, which the workspace
 # forbids; rustix is already in the build at this version, and this adds only its `process` module.
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# The board timer's music on Linux and the BSDs (src/sound.rs): the PulseAudio protocol (which
+# PipeWire serves too) in pure Rust (MIT), and a minimal executor for its few async calls
+# (Apache-2.0 OR MIT).
+pulseaudio = "0.3"
+pollster = "1"
 
 # Finder double-clicks, Open With, Dock drops and `open -a FigCraft file.figcraft` arrive as a
 # kAEOpenDocuments Apple event, which winit 0.30 doesn't handle. This crate (also used by GridCraft,

@@ -103,6 +103,26 @@ pub struct Editor {
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
     bulk_tab: usize,
+    /// The selected row is scrolled to when next drawn (a document's link opened it).
+    reveal: bool,
+    /// The row ([`collection_id`], [`group_id`], [`variable_id`]) that takes the keyboard when it is
+    /// next drawn, as the rename field does (see [`start_rename`]).
+    focus: Option<Id>,
+    /// The row whose menu, opened from the keyboard, started the rename: it takes the keyboard back
+    /// when the rename ends.
+    rename_from: Option<Id>,
+}
+
+impl Editor {
+    /// The menu the keyboard opened on the row `id` closed: the row takes the keyboard back, after
+    /// the rename if the menu started one.
+    fn give_back(&mut self, id: Id) {
+        if self.rename.is_some() {
+            self.rename_from = Some(id);
+        } else {
+            self.focus = Some(id);
+        }
+    }
 }
 
 /// A click on row `id`: plain selects only it, Shift extends from the anchor to it through the
@@ -155,9 +175,25 @@ fn bulk_run(app: &mut FigApp, label: &str, vars: &[&Variable], step: impl Fn(&Va
     }
 }
 
-/// The context menu of a row that is part of a selection of several: delete, move to a group and
-/// scope act on all of them.
-fn bulk_menu(app: &mut FigApp, ui: &mut Ui, st: &mut Editor, coll_groups: &[String], vars: &[&Variable]) {
+/// The Move to new group menu item, for the variables `vars` (in table order): the table then shows
+/// the group they are in, with them selected. One undo step (see [`new_group`]).
+fn new_group_item(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, vars: &[&Variable], st: &mut Editor) {
+    let Some((group, steps)) = new_group(view.vars, coll, vars) else { return };
+    if menu_item(ui, tr("Move to new group"), "") {
+        if app.run("command.batch", json!({"label": "Move variables", "commands": steps})).is_some() {
+            st.group = Some(group);
+            // The new names may not match the search, which would hide the rows and deselect them.
+            st.query.clear();
+            st.selected = vars.iter().map(|v| v.id.clone()).collect();
+            st.anchor = st.selected.first().cloned();
+        }
+        ui.close();
+    }
+}
+
+/// The context menu of a row that is part of a selection of several: delete, move to a group (a
+/// new one or one of the collection's) and scope act on all of them.
+fn bulk_menu(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, vars: &[&Variable], st: &mut Editor) {
     let n = vars.len();
     if menu_item(ui, tr("Edit variables"), "") {
         st.bulk_edit = vars.iter().map(|v| v.id.clone()).collect();
@@ -170,7 +206,9 @@ fn bulk_menu(app: &mut FigApp, ui: &mut Ui, st: &mut Editor, coll_groups: &[Stri
     }
     // Many groups make the menu taller than the window: the rows after Delete scroll.
     let max_h = ui.ctx().content_rect().height() * 0.6;
+    let coll_groups = groups(view.in_collection(&coll.id).map(|x| x.name.as_str()));
     egui::ScrollArea::vertical().id_salt("variables_bulk_menu_scroll").max_height(max_h).show(ui, |ui| {
+        new_group_item(app, ui, view, coll, vars, st);
         let moves = std::iter::once(None).chain(coll_groups.iter().map(|g| Some(g.as_str())));
         for g in moves {
             let label = g.map_or_else(|| tr("Move out of any group").to_string(), |g| trf("Move to group {group}", &[("group", &g)]));
@@ -215,6 +253,11 @@ impl Editor {
     /// An editor showing `collection` (id or name; the first one when None or unknown).
     pub fn on(collection: Option<String>) -> Self {
         Editor { collection, ..Default::default() }
+    }
+
+    /// An editor showing this file's variable `id` of `collection`, selected and scrolled to.
+    pub fn at_variable(collection: String, id: String) -> Self {
+        Editor { collection: Some(collection), anchor: Some(id.clone()), selected: vec![id], reveal: true, ..Default::default() }
     }
 
     /// An editor showing a collection of enabled library `library` (id or name).
@@ -339,6 +382,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if st.group_drag.as_ref().is_some_and(|(c, _)| st.collection.as_ref() != Some(c)) {
         st.group_drag = None;
     }
+    let due = st.focus;
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let (min, max) = limits(screen);
@@ -375,6 +419,13 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         });
     details(app, ctx, &doc.variables, &mut st);
     bulk_details(app, ctx, &doc.variables, &mut st);
+    // The row due the keyboard is gone (deleted from its menu): the collection shown takes it.
+    if due.is_some() && st.focus == due {
+        st.focus = coll.map(|c| collection_id(view, c)).filter(|id| due != Some(*id));
+    }
+    if st.focus.is_some() {
+        ctx.request_repaint();
+    }
     app.ui.variables = open.then_some(st);
 }
 
@@ -534,17 +585,81 @@ fn rename_id(target: &Rename) -> Id {
 fn start_rename(st: &mut Editor, target: Rename) {
     st.rename = Some(target);
     st.rename_start = true;
+    st.rename_from = None;
 }
 
 /// The inline editor of a rename in progress: the new name once committed. The rename ends when
-/// the editor closes.
+/// the editor closes; ended from the keyboard, it gives the keyboard back to the row it came from.
 fn rename_field(ui: &mut Ui, st: &mut Editor, target: &Rename, value: &str, rect: Rect, font: egui::FontId) -> Option<String> {
     let start = std::mem::take(&mut st.rename_start);
     let (out, open) = widgets::rename_field(ui, rename_id(target), value, rect, font, start);
     if !open {
         st.rename = None;
+        st.focus = st.rename_from.take().filter(|_| ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)));
     }
     out
+}
+
+/// The egui id of collection `c`'s row in the sidebar. The rows' ids are their own rather than
+/// their place's, so a row that moves keeps the keyboard.
+fn collection_id(view: &View, c: &Collection) -> Id {
+    Id::unique(("vars_collection", view.id(), &c.id))
+}
+
+/// The egui id of the row of `coll`'s group `g` ("" = All variables) in the sidebar.
+fn group_id(view: &View, coll: &Collection, g: &str) -> Id {
+    Id::unique(("vars_group", view.id(), &coll.id, g))
+}
+
+/// The egui id of variable `v`'s row in the table.
+fn variable_id(view: &View, v: &Variable) -> Id {
+    Id::unique(("vars_variable", view.id(), &v.id))
+}
+
+/// What the keyboard and a screen reader get of the row `resp` (its visible part `r`), drawn last:
+/// the name it shows, with its whole path when it shows only the last part, its state, and a ring
+/// while it has the focus. It is scrolled to when it takes the focus, which it does now if it is
+/// due it ([`Editor::focus`]).
+fn focus_row(ui: &Ui, resp: &egui::Response, r: Rect, (name, path): (&str, &str), selected: bool, st: &mut Editor) {
+    crate::a11y::list_item(resp, name, selected);
+    if path != name {
+        crate::a11y::describe(resp, path);
+    }
+    let due = st.focus == Some(resp.id);
+    if due {
+        st.focus = None;
+        resp.request_focus();
+    }
+    if due || resp.gained_focus() {
+        scroll_to_row(ui, r);
+    }
+    if resp.has_focus() {
+        crate::a11y::own_focus(resp);
+        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, Tokens::get(ui.ctx()).focus), StrokeKind::Inside);
+    }
+}
+
+/// Scroll the list to its row `r` and the rows beside it, so `r` is clear of the fade at the edges.
+fn scroll_to_row(ui: &Ui, r: Rect) {
+    ui.scroll_to_rect(r.expand2(vec2(0.0, r.height())), None);
+}
+
+/// Alt+Down (`Some(true)`) or Alt+Up (`Some(false)`) pressed this frame, taken from the input.
+fn take_step(ui: &Ui) -> Option<bool> {
+    let pressed = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, key));
+    if pressed(egui::Key::ArrowDown) { Some(true) } else { pressed(egui::Key::ArrowUp).then_some(false) }
+}
+
+/// Move up and Move down menu items running `cmd`, each where `step` (down?) has params for it.
+fn move_items(app: &mut FigApp, ui: &mut Ui, cmd: &str, step: impl Fn(bool) -> Option<Value>) {
+    for (label, key, down) in [(tr_noop("Move up"), "Alt+ArrowUp", false), (tr_noop("Move down"), "Alt+ArrowDown", true)] {
+        if let Some(p) = step(down)
+            && menu_item(ui, tr(label), &crate::toolbar::pretty_shortcut(key))
+        {
+            app.run(cmd, p);
+            ui.close();
+        }
+    }
 }
 
 /// The first of `base`, `base 2`, `base 3`… that `taken` doesn't hold.
@@ -656,12 +771,26 @@ fn library_title(ui: &mut Ui, name: &str) {
     resp.on_hover_text(tr("Library: its variables are read-only here; edit them in the library file and publish it"));
 }
 
+/// The `variable.moveCollection` params that move collection `c` one place up (or `down`) in the
+/// list; None at its end.
+fn step_collection(view: &View, c: &Collection, down: bool) -> Option<Value> {
+    let i = view.collections.iter().position(|x| x.id == c.id)?;
+    let before = if down {
+        view.collections.get(i + 1)?;
+        view.collections.get(i + 2)
+    } else {
+        Some(view.collections.get(i.checked_sub(1)?)?)
+    };
+    Some(json!({"collection": c.id, "before": before.map(|x| &x.id)}))
+}
+
 /// One collection in the sidebar (with its groups while selected).
 fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st: &mut Editor) {
     let t = Tokens::get(ui.ctx());
     // This file's collections drag to a new place in the list.
     let sense = if view.editable() { Sense::click_and_drag() } else { Sense::click() };
-    let (r, resp) = ui.allocate_exact_size(vec2(SIDEBAR_W, 30.0), sense);
+    let (r, _) = ui.allocate_exact_size(vec2(SIDEBAR_W, 30.0), Sense::hover());
+    let resp = ui.interact(r, collection_id(view, c), sense);
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Ok(ds) = app.session.ds()
     {
@@ -699,8 +828,18 @@ fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st
     if view.editable() && resp.double_clicked() {
         start_rename(st, target.clone());
     }
-    // A library's collections only extend; this file's also rename and delete.
-    crate::right::context_popup(&resp).show(|ui| {
+    focus_row(ui, &resp, r, (&c.name, &c.name), selected, st);
+    // Alt+Up / Alt+Down move the focused collection one place, as they move a variable.
+    if view.editable()
+        && resp.has_focus()
+        && let Some(down) = take_step(ui)
+        && let Some(p) = step_collection(view, c, down)
+    {
+        app.run("variable.moveCollection", p);
+        st.focus = Some(resp.id);
+    }
+    // A library's collections only extend; this file's also rename, move and delete.
+    let closed = crate::right::row_menu(&resp, r, |ui| {
         if view.editable() && menu_item(ui, tr("Rename"), "") {
             start_rename(st, target.clone());
             ui.close();
@@ -710,6 +849,7 @@ fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st
             ui.close();
         }
         if view.editable() {
+            move_items(app, ui, "variable.moveCollection", |down| step_collection(view, c, down));
             sort_items(app, ui, "variable.sortCollections", json!({}));
         }
         if view.editable() && menu_item(ui, tr("Delete collection"), "") {
@@ -717,6 +857,9 @@ fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st
             ui.close();
         }
     });
+    if closed {
+        st.give_back(resp.id);
+    }
     if selected {
         group_rows(app, ui, view, c, st);
     }
@@ -745,9 +888,16 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     let members: Vec<&Variable> = view.in_collection(&coll.id).collect();
     let names: Vec<&str> = members.iter().map(|v| v.name.as_str()).collect();
     let list = groups(names.iter().copied());
-    if list.is_empty() {
-        // No group left (the last grouped variable went during the drag, say): none drags.
+    // The group shown is gone (an undo took it back, say): the table shows every variable again.
+    if st.group.as_ref().is_some_and(|g| !list.contains(g)) {
+        st.group = None;
+    }
+    // A group drag ends once its group is gone (its variables deleted during the drag, say), so a
+    // group made later under that name never moves in its place.
+    if st.group_drag.as_ref().is_some_and(|(_, g)| !list.contains(g)) {
         st.group_drag = None;
+    }
+    if list.is_empty() {
         return;
     }
     // A drag whose release nothing saw ends before a row here takes it. (`keys` ends one on
@@ -765,7 +915,8 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     for g in rows {
         // A group drags (onto another, to nest in it); every row takes drops.
         let sense = if view.editable() && g.is_some() { Sense::click_and_drag() } else { Sense::click() };
-        let (slot, resp) = ui.allocate_exact_size(vec2(SIDEBAR_W, 26.0), sense);
+        let (slot, _) = ui.allocate_exact_size(vec2(SIDEBAR_W, 26.0), Sense::hover());
+        let resp = ui.interact(slot, group_id(view, coll, g.map_or("", String::as_str)), sense);
         let r = slot.shrink2(vec2(8.0, 0.0));
         let on = st.group.as_ref() == g;
         if on {
@@ -785,6 +936,7 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         let name_r = Rect::from_min_max(pos2(x, r.min.y + 3.0), pos2(r.max.x - 28.0, r.max.y - 3.0));
         let Some(g) = g else {
             ui.painter().text(name_r.left_center(), Align2::LEFT_CENTER, label, regular(11.0), t.text_secondary);
+            focus_row(ui, &resp, r, (label, label), on, st);
             if resp.clicked() {
                 st.group = None;
             }
@@ -792,12 +944,15 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         };
         let target = Rename::Group(coll.id.clone(), g.clone());
         if view.editable() && st.rename.as_ref() == Some(&target) {
-            if let Some(new) = rename_field(ui, st, &target, label, name_r, regular(11.0)) {
-                rename_group(app, &members, g, &new, st);
+            if let Some(new) = rename_field(ui, st, &target, label, name_r, regular(11.0))
+                && let Some(renamed) = rename_group(app, &members, g, &new, st)
+            {
+                st.focus = st.focus.map(|_| group_id(view, coll, &renamed));
             }
         } else {
             ui.painter().with_clip_rect(name_r).text(name_r.left_center(), Align2::LEFT_CENTER, label, regular(11.0), t.text);
         }
+        focus_row(ui, &resp, r, (label, g), on, st);
         if resp.clicked() {
             st.group = Some(g.clone());
         }
@@ -813,7 +968,8 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         if resp.double_clicked() {
             start_rename(st, target.clone());
         }
-        crate::right::context_popup(&resp).show(|ui| {
+        let mut path = g.clone();
+        let closed = crate::right::row_menu(&resp, r, |ui| {
             if menu_item(ui, tr("Rename group"), "") {
                 start_rename(st, target.clone());
                 ui.close();
@@ -821,6 +977,23 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
             if menu_item(ui, tr("Duplicate group"), "") {
                 duplicate_group(app, &members, &list, g);
                 ui.close();
+            }
+            // Where a drop would take it: All variables (the top level) and the other groups.
+            let onto = || std::iter::once("").chain(list.iter().map(String::as_str));
+            if onto().any(|onto| group_drop(&members, g, onto).is_some()) {
+                crate::right::submenu(ui, tr("Move to"), |ui| {
+                    for onto in onto() {
+                        let Some(plan) = group_drop(&members, g, onto) else { continue };
+                        let resp = crate::right::menu_row(ui, if onto.is_empty() { tr("All variables") } else { onto }, "", 0.0, |_, _, _| {});
+                        if resp.gained_focus() {
+                            scroll_to_row(ui, resp.rect);
+                        }
+                        if resp.clicked() {
+                            path = move_group(app, g, plan, st).unwrap_or_else(|| g.clone());
+                            ui.close();
+                        }
+                    }
+                });
             }
             sort_items(app, ui, "variable.sort", json!({"collection": coll.id, "group": g}));
             if menu_item(ui, tr("Delete group"), "") {
@@ -836,6 +1009,9 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
                 ui.close();
             }
         });
+        if closed {
+            st.give_back(group_id(view, coll, &path));
+        }
     }
     // The dragged group's name follows the pointer.
     if let (Some((_, dg)), Some(p)) = (st.group_drag.as_ref(), pos) {
@@ -865,20 +1041,25 @@ fn drop_on_group(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, 
             app.run("command.batch", json!({"label": "Move variables", "commands": steps}));
         }
     } else if let Some((_, dg)) = st.group_drag.clone()
-        && let Some((to, moves)) = group_drop(members, &dg, onto)
+        && let Some(plan) = group_drop(members, &dg, onto)
     {
         outline(ui);
         if released {
             st.group_drag = None;
-            let steps: Vec<Value> =
-                moves.iter().map(|(id, name)| json!({"command": "variable.update", "params": {"variable": id, "name": name}})).collect();
-            let shown =
-                st.group.as_deref().filter(|s| *s == dg || s.starts_with(&format!("{dg}/"))).map(|s| tidy_name(&format!("{to}{}", &s[dg.len()..])));
-            if app.run("command.batch", json!({"label": "Move group", "commands": steps})).is_some() && shown.is_some() {
-                st.group = shown;
-            }
+            move_group(app, &dg, plan, st);
         }
     }
+}
+
+/// Move group `g` as [`group_drop`] planned, in one undo step: the table keeps showing the group it
+/// showed. The group's new path, as its variables' names have it; None when it didn't move.
+fn move_group(app: &mut FigApp, g: &str, (to, moves): (String, Vec<(String, String)>), st: &mut Editor) -> Option<String> {
+    let steps: Vec<Value> = moves.iter().map(|(id, name)| json!({"command": "variable.update", "params": {"variable": id, "name": name}})).collect();
+    app.run("command.batch", json!({"label": "Move group", "commands": steps}))?;
+    if let Some(s) = st.group.as_deref().filter(|s| *s == g || s.starts_with(&format!("{g}/"))) {
+        st.group = Some(tidy_name(&format!("{to}{}", &s[g.len()..])));
+    }
+    Some(tidy_name(&to))
 }
 
 /// What renaming group `g` (of the variables `members`) to `new` does: the group's new path and
@@ -917,14 +1098,17 @@ fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec
     if onto == g || onto.starts_with(&format!("{g}/")) || group_of(g) == onto {
         return None;
     }
-    let path = |n: &str| if onto.is_empty() { n.to_string() } else { format!("{onto}/{n}") };
+    // As the names are kept: ` b ` and `b` are then one place, whose groups the name must not join.
+    let path = |n: &str| tidy_name(&format!("{onto}/{n}"));
     let leaf = tidy_name(g.rsplit('/').next().unwrap_or(g));
-    if leaf.is_empty() {
+    if leaf.is_empty() || path(&leaf) == g {
         return None;
     }
     let leaf = unique(&leaf, |n| {
-        let full = path(n);
-        members.iter().any(|v| v.name == full || v.name.starts_with(&format!("{full}/")))
+        [format!("{onto}/{n}"), path(n)].iter().any(|full| {
+            let inside = format!("{full}/");
+            members.iter().any(|v| v.name == *full || v.name.starts_with(&inside))
+        })
     });
     let to = path(&leaf);
     let prefix = format!("{g}/");
@@ -954,19 +1138,17 @@ fn too_long(name: &str) -> bool {
 }
 
 /// Rename group `g` of a collection (its variables `members`) to `new` (see [`group_renames`]):
-/// every variable under it moves along, in one undo step.
-fn rename_group(app: &mut FigApp, members: &[&Variable], g: &str, new: &str, st: &mut Editor) {
-    let Some((renamed, moves)) = group_renames(members, g, new) else {
-        return;
-    };
+/// every variable under it moves along, in one undo step. Its new path; None when nothing changed.
+fn rename_group(app: &mut FigApp, members: &[&Variable], g: &str, new: &str, st: &mut Editor) -> Option<String> {
+    let (renamed, moves) = group_renames(members, g, new)?;
     let steps: Vec<serde_json::Value> =
         moves.iter().map(|(id, name)| json!({"command": "variable.update", "params": {"variable": id, "name": name}})).collect();
     let prefix = format!("{g}/");
-    if app.run("command.batch", json!({"label": "Rename group", "commands": steps})).is_some()
-        && st.group.as_deref().is_some_and(|s| s == g || s.starts_with(&prefix))
-    {
+    app.run("command.batch", json!({"label": "Rename group", "commands": steps}))?;
+    if st.group.as_deref().is_some_and(|s| s == g || s.starts_with(&prefix)) {
         st.group = st.group.as_ref().map(|s| format!("{renamed}{}", &s[g.len()..]));
     }
+    Some(renamed)
 }
 
 /// Copy group `g` (its variables `members`, every mode, scope and setting) as the group named
@@ -1229,28 +1411,26 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     if !st.drag.is_empty() && (!can_drag(view, st) || ui.input(|i| !(i.pointer.primary_down() || i.pointer.primary_released()))) {
         st.drag.clear();
     }
-    // Escape clears the selection (unless a field has the keyboard).
+    // Escape clears the selection (unless a field has the keyboard, or a row's menu is open).
     if !st.selected.is_empty()
         && st.rename.is_none()
         && !crate::a11y::field_focused(ui.ctx())
+        && !egui::Popup::is_any_open(ui.ctx())
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         st.selected.clear();
     }
-    // Alt+Up / Alt+Down move the one selected variable past its neighbour in its group.
+    // Alt+Up / Alt+Down move the one selected variable past its neighbour in its group (with a row
+    // focused, that row's: see `var_row`).
     if let [id] = st.selected.as_slice()
         && view.editable()
         && st.rename.is_none()
         && !crate::a11y::field_focused(ui.ctx())
         && let Some(v) = view.vars.get_by_id(id)
+        && let Some(down) = take_step(ui)
+        && let Some(p) = step_move(view, coll, st, v, down)
     {
-        let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
-        let up = !down && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
-        if (up || down)
-            && let Some(p) = step_move(view, coll, st, v, down)
-        {
-            app.run("variable.move", p);
-        }
+        app.run("variable.move", p);
     }
     let width = (NAME_W + coll.modes.len() as f32 * MODE_W + 40.0).max(ui.available_width());
     egui::ScrollArea::both().id_salt("vars_table").auto_shrink([false, false]).show(ui, |ui| {
@@ -1382,6 +1562,23 @@ fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], g: &str, at: O
     (!steps.is_empty()).then_some(steps)
 }
 
+/// A new group for the variables `picked` (in table order) of `coll`, made in the group of the first
+/// one: its path, the first free of "New group", "New group 2"…, and the commands that put them in
+/// it (see [`drop_plan`]), where the stored list has them. None when one can't go there.
+fn new_group(vars: &Variables, coll: &Collection, picked: &[&Variable]) -> Option<(String, Vec<Value>)> {
+    let parent = tidy_name(group_of(&picked.first()?.name));
+    let path = |n: &str| if parent.is_empty() { n.to_string() } else { format!("{parent}/{n}") };
+    let names: Vec<String> = vars.variables.iter().filter(|v| v.collection == coll.id).map(|v| tidy_name(&v.name)).collect();
+    // The English name is document content, as a new variable's is.
+    let group = path(&unique("New group", |n| {
+        let full = path(n);
+        names.iter().any(|x| x.strip_prefix(&full).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    }));
+    let ids: Vec<String> = picked.iter().map(|v| v.id.clone()).collect();
+    let steps = drop_plan(vars, coll, &ids, &group, None)?;
+    Some((group, steps))
+}
+
 /// Draw a collection's mode header row with rename, duplicate, reorder and delete actions
 /// and an add-mode button when the collection is editable and not extended.
 fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st: &mut Editor, width: f32) {
@@ -1472,8 +1669,12 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
     let editable = view.editable();
     // A row drags from anywhere the value cells leave free.
     let sense = if can_drag(view, st) { Sense::click_and_drag() } else { Sense::click() };
-    let (r, resp) = ui.allocate_exact_size(vec2(width, ROW_H), sense);
+    let (r, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
+    let resp = ui.interact(r, variable_id(view, v), sense);
     let selected = editable && st.selected.contains(&v.id);
+    if selected && std::mem::take(&mut st.reveal) {
+        ui.scroll_to_rect(r, Some(egui::Align::Center));
+    }
     if selected {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
     } else if resp.hovered() || (editable && st.details.as_deref() == Some(v.id.as_str())) {
@@ -1508,6 +1709,9 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
         let cell = Rect::from_min_max(pos2(x + 4.0, r.center().y - 12.0), pos2(x + MODE_W - 8.0, r.center().y + 12.0));
         value_cell(app, ui, view, v, coll, &m.id, cell);
     }
+    // Before the menu, as the other rows do: after a delete from it, this row is gone when the
+    // focus it asks for is due.
+    focus_row(ui, &resp, r, (v.name.rsplit('/').next().unwrap_or(&v.name), &v.name), selected, st);
     if editable {
         // A drag (with the primary button) carries the selection when the row is part of a
         // selection of several, else the row alone, which it selects.
@@ -1530,10 +1734,17 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
         if !inherited && resp.double_clicked() && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x < name_r.max.x) {
             start_rename(st, target.clone());
         }
-        crate::right::context_popup(&resp).show(|ui| {
+        if resp.has_focus()
+            && bulk_ids(view, st, v).is_none()
+            && let Some(down) = take_step(ui)
+            && let Some(p) = step_move(view, coll, st, v, down)
+        {
+            app.run("variable.move", p);
+            st.focus = Some(resp.id);
+        }
+        let closed = crate::right::row_menu(&resp, r, |ui| {
             if let Some(vars) = bulk_ids(view, st, v) {
-                let coll_groups = groups(view.in_collection(&coll.id).map(|x| x.name.as_str()));
-                bulk_menu(app, ui, st, &coll_groups, &vars);
+                bulk_menu(app, ui, view, coll, &vars, st);
                 return;
             }
             if menu_item(ui, tr("Edit variable"), "") {
@@ -1552,19 +1763,16 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
                 app.run("variable.duplicate", json!({"variable": v.id}));
                 ui.close();
             }
-            for (label, key, down) in [(tr_noop("Move up"), "Alt+ArrowUp", false), (tr_noop("Move down"), "Alt+ArrowDown", true)] {
-                if let Some(p) = step_move(view, coll, st, v, down)
-                    && menu_item(ui, tr(label), &crate::toolbar::pretty_shortcut(key))
-                {
-                    app.run("variable.move", p);
-                    ui.close();
-                }
-            }
+            move_items(app, ui, "variable.move", |down| step_move(view, coll, st, v, down));
+            new_group_item(app, ui, view, coll, &[v], st);
             if !inherited && menu_item(ui, tr("Delete variable"), "") {
                 app.run("variable.delete", json!({"variable": v.id}));
                 ui.close();
             }
         });
+        if closed {
+            st.give_back(resp.id);
+        }
     }
     ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, t.border));
     r
@@ -1985,7 +2193,7 @@ fn bulk_details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Edit
 
 #[cfg(test)]
 mod tests {
-    use super::{Sort, SortKeys, drop_plan, group_drop, group_renames, groups, header_widths, sort_keys, sort_rows, tri};
+    use super::{Sort, SortKeys, drop_plan, group_drop, group_renames, groups, header_widths, new_group, sort_keys, sort_rows, tri};
     use figcraft_engine::Session;
     use serde_json::json;
 
@@ -2143,6 +2351,10 @@ mod tests {
         assert_eq!(to, "brand 2");
         assert_eq!(moves, [("color/brand/primary".to_string(), "brand 2/primary".to_string())]);
         assert_eq!(dropped(&["color/brand/primary"], "color/brand", "color"), None, "already there");
+        // Names are kept trimmed, so a group dropped on ` B ` lands in `B`.
+        let (to, _) = dropped(&["A/g/x", " B /y", "B/g/z"], "A/g", " B ").unwrap();
+        assert_eq!(to, "B/g 2");
+        assert_eq!(dropped(&["B/g/z", " B /y"], "B/g", " B "), None, "it would keep its name");
     }
 
     #[test]
@@ -2212,6 +2424,29 @@ mod tests {
         assert_eq!(planned(&s, &["a/ x "], "space"), Some(vec!["space/x 2".to_string()]), "trimmed, `x` is taken there");
         // A name with nothing after its last slash would land beside the group, not in it.
         assert_eq!(planned(&s, &["b/y/"], "space"), None);
+    }
+
+    /// The new names the variables named `picked` (in table order) of `names` get in a new group.
+    fn newly_grouped(names: &[&str], picked: &[&str]) -> Option<Vec<String>> {
+        let s = theme(&names.iter().map(|n| (*n, 0.0)).collect::<Vec<_>>());
+        let vars = &s.ds().unwrap().doc.variables;
+        let picked: Vec<_> = picked.iter().map(|n| vars.variables.iter().find(|v| v.name == *n).unwrap()).collect();
+        let (_, steps) = new_group(vars, &vars.collections[0], &picked)?;
+        Some(steps.iter().map(|s| s["params"]["name"].as_str().unwrap().to_string()).collect())
+    }
+
+    #[test]
+    fn a_new_group_goes_into_the_first_ones_group_under_a_free_name_and_takes_them_all() {
+        let got = |names: &[&str], picked: &[&str]| newly_grouped(names, picked).unwrap();
+        assert_eq!(got(&["color/red", "space/4"], &["color/red", "space/4"]), ["color/New group/red", "color/New group/4"]);
+        assert_eq!(got(&["color/red", "a"], &["a", "color/red"]), ["New group/red", "New group/a"], "the top level is first in the table");
+        assert_eq!(got(&["color/brand/a"], &["color/brand/a"]), ["color/brand/New group/a"]);
+        assert_eq!(got(&["a", "New group/b", "New group 2"], &["a"]), ["New group 3/a"], "a group and a variable hold the first two names");
+        assert_eq!(got(&["color/a", "New group/b"], &["color/a"]), ["color/New group/a"], "free in this parent");
+        assert_eq!(got(&["color/4", "space/4"], &["color/4", "space/4"]), ["color/New group/4", "color/New group/4 2"], "none is left out");
+        // Names are kept trimmed, so a group made in ` b ` is in `b`.
+        assert_eq!(got(&[" b /y", "b/New group/z"], &[" b /y"]), ["b/New group 2/y"]);
+        assert_eq!(newly_grouped(&[&format!("{}/a", "g".repeat(495))], &[&format!("{}/a", "g".repeat(495))]), None, "the name would be cut");
     }
 
     #[test]

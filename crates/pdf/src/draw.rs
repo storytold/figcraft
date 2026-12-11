@@ -6,6 +6,7 @@ use figcraft_color::{BlendMode, Gradient, GradientKind, ImagePaint, ImageScaleMo
 use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, StrokeAlign};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 
+use crate::plus_darker::{Scope, own_layer, uses_plus_darker};
 use crate::raster::Raster;
 use krilla::geom::{Path, PathBuilder, Size, Transform};
 use krilla::image::Image;
@@ -54,6 +55,8 @@ pub(crate) struct Exporter<'a> {
     pub(crate) tiling: usize,
     /// The page's frame and the bleed its fills and clip reach out to.
     pub bleed_root: Option<(NodeId, f64)>,
+    /// The scopes being drawn, innermost last: what a plus-darker layer blends with.
+    pub(crate) scopes: Vec<Scope>,
     pub(crate) fonts: HashMap<u32, Option<krilla::text::Font>>,
     images: HashMap<String, Option<(Image, u32, u32)>>,
 }
@@ -104,7 +107,8 @@ pub(crate) fn blend(b: BlendMode) -> Option<krilla::blend::BlendMode> {
         BlendMode::PassThrough | BlendMode::Normal => return None,
         BlendMode::Darken => K::Darken,
         BlendMode::Multiply => K::Multiply,
-        // PDF has no plus-darker/plus-lighter: the nearest separable modes.
+        // PDF has no plus-darker/plus-lighter: the nearest separable modes (plus darker is drawn
+        // as an image where it can be, see `crate::plus_darker`).
         BlendMode::PlusDarker => K::Multiply,
         BlendMode::ColorBurn => K::ColorBurn,
         BlendMode::Lighten => K::Lighten,
@@ -235,6 +239,7 @@ impl<'a> Exporter<'a> {
             mask_scope: 0,
             tiling: 0,
             bleed_root: None,
+            scopes: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
         }
@@ -267,7 +272,13 @@ impl<'a> Exporter<'a> {
         if !affine_ok(xf) {
             return;
         }
-        let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.visible).map(|e| &e.kind).collect();
+        // Plus darker: an image of what the layer does to what lies under it (a pattern whose
+        // source has plus darker is drawn by the renderer, see `pattern_fill`).
+        if self.tiling == 0 && uses_plus_darker(n) && self.place_plus_darker(s, id) {
+            self.plus_darker_links(id, xf, depth);
+            return;
+        }
+        let fx: Vec<&EffectKind> = n.effects.iter().filter(|e| e.shows()).map(|e| &e.kind).collect();
         let op = n.opacity.clamp(0.0, 1.0);
         // Background blur and glass: an image drawn from what lies under the node, under its
         // content (nothing in a soft mask is seen).
@@ -308,7 +319,14 @@ impl<'a> Exporter<'a> {
         if let Some(b) = &back {
             self.place_raster(s, b, 1.0, BlendMode::Normal);
         }
+        let scoped = own_layer(doc, n);
+        if scoped {
+            self.scopes.push(Scope::Layer(id));
+        }
         self.content(s, n, xf, depth, shadows.as_ref().map_or(&[], |sh| sh.inner.as_slice()));
+        if scoped {
+            self.scopes.pop();
+        }
         if op < 1.0 {
             s.pop();
         }
@@ -451,7 +469,7 @@ impl<'a> Exporter<'a> {
                 });
                 if let Some((cp, r)) = clip {
                     s.push_clip_path(&cp, &r);
-                    self.draw_all(s, content, xf, depth);
+                    self.draw_all(s, mask_id, content, xf, depth);
                     s.pop();
                 }
                 return;
@@ -463,7 +481,10 @@ impl<'a> Exporter<'a> {
             let mut sb = s.stream_builder();
             let mut ms = sb.surface();
             self.masking += 1;
+            // The mask is drawn by itself: a blend in it reaches only the mask.
+            self.scopes.push(Scope::Run { mask: None, layers: vec![mask_id] });
             self.node(&mut ms, mask_id, xf, depth + 1, true);
+            self.scopes.pop();
             self.masking -= 1;
             ms.finish();
             sb.finish()
@@ -472,14 +493,17 @@ impl<'a> Exporter<'a> {
             s.draw_graphic(krilla::graphic::Graphic::new(stream.clone(), false));
         }
         s.push_mask(Mask::new(stream, kind));
-        self.draw_all(s, content, xf, depth);
+        self.draw_all(s, mask_id, content, xf, depth);
         s.pop();
     }
 
-    fn draw_all(&mut self, s: &mut Surface, ids: &[NodeId], xf: Affine, depth: usize) {
+    /// The layers mask `mask` applies to: the renderer draws them by themselves first.
+    fn draw_all(&mut self, s: &mut Surface, mask: NodeId, ids: &[NodeId], xf: Affine, depth: usize) {
+        self.scopes.push(Scope::Run { mask: Some(mask), layers: ids.to_vec() });
         for c in ids {
             self.node(s, *c, xf, depth + 1, false);
         }
+        self.scopes.pop();
     }
 
     /// Fill `path` (local space, mapped to the page by `xf`) with one paint on a w×h box.
@@ -583,12 +607,13 @@ impl<'a> Exporter<'a> {
     }
 
     /// A pattern fill as a PDF tiling pattern of the source's vectors; false (draw it as an image
-    /// instead) when the source has effects, which the PDF draws as page-placed images.
+    /// instead) when the source has effects or plus darker, which the PDF draws as page-placed
+    /// images.
     fn pattern_fill(&mut self, s: &mut Surface, kp: &Path, r: FillRule, pt: &PatternPaint, op: f32, size: PaintSize) -> bool {
         let PaintSize { width: w, height: h } = size;
         let doc = self.doc;
         let Some(src) = doc.node(NodeId(pt.source)).filter(|n| !n.is_page()) else { return true };
-        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.visible)) {
+        if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| n.effects.iter().any(|e| e.shows()) || uses_plus_darker(n)) {
             return false;
         }
         let Some(cell) = pt.cell(src.width, src.height, w, h) else { return true };

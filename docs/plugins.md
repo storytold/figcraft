@@ -22,8 +22,9 @@ permissions its manifest asks for, and nothing more.
   (frames with auto layout, text, shapes, images), FigCraft builds it, and a click on one of its
   parts calls the plugin back to redraw it from its state, which is kept in the document. Since
   API 4 a widget can also have editable text fields and a small property menu, since API 5 it
-  can open its plugin's panel, whose buttons and fields redraw it, and since API 6 it can draw
-  lines and SVG pictures.
+  can open its plugin's panel, whose buttons and fields redraw it, since API 6 it can draw
+  lines and SVG pictures, since API 13 it can ask to be called back once after a delay (a
+  timer), and since API 14 its fields can have a placeholder, a length limit and a single line.
 - **Permissions.** The manifest says whether the plugin only reads the document or may edit it, and
   can narrow the commands it may call. FigCraft enforces both. Since API 8 it can also name
   libraries it ships, which it may then enable in the open file, since API 9 web hosts it may
@@ -151,6 +152,41 @@ libraries other than those [a plugin may enable](#using-plugins)) stay closed to
 - A session confined to automation roots (`figcraft-cli mcp`) makes no requests, as it reaches no
   server. The browser build runs no plugins.
 
+**Sending data to the web (API 12).** A plugin that saves to a service (a translation memory, a
+ticket tracker, a design token store) can also ask for `POST`, `PUT`, `PATCH` and `DELETE`, and
+give its requests headers and a body of its own:
+
+```json
+"api": 12,
+"permissions": {"access": "write", "network": {"allowedDomains": ["tokens.example.org"], "methods": ["GET", "POST"]}}
+```
+
+```json
+{"url": "https://tokens.example.org/sets", "method": "POST",
+ "headers": {"Content-Type": "application/json", "X-Api-Key": "…"}, "body": "{\"name\": \"Brand\"}"}
+```
+
+- Methods that send data need `"api": 12` and `write` access: a read-only plugin, the kind that
+  also runs from Developer Mode's Inspect tab, stays with `GET` and `HEAD`. An older manifest that
+  names them is refused.
+- `body` is text; `bodyBase64` carries bytes instead. A body goes only with a method that sends
+  data, and is 1 MB at most. FigCraft sets no `Content-Type`: name it in `headers`.
+- `headers` is an object of text values, 16 at most; a name is up to 64 letters, digits and
+  `-` (an HTTP token), a value up to 1024 bytes on one line. FigCraft sets the headers that route,
+  frame or sign the request itself, so a plugin can't set `Host`, `Cookie`, `Cookie2`,
+  `Authorization`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `TE`,
+  `Trailer`, `Upgrade`, `Expect`, `Accept-Encoding`, any `Proxy-*` or any `Sec-*`; a name given
+  twice (in any case) is refused too. An API key goes in a header of the service's own (such as
+  `X-Api-Key`).
+- Everything else is as for reading: HTTPS to the exact hosts only, on the default port, without
+  user info, never to this computer or the local network, 8 requests a run, and a response over
+  4 MB fails. A plugin written for API 9–11 sends neither headers nor a body, whatever its request
+  says.
+- The import confirmation says that the plugin can send data to its hosts and names its methods;
+  Manage plugins lists them under the plugin. A plugin directory's entries list hosts but not
+  methods, so such a plugin is neither published to nor installed from one ("it sends data to the
+  web, which a plugin directory can't show yet"): import it from its manifest.
+
 **Team libraries (API 11).** A plugin that sets up a file with a team's design system (a starter
 kit, a page template, a component checker) can enable that team's library from its
 `figcraft-server`, as Assets ▸ Libraries ▸ Add does with a share link. It names the libraries in
@@ -178,8 +214,19 @@ alone, which lets it enable any library on that server:
   `check: true` reported (`{teamLibraries, network?}`), so importing an update that names other
   libraries asks again. Manage plugins lists them under the plugin. A
   [plugin directory](#plugin-directories) lists them too, and installing from it asks the same way.
-- It needs `write` access, since enabling a library changes the file; the names allow
-  `library.add` even when `permissions.commands` leaves it out. Up to 16 entries.
+- Enabling one needs `write` access, since it changes the file; the names allow `library.add`
+  even when `permissions.commands` leaves it out. Up to 16 entries.
+- The plugin can also have them checked for updates with `library.check {library?}`, as Assets ▸
+  Libraries does, and gets the same `{checking}` back; `library.updates` then lists what changed.
+  It checks only enabled team libraries its manifest names, by the same rule as `library.add`: with
+  `library` (an enabled library's id, name or link) one that the manifest doesn't name is refused
+  with the reason, and without it the others are left out (`checking` counts the ones asked). It
+  asks no other library's server, not even one the user checked before, and an unknown parameter
+  is refused before anything is asked. Like a user's check, the libraries it checked are asked from
+  then on by themselves. A read-only plugin (one Dev
+  Mode runs) may name team libraries too, to check them; enabling them or accepting their updates
+  (`library.acceptUpdates`) edits the file and is refused. The names allow `library.check` even
+  when `permissions.commands` leaves it out.
 - A session that reaches no server refuses with the reason: one confined to automation roots
   (`figcraft-cli mcp`) says commands don't reach the network, and one without a network link
   (`figcraft-cli run`, the browser build without a server) says team libraries need the desktop app
@@ -216,11 +263,24 @@ rest of it. A widget can also carry a property menu: while it is the only layer 
 small bar over it shows its actions and toggles as buttons and its colour choices as swatches;
 using one calls the plugin back, one undo step. The labels are the plugin's own text.
 
+**Field settings (API 14).** A field can have three settings of its own. A **placeholder** is shown
+in the field's colours at half their opacity while the field is empty, typing into it included; it
+is never the field's value (the state keeps an empty value), and the caret starts before it. A
+**maximum length** stops typing and pasting at that many characters (a paste is cut
+short), and `widget.setText` refuses a longer value. A **single-line** field takes Enter as the end
+of the edit, which hands the value to the widget, and turns line breaks in pasted text, and in
+`widget.setText` values, into spaces. A field without them behaves as it did in API 4. Layers
+that show the same field share its length and single line. The settings live with the widget's
+layers, so they are the same on the canvas, on boards and in a presented prototype.
+
 In a presented prototype (the presenter or the preview pane) clicks on a widget's clickable parts
 call its plugin back the same way, with the same limits, but on the prototype's own copy of the
 file: the widget changes in the prototype only, the file and its undo history stay as they are,
 and restarting the prototype starts the widget over. An interaction on the clicked layer wins over
-the widget.
+the widget. A click on a widget's field there opens a box over it, with the field's placeholder,
+length and single line; Enter in a single-line field, a click elsewhere, or the prototype moving
+to a screen without the field hands the value to the plugin on the prototype's copy (before
+anything that click does to the widget), and Escape or restarting the prototype drops it.
 
 If a callback fails, it is rolled back and its message shown; a plugin that returned an error
 keeps its panel, one that crashed or ran out of fuel or memory loses it.
@@ -242,6 +302,8 @@ From scripts, the CLI and MCP the same commands apply, panels included:
 {"command": "widget.click", "params": {"id": 12, "target": "increment"}}
 {"command": "widget.setText", "params": {"id": 12, "field": "label", "value": "Votes"}}
 {"command": "widget.menu", "params": {"id": 12, "item": "color", "value": "#14AE5C"}}
+{"command": "widget.menu", "params": {"id": 12, "item": "auto", "value": true}}
+{"command": "widget.fireTimers", "params": {"all": true}}
 ```
 
 `figcraft-cli run script.jsonl --in design.figcraft --out tidy.figcraft` runs that headless; over
@@ -261,10 +323,11 @@ plugins: import them in the script.
 | `plugins.manage` | `{}` | Opens the Plugins window; returns the list like `plugin.list`. |
 | `widget.insert` | `{plugin, x?, y?, fuel?}` | Puts widget plugin `plugin`'s widget on the current page, its top-left at `x`, `y` (default: centred in the view), and selects it; the plugin draws it. One undo step. Returns `{id, plugin, state, targets, fields, menu, output, logs, calls, fuel}`: `targets` are the names of its clickable parts, `fields` of its editable fields, `menu` its property menu items. |
 | `widget.click` | `{id, target, fuel?}` | Clicks part `target` of widget `id` (or of the widget a layer `id` is in), as a click on the canvas would: the plugin is called back and redraws it. One undo step; returns like `widget.insert`. |
-| `widget.setText` | `{id, field, value, fuel?}` | Sets editable field `field` of widget `id` (or of the widget a layer `id` is in) to the text `value`, as editing it on the canvas would: the value (at most 1,000 characters, cleaned) goes into the state under the field's name and into the field's text, and the plugin is called back. One undo step; returns like `widget.insert`. |
+| `widget.setText` | `{id, field, value, fuel?}` | Sets editable field `field` of widget `id` (or of the widget a layer `id` is in) to the text `value`, as editing it on the canvas would: the value (at most 1,000 characters or the field's `maxLength`, cleaned; in a single-line field line breaks become spaces) goes into the state under the field's name and into the field's text, and the plugin is called back. One undo step; returns like `widget.insert`. |
 | `widget.menu` | `{id, item, value?, fuel?}` | Uses item `item` of widget `id`'s property menu, as its bar would: an action takes no `value`; a toggle takes `true` or `false` (default: the opposite of now); a colour takes one of its options (hex, any case). The plugin is called back. One undo step; returns like `widget.insert`. |
 | `widget.hover` | `{ids?}` | Shows the hover styles of widget layers `ids`, as the canvas does while the pointer is over them: a live preview with no undo step, which the next command (or no `ids`) ends. Returns `{hovering}`. |
-| `widget.list` | `{}` | `{widgets: [{id, plugin, name, page, state, targets, fields, menu}]}`: every widget in the file. |
+| `widget.list` | `{}` | `{widgets: [{id, plugin, name, page, state, targets, fields, menu, timers}]}`: every widget in the file; `timers` are its pending timers, `[{id, timer, dueInMs, whilePresenting}]`, soonest first. |
+| `widget.fireTimers` | `{id?, all?, presenting?, fuel?}` | Calls widgets back for their timers that are due, as the app does on its own (see [Widget timers](#widget-timers)), so a script or a test needs no waiting: `all: true` fires every pending timer now, `presenting: true` only those that fire during a presentation, and `id` (a widget or a layer in one) only that widget's. Each call back is one undo step when it edits. Returns `{fired: [{id, timer, state, output, logs} \| {id, timer, error}], pending, held}`: `pending` like `widget.list`'s `timers`, `held` why the file holds its timers now (read-only, an edit in progress), or null. |
 | `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (`ws://host:port/`; default: the one browsed last): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, hosts, teamLibraries, installed, update, rating}], ratings}`, the latest version of each plugin whose id, name, description or author contains `query`. `hosts` are those it reads from the web (empty when it doesn't, and from a server too old to list them); `teamLibraries` the team libraries it may enable, each `{server, file}` (`file` null: any library on that server; empty when it enables none, and from a server too old to list them). `installed` is the installed version (or null), `update` whether the listed one is newer. `rating` is `{average, count}` (`average` null while nobody rated it), or null from a server too old to keep ratings, when `ratings` is false. |
 | `plugin.directory.install` | `{id, version?, confirm, server?, sha256?, hosts?, teamLibraries?}` | Downloads version `version` (default: the latest) and installs it, or updates the installed one. `confirm` must be `true` (installing runs the plugin's code: show its permissions and the hosts it reads from the web first); without it nothing is downloaded. The download must match the SHA-256 the directory lists (and `sha256`, the one shown, when given), and its manifest must ask for exactly the hosts and team libraries the directory lists. A plugin that reads from the web also needs `hosts`, the hosts shown to the user, which approves them (as `confirm` does for an import), and one that enables team libraries `teamLibraries`, the libraries shown (as listed, or as share links); only an update with `samePermissions: true` whose permissions stay as installed goes without. Returns `{installed, name, version, permissions, sha256, teamLibraries, path, source, replaced}`. |
 | `plugin.directory.updates` | `{}` | Asks the directories the installed plugins came from (no other server) for newer versions: `{checked: [servers], failed: [{server, reason}], updates: [{id, name, installed, version, server, hosts, teamLibraries, permissionsChanged}]}`. A server that can't be reached is in `failed`, and what it offered before stays. Update with `plugin.directory.install {id, version, server, confirm: true}` (with `hosts` once shown, for a plugin that reads from the web, and `teamLibraries`, for one that enables team libraries); pass `samePermissions: true` to have it refused when the permissions changed. |
@@ -404,14 +467,14 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
 | `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
 | `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web), `10` (clickable panel images) or `11` (team libraries). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries`, `network` or `teamLibraries` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web), `10` (clickable panel images), `11` (team libraries), `12` (sending data to the web), `13` (widget timers) or `14` (widget field settings). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries`, `network` or `teamLibraries` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
 | `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
 | `permissions.commands` | Optional allowlist: exact command ids or prefixes ending in `*` (`node.*`). Empty: any command the access allows. |
 | `permissions.libraries` | API 8, with `write` access: up to 32 `.figcraft` file names in the plugin's `assets` folder (plain names, no folders) that it may enable with `library.add` (see [Libraries a plugin ships](#using-plugins)). |
-| `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Reading the web](#using-plugins)). |
-| `permissions.teamLibraries` | API 11, with `write` access: up to 16 team libraries the plugin may enable with `library.add`, each a share link of the library's file on a `figcraft-server` or the server's address alone (`host:port`, `ws://…`, `wss://…`: any library there). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Team libraries](#using-plugins)). |
+| `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default; from API 12 with `write` access also `POST`, `PUT`, `PATCH`, `DELETE`, see [Sending data to the web](#using-plugins)). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Reading the web](#using-plugins)). |
+| `permissions.teamLibraries` | API 11: up to 16 team libraries the plugin may enable with `library.add` (with `write` access) and check for updates with `library.check`, each a share link of the library's file on a `figcraft-server` or the server's address alone (`host:port`, `ws://…`, `wss://…`: any library there). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Team libraries](#using-plugins)). |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
@@ -424,6 +487,34 @@ top image paint, or the one at `index`) returns `{image, format, width, height, 
 about 12 MB (16 MB once encoded, the largest reply) is refused before it is read. `image.replace` with `data` puts an image
 back, keeping the paint's fill mode, crop and adjustments.
 
+## Data in the document
+
+A plugin can keep its own data in the document, as string keys and values, in two places:
+
+- On a layer (pages included): `node.set {ids, props: {pluginData: {key: value}}}` (a `null` value
+  removes a key); `node.get` reports `pluginData: {key: value}` (values as strings) when a layer
+  has any.
+- On the document itself, apart from any layer:
+
+| Command | Params | Does |
+|---|---|---|
+| `document.pluginData` | `{key?}` | The plugin's own document data: `{plugin, data: {key: value}}`, or with `key` `{plugin, key, value}` (`value` null when the key isn't set). Needs only read access. |
+| `document.setPluginData` | `{key, value}` | Sets `key` to `value` (a string; `null` removes the key) as one undo step, and returns `{plugin, key, value}`. Writing the value a key already has, or removing a key that isn't there, changes nothing. Needs `write` access. |
+
+Each plugin's document data is its own: FigCraft fills in the plugin's id, and a call that names
+another plugin's (`plugin`) is refused, so no plugin reads or overwrites another's. Keys and plugin
+ids are 1–128 characters without control characters, a value is at most 64 KB, and one plugin
+keeps at most 256 KB (keys and values) in a document, for at most 256 plugins; a call past these,
+or with a value that isn't a string, is refused and changes nothing. The data is saved in the
+`.figcraft` file (a file from an older FigCraft opens without any, and an older FigCraft opens the
+file without it), goes back with undo, and in a live session reaches everyone in the file key by
+key, so two people writing different keys both keep their write (people on an older FigCraft don't
+get it). A read-only document (a view link, a version preview) refuses the writes and still
+answers the reads.
+
+Outside plugins (the command line, the control channel, MCP), both commands take the plugin's id
+as `plugin`: `document.pluginData {plugin, key?}`, `document.setPluginData {plugin, key, value}`.
+
 ## What a plugin can't do
 
 Whatever its manifest says, FigCraft refuses these calls (the plugin gets the refusal as an error
@@ -434,7 +525,8 @@ it can handle):
   through FigCraft's own dialog; the user can cancel it;
 - files and the app: `file.*`, `app.*`, `pref.*`, `help.*`, `library.add` (except the libraries its
   `permissions.libraries` names, from its own folder, and the team libraries its
-  `permissions.teamLibraries` names), `libraries.*`,
+  `permissions.teamLibraries` names), `library.check` (except for those team libraries),
+  `library.publishToServer` (it uploads the document), `libraries.*`,
   `image.place` with a `path` (pass the image as base64 `data` instead), `variable.export`,
   `codeConnect.export` and `component.playground` with a `path` (leave it out to get the result
   back), `codeConnect.import` with a `path` and `variable.import` with a file path instead of JSON,
@@ -468,13 +560,13 @@ allocation or copy. This also applies when the configured per-call overhead is z
 read is charged for the bytes actually returned, not the requested buffer size. `calls` counts
 every ABI import, including calls which only query the reply length.
 
-## ABI (version 11)
+## ABI (version 14)
 
 Version 2 adds panels and settings to version 1, version 3 adds widgets, version 4 adds
 `save_file` and widget fields and property menus (new keys in the widget description and new
-widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys), version 11 lets `library.add` take a team library's link (no new imports); a module written for an older version runs unchanged and gets the input it always
+widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys), version 11 lets `library.add` take a team library's link (no new imports), version 12 lets `http_request` send headers and a body (no new imports), version 13 adds `widget_timer` and the timer event, version 14 adds a field's `placeholder`, `maxLength` and `singleLine` to the widget description (no new imports); a module written for an older version runs unchanged and gets the input it always
 got. A widget description with a field or a menu from a plugin whose manifest says `3` is refused, as
-is one with a line or an SVG from a manifest that says less than `6`,
+is one with a line or an SVG from a manifest that says less than `6`, and one with a field setting from a manifest that says less than `14`,
 and a FigCraft that runs an older API refuses a manifest that asks for `4` when it's imported. Strings are UTF-8 `(ptr, len)` pairs in the plugin's linear memory; all values
 are `i32`.
 
@@ -517,6 +609,13 @@ widget's id and state:
 {"api": 5, "command": "widget", "params": {}, "selection": [], "event": {"control": "set", "value": null}, "values": {"count": 42}, "widget": {"id": 12, "state": {"count": 2}}}
 ```
 
+With API 13, the event of a widget's timer that came due names the timer (see
+[Widget timers](#widget-timers)):
+
+```json
+{"api": 13, "command": "widget", "params": {}, "selection": [], "widget": {"id": 12, "state": {"count": 2, "auto": true}, "event": {"timer": "tick"}}}
+```
+
 With API 7, every call's input also has the time FigCraft made the call, `nowMs` (Unix
 milliseconds, UTC), and the user's offset from UTC at that time, `utcOffsetMin` (minutes east:
 `-180` in Brasília, `540` in Tokyo), so a plugin can show a local date. The sandbox still has no
@@ -548,8 +647,9 @@ included, is refused when the plugin is imported):
 | `setting_set` | `(key_ptr, key_len, value_ptr, value_len) -> status` | API 2. Stores JSON under the key, for this plugin only, kept with the preferences. `1`: refused (not JSON, a bad key, over 64 KB), the reply says why. |
 | `setting_delete` | `(key_ptr, key_len)` | API 2. Forgets a setting. |
 | `save_file` | `(name_ptr, name_len, mime_ptr, mime_len, data_ptr, data_len) -> status` | API 4, needs `permissions.saveFile`. Offers a file to save; FigCraft asks the user where it goes once the run succeeds. `1`: refused (no permission, a bad file name, over 16 MB, a second file in one run), the reply says why. |
-| `http_request` | `(ptr, len) -> status` | API 9, needs `permissions.network`. Reads a web address: `{"url", "method"?}` as JSON (`GET` by default). `0`: the reply holds `{status, url, contentType, location?, body \| bodyBase64}`; `1`: refused (no permission, another host or method, not HTTPS, a ninth request in one run, a confined session) or failed (unreachable, over 4 MB), the reply says why. |
+| `http_request` | `(ptr, len) -> status` | API 9, needs `permissions.network`. Requests a web address: `{"url", "method"?}` as JSON (`GET` by default), and from API 12 `headers?` (`{name: text}`) and `body?` (text) or `bodyBase64?`. `0`: the reply holds `{status, url, contentType, location?, body \| bodyBase64}`; `1`: refused (no permission, another host or method, not HTTPS, a header it may not set, a body on a read or over 1 MB, a ninth request in one run, a confined session) or failed (unreachable, over 4 MB), the reply says why. |
 | `widget_render` | `(ptr, len) -> status` | API 3. Draws the widget being inserted or clicked, or (API 5) the widget whose panel called back (the widget description below, as JSON). `1`: the description is invalid, the reply says why. A widget call that doesn't draw keeps the widget as it was (inserting one must draw it). |
+| `widget_timer` | `(ptr, len) -> status` | API 13. Asks for the widget being called back (or whose panel called back) to be called back once more later: `{"name"?, "afterMs", "whilePresenting"?}` as JSON (see [Widget timers](#widget-timers)). `1`: refused (a bad name or delay, more than 8 in one call), the reply says why. |
 
 A pointer or length outside the plugin's memory traps, which fails the run. Host functions can only
 be called while `figcraft_run` runs (not from a start function). Settings are forgotten when the
@@ -612,7 +712,11 @@ ignored in auto layout), `width` and `height`, `fill` and `stroke` (hex colours)
 layout) and `children`;
 with auto layout it hugs its contents on an axis without a size. A text has `text`, `size`,
 `color` and `bold` (with a `width` it wraps), and with API 4 may have a `field` (a name like a
-target's): the text is then an editable field showing its current value. An image has `data`, the image's bytes (PNG, JPEG…)
+target's): the text is then an editable field showing its current value. With API 14 a field may
+also have a `placeholder` (text shown, dimmer, while the field is empty: give `text` as `""`), a
+`maxLength` (1 to 1,000 characters) and `singleLine` (`true`: no line breaks); its `text` must fit
+them, layers showing the same field must give the same `maxLength` and `singleLine`, and anything
+other than a field takes none of them. An image has `data`, the image's bytes (PNG, JPEG…)
 as base64, usually carried in the module itself; without a size it takes the image's.
 With API 6, a line is `width` long (100 without one), with `stroke` (black without one) and
 `strokeWeight` (1); it has no height, so a click needs a clickable frame around it. An SVG has `src`,
@@ -641,6 +745,46 @@ Each item has an `item` name (like a target's, each once), a `label` (default: t
 `type`: `action` (the default), `toggle` (with `checked`) or `color` (with `options`, 1–8 hex
 colours, and optionally `value`, one of them: the current one). Every redraw replaces the menu.
 
+### Widget timers
+
+With API 13, any callback of a widget (inserting it, a click, an edit, a menu item, a timer, or a
+callback of a panel it opened) can call `widget_timer` with
+
+```json
+{"name": "tick", "afterMs": 1000, "whilePresenting": false}
+```
+
+to be called back once, `afterMs` milliseconds from now, with `"event": {"timer": "tick"}`. That
+call back works like a click: it runs in a fresh sandbox with the same fuel and memory limits, may
+redraw the widget and ask for the next timer, and is one undo step when it edits (rolled back with
+its timers when it fails; in the app its error shows as a message). For a timer that repeats, ask
+again from each call back.
+
+- `name` (default `timer`) is like a target's; asking again for a name the widget has pending
+  replaces that timer, so a widget can restart a countdown.
+- `afterMs` is 100 ms (the shortest interval) to a day.
+- A widget has at most 8 timers pending; a callback that would leave more fails and is rolled
+  back.
+- Timers last for the session only: they end when the widget is deleted (undoing the delete doesn't
+  bring them back), when its file closes, and when the plugin is removed or replaced. A saved
+  file, a copy and a live session don't carry them.
+- A timer that comes due while its file is read-only (a live session you only view, an earlier
+  version shown, Dev Mode) or in the middle of an edit waits until it no longer is. While a
+  prototype plays (presented, or in the preview pane over the canvas or in its own window), only
+  timers with `"whilePresenting": true` fire; the others wait for it to end.
+- A widget clicked in a playing prototype changes the prototype's own copy of the file, not the
+  file. The timers its callback asks for belong to that copy too: those with
+  `"whilePresenting": true` fire on the copy while it plays, and the others are dropped. All of
+  them end with the presentation.
+- When a command that failed is rolled back (a `command.batch` whose step fails, say), the
+  timers go back to how they were before it: the ones it fired or cancelled are pending again,
+  and the ones it asked for are gone. An undo, though, never brings back a cancelled timer.
+- A widget callback that asks for a timer when its manifest says less than `13` fails. A timer
+  asked for outside a widget's callback (a command, a panel no widget opened) is ignored, with a
+  line in the run's log.
+
+`widget.fireTimers` fires them without waiting, for scripts and tests.
+
 ## Writing a plugin in Rust
 
 `plugins/` in the repository is a workspace of its own: `plugins/sdk` (the crate
@@ -656,10 +800,12 @@ colours, and optionally `value`, one of them: the current one). Every redraw rep
   button; the palette
   picked last is remembered as a setting for next time. **From hex colours…** takes a palette of
   hex colours in the parameters form.
-- **Counter** (`counter`, API 5): a widget, a count between − and + buttons under a label; each
-  click changes the count kept in the widget's state, a double-click on the label edits it, and its
+- **Counter** (`counter`, API 14): a widget, a count between − and + buttons under a label; each
+  click changes the count kept in the widget's state, a double-click on the label edits it (one
+  line of at most 40 characters, "Add a label" while it's empty), and its
   menu resets the count, counts in tens or colours it; its **Set count…** opens a panel whose Set
-  button redraws the widget with the count entered. It only reads the document.
+  button redraws the widget with the count entered, and **Count by itself** adds a step every
+  second with a timer while it's on. It only reads the document.
 - **Export names** (`export-names`, API 4): saves the names of the selected layers (optionally the
   layers inside them too) as `layer-names.txt`. It reads the document and offers the file with
   `save_file`; FigCraft asks where it goes.
@@ -731,7 +877,11 @@ and `"permissions": {"libraries": [...]}`, `call("library.add", &json!({"path": 
 enables a library from its `assets` folder. With `"api": 9` and `"permissions": {"network": {...}}`,
 `http_request("GET", "https://catalogue.example.org/icons.json")` reads it. With `"api": 11` and
 `"permissions": {"teamLibraries": [...]}`, `call("library.add", &json!({"path": link}))` enables a
-team library by a share link the manifest names. Outside
+team library by a share link the manifest names, and `call("library.check", &json!({}))` has those
+checked for updates. With `"api": 13`, a widget's callback can call
+`widget_timer("tick", 1000.0, false)`, and the call back comes with `input.widget.timer` set.
+`TextField` describes a field (`TextField::new("label", &value).to_value()`), and with `"api": 14`
+its settings: `.placeholder("Add a label")`, `.max_length(40)`, `.single_line()`. Outside
 WebAssembly every host call fails, so the plugin's own logic can be unit-tested with `cargo test`.
 
 Any language that compiles to WebAssembly works the same way: export `memory` and `figcraft_run`,
@@ -744,16 +894,13 @@ import what you need from `figcraft`.
   install counts, and an update is offered in Manage plugins, never installed without you. The browser build
   keeps what it installs only as long as the page.
 - Plugins written for other apps (JavaScript plugins) don't run.
-- Widgets: clicks, field edits and menu items are their only events (no hover or timers), a field
-  is plain text (no placeholder, length or single-line setting), and their layers are frames, text, rectangles, ellipses and images only (no
+- Widgets: clicks, field edits, menu items and one-shot timers are their only events, a field
+  is plain text (no formatting), and their layers are frames, text, rectangles, ellipses and images only (no
   vectors, components or variables).
 - Panels: no free layout inside a panel.
-- Libraries: a plugin enables library files it ships and the team libraries its manifest names; it
-  can't publish a library or have team libraries checked for updates (`library.publishToServer`
-  and `library.check` stay closed).
-- The web: only `GET` and `HEAD` without a body or headers of the plugin's own, one request at a
-  time while the app waits.
-- Data in the document: plugins keep data on layers (pages included) with `node.set {props:
-  {pluginData: {key: value}}}` (a `null` value removes a key) and read it back with `node.get`, which
-  reports `pluginData: {key: value}` (values as strings) when a layer has any; there is no separate
-  per-document store.
+- Libraries: a plugin enables library files it ships and the team libraries its manifest names, and
+  has those team libraries checked for updates; it can't publish a library
+  (`library.publishToServer` stays closed) or check team libraries its manifest doesn't name.
+- The web: one request at a time while the app waits, with no streaming either way; a plugin
+  can't set credentials headers such as `Authorization` or `Cookie`; and a plugin that sends data
+  (API 12) can't be listed in or installed from a plugin directory.

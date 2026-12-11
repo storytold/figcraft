@@ -293,6 +293,9 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     let foreign = clip.source.as_ref().filter(|_| s.ds().is_ok_and(|d| d.uid != clip.source_doc));
     let copy_local = s.ds()?.uid == clip.source_doc;
     let doc = s.doc_mut()?;
+    if crate::markdown_doc::document_of(doc, parent).is_some() {
+        return Err(bad("edit.paste", crate::markdown_doc::NO_LAYERS_IN));
+    }
     for (k, v) in &clip.images {
         doc.images.entry(k.clone()).or_insert_with(|| v.clone());
     }

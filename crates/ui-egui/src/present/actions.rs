@@ -7,6 +7,17 @@ use super::{
     Transition, Trigger, Waiting,
 };
 
+/// What [`Presenter::click_widgets`] did after a frame.
+#[derive(Debug, Default)]
+pub struct WidgetRun {
+    /// What went wrong, for a toast.
+    pub error: Option<String>,
+    /// A click or a timer changed the player's copy: it draws again.
+    pub changed: bool,
+    /// How long until the copy's next widget timer is due.
+    pub next: Option<std::time::Duration>,
+}
+
 #[derive(Clone, Copy)]
 struct ActionTiming {
     transition: Transition,
@@ -90,22 +101,59 @@ impl Presenter {
         did
     }
 
-    /// Run the widget clicks the player took: each calls its plugin back on the player's copy (the
-    /// prototype's own state of the widget), as on the canvas but without touching the file.
-    /// Returns what went wrong, for a toast.
-    pub fn click_widgets(&mut self, s: &figcraft_engine::Session) -> Option<String> {
-        let mut error = None;
-        for (id, target) in std::mem::take(&mut self.widget_clicks) {
+    /// Run the widget clicks the player took and the values typed into widgets' fields, in the
+    /// order they happened: each calls its plugin back on the player's copy (the prototype's own
+    /// state of the widget), as on the canvas but without touching the file. Then the widget
+    /// timers on the copy that are due fire (only those that asked to fire while presenting are
+    /// kept).
+    pub fn click_widgets(&mut self, s: &figcraft_engine::Session) -> WidgetRun {
+        let mut run = WidgetRun::default();
+        for ev in std::mem::take(&mut self.widget_events) {
             let Some(doc) = self.design.clone() else { break };
-            match figcraft_engine::widgets::click_on(s, doc, id, &target) {
+            let timers = &mut self.widget_timers;
+            let done = match &ev {
+                super::WidgetEvent::Click(id, target) => figcraft_engine::widgets::click_on(s, doc, *id, target, timers),
+                super::WidgetEvent::Text(layer, value) => figcraft_engine::widgets::set_text_on(s, doc, *layer, value, timers),
+                super::WidgetEvent::Edit(w, field, nth) => {
+                    // The field as its widget is now: typing in what an earlier callback removed
+                    // starts nowhere.
+                    let shown = self.doc.as_ref();
+                    if let Some((d, layer)) = shown.and_then(|d| Some((d, figcraft_engine::widgets::field_layer(d, (*w, field, *nth))?))) {
+                        self.field_edit = Some(super::FieldEdit::new(d, layer));
+                    }
+                    continue;
+                }
+            };
+            match done {
                 Ok((d, _)) => {
                     self.design = Some(d);
                     self.relayout();
+                    run.changed = true;
                 }
-                Err(e) => error = Some(e.to_string()),
+                Err(e) => run.error = Some(e.to_string()),
             }
         }
-        error
+        // Timers wait while a field is typed in, as on the canvas: their redraw would replace the
+        // field's layer. Ending the typing runs this again, which fires them.
+        let typing = self.field_edit.is_some();
+        if !typing
+            && self.widget_timers.due()
+            && let Some(doc) = self.design.clone()
+        {
+            match figcraft_engine::widgets::fire_on(s, doc, &mut self.widget_timers) {
+                Ok((d, fired)) => {
+                    if let Some(e) = fired.iter().find_map(|f| f["error"].as_str()) {
+                        run.error = Some(e.to_string());
+                    }
+                    run.changed |= !fired.is_empty();
+                    self.design = Some(d);
+                    self.relayout();
+                }
+                Err(e) => run.error = Some(e.to_string()),
+            }
+        }
+        run.next = self.widget_timers.next().filter(|_| !typing);
+        run
     }
 
     pub(crate) fn perform(&mut self, a: &Action, node: NodeId, tr: Transition, dur: f64, easing: Easing, rect: Option<Rect>, now: f64) -> bool {
@@ -290,19 +338,37 @@ impl Presenter {
         }
     }
 
-    /// Seconds into the frame's animated GIFs, and the frame of them showing (see [`Self::texture`]).
-    fn frame_clock(&self, ctx: &egui::Context, doc: &Document, id: NodeId, now: f64) -> (f64, Option<(u64, f64)>) {
+    /// Seconds into the frame's animated GIFs and code shaders with the pointer they read, and the
+    /// picture of them showing (see [`Self::texture`]).
+    pub(super) fn frame_clock(&self, ctx: &egui::Context, doc: &Document, id: NodeId, now: f64) -> (figcraft_render::Live, Option<(u64, f64)>) {
         // Animated GIFs play from when the frame arrived: a new texture when one of them moves on,
         // and a wake-up for that moment (nothing else draws frames while it shows). egui wakes a
         // display frame before the time asked for, a little earlier still at times: ask that much
         // later, and count a frame due within a few milliseconds as due.
         let t = self.media_clock(doc, id, now);
-        let clock = figcraft_render::images::animation_clock(doc, id, t);
+        let mut clock = figcraft_render::images::animation_clock(doc, id, t);
         // A video held still has nothing due.
         if let Some((_, next)) = clock.filter(|c| c.1.is_finite()) {
             crate::repaint_in(ctx, next + f64::from(ctx.input(|i| i.predicted_dt)));
         }
-        (t, clock)
+        let pointer = self.pointers.iter().find(|(root, _)| *root == id).map(|(_, at)| *at);
+        // A shader reading time draws a new picture every display frame, one reading the pointer
+        // each time the pointer moves (or leaves).
+        let (time, follows) = figcraft_render::shader::reads_live(doc, id);
+        let mut mix = |bits: u64| {
+            let (key, next) = clock.unwrap_or((0, f64::INFINITY));
+            clock = Some((key.wrapping_mul(31).wrapping_add(bits), next));
+        };
+        if time {
+            mix(t.to_bits());
+            ctx.request_repaint();
+        }
+        if follows {
+            let (x, y) = pointer.map_or((f64::NAN, f64::NAN), |p| (p.x, p.y));
+            mix(x.to_bits());
+            mix(y.to_bits());
+        }
+        (figcraft_render::Live { time: t, pointer }, clock)
     }
 
     /// The part of the frame `id` (its whole texture covering `whole`, page units) in view
@@ -326,7 +392,7 @@ impl Presenter {
         // which a detail (always inside the frame) never covers: a still view would then render a
         // new detail every frame.
         let visible = visible.intersect(whole);
-        let (t, clock) = self.frame_clock(ctx, doc, id, now);
+        let (live, clock) = self.frame_clock(ctx, doc, id, now);
         let key = (self.rev, px.to_bits(), clock.map_or(0, |c| c.0));
         let covers = |b: &figcraft_geom::Rect| b.x0 <= visible.x0 && b.y0 <= visible.y0 && b.x1 >= visible.x1 && b.y1 >= visible.y1;
         self.take_detail(ctx);
@@ -334,12 +400,23 @@ impl Presenter {
         // before the request, so a font loading while the worker renders leaves it stale.
         let fonts = figcraft_text::layout_generation();
         let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && a.fonts == fonts && covers(&a.bounds));
+        // A detail of this view still rendering is waited for, not replaced, when only its GIFs or
+        // code shaders moved on: replaced every display frame, a render slower than one would never
+        // be shown. The details then advance as fast as they render.
+        let rendering = self.detail_asked.is_some_and(|a| {
+            a.id == id
+                && a.key.0 == key.0
+                && a.key.1 == key.1
+                && a.fonts == fonts
+                && covers(&a.bounds)
+                && self.detail_worker.as_ref().is_some_and(|w| w.waiting(a.seq))
+        });
         let side = ctx.input(|i| i.max_texture_side) as f64 - 2.0;
         // No detail is needed (the frame now fits one texture, or none of it is in view): an
         // earlier one at this scale must not stand in over the whole-frame texture.
         let rect = detail_plan(whole, visible, px, side)?;
-        if !moving && !asked {
-            let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), time: t };
+        if !moving && !asked && !rendering {
+            let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), live };
             let seq = self.detail_worker.get_or_insert_with(|| super::detail::DetailWorker::new(ctx)).submit(ask);
             self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect, fonts });
             self.take_detail(ctx);
@@ -377,7 +454,7 @@ impl Presenter {
     pub(super) fn texture(&mut self, ctx: &egui::Context, doc: &Document, id: NodeId, px_scale: f64, now: f64) -> Option<FrameTex> {
         self.texture_tick += 1;
         let tick = self.texture_tick;
-        let (t, clock) = self.frame_clock(ctx, doc, id, now);
+        let (live, clock) = self.frame_clock(ctx, doc, id, now);
         let key = (self.rev, px_scale.to_bits(), clock.map_or(0, |c| c.0));
         // Text drawn with fonts since added lays out differently. Read before the render, so a font
         // that loads during it makes the texture stale rather than passing as current.
@@ -395,7 +472,7 @@ impl Presenter {
             return Some(cached.clone());
         }
         let bounds = figcraft_render::export_bounds(doc, id)?;
-        let pix = figcraft_render::render_node_at(doc, id, texture_scale(ctx, bounds, px_scale), t)?;
+        let pix = figcraft_render::render_node_at(doc, id, texture_scale(ctx, bounds, px_scale), live)?;
         let img = crate::render_worker::screen_image(&pix, doc.color_profile);
         #[cfg(test)]
         self.uploaded.push((Some(id), img.clone()));

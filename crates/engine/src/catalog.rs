@@ -49,6 +49,8 @@ pub static MENU: &[MenuItem] = &[
     m!("File", "Export frames to PDF…", "file.exportFramesPdf"),
     // FigCraft's own (in `OWN`): the prototype as one HTML file to open offline.
     m!("File", "Export prototype as HTML…", "file.exportPrototypeHtml"),
+    // In `OWN`: where the reference menu has it isn't recorded here.
+    m!("File", "Export document as Markdown…", "file.exportMarkdown"),
     m!("File", "Export selection as SVG…", "file.exportSvg"),
     m!("File", SEP, ""),
     m!("File", "Duplicate", "file.duplicate"),
@@ -183,6 +185,7 @@ pub static MENU: &[MenuItem] = &[
     m!("Object", SEP, ""),
     m!("Object", "Flatten", "vector.flatten"),
     m!("Object", "Outline stroke", "vector.outlineStroke"),
+    m!("Object", "Split vector", "vector.split"),
     m!("Object/Boolean groups", "Union", "bool.union"),
     m!("Object/Boolean groups", "Subtract", "bool.subtract"),
     m!("Object/Boolean groups", "Intersect", "bool.intersect"),
@@ -310,6 +313,8 @@ pub static MENU: &[MenuItem] = &[
     m!("Tools", "Pen", "tool.pen"),
     m!("Tools", "Pencil", "tool.pencil"),
     m!("Tools", "Text", "tool.text"),
+    // In `OWN`: where the reference menu has it isn't recorded here.
+    m!("Tools", "Document", "tool.document"),
     m!("Tools", "Comment", "tool.comment"),
     m!("Tools", "Annotation", "tool.annotation"),
     m!("Tools", "Shape builder", "tool.shapeBuilder"),
@@ -322,8 +327,9 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 }
 
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
-/// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
-const OWN: [&str; 16] = [
+/// navigation bar's auto-hide and the document tool and export, whose places in the reference menu
+/// aren't recorded here.
+const OWN: [&str; 18] = [
     "edit.duplicateAsInstances",
     "bool.subtractEach",
     "bool.intersectEach",
@@ -340,6 +346,8 @@ const OWN: [&str; 16] = [
     "text.directionAuto",
     "view.autoHideNavBar",
     "pref.liveDrag",
+    "tool.document",
+    "file.exportMarkdown",
 ];
 
 /// Coverage: (implemented, total, missing ids). `extra` lists ids implemented by the UI layer.

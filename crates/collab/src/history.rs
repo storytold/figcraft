@@ -118,7 +118,10 @@ fn capture(pre: &Replica, post: &Replica, changes: &[Change], same: bool) -> Res
                 let (x, y) = (pre.value(&t)?, post.value(&t)?);
                 // A node created or deleted by the batch is recorded whole above.
                 let missing = matches!(t, Target::Node(..)) && (x.is_none() || y.is_none());
-                if !missing && (same || x != y) {
+                // A current page written unchanged (with a newly chosen opening page) is still the
+                // step's write: what it replaces on the server is what undo gives back.
+                let explicit = matches!(other, Change::SetDoc { prop: DocProp::CurrentPage, .. });
+                if !missing && (same || explicit || x != y) {
                     writes.insert(t, [x, y]);
                 }
             }

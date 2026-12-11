@@ -1855,6 +1855,7 @@ status = "draft — needs native review"
 "Scroll wheel changes number fields" = "A roda do mouse altera campos numéricos"
 "Search templates" = "Buscar modelos"
 "See all templates" = "Ver todos os modelos"
+"See all {n} colors" = { one = "Ver {n} cor", many = "Ver todas as {n} de cores", other = "Ver todas as {n} cores" }
 "Select layers and they space themselves as their content changes" = "Selecione camadas e elas ajustarão o espaçamento conforme o conteúdo mudar"
 "Search files and templates" = "Buscar arquivos e modelos"
 "Search results" = "Resultados da busca"
@@ -2525,6 +2526,13 @@ status = "draft — needs native review"
 "The drawing can't be read. Clear it and draw again." = "Não é possível ler o desenho. Limpe-o e desenhe de novo."
 "Getting the icons ready to compare with your drawing…" = "Preparando os ícones para comparar com seu desenho…"
 "None of these icons could be compared with a drawing. Search them by name instead." = "Nenhum destes ícones pôde ser comparado com um desenho. Pesquise-os pelo nome."
+"Folder deleted; its {n} files are kept" = { one = "Pasta excluída; o {n} arquivo dela foi mantido", many = "Pasta excluída; os {n} de arquivos dela foram mantidos", other = "Pasta excluída; os {n} arquivos dela foram mantidos" }
+"Its {n} files stay in All projects, in no folder." = { one = "O {n} arquivo dela fica em Todos os projetos, sem pasta.", many = "Os {n} de arquivos dela ficam em Todos os projetos, sem pasta.", other = "Os {n} arquivos dela ficam em Todos os projetos, sem pasta." }
+"Remove {n} files from your projects?" = { one = "Remover {n} arquivo dos seus projetos?", many = "Remover {n} de arquivos dos seus projetos?", other = "Remover {n} arquivos dos seus projetos?" }
+"Your folders had {n} broken references: they were repaired (the original file is kept at {path})" = { one = "Suas pastas tinham {n} referência quebrada: ela foi reparada (o arquivo original foi mantido em {path})", many = "Suas pastas tinham {n} de referências quebradas: elas foram reparadas (o arquivo original foi mantido em {path})", other = "Suas pastas tinham {n} referências quebradas: elas foram reparadas (o arquivo original foi mantido em {path})" }
+"Your folders had {n} broken references: they were repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}" = { one = "Suas pastas tinham {n} referência quebrada: ela foi reparada, mas não foi possível guardar o arquivo original à parte, então as alterações não serão salvas: {error}", many = "Suas pastas tinham {n} de referências quebradas: elas foram reparadas, mas não foi possível guardar o arquivo original à parte, então as alterações não serão salvas: {error}", other = "Suas pastas tinham {n} referências quebradas: elas foram reparadas, mas não foi possível guardar o arquivo original à parte, então as alterações não serão salvas: {error}" }
+"{n} files go in it" = { one = "{n} arquivo vai para ela", many = "{n} de arquivos vão para ela", other = "{n} arquivos vão para ela" }
+"{n} folders" = { one = "{n} pasta", many = "{n} de pastas", other = "{n} pastas" }
 
 [commands]
 "file.refresh" = "Recarregar arquivos salvos"

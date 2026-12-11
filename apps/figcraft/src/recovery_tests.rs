@@ -74,6 +74,94 @@ fn crashed(s: &Session, root: &std::path::Path) -> std::path::PathBuf {
     left
 }
 
+/// A copy whose file note can't be written isn't counted as kept (a quit then asks), and the copy
+/// on disk never sits beside a note of another file: it comes back with no path.
+#[test]
+fn a_copy_whose_file_note_cant_be_written_isnt_kept() {
+    let root = root("file-note");
+    let files = self::root("file-note-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut r = Recovery::start(&root).unwrap();
+    // A folder stands where the note goes (a full disk or a lost permission alike).
+    let note = root.join(std::process::id().to_string()).join(format!("{}.file", s.docs[0].uid));
+    std::fs::create_dir_all(&note).unwrap();
+    std::fs::write(note.join("in the way"), b"x").unwrap();
+    assert!(!r.keep_all(&s), "the note wasn't written: not kept");
+    std::fs::remove_dir_all(&note).unwrap();
+    assert!(r.keep_all(&s), "once it can be, it is");
+    r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
+/// A run that ends after writing a copy's note but before the copy takes its place (the file was
+/// saved as another since the copy before) leaves that copy beside a note of another copy: it
+/// comes back with no path, never as the other file, where saving would replace newer work.
+#[test]
+fn a_note_written_for_another_copy_gives_no_path() {
+    let (root, other) = (root("note-of"), self::root("note-of-other"));
+    let files = self::root("note-of-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": files.join("A.figcraft").to_string_lossy()})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let left = crashed(&s, &root);
+    s.execute("file.saveAs", &json!({"path": files.join("B.figcraft").to_string_lossy()})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    let newer = crashed(&s, &other);
+    // The newer write got as far as its note.
+    let note = format!("{}.file", s.docs[0].uid);
+    std::fs::copy(newer.join(&note), left.join(&note)).unwrap();
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1);
+    assert!(next.docs[0].is_dirty() && next.docs[0].path.is_none(), "not B's, nor anyone's");
+    for d in [root, other, files] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A copy of a saved file comes back as that file (#3470): a tab already showing it as saved takes
+/// the copy in its place, so the file is one tab that saves to it; when another app saved the file
+/// before the copy was written, a save still refuses to replace that until asked.
+#[test]
+fn a_copy_comes_back_as_its_file_and_keeps_what_another_app_saved() {
+    let root = root("file");
+    let files = self::root("file-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    crashed(&s, &root);
+    // Opened from the command line before the copies are looked at.
+    let mut next = Session::empty();
+    next.execute("file.open", &json!({"path": path})).unwrap();
+    let uid = next.docs[0].uid;
+    assert_eq!(recover(&root, &mut next), 1);
+    assert_eq!(next.docs.len(), 1, "one tab of A");
+    let ds = &next.docs[0];
+    assert!(ds.uid == uid && ds.is_dirty() && ds.path.as_deref() == Some(path.as_str()));
+    // Another app saves the file while this run has unsaved changes, and the copy is written after.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&path, std::fs::read(&path).unwrap()).unwrap();
+    next.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    let _ = std::fs::remove_dir_all(root.join("crashed"));
+    crashed(&next, &root);
+    let mut later = Session::empty();
+    assert_eq!(recover(&root, &mut later), 1);
+    assert_eq!(later.docs[0].path.as_deref(), Some(path.as_str()));
+    // The save refuses to replace the other app's, as it would have in the run that made the copy.
+    assert!(later.execute("file.save", &json!({})).is_err(), "the other app's save is kept");
+    assert!(later.ds().unwrap().is_dirty());
+    later.execute("file.save", &json!({"overwrite": true})).expect("replacing it when asked");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
 fn copies_in(d: &std::path::Path) -> usize {
     std::fs::read_dir(d).map_or(0, |d| d.flatten().filter(|f| f.path().extension().is_some_and(|e| e == "figcraft")).count())
 }
@@ -553,6 +641,56 @@ fn a_copy_whose_image_is_missing_or_damaged_comes_back_without_it() {
         assert!(next.message.as_deref().is_some_and(|m| m.contains("missing or damaged")), "{damage}: the app says so: {:?}", next.message);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// A copy of a saved file that lost an image isn't the whole document: it comes back with no path,
+/// so a save can't replace the file, which still has the image (#3470).
+#[test]
+fn a_copy_that_lost_an_image_doesnt_come_back_as_its_file() {
+    let root = root("image-of-file");
+    let files = self::root("image-of-file-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    let (hash, _) = place_image(&mut s, &root);
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    std::fs::remove_file(root.join(std::process::id().to_string()).join("images").join(&hash)).unwrap();
+    let mut next = crash_and_recover(r, &root);
+    let ds = next.ds().unwrap();
+    assert!(ds.is_dirty() && ds.path.is_none() && !ds.doc.images.contains_key(&hash));
+    assert!(next.execute("file.save", &json!({})).is_err(), "saving asks where");
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "the file keeps its image");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
+/// A file opened with images left in it (past what is read from one file) isn't whole in its tab,
+/// nor in the tab's copy: the copy comes back with no path, so a save can't cut them from the file.
+#[test]
+fn a_copy_of_a_file_with_images_left_in_it_doesnt_come_back_as_it() {
+    let root = root("left-in-file");
+    let files = self::root("left-in-file-saved");
+    std::fs::create_dir_all(&files).unwrap();
+    let path = files.join("A.figcraft").to_string_lossy().into_owned();
+    Session::new().execute("file.saveAs", &json!({"path": path})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    let mut s = Session::empty();
+    s.execute("file.open", &json!({"path": path})).unwrap();
+    let tab = s.docs.remove(0).with_images_left_in_file(&path, 3);
+    s.docs.push(tab);
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    crashed(&s, &root);
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1);
+    assert!(next.ds().unwrap().is_dirty() && next.ds().unwrap().path.is_none());
+    assert!(next.execute("file.save", &json!({})).is_err(), "saving asks where");
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "the file keeps its images");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&files);
 }
 
 /// `s` with a second unsaved document holding the same image as the first.

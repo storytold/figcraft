@@ -68,7 +68,7 @@ fn texture_and_progressive_layer_blur_embed_the_layer_whole() {
 #[test]
 fn a_shader_embeds_the_layer_whole_as_the_renderer_draws_it() {
     let red_to_blue = Shader { color: Color::from_hex("FF0000").unwrap(), secondary: Color::from_hex("0000FF").unwrap(), ..Shader::default() };
-    let (mut d, n) = layer(vec![EffectKind::Shader(red_to_blue)]);
+    let (mut d, n) = layer(vec![EffectKind::Shader(red_to_blue.clone())]);
     // Half transparent: the image keeps the layer's coverage.
     d.get_mut(n).unwrap().fills = vec![Paint::solid(Color::from_hex("3366CC80").unwrap())];
     let svg = export(&d, &[n]);
@@ -88,6 +88,34 @@ fn a_shader_embeds_the_layer_whole_as_the_renderer_draws_it() {
     let px = &img.data()[mid..mid + 4];
     assert!((126..=130).contains(&px[3]), "{px:?}");
     assert!(px[1] < px[0].max(px[2]), "the pattern's red or blue, not the fill's: {px:?}");
+    // The same pattern written as code embeds the same image; code that can't be drawn leaves
+    // the layer as vectors.
+    let code = |source: &str| {
+        let s = Shader { pattern: figcraft_doc::ShaderPattern::Code, source: source.into(), ..red_to_blue.clone() };
+        vec![figcraft_doc::Effect { kind: EffectKind::Shader(s), visible: true }]
+    };
+    d.get_mut(n).unwrap().effects = code("0.5 + 0.5 * sin(tau * x)");
+    assert_eq!(export(&d, &[n]), svg);
+    d.get_mut(n).unwrap().effects = code("0.5 + ");
+    let plain = export(&d, &[n]);
+    assert!(plain.contains("<path") && !plain.contains("<image"), "{plain}");
+}
+
+#[test]
+fn a_pattern_source_with_code_that_cant_be_drawn_stays_vector() {
+    use figcraft_color::{PaintKind, PatternPaint};
+    let mut d = Document::new("svg pattern");
+    let page = d.first_page().unwrap();
+    let sources = d.add_page("Sources");
+    let src = d.create(sources, NodeKind::Rectangle, "Cell", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(src).unwrap().fills = vec![Paint::solid(Color::from_hex(FILL).unwrap())];
+    let r = d.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint { kind: PaintKind::Pattern(PatternPaint::new(src.0)), ..Paint::solid(Color::WHITE) }];
+    let plain = export(&d, &[r]);
+    assert!(plain.contains(FILL) && !plain.contains("<image"), "{plain}");
+    let broken = Shader { pattern: figcraft_doc::ShaderPattern::Code, source: "0.5 + ".into(), ..Shader::default() };
+    d.get_mut(src).unwrap().effects = vec![Effect { kind: EffectKind::Shader(broken), visible: true }];
+    assert_eq!(export(&d, &[r]), plain);
 }
 
 #[test]

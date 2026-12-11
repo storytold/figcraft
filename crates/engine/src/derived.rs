@@ -70,7 +70,10 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         figcraft_layout::coherent_sizing(doc, id);
     }
     touched.extend(doc.take_dirty());
-    // 1. Text auto-size (a sticky's note first takes the size its length calls for).
+    // 1. Text auto-size (a document's layers first follow its source, and a sticky's note takes the
+    // size its length calls for).
+    crate::markdown_doc::settle(doc, before, &touched);
+    touched.extend(doc.take_dirty());
     board::settle_text(doc, before, &touched);
     touched.extend(doc.take_dirty());
     for id in live(doc, &touched) {
@@ -129,6 +132,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         }
     }
     touched.extend(doc.take_dirty());
+    // Layers stop coming and going here: documents' links to them show whether they still lead.
+    crate::markdown_doc::refresh_links(doc, before, &touched, revalued);
+    touched.extend(doc.take_dirty());
     // 4. Auto layout for frames where something that sizes or places layers changed.
     let mut frames: BTreeSet<NodeId> = BTreeSet::new();
     let moved = live(doc, &touched).into_iter().filter(|id| affects_layout(before, doc, *id));
@@ -169,6 +175,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     // board connectors follow the layers they join and their labels sit at their middles.
     crate::board_table::settle_cells(doc, &touched, &m);
     board::settle_mind_maps(doc, before, &touched);
+    touched.extend(doc.take_dirty());
+    // Stickies dropped on one another stack up, and stacks keep their stickies in place.
+    board::settle_stacks(doc, before, &touched);
     touched.extend(doc.take_dirty());
     board::settle_routes(doc, before, &touched);
     board::settle_stamps(doc, before, &touched);

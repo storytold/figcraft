@@ -27,6 +27,9 @@ struct GroupCheckpoint {
     ui_requests: usize,
     document_selection_revision: u64,
     last_command: Option<(String, Value)>,
+    /// Widget timers pending at the start: a failed group brings back the ones it fired or
+    /// cancelled and drops the ones it asked for (an undo of the user's never does).
+    widget_timers: Vec<crate::widgets::PendingTimer>,
     /// Closed tabs the group reopened (or closed) come back off (or on) the list on failure.
     closed_tabs: Vec<String>,
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
@@ -308,6 +311,7 @@ impl Session {
     /// A checkpoint also works between closing the last tab and opening another one.
     fn checkpointed<T>(&mut self, label: Option<&str>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let before = self.group_checkpoint(label.is_some());
+        let stand_ins_mark = crate::fonts::stand_ins_mark(self);
         // A panic in `f` ends the group like a failure, then goes on to the caller's guard (#1085);
         // the stand-in error only drives the rollback and is never returned.
         let (result, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
@@ -324,13 +328,18 @@ impl Session {
             self.restore_group_checkpoint(before, label.is_none());
         } else {
             let mut changed = Vec::new();
+            let stand_ins = crate::fonts::changed_stand_ins(self);
             for saved in &before.docs {
                 let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) else { continue };
                 ds.history.limit = saved.limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
                     if !Arc::ptr_eq(&saved.doc, &ds.doc) && ds.interaction.is_none() {
-                        changed.push((saved.uid, saved.doc.clone(), saved.selection.clone(), saved.page));
+                        let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
+                        // Text refit to a changed stand-in alone is no edit: no step of its own.
+                        if stand_ins.is_empty() || *doc != *ds.doc {
+                            changed.push((saved.uid, doc, saved.selection.clone(), saved.page));
+                        }
                     }
                     ds.history.undo.truncate(saved.undo_len);
                 }
@@ -349,6 +358,9 @@ impl Session {
             self.closed_in_group.clear();
             self.flush_pending_events();
         }
+        // Stand-ins its commands changed go back with its documents when it failed; the outermost
+        // one refits text in them once its step is recorded.
+        crate::fonts::settle_stand_ins(self, stand_ins_mark, result.is_ok());
         if let Some(payload) = panic {
             std::panic::resume_unwind(payload);
         }
@@ -383,6 +395,7 @@ impl Session {
             ui_requests: self.ui_requests.len(),
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
+            widget_timers: self.plugins.timers.clone(),
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
         };
@@ -434,5 +447,6 @@ impl Session {
         if restore_last_command {
             self.last_command = before.last_command;
         }
+        crate::widgets::restore_timers(self, before.widget_timers);
     }
 }

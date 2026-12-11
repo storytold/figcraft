@@ -82,6 +82,21 @@ impl Session {
     /// Run a command by id. Mutations become one undo step; a failure or panic leaves the document
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let mark = crate::fonts::stand_ins_mark(self);
+        self.exec_depth += 1;
+        let result = self.execute_one(id, params);
+        self.exec_depth -= 1;
+        crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        result
+    }
+
+    /// No command or group is running around the one that just ended: session settings that
+    /// commands change settle now ([`crate::fonts::settle_stand_ins`]).
+    pub(crate) fn at_outermost(&self) -> bool {
+        self.exec_depth == 0 && self.group_depth == 0
+    }
+
+    fn execute_one(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         crate::cmd::refuse_unknown_params(id, params)?;
         // A disk refresh manages its own saved baselines and skips busy/live documents. Running
@@ -141,6 +156,8 @@ impl Session {
                 let tab_before = before.as_ref().map(|b| b.3);
                 self.after_command(spec, before);
                 self.apply_view_prefs();
+                // A deleted widget or a closed file takes its timers with it.
+                crate::widgets::prune_timers(self);
                 // A command that selected something else or went elsewhere ends the way back.
                 self.drop_stale_return_point(tab_before);
                 // A save brought in from another app (`image.syncEdits`) is no command of the user's to repeat.

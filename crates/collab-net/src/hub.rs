@@ -72,16 +72,17 @@ enum Kind {
     /// In `file`'s session as client `id`, through link `link`; `notices`: its client reads
     /// [`ServerMsg::LibraryPublished`].
     Joined { file: String, id: u32, link: Option<String>, notices: bool },
-    /// Managing the server's files; `comments`: its client reads comment links.
-    Managing { comments: bool },
+    /// Managing the server's files; `comments`: its client reads comment links; `expiry`: link
+    /// expiry (`message::LINK_EXPIRY`).
+    Managing { comments: bool, expiry: bool },
     /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
     Library { file: String, access: Access, link: Option<String> },
     /// Using the plugin directory; `publisher`: with the server's key; `reads`: what its client
     /// reads of an entry (`message::PLUGIN_HOSTS`, `message::PLUGIN_TEAM_LIBRARIES`).
     Plugins { publisher: bool, reads: message::PluginReads },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
-    /// its client reads comment links.
-    Hosting { owns: Option<String>, comments: bool },
+    /// its client reads comment links; `expiry`: link expiry.
+    Hosting { owns: Option<String>, comments: bool, expiry: bool },
 }
 
 /// A connection whose first message the hub is looking at.
@@ -540,8 +541,8 @@ impl<B: Backend> Hub<B> {
             return refuse(&c.out, &why);
         }
         log::info!("live session: connection {conn} manages files");
-        let comments = message::reads_comments(&m.client_version);
-        self.take_in(conn, c, Kind::Managing { comments }, &ServerMsg::Admin(Box::new(AdminReply::Ready)));
+        let (comments, expiry) = (message::reads_comments(&m.client_version), message::reads_link_expiry(&m.client_version));
+        self.take_in(conn, c, Kind::Managing { comments, expiry }, &ServerMsg::Admin(Box::new(AdminReply::Ready)));
     }
 
     fn open_library(&mut self, conn: u64, o: OpenLibrary, c: Pending) {
@@ -583,8 +584,8 @@ impl<B: Backend> Hub<B> {
             }
         };
         let owns = (!o.owner.is_empty()).then(|| o.file.clone());
-        let comments = message::reads_comments(&o.client_version);
-        self.take_in(conn, c, Kind::Hosting { owns, comments }, &ServerMsg::Hosting(Box::new(info)));
+        let (comments, expiry) = (message::reads_comments(&o.client_version), message::reads_link_expiry(&o.client_version));
+        self.take_in(conn, c, Kind::Hosting { owns, comments, expiry }, &ServerMsg::Hosting(Box::new(info)));
     }
 
     /// A join code: the file it opens and the token to join it with, then the connection closes
@@ -637,9 +638,11 @@ impl<B: Backend> Hub<B> {
     /// Answer a managing or hosting request (as its client reads it), and disconnect whoever it
     /// affects.
     fn handled(&mut self, conn: u64, handled: Handled) {
-        let comments =
-            self.conns.get(&conn).is_some_and(|c| matches!(c.kind, Kind::Managing { comments: true } | Kind::Hosting { comments: true, .. }));
-        self.answer(conn, &ServerMsg::Admin(Box::new(handled.reply.for_reader(comments))));
+        let (comments, expiry) = match self.conns.get(&conn).map(|c| &c.kind) {
+            Some(Kind::Managing { comments, expiry } | Kind::Hosting { comments, expiry, .. }) => (*comments, *expiry),
+            _ => (false, false),
+        };
+        self.answer(conn, &ServerMsg::Admin(Box::new(handled.reply.for_reader(comments).with_expiry(expiry))));
         for (file, link) in handled.revoked {
             let with = |joined: bool| -> Vec<u64> {
                 let uses = |c: &Conn| match &c.kind {

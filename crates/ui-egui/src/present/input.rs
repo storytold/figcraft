@@ -395,6 +395,32 @@ fn play_keys(p: &mut Presenter, ctx: &egui::Context, l: &Layout, root: NodeId, p
     fire_due_hold(p, doc, root, now, now)
 }
 
+/// A click at `q` on a widget: its clickable part calls its plugin back (after the frame, with the
+/// session), and its editable field takes typing in a box over it. Whether a widget took it.
+fn widget_click(p: &mut Presenter, doc: &Document, root: NodeId, place: &Place, q: Pos2) -> bool {
+    let Some(hit) = layer_at(doc, root, place, q) else { return false };
+    let at = place.page(q);
+    if let Some((w, target)) = figcraft_engine::widgets::target_at(doc, hit, at) {
+        // A field typed in hands its value on first: the click's callback sees it in the state.
+        p.end_field_edit();
+        p.widget_events.push(super::WidgetEvent::Click(w, target));
+        return true;
+    }
+    let Some(f) = figcraft_engine::widgets::field_at(doc, hit, at) else { return false };
+    // The field already typed in keeps its typing; another one's value is handed on first.
+    // Behind values still to reach their widgets, it opens once they did: their redraw may replace
+    // the field's layer.
+    if p.field_edit.as_ref().is_none_or(|e| e.layer != f) {
+        p.end_field_edit();
+        if p.widget_events.is_empty() {
+            p.field_edit = Some(super::FieldEdit::new(doc, f));
+        } else if let Some((w, field, nth)) = figcraft_engine::widgets::field_place(doc, f) {
+            p.widget_events.push(super::WidgetEvent::Edit(w, field, nth));
+        }
+    }
+    true
+}
+
 /// Pointer, wheel, keys and timers. `over_area`: the pointer is over the player; `keys_on`: the
 /// player takes the keyboard; `pane`: it plays in the preview pane (which always fits).
 pub(super) struct InputMode {
@@ -598,11 +624,7 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
             {
                 return;
             }
-            // A widget's clickable part calls its plugin back (after the frame, with the session).
-            if let Some(q) = pos
-                && let Some(t) = layer_at(doc, root, &place, q).and_then(|hit| figcraft_engine::widgets::target_at(doc, hit, place.page(q)))
-            {
-                p.widget_clicks.push(t);
+            if pos.is_some_and(|q| widget_click(p, doc, root, &place, q)) {
                 return;
             }
             // Clicking where nothing reacts flashes the hotspots.

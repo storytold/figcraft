@@ -228,6 +228,13 @@ fn importer_notes() -> BTreeSet<String> {
     keys
 }
 
+/// Why shader code can't be drawn: the templates `figcraft_doc::ShaderError` carries, each given to
+/// `fail(` in the shader language's source. The Design panel shows them translated.
+fn shader_errors() -> BTreeSet<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../doc/src/shader_code.rs");
+    literals(&std::fs::read_to_string(path).unwrap(), &["fail("]).into_iter().collect()
+}
+
 /// The `src` directory of the craft-fig sources this build uses, as Cargo resolved them.
 fn craft_fig_src() -> std::path::PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -319,7 +326,7 @@ fn english() -> &'static Lang {
 
 #[test]
 fn every_key_in_the_code_is_in_the_english_catalog_and_no_other() {
-    let used: BTreeSet<String> = used_keys().into_iter().chain(dynamic_keys()).chain(importer_notes()).collect();
+    let used: BTreeSet<String> = used_keys().into_iter().chain(dynamic_keys()).chain(importer_notes()).chain(shader_errors()).collect();
     let en: BTreeSet<String> = english().ui().iter().map(|(k, _)| k.to_string()).collect();
     let missing: Vec<_> = used.difference(&en).collect();
     let unused: Vec<_> = en.difference(&used).collect();

@@ -8,6 +8,16 @@ use super::{CommandSpec, ok};
 use crate::params::{boolean, color, id, req_id, req_index, req_num, req_string, string};
 use crate::{Session, bad, spec};
 
+/// The page chosen to open the file on (`page.setOpening`), when one is: the page flagged
+/// `opening`, and when two people chose at once and both pages kept the flag, the one that is also
+/// the synced `current_page` (the choice the session took last). A divider never is.
+pub(crate) fn opening_choice(doc: &Document) -> Option<NodeId> {
+    let chosen = |p: &NodeId| {
+        doc.pages.contains(p) && !doc.is_divider(*p) && matches!(doc.node(*p).map(|n| &n.kind), Some(NodeKind::Page { opening: true, .. }))
+    };
+    doc.current_page.filter(chosen).or_else(|| doc.pages.iter().copied().find(chosen))
+}
+
 /// After a page edit: the file keeps a page that isn't a divider, and the canvas shows one when its
 /// page was deleted or became a divider: the first at or after index `near` (where that page was),
 /// else the last before it, so the pages list stays where it was (#3022).
@@ -207,6 +217,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     // Already the opening page: nothing changes, so no undo step.
                     return ok();
                 }
+                // In a live session the newly flagged page carries the current page with it, also
+                // when unchanged, so the last of two choices made at once wins (collab's docprops).
                 let doc = s.doc_mut()?;
                 doc.current_page = Some(id);
                 // The flag lives on the page node (so it syncs with the node's kind): one page has it.

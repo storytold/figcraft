@@ -14,15 +14,20 @@ impl Store {
         Ok(self.entry(file)?.links.iter().map(|l| l.info(file)).collect())
     }
 
-    /// A new link to a file.
-    pub fn create_link(&mut self, file: &str, access: Access, label: &str) -> Result<NewLink, String> {
+    /// A new link to a file, which stops opening at `expires` (seconds since 1970; `None`: never).
+    pub fn create_link(&mut self, file: &str, access: Access, label: &str, expires: Option<u64>) -> Result<NewLink, String> {
         let max = self.cfg.max_links;
         let path = self.dir(file).join(LINKS);
+        let created = now();
+        if expires.is_some_and(|at| at <= created) {
+            return Err("that expiry is in the past: a link must stop opening later than now".into());
+        }
         let entry = self.entry(file)?;
         if entry.links.len() >= max {
             return Err(format!("a file has at most {max} links: revoke one first"));
         }
-        let (link, token) = new_link(access, &clean_name(label), now())?;
+        let (mut link, token) = new_link(access, &clean_name(label), created)?;
+        link.expires = expires;
         entry.links.push(link.clone());
         if let Err(e) = write_json(&path, &entry.links) {
             entry.links.pop();
