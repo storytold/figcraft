@@ -112,8 +112,9 @@ fn effect(r: &mut Lcg) -> Effect {
             secondary: rgb(r),
             opacity: 0.5,
             blend: BlendMode::Normal,
+            seed: None,
         }),
-        _ => EffectKind::Texture(Texture { size: r.f(1.0, 4.0), size_y: None, radius: r.f(0.0, 4.0), clip_to_shape: r.chance(50) }),
+        _ => EffectKind::Texture(Texture { size: r.f(1.0, 4.0), size_y: None, radius: r.f(0.0, 4.0), clip_to_shape: r.chance(50), seed: None }),
     };
     Effect { kind, visible: r.chance(90) }
 }

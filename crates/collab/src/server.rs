@@ -554,14 +554,15 @@ impl Server {
             // A client that keeps the images it has seen gets the document without the bytes of
             // its content-addressed images, and takes them from its cache or asks for them.
             _ if reads_image_cache(&hello.client_version) && self.state.document().images.keys().any(|k| ImageData::claims_content_hash(k)) => {
-                self.lean_catch_up(reads_delta && reads.design_review && delta_fits).map_err(|e| refuse(&e.to_string()))?
+                self.lean_catch_up(reads_delta && reads.design_review && reads.repeat && delta_fits).map_err(|e| refuse(&e.to_string()))?
             }
             // Only send the cached delta snapshot to peers that also read `design-review`, since
             // the compressed payload carries the document's review config without per-peer filtering,
             // and only when the document fits within the client decoder's default node cap. (Its
-            // plugin data is a key older decoders pass over.)
+            // plugin data is a key older decoders pass over.) Nor to peers that don't read `repeat`:
+            // its layers carry their repeats, which older decoders can't read.
             // If delta encoding fails (e.g. materialized budget exceeded), fall back to `Snapshot`.
-            _ if reads_delta && reads.design_review && delta_fits => match self.cached_delta_snapshot() {
+            _ if reads_delta && reads.design_review && reads.repeat && delta_fits => match self.cached_delta_snapshot() {
                 Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
                 Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
             },
@@ -787,8 +788,7 @@ impl Server {
     /// and the peer's own accounting included) with those edits left out and everything else in
     /// order.
     fn relay_changes(&self, acc: Accepted) -> Vec<Outgoing> {
-        let oldest = Reads { design_review: false, plugin_data: false };
-        if acc.changes.iter().all(|c| oldest.reads(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
+        if acc.changes.iter().all(|c| Reads::NONE.reads_whole(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
             return vec![Outgoing::All(ServerMsg::Changes(acc))];
         }
         // Every peer hears the batch, even one with nothing left for it: the batch still carries

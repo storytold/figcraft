@@ -1093,7 +1093,9 @@ impl W<'_> {
                 Some(b) => format!("image-rendering:pixelated;mix-blend-mode:{b}"),
                 None => "image-rendering:pixelated".to_string(),
             };
-            if let Some(img) = figcraft_render::grain::grains(&layer, nz, xf, id.0 as u32).and_then(|g| self.image(&g, &view, None, Some(&style))) {
+            if let Some(img) =
+                figcraft_render::grain::grains(&layer, nz, xf, nz.seed.unwrap_or(id.0 as u32)).and_then(|g| self.image(&g, &view, None, Some(&style)))
+            {
                 out.push_str(&img);
             }
         }
@@ -1331,7 +1333,7 @@ pub fn export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Option<S
 /// SVG is returned; the depth limit is relative to each exported root, not the document's page.
 pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Result<String, SvgError> {
     // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
-    let applied = doc.with_repeats_applied().map_err(|e| SvgError::Repeats(e.to_string()))?;
+    let applied = doc.with_repeats_applied(ids).map_err(|e| SvgError::Repeats(e.to_string()))?;
     let doc = &*applied;
     check_export_depth(doc, ids)?;
     let bounds: Rect = match opts.bounds {

@@ -82,13 +82,48 @@ fn apply_keeps_each_copys_layers_together_and_refuses_past_its_budget() {
 #[test]
 fn an_export_copy_applies_nested_repeats_as_drawn() {
     let (d, groups, _) = nested(3, 2);
-    let applied = d.with_repeats_applied().unwrap();
+    let applied = d.with_repeats_applied(&[groups[0]]).unwrap();
     assert!(applied.nodes().all(|n| n.repeat_shown().is_none()));
     let rects = applied.nodes().filter(|n| matches!(n.kind, NodeKind::Rectangle)).count();
     assert_eq!(rects as u64, drawn(&d, &groups));
     assert_eq!(applied.world_render_bounds(groups[0]), d.world_render_bounds(groups[0]), "framed alike");
-    // Past the cap, an inner repeat stays a single drawing there too.
-    let (d, groups, _) = nested(Repeat::MAX_COUNT, 2);
-    let rects = d.with_repeats_applied().unwrap().nodes().filter(|n| matches!(n.kind, NodeKind::Rectangle)).count();
-    assert_eq!(rects as u64, drawn(&d, &groups));
+}
+
+/// Past the cap, an inner repeat draws its layers once: the same through an export and Apply, and
+/// it stays that way once the repeat around it is applied.
+#[test]
+fn a_capped_repeat_stays_single_through_export_and_apply() {
+    let (mut d, groups, _) = nested(Repeat::MAX_COUNT, 2);
+    let shown = drawn(&d, &groups);
+    let rects = |d: &Document| d.nodes().filter(|n| matches!(n.kind, NodeKind::Rectangle)).count() as u64;
+    let exported = d.with_repeats_applied(&[groups[0]]).unwrap();
+    assert_eq!(rects(&exported), shown);
+    assert!(exported.nodes().all(|n| n.repeat_shown().is_none()), "nothing left to multiply");
+    d.apply_repeat(groups[0], crate::MAX_APPLIED_LAYERS).unwrap();
+    assert_eq!(rects(&d), shown);
+    assert!(d.nodes().all(|n| n.repeat_shown().is_none()), "the capped repeats were released");
+}
+
+/// The copies Apply makes keep the grain of the layers they copy, as the repeat drew them.
+#[test]
+fn applied_copies_keep_their_grain() {
+    use crate::{Effect, EffectKind, Noise, Texture};
+    let (mut d, groups, rect) = nested(3, 1);
+    d.get_mut(rect).unwrap().effects = vec![
+        Effect { kind: EffectKind::Noise(Noise::default()), visible: true },
+        Effect { kind: EffectKind::Texture(Texture::default()), visible: true },
+    ];
+    d.apply_repeat(groups[0], 100).unwrap();
+    let seeds: Vec<Option<u32>> = d
+        .nodes()
+        .filter(|n| n.id != rect && matches!(n.kind, NodeKind::Rectangle))
+        .flat_map(|n| {
+            n.effects.iter().map(|e| match &e.kind {
+                EffectKind::Noise(nz) => nz.seed,
+                EffectKind::Texture(t) => t.seed,
+                _ => None,
+            })
+        })
+        .collect();
+    assert_eq!(seeds, vec![Some(rect.0 as u32); 4], "two copies, two effects each");
 }

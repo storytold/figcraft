@@ -144,6 +144,7 @@ impl Session {
             .and_then(|v| self.check_preview(id, &before).map(|()| v))
             .and_then(|v| self.check_live_access(id, &before).map(|()| v))
             .and_then(|v| self.check_finite_geometry(id, &before).map(|()| v))
+            .and_then(|v| self.check_repeats(id, &before).map(|()| v))
             // Normalising is part of the command: a panic in it rolls the edit back too (#1085).
             .and_then(|mut v| {
                 guard::run(id, || {
@@ -233,6 +234,30 @@ impl Session {
         let untouched = |n: &Node| bdoc.node_arc(n.id).zip(ds.doc.node_arc(n.id)).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
         match finite_check_candidates(&ds.doc, bdoc).iter().filter_map(|i| ds.doc.node(*i)).find(|n| broken(n) && !untouched(n)) {
             Some(n) => Err(bad(id, format!("\"{}\" would get a position or size beyond the number range", n.name))),
+            None => Ok(()),
+        }
+    }
+
+    /// Repeats inside repeats draw at most `MAX_REPEAT_LOAD` copies together: refuse an edit (a new
+    /// repeat, a move into a repeated group, …) that would leave a repeat it touches past that, so
+    /// no copy goes missing without a word. One capped before stays as it was.
+    fn check_repeats(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
+        let Some((bdoc, _, _, uid)) = before else { return Ok(()) };
+        let Some(ds) = self.docs.iter().find(|d| d.uid == *uid) else { return Ok(()) };
+        if Arc::ptr_eq(&ds.doc, bdoc) {
+            return Ok(());
+        }
+        let doc = &ds.doc;
+        let repeated = |i: NodeId| std::iter::successors(doc.node(i), |n| n.parent.and_then(|p| doc.node(p))).any(|n| n.repeat_shown().is_some());
+        let capped = |d: &Document, i: NodeId| d.node(i).is_some_and(|n| n.repeat_shown().is_some() && d.shown_repeat(n).is_none());
+        // Only a layer under (or with) a repeat can change what a repeat in its subtree draws.
+        let newly = finite_check_candidates(doc, bdoc)
+            .into_iter()
+            .filter(|i| repeated(*i))
+            .flat_map(|i| doc.subtree(i))
+            .find(|i| capped(doc, *i) && !capped(bdoc, *i));
+        match newly {
+            Some(_) => Err(bad(id, format!("repeat: repeats inside repeats draw at most {} copies together", figcraft_doc::MAX_REPEAT_LOAD))),
             None => Ok(()),
         }
     }

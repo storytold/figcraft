@@ -289,6 +289,7 @@ fn effect(cx: &mut Ctx, e: &Value) -> Option<Effect> {
                 secondary: e.get("secondaryColor").and_then(color).unwrap_or(d.secondary),
                 opacity: num(e, "opacity").map_or(d.opacity, |v| v.clamp(0.0, 1.0) as f32),
                 blend: paint_blend(e),
+                seed: None,
             })
         }
         "TEXTURE" => {
@@ -299,6 +300,7 @@ fn effect(cx: &mut Ctx, e: &Value) -> Option<Effect> {
                 size_y,
                 radius: len(e, "radius").unwrap_or(d.radius),
                 clip_to_shape: flag(e, "clipToShape").unwrap_or(false),
+                seed: None,
             })
         }
         "GLASS" => {

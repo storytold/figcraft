@@ -117,7 +117,8 @@ delta_fields! {
         Board(Option<BoardItem>) => board via eq_opt_exact,
         ShowMask(bool) => show_mask via eq_plain,
         Markdown(Option<Shared<String>>) => markdown via eq_plain,
-        // Appended, so earlier postcard discriminants stay as they are.
+        // Appended, so earlier postcard discriminants stay as they are; delta snapshots go only to
+        // peers that announce `repeat` (`crate::message::REPEAT`).
         Repeat(Option<Box<Repeat>>) => repeat via eq_plain,
     ]
 }

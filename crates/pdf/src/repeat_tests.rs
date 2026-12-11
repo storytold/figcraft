@@ -29,10 +29,13 @@ fn a_repeated_group_draws_its_copies_as_the_png_does() {
 
 #[test]
 fn copies_with_effects_drawn_as_images_land_where_the_png_draws_them() {
-    use figcraft_doc::{Blur, Effect, EffectKind, Shadow};
+    use figcraft_doc::{Blur, Effect, EffectKind, Noise, Shadow};
     for (what, effect) in [
         ("layer blur", EffectKind::LayerBlur(Blur::uniform(4.0))),
         ("drop shadow", EffectKind::DropShadow(Shadow { offset: (4.0, 6.0), radius: 4.0, ..Shadow::default() })),
+        // Grain falls by the layer: each copy keeps the grain the repeat draws. (A turned layer's
+        // texture scatters a little differently in the PDF than in the PNG, repeated or not.)
+        ("noise", EffectKind::Noise(Noise { size: 2.0, density: 0.5, ..Noise::default() })),
     ] {
         let mut d = Document::new("pdf repeat effects");
         let p = d.first_page().unwrap();

@@ -2,12 +2,14 @@
 //! setting on the group (its layers stay the only real ones) until it is applied.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::f64::consts::TAU;
 
+use figcraft_color::PaintKind;
 use figcraft_geom::{Affine, Point, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::{DocError, DocResult, Document, Node, NodeId, NodeKind};
+use crate::{DocError, DocResult, Document, EffectKind, Node, NodeId, NodeKind};
 
 /// How a group's copies are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -140,12 +142,29 @@ impl Document {
         if made > budget {
             return Err(DocError::Invalid(format!("the repeat would make {made} layers, more than {budget}")));
         }
+        // Repeats inside it past the cap draw once: cleared, so they stay that way once this one
+        // no longer multiplies them.
+        let inside: Vec<NodeId> = kids.iter().flat_map(|c| self.subtree(*c)).collect();
+        let capped: Vec<NodeId> = inside
+            .iter()
+            .filter_map(|i| self.node(*i))
+            .filter(|n| n.repeat_shown().is_some() && self.shown_repeat(n).is_none())
+            .map(|n| n.id)
+            .collect();
+        for i in capped {
+            self.get_mut(i)?.repeat = None;
+        }
         let at: Vec<Affine> = kids.iter().map(|c| self.get(*c).map(|c| c.transform)).collect::<DocResult<_>>()?;
         for (i, t) in rep.copies(w, h).enumerate() {
             let copy = if i == 0 { kids.clone() } else { self.duplicate_all_into(&kids, g)? };
             if i > 0 {
                 for (c, a) in copy.iter().zip(&at) {
                     self.get_mut(*c)?.transform = t * *a;
+                }
+                // Grain is seeded by the layer: the copies keep the grain of the layers they copy.
+                let made: Vec<NodeId> = copy.iter().flat_map(|c| self.subtree(*c)).collect();
+                for (from, to) in inside.iter().zip(made) {
+                    keep_grain(self, *from, to)?;
                 }
             }
             if wrap {
@@ -163,28 +182,66 @@ impl Document {
         Ok(made)
     }
 
-    /// This document with every repeat applied as drawn ([`Document::apply_repeat`]), for
-    /// writers that draw each layer from its place in the document; itself when it has none.
-    /// Refuses to make more than [`MAX_APPLIED_LAYERS`] layers.
-    pub fn with_repeats_applied(&self) -> DocResult<Cow<'_, Document>> {
-        if !self.nodes().any(|n| n.repeat_shown().is_some()) {
+    /// This document with the repeats an export of `roots` draws applied as drawn
+    /// ([`Document::apply_repeat`]), for writers that draw each layer from its place in the
+    /// document: those in the visible layers of `roots` and of the pattern sources they tile.
+    /// Itself when there are none. Refuses to make more than [`MAX_APPLIED_LAYERS`] layers.
+    pub fn with_repeats_applied(&self, roots: &[NodeId]) -> DocResult<Cow<'_, Document>> {
+        // The layers drawn: each root's subtree, and the sources of the patterns in them.
+        let mut seen = HashSet::new();
+        let (mut todo, mut tops) = (roots.to_vec(), Vec::new());
+        while let Some(r) = todo.pop() {
+            if seen.contains(&r) || self.node(r).is_none() {
+                continue;
+            }
+            tops.push(r);
+            for n in self.subtree(r).into_iter().filter_map(|i| self.node(i)) {
+                seen.insert(n.id);
+                todo.extend(pattern_sources(n));
+            }
+        }
+        // A top inside another one's subtree is applied with it.
+        tops.retain(|t| !self.ancestors(*t).iter().any(|a| seen.contains(a)));
+        if !tops.iter().flat_map(|t| self.subtree(*t)).filter_map(|i| self.node(i)).any(|n| n.repeat_shown().is_some()) {
             return Ok(Cow::Borrowed(self));
         }
         let mut d = self.clone();
-        // Repeats past the cap draw once: cleared first, so applying the groups around them
-        // doesn't free them.
-        for n in self.nodes().filter(|n| n.repeat_shown().is_some() && self.shown_repeat(n).is_none()) {
-            d.get_mut(n.id)?.repeat = None;
-        }
         // Outer repeats first, then down into their copies, which take the inner repeats along.
-        let mut stack: Vec<NodeId> = d.nodes().filter(|n| n.parent.is_none()).map(|n| n.id).collect();
+        // Hidden layers in them aren't drawn, so their repeats stay as they are (a top is drawn
+        // hidden or not: a pattern's source often is).
         let mut made = 0;
-        while let Some(id) = stack.pop() {
+        while let Some(id) = tops.pop() {
             made += d.apply_repeat(id, MAX_APPLIED_LAYERS - made)?;
-            stack.extend(d.node(id).map(|n| n.children.clone()).unwrap_or_default());
+            let kids = d.node(id).map(|n| n.children.clone()).unwrap_or_default();
+            tops.extend(kids.into_iter().filter(|c| d.node(*c).is_some_and(|n| n.visible)));
         }
         Ok(Cow::Owned(d))
     }
+}
+
+/// The layers `n`'s pattern paints tile.
+fn pattern_sources(n: &Node) -> impl Iterator<Item = NodeId> + '_ {
+    let regions = match &n.kind {
+        NodeKind::Vector { network } => network.regions.as_slice(),
+        _ => &[],
+    };
+    n.fills.iter().chain(&n.strokes).chain(regions.iter().filter_map(|r| r.fills.as_deref()).flatten()).filter_map(|p| match &p.kind {
+        PaintKind::Pattern(pt) => Some(NodeId(pt.source)),
+        _ => None,
+    })
+}
+
+/// Copy `to`'s noise and texture take the grain they had on `from` (unless set already).
+fn keep_grain(doc: &mut Document, from: NodeId, to: NodeId) -> DocResult<()> {
+    let seed = from.0 as u32;
+    for e in &mut doc.get_mut(to)?.effects {
+        match &mut e.kind {
+            EffectKind::Noise(nz) => _ = nz.seed.get_or_insert(seed),
+            EffectKind::Texture(t) => _ = t.seed.get_or_insert(seed),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Run `draw` with the map to each copy of `n`'s layers (in `n`'s coordinates; the identity alone

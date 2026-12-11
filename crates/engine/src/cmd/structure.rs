@@ -439,6 +439,10 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let Some(parent) = n.parent else { continue };
+        // Its copies exist only through the repeat: dropping the group silently would lose them.
+        if n.repeat_shown().is_some() {
+            return Err(bad("object.ungroup", format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
+        }
         let idx = doc.index_in_parent(g).unwrap_or(0);
         let kids = n.children.clone();
         // Ungrouping a group keeps its opacity on the children (multiplied).

@@ -103,6 +103,9 @@ fn a_round_layer_and_effects_apply_alike_in_png_and_svg() {
             "a circle with a shadow",
             json!({"fill": "#208040", "effects": [{"type": "dropShadow", "offset": [4, 6], "radius": 4, "color": "#00000080"}]}),
         ),
+        // Grain falls by the layer: the copies keep the grain the repeat drew.
+        ("a circle with noise", json!({"fill": "#208040", "effects": [{"type": "noise", "size": 2, "density": 0.5}]})),
+        ("a circle with texture", json!({"fill": "#208040", "effects": [{"type": "texture", "radius": 4}]})),
     ];
     for (what, props) in cases {
         let mut s = Session::new();
@@ -171,5 +174,38 @@ fn repeats_that_would_lose_copies_are_refused() {
     assert!(s.doc().unwrap().shown_repeat(&n).is_some());
     // A frame doesn't repeat, so a repeated group stays a group until its repeat is applied.
     assert!(s.execute("object.convertToFrame", &json!({"ids": [g]})).is_err());
+    // Nor does Ungroup drop the copies.
+    assert!(s.execute("object.ungroup", &json!({"ids": [g]})).is_err());
     assert!(s.doc().unwrap().node(g).unwrap().repeat_shown().is_some());
+
+    // Moving a repeated group into another one that would multiply it past what is drawn.
+    let (mut s, g) = repeated(json!({"count": 1000}));
+    let dot = shape(&mut s, "shape.rectangle", (300, 0, 10, 10), json!({"fill": "#00FF00"}));
+    let other = group(&mut s, &[dot], json!({"count": 20}));
+    let before = s.doc().unwrap().clone();
+    assert!(s.execute("node.reparent", &json!({"ids": [g], "parent": other})).is_err());
+    assert!(s.execute("object.group", &json!({"ids": [g, other]})).is_ok(), "side by side, nothing multiplies");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().node(g).unwrap().parent, before.node(g).unwrap().parent, "the refused move changed nothing");
+    // Within the limit the move goes through.
+    run(&mut s, "node.set", json!({"ids": [g], "props": {"repeat": {"count": 400}}}));
+    run(&mut s, "node.reparent", json!({"ids": [g], "parent": other}));
+    assert_eq!(s.doc().unwrap().node(g).unwrap().parent, Some(other));
+}
+
+#[test]
+fn an_export_expands_only_the_repeats_it_draws() {
+    let mut s = Session::new();
+    let lone = shape(&mut s, "shape.rectangle", (0, 0, 10, 10), json!({"fill": "#00FF00"}));
+    // Copies past what one export may make: 120 layers, 1000 times.
+    let many: Vec<NodeId> = (0..120).map(|i| shape(&mut s, "shape.rectangle", (100 + i, 0, 1, 1), json!({"fill": "#FF0000"}))).collect();
+    let big = group(&mut s, &many, json!({"kind": "radial", "count": 1000, "offset": 100}));
+    let doc = s.doc().unwrap();
+    assert!(figcraft_svg::try_export_svg(doc, &[big], &Default::default()).is_err(), "too many layers to write");
+    assert!(figcraft_svg::try_export_svg(doc, &[lone], &Default::default()).is_ok(), "an unrelated layer still exports");
+    assert!(figcraft_pdf::export_nodes_pdf(doc, &[lone]).is_ok());
+    // Hidden in what is exported, it isn't drawn either.
+    let frame = id(&run(&mut s, "object.frameSelection", json!({"ids": [lone, big]}))["id"]);
+    run(&mut s, "node.set", json!({"ids": [big], "props": {"visible": false}}));
+    assert!(figcraft_svg::try_export_svg(s.doc().unwrap(), &[frame], &Default::default()).is_ok());
 }

@@ -110,7 +110,7 @@ pub fn export_nodes_pdf(doc: &Document, ids: &[NodeId]) -> Result<Vec<u8>, PdfEr
 /// shadows and outside strokes go into the bleed).
 pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
     // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
-    let applied = doc.with_repeats_applied().map_err(|e| PdfError::Repeats(e.to_string()))?;
+    let applied = doc.with_repeats_applied(&groups.concat()).map_err(|e| PdfError::Repeats(e.to_string()))?;
     let doc = &*applied;
     // All pages are checked before bounds, raster fallbacks or PDF writing start.
     for group in groups {

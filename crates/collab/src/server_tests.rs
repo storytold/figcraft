@@ -618,3 +618,62 @@ fn plugin_data_reaches_only_the_peers_that_read_it() {
     assert_eq!(s.document().plugin_data["org.example.sync"].len(), 3);
     assert_eq!(s.document().plugin_data["org.example.full"].len(), 3);
 }
+
+/// A group's repeat reaches the peers that read it. One built before it gets the same batches
+/// without the repeat (still in step), and a catch-up it can decode: never a delta snapshot.
+#[test]
+fn a_repeat_reaches_only_the_peers_that_read_it() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" repeat", "");
+    assert!(!crate::message::reads_repeat(&older) && crate::message::reads_repeat(&client_version()));
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+    let is_repeat = |c: &&Change| match c {
+        Change::Set { prop, .. } => *prop == Prop::Repeat,
+        Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+        _ => false,
+    };
+    let rep = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+
+    // A new repeated group, then a repeat put on a layer that is already there.
+    let mut group = None;
+    let msg = edit(&mut capable, |d| {
+        let g = d.create(frame, NodeKind::Group, "Ring", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = rep.clone();
+        group = Some(g);
+    });
+    let group = group.unwrap();
+    for m in for_client(&s.receive(capable.id(), msg), old.id()) {
+        assert!(!accepted_changes(std::slice::from_ref(&m)).iter().any(is_repeat), "{m:?}");
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    let msg = edit(&mut capable, |d| d.get_mut(frame).unwrap().repeat = rep.clone());
+    for m in for_client(&s.receive(capable.id(), msg), old.id()) {
+        assert!(!accepted_changes(std::slice::from_ref(&m)).iter().any(is_repeat), "{m:?}");
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.seq(), s.seq());
+    assert!(old.document().node(group).is_some_and(|n| n.repeat.is_none()), "the group arrives, without its repeat");
+    assert!(s.document().node(group).is_some_and(|n| n.repeat == rep));
+
+    // A newcomer of this build gets the repeats; an older one gets a catch-up without them,
+    // and no delta snapshot even though it announces reading those.
+    let joined = join(&mut s);
+    assert!(joined.document().node(frame).is_some_and(|n| n.repeat == rep));
+    assert!(crate::message::reads_delta_snapshot(&older));
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let ServerMsg::Welcome { catch_up, .. } = &welcome else { panic!("not a welcome") };
+    let base = match catch_up {
+        CatchUp::Lean { base, .. } => base.as_ref(),
+        c => c,
+    };
+    assert!(!matches!(base, CatchUp::DeltaSnapshot(_)), "{base:?}");
+    let late = Client::join(welcome).unwrap();
+    assert!(late.document().node(group).is_some_and(|n| n.repeat.is_none()));
+    assert!(late.document().node(frame).is_some_and(|n| n.repeat.is_none()));
+}

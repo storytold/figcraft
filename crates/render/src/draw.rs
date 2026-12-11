@@ -1240,8 +1240,8 @@ fn layer_effects(ctx: &Ctx, layer: &mut Pixmap, n: &Node, id: NodeId, lxf: Affin
     for e in n.effects.iter().filter(|e| e.visible) {
         match &e.kind {
             EffectKind::LayerBlur(b) => blur::apply(layer, b, (n.width, n.height), lxf, ctx.scale),
-            EffectKind::Noise(nz) => grain::noise(layer, nz, lxf, id.0 as u32),
-            EffectKind::Texture(t) => grain::texture(layer, t, lxf, ctx.scale, id.0 as u32),
+            EffectKind::Noise(nz) => grain::noise(layer, nz, lxf, nz.seed.unwrap_or(id.0 as u32)),
+            EffectKind::Texture(t) => grain::texture(layer, t, lxf, ctx.scale, t.seed.unwrap_or(id.0 as u32)),
             EffectKind::Shader(s) => {
                 // The pointer in the layer's own coordinates.
                 let pointer = ctx.live.pointer.map(|p| ctx.doc.world_transform(id).inverse() * p);

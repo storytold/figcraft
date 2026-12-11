@@ -606,6 +606,10 @@ pub struct Noise {
     /// Multi: the grains' opacity (0–1).
     pub opacity: f32,
     pub blend: BlendMode,
+    /// Where the grains fall: the layer's id when unset. Set on the copies an applied repeat makes,
+    /// so they keep the grain the repeat drew.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
 }
 
 impl Default for Noise {
@@ -619,6 +623,7 @@ impl Default for Noise {
             secondary: Color::new(1.0, 1.0, 1.0, 0.25),
             opacity: 0.25,
             blend: BlendMode::Normal,
+            seed: None,
         }
     }
 }
@@ -643,11 +648,14 @@ pub struct Texture {
     /// Keep the texture inside the layer's own pixels.
     #[serde(alias = "clipToShape")]
     pub clip_to_shape: bool,
+    /// Where the grains fall: as [`Noise::seed`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
 }
 
 impl Default for Texture {
     fn default() -> Self {
-        Self { size: 0.5, size_y: None, radius: 4.0, clip_to_shape: false }
+        Self { size: 0.5, size_y: None, radius: 4.0, clip_to_shape: false, seed: None }
     }
 }
 

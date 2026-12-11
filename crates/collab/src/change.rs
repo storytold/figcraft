@@ -369,27 +369,57 @@ pub(crate) struct Reads {
     pub design_review: bool,
     /// [`Entry::PluginData`] ([`crate::message::PLUGIN_DATA`]).
     pub plugin_data: bool,
+    /// [`Prop::Repeat`] ([`crate::message::REPEAT`]).
+    pub repeat: bool,
 }
 
 impl Reads {
-    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true };
+    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true, repeat: true };
+    /// A peer that reads none of them.
+    pub(crate) const NONE: Reads = Reads { design_review: false, plugin_data: false, repeat: false };
 
     pub(crate) fn of(client_version: &str) -> Self {
-        Reads { design_review: crate::message::reads_design_review(client_version), plugin_data: crate::message::reads_plugin_data(client_version) }
+        use crate::message::{reads_design_review, reads_plugin_data, reads_repeat};
+        Reads {
+            design_review: reads_design_review(client_version),
+            plugin_data: reads_plugin_data(client_version),
+            repeat: reads_repeat(client_version),
+        }
     }
 
-    /// Whether the peer can decode `change`.
+    /// Whether the peer can decode `change` (a new node's repeat aside, which [`Reads::keep`]
+    /// leaves out of it).
     pub(crate) fn reads(self, change: &Change) -> bool {
         match change {
             c if c.is_design_review() => self.design_review,
             Change::Put { entry: Entry::PluginData(..), .. } | Change::Remove { entry: Entry::PluginData(..) } => self.plugin_data,
+            Change::Set { prop: Prop::Repeat, .. } => self.repeat,
             _ => true,
         }
     }
 
+    /// Whether the peer can decode `change` as it is.
+    pub(crate) fn reads_whole(self, change: &Change) -> bool {
+        self.reads(change) && (self.repeat || !matches!(change, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Repeat)))
+    }
+
     /// What the peer reads of `changes` (a batch, a catch-up delta or snapshot), order kept.
     pub(crate) fn keep(self, changes: Vec<Change>) -> Vec<Change> {
-        if self == Self::ALL { changes } else { changes.into_iter().filter(|c| self.reads(c)).collect() }
+        if self == Self::ALL {
+            return changes;
+        }
+        changes
+            .into_iter()
+            .filter(|c| self.reads(c))
+            .map(|mut c| {
+                if let Change::Create { props, .. } = &mut c
+                    && !self.repeat
+                {
+                    props.retain(|(p, _)| *p != Prop::Repeat);
+                }
+                c
+            })
+            .collect()
     }
 }
 
