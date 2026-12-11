@@ -350,6 +350,26 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         return Ok(0);
     }
     let page = page_named(&doc, t.page.as_deref())?;
+    // `.mp4`: the page's Motion timeline (or the layer's part of it) as a video.
+    if t.format.as_deref().map_or(ext(out) == "mp4", |f| f.eq_ignore_ascii_case("mp4")) {
+        // A layer plays its own page's timeline; `--page` with it must be that page.
+        let (page, ids) = match t.node.as_deref() {
+            Some(q) => {
+                let n = find_node(&doc, page, q)?;
+                let on = doc.page_of(n).ok_or_else(|| CliError::Failed(format!("layer `{q}` is on no page")))?;
+                if t.page.is_some() && on != page {
+                    return Err(CliError::Failed(format!("layer `{q}` is not on page `{}`", t.page.as_deref().unwrap_or_default())));
+                }
+                (on, vec![n])
+            }
+            None => (page, children(&doc, page)),
+        };
+        let video =
+            figcraft_engine::cmd::animation::video::mp4(&doc, page, &ids, t.scale, &|_, _| {}).map_err(|e| CliError::Failed(e.to_string()))?;
+        write(out, &video.bytes)?;
+        outln!(io, "{out}");
+        return Ok(0);
+    }
     let (scale, node, print) = (t.scale, t.node.as_deref(), &t.print);
     let fmt = match t.format.as_deref() {
         Some(f) => image_format(&f.to_ascii_lowercase())
@@ -764,6 +784,72 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("figcraft-cli-{tag}-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    /// `export -o new/folder/clip.mp4` makes the folder, as the other single-file exports do.
+    #[test]
+    fn an_mp4_export_makes_its_folder() {
+        let dir = temp_dir("mp4");
+        let (script, file) = (dir.join("s.jsonl"), dir.join("a.figcraft"));
+        let key = |t: u32, x: u32| {
+            format!(
+                r#"{{"command":"motion.keyframe","params":{{"ids":[{{"$ref":"r"}}],"property":"Position","time":{t},"value":{{"Vec2":{{"x":{x},"y":0}}}}}}}}"#
+            )
+        };
+        let steps = [r#"{"command":"shape.rectangle","params":{"x":0,"y":0,"width":20,"height":20},"as":"r"}"#.to_string(), key(0, 0), key(1000, 80)];
+        std::fs::write(&script, steps.join("\n")).unwrap();
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(file.to_str().unwrap()), false, io!()).unwrap(), 0);
+        let out = dir.join("new").join("folder").join("clip.mp4");
+        let t = Target {
+            format: None,
+            scale: 1.0,
+            page: None,
+            node: None,
+            print: PrintSettings::default(),
+            vd_compat: VdCompat::default(),
+            strict: false,
+            layout: None,
+        };
+        assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &t, io!()).unwrap(), 0);
+        assert!(figcraft_format::video::size(&std::fs::read(&out).unwrap()).is_some(), "a video the reader plays");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `export --node` exports a layer on another page than the first with its own page's timeline;
+    /// with `--page` naming another page, it is refused.
+    #[test]
+    fn an_mp4_of_a_layer_plays_its_own_pages_timeline() {
+        let dir = temp_dir("mp4-page");
+        let mut doc = Document::new("pages");
+        let first = doc.first_page().unwrap();
+        doc.create(first, figcraft_doc::NodeKind::Rectangle, "Still", 0.0, 0.0, 20.0, 20.0).unwrap();
+        let second = doc.add_page("Two");
+        let mover = doc.create(second, figcraft_doc::NodeKind::Rectangle, "Mover", 0.0, 0.0, 20.0, 20.0).unwrap();
+        let mut s = Session::with_document(doc);
+        for (time, x) in [(0, 0), (500, 80)] {
+            let key = json!({"ids": [mover.0], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}});
+            s.execute("motion.keyframe", &key).unwrap();
+        }
+        let file = dir.join("pages.figcraft");
+        write_doc(s.doc().unwrap(), first, file.to_str().unwrap(), false, io!()).unwrap();
+        let out = dir.join("mover.mp4");
+        let target = |page: Option<&str>| Target {
+            format: None,
+            scale: 1.0,
+            page: page.map(str::to_owned),
+            node: Some("Mover".into()),
+            print: PrintSettings::default(),
+            vd_compat: VdCompat::default(),
+            strict: false,
+            layout: None,
+        };
+        assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &target(None), io!()).unwrap(), 0);
+        assert!(figcraft_format::video::size(&std::fs::read(&out).unwrap()).is_some(), "a video the reader plays");
+        let Err(CliError::Failed(e)) = export(file.to_str().unwrap(), out.to_str().unwrap(), &target(Some("Page 1")), io!()) else {
+            panic!("a layer on another page than --page")
+        };
+        assert!(e.contains("not on page"), "{e}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A script path that is a folder or a device is refused before anything is read (#1114).
