@@ -243,42 +243,69 @@ fn a_click_on_a_boolean_shape_fills_it() {
     assert!(matches!(fill, Some(PaintKind::Image(_))), "the boolean takes the image");
 }
 
-/// A platform image decoder that draws every picture `size` large, once asked.
-struct Decoder([usize; 2]);
+/// A platform image decoder as the browser's: it draws a `width` × `height` picture at the size
+/// [`crate::place_queue::thumbnail_size`] gives, `turned` a quarter when it applies an orientation.
+struct Decoder {
+    image: [u32; 2],
+    turned: bool,
+}
 
 impl crate::Services for Decoder {
-    fn picture_thumbnail(&mut self, _bytes: Vec<u8>, _side: u32) -> Option<crate::ThumbnailFuture> {
-        let [w, h] = self.0;
+    fn picture_thumbnail(&mut self, _bytes: Vec<u8>, side: u32) -> Option<crate::ThumbnailFuture> {
+        let [w, h] = self.image.map(f64::from);
+        let [w, h] = crate::place_queue::thumbnail_size(if self.turned { h } else { w }, if self.turned { w } else { h }, side).map(|s| s as usize);
         Some(Box::pin(std::future::ready(Some(([w, h], vec![200; w * h * 4])))))
     }
 }
 
-/// A large image (well over the pixels decoded in a browser frame) gets its thumbnail from the
-/// platform's decoder; one the decoder draws turned is made as without it, at its own proportions.
+/// Large pictures (well over the pixels decoded in a browser frame), wide and tall, take the
+/// thumbnail the platform's decoder draws; one it draws turned is made as without it, at the
+/// image's own proportions.
 #[test]
 fn the_platforms_decoder_makes_a_large_images_thumbnail() {
-    let big = image::RgbaImage::from_pixel(3000, 1000, image::Rgba([10, 120, 200, 255]));
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    big.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
-    let big = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
-    for drawn in [[64, 21], [21, 64]] {
+    for (image, turned) in [([3000, 1000], false), ([1179, 2556], false), ([3000, 1000], true)] {
+        let big = image::RgbaImage::from_pixel(image[0], image[1], image::Rgba([10, 120, 200, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        big.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let big = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
         let (mut u, _) = setup_with(vec![json!({"data": big, "name": "big.png"}), json!({"data": png(), "name": "p.png"})]);
-        u.app.services = Box::new(Decoder(drawn));
+        u.app.services = Box::new(Decoder { image, turned });
         let p = spot(&u, 0);
         wait_for_thumbnail(&mut u, p);
         let mut size = None;
         for _ in 0..500 {
             u.frame(vec![Event::PointerMoved(p)]);
-            size = crate::place_queue::thumbnail_size(&u.app);
+            size = crate::place_queue::thumbnail_picture_size(&u.app);
             if size.is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let [w, h] = size.unwrap_or_else(|| panic!("{drawn:?}: no thumbnail"));
-        assert!(w > h * 2, "{drawn:?}: the thumbnail has the image's proportions, {w}×{h}");
-        if drawn[0] > drawn[1] {
-            assert_eq!([w, h], drawn, "the decoder's picture is the one shown");
+        let [w, h] = size.unwrap_or_else(|| panic!("{image:?}: no thumbnail"));
+        assert_eq!(w > h, image[0] > image[1], "{image:?}: the thumbnail has the image's proportions, {w}×{h}");
+        if !turned {
+            let side = (64.0 * u.ctx.pixels_per_point()).ceil() as u32;
+            let drawn = crate::place_queue::thumbnail_size(f64::from(image[0]), f64::from(image[1]), side).map(|s| s as usize);
+            assert_eq!([w, h], drawn, "{image:?}: the decoder's picture is the one shown");
+        }
+    }
+}
+
+/// What a platform decoder draws at any thumbnail size is taken for an image of any shape, and
+/// only when it isn't turned.
+#[test]
+fn a_decoders_thumbnail_is_taken_at_every_size_it_rounds_to() {
+    for image in [[1179, 2556], [2556, 1179], [12000, 1000], [1000, 12000], [3000, 1000], [1, 5000], [5000, 3]] {
+        for side in [32, 64, 96, 128, 200] {
+            let size = |[w, h]: [u32; 2]| crate::place_queue::thumbnail_size(f64::from(w), f64::from(h), side).map(|s| s as usize);
+            let drawn = size(image);
+            let rgba = vec![0; drawn[0] * drawn[1] * 4];
+            assert!(crate::place_queue::decoded(drawn, &rgba, image).is_some(), "{image:?} at {side}: {drawn:?}");
+            let turned = size([image[1], image[0]]);
+            if turned != drawn {
+                let rgba = vec![0; turned[0] * turned[1] * 4];
+                assert!(crate::place_queue::decoded(turned, &rgba, image).is_none(), "{image:?} at {side} turned: {turned:?}");
+            }
         }
     }
 }

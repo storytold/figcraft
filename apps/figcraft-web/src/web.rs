@@ -589,7 +589,8 @@ async fn pick_files(accept: &str, multiple: bool) -> Result<Option<Vec<Result<(S
 }
 
 /// Image `bytes` decoded by the browser (`createImageBitmap`, which decodes away from the page's
-/// thread) and drawn at most `side` pixels on its longer side; `None` when the browser can't
+/// thread) and drawn at most `side` pixels on its longer side, at the size
+/// [`figcraft_ui_egui::place_queue::thumbnail_size`] gives; `None` when the browser can't
 /// decode them.
 async fn picture_thumbnail(bytes: &[u8], side: u32) -> Result<Option<([usize; 2], Vec<u8>)>, wasm_bindgen::JsValue> {
     use wasm_bindgen::JsValue;
@@ -606,8 +607,7 @@ async fn picture_thumbnail(bytes: &[u8], side: u32) -> Result<Option<([usize; 2]
     if w < 1.0 || h < 1.0 {
         return Ok(None);
     }
-    let scale = (f64::from(side.max(1)) / w.max(h)).min(1.0);
-    let (tw, th) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
+    let [tw, th] = figcraft_ui_egui::place_queue::thumbnail_size(w, h, side);
     let canvas: web_sys::HtmlCanvasElement = window.document().ok_or("no document")?.create_element("canvas")?.dyn_into()?;
     canvas.set_width(tw);
     canvas.set_height(th);

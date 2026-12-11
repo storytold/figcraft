@@ -45,8 +45,9 @@ enum Thumb {
     /// Made on a thread of its own.
     Making(mpsc::Receiver<Option<Preview>>),
     /// Decoded by the platform's image decoder ([`crate::Services::picture_thumbnail`]), its
-    /// proportions already read; `file` and `key` make it as [`Thumb::Making`] does if it can't.
-    Decoding { picture: crate::ThumbnailFuture, aspect: f32, file: Value, key: String },
+    /// pixel size (`size`) already read; `file` and `key` make it as [`Thumb::Making`] does if it
+    /// can't.
+    Decoding { picture: crate::ThumbnailFuture, size: [u32; 2], file: Value, key: String },
     /// `texture`: `None` when the picture can't be shown; `aspect` (width over height): `None`
     /// when its size can't be read.
     Made { texture: Option<egui::TextureHandle>, aspect: Option<f32> },
@@ -246,7 +247,7 @@ pub(crate) fn next_aspect(app: &FigApp) -> Option<f32> {
     let q = app.canvas.placing.as_ref()?;
     match &q.thumb {
         Some((placed, Thumb::Made { aspect, .. })) if *placed == q.placed => *aspect,
-        Some((placed, Thumb::Decoding { aspect, .. })) if *placed == q.placed => Some(*aspect),
+        Some((placed, Thumb::Decoding { size, .. })) if *placed == q.placed => Some(aspect_of(*size)),
         _ => None,
     }
 }
@@ -263,7 +264,7 @@ pub(crate) fn hold_thumbnail(app: &mut FigApp) -> mpsc::Sender<Option<Preview>> 
 
 /// The size of the next image's thumbnail picture, once made.
 #[cfg(test)]
-pub(crate) fn thumbnail_size(app: &FigApp) -> Option<[usize; 2]> {
+pub(crate) fn thumbnail_picture_size(app: &FigApp) -> Option<[usize; 2]> {
     let q = app.canvas.placing.as_ref()?;
     match &q.thumb {
         Some((placed, Thumb::Made { texture: Some(t), .. })) if *placed == q.placed => Some(t.size()),
@@ -281,12 +282,13 @@ fn thumb(app: &mut FigApp, ctx: &egui::Context) -> (Option<egui::TextureHandle>,
         q.thumb = Some((q.placed, start_thumb(app.services.as_mut(), ctx, file, key)));
     }
     let Some((_, t)) = q.thumb.as_mut() else { return (None, None) };
-    if let Thumb::Decoding { picture, aspect, file, key } = t {
+    if let Thumb::Decoding { picture, size, file, key } = t {
         let waker = Waker::from(Arc::new(crate::RepaintWaker(ctx.clone())));
+        let aspect = aspect_of(*size);
         *t = match picture.as_mut().poll(&mut TaskContext::from_waker(&waker)) {
-            Poll::Pending => return (None, Some(*aspect)),
-            Poll::Ready(picture) => match picture.and_then(|(size, rgba)| decoded(size, &rgba, *aspect)) {
-                Some(image) => Thumb::Made { texture: Some(texture(ctx, image)), aspect: Some(*aspect) },
+            Poll::Pending => return (None, Some(aspect)),
+            Poll::Ready(picture) => match picture.and_then(|(drawn, rgba)| decoded(drawn, &rgba, *size)) {
+                Some(image) => Thumb::Made { texture: Some(texture(ctx, image)), aspect: Some(aspect) },
                 None => make(ctx, std::mem::take(file), std::mem::take(key)),
             },
         };
@@ -315,18 +317,31 @@ fn start_thumb(services: &mut dyn crate::Services, ctx: &egui::Context, file: Va
         && let Some(bytes) = data.bytes()
         && let Some(picture) = services.picture_thumbnail(as_stored(&bytes), (THUMB_PX * ctx.pixels_per_point()).ceil() as u32)
     {
-        return Thumb::Decoding { picture, aspect: data.width as f32 / data.height as f32, file, key };
+        return Thumb::Decoding { picture, size: [data.width, data.height], file, key };
     }
     make(ctx, file, key)
 }
 
+/// The size a picture `width` × `height` pixels is drawn at, at most `side` pixels on its longer
+/// side: scaled to fit, each side rounded to whole pixels. A platform decoder draws a thumbnail
+/// at this size ([`crate::Services::picture_thumbnail`]).
+pub fn thumbnail_size(width: f64, height: f64, side: u32) -> [u32; 2] {
+    let scale = (f64::from(side.max(1)) / width.max(height).max(1.0)).min(1.0);
+    [(width * scale).round().max(1.0) as u32, (height * scale).round().max(1.0) as u32]
+}
+
+/// The proportions (width over height) of a picture [width, height] pixels large.
+fn aspect_of([w, h]: [u32; 2]) -> f32 {
+    w as f32 / h.max(1) as f32
+}
+
 /// A picture the platform decoded, as a texture's image: unless its pixels don't fill its size, or
-/// its proportions aren't `aspect` (it was drawn turned).
-fn decoded(size: [usize; 2], rgba: &[u8], aspect: f32) -> Option<egui::ColorImage> {
+/// it isn't the image `image` ([width, height]) at that size ([`thumbnail_size`]): drawn turned.
+pub(crate) fn decoded(size: [usize; 2], rgba: &[u8], image: [u32; 2]) -> Option<egui::ColorImage> {
     let [w, h] = size;
     let fits = w > 0 && h > 0 && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(rgba.len());
-    // A thumbnail's sides are whole pixels: its proportions are the image's within a pixel.
-    let shaped = ((w as f32 / aspect) - h as f32).abs() <= 1.0 && ((h as f32 * aspect) - w as f32).abs() <= 1.0;
+    let long = u32::try_from(w.max(h)).ok()?;
+    let shaped = thumbnail_size(f64::from(image[0]), f64::from(image[1]), long).map(|s| s as usize) == size;
     (fits && shaped).then(|| egui::ColorImage::from_rgba_unmultiplied(size, rgba))
 }
 
@@ -396,7 +411,7 @@ fn made(ctx: &egui::Context, preview: Option<Preview>) -> Thumb {
 /// ([`figcraft_engine::cmd::create::image_to_place`]), so a preview has the placed image's shape.
 fn preview(file: &Value, key: &str, side: f64, max_pixels: u64) -> Option<Preview> {
     let data = figcraft_engine::cmd::create::image_to_place(file_bytes(file)?).ok().filter(|d| d.width > 0 && d.height > 0)?;
-    let aspect = data.width as f32 / data.height as f32;
+    let aspect = aspect_of([data.width, data.height]);
     let image = (u64::from(data.width) * u64::from(data.height) <= max_pixels)
         .then(|| {
             let profile = figcraft_color::ColorProfile::Srgb;
