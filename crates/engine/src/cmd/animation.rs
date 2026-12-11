@@ -144,15 +144,40 @@ fn audio_add(s: &mut Session, p: &Value) -> Result<Value> {
     let tracks = audio_mut(doc, page)?;
     let mut track = motion::AudioTrack::new(motion::next_audio_id(tracks), name, source, length);
     track.start_ms = ms_param(p, "start").unwrap_or(0);
-    let out = track_json(&track);
+    keep_within_longest_timeline(&mut track);
+    let (out, end) = (track_json(&track), track.end_ms());
     tracks.push(track);
+    fit_timeline(doc, page, end);
     doc.mark_dirty([page]);
     Ok(out)
 }
 
+/// A track's `id`: a whole number a track can have (no casting -1 or 0.5 to 0, which is a track).
+fn track_id(cmd: &str, p: &Value) -> Result<u32> {
+    let id = req_num(cmd, p, "id")?;
+    if !(0.0..=f64::from(u32::MAX)).contains(&id) || id.fract() != 0.0 {
+        return Err(bad(cmd, "`id` must be a whole number from 0"));
+    }
+    Ok(id as u32)
+}
+
+/// Moves `track` back so it ends within the longest timeline a page can have.
+fn keep_within_longest_timeline(track: &mut motion::AudioTrack) {
+    track.start_ms = track.start_ms.min(motion::TimelineSettings::MAX_DURATION_MS.saturating_sub(track.played_ms()));
+}
+
+/// Lengthens the page's timeline to `end_ms` when shorter, so a whole track shows and plays.
+fn fit_timeline(doc: &mut figcraft_doc::Document, page: figcraft_doc::NodeId, end_ms: u32) {
+    let mut settings = doc.timelines.get(&page).copied().unwrap_or_default();
+    if end_ms > settings.duration_ms {
+        settings.duration_ms = end_ms;
+        doc.timelines.insert(page, settings.sanitized());
+    }
+}
+
 fn audio_update(s: &mut Session, p: &Value) -> Result<Value> {
     let page = audio_page("motion.audioUpdate", s, p)?;
-    let id = req_num("motion.audioUpdate", p, "id")?.max(0.0) as u32;
+    let id = track_id("motion.audioUpdate", p)?;
     let doc = s.doc_mut()?;
     let Some(track) = audio_mut(doc, page)?.iter_mut().find(|a| a.id == id) else {
         return Err(bad("motion.audioUpdate", format!("page {} has no audio track {id}", page.0)));
@@ -170,14 +195,16 @@ fn audio_update(s: &mut Session, p: &Value) -> Result<Value> {
         track.volume = v as f32;
     }
     track.sanitize();
-    let out = track_json(track);
+    keep_within_longest_timeline(track);
+    let (out, end) = (track_json(track), track.end_ms());
+    fit_timeline(doc, page, end);
     doc.mark_dirty([page]);
     Ok(out)
 }
 
 fn audio_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let page = audio_page("motion.audioDelete", s, p)?;
-    let id = req_num("motion.audioDelete", p, "id")?.max(0.0) as u32;
+    let id = track_id("motion.audioDelete", p)?;
     let doc = s.doc_mut()?;
     let tracks = audio_mut(doc, page)?;
     let Some(i) = tracks.iter().position(|a| a.id == id) else { return Ok(json!({"removed": false})) };
@@ -1052,6 +1079,50 @@ mod tests {
         let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone();
         assert!(s.execute("motion.audio", &json!({"page": rect, "data": "bm90IHNvdW5k"})).is_err(), "only a page takes audio");
         assert!(s.doc().expect("doc").images.is_empty());
+    }
+
+    /// A track longer than the timeline, or moved past its end, lengthens it so all of it plays;
+    /// never past the longest timeline a page can have.
+    #[test]
+    fn the_timeline_grows_to_hold_a_long_or_moved_track() {
+        use base64::Engine as _;
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let duration = |s: &Session| s.doc().expect("doc").timelines.get(&page).copied().unwrap_or_default().duration_ms;
+        let before = duration(&s);
+        let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(before + 3000, 8000));
+        let added = s.execute("motion.audio", &json!({"data": data})).expect("add");
+        let end = |t: &serde_json::Value| {
+            t["start_ms"].as_u64().unwrap_or(0) + t["trim_out_ms"].as_u64().unwrap_or(0) - t["trim_in_ms"].as_u64().unwrap_or(0)
+        };
+        assert!(u64::from(duration(&s)) >= end(&added) && end(&added) > u64::from(before), "a long import fits");
+
+        let moved = s.execute("motion.audioUpdate", &json!({"id": added["id"], "start": duration(&s) + 5000})).expect("move");
+        assert!(u64::from(duration(&s)) >= end(&moved), "a move past the end fits");
+
+        let far = s.execute("motion.audioUpdate", &json!({"id": added["id"], "start": u32::MAX})).expect("move far");
+        let max = figcraft_doc::anim::motion::TimelineSettings::MAX_DURATION_MS;
+        assert!(end(&far) <= u64::from(max) && duration(&s) == max, "kept within the longest timeline");
+    }
+
+    /// An `id` that is not a whole track number is refused, not read as track 0.
+    #[test]
+    fn an_invalid_track_id_changes_nothing() {
+        use base64::Engine as _;
+        let mut s = Session::new();
+        let page = s.page().expect("a page");
+        let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(500, 8000));
+        assert_eq!(s.execute("motion.audio", &json!({"data": data})).expect("add")["id"], 0);
+        let kept = |s: &Session| {
+            let doc = s.doc().expect("doc");
+            (figcraft_doc::anim::motion::audio_of(doc.node(page).expect("page")).to_vec(), doc.images.len())
+        };
+        let before = kept(&s);
+        for id in [json!(-1), json!(0.5), json!(1e12)] {
+            assert!(s.execute("motion.audioUpdate", &json!({"id": id, "start": 300})).is_err(), "update {id}");
+            assert!(s.execute("motion.audioDelete", &json!({"id": id})).is_err(), "delete {id}");
+        }
+        assert_eq!(kept(&s), before);
     }
 
     /// Two frames holding a "Card" that moves, widens and fades, and an "Extra" only the first has.

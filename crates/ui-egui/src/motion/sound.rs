@@ -112,6 +112,8 @@ pub struct Mix {
     /// Timeline time (ms) of the next frame.
     clock_ms: f64,
     playing: bool,
+    /// Reached the end of a timeline that doesn't loop, and the timeline has not read it yet.
+    ended: bool,
     looping: bool,
     duration_ms: f64,
     /// Set by the output when its stream fails while playing.
@@ -141,6 +143,7 @@ impl Mix {
             } else {
                 self.clock_ms = end;
                 self.playing = false;
+                self.ended = true;
             }
         }
         out.map(|s| s.clamp(-1.0, 1.0))
@@ -321,8 +324,10 @@ impl Sound {
         if !matches!(self.out, Some(Ok(_))) {
             return None;
         }
-        let m = locked(&self.mix);
-        let (failed, t) = (m.failed, (m.playing && !m.voices.is_empty()).then_some(m.clock_ms));
+        let mut m = locked(&self.mix);
+        // The end reached between two frames is read once, so the timeline stops there too.
+        let ended = std::mem::take(&mut m.ended);
+        let (failed, t) = (m.failed, ((m.playing || ended) && !m.voices.is_empty()).then_some(m.clock_ms));
         drop(m);
         let Some(t) = t.filter(|_| !failed) else {
             self.stalled = 0;
@@ -366,6 +371,7 @@ impl Sound {
         let mut m = locked(&self.mix);
         if seek || !m.playing {
             m.clock_ms = playhead;
+            m.ended = false;
         }
         m.voices = voices;
         m.looping = settings.looping;
@@ -451,7 +457,23 @@ mod tests {
     }
 
     fn mix(voices: Vec<Voice>, looping: bool) -> Mix {
-        Mix { voices, clock_ms: 0.0, playing: true, looping, duration_ms: 100.0, failed: false }
+        Mix { voices, clock_ms: 0.0, playing: true, ended: false, looping, duration_ms: 100.0, failed: false }
+    }
+
+    /// The output reaching the end between two frames hands the timeline that end once, so it
+    /// stops there instead of running on from where it was.
+    #[test]
+    fn the_end_reached_between_frames_is_the_last_clock_read() {
+        let mut s = Sound::default();
+        s.out = Some(Ok(super::output::Output::detached()));
+        *locked(&s.mix) = mix(vec![Voice { track: AudioTrack::new(0, "a", "s", 100), clip: clip(100, 0.5) }], false);
+        locked(&s.mix).clock_ms = 90.0;
+        assert_eq!(s.clock_ms(), Some(90.0));
+        for _ in 0..20 {
+            locked(&s.mix).next_frame(1000);
+        }
+        assert_eq!(s.clock_ms(), Some(100.0), "the end, though the output has stopped");
+        assert_eq!(s.clock_ms(), None, "then the timeline's own clock");
     }
 
     #[test]

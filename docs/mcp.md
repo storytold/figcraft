@@ -1749,7 +1749,9 @@ plays once deleting other tracks makes room. Sound isn't part of any export yet.
 current page when left out; `start` in ms), `motion.audioUpdate {id, page?, start?, trimIn?,
 trimOut?, volume?}` edits one (times in ms of the timeline and of the file, `volume` 0–1; values
 are kept inside the file), and `motion.audioDelete {id, page?}` removes one. Each returns the track
-as it now is (or `removed`).
+as it now is (or `removed`). A track that ends past the timeline lengthens it to the track's end,
+up to the longest timeline (10 minutes), and one moved further starts early enough to end there.
+`id` is a whole number; anything else is refused.
 
 ### Local libraries
 
