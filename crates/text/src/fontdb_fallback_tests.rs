@@ -272,6 +272,22 @@ fn fallback_faces_are_worked_out_once_until_fonts_change() {
 }
 
 #[test]
+fn apple_symbols_fall_back_to_sf_pro_or_the_system_font_it_names() {
+    // #3567: Apple's symbols are private-use characters an SF Compact face may lack; the macOS
+    // system font (SF Pro by its own name) has them, after every other fallback.
+    let fonts = Fonts::new();
+    let mut db = FontDb::default();
+    scanned(&mut db, "Apple Symbols", &[("Regular", fonts.file("Symbols.ttf").as_path())]);
+    scanned(&mut db, "System Font", &[("Regular", fonts.file("SFNS.ttf").as_path())]);
+    scanned(&mut db, "SF Compact", &[("Regular", fonts.file("SFCompact.ttf").as_path())]);
+    let families = |db: &mut FontDb| db.fallbacks().iter().map(|f| f.family.clone()).collect::<Vec<_>>();
+    assert_eq!(families(&mut db), ["Apple Symbols", "System Font"]);
+    // An installed SF Pro is used by its own name.
+    scanned(&mut db, "SF Pro", &[("Regular", fonts.file("SF-Pro.ttf").as_path())]);
+    assert_eq!(families(&mut db), ["Apple Symbols", "SF Pro"]);
+}
+
+#[test]
 fn families_naming_the_faces_of_one_file_share_its_bytes() {
     // Noto Sans CJK SC and KR are faces of the same collections.
     let fonts = Fonts::new();
