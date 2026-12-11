@@ -126,8 +126,8 @@ pub struct Face {
     pub superscript: (f64, f64),
     pub subscript: (f64, f64),
     pub shaper: harfrust::ShaperData,
-    /// OpenType GSUB feature tags the face provides (e.g. `smcp`).
-    gsub_features: Vec<[u8; 4]>,
+    /// OpenType GSUB and GPOS feature tags the face provides (e.g. `smcp`, `kern`), sorted.
+    layout_features: Vec<[u8; 4]>,
     /// Variation axes (empty for static fonts) and named instances.
     pub axes: Vec<Axis>,
     pub instances: Vec<NamedInstance>,
@@ -186,17 +186,19 @@ impl Face {
         let upem = f64::from(m.units_per_em.max(1));
         let ascent = f64::from(m.ascent);
         let descent = -f64::from(m.descent);
-        let mut gsub_features: Vec<[u8; 4]> = f
-            .gsub()
-            .ok()
-            .and_then(|g| g.feature_list().ok())
-            .map(|l| l.feature_records().iter().map(|r| r.feature_tag().to_be_bytes()).collect())
-            .unwrap_or_default();
-        gsub_features.sort_unstable();
-        gsub_features.dedup();
+        let has_table = |tag: &[u8; 4]| f.data_for_tag(skrifa::Tag::new(tag)).is_some();
+        let tags =
+            |l: skrifa::raw::tables::layout::FeatureList| l.feature_records().iter().map(|r| r.feature_tag().to_be_bytes()).collect::<Vec<_>>();
+        let mut layout_features: Vec<[u8; 4]> = f.gsub().ok().and_then(|g| g.feature_list().ok()).map(tags).unwrap_or_default();
+        layout_features.extend(f.gpos().ok().and_then(|g| g.feature_list().ok()).map(tags).unwrap_or_default());
+        // The shaper applies an old-style `kern` table under the `kern` feature too.
+        if has_table(b"kern") {
+            layout_features.push(*b"kern");
+        }
+        layout_features.sort_unstable();
+        layout_features.dedup();
         let charmap: HashMap<u32, u32> = f.charmap().mappings().map(|(c, g)| (c, g.to_u32())).collect();
         let (axes, instances) = variation_info(&f);
-        let has_table = |tag: &[u8; 4]| f.data_for_tag(skrifa::Tag::new(tag)).is_some();
         let track = f.data_for_tag(skrifa::Tag::new(b"trak")).map(|t| normal_track(t.as_bytes())).unwrap_or_default();
         let bitmap_strikes = has_table(b"sbix") || has_table(b"CBDT") || has_table(b"EBDT");
         let colr = has_table(b"COLR");
@@ -239,7 +241,7 @@ impl Face {
             superscript,
             subscript,
             shaper,
-            gsub_features,
+            layout_features,
             track,
             axes,
             instances,
@@ -262,14 +264,14 @@ impl Face {
         (self.loaded, matches!(self.bytes, FontBytes::Static(_)))
     }
 
-    /// Whether the face's GSUB table has feature `tag` (e.g. `b"smcp"`).
+    /// Whether the face's GSUB or GPOS table has feature `tag` (e.g. `b"smcp"`, `b"kern"`).
     pub fn has_feature(&self, tag: &[u8; 4]) -> bool {
-        self.gsub_features.binary_search(tag).is_ok()
+        self.layout_features.binary_search(tag).is_ok()
     }
 
-    /// The face's GSUB feature tags.
+    /// The face's GSUB and GPOS feature tags.
     pub fn feature_tags(&self) -> Vec<String> {
-        self.gsub_features.iter().map(|t| String::from_utf8_lossy(t).into_owned()).collect()
+        self.layout_features.iter().map(|t| String::from_utf8_lossy(t).into_owned()).collect()
     }
 
     pub fn has_char(&self, c: char) -> bool {
@@ -2108,7 +2110,7 @@ mod names_tests;
 
 #[cfg(test)]
 #[path = "fontdb_fallback_tests.rs"]
-mod fallback_tests;
+pub(crate) mod fallback_tests;
 
 #[cfg(test)]
 #[path = "fontdb_precedence_tests.rs"]
