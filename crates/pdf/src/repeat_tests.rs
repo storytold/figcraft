@@ -51,3 +51,89 @@ fn copies_with_effects_drawn_as_images_land_where_the_png_draws_them() {
         assert!(diff <= 3, "{what}: {diff}");
     }
 }
+
+/// A white 240 × 240 frame, and beside it a group of a red bar and a blue dot repeated in a row
+/// with the copies overlapping it (so they reach past its box): returns the frame and the group.
+fn page_with_a_repeated_source() -> (Document, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+    let mut d = Document::new("pdf repeat pattern");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 240.0, 240.0).unwrap();
+    d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex("FFFFFF").unwrap())];
+    let g = d.create(p, NodeKind::Group, "Source", 400.0, 0.0, 20.0, 20.0).unwrap();
+    let bar = d.create(g, NodeKind::Rectangle, "Bar", 0.0, 0.0, 6.0, 20.0).unwrap();
+    d.get_mut(bar).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    let dot = d.create(g, NodeKind::Rectangle, "Dot", 14.0, 14.0, 6.0, 6.0).unwrap();
+    d.get_mut(dot).unwrap().fills = vec![Paint::solid(Color::from_hex("3030E0").unwrap())];
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: -10.0 }));
+    (d, f, g)
+}
+
+/// A pattern of `source` with a gap between tiles.
+fn spaced_pattern(source: figcraft_doc::NodeId) -> Paint {
+    let mut p = Paint::pattern(source.0);
+    if let figcraft_color::PaintKind::Pattern(pt) = &mut p.kind {
+        pt.spacing = (10.0, 10.0);
+    }
+    p
+}
+
+/// A repeated group tiled by a pattern, on a layer's fill and on a text's own fill, draws in the
+/// PDF as in the PNG: each cell is the group's own box, its copies drawn into it.
+#[test]
+fn a_repeated_pattern_source_tiles_as_the_png_does() {
+    use figcraft_doc::TextData;
+    for what in ["a rectangle", "a text"] {
+        let (mut d, f, g) = page_with_a_repeated_source();
+        let filled = if what == "a rectangle" {
+            let r = d.create(f, NodeKind::Rectangle, "Filled", 20.0, 20.0, 200.0, 200.0).unwrap();
+            d.get_mut(r).unwrap().fills = vec![spaced_pattern(g)];
+            r
+        } else {
+            let mut td = TextData::new("H");
+            td.style.font_size = 200.0;
+            td.style.fills = Some(vec![spaced_pattern(g)]);
+            // A machine without fonts draws no text.
+            figcraft_text::scan_system_fonts();
+            if figcraft_text::layout(&td, None, None).width <= 0.0 {
+                continue;
+            }
+            d.create(f, NodeKind::Text(td.into()), "Filled", 20.0, 0.0, 200.0, 240.0).unwrap()
+        };
+        let (diff, _) = pdf_vs_png(&d, f);
+        assert!(diff <= 3, "{what}: {diff}");
+        // The copies show in the cells.
+        let mut single = d.clone();
+        single.get_mut(g).unwrap().repeat = None;
+        let png = |d: &Document| figcraft_render::render_node(d, filled, 1.0).unwrap().data().to_vec();
+        assert_ne!(png(&d), png(&single), "{what}: the copies are drawn in the pattern");
+    }
+}
+
+/// Noise and texture on the repeated group itself fall in the PDF where the PNG draws them.
+#[test]
+fn grain_on_a_repeated_group_lands_where_the_png_draws_it() {
+    use figcraft_doc::{Effect, EffectKind, Noise, Texture};
+    for (what, effect) in
+        [("noise", EffectKind::Noise(Noise { size: 2.0, density: 0.5, ..Noise::default() })), ("texture", EffectKind::Texture(Texture::default()))]
+    {
+        let mut d = Document::new("pdf repeat grain");
+        let p = d.first_page().unwrap();
+        let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 240.0, 240.0).unwrap();
+        d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex("FFFFFF").unwrap())];
+        let g = d.create(f, NodeKind::Group, "G", 105.0, 20.0, 30.0, 40.0).unwrap();
+        let petal = d.create(g, NodeKind::Rectangle, "Petal", 0.0, 0.0, 30.0, 40.0).unwrap();
+        d.get_mut(petal).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+        let n = d.get_mut(g).unwrap();
+        n.effects = vec![Effect { kind: effect, visible: true }];
+        n.repeat = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 6, offset: 80.0 }));
+        // What the PDF and SVG writers draw from: the copies made, the group's grain where it was.
+        let exported = d.with_repeats_applied(&[f]).unwrap();
+        let png = |d: &Document| figcraft_render::render_node(d, f, crate::PdfOptions::default().raster_scale).unwrap().data().to_vec();
+        assert_eq!(png(&exported), png(&d), "{what}: the copies made draw as the repeat does");
+        // (A texture over turned layers scatters a little differently in a PDF, repeated or not.)
+        if what == "noise" {
+            let (diff, _) = pdf_vs_png(&d, f);
+            assert!(diff <= 3, "{what}: {diff}");
+        }
+    }
+}

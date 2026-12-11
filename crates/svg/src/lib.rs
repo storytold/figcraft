@@ -1089,13 +1089,12 @@ impl W<'_> {
         let xf = view.transform() * world;
         let mut out = String::new();
         for nz in noises {
+            let (seed, at) = figcraft_doc::GrainAnchor::resolve(nz.anchor, id);
             let style = match blend_css(nz.blend) {
                 Some(b) => format!("image-rendering:pixelated;mix-blend-mode:{b}"),
                 None => "image-rendering:pixelated".to_string(),
             };
-            if let Some(img) =
-                figcraft_render::grain::grains(&layer, nz, xf, nz.seed.unwrap_or(id.0 as u32)).and_then(|g| self.image(&g, &view, None, Some(&style)))
-            {
+            if let Some(img) = figcraft_render::grain::grains(&layer, nz, xf * at, seed).and_then(|g| self.image(&g, &view, None, Some(&style))) {
                 out.push_str(&img);
             }
         }

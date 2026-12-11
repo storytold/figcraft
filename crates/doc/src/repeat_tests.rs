@@ -119,11 +119,65 @@ fn applied_copies_keep_their_grain() {
         .filter(|n| n.id != rect && matches!(n.kind, NodeKind::Rectangle))
         .flat_map(|n| {
             n.effects.iter().map(|e| match &e.kind {
-                EffectKind::Noise(nz) => nz.seed,
-                EffectKind::Texture(t) => t.seed,
+                EffectKind::Noise(nz) => nz.anchor.map(|a| a.seed),
+                EffectKind::Texture(t) => t.anchor.map(|a| a.seed),
                 _ => None,
             })
         })
         .collect();
     assert_eq!(seeds, vec![Some(rect.0 as u32); 4], "two copies, two effects each");
+}
+
+/// A group of 120 small rectangles repeated 1000 times under `parent`: more layers than an export
+/// may make.
+fn oversized(d: &mut Document, parent: NodeId) -> NodeId {
+    let g = d.create(parent, NodeKind::Group, "Big", 0.0, 0.0, 120.0, 1.0).unwrap();
+    for i in 0..120 {
+        d.create(g, NodeKind::Rectangle, "r", f64::from(i), 0.0, 1.0, 1.0).unwrap();
+    }
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 1000, offset: 100.0 }));
+    g
+}
+
+/// A pattern paint tiling `source`.
+fn pattern(source: NodeId, visible: bool) -> figcraft_color::Paint {
+    figcraft_color::Paint { visible, ..figcraft_color::Paint::pattern(source.0) }
+}
+
+/// An export expands the repeats it draws, and only those: hidden layers and switched-off pattern
+/// paints pointing at an oversized repeat don't stop it, while a pattern a text run fills with
+/// brings its source's copies along, and every box keeps its place and size.
+#[test]
+fn an_export_expands_only_the_repeats_it_draws() {
+    let mut d = Document::new("export");
+    let page = d.first_page().unwrap();
+    let frame = d.create(page, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let hidden = oversized(&mut d, frame);
+    d.get_mut(hidden).unwrap().visible = false;
+    let elsewhere = oversized(&mut d, page);
+    let off = d.create(frame, NodeKind::Rectangle, "Off", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(off).unwrap().fills = vec![pattern(elsewhere, false)];
+    assert!(d.with_repeats_applied(&[elsewhere]).is_err(), "too many layers to make");
+    assert!(matches!(d.with_repeats_applied(&[frame]), Ok(std::borrow::Cow::Borrowed(_))), "nothing it draws repeats");
+
+    // A text run filled with a pattern of a repeated group outside the export.
+    let mut src_doc = d.clone();
+    let source = src_doc.create(page, NodeKind::Group, "Source", 200.0, 0.0, 10.0, 10.0).unwrap();
+    src_doc.create(source, NodeKind::Rectangle, "R", 200.0, 0.0, 10.0, 10.0).unwrap();
+    src_doc.get_mut(source).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 4.0 }));
+    let text = src_doc.create(frame, NodeKind::Text(Default::default()), "T", 0.0, 0.0, 50.0, 20.0).unwrap();
+    if let NodeKind::Text(t) = &mut src_doc.get_mut(text).unwrap().kind {
+        t.style.fills = Some(vec![pattern(source, true)]);
+    }
+    let before = src_doc.node(source).unwrap().clone();
+    let applied = src_doc.with_repeats_applied(&[frame]).unwrap();
+    let after = applied.node(source).unwrap();
+    assert_eq!(after.repeat_shown(), None, "the source's copies are made");
+    assert_eq!(after.children.len(), 3);
+    assert_eq!(
+        (after.transform, after.width, after.height),
+        (before.transform, before.width, before.height),
+        "its box, and so the pattern cell, stays"
+    );
+    assert!(applied.node(hidden).is_none(), "hidden layers aren't copied");
 }

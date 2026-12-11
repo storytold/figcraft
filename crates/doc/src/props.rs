@@ -606,10 +606,9 @@ pub struct Noise {
     /// Multi: the grains' opacity (0–1).
     pub opacity: f32,
     pub blend: BlendMode,
-    /// Where the grains fall: the layer's id when unset. Set on the copies an applied repeat makes,
-    /// so they keep the grain the repeat drew.
+    /// Where the grains fall ([`GrainAnchor`]): by the layer's id and box when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub seed: Option<u32>,
+    pub anchor: Option<GrainAnchor>,
 }
 
 impl Default for Noise {
@@ -623,7 +622,7 @@ impl Default for Noise {
             secondary: Color::new(1.0, 1.0, 1.0, 0.25),
             opacity: 0.25,
             blend: BlendMode::Normal,
-            seed: None,
+            anchor: None,
         }
     }
 }
@@ -648,14 +647,14 @@ pub struct Texture {
     /// Keep the texture inside the layer's own pixels.
     #[serde(alias = "clipToShape")]
     pub clip_to_shape: bool,
-    /// Where the grains fall: as [`Noise::seed`].
+    /// Where the grains fall: as [`Noise::anchor`].
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub seed: Option<u32>,
+    pub anchor: Option<GrainAnchor>,
 }
 
 impl Default for Texture {
     fn default() -> Self {
-        Self { size: 0.5, size_y: None, radius: 4.0, clip_to_shape: false, seed: None }
+        Self { size: 0.5, size_y: None, radius: 4.0, clip_to_shape: false, anchor: None }
     }
 }
 
@@ -663,6 +662,30 @@ impl Texture {
     /// Grain size across and down (document units, sanitised).
     pub fn grain(&self) -> (f64, f64) {
         grain_of(self.size, self.size_y)
+    }
+}
+
+/// Where a noise's or texture's grains fall, kept when applying a repeat copies a layer or moves
+/// its box, so the grain stays as the repeat drew it: the seed (otherwise the layer's id) and the
+/// point of the layer's own space the grain grid counts from (otherwise its top left).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GrainAnchor {
+    pub seed: u32,
+    pub origin: (f64, f64),
+}
+
+impl GrainAnchor {
+    /// The seed of layer `layer`'s grain with `anchor`, and the map to put after the layer's
+    /// transform to place the grain grid.
+    pub fn resolve(anchor: Option<GrainAnchor>, layer: crate::NodeId) -> (u32, figcraft_geom::Affine) {
+        match anchor {
+            Some(a) => {
+                let ok = |v: f64| if v.is_finite() { v } else { 0.0 };
+                (a.seed, figcraft_geom::Affine::translate((-ok(a.origin.0), -ok(a.origin.1))))
+            }
+            None => (layer.0 as u32, figcraft_geom::Affine::IDENTITY),
+        }
     }
 }
 

@@ -756,6 +756,27 @@ pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
 pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
 
 impl Node {
+    /// The paints a vector's regions or a text's style and runs draw with besides the layer's own
+    /// fills.
+    pub fn own_paints(&self) -> impl Iterator<Item = &Paint> {
+        let regions = match &self.kind {
+            NodeKind::Vector { network } => network.regions.as_slice(),
+            _ => &[],
+        };
+        let text = match &self.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        };
+        let styles = text.into_iter().flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)));
+        regions.iter().filter_map(|r| r.fills.as_deref()).chain(styles.filter_map(|s| s.fills.as_deref())).flatten()
+    }
+
+    /// Every paint the layer draws with: its fills and strokes, its vector regions' own fills and
+    /// its text runs' own fills.
+    pub fn paints(&self) -> impl Iterator<Item = &Paint> {
+        self.fills.iter().chain(&self.strokes).chain(self.own_paints())
+    }
+
     /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
     /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.
     pub fn drop_figma_identity(&mut self) {

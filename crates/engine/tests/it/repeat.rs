@@ -114,6 +114,19 @@ fn a_round_layer_and_effects_apply_alike_in_png_and_svg() {
         let before = applies_alike(&mut s, g, what);
         assert_eq!(svg(&before, g), svg(s.doc().unwrap(), g), "{what}: the SVG writes the copies Apply makes, effects too");
     }
+    // Grain on the repeated group itself stays where it was when Apply fits the group to its copies.
+    for (what, effects) in [
+        ("noise on the group", json!([{"type": "noise", "size": 2, "density": 0.5}])),
+        ("texture on the group", json!([{"type": "texture", "radius": 4}])),
+    ] {
+        let mut s = Session::new();
+        let dot = shape(&mut s, "shape.ellipse", (100, 20, 30, 30), json!({"fill": "#208040"}));
+        let g = group(&mut s, &[dot], json!({"kind": "radial", "count": 8, "offset": 50}));
+        run(&mut s, "node.set", json!({"ids": [g], "props": {"effects": effects}}));
+        let before = applies_alike(&mut s, g, what);
+        assert_eq!(png(&before, g), png(s.doc().unwrap(), g), "{what}: the same grain");
+        assert_eq!(svg(&before, g), svg(s.doc().unwrap(), g), "{what}: the SVG writes the grain Apply keeps");
+    }
 }
 
 #[test]
@@ -207,5 +220,58 @@ fn an_export_expands_only_the_repeats_it_draws() {
     // Hidden in what is exported, it isn't drawn either.
     let frame = id(&run(&mut s, "object.frameSelection", json!({"ids": [lone, big]}))["id"]);
     run(&mut s, "node.set", json!({"ids": [big], "props": {"visible": false}}));
-    assert!(figcraft_svg::try_export_svg(s.doc().unwrap(), &[frame], &Default::default()).is_ok());
+    let exports = |doc: &Document, id: NodeId| {
+        figcraft_svg::try_export_svg(doc, &[id], &Default::default()).is_ok() && figcraft_pdf::export_nodes_pdf(doc, &[id]).is_ok()
+    };
+    assert!(exports(s.doc().unwrap(), frame));
+    // Nor is a pattern paint that is switched off.
+    s.doc_mut().unwrap().get_mut(lone).unwrap().fills = vec![figcraft_color::Paint { visible: false, ..figcraft_color::Paint::pattern(big.0) }];
+    assert!(exports(s.doc().unwrap(), lone));
+    // Nor are hidden layers inside a repeat that is drawn: only what shows is copied.
+    let dot = shape(&mut s, "shape.rectangle", (0, 300, 4, 4), json!({"fill": "#0000FF"}));
+    run(&mut s, "node.set", json!({"ids": [big], "props": {"visible": true}}));
+    let shown = id(&run(&mut s, "object.group", json!({"ids": [dot, big]}))["id"]);
+    run(&mut s, "node.set", json!({"ids": [big], "props": {"visible": false, "repeat": null}}));
+    run(&mut s, "node.set", json!({"ids": [shown], "props": {"repeat": {"kind": "radial", "count": 1000, "offset": 100}}}));
+    assert!(exports(s.doc().unwrap(), shown));
+}
+
+/// A repeated group tiled by a pattern, on a layer's fill or on a text's own fill, is written with
+/// its copies into the cell the canvas draws: its own box, as without the repeat.
+#[test]
+fn an_svg_tiles_a_repeated_pattern_source_in_its_own_box() {
+    use figcraft_color::{Color, Paint, PaintKind};
+    use figcraft_doc::{NodeKind, Repeat, RepeatKind, TextData};
+    let mut d = Document::new("pattern");
+    let page = d.first_page().unwrap();
+    let source = d.create(page, NodeKind::Group, "Source", 400.0, 0.0, 20.0, 20.0).unwrap();
+    for (x, y, w, h) in [(0.0, 0.0, 6.0, 20.0), (14.0, 14.0, 6.0, 6.0)] {
+        let r = d.create(source, NodeKind::Rectangle, "R", x, y, w, h).unwrap();
+        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    }
+    d.get_mut(source).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: -10.0 }));
+    let mut fill = Paint::pattern(source.0);
+    if let PaintKind::Pattern(pt) = &mut fill.kind {
+        pt.spacing = (10.0, 10.0);
+    }
+    let rect = d.create(page, NodeKind::Rectangle, "Filled", 0.0, 0.0, 200.0, 200.0).unwrap();
+    d.get_mut(rect).unwrap().fills = vec![fill.clone()];
+    let mut filled = vec![rect];
+    // A machine without fonts draws no text.
+    figcraft_text::scan_system_fonts();
+    let mut td = TextData::new("H");
+    td.style.font_size = 200.0;
+    td.style.fills = Some(vec![fill]);
+    if figcraft_text::layout(&td, None, None).width > 0.0 {
+        filled.push(d.create(page, NodeKind::Text(td.into()), "Text", 0.0, 220.0, 200.0, 240.0).unwrap());
+    }
+    let mut single = d.clone();
+    single.get_mut(source).unwrap().repeat = None;
+    let cell = |svg: &str| svg.find("<pattern").and_then(|at| Some(svg[at..at + svg[at..].find('>')?].to_string()));
+    for id in filled {
+        let (repeated, once) = (svg(&d, id), svg(&single, id));
+        assert!(cell(&repeated).is_some(), "{repeated}");
+        assert_eq!(cell(&repeated), cell(&once), "the cell is the source's own box");
+        assert_ne!(repeated, once, "the copies are written into it");
+    }
 }

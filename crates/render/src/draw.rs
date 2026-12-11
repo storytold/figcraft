@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{BlendMode, Paint, PaintKind};
-use figcraft_doc::{Document, Effect, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
+use figcraft_doc::{Document, Effect, EffectKind, GrainAnchor, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 use figcraft_pathops::PathOpsError;
 use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, PixmapPaint, Transform};
@@ -1222,7 +1222,7 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
 /// Whether one of `n`'s own paints (fills, strokes, region and text fills) has a blend mode of its own.
 fn paints_blend(n: &Node) -> bool {
     let own = |p: &Paint| p.visible && !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough);
-    n.fills.iter().any(own) || n.strokes.iter().any(own) || crate::retained::own_paints(n).any(own)
+    n.paints().any(own)
 }
 
 /// Node `n`'s backdrop effects through its backdrop outline `sh`, for its `size` layer at `at` on
@@ -1240,8 +1240,14 @@ fn layer_effects(ctx: &Ctx, layer: &mut Pixmap, n: &Node, id: NodeId, lxf: Affin
     for e in n.effects.iter().filter(|e| e.visible) {
         match &e.kind {
             EffectKind::LayerBlur(b) => blur::apply(layer, b, (n.width, n.height), lxf, ctx.scale),
-            EffectKind::Noise(nz) => grain::noise(layer, nz, lxf, nz.seed.unwrap_or(id.0 as u32)),
-            EffectKind::Texture(t) => grain::texture(layer, t, lxf, ctx.scale, t.seed.unwrap_or(id.0 as u32)),
+            EffectKind::Noise(nz) => {
+                let (seed, at) = GrainAnchor::resolve(nz.anchor, id);
+                grain::noise(layer, nz, lxf * at, seed);
+            }
+            EffectKind::Texture(t) => {
+                let (seed, at) = GrainAnchor::resolve(t.anchor, id);
+                grain::texture(layer, t, lxf * at, ctx.scale, seed);
+            }
             EffectKind::Shader(s) => {
                 // The pointer in the layer's own coordinates.
                 let pointer = ctx.live.pointer.map(|p| ctx.doc.world_transform(id).inverse() * p);

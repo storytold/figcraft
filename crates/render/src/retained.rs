@@ -70,20 +70,6 @@ struct Sensitive {
     pattern_sources: Vec<NodeId>,
 }
 
-/// The paints a vector's regions or a text's style and runs draw with besides the layer's own fills.
-pub(crate) fn own_paints(n: &Node) -> impl Iterator<Item = &figcraft_color::Paint> {
-    let regions = match &n.kind {
-        NodeKind::Vector { network } => network.regions.as_slice(),
-        _ => &[],
-    };
-    let text = match &n.kind {
-        NodeKind::Text(t) => Some(t),
-        _ => None,
-    };
-    let styles = text.into_iter().flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)));
-    regions.iter().filter_map(|r| r.fills.as_deref()).chain(styles.filter_map(|s| s.fills.as_deref())).flatten()
-}
-
 /// The pattern source `p` draws, when it is a pattern.
 fn pattern_source(p: &figcraft_color::Paint) -> Option<NodeId> {
     match &p.kind {
@@ -95,8 +81,7 @@ fn pattern_source(p: &figcraft_color::Paint) -> Option<NodeId> {
 /// The pattern sources of every paint `n` draws with: its fills and strokes, its vector regions'
 /// own fills and its text runs' own fills.
 pub fn pattern_sources_of(n: &Node) -> impl Iterator<Item = NodeId> + '_ {
-    let more = matches!(n.kind, NodeKind::Vector { .. } | NodeKind::Text(_)).then(|| own_paints(n));
-    n.fills.iter().chain(&n.strokes).filter_map(pattern_source).chain(more.into_iter().flatten().filter_map(pattern_source))
+    n.paints().filter_map(pattern_source)
 }
 
 /// What `n` lends a sibling's edge when the sibling snaps to it, so a frame drawn beside it depends
