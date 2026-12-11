@@ -343,6 +343,28 @@ fn side_strokes_follow_rounded_corners() {
     }
 }
 
+#[test]
+fn side_strokes_wobble_with_a_dynamic_stroke_and_keep_their_weights() {
+    use figcraft_geom::kurbo::Shape as _;
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 120.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.sides = Some([4.0, 0.0, 4.0, 0.0]);
+    let path = figcraft_doc::geometry::shape_path(n).unwrap();
+    let plain = crate::draw::stroke_area(n, &path, true).bounding_box();
+    n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 10.0, wiggle: 3.0, smoothing: 0.5 }));
+    let area = crate::draw::stroke_area(n, &path, true);
+    let bb = area.bounding_box();
+    assert!(bb.y0 < plain.y0 - 0.5 || bb.y1 > plain.y1 + 0.5, "the top and bottom wobble: {bb:?} against {plain:?}");
+    // The left and right sides keep their weight of 0.
+    for x in [-1.0, 1.0, 119.0, 121.0] {
+        assert_eq!(area.winding(figcraft_geom::kurbo::Point::new(x, 30.0)), 0, "x {x}");
+    }
+}
+
 /// #1351: a stroke on one side of a rectangle or frame with rounded corners stays on that side, for
 /// every alignment, with no stroke on the other edges.
 #[test]

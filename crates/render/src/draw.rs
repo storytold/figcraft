@@ -285,7 +285,10 @@ fn side_strokes(n: &Node) -> Option<Arc<BezPath>> {
         return None;
     }
     let c = &n.corners;
-    Some(Arc::new(if c.uniform() == Some(0.0) {
+    // A dynamic stroke wobbles each side's band along the shape's own path.
+    Some(Arc::new(if props.dynamic.is_some() {
+        cut_side_strokes(n, &figcraft_doc::geometry::shape_path(n)?, sides)
+    } else if c.uniform() == Some(0.0) {
         figcraft_pathops::rect_side_strokes(n.width, n.height, sides, props.align)
     } else if c.style.is_round() {
         figcraft_pathops::rounded_side_strokes(n.width, n.height, c.radii, c.smoothing, sides, props.align)

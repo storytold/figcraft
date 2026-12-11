@@ -192,13 +192,13 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
 
 /// Stroke settings ▸ Dynamic: how often and how far the stroke wobbles from its path, and how
 /// smoothly it turns. A wiggle of 0 is no wobble: the stroke follows its path again.
-fn dynamic_rows(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dynamic: Option<Option<DynamicStroke>>) {
-    // Mixed layers show no value. A stroke that doesn't wobble shows a wiggle of 0 and the other
-    // defaults; typing any of them starts from the defaults, so it wobbles at once.
-    let base = dynamic.flatten().unwrap_or_default();
-    let off = DynamicStroke { wiggle: 0.0, ..base };
-    let shown = |f: fn(&DynamicStroke) -> f64| dynamic.map(|d| f(&d.unwrap_or(off)));
-    let fields: [SettingField<DynamicStroke>; 3] = [
+fn dynamic_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
+    // Each row compares only its own value (mixed shows none) and sets only it, so the layers keep
+    // their other values. A stroke that doesn't wobble shows a wiggle of 0 and the other defaults;
+    // typing any of them starts from the defaults, so it wobbles at once.
+    let off = DynamicStroke { wiggle: 0.0, ..DynamicStroke::default() };
+    let shown = |f: fn(&DynamicStroke) -> f64| common(doc, sel, |n| f(n.stroke.dynamic.as_deref().unwrap_or(&off)));
+    let fields: [SettingField<Value>; 3] = [
         SettingField {
             id: "dynamic_frequency",
             label: tr("Frequency"),
@@ -207,7 +207,7 @@ fn dynamic_rows(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dynamic: Option<O
             value: shown(|d| d.frequency),
             suffix: "",
             step: 1.0,
-            set: |d, v| d.frequency = v,
+            set: |d, v| d["frequency"] = json!(v),
         },
         SettingField {
             id: "dynamic_wiggle",
@@ -217,7 +217,7 @@ fn dynamic_rows(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dynamic: Option<O
             value: shown(|d| d.wiggle),
             suffix: "",
             step: 0.5,
-            set: |d, v| d.wiggle = v,
+            set: |d, v| d["wiggle"] = json!(v),
         },
         SettingField {
             id: "dynamic_smoothing",
@@ -227,16 +227,11 @@ fn dynamic_rows(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dynamic: Option<O
             value: shown(|d| d.smoothing * 100.0),
             suffix: "%",
             step: 1.0,
-            set: |d, v| d.smoothing = v / 100.0,
+            set: |d, v| d["smoothing"] = json!(v / 100.0),
         },
     ];
-    setting_rows(app, ui, ids, "dynamicStroke", &base, fields, dynamic_json);
-}
-
-/// A dynamic stroke as `node.set` takes it: none once it no longer wiggles.
-fn dynamic_json(d: DynamicStroke) -> Value {
-    let d = d.sanitized();
-    if d.wiggle > 0.0 { serde_json::to_value(d).unwrap_or_default() } else { Value::Null }
+    // `node.set` keeps the values a partial `dynamicStroke` leaves out, and drops a wiggle of 0.
+    setting_rows(app, ui, sel, "dynamicStroke", &json!({}), fields, |v| v);
 }
 
 /// One number row of a stroke setting `T` (a brush, a dynamic stroke): its field id, row label,
@@ -550,7 +545,7 @@ fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], 
     // Each row compares only its own setting, so layers that differ elsewhere don't read "Mixed".
     let profile = common(doc, sel, |n| n.stroke.profile().cloned());
     match *tab {
-        DYNAMIC => return dynamic_rows(app, ui, &ids, common(doc, sel, |n| n.stroke.dynamic.as_deref().copied())),
+        DYNAMIC => return dynamic_rows(app, ui, doc, sel),
         BRUSH => {
             brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()));
             return width_profile_row(app, ui, &ids, profile);

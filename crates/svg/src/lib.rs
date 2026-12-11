@@ -764,12 +764,18 @@ impl W<'_> {
 
     /// The visible strokes of `n` as filled outline paths.
     fn stroke_paths(&mut self, n: &Node, xf: Affine, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool, paint_clip: Option<&str>) {
-        let geom = match &n.kind {
-            NodeKind::BooleanOp { .. } | NodeKind::Text(_) => outline.map(|(p, _)| p.clone()),
-            _ => figcraft_doc::geometry::stroke_geometry(n),
+        // A wobble is seeded where each outline starts, so text is stroked as the canvas and PDF
+        // stroke it: its glyphs in their layout's own space, moved down to the layer after.
+        let (geom, dy) = match &n.kind {
+            NodeKind::Text(_) if n.stroke.dynamic.is_some() => figcraft_text::layout_node(n).map_or((None, 0.0), |(l, dy)| (Some(l.to_path()), dy)),
+            NodeKind::BooleanOp { .. } | NodeKind::Text(_) => (outline.map(|(p, _)| p.clone()), 0.0),
+            _ => (figcraft_doc::geometry::stroke_geometry(n), 0.0),
         };
         if let Some(g) = geom {
-            let area = figcraft_render::draw::stroke_area(n, &g, closed);
+            let mut area = figcraft_render::draw::stroke_area(n, &g, closed);
+            if dy != 0.0 {
+                area = std::sync::Arc::new(Affine::translate((0.0, dy)) * (*area).clone());
+            }
             let even = n.stroke.sides.is_some() || (n.stroke.dashes.is_empty() && closed && n.stroke.align != figcraft_doc::StrokeAlign::Center);
             let fr = even.then_some("evenodd");
             for p in &n.strokes {

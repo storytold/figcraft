@@ -91,6 +91,33 @@ fn an_inside_stroke_stays_inside_its_shape() {
 }
 
 #[test]
+fn a_path_wobbles_the_same_whole_or_in_parts() {
+    // As text is stroked a style at a time: each subpath wobbles the same either way.
+    let a = Circle::new((40.0, 40.0), 30.0).to_path(0.01);
+    let b = Rect::new(100.0, 10.0, 180.0, 70.0).to_path(0.1);
+    let mut both = a.clone();
+    both.extend(b.elements().iter().copied());
+    let d = wobbly(15.0, 3.0, 0.5);
+    let mut parts = wobble(&a, &d).unwrap();
+    parts.extend(wobble(&b, &d).unwrap().elements().iter().copied());
+    assert_eq!(wobble(&both, &d).unwrap(), parts);
+}
+
+#[test]
+fn brushes_and_width_profiles_still_draw_on_a_long_dense_wobble() {
+    // The most knots a subpath takes: the wobble must stay short enough for them to measure.
+    let path = line(60_000.0);
+    let dynamic = Some(Box::new(wobbly(100.0, 2.0, 0.5)));
+    let wobbled = StrokeProps { weight: 4.0, dynamic, ..Default::default() };
+    let plain = stroke_outline(&path, &wobbled, false);
+    let wedge = StrokeProps { width_profile: figcraft_doc::WidthPreset::Wedge.profile(), ..wobbled.clone() };
+    let brush = StrokeProps { brush: Some(figcraft_doc::Brush::new("ink")), ..wobbled.clone() };
+    for (name, props) in [("width profile", wedge), ("brush", brush)] {
+        assert_ne!(stroke_outline(&path, &props, false), plain, "the {name} draws");
+    }
+}
+
+#[test]
 fn hostile_settings_and_paths_draw_without_crashing() {
     for d in [wobbly(f64::NAN, f64::INFINITY, -1.0), wobbly(1e9, 1e9, 1e9), wobbly(-5.0, 3.0, 0.5)] {
         for p in [line(0.0), line(1e6), BezPath::new()] {

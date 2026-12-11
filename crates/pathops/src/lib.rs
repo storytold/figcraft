@@ -474,7 +474,7 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     // still clip against the unwobbled fill.
     let wobbled = props.dynamic.as_deref().and_then(|d| dynamic::wobble(path, d));
     let round;
-    let (path, net, props) = match &wobbled {
+    let (path, styles_net, props) = match &wobbled {
         Some(p) => {
             round = StrokeProps { join: StrokeJoin::Round, ..props.clone() };
             (p, None, &round)
@@ -483,10 +483,11 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
     };
     // A brush draws the points' own caps and joins itself, an arrow cap of a point's own on any
     // open run (also in a network with filled areas, which strokes as a closed shape).
-    let marks = net.filter(|_| props.brush.is_some()).and_then(brush::Marks::new);
+    let marks = styles_net.filter(|_| props.brush.is_some()).and_then(brush::Marks::new);
     let brush_heads = marks.as_ref().and_then(|m| m.arrowheads(w, props, !closed_shape));
-    // A network with lines that are not its fill's outline: only the outline is aligned.
-    let styled = net.and_then(|n| points::Styled::new(n, props));
+    // A network with lines that are not its fill's outline: only the outline is aligned (each
+    // part wobbled on its own when the stroke is dynamic).
+    let styled = styles_net.and_then(|n| points::Styled::new(n, props));
     if align != StrokeAlign::Center
         && let Some(mut out) = net.and_then(|n| loose::outline(n, props, align))
     {

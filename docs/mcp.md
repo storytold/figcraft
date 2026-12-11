@@ -3114,15 +3114,19 @@ through the outlines of its layers.
   and a point's cap as a whole disc or square a weight wide, centred on the path's end. A point's own arrow cap puts an arrowhead there.
 - **Dynamic strokes**: `node.set {dynamicStroke: {frequency?, wiggle?, smoothing?}}` draws a
   layer's stroke along its path wobbled from side to side like a hand-drawn line (`true` takes the
-  defaults, `null` or `false` follows the path again; `get_node` shows `dynamicStroke`).
-  `frequency` is how often it turns, per 100 px of path (0.1–100, default 10; at most 5,000 turns a
-  path), `wiggle` how far it strays at most, in px (0–100, default 2; 0 draws no wobble), and
-  `smoothing` how round its turns are (0 sharp zigzags, 1 round curves; default 0.5). The wobble is
-  repeatable, so every redraw and export draws the same: the canvas, PNG, SVG and PDF (as filled
-  outlines), `vector.outlineStroke`, and a saved file reopened. It works with dashes, width profiles
-  and brushes, which follow the wobbled line. Inside and outside strokes stay clipped to the
-  unwobbled shape. A point's own cap or join is not drawn on a wobbled stroke. The Design panel's
-  advanced stroke settings have it on their Dynamic tab.
+  defaults, `null` or `false` follows the path again; `get_node` shows `dynamicStroke`). Keys left
+  out keep the layer's own values (the defaults on a layer without one), so one setting can be
+  changed on several layers at once. `frequency` is how often it turns, per 100 px of path (0.1–100,
+  default 10; at most 5,000 turns a subpath, fewer on paths too long to measure otherwise), `wiggle`
+  how far it strays at most, in px (0–100, default 2; 0 turns it off), and `smoothing` how round
+  its turns are (0 sharp zigzags, 1 round curves; default 0.5). Each subpath wobbles by itself, so
+  every redraw and export draws the same: the canvas, PNG, SVG and PDF (as filled outlines; text a
+  style at a time or whole alike), `vector.outlineStroke`, and a saved file reopened. It works with
+  dashes, width profiles, brushes and individual side weights, which follow the wobbled line.
+  Inside and outside strokes stay clipped to the unwobbled shape; a vector's lines across or
+  outside its fill wobble on their centre, as they are stroked without the wobble. A point's own
+  cap or join is not drawn on a wobbled stroke. The Design panel's advanced stroke settings have it
+  on their Dynamic tab.
 - **Pen pressure**: the Pencil records pressure into the stroke's width profile (up to 32 points by
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,

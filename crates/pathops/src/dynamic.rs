@@ -2,36 +2,62 @@
 //! Knots spaced by the frequency along each subpath take a repeatable (seeded) offset of up to the
 //! wiggle across it; between them the offset runs straight (no smoothing) or along a round curve
 //! through the knots (full smoothing). A closed subpath's offsets wrap round, so it still closes.
+//! Each subpath wobbles by itself alone (seeded where it starts), so a path wobbles the same
+//! whether it is stroked whole or in parts, as text is stroked a style at a time.
 
 use crate::brush::rand;
-use crate::width::{Polyline, polylines};
+use crate::width::{MAX_WIDTH_SAMPLES, Polyline, polylines};
 use figcraft_doc::DynamicStroke;
 use figcraft_geom::kurbo::{BezPath, Point, Vec2};
 
-/// The most knots a whole path wobbles through; a denser frequency spreads them out.
-const MAX_KNOTS: f64 = 5_000.0;
+/// The most knots one subpath wobbles through; a denser frequency spreads them out.
+const MAX_KNOTS: usize = 5_000;
 /// Straight steps between two knots, so a smoothed wobble draws round.
 const STEPS_PER_KNOT: usize = 8;
 
-/// `path` wobbled by `dynamic`, as polylines. `None` when it stays as it is: no wiggle, or a path
-/// too long to measure.
+/// `path` wobbled by `dynamic`, as polylines no longer than the brush and width-profile passes
+/// measure. `None` when it stays as it is: no wiggle, or a path too long to measure or wobble.
 pub fn wobble(path: &BezPath, dynamic: &DynamicStroke) -> Option<BezPath> {
     let d = dynamic.sanitized();
     if d.wiggle <= 0.0 {
         return None;
     }
     let lines = polylines(path)?;
-    let total: f64 = lines.iter().map(Polyline::length).sum();
-    let gap = (100.0 / d.frequency).max(total / MAX_KNOTS);
+    let gap = 100.0 / d.frequency;
+    let mut knots: Vec<usize> = lines.iter().map(|l| ((l.length() / gap).round() as usize).clamp(1, MAX_KNOTS)).collect();
+    // Every point of the path stays, and each subpath may close with one more segment.
+    let room = MAX_WIDTH_SAMPLES.saturating_sub(lines.iter().map(|l| l.points.len() + 1).sum::<usize>());
+    let total: usize = knots.iter().sum();
+    let steps = if total * STEPS_PER_KNOT <= room {
+        STEPS_PER_KNOT
+    } else if total <= room {
+        room / total
+    } else {
+        // shortcut: past the budget the knots thin out over the whole path, so its parts stroked
+        // apart would wobble differently; only paths of tens of thousands of knots get here.
+        knots.iter_mut().for_each(|k| *k = (*k * room / total).max(1));
+        1
+    };
+    if knots.iter().sum::<usize>() * steps > room {
+        return None;
+    }
     let mut out = BezPath::new();
-    for (k, line) in lines.iter().enumerate() {
-        wobble_line(&mut out, line, k as u64, gap, &d);
+    for (line, k) in lines.iter().zip(knots) {
+        wobble_line(&mut out, line, k, steps, &d);
     }
     Some(out)
 }
 
+/// A subpath's own seed: where it starts and how long it is (to 1/64 unit, so the same outline
+/// built twice seeds the same).
+fn seed(line: &Polyline) -> u64 {
+    let q = |v: f64| (v * 64.0).round() as i64 as u64;
+    let start = line.points.first().copied().unwrap_or_default();
+    q(start.x) ^ q(start.y).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ q(line.length()).wrapping_mul(0xD1B5_4A32_D192_ED03)
+}
+
 /// The offset across a line `len` long at `s` along it, through `knots` knots (`closed`: the last
-/// is the first), the `k`th subpath's.
+/// is the first), seeded `k`.
 fn offset(s: f64, len: f64, knots: usize, closed: bool, k: u64, d: &DynamicStroke) -> f64 {
     let last = knots as i64;
     let knot = |j: i64| {
@@ -48,8 +74,8 @@ fn offset(s: f64, len: f64, knots: usize, closed: bool, k: u64, d: &DynamicStrok
     (straight + (round - straight) * d.smoothing).clamp(-d.wiggle, d.wiggle)
 }
 
-/// One subpath `line` (the `k`th) wobbled through knots about `gap` apart.
-fn wobble_line(out: &mut BezPath, line: &Polyline, k: u64, gap: f64, d: &DynamicStroke) {
+/// One subpath `line` wobbled through `knots` knots, `steps` straight steps apart.
+fn wobble_line(out: &mut BezPath, line: &Polyline, knots: usize, steps: usize, d: &DynamicStroke) {
     let len = line.length();
     // Each segment's unit normal.
     let normals: Vec<Vec2> = line.points.windows(2).map(|w| (w[1] - w[0]).turn_90() / (w[1] - w[0]).hypot().max(1e-12)).collect();
@@ -66,9 +92,9 @@ fn wobble_line(out: &mut BezPath, line: &Polyline, k: u64, gap: f64, d: &Dynamic
             (a, b) => b.or(a).unwrap_or(first),
         }
     };
-    let knots = ((len / gap).round() as usize).max(1);
+    let k = seed(line);
     let off = |s: f64| offset(s, len, knots, line.closed, k, d);
-    let step = len / (knots * STEPS_PER_KNOT) as f64;
+    let step = len / (knots * steps) as f64;
     let mut pts: Vec<Point> = Vec::with_capacity(line.points.len() + knots * STEPS_PER_KNOT);
     let mut m = 1usize;
     let segments = line.points.windows(2).zip(line.lengths.windows(2)).zip(&normals);

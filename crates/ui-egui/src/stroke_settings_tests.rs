@@ -3,12 +3,13 @@
 //! Escape in one of its fields ends that edit before it closes the popover.
 
 use egui::{Event, Key};
-use serde_json::json;
+use figcraft_doc::NodeId;
+use serde_json::{Value, json};
 
 use crate::live_tests::Harness;
 
-fn id(v: serde_json::Value) -> figcraft_doc::NodeId {
-    figcraft_doc::NodeId(v["id"].as_u64().unwrap_or_default())
+fn id(v: Value) -> NodeId {
+    NodeId(v["id"].as_u64().unwrap_or_default())
 }
 
 /// A press and release of Escape (a second press with no release between reads as a key repeat).
@@ -342,12 +343,20 @@ fn the_width_profile_shows_on_both_tabs() {
     assert_eq!(count(&brush, "Join"), 0, "the join is Basic's");
 }
 
-#[test]
-fn the_dynamic_tab_sets_the_wobble_and_a_wiggle_of_zero_ends_it() {
+/// Rectangles with a stroke each, selected, with the stroke settings open on their Dynamic tab.
+fn dynamic_tab(dynamics: &[Value]) -> (Harness, Vec<NodeId>) {
     let (mut h, _) = Harness::new();
-    let a = id(h.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap());
-    h.app.session.execute("stroke.add", &json!({"ids": [a]})).unwrap();
-    h.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let ids: Vec<NodeId> = dynamics
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let a = id(h.app.session.execute("shape.rectangle", &json!({"x": 60 * i, "y": 0, "width": 40, "height": 40})).unwrap());
+            h.app.session.execute("stroke.add", &json!({"ids": [a]})).unwrap();
+            h.app.session.execute("node.set", &json!({"id": a, "props": {"dynamicStroke": d}})).unwrap();
+            a
+        })
+        .collect();
+    h.app.session.execute("select.set", &json!({"ids": ids})).unwrap();
     h.frames(3);
     let btn = h.app.ui.stroke_settings_button.expect("the stroke row shows its advanced settings button");
     h.click(btn.center());
@@ -356,24 +365,47 @@ fn the_dynamic_tab_sets_the_wobble_and_a_wiggle_of_zero_ends_it() {
     let (_, tab) = basic.iter().find(|(t, _)| t == "Dynamic").cloned().expect("the Dynamic tab");
     h.click(tab.center());
     h.frames(2);
+    (h, ids)
+}
+
+/// Types `typed` into the Dynamic tab's field `field` and presses Enter.
+fn type_dynamic(h: &mut Harness, field: &str, typed: &str) {
+    let f = h.ctx.read_response(egui::Id::unique(field).with("field")).expect("the field is drawn");
+    h.click(f.rect.center());
+    h.frames(1);
+    h.frame(vec![Event::Text(typed.into())]);
+    let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    h.frame(vec![enter(true), enter(false)]);
+    h.frames(2);
+}
+
+fn dynamic_of(h: &Harness, a: NodeId) -> Option<figcraft_doc::DynamicStroke> {
+    h.app.session.doc().unwrap().node(a).unwrap().stroke.dynamic.as_deref().copied()
+}
+
+#[test]
+fn the_dynamic_tab_sets_the_wobble_and_a_wiggle_of_zero_ends_it() {
+    let (mut h, ids) = dynamic_tab(&[Value::Null]);
     let drawn = texts(&h.frames(1));
     for row in ["Frequency", "Wiggle", "Smoothing"] {
         assert!(drawn.iter().any(|(t, _)| t == row), "the Dynamic tab shows {row}");
     }
     assert!(!drawn.iter().any(|(t, _)| t == "Join"), "the join is Basic's");
-    let dynamic = |h: &Harness| h.app.session.doc().unwrap().node(a).unwrap().stroke.dynamic.as_deref().copied();
-    assert_eq!(dynamic(&h), None, "a plain stroke until a value is typed");
+    assert_eq!(dynamic_of(&h, ids[0]), None, "a plain stroke until a value is typed");
     // Typing a wiggle wobbles the stroke; a wiggle of 0 makes it plain again.
     for (typed, on) in ["6", "0"].into_iter().zip([true, false]) {
-        let field = h.ctx.read_response(egui::Id::unique("dynamic_wiggle").with("field")).expect("the wiggle field is drawn");
-        h.click(field.rect.center());
-        h.frames(1);
-        h.frame(vec![Event::Text(typed.into())]);
-        let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
-        h.frame(vec![enter(true), enter(false)]);
-        h.frames(2);
-        assert_eq!(dynamic(&h).map(|d| d.wiggle), on.then_some(6.0), "typed {typed}");
+        type_dynamic(&mut h, "dynamic_wiggle", typed);
+        assert_eq!(dynamic_of(&h, ids[0]).map(|d| d.wiggle), on.then_some(6.0), "typed {typed}");
     }
+}
+
+#[test]
+fn a_dynamic_setting_typed_for_layers_that_differ_keeps_their_other_settings() {
+    let (mut h, ids) =
+        dynamic_tab(&[json!({"frequency": 5, "wiggle": 3, "smoothing": 0.2}), json!({"frequency": 20, "wiggle": 6, "smoothing": 0.2})]);
+    type_dynamic(&mut h, "dynamic_frequency", "12");
+    let set: Vec<_> = ids.iter().map(|a| dynamic_of(&h, *a).map(|d| (d.frequency, d.wiggle, d.smoothing))).collect();
+    assert_eq!(set, [Some((12.0, 3.0, 0.2)), Some((12.0, 6.0, 0.2))]);
 }
 
 #[test]

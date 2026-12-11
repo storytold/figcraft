@@ -156,6 +156,39 @@ fn text_run_fill_survives_outlined_export() {
 }
 
 #[test]
+fn a_dynamic_text_stroke_wobbles_as_the_canvas_strokes_it_a_style_at_a_time() {
+    use figcraft_geom::kurbo::Shape as _;
+    let (mut d, id) = two_colour_text();
+    let n = d.get_mut(id).unwrap();
+    n.strokes = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+    n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 20.0, wiggle: 2.0, smoothing: 0.5 }));
+    let n = d.node(id).unwrap();
+    let svg = export_svg(&d, &[id], &SvgOptions { outline_text: true, ..SvgOptions::default() }).unwrap();
+    let stroke = svg.split("<path ").find(|p| p.contains("#FF0000")).expect("the stroke is written");
+    let path_d = stroke.split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+    let written = BezPath::from_svg(path_d).unwrap().bounding_box();
+    // The canvas strokes each style's glyphs in the layout's space, then moves them down.
+    let (layout, dy) = figcraft_text::layout_node(n).unwrap();
+    let styles: std::collections::BTreeSet<usize> = layout.glyphs.iter().map(|g| g.style).collect();
+    assert!(styles.len() > 1, "mixed styles");
+    let drawn = styles
+        .iter()
+        .map(|k| {
+            let mut glyphs = BezPath::new();
+            layout.glyphs.iter().filter(|g| g.style == *k).for_each(|g| glyphs.extend(g.path()));
+            figcraft_render::draw::stroke_area(n, &glyphs, true).bounding_box()
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap()
+        + figcraft_geom::kurbo::Vec2::new(0.0, dy);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    assert!(
+        near(written.x0, drawn.x0) && near(written.y0, drawn.y0) && near(written.x1, drawn.x1) && near(written.y1, drawn.y1),
+        "{written:?} against {drawn:?}"
+    );
+}
+
+#[test]
 fn text_run_fill_survives_live_text_export() {
     let (d, id) = two_colour_text();
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
