@@ -1337,7 +1337,7 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   fill off its variable and reaches every one of its characters. A variable bound or unbound goes
   to the same field, whichever name the matching layer binds it by, and each paint keeps its own
   opacity (a text's own character fills included). A variable bound again goes over too, though
-  the edited layer had it already. A move or turn goes to each
+  the edited layer had it already; a binding goes only from the layers the command named. A move or turn goes to each
   layer from where it is, along the parent's axes; a new size resizes each layer as the W and H
   fields do (an auto-width text or a hugging frame becomes fixed, a vector's path scales, children
   move by their constraints). Size and place that follow from something else stay each layer's
@@ -1348,7 +1348,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   canvas (the other variants take the text when the edit ends). A layer inside an instance takes
   only what an instance overrides (its fill, not its place). What changes the tree stays in its
   variant: adding, removing or reordering layers, detaching or swapping an instance, changing a
-  layer's type, a vector's path, and file, version, branch, live-session and library commands. A
+  layer's type, a vector's path, and file, version, branch, live-session and library commands
+  (applying a library's style or variable to a layer, `library.applyStyle` and
+  `library.bindVariable`, is an edit like any other and goes over). A
   mode of the file's window, never saved; without `on` it toggles.
 - New files and pages: `file.new` gives its page the colour `#F5F5F5`. Only the app with its dark
   theme showing makes it `#1E1E1E`; headless sessions (the CLI, this server) have no theme.

@@ -282,18 +282,22 @@ impl Session {
     /// With "Edit matching layers in all variants" on in the file the command edited, carry its
     /// edits inside variants to the set's other variants ([`components::mirror_variant_edits`]), in
     /// the same undo step. Undoable edits only: file, version, branch, live-session and library
-    /// commands put back or bring in documents rather than edit layers.
+    /// commands put back or bring in documents rather than edit layers; applying a library's style
+    /// or variable to layers is an edit of them.
     fn mirror_variant_edits(&mut self, spec: &CommandSpec, params: &Value, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
         const NOT_EDITS: &[&str] = &["file.", "version.", "branch.", "collab.", "library."];
+        const LIBRARY_EDITS: &[&str] = &["library.applyStyle", "library.bindVariable"];
         let Some((bdoc, _, _, uid)) = before else { return };
         // "Repeat" runs the repeated command with its parameters.
         let (id, params) = match (&self.last_command, spec.id) {
             (Some((last, p)), "edit.repeat") => (last.as_str(), p),
             _ => (spec.id, params),
         };
-        if !spec.history || NOT_EDITS.iter().any(|p| id.starts_with(p)) {
+        if !spec.history || (NOT_EDITS.iter().any(|p| id.starts_with(p)) && !LIBRARY_EDITS.contains(&id)) {
             return;
         }
+        let bind = if matches!(id, "variable.bind" | "library.bindVariable") { params.get("field").and_then(Value::as_str) } else { None };
+        let targets = super::params::req_targets(id, self, params).unwrap_or_default();
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
         if ds.view.variant_multi_edit && !Arc::ptr_eq(&ds.doc, bdoc) {
             // Path commands and vector edit mode edit points: a vector's box follows from them.
@@ -304,8 +308,8 @@ impl Session {
                 _ if id == "node.set" => params.as_object(),
                 _ => None,
             };
-            let bind = if id == "variable.bind" { params.get("field").and_then(Value::as_str) } else { None };
-            components::mirror_variant_edits(ds.doc_mut(), bdoc, components::VariantEdit { text: None, paths, props, bind });
+            let edit = components::VariantEdit { text: None, paths, props, bind, targets: &targets };
+            components::mirror_variant_edits(ds.doc_mut(), bdoc, edit);
         }
     }
 

@@ -139,6 +139,9 @@ pub struct VariantEdit<'a> {
     pub props: Option<&'a Map<String, Value>>,
     /// The field a `variable.bind` bound or unbound.
     pub bind: Option<&'a str>,
+    /// The layers the command named: the bindings it made (`bind`, `{$var}` in `props`) are theirs,
+    /// and go over even where they leave the layer as it was.
+    pub targets: &'a [NodeId],
 }
 
 impl VariantEdit<'_> {
@@ -164,7 +167,14 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
     let bindings = edit.bindings();
     // shortcut: an edit of more layers than this (a file replaced whole) isn't mirrored; raise it if
     // a real variant edit ever goes past it.
-    let Some(changed) = doc.changed_ids(before, 10_000) else { return };
+    let Some(mut changed) = doc.changed_ids(before, 10_000) else { return };
+    // A binding the command made is an edit of its layers even where it changed nothing there.
+    let bound_targets: &[NodeId] = if bindings.is_empty() { &[] } else { edit.targets };
+    for t in bound_targets {
+        if !changed.contains(t) {
+            changed.push(*t);
+        }
+    }
     let edited: BTreeSet<NodeId> = changed.iter().copied().collect();
     // Layers the edit added, removed, moved in the tree or changed into another type (a detach):
     // what it changed inside them is part of that, not an edit of their own.
@@ -185,8 +195,10 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         let Some(variant) = owning_component(before, *id).filter(|v| v != id) else { continue };
         let Some(set) = variant_set(before, variant) else { continue };
         let fields: BTreeSet<&String> = old.bound.keys().chain(new.bound.keys()).collect();
-        // A binding the command made goes to every counterpart, even where the variable stays the
-        // same here: theirs may differ, and the binding brings their characters' fills up.
+        // A binding the command made on this layer goes to every counterpart, even where the
+        // variable stays the same here: theirs may differ, and the binding brings their
+        // characters' fills up. Other layers the command moved made no binding.
+        let bindings: &[(&str, bool)] = if bound_targets.contains(id) { &bindings } else { &[] };
         let explicit = |f: &str| bindings.iter().any(|(b, _)| *b == f);
         let mut binds: Vec<(String, Option<String>)> = fields
             .into_iter()
@@ -197,7 +209,7 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         binds.sort_by_key(|b| b.1.is_some());
         // What binding or unbinding did to a paint's opacity the binding does again to each
         // counterpart's own paint.
-        let changes = changes(&rebound(before, old, new, &bindings), new);
+        let changes = changes(&rebound(before, old, new, bindings), new);
         // Geometry that follows from something else stays each layer's own: new characters lay a
         // text out anew, an edited path refits a vector's box, a parent's resize places its
         // children by their constraints (the counterpart's own resize places its children).
