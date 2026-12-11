@@ -44,7 +44,7 @@ pub(crate) fn measured(out: &mut Vec<Guide>, a: Point, b: Point) {
 }
 
 /// A dashed extension line (no label), unless it has no length.
-fn extension(out: &mut Vec<Guide>, a: Point, b: Point) {
+pub(crate) fn extension(out: &mut Vec<Guide>, a: Point, b: Point) {
     if (b - a).hypot() > EPS {
         out.push(Guide { dashed: true, ..Guide::new(a, b) });
     }
@@ -55,7 +55,7 @@ fn contains(outer: Rect, inner: Rect) -> bool {
 }
 
 /// The middle of the overlap of two spans, if they overlap.
-fn overlap_mid(a0: f64, a1: f64, b0: f64, b1: f64) -> Option<f64> {
+pub(crate) fn overlap_mid(a0: f64, a1: f64, b0: f64, b1: f64) -> Option<f64> {
     let (lo, hi) = (a0.max(b0), a1.min(b1));
     (lo <= hi).then_some((lo + hi) / 2.0)
 }

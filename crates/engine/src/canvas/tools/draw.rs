@@ -309,7 +309,7 @@ impl Session {
             Gesture::Reshape { id, portion, start } => self.reshape_up(ev, id, portion, start)?,
             Gesture::TableBorder(b, start) => self.table_border_up(ev, b, start)?,
             Gesture::TextSelect { .. } | Gesture::TextBox { .. } | Gesture::Marquee { .. } | Gesture::None => {}
-            Gesture::PenDrag { .. } | Gesture::ShapeBuild { .. } | Gesture::Origin => {}
+            Gesture::PenDrag { .. } | Gesture::ShapeBuild { .. } | Gesture::Measure { .. } | Gesture::Origin => {}
             Gesture::Vector(_) => self.commit_interaction()?,
             Gesture::CommentArea { start } => self.comment_area_up(ev, start),
         }

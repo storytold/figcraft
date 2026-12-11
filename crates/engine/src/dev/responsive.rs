@@ -205,7 +205,7 @@ fn rule(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let n = doc.get_mut(id)?;
-    n.annotations.push(Annotation { label: text, properties: Vec::new(), category: Some(category) });
+    n.annotations.push(Annotation { label: text, category: Some(category), ..Default::default() });
     Ok(json!({"id": id, "index": n.annotations.len() - 1}))
 }
 

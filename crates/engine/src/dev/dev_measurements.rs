@@ -1,16 +1,18 @@
-//! Measurements kept on the canvas (Dev Mode): a developer places one between two layers, or
-//! across one side of a layer, and everyone who opens the file sees it. Each is stored on the layer
-//! it starts from (`Node::measurements`: saved, synced, undoable) and drawn from the layers'
-//! current bounds, so it follows them when they move or resize. One whose other layer was deleted
-//! or moved to another page is neither drawn nor listed (undoing the deletion brings it back).
+//! Measurements kept on the canvas (Dev Mode): a developer places one between two layers, from a
+//! side of one layer to a side of another, or across one side of a layer, and everyone who opens
+//! the file sees it. Each is stored on the layer it starts from (`Node::measurements`: saved,
+//! synced, undoable) and drawn from the layers' current bounds, so it follows them when they move
+//! or resize. Its lines can be dragged off the layers (`offset`) and its distance replaced by text
+//! of its own (`label`). One whose other layer was deleted or moved to another page is neither
+//! drawn nor listed (undoing the deletion brings it back).
 
 use figcraft_doc::{Document, Measurement, Node, NodeId, Side};
-use figcraft_geom::{Point, Rect};
+use figcraft_geom::{Point, Rect, Vec2};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
-use crate::distance::{between, measured};
-use crate::params::{get, opt_id, opt_index};
+use crate::distance::{between, extension, measured, overlap_mid};
+use crate::params::{get, num, opt_id, opt_index, req_index};
 use crate::snap::Guide;
 use crate::{EngineError, Result, Session, bad, spec};
 
@@ -18,6 +20,10 @@ use crate::{EngineError, Result, Session, bad, spec};
 pub const MAX_PER_LAYER: usize = 64;
 /// Most measurements listed or drawn for one page.
 pub const MAX_LISTED: usize = 2_000;
+/// Longest custom label (chars).
+pub const MAX_LABEL: usize = 200;
+/// Farthest a measurement's lines are dragged off the layers (page units).
+pub const MAX_OFFSET: f64 = 100_000.0;
 
 /// A measurement on a page: the layer it starts from, its index there, what it measures and the
 /// lines it draws (page space).
@@ -35,7 +41,7 @@ impl Placed {
         self.from == id || self.measurement.to == Some(id)
     }
 
-    /// The distances it shows, as on its labels.
+    /// The texts on its labels (its distances, or its custom label).
     pub fn labels(&self) -> Vec<&str> {
         self.lines.iter().filter_map(|g| g.label.as_deref()).collect()
     }
@@ -55,14 +61,90 @@ fn side_line(b: Rect, side: Side) -> Vec<Guide> {
     out
 }
 
-/// The lines measurement `m` from layer `from` draws, in page space (none when a layer is gone).
-pub fn lines(doc: &Document, from: NodeId, m: Measurement) -> Vec<Guide> {
-    let Some(a) = doc.world_bounds(from) else { return Vec::new() };
-    match (m.to, m.side) {
-        (Some(to), _) => doc.world_bounds(to).map(|b| between(a, b)).unwrap_or_default(),
-        (None, Some(side)) => side_line(a, side),
-        (None, None) => Vec::new(),
+/// Where side `side` of box `b` lies on the axis across it (x for left and right).
+fn edge(b: Rect, side: Side) -> f64 {
+    match side {
+        Side::Left => b.x0,
+        Side::Right => b.x1,
+        Side::Top | Side::Auto => b.y0,
+        Side::Bottom => b.y1,
     }
+}
+
+/// Whether sides `a` and `b` run the same way (both upright, or both level).
+pub fn parallel(a: Side, b: Side) -> bool {
+    a != Side::Auto && b != Side::Auto && a.horizontal() == b.horizontal()
+}
+
+/// The one line from side `sa` of box `a` to the parallel side `sb` of box `b`: along the middle of
+/// where the boxes overlap across it, else from the middle of `a` with a dashed line on to `b`.
+fn edge_line(a: Rect, sa: Side, b: Rect, sb: Side) -> Vec<Guide> {
+    let mut out = Vec::new();
+    if !parallel(sa, sb) {
+        return out;
+    }
+    let (from, to) = (edge(a, sa), edge(b, sb));
+    if sa.horizontal() {
+        let mid = overlap_mid(a.y0, a.y1, b.y0, b.y1);
+        let y = mid.unwrap_or(a.center().y);
+        measured(&mut out, Point::new(from, y), Point::new(to, y));
+        if mid.is_none() {
+            extension(&mut out, Point::new(to, y), Point::new(to, if y < b.y0 { b.y0 } else { b.y1 }));
+        }
+    } else {
+        let mid = overlap_mid(a.x0, a.x1, b.x0, b.x1);
+        let x = mid.unwrap_or(a.center().x);
+        measured(&mut out, Point::new(x, from), Point::new(x, to));
+        if mid.is_none() {
+            extension(&mut out, Point::new(x, to), Point::new(if x < b.x0 { b.x0 } else { b.x1 }, to));
+        }
+    }
+    out
+}
+
+/// The unit direction across line `g` that a measurement's `offset` moves it along: down for a
+/// level line, right for an upright one (and the nearer of those for a slanted one).
+pub fn across(g: &Guide) -> Vec2 {
+    let (dx, dy) = (g.x1 - g.x0, g.y1 - g.y0);
+    let len = dx.hypot(dy);
+    if len <= f64::EPSILON {
+        return Vec2::new(0.0, 1.0);
+    }
+    let n = Vec2::new(-dy / len, dx / len);
+    if n.y < -1e-9 || (n.y.abs() <= 1e-9 && n.x < 0.0) { -n } else { n }
+}
+
+/// Lines `lines` with their distances moved `offset` across themselves (dashed lines lead from where
+/// they were) and labelled `label` instead, when given.
+fn adjusted(lines: Vec<Guide>, offset: f64, label: Option<&str>) -> Vec<Guide> {
+    if offset == 0.0 && label.is_none() {
+        return lines;
+    }
+    let mut out = Vec::with_capacity(lines.len() * 3);
+    for g in lines {
+        if g.label.is_none() {
+            out.push(g);
+            continue;
+        }
+        let d = across(&g) * offset;
+        let (p, q) = (Point::new(g.x0, g.y0), Point::new(g.x1, g.y1));
+        extension(&mut out, p, p + d);
+        extension(&mut out, q, q + d);
+        out.push(Guide { label: label.map(str::to_string).or(g.label), ..Guide::new(p + d, q + d) });
+    }
+    out
+}
+
+/// The lines measurement `m` from layer `from` draws, in page space (none when a layer is gone).
+pub fn lines(doc: &Document, from: NodeId, m: &Measurement) -> Vec<Guide> {
+    let Some(a) = doc.world_bounds(from) else { return Vec::new() };
+    let base = match (m.to, m.side, m.to_side) {
+        (Some(to), Some(sa), Some(sb)) => doc.world_bounds(to).map(|b| edge_line(a, sa, b, sb)).unwrap_or_default(),
+        (Some(to), _, _) => doc.world_bounds(to).map(|b| between(a, b)).unwrap_or_default(),
+        (None, Some(side), _) => side_line(a, side),
+        (None, None, _) => Vec::new(),
+    };
+    adjusted(base, m.offset, m.label.as_deref())
 }
 
 /// The measurements on `page` whose layers are both there, in layer order (bounded).
@@ -80,7 +162,7 @@ pub fn on_page(doc: &Document, page: NodeId) -> Vec<Placed> {
             if m.to.is_some_and(|t| t == id || doc.page_of(t) != Some(page)) {
                 continue;
             }
-            out.push(Placed { from: id, index, measurement: *m, lines: lines(doc, id, *m) });
+            out.push(Placed { from: id, index, measurement: m.clone(), lines: lines(doc, id, m) });
         }
         stack.extend(n.children.iter().rev().copied());
     }
@@ -89,13 +171,23 @@ pub fn on_page(doc: &Document, page: NodeId) -> Vec<Placed> {
 
 fn placed_json(doc: &Document, p: &Placed) -> Value {
     let name = |id: NodeId| doc.node(id).map(|n| n.name.clone()).unwrap_or_default();
+    let m = &p.measurement;
     let mut j = json!({"from": p.from, "fromName": name(p.from), "index": p.index, "labels": p.labels(), "lines": p.lines});
-    if let Some(t) = p.measurement.to {
+    if let Some(t) = m.to {
         j["to"] = json!(t);
         j["toName"] = json!(name(t));
     }
-    if let Some(s) = p.measurement.side {
+    if let Some(s) = m.side {
         j["side"] = json!(s);
+    }
+    if let Some(s) = m.to_side {
+        j["toSide"] = json!(s);
+    }
+    if m.offset != 0.0 {
+        j["offset"] = json!(m.offset);
+    }
+    if let Some(l) = &m.label {
+        j["label"] = json!(l);
     }
     j
 }
@@ -113,27 +205,59 @@ fn from_layer(cmd: &str, s: &Session, p: &Value) -> Result<NodeId> {
     Ok(id)
 }
 
-/// The `side` parameter: top, right, bottom or left.
-fn side_param(cmd: &str, p: &Value) -> Result<Option<Side>> {
-    match get(p, "side") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) => Side::from_id(v).filter(|s| *s != Side::Auto).map(Some).ok_or_else(|| bad(cmd, "side: top, right, bottom or left")),
-        Some(_) => Err(bad(cmd, "side: top, right, bottom or left")),
+/// A side parameter (`side`, `toSide`): top, right, bottom or left.
+fn side_param(cmd: &str, p: &Value, key: &str) -> Result<Option<Side>> {
+    let wrong = || bad(cmd, format!("{key}: top, right, bottom or left"));
+    match get(p, key) {
+        None => Ok(None),
+        Some(Value::String(v)) => Side::from_id(v).filter(|s| *s != Side::Auto).map(Some).ok_or_else(wrong),
+        Some(_) => Err(wrong()),
+    }
+}
+
+/// `offset` from params: a finite number within reach.
+fn offset_param(cmd: &str, p: &Value) -> Result<Option<f64>> {
+    match (get(p, "offset"), num(p, "offset")) {
+        (None, _) => Ok(None),
+        (Some(_), Some(v)) if v.abs() <= MAX_OFFSET => Ok(Some(v)),
+        _ => Err(bad(cmd, format!("`offset` must be a number from -{MAX_OFFSET} to {MAX_OFFSET}"))),
+    }
+}
+
+/// `label` from params: `Some(None)` gives the measured distance back (null or blank), `Some(Some)`
+/// sets text of its own, `None` leaves it.
+fn label_param(cmd: &str, p: &Value) -> Result<Option<Option<String>>> {
+    match p.get("label") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => {
+            let s: String = s.trim().chars().take(MAX_LABEL).collect();
+            Ok(Some((!s.is_empty()).then_some(s)))
+        }
+        Some(_) => Err(bad(cmd, "`label` must be a string (null: the measured distance)")),
     }
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "devMode.addMeasurement";
     let from = from_layer(cmd, s, p)?;
-    let (to, side) = (opt_id(cmd, p, "to")?, side_param(cmd, p)?);
+    let (to, side, to_side) = (opt_id(cmd, p, "to")?, side_param(cmd, p, "side")?, side_param(cmd, p, "toSide")?);
+    let (offset, label) = (offset_param(cmd, p)?, label_param(cmd, p)?.flatten());
     let doc = s.doc()?;
     let n = doc.node(from).ok_or(EngineError::NoNode(from))?;
-    let to = match (to, side) {
-        (Some(_), Some(_)) => return Err(bad(cmd, "pass `to` or `side`, not both")),
-        (Some(t), None) => Some(t),
-        (None, Some(_)) => None,
-        // Neither: to the layer around it.
-        (None, None) => Some(
+    let to = match (to, side, to_side) {
+        (_, _, Some(ts)) => {
+            let (Some(t), Some(sd)) = (to, side) else { return Err(bad(cmd, "`toSide` needs `to` and `side`")) };
+            if !parallel(sd, ts) {
+                return Err(bad(cmd, "`side` and `toSide` must both be left or right, or both top or bottom"));
+            }
+            Some(t)
+        }
+        (Some(_), Some(_), None) => return Err(bad(cmd, "pass `to` or `side`, not both (or both with `toSide`)")),
+        (Some(t), None, None) => Some(t),
+        (None, Some(_), None) => None,
+        // None of them: to the layer around it.
+        (None, None, None) => Some(
             n.parent
                 .filter(|q| doc.node(*q).is_some_and(|q| !q.is_page()))
                 .ok_or_else(|| bad(cmd, "pass `to` or `side` (the layer is at the top of its page)"))?,
@@ -148,19 +272,41 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "measure to a layer on the same page"));
         }
     }
-    let m = Measurement { to, side };
-    // The same two layers measured from the other end are the same measurement.
-    let back = to.and_then(|t| doc.node(t)).is_some_and(|t| t.measurements.contains(&Measurement { to: Some(from), side: None }));
-    if n.measurements.contains(&m) || back {
+    let m = Measurement { to, side, to_side, offset: offset.unwrap_or(0.0), label };
+    // The same two layers (or sides) measured from the other end are the same measurement.
+    let back = Measurement { to: Some(from), side: m.to_side, to_side: m.side, ..Default::default() };
+    let back = to.and_then(|t| doc.node(t)).is_some_and(|t| t.measurements.iter().any(|x| x.same_as(&back)));
+    if n.measurements.iter().any(|x| x.same_as(&m)) || back {
         return Err(bad(cmd, "that measurement is already there"));
     }
     if n.measurements.len() >= MAX_PER_LAYER {
         return Err(bad(cmd, format!("a layer starts at most {MAX_PER_LAYER} measurements")));
     }
-    let drawn = lines(doc, from, m);
+    let drawn = lines(doc, from, &m);
     let n = s.doc_mut()?.get_mut(from)?;
     n.measurements.push(m);
     Ok(json!({"from": from, "index": n.measurements.len() - 1, "lines": drawn}))
+}
+
+fn edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "devMode.editMeasurement";
+    let from = from_layer(cmd, s, p)?;
+    let index = req_index(cmd, p, "index")?;
+    let (offset, label) = (offset_param(cmd, p)?, label_param(cmd, p)?);
+    if offset.is_none() && label.is_none() {
+        return Err(bad(cmd, "pass `offset` and/or `label`"));
+    }
+    let n = s.doc_mut()?.get_mut(from)?;
+    let count = n.measurements.len();
+    let m = n.measurements.get_mut(index).ok_or_else(|| bad(cmd, format!("no measurement {index} (the layer starts {count})")))?;
+    if let Some(o) = offset {
+        m.offset = o;
+    }
+    if let Some(l) = label {
+        m.label = l;
+    }
+    let m = m.clone();
+    Ok(json!({"from": from, "index": index, "lines": lines(s.doc()?, from, &m)}))
 }
 
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
@@ -200,9 +346,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "devMode.addMeasurement",
             "Add measurement",
-            "{from? (default the first selected layer), to? (a layer on the same page), side? (top|right|bottom|left)}  keeps a measurement on the canvas: between `from` and `to`, across one side of `from`, or (neither) to the layer around it; Developer Mode draws it and it follows the layers → {from, index, lines}",
+            "{from? (default the first selected layer), to? (a layer on the same page), side? (top|right|bottom|left), toSide? (with `to` and `side`: the parallel side of `to`), offset? (page units its lines sit off the layers), label? (text instead of the distance)}  keeps a measurement on the canvas: between `from` and `to`, from a side of `from` to a side of `to`, across one side of `from`, or (none of them) to the layer around it; it follows the layers → {from, index, lines}",
             true,
             add
+        ),
+        spec!(
+            "devMode.editMeasurement",
+            "Edit measurement",
+            "{from? (default the first selected layer), index, offset? (page units its lines sit off the layers; 0: on them), label? (text instead of the distance; null or \"\": the distance again)}  → {from, index, lines}",
+            true,
+            edit
         ),
         spec!(
             "devMode.removeMeasurement",
@@ -214,7 +367,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "devMode.measurements",
             "List measurements",
-            "{page? (default the current page), id? (only those from or to this layer)}  → [{from, fromName, index, to?, toName?, side?, labels, lines: [{x0, y0, x1, y1, label, dashed}]}] (page space)",
+            "{page? (default the current page), id? (only those from or to this layer)}  → [{from, fromName, index, to?, toName?, side?, toSide?, offset?, label?, labels (as shown), lines: [{x0, y0, x1, y1, label, dashed}]}] (page space)",
             false,
             list
         ),

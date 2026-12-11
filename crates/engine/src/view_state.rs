@@ -33,6 +33,10 @@ pub struct ViewState {
     pub pixel_scale: u8,
     pub show_slices: bool,
     pub comments: bool,
+    /// Annotation callouts on the canvas (View ▸ Annotations).
+    pub annotations: bool,
+    /// Measurements kept on the canvas (View ▸ Measurements).
+    pub measurements: bool,
     /// Others' cursors in a live session (View ▸ Multiplayer cursors).
     pub multiplayer_cursors: bool,
     pub frame_outlines: bool,
@@ -72,6 +76,8 @@ impl Default for ViewState {
             pixel_scale: 1,
             show_slices: false,
             comments: true,
+            annotations: true,
+            measurements: true,
             multiplayer_cursors: true,
             frame_outlines: false,
             proof_srgb: false,

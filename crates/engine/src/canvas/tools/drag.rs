@@ -592,7 +592,7 @@ impl Session {
                 textedit::set_caret(self, idx, true)?;
                 Ok(())
             }
-            Gesture::Vector(_) | Gesture::ShapeBuild { .. } | Gesture::Origin => Ok(()),
+            Gesture::Vector(_) | Gesture::ShapeBuild { .. } | Gesture::Measure { .. } | Gesture::Origin => Ok(()),
             Gesture::CommentArea { start } => {
                 self.tool.overlay.comment_area = super::comment_area(ev, *start);
                 Ok(())

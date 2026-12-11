@@ -24,6 +24,7 @@ mod drag;
 mod draw;
 mod handles;
 mod keys;
+mod measure;
 mod pen;
 mod pointer;
 
@@ -60,6 +61,7 @@ pub enum ToolId {
     TextOnPath,
     Comment,
     Annotation,
+    Measure,
     Eyedropper,
     ShapeBuilder,
     // Board tools.
@@ -79,7 +81,7 @@ pub enum ToolId {
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 32] = [
+    pub const ALL: [ToolId; 33] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -98,6 +100,7 @@ impl ToolId {
         ToolId::TextOnPath,
         ToolId::Comment,
         ToolId::Annotation,
+        ToolId::Measure,
         ToolId::Eyedropper,
         ToolId::ShapeBuilder,
         ToolId::Sticky,
@@ -133,6 +136,7 @@ impl ToolId {
             ToolId::TextOnPath => "textOnPath",
             ToolId::Comment => "comment",
             ToolId::Annotation => "annotation",
+            ToolId::Measure => "measure",
             ToolId::Eyedropper => "eyedropper",
             ToolId::ShapeBuilder => "shapeBuilder",
             ToolId::Sticky => "sticky",
@@ -152,7 +156,7 @@ impl ToolId {
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
     /// The one list behind the engine's pointer routing and command allowlist and the toolbar.
     pub fn works_in_dev_mode(self) -> bool {
-        matches!(self, ToolId::Move | ToolId::Hand | ToolId::Comment | ToolId::Annotation)
+        matches!(self, ToolId::Move | ToolId::Hand | ToolId::Comment | ToolId::Annotation | ToolId::Measure)
     }
     pub fn from_id(s: &str) -> Option<ToolId> {
         ToolId::ALL.into_iter().find(|t| t.id().eq_ignore_ascii_case(s))
@@ -177,6 +181,7 @@ impl ToolId {
             ToolId::TextOnPath => "Text on a path",
             ToolId::Comment => "Comment",
             ToolId::Annotation => "Annotation",
+            ToolId::Measure => "Measurement",
             ToolId::Eyedropper => "Pick color",
             ToolId::ShapeBuilder => "Shape builder",
             ToolId::Sticky => "Sticky note",
@@ -576,6 +581,12 @@ pub(crate) enum Gesture {
     /// The Comment tool, pressed at `start`: a click starts a comment on that point, a drag one on
     /// the region it marks out.
     CommentArea {
+        start: Point,
+    },
+    /// The Measurement tool, pressed at `start` on side `side` of layer `from`.
+    Measure {
+        from: NodeId,
+        side: figcraft_doc::Side,
         start: Point,
     },
     /// The tape tool: laying a strip from `start` in document `doc` (its uid), shown as `preview`

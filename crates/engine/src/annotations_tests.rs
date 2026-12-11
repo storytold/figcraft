@@ -23,7 +23,7 @@ fn annotations_are_added_edited_and_removed_with_undo() {
     ex(&mut s, "select.set", json!({"ids": [r]}));
     assert_eq!(ex(&mut s, "annotation.add", json!({"properties": ["height"]}))["index"], 1);
     ex(&mut s, "annotation.edit", json!({"id": r, "index": 1, "label": "Tap target"}));
-    assert_eq!(node(&s, r).annotations[1], Annotation { label: "Tap target".into(), properties: vec!["height".into()], category: None });
+    assert_eq!(node(&s, r).annotations[1], Annotation { label: "Tap target".into(), properties: vec!["height".into()], ..Default::default() });
     ex(&mut s, "annotation.edit", json!({"id": r, "index": 1, "properties": []}));
     assert!(node(&s, r).annotations[1].properties.is_empty());
     // Each change is one undo step.
@@ -62,6 +62,36 @@ fn annotations_are_added_edited_and_removed_with_undo() {
         ex(&mut s, "annotation.add", json!({"id": r, "label": format!("n{k}")}));
     }
     assert!(s.execute("annotation.add", &json!({"id": r, "label": "one too many"})).is_err());
+}
+
+#[test]
+fn callouts_are_placed_saved_and_put_back() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    ex(&mut s, "annotation.add", json!({"id": r, "label": "Placed", "position": {"x": 40, "y": -30}}));
+    ex(&mut s, "annotation.add", json!({"id": r, "label": "Beside"}));
+    assert_eq!(node(&s, r).annotations[0].position, Some([40.0, -30.0]));
+    assert_eq!(node(&s, r).annotations[1].position, None, "placed beside the layer until dragged");
+    // Moved on its own (one undo step), listed, and saved with the file.
+    ex(&mut s, "annotation.edit", json!({"id": r, "index": 1, "position": [-200, 12.5]}));
+    let list = ex(&mut s, "annotation.list", json!({"id": r}))["annotations"].clone();
+    assert_eq!(list[1]["position"], json!({"x": -200.0, "y": 12.5}));
+    assert_eq!(list[1]["label"], "Beside", "the rest of it is kept");
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let (back, _) = figcraft_format::load_bytes(&bytes).unwrap();
+    assert_eq!(back.node(r).unwrap().annotations, node(&s, r).annotations);
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(node(&s, r).annotations[1].position, None);
+    // Put back beside its layer.
+    ex(&mut s, "annotation.edit", json!({"id": r, "index": 0, "position": null}));
+    assert!(node(&s, r).annotations.iter().all(|a| a.position.is_none()));
+    assert!(ex(&mut s, "annotation.list", json!({"id": r}))["annotations"][0].get("position").is_none());
+    // Refused: not a point, or out of reach; the document is unchanged.
+    let before = s.doc().unwrap().clone();
+    for p in [json!("here"), json!([1]), json!({"x": 1}), json!({"x": "a", "y": 2}), json!([1e9, 0])] {
+        assert!(s.execute("annotation.edit", &json!({"id": r, "index": 0, "position": p})).is_err(), "{p}");
+    }
+    assert_eq!(*s.doc().unwrap(), before);
 }
 
 #[test]
@@ -121,7 +151,7 @@ fn annotations_are_saved_and_old_files_open() {
     assert!(n.annotations.is_empty());
     // Unknown pinned ids from newer files are kept and skipped.
     let mut n2 = n.clone();
-    n2.annotations.push(Annotation { label: String::new(), properties: vec!["future".into(), "width".into()], category: None });
+    n2.annotations.push(Annotation { properties: vec!["future".into(), "width".into()], ..Default::default() });
     let a = n2.annotations[0].clone();
     let pinned = crate::annotations::pinned(&doc, r, &a);
     assert_eq!(pinned.len(), 1);

@@ -122,7 +122,7 @@ fn categories_are_saved_and_old_files_open() {
     let a: Annotation = serde_json::from_value(json!({"label": "Old"})).unwrap();
     assert_eq!(a.category, None);
     assert!(serde_json::to_value(&a).unwrap().get("category").is_none());
-    let stray = Annotation { label: "x".into(), properties: vec![], category: Some("gone".into()) };
+    let stray = Annotation { label: "x".into(), category: Some("gone".into()), ..Default::default() };
     assert!(crate::annotations::category_of(&back, &stray).is_none());
 }
 

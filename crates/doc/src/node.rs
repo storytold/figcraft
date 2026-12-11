@@ -255,7 +255,7 @@ impl DevStatus {
 
 /// A note for developers on a layer (a Dev Mode annotation): its text and the properties it pins,
 /// which Dev Mode shows with their current values.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Annotation {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
@@ -267,6 +267,10 @@ pub struct Annotation {
     /// doesn't define reads as uncategorised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// Where its callout was dragged to: its top-left corner from the top-right corner of the
+    /// layer's bounds, in page units, so it moves with the layer (`None`: placed beside the layer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f64; 2]>,
 }
 
 /// A main component (or component set) linked to the code component it is built as, in one
@@ -303,14 +307,35 @@ pub struct DevResource {
 }
 
 /// A measurement kept on the canvas for developers, stored on the layer it starts from: to another
-/// layer (`to`), or across one of the layer's own sides (`side`). Dev Mode draws it from the layers'
-/// current bounds, so it follows them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// layer (`to`), across one of the layer's own sides (`side`), or from one of its sides to a side
+/// of another layer (`side`, `to` and `to_side`). Dev Mode draws it from the layers' current bounds,
+/// so it follows them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Measurement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<crate::Side>,
+    /// The side of `to` an edge-to-edge measurement ends at (one parallel to `side`).
+    #[serde(default, rename = "toSide", skip_serializing_if = "Option::is_none")]
+    pub to_side: Option<crate::Side>,
+    /// How far its lines were dragged off the layers, across them (page units).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: f64,
+    /// Text shown instead of the measured distance (`None`: the distance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+impl Measurement {
+    /// Whether it measures the same thing as `other` (its offset and label aside).
+    pub fn same_as(&self, other: &Measurement) -> bool {
+        (self.to, self.side, self.to_side) == (other.to, other.side, other.to_side)
+    }
 }
 
 /// A kind of annotation (Development, Accessibility…): its stable id, name and the colour its

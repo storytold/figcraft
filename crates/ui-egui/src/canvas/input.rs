@@ -404,6 +404,10 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if !app.canvas.dragging && (resp.hovered() || app.ui.comments.dragging()) && crate::comments::input(app, &ctx, pos) {
         return false;
     }
+    // Annotation callouts and kept measurements: picked, dragged, relabelled, removed.
+    if !app.canvas.dragging && (resp.hovered() || crate::dev_mode::pressing(app)) && crate::dev_mode::input(app, &ctx, pos) {
+        return false;
+    }
     if !app.canvas.dragging && resp.hovered() && crate::guides::input(app, &ctx, pos) {
         return false;
     }

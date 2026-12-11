@@ -107,6 +107,8 @@ pub static MENU: &[MenuItem] = &[
     m!("View", "Rulers", "view.rulers"),
     m!("View", "Slices", "view.slices"),
     m!("View", "Comments", "view.comments"),
+    m!("View", "Annotations", "view.annotations"),
+    m!("View", "Measurements", "view.measurements"),
     m!("View", "Multiplayer cursors", "view.multiplayerCursors"),
     m!("View", SEP, ""),
     m!("View/Outlines", "Show outlines", "view.outlines"),
@@ -319,6 +321,7 @@ pub static MENU: &[MenuItem] = &[
     m!("Tools", "Document", "tool.document"),
     m!("Tools", "Comment", "tool.comment"),
     m!("Tools", "Annotation", "tool.annotation"),
+    m!("Tools", "Measurement", "tool.measure"),
     m!("Tools", "Shape builder", "tool.shapeBuilder"),
     m!("Tools", "Actions", "app.actions"),
 ];

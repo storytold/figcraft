@@ -563,6 +563,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if matches!(key, Key::Backspace | Key::Delete) && m.is_none() && crate::proto_panel::delete_selected_interaction(app, ctx) {
         return true;
     }
+    // A callout or measurement picked on the canvas: Delete removes it, not its layer.
+    if matches!(key, Key::Backspace | Key::Delete | Key::Escape) && m.is_none() && crate::dev_mode::key(app, key) {
+        return true;
+    }
     // Vector edit mode and the shape builder have their own keys (tools, nudging points, delete,
     // join, Enter to finish); the rest fall through.
     match app.session.tool_key(key.name(), m.shift, m.alt, m.command) {

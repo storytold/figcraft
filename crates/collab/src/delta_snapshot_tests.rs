@@ -459,7 +459,7 @@ fn a_mirror_of_a_mirror_decodes_within_the_budget_it_was_encoded_for() {
         8
     ];
     first.dev_resources = vec![DevResource::default(); 8];
-    first.measurements = vec![Measurement { to: None, side: None }; 8];
+    first.measurements = vec![Measurement::default(); 8];
     let first_id = first.id;
     let snap = first.clone();
     doc.insert(first, page, None).unwrap();

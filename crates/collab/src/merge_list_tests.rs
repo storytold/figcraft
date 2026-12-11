@@ -108,7 +108,7 @@ fn the_other_item_lists_merge_one_by_one_too() {
     let (mut base, _, _, r) = files();
     let export = |suffix: &str| figcraft_doc::ExportSetting { suffix: suffix.into(), ..Default::default() };
     let guide = |vertical: bool, offset: f64| figcraft_doc::Guide { vertical, offset };
-    let annot = |label: &str| figcraft_doc::Annotation { label: label.into(), properties: Vec::new(), category: None };
+    let annot = |label: &str| figcraft_doc::Annotation { label: label.into(), ..Default::default() };
     let grid = |size: f64| LayoutGrid { size, ..Default::default() };
     let res = |url: &str| figcraft_doc::DevResource { url: url.into(), name: String::new() };
     let n = base.get_mut(r).unwrap();

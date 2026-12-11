@@ -3,7 +3,7 @@
 //! bad input, synced, saved (old files without them still open) and allowed in Dev Mode.
 
 use figcraft_collab::{Change, Prop, Replica};
-use figcraft_doc::NodeId;
+use figcraft_doc::{NodeId, Side};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -77,6 +77,103 @@ fn measurements_are_placed_follow_their_layers_and_are_removed() {
     assert!(s.execute("devMode.removeMeasurement", &json!({"from": a})).is_err(), "nothing left");
     assert_eq!(labels(&mut s, None), [vec!["60"]]);
     let _ = f;
+}
+
+/// The labelled line of the first measurement listed for `id`, and how many dashed lines it has.
+fn first_line(s: &mut Session, id: NodeId) -> (Value, usize) {
+    let listed = ok(s, "devMode.measurements", json!({"id": id}));
+    let lines = listed[0]["lines"].as_array().unwrap().clone();
+    let dashed = lines.iter().filter(|l| l["dashed"] == true).count();
+    (lines.into_iter().find(|l| !l["label"].is_null()).unwrap(), dashed)
+}
+
+#[test]
+fn edge_to_edge_measurements_move_off_the_layers_and_take_labels() {
+    let (mut s, _, a, b) = setup();
+    // From a's right side to b's left side: the one gap between them; to b's far side, across b.
+    ok(&mut s, "devMode.addMeasurement", json!({"from": a, "side": "right", "to": b, "toSide": "left"}));
+    ok(&mut s, "devMode.addMeasurement", json!({"from": a, "side": "left", "to": b, "toSide": "right"}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["30"], vec!["140"]]);
+    let listed = ok(&mut s, "devMode.measurements", json!({"id": a}));
+    assert_eq!((&listed[0]["side"], &listed[0]["toSide"]), (&json!("right"), &json!("left")));
+    // The same sides from the other end are the same measurement; sides that cross are refused.
+    for p in [
+        json!({"from": b, "side": "left", "to": a, "toSide": "right"}),
+        json!({"from": a, "side": "right", "to": b, "toSide": "top"}),
+        json!({"from": a, "to": b, "toSide": "left"}),
+        json!({"from": a, "side": "right", "toSide": "left"}),
+    ] {
+        assert!(s.execute("devMode.addMeasurement", &p).is_err(), "{p}");
+    }
+    // Dragged off the layers: the line moves across itself, keeps its distance and dashed lines
+    // lead back to where it was measured.
+    let (on, dashed_on) = first_line(&mut s, a);
+    ok(&mut s, "devMode.editMeasurement", json!({"from": a, "index": 0, "offset": 25}));
+    let (off, dashed_off) = first_line(&mut s, a);
+    assert!(off["y0"].as_f64().unwrap() > on["y0"].as_f64().unwrap(), "a level line moves down");
+    assert_eq!((&off["x0"], &off["label"]), (&on["x0"], &json!("30")));
+    assert!(dashed_off > dashed_on);
+    // A label of its own, then the measured distance again.
+    ok(&mut s, "devMode.editMeasurement", json!({"from": a, "index": 0, "label": "  Gutter "}));
+    assert_eq!(labels(&mut s, Some(a))[0], ["Gutter"]);
+    assert_eq!(ok(&mut s, "devMode.measurements", json!({"id": a}))[0]["label"], "Gutter");
+    // It still follows the layers: the label stays, the line goes where the layers are.
+    ok(&mut s, "node.set", json!({"id": b, "props": {"x": 110}}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["Gutter"], vec!["150"]]);
+    ok(&mut s, "devMode.editMeasurement", json!({"from": a, "index": 0, "label": null}));
+    assert_eq!(labels(&mut s, Some(a))[0], ["40"]);
+    // Each edit is one undo step; offset 0 puts the line back on the layers.
+    ok(&mut s, "edit.undo", json!({}));
+    assert_eq!(labels(&mut s, Some(a))[0], ["Gutter"]);
+    ok(&mut s, "devMode.editMeasurement", json!({"from": a, "index": 0, "offset": 0, "label": ""}));
+    assert_eq!(first_line(&mut s, a).1, dashed_on);
+    // Refused edits leave it as it was.
+    let before = s.doc().unwrap().clone();
+    for p in [
+        json!({"from": a, "index": 0}),
+        json!({"from": a, "index": 9, "offset": 1}),
+        json!({"from": a, "index": 0, "offset": "far"}),
+        json!({"from": a, "index": 0, "offset": 1e9}),
+        json!({"from": a, "index": 0, "label": 3}),
+    ] {
+        assert!(s.execute("devMode.editMeasurement", &p).is_err(), "{p}");
+    }
+    assert_eq!(*s.doc().unwrap(), before);
+}
+
+#[test]
+fn the_measurement_tool_measures_what_it_is_dragged_across() {
+    use crate::tools::{PointerEvent, PointerKind};
+    let (mut s, f, a, b) = setup();
+    let ev = |kind, x, y| PointerEvent::at(kind, x, y, 1.0);
+    let drag = |s: &mut Session, from: (f64, f64), to: (f64, f64)| {
+        s.pointer(&ev(PointerKind::Down, from.0, from.1)).unwrap();
+        s.pointer(&ev(PointerKind::Move, to.0, to.1)).unwrap();
+        s.pointer(&ev(PointerKind::Up, to.0, to.1)).unwrap();
+    };
+    ok(&mut s, "tool.measure", json!({}));
+    // Hovering a layer shows the side a press would start at.
+    s.pointer(&ev(PointerKind::Hover, 68.0, 40.0)).unwrap();
+    assert_eq!(s.tool.overlay.guides.len(), 1);
+    // From a's right side to b's left side.
+    drag(&mut s, (68.0, 40.0), (103.0, 40.0));
+    let m = &s.doc().unwrap().node(a).unwrap().measurements;
+    assert_eq!((m.len(), m[0].to, m[0].side, m[0].to_side), (1, Some(b), Some(Side::Right), Some(Side::Left)));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["30"]]);
+    assert!(s.ui_requests.iter().any(|r| r.kind == "measurement.select"), "the UI picks the new one");
+    assert!(s.tool.overlay.guides.is_empty(), "the preview goes with the release");
+    // A click measures the side itself; a drag off to empty canvas, to the layer around it.
+    drag(&mut s, (130.0, 21.0), (130.0, 21.0));
+    drag(&mut s, (45.0, 59.0), (45.0, 400.0));
+    let m = s.doc().unwrap().node(a).unwrap().measurements.clone();
+    assert_eq!((m[1].to, m[1].side, m[1].to_side), (Some(f), Some(Side::Bottom), Some(Side::Bottom)));
+    assert_eq!(labels(&mut s, None), [vec!["30"], vec!["40"], vec!["60"]]);
+    // One undo step each; the tool stays until another is chosen.
+    ok(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().node(a).unwrap().measurements.len(), 1);
+    assert_eq!(s.tool.tool, crate::tools::ToolId::Measure);
+    // Developer Mode keeps the tool.
+    assert!(crate::devinspect::dev_mode_allows("tool.measure"));
 }
 
 #[test]

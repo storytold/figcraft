@@ -3005,35 +3005,56 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   opened by the engine (the app opens one when it is clicked). `get_node` and `inspect_document`
   list them as `devResources`; the Inspect tab lists, adds, edits and removes them.
 - **Measurements kept on the canvas:** distances a developer leaves on the canvas for everyone.
-  `devMode.addMeasurement {from? (default the first selected layer), to?, side?}` → `{from, index,
-  lines}` places one between `from` and `to` (a layer on the same page), along one side of `from`
-  (`side`: `top`, `right`, `bottom` or `left`: that side's length) or, with neither, to the layer
-  around `from`; `devMode.removeMeasurement {from?, index?}` → `{removed}` (no index: every one
-  starting from the layer); both undoable. `devMode.measurements {page?, id?}` → `[{from, fromName,
-  index, to?, toName?, side?, labels, lines: [{x0, y0, x1, y1, label, dashed}]}]` lists those on a
-  page (default the current one; `id`: only those from or to that layer), with their lines in page
-  space measured from the layers' current bounds, so they follow the layers. A measurement is
-  stored on the layer it starts from (`get_node` lists them as `measurements: [{to} | {side}]`),
-  saved with the file and synced; the same two layers are measured once (either way round), a
-  layer starts at most 64. One whose other layer was deleted or moved to another page isn't listed
-  or drawn (an undo brings it back); a copy keeps the side measurements and those to layers copied
-  with it. In the app, Developer Mode draws them with the hover redlines, and the Inspect tab lists them
-  (with nothing selected, every one on the page), selects a measurement's layer on a click, removes
-  one with −, and places new ones from its Add measurement menu.
+  `devMode.addMeasurement {from? (default the first selected layer), to?, side?, toSide?, offset?,
+  label?}` → `{from, index, lines}` places one between `from` and `to` (a layer on the same page),
+  from side `side` of `from` to the parallel side `toSide` of `to` (one line: both `left`/`right`, or
+  both `top`/`bottom`), along one side of `from` (`side` alone: that side's length) or, with none of
+  them, to the layer around `from`; `devMode.editMeasurement {from?, index, offset?, label?}` →
+  `{from, index, lines}` moves its distance lines `offset` page units across themselves (down for a
+  level line, right for an upright one; dashed lines lead back to what is measured; `0` puts them
+  back) and shows `label` instead of the distance (`null` or `""`: the measured distance again; up
+  to 200 characters); `devMode.removeMeasurement {from?, index?}` → `{removed}` (no index: every
+  one starting from the layer); all undoable. `devMode.measurements {page?, id?}` → `[{from,
+  fromName, index, to?, toName?, side?, toSide?, offset?, label?, labels, lines: [{x0, y0, x1, y1,
+  label, dashed}]}]` lists those on a page (default the current one; `id`: only those from or to
+  that layer), with their lines in page space measured from the layers' current bounds, so they
+  follow the layers (`labels` is what the canvas shows: the distances, or the custom label). A
+  measurement is stored on the layer it starts from (`get_node` lists them as `measurements: [{to,
+  side?, toSide?, offset?, label?} | {side, offset?, label?}]`), saved with the file and synced; the
+  same two layers (or sides) are measured once (either way round), a layer starts at most 64. One
+  whose other layer was deleted or moved to another page isn't listed or drawn (an undo brings it
+  back); a copy keeps the side measurements and those to layers copied with it. The Measurement
+  tool (`tool.measure`, Shift+M) places them on the canvas: a press on a layer starts at its nearest
+  side, releasing over another layer measures to that layer's nearest parallel side, over empty
+  canvas to the layer around it, and a click measures the side's own length; the app then picks the
+  new one. In the app they show in the design and in Developer Mode while View ▸ Measurements
+  (`view.measurements {on?}`) is on: a click picks one (Delete or Backspace removes it, Escape lets
+  it go), a drag moves its lines off the layers, a double-click edits its label on the canvas and a
+  right-click offers Edit label, Reset label, Reset position and Remove. The Inspect tab lists them
+  (with nothing selected, every one on the page), selects a measurement's layer on a click, edits a
+  label, resets label and position, removes one with −, and places new ones from its Add
+  measurement menu.
 - **Annotations:** notes for developers on any layer, each with optional pinned properties that
   Developer Mode shows with their current values (and the style or variable behind them).
-  `annotation.add {id?, label?, properties?}` (a note, pinned properties or both; returns `{id,
-  index}`), `annotation.edit {id?, index, label?, properties?}` (`properties` replaces the list),
-  `annotation.remove {id?, index?}` (no index: all of the layer's), all undoable, and
-  `annotation.list {ids? | id? | page? ("all")}` → `{annotations: [{id, name, index, label,
-  properties: [{property, label, value, token?, color?}]}]}` (`value` is null when the layer doesn't
-  have that property). Pinnable ids: `width`, `height`, `top`, `left`, `rotation`, `opacity`,
+  `annotation.add {id?, label?, properties?, position?}` (a note, pinned properties or both;
+  returns `{id, index}`), `annotation.edit {id?, index, label?, properties?, position?}`
+  (`properties` replaces the list), `annotation.remove {id?, index?}` (no index: all of the
+  layer's), all undoable, and `annotation.list {ids? | id? | page? ("all")}` → `{annotations: [{id,
+  name, index, label, position?, properties: [{property, label, value, token?, color?}]}]}` (`value`
+  is null when the layer doesn't have that property). `position` (`{x, y}` or `[x, y]`, within
+  100,000 of the layer) is where the callout was dragged: its top-left corner from the top-right
+  corner of the layer's bounds, in page units, so it moves with the layer; `null` puts it back
+  beside the layer, where callouts without one stack without overlapping. Pinnable ids: `width`, `height`, `top`, `left`, `rotation`, `opacity`,
   `cornerRadius`, `direction`, `gap`, `padding`, `alignment`, `fontFamily`, `fontStyle`,
   `fontSize`, `lineHeight`, `letterSpacing`, `textAlign`, `fill`, `stroke`, `strokeWeight`,
   `effects`. A layer holds at most 64 annotations; notes are capped at 5,000 characters. They are
   saved with the file (`get_node` lists them as `annotations`); instances don't inherit their
-  main's annotations and keep their own across main edits. In the app the Inspect tab draws them
-  as callouts beside their layers and edits them in its Annotations section.
+  main's annotations and keep their own across main edits. In the app they show as callouts, in
+  the design and in Developer Mode, while View ▸ Annotations (`view.annotations {on?}`) is on: a
+  callout dragged away from its layer keeps a line back to it, a click picks one and selects its
+  layer (Delete or Backspace removes the note, Escape lets it go), and a right-click offers Reset
+  position and Remove; the Inspect tab edits them in its Annotations section, where a moved one
+  has a Reset position button. The Annotation tool is `tool.annotation` (Shift+T).
 - **Annotation categories:** every annotation can have a category, drawn as the colour of its
   callout: the defaults are Development, Interaction, Accessibility and Content, and a file can add
   its own. `annotation.add` / `annotation.edit` take `category` (an id or name; `null` clears it)

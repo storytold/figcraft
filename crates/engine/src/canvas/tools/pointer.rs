@@ -214,6 +214,9 @@ impl Session {
         if tool == ToolId::ShapeBuilder {
             return self.shape_builder_pointer(ev);
         }
+        if tool == ToolId::Measure {
+            return self.measure_pointer(ev);
+        }
         match ev.kind {
             PointerKind::Hover => self.hover(ev),
             PointerKind::Down => match tool {

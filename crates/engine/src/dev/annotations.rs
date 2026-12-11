@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
 use crate::devinspect::{Prop, Section, properties};
-use crate::params::{color_of, get, id, req_index, req_string, string, targets};
+use crate::params::{color_of, f64_of, get, id, req_index, req_string, string, targets};
 use crate::{bad, spec};
 
 /// Most annotations on one layer.
@@ -178,6 +178,9 @@ pub fn annotation_json(doc: &Document, id: NodeId, index: usize, a: &Annotation)
     if let Some(c) = category_of(doc, a) {
         o["category"] = category_json(c);
     }
+    if let Some([x, y]) = a.position {
+        o["position"] = json!({"x": x, "y": y});
+    }
     o
 }
 
@@ -227,6 +230,26 @@ fn parse_category(cmd: &str, doc: &Document, p: &Value) -> crate::Result<Option<
     }
 }
 
+/// Farthest a callout is placed from its layer (page units, each axis).
+pub const MAX_POSITION: f64 = 100_000.0;
+
+/// `position` from params (`{x, y}` or `[x, y]`): `Some(None)` puts the callout back beside its
+/// layer (null), `Some(Some)` places it, `None` leaves it.
+fn parse_position(cmd: &str, p: &Value) -> crate::Result<Option<Option<[f64; 2]>>> {
+    let wrong = || bad(cmd, format!("`position` must be {{x, y}} within {MAX_POSITION} of the layer (null: beside it)"));
+    let (x, y) = match p.get("position") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(Value::Array(v)) if v.len() == 2 => (&v[0], &v[1]),
+        Some(v @ Value::Object(_)) => (v.get("x").unwrap_or(&Value::Null), v.get("y").unwrap_or(&Value::Null)),
+        Some(_) => return Err(wrong()),
+    };
+    match (f64_of(x), f64_of(y)) {
+        (Some(x), Some(y)) if x.abs() <= MAX_POSITION && y.abs() <= MAX_POSITION => Ok(Some(Some([x, y]))),
+        _ => Err(wrong()),
+    }
+}
+
 fn check(cmd: &str, a: &Annotation) -> crate::Result<()> {
     if a.label.trim().is_empty() && a.properties.is_empty() {
         return Err(bad(cmd, "an annotation needs a note or a pinned property"));
@@ -259,7 +282,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "annotation.add",
             "Add annotation",
-            "{id? (default the first selected layer), label? | text? (the note), properties?: [width|height|top|left|rotation|opacity|cornerRadius|direction|gap|padding|alignment|fontFamily|fontStyle|fontSize|lineHeight|letterSpacing|textAlign|fill|stroke|strokeWeight|effects], category? (id or name)} → {id, index}  (a note, pinned properties or both)",
+            "{id? (default the first selected layer), label? | text? (the note), properties?: [width|height|top|left|rotation|opacity|cornerRadius|direction|gap|padding|alignment|fontFamily|fontStyle|fontSize|lineHeight|letterSpacing|textAlign|fill|stroke|strokeWeight|effects], category? (id or name), position? ({x, y}: its callout's top-left from the layer's top-right corner, page units)} → {id, index}  (a note, pinned properties or both)",
             true,
             |s, p| {
                 let cmd = "annotation.add";
@@ -269,6 +292,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     label: parse_label(cmd, p)?.unwrap_or_default(),
                     properties: parse_properties(cmd, p)?.unwrap_or_default(),
                     category,
+                    position: parse_position(cmd, p)?.flatten(),
                 };
                 check(cmd, &a)?;
                 let n = s.doc_mut()?.get_mut(id)?;
@@ -282,15 +306,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "annotation.edit",
             "Edit annotation",
-            "{id?, index, label? | text?, properties?: [..] (replaces the pinned properties), category? (id or name; null: none)}",
+            "{id?, index, label? | text?, properties?: [..] (replaces the pinned properties), category? (id or name; null: none), position? ({x, y}: where its callout sits, from the layer's top-right corner in page units, so it moves with the layer; null: back beside the layer)}",
             true,
             |s, p| {
                 let cmd = "annotation.edit";
                 let id = layer(cmd, s, p)?;
                 let index = existing(cmd, s, id, p)?;
                 let (label, props, category) = (parse_label(cmd, p)?, parse_properties(cmd, p)?, parse_category(cmd, s.doc()?, p)?);
-                if label.is_none() && props.is_none() && category.is_none() {
-                    return Err(bad(cmd, "pass `label`, `properties` and/or `category`"));
+                let position = parse_position(cmd, p)?;
+                if label.is_none() && props.is_none() && category.is_none() && position.is_none() {
+                    return Err(bad(cmd, "pass `label`, `properties`, `category` and/or `position`"));
                 }
                 let n = s.doc_mut()?.get_mut(id)?;
                 let a = n.annotations.get_mut(index).ok_or_else(|| bad(cmd, "no such annotation"))?;
@@ -302,6 +327,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 if let Some(c) = category {
                     a.category = c;
+                }
+                if let Some(at) = position {
+                    a.position = at;
                 }
                 check(cmd, a)?;
                 Ok(json!({"id": id, "index": index}))
@@ -330,7 +358,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "annotation.list",
             "List annotations",
-            "{ids? | id? (those layers), page? (page id, or \"all\"; default the current page), category? (id or name, or \"none\": only those)} → {annotations: [{id, name, index, label, category?: {id, name, color}, properties: [{property, label, value (null when the layer has none), token?, color?}]}]}",
+            "{ids? | id? (those layers), page? (page id, or \"all\"; default the current page), category? (id or name, or \"none\": only those)} → {annotations: [{id, name, index, label, category?: {id, name, color}, position?: {x, y}, properties: [{property, label, value (null when the layer has none), token?, color?}]}]}",
             false,
             |s, p| {
                 let doc = s.doc()?;

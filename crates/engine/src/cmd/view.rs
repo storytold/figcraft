@@ -33,6 +33,8 @@ const TOGGLES: &[(&str, Slot, bool)] = &[
     ("view.rulers", |v| &mut v.rulers, true),
     ("view.slices", |v| &mut v.show_slices, true),
     ("view.comments", |v| &mut v.comments, true),
+    ("view.annotations", |v| &mut v.annotations, true),
+    ("view.measurements", |v| &mut v.measurements, true),
     ("view.multiplayerCursors", |v| &mut v.multiplayer_cursors, true),
     ("view.outlines", |v| &mut v.outlines, false),
     ("view.outlinesSelection", |v| &mut v.outlines_selection, false),
@@ -448,6 +450,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("view.rulers", "Rulers", "{on?}", false, |s, p| toggle(s, p, "view.rulers")),
         spec!("view.slices", "Slices", "{on?}", false, |s, p| toggle(s, p, "view.slices")),
         spec!("view.comments", "Comments", "{on?}", false, |s, p| toggle(s, p, "view.comments")),
+        spec!("view.annotations", "Annotations", "{on?}  annotation callouts on the canvas (the annotations stay in the file)", false, |s, p| {
+            toggle(s, p, "view.annotations")
+        }),
+        spec!("view.measurements", "Measurements", "{on?}  measurements kept on the canvas (they stay in the file)", false, |s, p| {
+            toggle(s, p, "view.measurements")
+        }),
         spec!("view.multiplayerCursors", "Multiplayer cursors", "{on?}  others' cursors in a live session", false, |s, p| {
             toggle(s, p, "view.multiplayerCursors")
         }),
@@ -733,7 +741,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "tool.set",
             "Choose tool",
-            "{tool: move|scale|hand|frame|section|slice|rectangle|line|arrow|ellipse|polygon|star|pen|pencil|text|document|comment|annotation|shapeBuilder | on boards: sticky|shape|connector|marker|highlighter|eraser|stamp|mindMap|codeBlock}",
+            "{tool: move|scale|hand|frame|section|slice|rectangle|line|arrow|ellipse|polygon|star|pen|pencil|text|document|comment|annotation|measure|shapeBuilder | on boards: sticky|shape|connector|marker|highlighter|eraser|stamp|mindMap|codeBlock}",
             false,
             |s, p| {
                 let t = req_string("tool.set", p, "tool")?;
@@ -852,6 +860,14 @@ pub fn specs() -> Vec<CommandSpec> {
         // Shift+T: with a layer selected (or an `id`) the UI is asked for its note at once; in the
         // tool, a press on a layer selects it and asks (the engine never writes the note).
         spec!("tool.annotation", "Annotation", "{id?|ids?}", false, annotation),
+        // Shift+M: a press on a layer starts at its nearest side, the release keeps the measurement.
+        spec!(
+            "tool.measure",
+            "Measurement",
+            "{}  a press on a layer starts at its nearest side; releasing over another layer measures to its nearest parallel side, over empty canvas to the layer around it, and a click measures the side itself (`devMode.addMeasurement`)",
+            false,
+            |s, _| tool(s, ToolId::Measure)
+        ),
         spec!("tool.shapeBuilder", "Shape builder", "{}", false, |s, _| tool(s, ToolId::ShapeBuilder)),
         // `apply: false` is for the UI colour picker: the eyedropper only samples (into
         // `ToolState::picked`) and the picker writes the colour to the paint it edits.

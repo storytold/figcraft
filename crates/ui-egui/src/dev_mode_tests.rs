@@ -379,15 +379,15 @@ fn a_rule_added_while_its_field_keeps_focus_is_added_once() {
     assert_eq!(u.app.session.doc().unwrap().node(f).unwrap().annotations.len(), 1, "a second activation adds nothing");
 }
 
-/// Developer Mode's toolbar has an Annotation button: named with its key, pressed while the tool
-/// is chosen, chosen by a click as by Shift+T, left with V or Escape; the design toolbar has none.
+/// The toolbar has an Annotation button in Developer Mode and in the design alike: named with its
+/// key, pressed while the tool is chosen, chosen by a click as by Shift+T, left with V or Escape.
 #[test]
 fn the_annotation_button_shows_in_developer_mode_and_chooses_the_tool() {
     // Nothing selected: with a layer selected the tool would hand the keyboard to its note field.
     let mut u = crate::layers_drag_tests::Ui::new(Session::new());
     u.ctx.enable_accesskit();
     let button = |u: &mut crate::layers_drag_tests::Ui| tree(u).into_iter().find(|n| n.role() == Role::Button && n.label() == Some("Annotation"));
-    assert!(button(&mut u).is_none(), "not on the design toolbar");
+    assert!(button(&mut u).is_some(), "on the design toolbar too");
     u.app.ui.right_tab = crate::RightTab::Inspect;
     let b = button(&mut u).expect("the Annotation button in Developer Mode");
     assert_eq!(b.keyboard_shortcut(), Some(crate::toolbar::pretty_shortcut("Shift+T").as_str()));

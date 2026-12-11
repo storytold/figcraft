@@ -269,7 +269,7 @@ fn dev_mode_pages_list_opens_pages_but_edits_none() {
 }
 
 #[test]
-fn measurements_kept_on_the_canvas_draw_in_dev_mode_and_follow_their_layers() {
+fn measurements_kept_on_the_canvas_show_until_hidden_and_follow_their_layers() {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
     let a = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 120, "height": 40, "parent": f})).unwrap());
@@ -278,7 +278,12 @@ fn measurements_kept_on_the_canvas_draw_in_dev_mode_and_follow_their_layers() {
     u.run("devMode.addMeasurement", json!({"from": a, "to": b}));
     let labels = |u: &Ui| crate::dev_mode::saved_lines(&u.app).filter_map(|g| g.label.clone()).collect::<Vec<_>>();
     u.frame(vec![]);
-    assert!(labels(&u).is_empty(), "the design doesn't show them");
+    assert_eq!(labels(&u), ["20"], "the design shows them too");
+    // View ▸ Measurements hides them; the file keeps them.
+    u.run("view.measurements", json!({"on": false}));
+    assert!(labels(&u).is_empty());
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().measurements.len(), 1);
+    u.run("view.measurements", json!({}));
     u.app.ui.right_tab = crate::RightTab::Inspect;
     u.frame(vec![]);
     assert_eq!(labels(&u), ["20"]);
@@ -289,6 +294,82 @@ fn measurements_kept_on_the_canvas_draw_in_dev_mode_and_follow_their_layers() {
     u.run("node.set", json!({"id": b, "props": {"visible": false}}));
     u.frame(vec![]);
     assert!(labels(&u).is_empty());
+}
+
+/// Press at `from`, move to `to` in steps and let go there.
+fn drag(u: &mut Ui, from: egui::Pos2, to: egui::Pos2) {
+    u.button(from, true);
+    for t in [0.25, 0.5, 1.0] {
+        u.frame(vec![egui::Event::PointerMoved(from + (to - from) * t)]);
+    }
+    u.button(to, false);
+}
+
+#[test]
+fn callouts_and_measurements_are_dragged_relabelled_and_removed_on_the_canvas() {
+    use crate::dev_mode::Picked;
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 120, "height": 40, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    // From a's bottom to b's top: one upright line, 20 long; and a note on b.
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "bottom", "to": b, "toSide": "top"}));
+    u.run("annotation.add", json!({"id": b, "label": "Primary"}));
+    u.frames(2, Vec::new);
+    let zoom = u.app.session.ds().unwrap().view.zoom;
+    let line_mid = |u: &Ui| {
+        let g = crate::dev_mode::saved_lines(&u.app).find(|g| g.label.is_some()).cloned().unwrap();
+        u.app.to_screen((g.x0 + g.x1) / 2.0, (g.y0 + g.y1) / 2.0)
+    };
+    let measurement = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().measurements.first().cloned();
+    // Dragged sideways: its line moves across itself, as far as the pointer went.
+    let mid = line_mid(&u);
+    drag(&mut u, mid, mid + egui::vec2(40.0, 0.0));
+    let off = measurement(&u).unwrap().offset;
+    assert!(off > 0.0 && (off - 40.0 / zoom).abs() <= 1.0, "{off} after 40 px at zoom {zoom}");
+    assert!((line_mid(&u).x - (mid.x + 40.0)).abs() <= zoom as f32 + 0.5, "drawn where it was let go");
+    assert_eq!(u.app.ui.dev.picked.as_ref().map(|p| p.0), Some(Picked::Measurement(a, 0)));
+    // A double-click edits its label over it.
+    let mid = line_mid(&u);
+    for pressed in [true, false, true, false] {
+        u.button(mid, pressed);
+    }
+    u.frames(2, Vec::new);
+    u.frame(vec![egui::Event::Text("Gutter".into())]);
+    u.key(mid, egui::Key::Enter);
+    assert_eq!(measurement(&u).unwrap().label.as_deref(), Some("Gutter"));
+    // Delete removes the picked measurement, not a layer.
+    u.button(mid, true);
+    u.button(mid, false);
+    u.key(mid, egui::Key::Delete);
+    assert!(measurement(&u).is_none());
+    assert!(u.app.session.doc().unwrap().contains(a) && u.app.session.doc().unwrap().contains(b));
+    // The callout beside b is dragged away: kept from b's top-right corner, and b is selected.
+    let doc_b = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let corner = u.app.to_screen(doc_b.x1, doc_b.y0);
+    let grab = corner + egui::vec2(24.0 + 40.0, 10.0);
+    drag(&mut u, grab, grab + egui::vec2(60.0, 120.0));
+    let at = u.app.session.doc().unwrap().node(b).unwrap().annotations[0].position.unwrap();
+    assert!((at[0] - 84.0 / zoom).abs() <= 0.2 && (at[1] - 120.0 / zoom).abs() <= 0.2, "{at:?} at zoom {zoom}");
+    assert_eq!(u.app.session.selection(), [b]);
+    // Escape lets it go (b stays selected); picked again, Delete removes the note, not b.
+    let callout = grab + egui::vec2(60.0, 120.0);
+    u.key(callout, egui::Key::Escape);
+    assert!(u.app.ui.dev.picked.is_none());
+    assert_eq!(u.app.session.selection(), [b]);
+    u.button(callout, true);
+    u.button(callout, false);
+    u.key(callout, egui::Key::Delete);
+    assert!(u.app.session.doc().unwrap().node(b).unwrap().annotations.is_empty());
+    assert!(u.app.session.doc().unwrap().contains(b));
+    // Hidden with View ▸ Annotations, a callout takes no press.
+    u.run("annotation.add", json!({"id": b, "label": "Hidden", "position": {"x": 84.0 / zoom, "y": 120.0 / zoom}}));
+    u.run("view.annotations", json!({"on": false}));
+    u.frames(2, Vec::new);
+    u.button(callout, true);
+    u.button(callout, false);
+    assert!(u.app.ui.dev.picked.is_none());
 }
 
 /// A file dropped with its contents and no file on disk.
