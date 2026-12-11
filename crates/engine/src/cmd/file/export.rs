@@ -397,10 +397,6 @@ fn deliver<'a>(dir: Option<&str>, zip: bool, members: &mut Vec<(&'a str, Vec<u8>
     match dir {
         Some(d) => {
             let path = std::path::Path::new(d).join(name);
-            // A layer name with slashes (or a layout) exports into folders.
-            if let Some(parent) = path.parent() {
-                crate::file_access::create_dir_all(parent)?;
-            }
             let path = path.to_string_lossy().to_string();
             write(&path, &bytes)?;
             f["path"] = json!(path);
