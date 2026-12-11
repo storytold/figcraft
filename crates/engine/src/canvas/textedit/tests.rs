@@ -669,3 +669,93 @@ fn typing_into_several_text_layers_edits_each_from_its_own_caret_in_one_undo_ste
         assert_eq!(data(&s, id).characters, was);
     }
 }
+
+fn texts(s: &mut Session, words: &[&str]) -> Vec<NodeId> {
+    words
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let r = s.execute("text.create", &json!({"text": t, "x": 0, "y": 100 * i, "props": {"fontSize": 24}})).unwrap();
+            crate::params::id_of(&r["id"]).unwrap()
+        })
+        .collect()
+}
+
+/// A main component's text and its instance's, edited together, each take the word once: the
+/// main component's edit doesn't reach the instance before the instance types it too.
+#[test]
+fn a_main_component_and_its_instance_edited_together_each_type_once() {
+    let mut s = Session::new();
+    let frame = crate::params::id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap()["id"]).unwrap();
+    let text = crate::params::id_of(&s.execute("text.create", &json!({"text": "Card", "parent": frame, "x": 0, "y": 0})).unwrap()["id"]).unwrap();
+    let comp = crate::params::id_of(&s.execute("component.create", &json!({"ids": [frame]})).unwrap()["id"]).unwrap();
+    let inst = crate::params::id_of(&s.execute("instance.create", &json!({"component": comp, "x": 300, "y": 0})).unwrap()["id"]).unwrap();
+    let doc = s.doc().unwrap();
+    let copy = doc.subtree(inst).into_iter().find(|d| doc.node(*d).is_some_and(|n| n.kind.text().is_some())).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": [text, copy]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    assert_eq!(data(&s, text).characters, "Card!");
+    assert_eq!(data(&s, copy).characters, "Card!");
+}
+
+/// Emptying every layer and ending with Escape through the commands is one step: undo brings back
+/// the text, not empty layers. Undo while editing ends the session and takes it back alone.
+#[test]
+fn undo_after_or_during_several_layers_edit_takes_back_the_session_alone() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    let depth = s.ds().unwrap().history.undo.len();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Delete"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    assert!(ids.iter().all(|id| s.doc().unwrap().node(*id).is_none()), "emptied layers go");
+    assert_eq!(s.ds().unwrap().history.undo.len(), depth + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "X"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.ds().unwrap().text_edit.is_none());
+    assert_eq!(data(&s, ids[0]).characters, "One", "the session alone was taken back");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+    assert_eq!(s.ds().unwrap().history.undo.len(), depth, "the earlier steps stay");
+}
+
+/// Cut copies every layer's selection, one per line, and deletes only selected characters: a
+/// layer with just a caret keeps its text.
+#[test]
+fn cut_in_several_layers_copies_each_selection_and_keeps_caret_only_layers() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["Alpha", "Beta", "Gamma"]);
+    begin_many(&mut s, &ids).unwrap();
+    if let Some(te) = s.ds_mut().unwrap().text_edit.as_mut() {
+        te.others[1].anchor = te.others[1].caret;
+    }
+    assert_eq!(selected_text(&s).as_deref(), Some("Alpha\nBeta"));
+    assert!(delete_selection(&mut s).unwrap());
+    assert_eq!(data(&s, ids[0]).characters, "");
+    assert_eq!(data(&s, ids[1]).characters, "");
+    assert_eq!(data(&s, ids[2]).characters, "Gamma");
+}
+
+/// A click in another of the layers being edited goes on editing that one alone, in the same
+/// session.
+#[test]
+fn a_click_in_another_edited_layer_edits_that_one_alone() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["Alpha", "Beta"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    let Some(b) = s.doc().unwrap().world_bounds(ids[1]) else { return };
+    let (x, y) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+    s.pointer(&ev(PointerKind::Down, x, y, false)).unwrap();
+    s.pointer(&ev(PointerKind::Up, x, y, false)).unwrap();
+    let te = s.ds().unwrap().text_edit.clone().expect("still editing");
+    assert_eq!(te.id, ids[1]);
+    assert!(te.others.is_empty());
+    insert(&mut s, "!").unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "Alpha");
+    assert!(data(&s, ids[1]).characters.contains('!'));
+}

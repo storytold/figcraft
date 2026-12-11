@@ -312,10 +312,7 @@ impl Session {
         let mut cursor = tool.cursor();
         // The text being edited, and with the Text tool any text, takes the I-beam: a click there
         // puts the caret.
-        let on_edited = ds
-            .text_edit
-            .as_ref()
-            .is_some_and(|te| doc.world_bounds(te.id).is_some_and(|b| b.inflate(ev.tol() * 4.0, ev.tol() * 4.0).contains(ev.p())));
+        let on_edited = crate::textedit::edited_at(self, ev.p(), ev.tol() * 4.0).is_some();
         let on_text =
             |s: &Self| s.hit(&doc, page, ev.p(), ev.tol() * 2.0).and_then(|l| doc.node(l)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
         if tool == ToolId::Text && (on_edited || on_text(self)) {

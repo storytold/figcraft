@@ -131,6 +131,8 @@ impl Session {
             ds.end_preview();
         }
         let before = self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid));
+        // The undo depth while a gesture was open: a command that finishes it records it as a step.
+        let gesture_depth = self.ds().ok().filter(|d| d.interaction.is_some()).map(|d| d.history.undo.len());
         // Cut and copy write the clipboard before a later check can refuse the command.
         let clipboard_before = self.clipboard.clone();
         // A failed command must not count a document selection made by a nested batch.
@@ -154,7 +156,7 @@ impl Session {
         match &result {
             Ok(_) => {
                 let tab_before = before.as_ref().map(|b| b.3);
-                self.after_command(spec, before);
+                self.after_command(spec, before, gesture_depth);
                 self.apply_view_prefs();
                 // A deleted widget or a closed file takes its timers with it.
                 crate::widgets::prune_timers(self);
@@ -290,7 +292,8 @@ impl Session {
     }
 
     /// Bookkeeping after a successful command (normalised already): push undo, bump revision.
-    fn after_command(&mut self, spec: &CommandSpec, before: Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
+    /// `gesture_depth`: the undo depth when the command started inside a gesture.
+    fn after_command(&mut self, spec: &CommandSpec, before: Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>, gesture_depth: Option<usize>) {
         // A tape drag in a document this command took away from the screen ends there.
         self.tape_follow_document();
         // Count executed commands, including nested ones; scanning input JSON cannot account for failures.
@@ -304,7 +307,10 @@ impl Session {
             return;
         };
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
-        let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
+        // A gesture this command finished was recorded from before it began, so the step already
+        // holds what the command changed on the way (ending a text edit removes emptied layers).
+        let gesture_recorded = gesture_depth.is_some_and(|depth| ds.history.undo.len() > depth);
+        let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none() && !gesture_recorded;
         ds.clean_selection();
         ds.revision += 1;
         // A table cell picked with a click lasts only while the selection stays put.

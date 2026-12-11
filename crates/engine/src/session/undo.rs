@@ -135,6 +135,8 @@ impl Session {
         // A waiting click's point (vector edit mode) is the step to undo.
         self.settle_click()?;
         textpreview::end(self);
+        // Text being edited ends first, its session a step of its own: undo takes that step back.
+        crate::textedit::end(self)?;
         // A strip of tape being dragged out ends first: its strip goes, edits made meanwhile are
         // a step of their own, and undo goes back from there.
         self.tape_before_history()?;
@@ -188,6 +190,8 @@ impl Session {
     pub fn redo(&mut self) -> Result<bool> {
         self.settle_click()?;
         textpreview::end(self);
+        // As for undo: text being edited ends first, keeping what was typed.
+        crate::textedit::end(self)?;
         // As for undo: a strip of tape being dragged out ends first.
         self.tape_before_history()?;
         // While the pen draws, redo works on the anchors of its path (#1745).

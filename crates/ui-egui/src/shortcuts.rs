@@ -806,11 +806,9 @@ fn enter_text(app: &mut FigApp) -> bool {
             app.run("vector.edit.begin", json!({"ids": ids}));
             return true;
         }
-        let texts = doc.is_some_and(|d| sel.iter().all(|i| d.node(*i).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_)))));
-        if texts {
-            app.run("text.edit.begin", json!({"ids": sel}));
-        }
-        return texts;
+        let Some(ids) = doc.and_then(|d| figcraft_engine::textedit::enter_targets(d, &sel)) else { return false };
+        app.run("text.edit.begin", json!({"ids": ids}));
+        return true;
     }
     if sel.len() != 1 {
         return false;
@@ -1018,7 +1016,7 @@ fn copy_or_cut(app: &mut FigApp, ctx: &Context, cut: bool) {
         app.ui.text_copy = figcraft_engine::textedit::selected_rich_text(&app.session);
     }
     if cut && selected.is_some() {
-        let _ = figcraft_engine::textedit::key(&mut app.session, "Delete", false, false, false);
+        let _ = figcraft_engine::textedit::delete_selection(&mut app.session);
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);

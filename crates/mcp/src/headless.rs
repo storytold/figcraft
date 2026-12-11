@@ -162,9 +162,11 @@ impl Headless {
                 "select.children" if self.session.tool.tool.draws_shape() => {
                     self.execute("tool.place", &json!({}))?;
                 }
-                // Enter on a text layer starts editing it.
-                "select.children" if self.single_text().is_some() => {
-                    self.execute("text.edit.begin", &json!({"id": self.single_text()}))?;
+                // Enter on text layers starts editing them (several at once).
+                "select.children" if self.text_targets().is_some() => {
+                    let ids = self.text_targets().unwrap_or_default();
+                    let p = if let [id] = ids.as_slice() { json!({"id": id}) } else { json!({"ids": ids}) };
+                    self.execute("text.edit.begin", &p)?;
                 }
                 // Enter on shapes edits them as vectors (several at once).
                 "select.children" if self.vector_targets().is_some() => {
@@ -203,13 +205,8 @@ impl Headless {
         figcraft_engine::vectoredit::enter_targets(self.session.doc().ok()?, &self.session.selection())
     }
 
-    fn single_text(&self) -> Option<NodeId> {
-        let sel = self.session.selection();
-        let doc = self.session.doc().ok()?;
-        match sel.as_slice() {
-            [id] if doc.node(*id).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_))) => Some(*id),
-            _ => None,
-        }
+    fn text_targets(&self) -> Option<Vec<NodeId>> {
+        figcraft_engine::textedit::enter_targets(self.session.doc().ok()?, &self.session.selection())
     }
 
     fn render_to(&mut self, p: &Value) -> Result<Value, String> {

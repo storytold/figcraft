@@ -13,10 +13,9 @@ impl Session {
         let ds = self.ds()?;
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
         // Clicking outside the text being edited ends editing.
-        if let Some(te) = ds.text_edit.clone() {
-            let inside = doc.world_bounds(te.id).is_some_and(|b| b.inflate(ev.tol() * 4.0, ev.tol() * 4.0).contains(ev.p()));
-            if inside {
-                return self.text_click(te.id, ev, ev.shift);
+        if ds.text_edit.is_some() {
+            if let Some(id) = textedit::edited_at(self, ev.p(), ev.tol() * 4.0) {
+                return self.text_click(id, ev, ev.shift);
             }
             textedit::end(self)?;
         }

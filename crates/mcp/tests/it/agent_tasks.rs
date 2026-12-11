@@ -324,6 +324,28 @@ fn task_vector_edit_keys() {
     assert!(c.call("run_command", json!({"command": "vector.edit.state", "params": {}}))["isError"] == true, "Enter left edit mode");
 }
 
+/// Enter with several text layers selected edits them all: typing reaches each one, Escape ends
+/// the edit and one undo takes all of it back.
+#[test]
+fn task_enter_types_into_several_text_layers() {
+    let mut c = Client::new();
+    let ids: Vec<_> =
+        ["One", "Two", "Three"].iter().enumerate().map(|(i, t)| c.create(json!({"type": "text", "text": t, "x": 0, "y": 100 * i}))).collect();
+    c.ok("select", json!({"ids": ids}));
+    c.ok("key", json!({"key": "Enter"}));
+    c.ok("key", json!({"key": "End"}));
+    c.ok("type_text", json!({"text": "!"}));
+    c.ok("key", json!({"key": "Escape"}));
+    let characters = |c: &mut Client| -> Vec<String> {
+        let mut out: Vec<String> = c.page_children().iter().map(|k| k["characters"].as_str().unwrap_or_default().to_owned()).collect();
+        out.sort();
+        out
+    };
+    assert_eq!(characters(&mut c), ["One!", "Three!", "Two!"]);
+    c.run("edit.undo", json!({}));
+    assert_eq!(characters(&mut c), ["One", "Three", "Two"]);
+}
+
 #[test]
 fn task_node_find_without_selecting_then_use_ids_in_batch() {
     let mut c = Client::new();

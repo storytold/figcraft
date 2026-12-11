@@ -176,6 +176,8 @@ impl Session {
             // Entering a text selects all of it; in the text being edited, the word. A
             // double-click inside the running edit is an ordinary edit: starting a new session
             // here would replace the IME owner's epoch and drop a composition on a plain gesture.
+            // In one of several layers being edited, editing goes on in that one alone.
+            textedit::edit_only(self, target)?;
             let editing = self.ds()?.text_edit.as_ref().is_some_and(|te| te.id == target);
             let idx = self.text_index_at(target, ev.p())?;
             if editing {
@@ -258,6 +260,7 @@ impl Session {
     }
 
     pub(super) fn text_click(&mut self, id: NodeId, ev: &PointerEvent, extend: bool) -> Result<()> {
+        textedit::edit_only(self, id)?;
         let idx = self.text_index_at(id, ev.p())?;
         textedit::set_caret(self, idx, extend)?;
         self.tool.gesture = Gesture::TextSelect { id };
@@ -267,9 +270,9 @@ impl Session {
     pub(super) fn text_down(&mut self, ev: &PointerEvent) -> Result<()> {
         let ds = self.ds()?;
         let (doc, page) = (ds.doc.clone(), ds.page);
-        if let Some(te) = ds.text_edit.clone() {
-            if doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
-                return self.text_click(te.id, ev, ev.shift);
+        if ds.text_edit.is_some() {
+            if let Some(id) = textedit::edited_at(self, ev.p(), 0.0) {
+                return self.text_click(id, ev, ev.shift);
             }
             textedit::end(self)?;
         }
@@ -372,9 +375,9 @@ impl Session {
     /// layer is removed. Ending the edit with nothing typed puts the path back without an undo step
     /// ([`textedit::end`]). Elsewhere a press does nothing.
     pub(super) fn text_on_path_down(&mut self, ev: &PointerEvent) -> Result<()> {
-        if let Some(te) = self.ds()?.text_edit.clone() {
-            if self.ds()?.doc.world_bounds(te.id).is_some_and(|b| b.contains(ev.p())) {
-                return self.text_click(te.id, ev, ev.shift);
+        if self.ds()?.text_edit.is_some() {
+            if let Some(id) = textedit::edited_at(self, ev.p(), 0.0) {
+                return self.text_click(id, ev, ev.shift);
             }
             textedit::end(self)?;
         }

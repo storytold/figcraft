@@ -170,10 +170,83 @@ pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
     Ok(())
 }
 
+/// The selected layers Enter edits as text: all of them when every one is a text layer.
+pub fn enter_targets(doc: &Document, sel: &[NodeId]) -> Option<Vec<NodeId>> {
+    let text = |id: &NodeId| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
+    (!sel.is_empty() && sel.iter().all(text)).then(|| sel.to_vec())
+}
+
+/// The layers being edited: the first, then those edited with it.
+fn edited(te: &TextEdit) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::once(te.id).chain(te.others.iter().map(|o| o.id))
+}
+
+/// The layer being edited whose box, grown by `pad` on each side, holds `p`.
+pub(crate) fn edited_at(s: &Session, p: figcraft_geom::Point, pad: f64) -> Option<NodeId> {
+    let ds = s.ds().ok()?;
+    let te = ds.text_edit.as_ref()?;
+    edited(te).find(|id| ds.doc.world_bounds(*id).is_some_and(|b| b.inflate(pad, pad).contains(p)))
+}
+
+/// A click in layer `id`, one of those being edited, puts a caret in that layer alone: editing
+/// goes on there, in the same session and undo step, and the other layers stop taking keys.
+pub(crate) fn edit_only(s: &mut Session, id: NodeId) -> Result<()> {
+    let ds = s.ds_mut()?;
+    let Some(te) = ds.text_edit.as_mut().filter(|te| !te.others.is_empty()) else { return Ok(()) };
+    if let Some(o) = te.others.iter().find(|o| o.id == id).cloned() {
+        (te.id, te.caret, te.anchor) = (o.id, o.caret, o.anchor);
+        te.preedit = None;
+        te.created = false;
+        te.editing_session = next_editing_session();
+    } else if te.id != id {
+        return Ok(());
+    }
+    te.others.clear();
+    ds.selection = vec![id];
+    ds.revision += 1;
+    Ok(())
+}
+
+thread_local! {
+    /// While a step runs on several layers ([`each_layer`]), [`edit_if`] leaves normalising to the
+    /// end of the step: a main component's edit reaching an instance edited with it would
+    /// otherwise type it there twice.
+    static DEFER_NORMALIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turns [`DEFER_NORMALIZE`] off again when dropped, also when a step panics.
+struct Deferred;
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        DEFER_NORMALIZE.set(false);
+    }
+}
+
 /// Run `f` on the edited layer, then on each layer edited with it ([`TextEdit::others`]) standing
-/// in as the edited layer, so every one takes the same step from its own caret. Returns what `f`
-/// returned for the first layer; a step that ends the edit (Escape) isn't repeated.
+/// in as the edited layer, so every one takes the same step from its own caret. The document is
+/// normalised once, after every layer took the step. Returns what `f` returned for the first
+/// layer; a step that ends the edit (Escape) isn't repeated.
 fn each_layer<R>(s: &mut Session, mut f: impl FnMut(&mut Session) -> Result<R>) -> Result<R> {
+    if s.ds()?.text_edit.as_ref().is_none_or(|te| te.others.is_empty()) {
+        return f(s);
+    }
+    let base = s.ds()?.doc.clone();
+    let result = {
+        DEFER_NORMALIZE.set(true);
+        let _deferred = Deferred;
+        each_layer_in_turn(s, f)
+    };
+    let ds = s.ds_mut()?;
+    if ds.text_edit.is_some() && !std::sync::Arc::ptr_eq(&base, &ds.doc) {
+        crate::normalize(ds.doc_mut(), &base);
+        ds.revision += 1;
+    }
+    result
+}
+
+/// [`each_layer`]'s walk over the layers, without normalising.
+fn each_layer_in_turn<R>(s: &mut Session, mut f: impl FnMut(&mut Session) -> Result<R>) -> Result<R> {
     let first = f(s)?;
     let Some(mut te) = s.ds()?.text_edit.clone() else { return Ok(first) };
     if te.others.is_empty() {
@@ -299,7 +372,9 @@ fn edit_if(s: &mut Session, f: impl FnOnce(&mut TextData, &mut TextEdit) -> bool
     if n.source.is_some() {
         n.overrides.insert("characters".into());
     }
-    crate::normalize(doc, &before);
+    if !DEFER_NORMALIZE.get() {
+        crate::normalize(doc, &before);
+    }
     ds.text_edit = Some(te);
     ds.revision += 1;
     Ok(true)
@@ -999,15 +1074,7 @@ pub fn preedit(s: &mut Session, text: &str, cursor: Option<usize>) -> Result<()>
         return Ok(()); // IMEs send empty compositions when idle
     }
     if !text.is_empty() && te.preedit.is_none() && te.caret != te.anchor {
-        each_layer(s, |s| {
-            edit_if(s, |t, te| {
-                let (a, b) = range(te);
-                t.replace_range(a, b, "");
-                te.caret = a;
-                te.anchor = a;
-                a != b
-            })
-        })?;
+        delete_selection(s)?;
     }
     let n = text.chars().count();
     let ds = s.ds_mut()?;
@@ -1016,6 +1083,23 @@ pub fn preedit(s: &mut Session, text: &str, cursor: Option<usize>) -> Result<()>
     }
     ds.revision += 1;
     Ok(())
+}
+
+/// Delete the selected characters in each edited layer (Cut); a layer with only a caret keeps
+/// its text. Returns whether the first layer's text changed.
+pub fn delete_selection(s: &mut Session) -> Result<bool> {
+    each_layer(s, |s| {
+        edit_if(s, |t, te| {
+            let (a, b) = range(te);
+            if a == b {
+                return false;
+            }
+            t.replace_range(a, b, "");
+            te.caret = a;
+            te.anchor = a;
+            true
+        })
+    })
 }
 
 /// Longest composition shown (IMEs compose a phrase at a time).
@@ -1113,12 +1197,20 @@ pub fn select_line(s: &mut Session, index: usize) -> Result<()> {
     select(s, line_start(&chars, i), line_end(&chars, i))
 }
 
-/// The selected text while editing (for copy).
+/// The selected text while editing (for copy): with several layers edited, each one's selection on
+/// a line of its own.
 pub fn selected_text(s: &Session) -> Option<String> {
-    let (id, a, b) = selected_range(s)?;
-    let doc = s.doc().ok()?;
-    let t = doc.node(id)?.kind.text()?;
-    Some(t.characters.chars().skip(a).take(b.saturating_sub(a)).collect())
+    selected_rich_text(s).map(|r| r.text)
+}
+
+/// Each edited layer's selection that isn't empty, the first layer's first; the first layer's
+/// caret alone when nothing is selected anywhere.
+fn selected_ranges(s: &Session) -> Option<Vec<(NodeId, usize, usize)>> {
+    let te = s.ds().ok()?.text_edit.as_ref()?;
+    let (a, b) = range(te);
+    let others = te.others.iter().map(|o| (o.id, o.caret.min(o.anchor), o.caret.max(o.anchor)));
+    let picked: Vec<_> = std::iter::once((te.id, a, b)).chain(others).filter(|(_, a, b)| a < b).collect();
+    Some(if picked.is_empty() { vec![(te.id, a, b)] } else { picked })
 }
 
 /// Copied characters with their formatting, for a paste into a text edit that keeps it.
@@ -1132,19 +1224,25 @@ pub struct RichText {
     pub images: BTreeMap<String, ImageData>,
 }
 
-/// The selected characters while editing, with their formatting (for copy).
+/// The selected characters while editing, with their formatting (for copy); with several layers
+/// edited, each one's selection on a line of its own.
 pub fn selected_rich_text(s: &Session) -> Option<RichText> {
-    let (id, a, b) = selected_range(s)?;
-    rich_text_of(s.doc().ok()?, id, a, b)
+    joined_rich_text(s.doc().ok()?, selected_ranges(s)?)
 }
 
 /// The characters of the text layers `ids`, one per line, with their formatting; None when one of
 /// them isn't a text layer or there are no characters.
 pub fn layers_rich_text(doc: &Document, ids: &[NodeId]) -> Option<RichText> {
+    joined_rich_text(doc, ids.iter().map(|id| (*id, 0, usize::MAX))).filter(|r| !r.text.is_empty())
+}
+
+/// Chars `a..b` of each text layer of `ranges`, one per line, with their formatting; None when one
+/// of them isn't a text layer.
+fn joined_rich_text(doc: &Document, ranges: impl IntoIterator<Item = (NodeId, usize, usize)>) -> Option<RichText> {
     let mut joined = RichText { text: String::new(), spans: Vec::new(), images: BTreeMap::new() };
     let mut offset = 0;
-    for (i, id) in ids.iter().enumerate() {
-        let layer = rich_text_of(doc, *id, 0, usize::MAX)?;
+    for (i, (id, a, b)) in ranges.into_iter().enumerate() {
+        let layer = rich_text_of(doc, id, a, b)?;
         if i > 0 {
             joined.text.push('\n');
             offset += 1;
@@ -1154,7 +1252,7 @@ pub fn layers_rich_text(doc: &Document, ids: &[NodeId]) -> Option<RichText> {
         joined.images.extend(layer.images);
         offset += layer.text.chars().count();
     }
-    (!joined.text.is_empty()).then_some(joined)
+    Some(joined)
 }
 
 /// Chars `a..b` of the text layer `id` (`b` past the end means to the end), with their formatting.
