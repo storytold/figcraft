@@ -353,6 +353,7 @@ fn restore_stroke(n: &mut Node, original: &Value) -> bool {
     sp.weight = sp.weight.clamp(0.0, props::MAX_SIZE);
     sp.width_profile = sp.width_profile.take().map(|p| p.sanitized());
     sp.brush = sp.brush.take().map(|b| b.sanitized());
+    sp.dynamic = sp.dynamic.take().map(|d| Box::new(d.sanitized()));
     sp.dashes.truncate(64);
     o.fills.truncate(64);
     o.strokes.truncate(64);

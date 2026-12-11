@@ -536,6 +536,7 @@ impl Programs<'_> {
                 VariableType::String => "string",
                 VariableType::Boolean => "boolean",
                 VariableType::Color => "color",
+                VariableType::Easing => "easing",
             };
             out.insert(id, json!({"c": v.collection, "k": kind, "v": values}));
         }
@@ -909,6 +910,9 @@ fn links_of(
         };
         if it.delay_secs() > 0.0 {
             left_out.insert("delays (links act at once)".into());
+        }
+        if !it.bound.is_empty() {
+            left_out.insert("timing from variables (each animation keeps the timing of the file's current modes)".into());
         }
         if run.contains(&on) {
             if !links.iter().any(|(o, _)| *o == on) {

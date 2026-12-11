@@ -914,9 +914,21 @@ impl Node {
         regions.iter().enumerate().filter(|(_, r)| r.is_linked())
     }
 
-    /// Every variable the layer binds: its own bindings, then those of its vector regions' paints.
+    /// Every variable the layer binds: its own bindings, then those of its vector regions' paints,
+    /// then those of its interactions' timing.
     pub fn bound_variables(&self) -> impl Iterator<Item = &VariableId> {
-        self.bound.values().chain(self.linked_regions().flat_map(|(_, r)| r.bound.values()))
+        self.bound
+            .values()
+            .chain(self.linked_regions().flat_map(|(_, r)| r.bound.values()))
+            .chain(self.interactions.iter().flat_map(|it| it.bound.values()))
+    }
+
+    /// Re-point the variables its interactions' timing is bound to through `var` (`None` drops the
+    /// binding; the field keeps the value it shows).
+    pub fn map_interaction_variables(&mut self, mut var: impl FnMut(&str) -> Option<VariableId>) {
+        for it in self.interactions.iter_mut().filter(|it| !it.bound.is_empty()) {
+            it.bound = std::mem::take(&mut it.bound).into_iter().filter_map(|(f, v)| Some((f, var(&v)?))).collect();
+        }
     }
 
     /// Re-point what the regions of a vector follow: each style link through `style` and each
@@ -1155,7 +1167,8 @@ impl Node {
     /// How far (local units) strokes and glyphs reach outside the box.
     pub fn outline_reach(&self) -> f64 {
         let stroke = if self.has_visible_stroke() {
-            let w = self.stroke.sides.map(|s| s.iter().copied().fold(0.0, f64::max)).unwrap_or_else(|| self.stroke.max_weight());
+            // Side weights are stroked with the brush, profile and wobble too (all of them, once wobbled).
+            let w = self.stroke.max_weight_at(self.stroke.sides.map_or(self.stroke.weight, |s| s.iter().copied().fold(0.0, f64::max)));
             let base = match self.stroke.align {
                 StrokeAlign::Inside => 0.0,
                 StrokeAlign::Center => w / 2.0,
@@ -1231,11 +1244,11 @@ impl Node {
 
     /// Whether a spread grows this node by exactly the spread: its outline mitres end on its box
     /// (see [`Node::outline_mitres_end_on_its_box`]), and so does its stroke. A dashed stroke is
-    /// cut into dashes with corners wherever they fall round the outline, and a width profile or a
-    /// brush can give the stroke corners of its own, which the spread mitres out.
+    /// cut into dashes with corners wherever they fall round the outline, and a width profile, a
+    /// brush or a dynamic stroke can give the stroke corners of its own, which the spread mitres out.
     fn grows_by_exactly_its_spread(&self) -> bool {
         let s = &self.stroke;
-        let cornered = self.has_visible_stroke() && (!s.dashes.is_empty() || s.profile().is_some() || s.brush.is_some());
+        let cornered = self.has_visible_stroke() && (!s.dashes.is_empty() || s.profile().is_some() || s.brush.is_some() || s.dynamic.is_some());
         !cornered && self.outline_mitres_end_on_its_box()
     }
 

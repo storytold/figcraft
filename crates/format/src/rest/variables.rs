@@ -65,16 +65,18 @@ pub(super) fn value(kind: VariableType, v: &Value) -> Option<VariableValue> {
         VariableType::Number => VariableValue::Number(v.as_f64().filter(|x| x.is_finite())?.clamp(-1e9, 1e9)),
         VariableType::String => VariableValue::String(v.as_str()?.chars().take(MAX_STRING).collect()),
         VariableType::Boolean => VariableValue::Boolean(v.as_bool()?),
+        VariableType::Easing => return None,
     })
 }
 
 /// `collections` of `vars` (with their variables) as a local variables response, which
 /// [`Ctx::variables`] reads back. Aliases to variables outside them are written as the value they
 /// resolve to in the default modes. Colour calculations have no shape in this JSON, so they go out
-/// as the colour they resolve to in the mode they are written for.
+/// as the colour they resolve to in the mode they are written for. Easing variables have no type
+/// here and are left out.
 pub fn export(vars: &Variables, collections: &[&Collection]) -> Value {
     let ids: BTreeSet<&str> = collections.iter().map(|c| c.id.as_str()).collect();
-    let members: Vec<&Variable> = vars.variables.iter().filter(|v| ids.contains(v.collection.as_str())).collect();
+    let members: Vec<&Variable> = vars.variables.iter().filter(|v| ids.contains(v.collection.as_str()) && v.kind != VariableType::Easing).collect();
     let exported: BTreeSet<&str> = members.iter().map(|v| v.id.as_str()).collect();
     let mut colls = Map::new();
     for c in collections {
@@ -107,6 +109,7 @@ pub fn export(vars: &Variables, collections: &[&Collection]) -> Value {
             VariableType::Number => "FLOAT",
             VariableType::String => "STRING",
             VariableType::Boolean => "BOOLEAN",
+            VariableType::Easing => continue,
         };
         let scopes = v.scopes.clone().unwrap_or_else(|| vec![ALL_SCOPES.to_string()]);
         out.insert(
@@ -128,7 +131,7 @@ fn raw(v: &VariableValue) -> Value {
         VariableValue::String(s) => json!(s),
         VariableValue::Boolean(b) => json!(b),
         VariableValue::Alias(a) => json!({"type": "VARIABLE_ALIAS", "id": a}),
-        VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => Value::Null,
+        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => Value::Null,
     }
 }
 

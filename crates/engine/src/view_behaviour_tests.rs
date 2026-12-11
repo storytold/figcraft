@@ -326,6 +326,11 @@ fn rulers() {
     let mut s = Session::new();
     assert!(!view(&s).rulers, "docs silent: the rulers start hidden (pinned)");
     assert_eq!(ex(&mut s, "view.rulers", json!({})), json!({"on": true}), "View ▸ Rulers (Shift+R) shows them");
+    assert!(view(&s).rulers_shown());
+    ex(&mut s, "view.toggleUi", json!({}));
+    assert!(!view(&s).rulers_shown() && view(&s).rulers, "hiding the interface hides the rulers without turning them off");
+    ex(&mut s, "view.toggleUi", json!({}));
+    assert!(view(&s).rulers_shown(), "showing the interface again brings them back");
     // (zoom, labelled tick spacing in page pixels, derivation)
     let rows: Vec<(f64, f64, &str)> = vec![
         (1.0, 50.0, "docs silent: rulers count page pixels with labels at least 50 points apart (pinned)"),
@@ -454,6 +459,21 @@ fn a_selected_guide_is_deleted_and_nudged_with_the_keyboard() {
     assert_eq!(s.ds().unwrap().selected_guide(), None, "selecting a layer deselects the guide");
     assert!(!s.tool_key("Delete", false, false, false).unwrap(), "Delete then deletes layers, not the guide");
     assert!(s.execute("guide.select", &json!({"index": 7})).is_err(), "only an existing guide can be selected");
+}
+
+#[test]
+fn a_selected_guide_ignores_the_keyboard_while_the_interface_is_hidden() {
+    let mut s = Session::new();
+    ex(&mut s, "guide.add", json!({"vertical": true, "offset": 100}));
+    let page = s.page().unwrap();
+    ex(&mut s, "guide.select", json!({"index": 0}));
+    ex(&mut s, "view.toggleUi", json!({"on": true}));
+    for key in ["ArrowRight", "Delete"] {
+        assert!(!s.tool_key(key, false, false, false).unwrap(), "{key} doesn't reach a guide hidden with the rulers");
+    }
+    assert_eq!(guide_list(&s, page), vec![(true, 100.0)], "the hidden guide is left as it was");
+    ex(&mut s, "view.toggleUi", json!({"on": false}));
+    assert_eq!(s.ds().unwrap().selected_guide(), Some((page, 0)), "showing the interface again brings its selection back");
 }
 
 #[test]

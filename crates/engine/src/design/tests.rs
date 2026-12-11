@@ -82,6 +82,36 @@ fn reports_a_gradient_on_a_shape() {
 }
 
 #[test]
+fn a_ramp_of_one_colour_is_not_a_gradient_wash() {
+    let mut s = Session::new();
+    // Polished metal: light edge, dark core, light edge, all one gold.
+    let index = id(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 6, "height": 17})));
+    let gold = ["#E9CE8A", "#D4AF37", "#8A6D1F", "#D4AF37", "#E9CE8A"];
+    ex(&mut s, "node.set", json!({"id": index, "fills": [{"type": "linearGradient", "stops": gold}]}));
+    // White and black have no hue to wash from.
+    let shade = id(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "node.set", json!({"id": shade, "fills": [{"type": "linearGradient", "stops": ["#ffffff", "#2563eb", "#000000"]}]}));
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["color.gradient"]}));
+    assert!(rules(&r).is_empty(), "{r}");
+}
+
+#[test]
+fn a_hairline_is_judged_against_the_gradient_behind_it() {
+    let mut s = Session::new();
+    let dial = id(&ex(&mut s, "node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 200})));
+    ex(&mut s, "node.set", json!({"id": dial, "fills": [{"type": "linearGradient", "stops": ["#0b1a3a", "#16284f"]}]}));
+    let mut ring = |at: f64, colour: &str| {
+        let props = json!({"fills": [], "stroke": colour, "strokeWeight": 1});
+        id(&ex(&mut s, "node.create", json!({"type": "ellipse", "parent": dial, "x": at, "y": at, "width": 80, "height": 80, "props": props})))
+    };
+    let (quiet, loud) = (ring(10.0, "#1b2d55"), ring(100.0, "#ffffff"));
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": ["color.border-opacity"]}));
+    let flagged: Vec<u64> = r["findings"].as_array().unwrap().iter().filter_map(|f| f["node"].as_u64()).collect();
+    assert!(!flagged.contains(&quiet.0), "{r}");
+    assert!(flagged.contains(&loud.0), "{r}");
+}
+
+#[test]
 fn counts_type_sizes_and_families_across_the_scope() {
     let mut s = Session::new();
     for size in [12, 13, 14, 15, 16, 17, 18, 19] {

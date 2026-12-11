@@ -241,6 +241,8 @@ mod icon_button_size_tests;
 #[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
+mod image_alt_tests;
+#[cfg(test)]
 mod ime_tests;
 #[cfg(test)]
 mod import_report_tests;

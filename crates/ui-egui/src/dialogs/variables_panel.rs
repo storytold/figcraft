@@ -30,7 +30,7 @@ const SIDEBAR_W: f32 = 200.0;
 const NAME_W: f32 = 240.0;
 const MODE_W: f32 = 200.0;
 const ROW_H: f32 = 36.0;
-const TYPES: [VariableType; 4] = [VariableType::Color, VariableType::Number, VariableType::String, VariableType::Boolean];
+const TYPES: [VariableType; 5] = [VariableType::Color, VariableType::Number, VariableType::String, VariableType::Boolean, VariableType::Easing];
 
 /// What's being renamed inline.
 #[derive(Clone, Debug, PartialEq, Hash)]
@@ -1798,6 +1798,10 @@ fn kind_glyph(ui: &Ui, vars: &Variables, v: &Variable, coll: &Collection, rect: 
             p.rect_stroke(track, CornerRadius::same(4), Stroke::new(1.2, t.icon_secondary), StrokeKind::Inside);
             p.circle_filled(pos2(track.max.x - 4.0, track.center().y), 2.0, t.icon_secondary);
         }
+        VariableType::Easing => {
+            let curve = Rect::from_center_size(rect.center(), vec2(12.0, 10.0));
+            crate::panels::proto_panel::curve(p, curve, figcraft_doc::proto::Easing::EaseInOut, t.icon_secondary, None);
+        }
     }
 }
 
@@ -1929,6 +1933,14 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
                 set(app, v, mode, json!(!b));
             }
         }
+        VariableValue::Easing(e) => {
+            let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+            // The cell has no room for a custom curve's settings: presets only (a custom value set
+            // by command shows by name).
+            if let Some(n) = crate::panels::proto_panel::easing_dropdown(&mut child, *e, body.width(), false) {
+                set(app, v, mode, json!(n));
+            }
+        }
         VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => {}
     }
     if hovered && widgets::icon_button_at(ui, id.with("mkalias"), alias_btn, Icon::Variable, tr("Create alias")) {
@@ -1951,6 +1963,7 @@ fn read_only_value(ui: &Ui, val: &VariableValue, body: Rect) {
     };
     let text = match val {
         VariableValue::Boolean(b) => (if *b { tr("True") } else { tr("False") }).to_string(),
+        VariableValue::Easing(e) => tr(e.label()).to_string(),
         other => other.display(),
     };
     read_only_cell(ui, body, swatch, text, true);
@@ -2007,6 +2020,7 @@ fn create_button(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, 
                 VariableType::Number => tr_noop("Number"),
                 VariableType::String => tr_noop("String"),
                 VariableType::Boolean => tr_noop("Boolean"),
+                VariableType::Easing => tr_noop("Easing"),
             };
             if menu_item(ui, tr(label), "") {
                 // Made in the group shown, so the table showing it lists it.

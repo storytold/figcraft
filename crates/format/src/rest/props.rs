@@ -255,6 +255,7 @@ fn image(cx: &mut Ctx, p: &Value) -> ImagePaint {
         filters,
         rendition,
         video: Default::default(),
+        alt: String::new(),
     }
 }
 

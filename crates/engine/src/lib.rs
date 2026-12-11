@@ -441,6 +441,8 @@ mod duplicate_map_tests;
 #[cfg(test)]
 mod duplicate_spacing_tests;
 #[cfg(test)]
+mod dynamic_stroke_tests;
+#[cfg(test)]
 mod effects_tests;
 #[cfg(test)]
 mod events_tests;
@@ -512,6 +514,8 @@ mod html_codegen_tests;
 mod huge_stroke_tests;
 #[cfg(test)]
 mod id_params_behaviour_tests;
+#[cfg(test)]
+mod image_alt_tests;
 #[cfg(test)]
 mod image_crop_tests;
 #[cfg(test)]
