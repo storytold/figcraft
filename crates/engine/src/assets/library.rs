@@ -1184,6 +1184,48 @@ impl Pending {
     pub fn is_empty(&self) -> bool {
         self.count() == 0
     }
+
+    /// The asset ids of what is listed, as [`asset_id`] names them.
+    pub fn ids(&self) -> impl Iterator<Item = String> + '_ {
+        let records = self.styles.iter().chain(&self.collections).chain(&self.variables);
+        self.components.iter().map(|r| r.root.0.to_string()).chain(records.map(|r| asset_id(r).to_string()))
+    }
+
+    /// Keep only the assets whose [`asset_id`] `keep` accepts.
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.components.retain(|r| keep(&r.root.0.to_string()));
+        for list in [&mut self.styles, &mut self.collections, &mut self.variables] {
+            list.retain(|r| keep(asset_id(r)));
+        }
+    }
+}
+
+/// How a pending style, collection or variable is named for accepting it alone: its copy's id (a
+/// variable new to an extended collection, with no copy yet, by its library key). A component is
+/// named by its copy's root layer id.
+pub fn asset_id(r: &ImportedRecord) -> &str {
+    if r.local.is_empty() { &r.key } else { &r.local }
+}
+
+/// The asset ids (as [`Pending::ids`]) of the library copies layers of `page` use: the components
+/// of its instances, and the styles, variables and variable collections its layers link to, bind
+/// or set modes of.
+pub fn page_uses(doc: &Document, page: NodeId) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for n in doc.subtree(page).into_iter().filter_map(|id| doc.node(id)) {
+        if let NodeKind::Instance { component, .. } = &n.kind
+            && let Some(root) = asset_root(doc, *component)
+        {
+            out.insert(root.0.to_string());
+        }
+        out.extend(style_links(n).cloned());
+        for v in n.bound_variables() {
+            out.insert(v.clone());
+            out.extend(doc.variables.get_by_id(v).map(|v| v.collection.clone()));
+        }
+        out.extend(n.var_modes.keys().cloned());
+    }
+    out
 }
 
 /// The records of library `lid` among `records` whose copy `exists` and whose library `version` is
@@ -1227,7 +1269,12 @@ pub fn pending(doc: &Document, lib: &PublishedLibrary) -> Pending {
 /// Pull library `lib`'s updates of the copies `doc` has (instances keep their overrides, bound
 /// layers re-resolve). Returns what was updated.
 pub fn accept_updates(doc: &mut Document, lib: &PublishedLibrary) -> Result<Pending> {
-    let p = pending(doc, lib);
+    accept_pending(doc, lib, pending(doc, lib))
+}
+
+/// Pull library `lib`'s updates of the copies `p` lists (some of [`pending`]'s), with what they
+/// use; the others stay offered. Once nothing of `lib` is pending, its version counts as seen.
+pub fn accept_pending(doc: &mut Document, lib: &PublishedLibrary, p: Pending) -> Result<Pending> {
     if !p.components.is_empty() {
         let keys: Vec<NodeId> = p.components.iter().map(|r| r.key).collect();
         import(doc, lib, &keys, true)?;
@@ -1241,10 +1288,13 @@ pub fn accept_updates(doc: &mut Document, lib: &PublishedLibrary) -> Result<Pend
     }
     crate::cmd::variables::sync_extensions(doc);
     let m = &lib.manifest;
+    let seen = pending(doc, lib).is_empty();
     if let Some(l) = doc.libraries_mut().enabled.iter_mut().find(|l| l.id == m.id)
-        && (l.version != m.version || l.name != m.name)
+        && ((seen && l.version != m.version) || l.name != m.name)
     {
-        l.version = m.version;
+        if seen {
+            l.version = m.version;
+        }
         l.name = m.name.clone();
     }
     prune(doc, &m.id)?;

@@ -2,7 +2,9 @@
 //! them, then the slashes in their names; a folder folds away), searched, clicked to place or
 //! dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
-//! this file and for every enabled library, with a "Library updates available" banner. The
+//! this file and for every enabled library, with a "Library updates available" banner. Its
+//! updates view shows each updated asset as it is in this file beside the library's new version,
+//! to accept one at a time or all at once, optionally only those the current page uses. The
 //! libraries view publishes this file as a library (to the file, or to its server for the team,
 //! with how other files use it), enables library files and team libraries (by a share link), and
 //! swaps one library for another.
@@ -16,7 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
+use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind, VariableValue};
 use figcraft_engine::library;
 use figcraft_engine::library_server::{is_server_link, shown_path};
 use serde_json::{Value, json};
@@ -136,14 +138,40 @@ struct Section {
     styles: Vec<StyleRow>,
 }
 
-/// What the panel lists; rebuilt only when the document, the search or a library changes.
+/// How an updated asset looks in this file and in the library's new version.
+#[derive(Clone)]
+enum Preview {
+    /// The copy's root layer here and the component's id in the library (thumbnails).
+    Component(NodeId, NodeId),
+    Style(Box<(Option<StyleKind>, Option<StyleKind>)>),
+    /// A variable's value in its collection's first mode.
+    Value(Option<VariableValue>, Option<VariableValue>),
+    None,
+}
+
+/// A library asset of this file with a newer published version.
+#[derive(Clone)]
+struct UpdateRow {
+    library: String,
+    /// What `library.acceptUpdates` takes for it.
+    asset: String,
+    name: String,
+    /// Its version here (0: not in this file yet) and in the library.
+    versions: (u64, u64),
+    preview: Preview,
+    /// Layers of the current page use it.
+    on_page: bool,
+}
+
+/// What the panel lists; rebuilt only when the document, the page, the search or a library
+/// changes.
 struct Listing {
-    key: (u64, String, u64),
+    key: (u64, String, u64, NodeId),
     local: Vec<Folder>,
     local_styles: Vec<StyleRow>,
     libraries: Vec<Section>,
-    /// Library components and styles in this file with a newer published version.
-    updates: usize,
+    /// Library assets in this file with a newer published version, library by library.
+    updates: Vec<UpdateRow>,
 }
 
 /// Rendered thumbnails keyed by source and component (None: it renders to nothing), and the
@@ -171,11 +199,23 @@ enum Act {
     Toggle(String),
     /// Hide the local component when publishing, or show it again.
     Hide(NodeId, bool),
+    /// Accept library updates: of these assets (with the name of one), or all of them.
+    Accept(Option<Vec<String>>, Option<String>),
 }
 
 /// Stable egui id for the assets drag payload.
 fn drag_id() -> Id {
     Id::unique("asset_drag")
+}
+
+/// Whether the updates view shows instead of the assets.
+fn review_id() -> Id {
+    Id::unique("asset_updates_view")
+}
+
+/// Whether the updates view lists only the assets the current page uses.
+fn on_page_id() -> Id {
+    Id::unique("asset_updates_on_page")
 }
 
 /// Whether component `id` has the same layers in two versions of a document (layers an edit
@@ -268,7 +308,44 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     h.finish()
 }
 
-fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64)) -> Listing {
+/// The updated assets `p` of library `lib` (enabled as `lid`), marked when `used` on the current
+/// page.
+fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, p: &library::Pending, used: &HashSet<String>) -> Vec<UpdateRow> {
+    let m = &lib.manifest;
+    let row = |asset: String, name: String, versions, preview| UpdateRow {
+        library: lid.to_string(),
+        on_page: used.contains(&asset),
+        asset,
+        name,
+        versions,
+        preview,
+    };
+    let style = |d: &Document, id: &str| d.styles.iter().find(|s| s.id == id).map(|s| s.kind.clone());
+    let value = |d: &Document, id: &str| d.variables.resolve(id, &Default::default());
+    let mut out: Vec<UpdateRow> = p
+        .components
+        .iter()
+        .filter_map(|r| {
+            m.component(r.key).map(|a| row(r.root.0.to_string(), a.name.clone(), (r.version, a.version), Preview::Component(r.root, r.key)))
+        })
+        .collect();
+    out.extend(p.styles.iter().filter_map(|r| {
+        let s = m.style(&r.key)?;
+        Some(row(r.local.clone(), s.name.clone(), (r.version, s.version), Preview::Style(Box::new((style(doc, &r.local), style(&lib.doc, &r.key))))))
+    }));
+    out.extend(p.collections.iter().filter_map(|r| {
+        let c = m.collection(&r.key)?;
+        Some(row(r.local.clone(), c.name.clone(), (r.version, c.version), Preview::None))
+    }));
+    out.extend(p.variables.iter().filter_map(|r| {
+        let v = m.variable(&r.key)?;
+        let old = (!r.local.is_empty()).then(|| value(doc, &r.local)).flatten();
+        Some(row(library::asset_id(r).to_string(), v.name.clone(), (r.version, v.version), Preview::Value(old, value(&lib.doc, &r.key))))
+    }));
+    out
+}
+
+fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64, NodeId)) -> Listing {
     let local = library::local_components(doc)
         .into_iter()
         .filter_map(|id| {
@@ -276,13 +353,19 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
         })
         .collect();
     let local_styles = library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect();
-    let mut updates = 0;
+    let mut updates = Vec::new();
+    // What the current page uses, worked out only once something has an update.
+    let mut used: Option<HashSet<String>> = None;
     let mut libraries = Vec::new();
     for l in &doc.libraries.enabled {
         let mut sec = Section { id: l.id.clone(), name: l.name.clone(), doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
-                updates += library::pending(doc, lib).count();
+                let p = library::pending(doc, lib);
+                if !p.is_empty() {
+                    let used = used.get_or_insert_with(|| library::page_uses(doc, key.3).into_iter().collect());
+                    updates.extend(update_rows(doc, &l.id, lib, &p, used));
+                }
                 let m = &lib.manifest;
                 sec.name = m.name.clone();
                 sec.tiles = foldered(
@@ -369,8 +452,8 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     filter.trim().to_lowercase()
 }
 
-/// "Library updates available" with a button that pulls them in.
-fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
+/// "Library updates available" with a button that opens the updates view.
+fn updates_banner(ui: &mut Ui, w: f32, count: usize) {
     let t = Tokens::get(ui.ctx());
     let (row, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
     let r = Rect::from_min_max(pos2(row.min.x + 12.0, row.min.y + 4.0), pos2(row.max.x - 12.0, row.max.y - 4.0));
@@ -386,14 +469,166 @@ fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
         builder = builder.layout(egui::Layout::right_to_left(egui::Align::Min));
     }
     let mut child = ui.new_child(builder);
-    if crate::widgets::button(&mut child, tr("Update"), true, true).clicked()
-        && !crate::menus::dev_mode_refuses(app, "library.acceptUpdates")
-        && let Some(v) = app.run("library.acceptUpdates", json!({}))
-    {
-        let (c, s) = (v["components"].as_u64().unwrap_or(0), v["styles"].as_u64().unwrap_or(0));
-        let (c, s) = (trn("{n} components", c as usize, &[]), trn("{n} styles", s as usize, &[]));
-        app.toast(trf("Updated {components} and {styles}", &[("components", &c), ("styles", &s)]));
+    if crate::widgets::button(&mut child, tr("Review"), true, true).clicked() {
+        ui.data_mut(|d| d.insert_temp(review_id(), true));
     }
+}
+
+/// Accept the library updates of `assets` (all when `None`; `name` is the one asset's), and say
+/// what was updated.
+fn accept_updates(app: &mut FigApp, assets: Option<Vec<String>>, name: Option<String>) {
+    const CMD: &str = "library.acceptUpdates";
+    if crate::menus::dev_mode_refuses(app, CMD) {
+        return;
+    }
+    let params = assets.map_or_else(|| json!({}), |a| json!({"assets": a}));
+    let Some(v) = app.run(CMD, params) else { return };
+    app.toast(match name {
+        Some(name) => trf("Updated \"{name}\"", &[("name", &name)]),
+        None => {
+            let (c, s) = (v["components"].as_u64().unwrap_or(0), v["styles"].as_u64().unwrap_or(0));
+            let (c, s) = (trn("{n} components", c as usize, &[]), trn("{n} styles", s as usize, &[]));
+            trf("Updated {components} and {styles}", &[("components", &c), ("styles", &s)])
+        }
+    });
+}
+
+/// A view's header: Back (to the assets) at its start and `heading`; returns whether Back was
+/// clicked.
+fn view_header(ui: &mut Ui, w: f32, heading: &str) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let (hr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    // Mirrored, Back is at the header's right end and points right.
+    let rtl = rtl(ui);
+    let back = Rect::from_center_size(pos2(flip_x(rtl, hr, hr.min.x + 24.0), hr.center().y), vec2(24.0, 24.0));
+    let bresp = ui.interact(back, Id::unique("asset_libraries_back"), Sense::click()).tip(tr("Back to assets"));
+    if bresp.hovered() {
+        ui.painter().rect_filled(back, CornerRadius::same(5), t.hover);
+    }
+    icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(back), if rtl { Icon::ChevronRight } else { Icon::ChevronLeft }, t.icon);
+    let title_x = if rtl { back.min.x - 6.0 } else { back.max.x + 6.0 };
+    ui.painter().text(pos2(title_x, hr.center().y), start_align(rtl), heading, semibold(12.0), t.text);
+    bresp.clicked()
+}
+
+/// The updates view's controls: only the current page's assets, and Accept all (those listed).
+fn updates_controls(ui: &mut Ui, shown: &[&UpdateRow], on_page: bool, act: &mut Option<Act>) {
+    start_row(ui, |ui| {
+        if crate::widgets::checkbox(ui, on_page, tr("Only assets used on this page")) {
+            ui.data_mut(|d| d.insert_temp(on_page_id(), !on_page));
+        }
+    });
+    start_row(ui, |ui| {
+        if crate::widgets::button(ui, tr("Accept all"), true, !shown.is_empty()).clicked() {
+            // Filtered, only what shows; else everything, as the banner counts it.
+            let assets = on_page.then(|| shown.iter().map(|r| r.asset.clone()).collect());
+            *act = Some(Act::Accept(assets, None));
+        }
+    });
+    ui.add_space(4.0);
+}
+
+/// The updated assets, under their libraries' names: each with its version in this file beside
+/// the library's and an Accept button.
+fn update_list(
+    ui: &mut Ui,
+    w: f32,
+    listing: &Listing,
+    shown: &[&UpdateRow],
+    thumbs: &Thumbs,
+    wanted: &mut Vec<(Source, NodeId)>,
+    act: &mut Option<Act>,
+) {
+    let t = Tokens::get(ui.ctx());
+    let rtl = rtl(ui);
+    let cell_w = ((w - PAD * 2.0 - TILE_GAP) / 2.0).max(40.0);
+    let mut library = None;
+    for row in shown {
+        if library != Some(&row.library) {
+            library = Some(&row.library);
+            let name = listing.libraries.iter().find(|l| l.id == row.library).map_or(row.library.as_str(), |l| l.name.as_str());
+            crate::widgets::separator(ui);
+            title(ui, w, name);
+        }
+        // The name, with Accept at the row's end.
+        let (head, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+        let at = pos2(flip_x(rtl, head, head.min.x + PAD), head.center().y);
+        crate::bidi::paint_name_from(ui.painter(), at, rtl, &row.name, semibold(11.0), t.text, w - PAD * 2.0 - 72.0);
+        let end = flip_rect(rtl, head, Rect::from_min_max(pos2(head.max.x - PAD - 64.0, head.min.y + 2.0), pos2(head.max.x - PAD, head.max.y)));
+        let mut builder = egui::UiBuilder::new().max_rect(end).layout(egui::Layout::right_to_left(egui::Align::Min));
+        if rtl {
+            builder = builder.layout(egui::Layout::left_to_right(egui::Align::Min));
+        }
+        if crate::widgets::button(&mut ui.new_child(builder), tr("Accept"), false, true).clicked() {
+            *act = Some(Act::Accept(Some(vec![row.asset.clone()]), Some(row.name.clone())));
+        }
+        // This file's version beside the library's.
+        let cell_h = if matches!(row.preview, Preview::Component(..)) { 72.0 } else { 28.0 };
+        let (cells, _) = ui.allocate_exact_size(vec2(w, cell_h + 20.0), Sense::hover());
+        let old = (row.versions.0 > 0).then(|| trf("This file · v{v}", &[("v", &row.versions.0)]));
+        let captions = [old.unwrap_or_else(|| tr("Not in this file yet").to_string()), trf("Library · v{v}", &[("v", &row.versions.1)])];
+        for (k, caption) in captions.iter().enumerate() {
+            let r = flip_rect(
+                rtl,
+                cells,
+                Rect::from_min_size(pos2(cells.min.x + PAD + k as f32 * (cell_w + TILE_GAP), cells.min.y), vec2(cell_w, cell_h)),
+            );
+            ui.painter().rect_filled(r, CornerRadius::same(6), t.field);
+            preview(ui, r, &row.library, &row.preview, k == 1, thumbs, wanted);
+            let at = pos2(if rtl { r.max.x } else { r.min.x }, r.max.y + 10.0);
+            crate::bidi::paint_name_from(ui.painter(), at, rtl, caption, regular(10.0), t.text_secondary, cell_w);
+        }
+        ui.add_space(6.0);
+    }
+}
+
+/// One side of an update's preview in `r`: as in this file or, with `new`, in the library.
+fn preview(ui: &Ui, r: Rect, library: &str, p: &Preview, new: bool, thumbs: &Thumbs, wanted: &mut Vec<(Source, NodeId)>) {
+    let t = Tokens::get(ui.ctx());
+    match p {
+        Preview::Component(here, there) => {
+            let key = if new { (Source::Library(library.to_string()), *there) } else { (Source::Local, *here) };
+            match thumbs.map.get(&key).and_then(Option::as_ref) {
+                Some(tex) => {
+                    let size = tex.size_vec2();
+                    let fit = (r.width() - 12.0) / size.x;
+                    let fit = fit.min((r.height() - 12.0) / size.y).min(1.0 / ui.ctx().pixels_per_point());
+                    let img = Rect::from_center_size(r.center(), size * fit);
+                    ui.painter().image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                None => icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(20.0, 20.0)), Icon::Component, COMPONENT),
+            }
+            wanted.push(key);
+        }
+        Preview::Style(kinds) => {
+            if let Some(kind) = if new { &kinds.1 } else { &kinds.0 } {
+                style_icon(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), kind, t.icon_secondary);
+            }
+        }
+        Preview::Value(old, newer) => {
+            if let Some(v) = if new { newer } else { old } {
+                crate::variables_panel::read_only_value(ui, v, r);
+            }
+        }
+        Preview::None => {}
+    }
+}
+
+/// A style's mark: the first paint's swatch for a paint style, else its kind's icon.
+fn style_icon(painter: &egui::Painter, r: Rect, kind: &StyleKind, colour: Color32) {
+    let icon = match kind {
+        StyleKind::Paint { paints } => {
+            if let Some(p) = paints.first() {
+                crate::widgets::paint_swatch(painter, r, p);
+            }
+            return;
+        }
+        StyleKind::Text { .. } => Icon::Text,
+        StyleKind::Effect { .. } => Icon::Effects,
+        StyleKind::Grid { .. } => Icon::Grid,
+        StyleKind::Animation { .. } => Icon::Play,
+    };
+    icons::paint(painter, r, icon, colour);
 }
 
 /// A section title row.
@@ -568,21 +803,7 @@ fn style_rows(ui: &mut Ui, w: f32, src: &Source, list: &[StyleRow], act: &mut Op
             ui.painter().rect_filled(r.shrink2(vec2(8.0, 1.0)), CornerRadius::same(5), t.hover);
         }
         let icon_rect = Rect::from_center_size(pos2(flip_x(rtl, r, r.min.x + 22.0), r.center().y), vec2(14.0, 14.0));
-        let icon = match &s.kind {
-            StyleKind::Paint { paints } => {
-                if let Some(p) = paints.first() {
-                    crate::widgets::paint_swatch(ui.painter(), icon_rect, p);
-                }
-                None
-            }
-            StyleKind::Text { .. } => Some(Icon::Text),
-            StyleKind::Effect { .. } => Some(Icon::Effects),
-            StyleKind::Grid { .. } => Some(Icon::Grid),
-            StyleKind::Animation { .. } => Some(Icon::Play),
-        };
-        if let Some(i) = icon {
-            icons::paint(ui.painter(), icon_rect, i, t.icon_secondary);
-        }
+        style_icon(ui.painter(), icon_rect, &s.kind, t.icon_secondary);
         let at = pos2(flip_x(rtl, r, r.min.x + 40.0), r.center().y);
         crate::bidi::paint_name_from(ui.painter(), at, rtl, &s.name, regular(11.0), t.text, w - 40.0 - PAD);
         if resp.on_hover_text(trf("{name}\nClick to apply to the selection", &[("name", &s.name)])).clicked() {
@@ -666,9 +887,15 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let w = ui.available_width();
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
-    let revision = ds.revision;
-    let q = search_row(app, ui, w);
-    let key = (revision, q.clone(), libraries_key(app, &doc));
+    let (revision, page) = (ds.revision, ds.page);
+    let reviewing = ui.data(|d| d.get_temp::<bool>(review_id())).unwrap_or(false);
+    if reviewing && view_header(ui, w, tr("Library updates")) {
+        ui.data_mut(|d| d.insert_temp(review_id(), false));
+        return;
+    }
+    // The updates view lists every library, whatever the search.
+    let q = if reviewing { String::new() } else { search_row(app, ui, w) };
+    let key = (revision, q.clone(), libraries_key(app, &doc), page);
     let listing_id = Id::unique("asset_listing");
     let listing = match ui.data(|d| d.get_temp::<Arc<Listing>>(listing_id)) {
         Some(l) if l.key == key => l,
@@ -678,8 +905,14 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             l
         }
     };
-    if listing.updates > 0 {
-        updates_banner(app, ui, w, listing.updates);
+    let on_page = ui.data(|d| d.get_temp::<bool>(on_page_id())).unwrap_or(false);
+    let shown: Vec<&UpdateRow> = listing.updates.iter().filter(|r| !on_page || r.on_page).collect();
+    let mut act = None;
+    if reviewing {
+        crate::widgets::separator(ui);
+        updates_controls(ui, &shown, on_page, &mut act);
+    } else if !listing.updates.is_empty() {
+        updates_banner(ui, w, listing.updates.len());
     }
     let mut thumbs: Thumbs = ui.data(|d| d.get_temp(Id::unique("asset_thumbs"))).unwrap_or_default();
     let mut sources: Vec<(Source, Arc<Document>)> = vec![(Source::Local, doc.clone())];
@@ -688,8 +921,14 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let mut wanted = Vec::new();
     let collapsed_id = Id::unique("asset_collapsed_libraries");
     let collapsed: HashSet<String> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
-    let mut act = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if reviewing {
+            if shown.is_empty() {
+                hint(ui, if on_page { tr("No asset used on this page has an update.") } else { tr("Every library asset is up to date.") });
+            }
+            update_list(ui, w, &listing, &shown, &thumbs, &mut wanted, &mut act);
+            return;
+        }
         title(ui, w, tr("Local components"));
         if listing.local.is_empty() {
             if q.is_empty() {
@@ -748,6 +987,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 app.run("component.hideWhenPublishing", json!({"ids": [id], "on": on}));
             }
         }
+        Some(Act::Accept(assets, name)) => accept_updates(app, assets, name),
         Some(Act::Toggle(id)) => {
             let mut c = collapsed;
             if !c.remove(&id) {
@@ -886,20 +1126,8 @@ struct PublishForm {
 
 /// The libraries view: publish this file, and the library files this file uses.
 fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (hr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-    // Mirrored, Back is at the header's right end and points right.
-    let rtl = rtl(ui);
-    let back = Rect::from_center_size(pos2(flip_x(rtl, hr, hr.min.x + 24.0), hr.center().y), vec2(24.0, 24.0));
-    let bresp = ui.interact(back, Id::unique("asset_libraries_back"), Sense::click()).tip(tr("Back to assets"));
-    if bresp.hovered() {
-        ui.painter().rect_filled(back, CornerRadius::same(5), t.hover);
-    }
-    icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(back), if rtl { Icon::ChevronRight } else { Icon::ChevronLeft }, t.icon);
-    let title_x = if rtl { back.min.x - 6.0 } else { back.max.x + 6.0 };
-    ui.painter().text(pos2(title_x, hr.center().y), start_align(rtl), tr("Libraries"), semibold(12.0), t.text);
-    if bresp.clicked() {
+    if view_header(ui, w, tr("Libraries")) {
         app.ui.libraries = false;
         return;
     }

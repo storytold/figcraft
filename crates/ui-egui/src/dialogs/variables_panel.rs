@@ -1944,7 +1944,7 @@ fn alpha_text(ui: &Ui, c: &figcraft_color::Color, body: Rect) {
 }
 
 /// A value that only shows (a library's): its swatch and hex for colours, else its text.
-fn read_only_value(ui: &Ui, val: &VariableValue, body: Rect) {
+pub(crate) fn read_only_value(ui: &Ui, val: &VariableValue, body: Rect) {
     let swatch = match val {
         VariableValue::Color(c) => Some(*c),
         _ => None,

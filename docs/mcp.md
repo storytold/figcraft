@@ -1784,9 +1784,13 @@ name and sets them this way);
   file (an extended one included), and the extension follows its edits at once (values, new
   variables and modes, renames). The Variables editor offers Extend collection on a collection's
   row (this file's or a library's) and marks overridden values, with a reset button.
-- **Update**: `library.updates` lists the components, styles, variable collections and variables
-  with a newer published version; `library.acceptUpdates {ids? (library ids)}` pulls them in,
-  keeping instance overrides; bound layers, aliases and explicit modes follow the updated values.
+- **Update**: `library.updates {page?}` lists the components, styles, variable collections and
+  variables with a newer published version, each with its `version` here and the library's
+  `newVersion` (with `page: true`, only those layers of the current page use);
+  `library.acceptUpdates {ids? (library ids), assets? (asset ids)}` pulls them in, keeping instance
+  overrides; bound layers, aliases and explicit modes follow the updated values. With `assets`
+  (each row's `id` from `library.updates`, or its `key` when it has none) only those assets are
+  pulled in, with what they use, and the rest stay offered.
 - **Paste between files**: instances copied from another open file (`edit.copy` there, `edit.paste`
   here) follow their mains: library components join (or bring along) this file's copies of the
   same library, components the other file publishes as a library are used from it (and that

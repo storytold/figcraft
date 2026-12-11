@@ -12,8 +12,8 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 
 use super::CommandSpec;
 use crate::library::{
-    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, import, import_styles, import_variables,
-    is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
+    Pending, Selection, absolute_path, accept_pending, asset_root, default_selection, find_link, import, import_styles, import_variables,
+    is_remote_variable, page_uses, pending, prune, publish, publishable, published_collections, published_variables,
 };
 use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.updates",
             "Library updates",
-            "{}  → the components, styles, variable collections and variables with a newer published version, and variables new to a library collection this file extends (listed without an `id`: no copy yet)",
+            "{page? (true: only the assets layers of the current page use)}  → the components, styles, variable collections and variables with a newer published version, each with its `version` here and the library's `newVersion`, and variables new to a library collection this file extends (listed without an `id`: no copy yet)",
             false,
             updates
         ),
@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.acceptUpdates",
             "Accept library updates",
-            "{ids? [library ids; all when omitted]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
+            "{ids? [library ids; all when omitted], assets? [updated assets as library.updates lists them: each one's `id`, or its `key` when it has none; only these, with what they use, are pulled in and the rest stay offered]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
             true,
             accept
         ),
@@ -857,7 +857,11 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"removed": id}))
 }
 
-fn updates(s: &mut Session, _p: &Value) -> Result<Value> {
+fn updates(s: &mut Session, p: &Value) -> Result<Value> {
+    let used = match boolean(p, "page") {
+        Some(true) => Some(page_uses(s.doc()?, s.page()?)),
+        _ => None,
+    };
     let links = s.doc()?.libraries.enabled.clone();
     let (mut out, mut errors, mut count) = (Vec::new(), Vec::new(), 0);
     for l in links {
@@ -872,28 +876,49 @@ fn updates(s: &mut Session, _p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        let p = pending(s.doc()?, &lib);
+        let mut p = pending(s.doc()?, &lib);
+        if let Some(used) = &used {
+            p.retain(|id| used.contains(id));
+        }
         if p.is_empty() {
             continue;
         }
         count += p.count();
         let m = &lib.manifest;
         let name = |r: &ImportedComponent| m.component(r.key).map(|a| a.name.clone()).unwrap_or_default();
-        let rows = |list: &[ImportedRecord], name: &dyn Fn(&str) -> Option<String>| {
-            // A variable new to an extended collection has no copy yet: no `id`.
-            list.iter().map(|r| json!({"id": (!r.local.is_empty()).then_some(&r.local), "key": r.key, "name": name(&r.key)})).collect::<Vec<_>>()
+        let rows = |list: &[ImportedRecord], of: &dyn Fn(&str) -> Option<(String, u64)>| {
+            list.iter()
+                .map(|r| {
+                    let (name, newer) = of(&r.key).unwrap_or_default();
+                    // A variable new to an extended collection has no copy yet: no `id`.
+                    json!({"id": (!r.local.is_empty()).then_some(&r.local), "key": r.key, "name": name, "version": r.version, "newVersion": newer})
+                })
+                .collect::<Vec<_>>()
         };
+        let components = p
+            .components
+            .iter()
+            .map(|r| json!({"id": r.root, "key": r.key, "name": name(r), "version": r.version, "newVersion": m.component(r.key).map(|a| a.version)}));
         out.push(json!({
             "id": l.id,
             "name": m.name,
             "version": m.version,
-            "components": p.components.iter().map(|r| json!({"id": r.root, "key": r.key, "name": name(r)})).collect::<Vec<_>>(),
-            "styles": rows(&p.styles, &|k| m.style(k).map(|x| x.name.clone())),
-            "collections": rows(&p.collections, &|k| m.collection(k).map(|x| x.name.clone())),
-            "variables": rows(&p.variables, &|k| m.variable(k).map(|x| x.name.clone())),
+            "components": components.collect::<Vec<_>>(),
+            "styles": rows(&p.styles, &|k| m.style(k).map(|x| (x.name.clone(), x.version))),
+            "collections": rows(&p.collections, &|k| m.collection(k).map(|x| (x.name.clone(), x.version))),
+            "variables": rows(&p.variables, &|k| m.variable(k).map(|x| (x.name.clone(), x.version))),
         }));
     }
     Ok(json!({"count": count, "libraries": out, "errors": errors}))
+}
+
+/// An asset id as `library.acceptUpdates` takes it: a string, or a component's layer id number.
+fn asset_param(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => n.as_u64().map(|n| n.to_string()),
+        _ => None,
+    }
 }
 
 fn accept(s: &mut Session, p: &Value) -> Result<Value> {
@@ -904,6 +929,16 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`ids` must be an array of library ids")),
         None => None,
     };
+    let assets = match get(p, "assets") {
+        None => None,
+        Some(v) => {
+            let list = match v {
+                Value::Array(a) => a.iter().map(asset_param).collect::<Option<BTreeSet<String>>>(),
+                one => asset_param(one).map(|x| BTreeSet::from([x])),
+            };
+            Some(list.ok_or_else(|| bad(cmd, "`assets` must be asset ids (library.updates lists them)"))?)
+        }
+    };
     let links: Vec<LibraryLink> = match &named {
         Some(keys) => keys
             .iter()
@@ -911,7 +946,8 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
             .collect::<Result<_>>()?,
         None => s.doc()?.libraries.enabled.clone(),
     };
-    let (mut done, mut skipped) = (Pending::default(), Vec::new());
+    // Every library is read first, so an asset nothing offers fails before anything changes.
+    let (mut todo, mut skipped) = (Vec::new(), Vec::new());
     for l in links {
         let lib = match library(s, cmd, &json!({"library": l.id})) {
             Ok((_, lib)) => lib,
@@ -921,7 +957,24 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Err(e) => return Err(e),
         };
-        let p = accept_updates(s.doc_mut()?, &lib)?;
+        let mut p = pending(s.doc()?, &lib);
+        if let Some(a) = &assets {
+            p.retain(|id| a.contains(id));
+            if p.is_empty() {
+                continue;
+            }
+        }
+        todo.push((lib, p));
+    }
+    if let Some(a) = &assets {
+        let offered: BTreeSet<String> = todo.iter().flat_map(|(_, p)| p.ids()).collect();
+        if let Some(gone) = a.iter().find(|id| !offered.contains(*id)) {
+            return Err(bad(cmd, format!("no update of asset `{gone}` is offered (library.updates lists them)")));
+        }
+    }
+    let mut done = Pending::default();
+    for (lib, p) in todo {
+        let p = accept_pending(s.doc_mut()?, &lib, p)?;
         done.components.extend(p.components);
         done.styles.extend(p.styles);
         done.collections.extend(p.collections);

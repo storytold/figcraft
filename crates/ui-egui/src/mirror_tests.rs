@@ -464,7 +464,7 @@ fn a_mirrored_assets_tile_drags_onto_the_canvas() {
 }
 
 /// A row's end buttons go to its left end when mirrored: the "Library updates available"
-/// banner's Update button, and in the libraries view an enabled library's Remove button (and
+/// banner's Review button, and in the libraries view an enabled library's Remove button (and
 /// Back at the header's start), each as far from the panel's start edge as in English.
 #[test]
 fn mirrored_assets_rows_end_on_the_left() {
@@ -497,11 +497,11 @@ fn mirrored_assets_rows_end_on_the_left() {
         u.app.ui.mirrored = mirrored;
         u.frame(vec![]);
         let shapes = painted_shapes(&mut u);
-        let (_, update) = text_span(&u, &shapes, "Update");
+        let (_, update) = text_span(&u, &shapes, "Review");
         let (title, _) = text_span(&u, &shapes, "Library updates available");
         let (_, right) = assets_panel(&u);
         let update_x = from_start(&u, update.center().x);
-        assert_eq!(update.center().x < right - 120.0, mirrored, "mirrored: {mirrored}, Update at the banner's end");
+        assert_eq!(update.center().x < right - 120.0, mirrored, "mirrored: {mirrored}, Review at the banner's end");
         u.app.ui.libraries = true;
         u.frame(vec![]);
         let back = crate::panel_width_tests::control(&mut u, Role::Button, "Back to assets").expect("Back");

@@ -415,14 +415,16 @@ fn dev_mode_assets_panel_accepts_no_library_updates() {
     u.app.ui.left_tab = crate::LeftTab::Assets;
     u.app.ui.right_tab = crate::RightTab::Inspect;
     let updates = |u: &mut crate::layers_drag_tests::Ui| u.app.session.execute("library.updates", &json!({})).unwrap()["count"].as_u64();
-    let update = |u: &mut crate::layers_drag_tests::Ui| {
+    let click = |u: &mut crate::layers_drag_tests::Ui, text: &str| {
         let s = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
-        let at = crate::live_tests::text_center(&s, "Update");
+        let at = crate::live_tests::text_center(&s, text);
         u.button(at, true);
         u.button(at, false);
         u.frame(vec![]);
     };
+    let update = |u: &mut crate::layers_drag_tests::Ui| click(u, "Accept all");
     assert_eq!(updates(&mut u), Some(1));
+    click(&mut u, "Review");
     update(&mut u);
     assert_eq!(updates(&mut u), Some(1), "Update in Dev Mode pulls nothing in");
     assert!(u.app.ui.toast.as_ref().is_some_and(|(m, _)| m.contains("Shift+D")));
