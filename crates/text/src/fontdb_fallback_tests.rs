@@ -43,6 +43,12 @@ pub(crate) fn kern_pair(left: char, right: char, x: i16) -> (u16, Vec<u8>) {
 
 /// [`synthetic_font_with_advance`] with `gsub` and `gpos` features.
 pub(crate) fn synthetic_font_with(family: &str, advance: u16, gsub: &[SyntheticFeature], gpos: &[SyntheticFeature]) -> Vec<u8> {
+    synthetic_font_mapping(family, advance, gsub, gpos, None)
+}
+
+/// [`synthetic_font`] that also maps `extra` (any plane) to the glyph of '!', through a format 12
+/// cmap subtable beside the BMP one.
+fn synthetic_font_mapping(family: &str, advance: u16, gsub: &[SyntheticFeature], gpos: &[SyntheticFeature], extra: Option<char>) -> Vec<u8> {
     let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
     let glyphs: u16 = 1 + (0x7E - 0x20 + 1);
     let mut head = Vec::new();
@@ -71,13 +77,27 @@ pub(crate) fn synthetic_font_with(family: &str, advance: u16, gsub: &[SyntheticF
     }
     let loca = vec![0; 2 * (usize::from(glyphs) + 1)];
     let glyf = vec![0; 4];
-    // cmap: one Windows Unicode BMP subtable, format 4, 0x20..=0x7E → glyphs 1.. plus the end segment.
+    // cmap: a Windows Unicode BMP subtable, format 4, 0x20..=0x7E → glyphs 1.. plus the end segment;
+    // with `extra`, a full-repertoire one, format 12, with those and `extra`.
     let mut cmap = Vec::new();
-    for x in [0u16, 1, 3, 1, 0, 12] {
+    let subtables = 1 + u16::from(extra.is_some());
+    for x in [0u16, subtables, 3, 1, 0, 4 + 8 * subtables] {
         be16(&mut cmap, x);
+    }
+    if extra.is_some() {
+        for x in [3u16, 10, 0, 4 + 8 * subtables + 32] {
+            be16(&mut cmap, x);
+        }
     }
     for x in [4u16, 32, 0, 4, 4, 1, 0, 0x7E, 0xFFFF, 0, 0x20, 0xFFFF, (1i16 - 0x20) as u16, 1, 0, 0] {
         be16(&mut cmap, x);
+    }
+    if let Some(c) = extra {
+        let groups = [[0x20, 0x7E, 1], [c as u32, c as u32, u32::from(synthetic_gid('!'))]];
+        cmap.extend_from_slice(&[0, 12, 0, 0]); // format 12, reserved
+        for x in [16 + 12 * groups.len() as u32, 0, groups.len() as u32].into_iter().chain(groups.into_iter().flatten()) {
+            cmap.extend_from_slice(&x.to_be_bytes());
+        }
     }
     let strings = [(1u16, family.to_string()), (2, "Regular".into()), (6, family.replace(' ', "") + "-Regular")];
     let mut name = Vec::new();
@@ -191,8 +211,13 @@ impl Fonts {
 
     /// Write a font file named `file`.
     fn file(&self, file: &str) -> PathBuf {
+        self.write(file, synthetic_font("Synthetic"))
+    }
+
+    /// Write `bytes` as a font file named `file`.
+    fn write(&self, file: &str, bytes: Vec<u8>) -> PathBuf {
         let path = self.0.join(file);
-        std::fs::write(&path, synthetic_font("Synthetic")).unwrap();
+        std::fs::write(&path, bytes).unwrap();
         path
     }
 }
@@ -273,18 +298,38 @@ fn fallback_faces_are_worked_out_once_until_fonts_change() {
 
 #[test]
 fn apple_symbols_fall_back_to_sf_pro_or_the_system_font_it_names() {
-    // #3567: Apple's symbols are private-use characters an SF Compact face may lack; the macOS
-    // system font (SF Pro by its own name) has them, after every other fallback.
+    // #3567: Apple's symbols are private-use characters (U+100000 on) an SF Compact face may lack;
+    // the macOS system font (SF Pro by its own name) has them, after every other fallback.
+    const DELETE: char = '\u{100000}';
     let fonts = Fonts::new();
+    let symbols = |file: &str| fonts.write(file, synthetic_font_mapping("Synthetic", 500, &[], &[], Some(DELETE)));
     let mut db = FontDb::default();
     scanned(&mut db, "Apple Symbols", &[("Regular", fonts.file("Symbols.ttf").as_path())]);
-    scanned(&mut db, "System Font", &[("Regular", fonts.file("SFNS.ttf").as_path())]);
+    scanned(&mut db, "System Font", &[("Regular", symbols("SFNS.ttf").as_path())]);
     scanned(&mut db, "SF Compact", &[("Regular", fonts.file("SFCompact.ttf").as_path())]);
-    let families = |db: &mut FontDb| db.fallbacks().iter().map(|f| f.family.clone()).collect::<Vec<_>>();
-    assert_eq!(families(&mut db), ["Apple Symbols", "System Font"]);
+    // The glyph shaping `face` gives the symbol.
+    let shaped = |face: &Face| {
+        let hb = face.hb().unwrap();
+        let mut buf = harfrust::UnicodeBuffer::new();
+        buf.push_str(&DELETE.to_string());
+        buf.guess_segment_properties();
+        face.shaper.shaper(&hb).build().shape(buf, harfrust::ShapeOptions::new()).glyph_infos().first().map(|g| g.glyph_id)
+    };
+    let compact = db.find("SF Compact", "Regular").unwrap();
+    assert_eq!(shaped(&compact), Some(0), "SF Compact lacks the symbol");
+    // The face the layout draws the symbol with, and its glyph.
+    let drawn = |db: &mut FontDb| {
+        let face = crate::layout::pick_cluster_face(&[DELETE], &compact, &[], &db.fallbacks(), |f, c| f.has_char(c), |f| f.has_color()).clone();
+        (face.family.clone(), shaped(&face).unwrap_or(0))
+    };
+    let (family, gid) = drawn(&mut db);
+    assert_eq!(family, "System Font");
+    assert_ne!(gid, 0, "the symbol draws, not the missing glyph");
     // An installed SF Pro is used by its own name.
-    scanned(&mut db, "SF Pro", &[("Regular", fonts.file("SF-Pro.ttf").as_path())]);
-    assert_eq!(families(&mut db), ["Apple Symbols", "SF Pro"]);
+    scanned(&mut db, "SF Pro", &[("Regular", symbols("SF-Pro.ttf").as_path())]);
+    let (family, gid) = drawn(&mut db);
+    assert_eq!(family, "SF Pro");
+    assert_ne!(gid, 0);
 }
 
 #[test]
