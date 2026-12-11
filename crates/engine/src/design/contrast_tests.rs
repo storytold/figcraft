@@ -160,3 +160,53 @@ fn level_lines_part_the_passing_colours_from_the_failing_ones() {
     // At 1:1 every colour passes: no line.
     assert!(probe.level_lines(210.0, 1.0, 1.0, 24).is_empty());
 }
+
+#[test]
+fn a_category_picked_by_hand_sets_the_ratio_needed() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Grey", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#777777"}})));
+    let auto = contrast(&mut s, t);
+    assert_eq!((auto["category"].as_str(), auto["passes"]["AA"].as_bool()), (Some("normal"), Some(false)), "{auto}");
+    let graphics = ex(&mut s, "inspect.contrast", json!({"id": t, "category": "graphics"}));
+    assert!(graphics["needed"]["AA"].as_f64() < auto["needed"]["AA"].as_f64(), "graphics need less than normal text: {graphics}");
+    assert_eq!(graphics["passes"]["AA"].as_bool(), Some(true), "{graphics}");
+    assert!(s.execute("inspect.contrast", &json!({"id": t, "category": "huge"})).is_err(), "an unknown category is refused");
+}
+
+#[test]
+fn the_nearest_passing_colour_passes_and_no_passing_step_is_nearer() {
+    use figcraft_color::{Color, Hsb};
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Hi", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#4A90E2"}})));
+    let r = contrast(&mut s, t);
+    assert_eq!(r["passes"]["AA"].as_bool(), Some(false), "{r}");
+    let hex = r["nearest"]["AA"].as_str().unwrap().to_string();
+    ex(&mut s, "node.set", json!({"id": t, "props": {"fill": hex}}));
+    assert_eq!(contrast(&mut s, t)["passes"]["AA"].as_bool(), Some(true), "{hex} passes once set");
+    // No step of the colour area that passes is nearer the original than the fix.
+    let from = Hsb::from_color(Color::from_hex("#4A90E2").unwrap());
+    let probe = super::contrast::probe(s.doc().unwrap(), t, None, None).unwrap();
+    let far = |c: Hsb| (c.s - from.s).powi(2) + (c.b - from.b).powi(2);
+    let fixed = far(Hsb::from_color(Color::from_hex(&hex).unwrap()));
+    for i in 0..=100u8 {
+        for k in 0..=100u8 {
+            let step = Hsb { h: from.h, s: f32::from(i) / 100.0, b: f32::from(k) / 100.0 };
+            let [r, g, b, _] = step.to_color().to_rgba8();
+            if probe.contrast(Color::from_rgba8(r, g, b, 255)).ratio >= 4.5 {
+                // Within a half step: hex rounds the fix to 8 bits a channel.
+                assert!(far(step).sqrt() >= fixed.sqrt() - 0.005, "{step:?} passes and is nearer than {hex}");
+            }
+        }
+    }
+}
+
+#[test]
+fn no_nearest_colour_when_none_of_its_hue_passes() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#808080");
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Hi", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#777777"}})));
+    let r = contrast(&mut s, t);
+    assert!(r["nearest"]["AA"].is_string() && r["nearest"]["AAA"].is_null(), "black reaches 4.5:1 on mid grey, nothing reaches 7:1: {r}");
+}
