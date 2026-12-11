@@ -44,12 +44,6 @@ web-time = "1.1.0"
 # handle anchored at the write root, so a concurrent symlink swap can't redirect them
 # outside it (#3559).
 cap-std = "4"
-
-# Handle-relative mkdir/rename/rmdir for confined writes under network-share roots,
-# where cap-primitives' path-building operations fail (see `is_unc_root` in
-# file_access). Windows-only FFI is quarantined in that crate.
-[target.'cfg(all(windows, not(target_arch = "wasm32")))'.dependencies]
-figcraft-winrel = { workspace = true }
 # `motion.export {format: "mp4"}`: the H.264 encoder, left out of the browser build's size.
 figcraft-format = { workspace = true, features = ["mp4-encode"] }
 craft-font-store = { workspace = true, features = ["bundled-index"] }
