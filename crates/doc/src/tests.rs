@@ -1220,5 +1220,9 @@ fn a_one_sided_border_is_hit_across_its_width() {
             assert_eq!(hit(y), Some(r), "{align:?} y {y}");
         }
         assert_eq!(hit(outside), None, "{align:?} y {outside}");
+        // Outline mode draws no border widths: only the box's own outline is hit.
+        let outlined = |y: f64| crate::geometry::hit_outlines(&d, p, figcraft_geom::Point::new(50.0, y), 2.0, None, Default::default());
+        assert_eq!(outlined(60.0), Some(r), "{align:?}");
+        assert_eq!(outlined(50.0), None, "{align:?}");
     }
 }

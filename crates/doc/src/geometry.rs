@@ -104,7 +104,11 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol_l * STROKE_REACH } else { tol_l });
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
-        _ => shape_path(n).is_some_and(|path| hits_path(n, &path, lp, tol_l, !outline && is_closed(n) && fills_point(n, &path, lp), image)),
+        // Outline mode shows no border widths, so there only the outline counts.
+        _ => {
+            (!outline && hits_side_strokes(n, lp, tol_l))
+                || shape_path(n).is_some_and(|path| hits_path(n, &path, lp, tol_l, !outline && is_closed(n) && fills_point(n, &path, lp), image))
+        }
     }
 }
 
@@ -123,9 +127,6 @@ fn fills_point(n: &Node, path: &BezPath, lp: Point) -> bool {
 fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image: ImageCoverage) -> bool {
     let filled = n.fills.iter().any(|f| f.visible);
     if inside && (if filled { fills_cover(n, lp, image) } else { !n.has_visible_stroke() }) {
-        return true;
-    }
-    if hits_side_strokes(n, lp, tol) {
         return true;
     }
     // Only a stroke with nothing filled gets the wider band: a filled shape's edge keeps the plain one.
