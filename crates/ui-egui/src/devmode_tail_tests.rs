@@ -276,7 +276,7 @@ fn measurements_kept_on_the_canvas_show_until_hidden_and_follow_their_layers() {
     let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
     let mut u = Ui::new(s);
     u.run("devMode.addMeasurement", json!({"from": a, "to": b}));
-    let labels = |u: &Ui| crate::dev_mode::saved_lines(&u.app).filter_map(|g| g.label.clone()).collect::<Vec<_>>();
+    let labels = |u: &Ui| crate::dev_mode::saved_lines(&u.app).filter_map(|(_, g)| g.label.clone()).collect::<Vec<_>>();
     u.frame(vec![]);
     assert_eq!(labels(&u), ["20"], "the design shows them too");
     // View ▸ Measurements hides them; the file keeps them.
@@ -319,7 +319,7 @@ fn callouts_and_measurements_are_dragged_relabelled_and_removed_on_the_canvas() 
     u.frames(2, Vec::new);
     let zoom = u.app.session.ds().unwrap().view.zoom;
     let line_mid = |u: &Ui| {
-        let g = crate::dev_mode::saved_lines(&u.app).find(|g| g.label.is_some()).cloned().unwrap();
+        let g = crate::dev_mode::saved_lines(&u.app).map(|(_, g)| g).find(|g| g.label.is_some()).cloned().unwrap();
         u.app.to_screen((g.x0 + g.x1) / 2.0, (g.y0 + g.y1) / 2.0)
     };
     let measurement = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().measurements.first().cloned();
@@ -329,7 +329,7 @@ fn callouts_and_measurements_are_dragged_relabelled_and_removed_on_the_canvas() 
     let off = measurement(&u).unwrap().offset;
     assert!(off > 0.0 && (off - 40.0 / zoom).abs() <= 1.0, "{off} after 40 px at zoom {zoom}");
     assert!((line_mid(&u).x - (mid.x + 40.0)).abs() <= zoom as f32 + 0.5, "drawn where it was let go");
-    assert_eq!(u.app.ui.dev.picked.as_ref().map(|p| p.0), Some(Picked::Measurement(a, 0)));
+    assert!(matches!(u.app.ui.dev.picked, Some((Picked::Measurement(from, 0, _), _)) if from == a));
     // A double-click edits its label over it.
     let mid = line_mid(&u);
     for pressed in [true, false, true, false] {
@@ -370,6 +370,87 @@ fn callouts_and_measurements_are_dragged_relabelled_and_removed_on_the_canvas() 
     u.button(callout, true);
     u.button(callout, false);
     assert!(u.app.ui.dev.picked.is_none());
+}
+
+/// The middle of the first labelled line of `a`'s measurements for which `which` holds, on screen.
+fn kept_line(u: &Ui, which: impl Fn(&figcraft_engine::snap::Guide) -> bool) -> egui::Pos2 {
+    let g = crate::dev_mode::saved_lines(&u.app).map(|(_, g)| g).find(|g| g.label.is_some() && which(g)).cloned().unwrap();
+    u.app.to_screen((g.x0 + g.x1) / 2.0, (g.y0 + g.y1) / 2.0)
+}
+
+#[test]
+fn a_measurement_moves_across_the_line_it_was_grabbed_by() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    // To the frame around it: level lines to its left and right, upright ones above and below.
+    u.run("devMode.addMeasurement", json!({"from": a}));
+    u.frames(2, Vec::new);
+    let zoom = u.app.session.ds().unwrap().view.zoom;
+    let offset = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().measurements[0].offset;
+    // An upright line dragged sideways moves; so does a level one dragged down.
+    let upright = kept_line(&u, |g| g.x0 == g.x1);
+    drag(&mut u, upright, upright + egui::vec2(40.0, 0.0));
+    let first = offset(&u);
+    assert!(first > 0.0 && (first - 40.0 / zoom).abs() <= 1.0, "{first} after 40 px sideways at zoom {zoom}");
+    u.frames(2, Vec::new);
+    let level = kept_line(&u, |g| g.y0 == g.y1);
+    drag(&mut u, level, level + egui::vec2(0.0, 40.0));
+    assert!(offset(&u) > first, "{} after 40 px down", offset(&u));
+}
+
+#[test]
+fn what_is_picked_on_the_canvas_stays_itself_when_an_earlier_one_goes() {
+    use figcraft_doc::Side;
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    for side in ["top", "left", "right"] {
+        u.run("devMode.addMeasurement", json!({"from": a, "side": side}));
+    }
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    // The left side picked on the canvas, then the top one removed elsewhere (as from the Inspect
+    // tab or an agent): Delete still removes the left one, now first in the list.
+    let left = kept_line(&u, |g| g.x0 == g.x1 && g.x0 == 40.0);
+    u.button(left, true);
+    u.button(left, false);
+    u.run("devMode.removeMeasurement", json!({"from": a, "index": 0}));
+    u.frame(vec![]);
+    u.key(left, egui::Key::Delete);
+    let sides: Vec<_> = u.app.session.doc().unwrap().node(a).unwrap().measurements.iter().map(|m| m.side).collect();
+    assert_eq!(sides, [Some(Side::Right)]);
+    // Picked, then removed elsewhere: Delete has nothing to remove and leaves the other alone.
+    let right = kept_line(&u, |g| g.x0 == g.x1);
+    u.button(right, true);
+    u.button(right, false);
+    u.run("devMode.removeMeasurement", json!({"from": a, "index": 0}));
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "bottom"}));
+    u.key(right, egui::Key::Delete);
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().measurements.len(), 1);
+}
+
+#[test]
+fn a_drag_let_go_off_the_canvas_lands_where_it_left_it() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "left"}));
+    u.frames(2, Vec::new);
+    let line = kept_line(&u, |_| true);
+    u.button(line, true);
+    u.frame(vec![egui::Event::PointerMoved(line + egui::vec2(30.0, 0.0))]);
+    // Out over the panel on the left, and let go there.
+    let outside = egui::pos2(u.app.canvas.rect.min.x - 20.0, line.y);
+    u.frame(vec![egui::Event::PointerMoved(outside)]);
+    u.button(outside, false);
+    u.frames(2, Vec::new);
+    let m = &u.app.session.doc().unwrap().node(a).unwrap().measurements[0];
+    assert!(m.offset > 0.0, "kept where the pointer last was on the canvas: {}", m.offset);
+    assert!(!crate::dev_mode::pressing(&u.app));
 }
 
 /// A file dropped with its contents and no file on disk.

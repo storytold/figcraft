@@ -1,4 +1,4 @@
-//! The Measurement tool (Shift+M): a press on a layer starts at its nearest side; releasing over
+//! The Measurement tool (toolbar and Actions; no key): a press on a layer starts at its nearest side; releasing over
 //! another layer keeps a measurement from that side to the other layer's nearest parallel side,
 //! releasing over empty canvas measures to the same side's match on the layer around it, and a
 //! click (no drag) measures the side's own length. Each is a `devMode.addMeasurement`, so it is
@@ -85,7 +85,9 @@ impl Session {
                 let Gesture::Measure { from, side, start } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
                 self.tool.overlay.guides.clear();
                 self.tool.overlay.measure_box = None;
-                if let Some(m) = self.measure_target(ev, from, side, start) {
+                // Sides that line up have no distance to keep (the preview showed none either).
+                let doc = &self.ds()?.doc;
+                if let Some(m) = self.measure_target(ev, from, side, start).filter(|m| lines(doc, from, m).iter().any(|g| g.label.is_some())) {
                     let p = json!({"from": from, "side": m.side, "to": m.to, "toSide": m.to_side});
                     let r = self.execute("devMode.addMeasurement", &p)?;
                     self.request_ui("measurement.select", json!({"from": r["from"], "index": r["index"]}));

@@ -368,8 +368,9 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         if !ctx.input(|i| pan_button_down(i) || i.pointer.primary_down()) {
             app.canvas.middle_pan = None;
         }
-        // So is a handle drag.
+        // So is a handle drag, and a callout or measurement dragged off it.
         crate::handles::end_released_drag(app, &ctx);
+        crate::dev_mode::end_released(app, &ctx);
         return true;
     };
     // A press on the canvas gives the keyboard back to it (arrows nudge again).

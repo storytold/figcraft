@@ -283,6 +283,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("a layer starts at most {MAX_PER_LAYER} measurements")));
     }
     let drawn = lines(doc, from, &m);
+    if m.to_side.is_some() && !drawn.iter().any(|g| g.label.is_some()) {
+        return Err(bad(cmd, "those sides line up: there is no distance between them to measure"));
+    }
     let n = s.doc_mut()?.get_mut(from)?;
     n.measurements.push(m);
     Ok(json!({"from": from, "index": n.measurements.len() - 1, "lines": drawn}))

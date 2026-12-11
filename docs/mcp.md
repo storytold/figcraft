@@ -3024,12 +3024,15 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   same two layers (or sides) are measured once (either way round), a layer starts at most 64. One
   whose other layer was deleted or moved to another page isn't listed or drawn (an undo brings it
   back); a copy keeps the side measurements and those to layers copied with it. The Measurement
-  tool (`tool.measure`, Shift+M) places them on the canvas: a press on a layer starts at its nearest
-  side, releasing over another layer measures to that layer's nearest parallel side, over empty
-  canvas to the layer around it, and a click measures the side's own length; the app then picks the
-  new one. In the app they show in the design and in Developer Mode while View ▸ Measurements
-  (`view.measurements {on?}`) is on: a click picks one (Delete or Backspace removes it, Escape lets
-  it go), a drag moves its lines off the layers, a double-click edits its label on the canvas and a
+  tool (`tool.measure`, in the toolbar and Actions; no key, Shift+M is the shape builder's) places
+  them on the canvas: a press on a layer starts at its nearest side, releasing over another layer
+  measures to that layer's nearest parallel side, over empty canvas to the layer around it, and a
+  click measures the side's own length; the app then picks the new one. Sides that line up are
+  refused (`toSide` with no distance between them), and the tool keeps nothing there. In the app
+  they show in the design and in Developer Mode while View ▸ Measurements (`view.measurements
+  {on?}`) is on: a click on a line or its label picks one (Delete or Backspace removes it, Escape
+  lets it go), a drag moves its lines off the layers across the line grabbed, a double-click edits
+  its label on the canvas and a
   right-click offers Edit label, Reset label, Reset position and Remove. The Inspect tab lists them
   (with nothing selected, every one on the page), selects a measurement's layer on a click, edits a
   label, resets label and position, removes one with −, and places new ones from its Add

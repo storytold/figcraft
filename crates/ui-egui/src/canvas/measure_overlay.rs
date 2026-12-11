@@ -5,12 +5,16 @@
 use egui::{Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use crate::FigApp;
+use crate::dev_mode::Picked;
 use crate::theme::{Tokens, semibold};
 
 /// Space between a label and the line it labels (or another label), in screen pixels.
 const GAP: f32 = 4.0;
 /// Padding inside a label's pill.
 const PAD: Vec2 = vec2(4.0, 2.0);
+
+/// The measurement kept on the canvas a label belongs to, and the way its line moves across itself.
+type Owner = (Picked, Vec2);
 
 /// Draw the tool overlay's guides, measurement labels and measured box, and in Dev Mode the
 /// measurements kept on the canvas; labels keep clear of `avoid` (the selection's size label) and
@@ -21,9 +25,14 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
     if let Some([x0, y0, x1, y1]) = ov.measure_box {
         painter.rect_stroke(Rect::from_two_pos(app.to_screen(x0, y0), app.to_screen(x1, y1)), CornerRadius::ZERO, line, StrokeKind::Middle);
     }
-    let mut labels: Vec<(Pos2, Pos2, String)> = Vec::new();
-    for g in ov.guides.iter().chain(crate::dev_mode::saved_lines(app)) {
+    // Only what is on screen is drawn and labelled: a line dragged far off the layers, or seen
+    // zoomed in, can run millions of pixels.
+    let view = painter.clip_rect().expand(GAP);
+    let mut labels: Vec<(Pos2, Pos2, String, Option<Owner>)> = Vec::new();
+    let kept = crate::dev_mode::saved_lines(app).map(|(what, g)| (Some(what), g));
+    for (owner, g) in ov.guides.iter().map(|g| (None, g)).chain(kept) {
         let (a, b) = (app.to_screen(g.x0, g.y0), app.to_screen(g.x1, g.y1));
+        let Some((a, b)) = clip_segment(a, b, view) else { continue };
         if g.x0 == g.x1 && g.y0 == g.y1 {
             for d in [vec2(4.0, 4.0), vec2(4.0, -4.0)] {
                 painter.line_segment([a - d, a + d], Stroke::new(1.5, t.guide));
@@ -34,15 +43,38 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
             painter.line_segment([a, b], line);
         }
         if let Some(l) = &g.label {
-            labels.push((a, b, l.clone()));
+            labels.push((a, b, l.clone(), owner.map(|w| (w, crate::dev_mode::across(g)))));
         }
     }
-    let galleys: Vec<_> = labels.iter().map(|(_, _, l)| painter.layout_no_wrap(l.clone(), semibold(10.0), Color32::WHITE)).collect();
-    let lines: Vec<(Pos2, Pos2, Vec2)> = labels.iter().zip(&galleys).map(|((a, b, _), g)| (*a, *b, g.size() + PAD * 2.0)).collect();
-    for (r, g) in place_labels(&lines, avoid.as_slice()).into_iter().zip(galleys) {
+    let galleys: Vec<_> = labels.iter().map(|(_, _, l, _)| painter.layout_no_wrap(l.clone(), semibold(10.0), Color32::WHITE)).collect();
+    let lines: Vec<(Pos2, Pos2, Vec2)> = labels.iter().zip(&galleys).map(|((a, b, ..), g)| (*a, *b, g.size() + PAD * 2.0)).collect();
+    let mut hits = Vec::new();
+    for ((r, g), (.., owner)) in place_labels(&lines, avoid.as_slice()).into_iter().zip(galleys).zip(&labels) {
         painter.rect_filled(r, CornerRadius::same(3), t.guide);
         painter.galley(r.min + PAD, g, Color32::WHITE);
+        if let Some((what, across)) = owner {
+            hits.push((r, *what, *across));
+        }
     }
+    crate::dev_mode::labels_drawn(app, hits);
+}
+
+/// The part of the segment from `a` to `b` inside `r`, if any.
+fn clip_segment(a: Pos2, b: Pos2, r: Rect) -> Option<(Pos2, Pos2)> {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, q) in [(-d.x, a.x - r.min.x), (d.x, r.max.x - a.x), (-d.y, a.y - r.min.y), (d.y, r.max.y - a.y)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else if p < 0.0 {
+            t0 = t0.max(q / p);
+        } else {
+            t1 = t1.min(q / p);
+        }
+    }
+    (t0 <= t1).then(|| (a + d * t0, a + d * t1))
 }
 
 /// Label boxes for lines `(a, b, label size)` in screen space: centred on the line when it is long
@@ -86,8 +118,18 @@ pub fn place_labels(lines: &[(Pos2, Pos2, Vec2)], avoid: &[Rect]) -> Vec<Rect> {
 
 #[cfg(test)]
 mod tests {
-    use super::place_labels;
+    use super::{clip_segment, place_labels};
     use egui::{Pos2, Rect, pos2, vec2};
+
+    #[test]
+    fn lines_are_cut_to_the_view() {
+        let view = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
+        // Dragged far off, or zoomed far in: only the part on screen is left to dash.
+        let (a, b) = clip_segment(pos2(-1e7, 50.0), pos2(1e7, 50.0), view).unwrap();
+        assert!(view.expand(2.0).contains(a) && view.expand(2.0).contains(b) && b.x - a.x > 90.0, "{a:?} {b:?}");
+        assert!(clip_segment(pos2(-50.0, 200.0), pos2(500.0, 200.0), view).is_none());
+        assert_eq!(clip_segment(pos2(10.0, 10.0), pos2(20.0, 30.0), view), Some((pos2(10.0, 10.0), pos2(20.0, 30.0))));
+    }
 
     const SIZE: egui::Vec2 = vec2(24.0, 14.0);
 

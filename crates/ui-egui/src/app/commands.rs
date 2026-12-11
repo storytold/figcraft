@@ -433,14 +433,8 @@ impl FigApp {
                         self.ui.dev.focus_new_note = Some(id);
                     }
                 }
-                "measurement.select" => {
-                    // The Measurement tool kept one: it is picked, so Delete takes it back.
-                    if let (Some(from), Some(index)) =
-                        (r.data.get("from").and_then(figcraft_engine::params::id_of), r.data.get("index").and_then(Value::as_u64))
-                    {
-                        self.ui.dev.picked = Some((crate::dev_mode::Picked::Measurement(from, index as usize), self.session.selection()));
-                    }
-                }
+                // The Measurement tool kept one: it is picked, so Delete takes it back.
+                "measurement.select" => crate::dev_mode::pick_kept(self, &r.data),
                 "comment.new" => {
                     let x = r.data.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let y = r.data.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);

@@ -860,7 +860,7 @@ pub fn specs() -> Vec<CommandSpec> {
         // Shift+T: with a layer selected (or an `id`) the UI is asked for its note at once; in the
         // tool, a press on a layer selects it and asks (the engine never writes the note).
         spec!("tool.annotation", "Annotation", "{id?|ids?}", false, annotation),
-        // Shift+M: a press on a layer starts at its nearest side, the release keeps the measurement.
+        // No key (Shift+M is the shape builder's): a press on a layer starts at its nearest side, the release keeps the measurement.
         spec!(
             "tool.measure",
             "Measurement",

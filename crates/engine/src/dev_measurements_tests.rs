@@ -96,9 +96,11 @@ fn edge_to_edge_measurements_move_off_the_layers_and_take_labels() {
     assert_eq!(labels(&mut s, Some(a)), [vec!["30"], vec!["140"]]);
     let listed = ok(&mut s, "devMode.measurements", json!({"id": a}));
     assert_eq!((&listed[0]["side"], &listed[0]["toSide"]), (&json!("right"), &json!("left")));
-    // The same sides from the other end are the same measurement; sides that cross are refused.
+    // The same sides from the other end are the same measurement; sides that cross, or that line
+    // up (no distance to pick or move on the canvas), are refused.
     for p in [
         json!({"from": b, "side": "left", "to": a, "toSide": "right"}),
+        json!({"from": a, "side": "top", "to": b, "toSide": "top"}),
         json!({"from": a, "side": "right", "to": b, "toSide": "top"}),
         json!({"from": a, "to": b, "toSide": "left"}),
         json!({"from": a, "side": "right", "toSide": "left"}),
@@ -168,6 +170,9 @@ fn the_measurement_tool_measures_what_it_is_dragged_across() {
     let m = s.doc().unwrap().node(a).unwrap().measurements.clone();
     assert_eq!((m[1].to, m[1].side, m[1].to_side), (Some(f), Some(Side::Bottom), Some(Side::Bottom)));
     assert_eq!(labels(&mut s, None), [vec!["30"], vec!["40"], vec!["60"]]);
+    // From a's top to b's, which lines up with it: nothing to keep, and no error.
+    drag(&mut s, (45.0, 21.0), (130.0, 21.0));
+    assert_eq!(s.doc().unwrap().node(a).unwrap().measurements.len(), 2);
     // One undo step each; the tool stays until another is chosen.
     ok(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc().unwrap().node(a).unwrap().measurements.len(), 1);

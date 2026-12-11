@@ -112,8 +112,6 @@ static ROWS: &[Row] = &[
     doc(Tools, "Text tool", &["T"], &[], Bound("tool.text"), ""),
     doc(Tools, "Comment mode", &["C"], &[], Bound("tool.comment"), ""),
     doc(Tools, "Annotation tool", &["Shift+T"], &[], Bound("tool.annotation"), "Accessibility at Figma, Add an annotation; Developer Mode"),
-    doc(Tools, "Measurement tool", &["Shift+M"], &[], Bound("tool.measure"),
-        "Add measurements and annotate designs; the shape builder, which had the key, is reached from the toolbar and Actions"),
     doc(Tools, "Hand tool while held", &["Space"], &[], Gesture("Pan the canvas"), "held, not pressed"),
     doc(Tools, "Pan with the arrows when nothing is selected (Shift: farther)", &["ArrowRight"], &[], Gesture("Pan with nothing selected (Shift: farther)"),
         "view.pan; nudges move the selection when there is one"),
@@ -123,6 +121,7 @@ static ROWS: &[Row] = &[
     pin(Tools, "tool.section", &["Shift+S"], &[]),
     pin(Tools, "tool.slice", &["S"], &[]),
     pin(Tools, "file.placeImage", &["Shift+Cmd+K"], &[]),
+    pin(Tools, "tool.shapeBuilder", &["Shift+M"], &[]),
     // Board tools (boards only), on keys no design-file shortcut uses.
     pin(Tools, "tool.sticky", &["Q"], &[]),
     pin(Tools, "tool.shape", &["B"], &[]),
@@ -425,7 +424,7 @@ fn counts_match_the_docs() {
     let reserved = documented.iter().filter(|r| !r.reserved.is_empty()).count();
     let pinned = ROWS.len() - documented.len();
     // docs/ui-parity.md quotes these.
-    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (138, 137, 1, 0, 2, 63));
+    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (137, 136, 1, 0, 2, 64));
 }
 
 #[test]
