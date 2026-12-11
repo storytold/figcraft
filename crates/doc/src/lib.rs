@@ -1012,7 +1012,8 @@ impl Document {
         // Children bounds in the group's current local space (a mask stands for what it masks).
         let mut local: Option<Rect> = None;
         for (c, cn) in self.box_children(n) {
-            let r = figcraft_geom::transform_rect_bbox(inv * self.world_transform(c), cn.local_rect());
+            let xf = inv * self.world_transform(c);
+            let r = cn.fit_box(xf);
             local = Some(local.map_or(r, |l| l.union(r)));
         }
         let Some(local) = local else { return Ok(()) };

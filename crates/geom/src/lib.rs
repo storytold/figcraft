@@ -678,5 +678,17 @@ pub fn transform_rect_bbox(xf: Affine, rect: Rect) -> Rect {
     points_bounds(pts.into_iter().map(|p| xf * p)).unwrap_or(Rect::ZERO)
 }
 
+/// The tight bounding box of the ellipse inscribed in `rect` after `xf`. Where
+/// [`transform_rect_bbox`] takes the box of the rect's four corners, this takes the inscribed
+/// ellipse's own extremes: with `xf`'s coeffs `[a, b, c, d, e, f]` (x' = a*x + c*y + e), the
+/// centre is `xf * rect.center()`, the half width `hypot(a*rx, c*ry)` and the half height
+/// `hypot(b*rx, d*ry)`.
+pub fn transform_ellipse_bbox(xf: Affine, rect: Rect) -> Rect {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let center = xf * rect.center();
+    let (rx, ry) = (rect.width() / 2.0, rect.height() / 2.0);
+    Rect::from_center_size(center, Size::new(2.0 * (a * rx).hypot(c * ry), 2.0 * (b * rx).hypot(d * ry)))
+}
+
 #[cfg(test)]
 mod tests;

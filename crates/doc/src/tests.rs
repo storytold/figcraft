@@ -85,6 +85,52 @@ fn group_fits_children() {
 }
 
 #[test]
+fn group_fit_with_rotated_ellipse_keeps_its_tight_box() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let g = d.create(p, NodeKind::Group, "Group 1", 0.0, 0.0, 0.0, 0.0).unwrap();
+    let c = d.create(g, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Circle", 0.0, 0.0, 200.0, 200.0).unwrap();
+    d.fit_to_children(g).unwrap();
+    let before = d.node(g).unwrap();
+    let (w0, h0) = (before.width, before.height);
+    assert!(w0 > 0.0 && h0 > 0.0);
+    // Turn the circle about its own centre: the ellipse's tight box does not change, the box of
+    // its rotated rect would be much wider.
+    let cn = d.get_mut(c).unwrap();
+    cn.transform = figcraft_geom::set_rotation_about_center(cn.transform, cn.width, cn.height, 45.0);
+    d.fit_to_children(g).unwrap();
+    let after = d.node(g).unwrap();
+    assert!((after.width - w0).abs() < 1e-6, "width {} -> {}", w0, after.width);
+    assert!((after.height - h0).abs() < 1e-6, "height {} -> {}", h0, after.height);
+}
+
+#[test]
+fn group_fit_places_a_turned_oval_and_keeps_the_rect_box_of_an_arc() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let mut fitted = |sweep: f64| {
+        let g = d.create(p, NodeKind::Group, "Group", 0.0, 0.0, 0.0, 0.0).unwrap();
+        let e = d.create(g, NodeKind::Ellipse { start: 0.0, sweep, inner: 0.0 }, "Oval", 10.0, 20.0, 200.0, 100.0).unwrap();
+        let en = d.get_mut(e).unwrap();
+        en.transform = figcraft_geom::set_rotation_about_center(en.transform, en.width, en.height, 45.0);
+        d.fit_to_children(g).unwrap();
+        d.world_bounds(g).unwrap()
+    };
+    // Radii 100 and 50 about (110, 70): turned 45 degrees it reaches hypot(100, 50) * sin 45
+    // both across and down.
+    let r = 100.0_f64.hypot(50.0) * FRAC_1_SQRT_2;
+    let oval = fitted(TAU);
+    for (got, want) in [(oval.x0, 110.0 - r), (oval.y0, 70.0 - r), (oval.x1, 110.0 + r), (oval.y1, 70.0 + r)] {
+        assert!((got - want).abs() < 1e-9, "{oval:?}");
+    }
+    // Half of it is no whole ellipse: the box of its turned rect.
+    let half = (200.0 + 100.0) * FRAC_1_SQRT_2;
+    let arc = fitted(PI);
+    assert!((arc.width() - half).abs() < 1e-9 && (arc.height() - half).abs() < 1e-9, "{arc:?}");
+}
+
+#[test]
 fn duplicate_remaps_ids_and_interactions() {
     let mut d = Document::new("x");
     let p = page(&d);
