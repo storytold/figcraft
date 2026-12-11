@@ -946,6 +946,30 @@ fn verify_root_itself(dir: &cap_std::fs::Dir, root: &Path, asked: &Path) -> Resu
     Ok(())
 }
 
+/// Remove the staging file `name` in the anchored `parent` directory through its
+/// handle (cap-primitives' `remove_file` builds the broken UNC path, see
+/// [`is_unc_root`]): on Windows the file is opened relative to the handle with
+/// `DELETE_ON_CLOSE` and deleted when that handle drops; the caller must have
+/// closed its own handle to the file first.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        // FILE_FLAG_DELETE_ON_CLOSE: delete the file when the last handle closes.
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        let file = parent.open_with(name, &options)?;
+        drop(file);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        parent.remove_file(name)
+    }
+}
+
 /// Whether the anchored directory `dir` and the pathname `at` are the same folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn same_folder(dir: &cap_std::fs::Dir, at: &Path) -> bool {
@@ -958,10 +982,16 @@ fn same_folder(dir: &cap_std::fs::Dir, at: &Path) -> bool {
 /// handle to the deepest folder. Each component is opened relative to the
 /// current anchored handle — cap-std's sandboxed open refuses a link out of the
 /// root — and verified by identity against its pathname before descending, so
-/// nothing is ever created through an unverified component. The `mkdir` itself
-/// is `std`'s (cap-primitives' own builds the path wrong on UNC, see
-/// [`is_unc_root`]); if the anchored open/identity check then fails, the folder
-/// just created by that `mkdir` is removed again, leaving at most nothing.
+/// nothing is ever created through an unverified component. The single missing
+/// component's `mkdir` is `std`'s on the verbatim path: cap-primitives' own
+/// relative creation is the broken one (see [`is_unc_root`]), and the workspace
+/// forbids `unsafe`, so no direct `NtCreateFile` either. That `mkdir` runs only
+/// for a name the anchored parent just reported missing, and the result is
+/// immediately re-opened anchored and identity-checked; on any mismatch the
+/// folder that `mkdir` just made is removed again and the operation refused —
+/// a swap raced against that one syscall can create at most one empty folder
+/// outside, which is detected and removed, and no descendant or file is ever
+/// created through it.
 #[cfg(not(target_arch = "wasm32"))]
 fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> std::io::Result<cap_std::fs::Dir> {
     let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("automation path rejected: {why}"));
@@ -1025,17 +1055,20 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                     let _ = file.set_permissions(old.permissions());
                 }
                 if let Err(e) = file.write_all(bytes) {
-                    let _ = std::fs::remove_file(&staging_path);
+                    drop(file);
+                    let _ = remove_anchored(&parent_dir, &tmp);
                     return Err(e);
                 }
                 if !same_folder(&parent_dir, parent_path) {
-                    let _ = std::fs::remove_file(&staging_path);
+                    drop(file);
+                    let _ = remove_anchored(&parent_dir, &tmp);
                     return Err(refused("the destination folder changed while it was being written"));
                 }
                 return match std::fs::rename(&staging_path, resolved) {
                     Ok(()) => Ok(()),
                     Err(e) => {
-                        let _ = std::fs::remove_file(&staging_path);
+                        drop(file);
+                        let _ = remove_anchored(&parent_dir, &tmp);
                         Err(e)
                     }
                 };

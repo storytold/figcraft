@@ -301,6 +301,14 @@ fn a_root_relocated_after_roots_new_is_refused() {
     std::fs::create_dir(f.0.join("moved")).unwrap();
     confined(Some(&Arc::new(roots)), || {
         assert!(super::create_dir_all(&path).is_err(), "a different folder at the pathname is not the authorized root");
+        // The same refusal covers the descendant-creation and file-write paths:
+        // nothing may be created in (or written through) the replacement folder.
+        let descendant = format!("{path}/sub");
+        assert!(super::create_dir_all(&descendant).is_err(), "descendant creation under a relocated root is refused");
+        let file = format!("{path}/sub/file.txt");
+        assert!(super::write(&file, b"x").is_err(), "writing under a relocated root is refused");
+        assert!(!f.0.join("moved/sub").exists(), "nothing was created in the replacement folder");
+        assert!(!f.0.join("moved-away/sub").exists(), "nothing was created in the original folder either");
     });
 }
 
