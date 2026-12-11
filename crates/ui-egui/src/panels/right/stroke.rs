@@ -81,15 +81,59 @@ fn width_profile_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], profile: Opt
     });
 }
 
-/// Brush previews kept between frames, newest last: (brush and size, outlines at screen resolution).
-type BrushArtCache = Vec<(Id, std::sync::Arc<Vec<Vec<egui::Vec2>>>)>;
+/// A brush preview's geometry, from the left middle of its rect.
+#[derive(Clone)]
+enum BrushArt {
+    /// The outlines, thinned to the screen's resolution.
+    Outlines(Vec<Vec<egui::Vec2>>),
+    /// A shape too detailed to outline at its size: what it covers in each point-wide column,
+    /// (left, top, bottom).
+    Columns(Vec<(f32, f32, f32)>),
+}
+
+impl BrushArt {
+    /// The points it draws with.
+    fn points(&self) -> usize {
+        match self {
+            Self::Outlines(subs) => subs.iter().map(Vec::len).sum(),
+            Self::Columns(cols) => 4 * cols.len(),
+        }
+    }
+}
+
+/// Brush previews kept between frames, newest last: (brush and size, geometry).
+type BrushArtCache = Vec<(Id, std::sync::Arc<BrushArt>)>;
 /// The most brush previews kept; the least recently drawn goes first.
 const BRUSH_ART_CACHED: usize = 64;
 
-/// A brush drawn along a short line across `rect`, as outlines (egui fills only convex shapes).
-/// The outlines are thinned to the screen's resolution and kept for the last few previews drawn,
-/// by brush and size: a detailed saved brush is outlined once, not every frame its menu is open.
-/// A preview scrolled out of view isn't outlined or drawn.
+/// What `subs` (closed outlines) cover in each point-wide column of a preview `width` wide.
+fn brush_columns(subs: &[Vec<egui::Vec2>], width: f32) -> Vec<(f32, f32, f32)> {
+    let n = width.ceil().max(1.0) as usize;
+    let mut span = vec![(f32::INFINITY, f32::NEG_INFINITY); n];
+    for sub in subs {
+        for (i, &a) in sub.iter().enumerate() {
+            let b = sub[(i + 1) % sub.len()];
+            let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
+            if hi < 0.0 || lo >= n as f32 {
+                continue;
+            }
+            for c in (lo.max(0.0) as usize)..=(hi.max(0.0) as usize).min(n - 1) {
+                // The edge's part within the column, at its two ends.
+                let (x0, x1) = ((c as f32).max(lo), (c as f32 + 1.0).min(hi));
+                let y = |x: f32| a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
+                let (ya, yb) = if (b.x - a.x).abs() < 1e-6 { (a.y, b.y) } else { (y(x0), y(x1)) };
+                let s = &mut span[c];
+                *s = (s.0.min(ya).min(yb), s.1.max(ya).max(yb));
+            }
+        }
+    }
+    span.into_iter().enumerate().filter(|(_, s)| s.0 <= s.1).map(|(c, s)| (c as f32, s.0, s.1)).collect()
+}
+
+/// A brush drawn along a short line across `rect`, as outlines (egui fills only convex shapes),
+/// or, past a few points per point of its area, as what it covers in each column. Kept for the
+/// last few previews drawn, by brush and size: a detailed saved brush is outlined once, not every
+/// frame its menu is open. A preview scrolled out of view isn't outlined or drawn.
 pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col: Color32) {
     use figcraft_geom::kurbo::{self, PathEl};
     if !painter.clip_rect().intersects(rect) {
@@ -107,11 +151,11 @@ pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col:
         let kept = m.data.get_temp_mut_or_default::<BrushArtCache>(cache);
         let at = kept.iter().position(|(k, _)| *k == key)?;
         let entry = kept.remove(at);
-        let outlines = entry.1.clone();
+        let art = entry.1.clone();
         kept.push(entry);
-        Some(outlines)
+        Some(art)
     });
-    let outlines = hit.unwrap_or_else(|| {
+    let art = hit.unwrap_or_else(|| {
         let mut line = figcraft_geom::BezPath::new();
         line.move_to((0.0, 0.0));
         line.line_to((f64::from(rect.width()), 0.0));
@@ -133,19 +177,44 @@ pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col:
                 (pts.len() >= 3).then_some(pts)
             })
             .collect();
-        let subs = std::sync::Arc::new(subs);
+        // More points than a few per point of area add nothing to see.
+        let mut art = BrushArt::Outlines(subs);
+        if art.points() as f32 > brush_art_points(rect)
+            && let BrushArt::Outlines(subs) = &art
+        {
+            art = BrushArt::Columns(brush_columns(subs, rect.width()));
+        }
+        let art = std::sync::Arc::new(art);
         painter.ctx().memory_mut(|m| {
             let kept = m.data.get_temp_mut_or_default::<BrushArtCache>(cache);
-            kept.push((key, subs.clone()));
+            kept.push((key, art.clone()));
             let over = kept.len().saturating_sub(BRUSH_ART_CACHED);
             kept.drain(..over);
         });
-        subs
+        art
     });
     let origin = pos2(rect.min.x, rect.center().y);
-    for sub in outlines.iter() {
-        painter.add(egui::Shape::closed_line(sub.iter().map(|v| origin + *v).collect(), Stroke::new(1.0, col)));
+    match &*art {
+        BrushArt::Outlines(subs) => {
+            for sub in subs {
+                painter.add(egui::Shape::closed_line(sub.iter().map(|v| origin + *v).collect(), Stroke::new(1.0, col)));
+            }
+        }
+        BrushArt::Columns(cols) => {
+            let mut mesh = egui::Mesh::default();
+            for &(x, top, bottom) in cols {
+                // At least a hairline tall, as the outlines are.
+                let (top, bottom) = (top.min(bottom - 1.0), bottom);
+                mesh.add_colored_rect(Rect::from_min_max(origin + egui::vec2(x, top), origin + egui::vec2(x + 1.0, bottom)), col);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        }
     }
+}
+
+/// The most points a preview across `rect` is drawn with: four per point of its area.
+fn brush_art_points(rect: Rect) -> f32 {
+    (4.0 * rect.area()).max(256.0)
 }
 
 /// Stroke settings ▸ Brush: a plain stroke, a stretch brush or a scatter brush, each with its look
@@ -776,6 +845,37 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(kept(), BRUSH_ART_CACHED);
+    }
+
+    /// A preview draws with a bounded number of points for its size, however detailed the brush (a
+    /// saw of 500 teeth, each crossing its whole length), still covering its length; the built-in
+    /// brushes stay outlined.
+    #[test]
+    fn brush_previews_stay_within_their_size() {
+        use super::{BrushArt, BrushArtCache, BrushShape, Color32, Id, brush_art, brush_art_points, pos2};
+        use figcraft_pathops::brush::PRESETS;
+        let mut saw = String::from("M0 0");
+        for i in 0..500 {
+            saw.push_str(&format!(" L100 {} L0 {}", 2 * i + 1, 2 * i + 2));
+        }
+        saw.push_str(" L-10 500 Z");
+        let detailed =
+            super::Brush { custom: Some(Box::new(BrushShape { name: "Saw".into(), scatter: false, path: saw })), ..super::Brush::new("Saw") };
+        let rect = egui::Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(64.0, 10.0));
+        let ctx = egui::Context::default();
+        let latest = || ctx.memory_mut(|m| m.data.get_temp_mut_or_default::<BrushArtCache>(Id::unique("brush_art")).last().map(|e| e.1.clone()));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            brush_art(ui.painter(), rect, &detailed, Color32::WHITE);
+            let art = latest().unwrap();
+            assert!(art.points() as f32 <= brush_art_points(rect), "{} points", art.points());
+            let BrushArt::Columns(cols) = &*art else { panic!("a detailed brush is drawn by columns") };
+            assert!(cols.len() as f32 >= rect.width() - 1.0, "it covers the preview's length");
+            for p in PRESETS {
+                brush_art(ui.painter(), rect, &super::Brush::new(p.id), Color32::WHITE);
+                assert!(matches!(&*latest().unwrap(), BrushArt::Outlines(_)), "{}", p.id);
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

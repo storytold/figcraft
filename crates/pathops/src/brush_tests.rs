@@ -305,37 +305,63 @@ fn a_segment_with_no_length_before_a_bend_keeps_its_join() {
     assert!(reach(&joined, corner, out) > reach(&plain, corner, out) + 0.5);
 }
 
-/// A detailed stretch outline (a saw of 500 teeth, each crossing the whole length) stays within the
-/// stretch budget over one subpath and over many.
+/// A detailed stretch outline (a saw of 500 teeth, each crossing the whole length) and a plain
+/// hexagon stay within the stretch budget, caps and joins included, over one subpath and over
+/// many, and every subpath is painted along its length; past the shares the budget has, the path
+/// draws as a plain stroke.
 #[test]
 fn a_detailed_stretch_brush_stays_within_its_budget() {
     use crate::brush::{MAX_STRETCH_POINTS, MIN_STRETCH_SHARE};
-    use figcraft_doc::BrushShape;
+    use figcraft_doc::{BrushShape, Segment, Vertex};
     let mut saw = String::from("M0 0");
     for i in 0..500 {
         saw.push_str(&format!(" L100 {} L0 {}", 2 * i + 1, 2 * i + 2));
     }
     saw.push_str(" L-10 500 Z");
-    let b = Brush { custom: Some(Box::new(BrushShape { name: "Saw".into(), scatter: false, path: saw })), ..brush("Saw") };
-    // Every line is drawn, whatever its share: each has some of the stroke over its middle.
-    let drawn = |out: &BezPath, rows: usize| {
-        assert!(out.elements().len() <= MAX_STRETCH_POINTS.max(rows * MIN_STRETCH_SHARE), "{rows} lines: {} elements", out.elements().len());
-        let mut hit = vec![false; rows];
-        for p in out.elements().iter().filter_map(|e| e.end_point()) {
-            let k = (p.y / 20.0).round();
-            if (p.y - k * 20.0).abs() < 8.0 && k >= 0.0 && (k as usize) < rows {
-                hit[k as usize] = true;
+    let custom = |name: &str, path: String| Brush { custom: Some(Box::new(BrushShape { name: name.into(), scatter: false, path })), ..brush(name) };
+    let brushes = [custom("Saw", saw), custom("Hexagon", "M0 5 L3 0 L9 0 L12 5 L9 10 L3 10 Z".into())];
+    // Lines 20 apart, 200 long, each with round caps at its ends.
+    let lines = |rows: usize| {
+        let mut net = VectorNetwork::default();
+        for k in 0..rows {
+            let y = k as f64 * 20.0;
+            net.vertices.extend([Vertex::new(0.0, y), Vertex::new(200.0, y)]);
+            net.segments.push(Segment::line(2 * k, 2 * k + 1));
+        }
+        for v in &mut net.vertices {
+            v.cap = Some(StrokeCap::Round);
+        }
+        net
+    };
+    // Each line is painted all along it: somewhere across it at every tenth of its length.
+    let painted = |out: &BezPath, rows: usize| {
+        let mut near: Vec<BezPath> = vec![BezPath::new(); rows];
+        for sub in figcraft_geom::split_subpaths(out) {
+            let k = (sub.bounding_box().center().y / 20.0).round();
+            if k >= 0.0 && (k as usize) < rows {
+                near[k as usize].extend(sub);
             }
         }
-        assert!(hit.iter().all(|h| *h), "{rows} lines: line {:?} is not drawn", hit.iter().position(|h| !h));
-    };
-    for rows in [1, 300, 20_000] {
-        let mut many = BezPath::new();
-        for k in 0..rows {
-            many.move_to((0.0, k as f64 * 20.0));
-            many.line_to((200.0, k as f64 * 20.0));
+        for (k, row) in near.iter().enumerate() {
+            let y = k as f64 * 20.0;
+            for i in 1..10 {
+                let x = f64::from(i) * 20.0;
+                assert!((0..=40).any(|j| row.winding(Point::new(x, y - 5.0 + f64::from(j) * 0.25)) != 0), "line {k} of {rows} is painted at {x}");
+            }
         }
-        drawn(&outline(&many, 10.0, &props(10.0, &b), &b).unwrap(), rows);
+    };
+    let most = MAX_STRETCH_POINTS / MIN_STRETCH_SHARE;
+    for b in &brushes {
+        for rows in [1, 300, most] {
+            let net = lines(rows);
+            let out = crate::stroke_outline_of(&net.stroke_path(), &props(10.0, b), false, Some(&net));
+            assert!(out.elements().len() <= MAX_STRETCH_POINTS, "{} on {rows} lines: {} elements", b.preset, out.elements().len());
+            painted(&out, rows);
+        }
+        // More lines than the budget has shares for: a plain stroke, still painted.
+        let net = lines(most + 1);
+        assert!(outline(&net.stroke_path(), 10.0, &props(10.0, b), b).is_none(), "{}", b.preset);
+        assert!(!crate::stroke_outline_of(&net.stroke_path(), &props(10.0, b), false, Some(&net)).elements().is_empty());
     }
     // Round caps and a round join at every bend of a long zigzag: they come out of the same budget.
     let zigzag: Vec<Point> = (0..400).map(|i| Point::new(f64::from(i) * 4.0, f64::from(i % 2) * 4.0)).collect();
@@ -343,7 +369,7 @@ fn a_detailed_stretch_brush_stays_within_its_budget() {
     for v in &mut net.vertices {
         (v.cap, v.join) = (Some(StrokeCap::Round), Some(StrokeJoin::Round));
     }
-    let out = crate::stroke_outline_of(&net.stroke_path(), &props(10.0, &b), false, Some(&net));
+    let out = crate::stroke_outline_of(&net.stroke_path(), &props(10.0, &brushes[0]), false, Some(&net));
     assert!(!out.elements().is_empty() && out.elements().len() <= MAX_STRETCH_POINTS, "{} elements", out.elements().len());
 }
 

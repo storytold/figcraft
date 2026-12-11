@@ -41,12 +41,11 @@ pub const MAX_COPIES: usize = 5_000;
 /// Along-path steps of a stretched shape, per subpath.
 const STRETCH_STEPS: usize = 512;
 /// Path elements a stretch brush draws over the whole path, caps and joins included: each subpath
-/// gets an even share, so a detailed shape or many subpaths get fewer steps along it each (and a
-/// coarser outline when even one step is too many).
+/// gets an even share, so a detailed shape or many subpaths get fewer steps along it each (and the
+/// shape's silhouette when even one step is too many).
 pub const MAX_STRETCH_POINTS: usize = 131_072;
-/// The smallest share of [`MAX_STRETCH_POINTS`] a subpath gets: enough for a plain band, so paths
-/// with more subpaths than the budget has shares for still draw every one (and stay within this
-/// many elements per subpath).
+/// The smallest share of [`MAX_STRETCH_POINTS`] a subpath is drawn with (room for a silhouette
+/// with some width along it); a path with more subpaths than that allows draws as a plain stroke.
 pub const MIN_STRETCH_SHARE: usize = 16;
 
 /// The most path elements a brush made from a vector layer may have (more draw as no brush).
@@ -224,9 +223,13 @@ pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, br
             // Each line gets an even share of the budget: half for the bent outline (an element
             // per outline point and subpath, plus `steps` per unit the outline travels along x),
             // the rest for its caps and joins.
-            let share = (MAX_STRETCH_POINTS / lines.len().max(1)).max(MIN_STRETCH_SHARE);
+            // A path with more lines than the budget has shares for draws as a plain stroke.
+            let share = MAX_STRETCH_POINTS / lines.len().max(1);
+            if share < MIN_STRETCH_SHARE {
+                return None;
+            }
             let room = share / 2;
-            let flat = coarse(&flattened(&unit), room);
+            let flat = coarse(&unit, &flattened(&unit), room);
             let used = flat.len() + flat.iter().filter(|f| f.0).count();
             let travel: f64 = flat.windows(2).map(|w| (w[1].1.x - w[0].1.x).abs()).sum();
             let steps = (room.saturating_sub(used) as f64 / travel.max(1e-9)).floor().clamp(1.0, STRETCH_STEPS as f64) as usize;
@@ -597,27 +600,49 @@ fn flattened(unit: &BezPath) -> Vec<(bool, Point)> {
     out
 }
 
-/// `flat` ([`flattened`]) within `room` elements once stretched a single step along x (a point
-/// each and a close per subpath): as it is when it fits, else every few points of each subpath
-/// (subpaths that no longer fit, or would have no area, left out), else a plain band.
-fn coarse(flat: &[(bool, Point)], room: usize) -> Vec<(bool, Point)> {
-    let cost = |f: &[(bool, Point)]| f.len() + f.iter().filter(|p| p.0).count();
-    if cost(flat) <= room {
+/// The most columns a shape's silhouette ([`coarse`]) is measured in.
+const SILHOUETTE_COLUMNS: usize = 256;
+
+/// `flat` ([`flattened`] `unit`) within `room` (at least 8) elements once stretched a single step
+/// along x (a point each and a close per subpath): as it is when it fits, else the shape's
+/// silhouette, its whole extent across in each of a few columns along it (a full-width band where
+/// it has none), so what it covers stays covered.
+fn coarse(unit: &BezPath, flat: &[(bool, Point)], room: usize) -> Vec<(bool, Point)> {
+    let cost = flat.len() + flat.iter().filter(|p| p.0).count();
+    if cost <= room {
         return flat.to_vec();
     }
-    let stride = cost(flat).div_ceil(room.max(1)) + 1;
-    let mut out = Vec::new();
-    for sub in flat.chunk_by(|_, b| !b.0) {
-        // Its start, every `stride`-th point, and its last (back at the start).
-        let kept: Vec<_> = sub.iter().enumerate().filter(|(i, _)| i % stride == 0 || *i + 1 == sub.len()).map(|(_, p)| *p).collect();
-        if kept.len() >= 4 && cost(&out) + kept.len() < room {
-            out.extend(kept);
+    // Two points per column, the band's two ends on each side, closing back to the start.
+    let columns = (room.saturating_sub(6) / 2).clamp(1, SILHOUETTE_COLUMNS);
+    let (mut tops, mut winding) = (Vec::new(), 1);
+    for i in 0..columns {
+        let x = (i as f64 + 0.5) / columns as f64;
+        let pieces = section(unit, x);
+        let top = pieces.iter().map(|p| p.0.min(p.1)).reduce(f64::min);
+        let bottom = pieces.iter().map(|p| p.0.max(p.1)).reduce(f64::max);
+        if let (Some(t), Some(b)) = (top, bottom) {
+            if tops.is_empty() {
+                winding = pieces[0].2;
+            }
+            tops.push((x, t, b));
         }
     }
-    if out.is_empty() {
-        out = [(0.0, -0.5), (1.0, -0.5), (1.0, 0.5), (0.0, 0.5), (0.0, -0.5)].iter().enumerate().map(|(i, &p)| (i == 0, p.into())).collect();
+    if tops.is_empty() {
+        tops.push((0.5, -0.5, 0.5));
     }
-    out
+    let (first, last) = (tops[0], tops[tops.len() - 1]);
+    let ends: Vec<(f64, f64, f64)> = [(0.0, first.1, first.2)].into_iter().chain(tops).chain([(1.0, last.1, last.2)]).collect();
+    let mut pts: Vec<Point> = ends.iter().map(|&(x, t, _)| Point::new(x, t)).collect();
+    pts.extend(ends.iter().rev().map(|&(x, _, b)| Point::new(x, b)));
+    // Wound as the shape is, so it unites with the caps and joins drawn on its sections.
+    let mut c = BezPath::new();
+    crate::width::push_contour(&mut c, pts.iter().copied());
+    if c.winding(Point::new(first.0, (first.1 + first.2) / 2.0)).signum() != winding.signum() {
+        pts.reverse();
+    }
+    let start = pts[0];
+    pts.push(start);
+    pts.into_iter().enumerate().map(|(i, p)| (i == 0, p)).collect()
 }
 
 /// Appends whole subpaths of `extra` to `out`, in order, while `out` stays within `limit` elements.
