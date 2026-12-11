@@ -35,9 +35,14 @@ fn tracks(u: &Ui) -> Vec<AudioTrack> {
 
 /// A 1 s sound file added at 0.
 fn with_track() -> Ui {
+    with_track_of(1000)
+}
+
+/// A sound file `ms` long added at 0.
+fn with_track_of(ms: u32) -> Ui {
     use base64::Engine as _;
     let mut s = Session::new();
-    let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(1000, 8000));
+    let data = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(ms, 8000));
     s.execute("motion.audio", &serde_json::json!({"data": data, "name": "Tune.wav"})).unwrap();
     open(s)
 }
@@ -119,13 +124,7 @@ fn a_track_slid_past_the_end_follows_the_pointer_and_holds_still_with_it() {
     let (from, to) = (r.center(), pos2(r.center().x + 600.0, r.center().y));
     press_and_move(&mut u, from, to);
     for _ in 0..6 {
-        let nodes = u.frame_output(vec![Event::PointerMoved(to)]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
-        let shown = nodes
-            .iter()
-            .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
-            .find(|(label, b)| *label == "Tune.wav" && b.x0 > f64::from(x_of(0.0)) - 2.0)
-            .map(|(_, b)| b)
-            .expect("the track's bar");
+        let shown = shown_bar(&mut u, vec![Event::PointerMoved(to)]);
         let centre = (shown.x0 + shown.x1) / 2.0;
         assert!((centre - f64::from(to.x)).abs() < 3.0, "the grabbed middle stays under the pointer: {centre} vs {}", to.x);
     }
@@ -136,6 +135,56 @@ fn a_track_slid_past_the_end_follows_the_pointer_and_holds_still_with_it() {
     let page = u.app.session.page().unwrap();
     let duration = u.app.session.doc().unwrap().timelines.get(&page).map_or(0, |t| t.duration_ms);
     assert!(duration >= moved.end_ms() && duration > 2000, "the timeline grew to hold it: {duration}");
+}
+
+/// Where the first track's bar is drawn in a frame of `events` (AccessKit must be on).
+fn shown_bar(u: &mut Ui, events: Vec<Event>) -> egui::accesskit::Rect {
+    let (_, x_of) = lane();
+    let nodes = u.frame_output(events).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        .find(|(label, b)| *label == "Tune.wav" && b.x0 > f64::from(x_of(0.0)) - 2.0)
+        .map(|(_, b)| b)
+        .expect("the track's bar")
+}
+
+/// A track drag whose row never sees the release (the timeline hidden first) still ends: the
+/// timeline is drawn at its new length again, and the edit is one undo step.
+#[test]
+fn a_drag_the_timeline_lost_ends_and_the_timeline_rescales() {
+    let mut u = with_track();
+    u.ctx.enable_accesskit();
+    let r = bar(&u);
+    let to = pos2(r.center().x + 600.0, r.center().y);
+    press_and_move(&mut u, r.center(), to);
+    u.app.session.ds_mut().unwrap().view.ui_hidden = true;
+    release(&mut u, to);
+    u.app.session.ds_mut().unwrap().view.ui_hidden = false;
+    assert!(u.app.ui.motion.audio_drag.is_none(), "the drag ended");
+    let page = u.app.session.page().unwrap();
+    let duration = u.app.session.doc().unwrap().timelines.get(&page).map_or(2000, |t| t.duration_ms);
+    let track = tracks(&u)[0].clone();
+    let shown = shown_bar(&mut u, vec![]);
+    let (_, x_of) = lane();
+    let scale = (x_of(1.0) - x_of(0.0)) * 2000.0 / duration as f32;
+    let width = shown.x1 - shown.x0;
+    assert!((width - f64::from(track.played_ms() as f32 * scale)).abs() < 2.0, "drawn at the new length: {width}");
+    u.app.session.undo().unwrap();
+    assert_eq!(tracks(&u)[0].start_ms, 0, "the move was one step");
+}
+
+/// A track too short for its two trim ends still has a middle to move it by.
+#[test]
+fn a_short_track_still_moves() {
+    let mut u = with_track_of(20);
+    let before = tracks(&u)[0].clone();
+    let r = bar(&u);
+    assert!(r.width() < 16.0, "narrower than two trim ends: {}", r.width());
+    drag(&mut u, r.center(), pos2(r.center().x + 100.0, r.center().y));
+    let moved = tracks(&u)[0].clone();
+    assert!(moved.start_ms > before.start_ms, "{before:?} -> {moved:?}");
+    assert_eq!((moved.trim_in_ms, moved.trim_out_ms), (before.trim_in_ms, before.trim_out_ms), "trims kept");
 }
 
 /// With the canvas holding the keyboard, as it does after a click on it, Delete still goes to the

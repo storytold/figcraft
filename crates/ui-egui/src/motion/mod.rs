@@ -53,6 +53,7 @@ pub fn end_frame(app: &mut FigApp) {
     if app.ui.motion.area.is_some() {
         return;
     }
+    timeline::end_lost_audio_drag(app);
     app.ui.motion.sound.stop();
     app.ui.motion.sound.keep_files_of(app.session.docs.iter().map(|d| &*d.doc));
 }

@@ -264,6 +264,9 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     acts.extend(header_row(app, ui, header, &t, &settings));
     acts.extend(ruler(app, ui, header, &t, &settings));
     apply(app, ui, page, full, acts);
+    if !ui.input(|i| i.pointer.any_down()) {
+        end_lost_audio_drag(app);
+    }
     // The sound follows what the acts left: playing or not, and from where.
     let settings = page_settings(app, page);
     if let Ok(doc) = app.session.doc() {
@@ -996,10 +999,10 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
 }
 
 /// The part of a bar from `a` to `b` a press at `x` grabs: 8 pt in from each end trims that end,
-/// the middle moves. Capped at half the width, so a bar narrower than 16 pt still has two ends
-/// instead of one big zone.
+/// the middle moves. Capped at a third of the width, so a bar narrower than 24 pt still has two
+/// ends and a middle to move it by.
 fn bar_edge(a: f32, b: f32, x: f32) -> ClipEdge {
-    let edge = EDGE_HIT.min((b - a).max(1.0) / 2.0);
+    let edge = EDGE_HIT.min((b - a).max(1.0) / 3.0);
     if x - a <= edge {
         ClipEdge::TrimStart
     } else if b - x <= edge {
@@ -1374,10 +1377,20 @@ fn apply_one(app: &mut FigApp, page: NodeId, act: Act) {
             // frames then skip their command instead of failing one per frame.
             app.ui.motion.edit_blocked = app.session.begin_interaction(label).is_err();
         }
-        Act::EndEdit => {
-            let _ = app.session.commit_interaction();
-            app.ui.motion.edit_blocked = false;
-        }
+        Act::EndEdit => end_edit(app),
+    }
+}
+
+fn end_edit(app: &mut FigApp) {
+    let _ = app.session.commit_interaction();
+    app.ui.motion.edit_blocked = false;
+}
+
+/// Ends an audio track drag whose row never saw the release (scrolled away, or the timeline
+/// hidden or closed first), so the timeline doesn't stay drawn at the drag's scale.
+pub(crate) fn end_lost_audio_drag(app: &mut FigApp) {
+    if app.ui.motion.audio_drag.take().is_some() {
+        end_edit(app);
     }
 }
 
