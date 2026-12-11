@@ -76,6 +76,24 @@ pub fn parallel(a: Side, b: Side) -> bool {
     a != Side::Auto && b != Side::Auto && a.horizontal() == b.horizontal()
 }
 
+/// The distance line from `p` to `q`; where they meet, a marker there labelled 0, so a kept edge
+/// measurement whose sides came to line up stays on the canvas to pick, move and relabel.
+fn distance_or_marker(out: &mut Vec<Guide>, p: Point, q: Point) {
+    let before = out.len();
+    measured(out, p, q);
+    if out.len() == before {
+        out.push(Guide { label: Some("0".into()), ..Guide::new(p, p) });
+    }
+}
+
+/// Whether edge-to-edge measurement `m` from layer `from` runs between sides that line up (no
+/// distance between them, drawn as a marker).
+pub fn lines_up(doc: &Document, from: NodeId, m: &Measurement) -> bool {
+    let (Some(to), Some(sa), Some(sb)) = (m.to, m.side, m.to_side) else { return false };
+    let (Some(a), Some(b)) = (doc.world_bounds(from), doc.world_bounds(to)) else { return false };
+    parallel(sa, sb) && (edge(a, sa) - edge(b, sb)).abs() <= 1e-6
+}
+
 /// The one line from side `sa` of box `a` to the parallel side `sb` of box `b`: along the middle of
 /// where the boxes overlap across it, else from the middle of `a` with a dashed line on to `b`.
 fn edge_line(a: Rect, sa: Side, b: Rect, sb: Side) -> Vec<Guide> {
@@ -87,14 +105,14 @@ fn edge_line(a: Rect, sa: Side, b: Rect, sb: Side) -> Vec<Guide> {
     if sa.horizontal() {
         let mid = overlap_mid(a.y0, a.y1, b.y0, b.y1);
         let y = mid.unwrap_or(a.center().y);
-        measured(&mut out, Point::new(from, y), Point::new(to, y));
+        distance_or_marker(&mut out, Point::new(from, y), Point::new(to, y));
         if mid.is_none() {
             extension(&mut out, Point::new(to, y), Point::new(to, if y < b.y0 { b.y0 } else { b.y1 }));
         }
     } else {
         let mid = overlap_mid(a.x0, a.x1, b.x0, b.x1);
         let x = mid.unwrap_or(a.center().x);
-        measured(&mut out, Point::new(x, from), Point::new(x, to));
+        distance_or_marker(&mut out, Point::new(x, from), Point::new(x, to));
         if mid.is_none() {
             extension(&mut out, Point::new(x, to), Point::new(if x < b.x0 { b.x0 } else { b.x1 }, to));
         }
@@ -282,10 +300,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if n.measurements.len() >= MAX_PER_LAYER {
         return Err(bad(cmd, format!("a layer starts at most {MAX_PER_LAYER} measurements")));
     }
-    let drawn = lines(doc, from, &m);
-    if m.to_side.is_some() && !drawn.iter().any(|g| g.label.is_some()) {
+    if lines_up(doc, from, &m) {
         return Err(bad(cmd, "those sides line up: there is no distance between them to measure"));
     }
+    let drawn = lines(doc, from, &m);
     let n = s.doc_mut()?.get_mut(from)?;
     n.measurements.push(m);
     Ok(json!({"from": from, "index": n.measurements.len() - 1, "lines": drawn}))

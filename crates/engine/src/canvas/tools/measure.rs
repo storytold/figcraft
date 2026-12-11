@@ -8,7 +8,7 @@ use figcraft_doc::{Measurement, Side};
 use serde_json::json;
 
 use super::{Cursor, Gesture, NodeId, Point, PointerEvent, PointerKind, Rect, Result, Session, within_slop};
-use crate::dev_measurements::{lines, parallel};
+use crate::dev_measurements::{lines, lines_up, parallel};
 use crate::snap::Guide;
 
 /// The side of box `b` nearest `p` (among those parallel to `like`, when given).
@@ -85,9 +85,9 @@ impl Session {
                 let Gesture::Measure { from, side, start } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
                 self.tool.overlay.guides.clear();
                 self.tool.overlay.measure_box = None;
-                // Sides that line up have no distance to keep (the preview showed none either).
+                // Sides that line up have no distance to keep.
                 let doc = &self.ds()?.doc;
-                if let Some(m) = self.measure_target(ev, from, side, start).filter(|m| lines(doc, from, m).iter().any(|g| g.label.is_some())) {
+                if let Some(m) = self.measure_target(ev, from, side, start).filter(|m| !lines_up(doc, from, m)) {
                     let p = json!({"from": from, "side": m.side, "to": m.to, "toSide": m.to_side});
                     let r = self.execute("devMode.addMeasurement", &p)?;
                     self.request_ui("measurement.select", json!({"from": r["from"], "index": r["index"]}));

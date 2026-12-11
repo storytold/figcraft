@@ -144,6 +144,21 @@ fn edge_to_edge_measurements_move_off_the_layers_and_take_labels() {
 }
 
 #[test]
+fn an_edge_measurement_whose_sides_come_to_line_up_stays_as_a_marker() {
+    let (mut s, _, a, b) = setup();
+    ok(&mut s, "devMode.addMeasurement", json!({"from": a, "side": "right", "to": b, "toSide": "left"}));
+    // b moved against a: no distance, but a marker labelled 0 that keeps its custom label.
+    ok(&mut s, "node.set", json!({"id": b, "props": {"x": 70}}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["0"]]);
+    ok(&mut s, "devMode.editMeasurement", json!({"from": a, "index": 0, "label": "Flush", "offset": 12}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["Flush"]]);
+    // Apart again, the distance comes back with the label.
+    ok(&mut s, "node.set", json!({"id": b, "props": {"x": 90}}));
+    ok(&mut s, "devMode.editMeasurement", json!({"from": a, "index": 0, "label": null}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["20"]]);
+}
+
+#[test]
 fn the_measurement_tool_measures_what_it_is_dragged_across() {
     use crate::tools::{PointerEvent, PointerKind};
     let (mut s, f, a, b) = setup();

@@ -3028,7 +3028,9 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   them on the canvas: a press on a layer starts at its nearest side, releasing over another layer
   measures to that layer's nearest parallel side, over empty canvas to the layer around it, and a
   click measures the side's own length; the app then picks the new one. Sides that line up are
-  refused (`toSide` with no distance between them), and the tool keeps nothing there. In the app
+  refused (`toSide` with no distance between them), and the tool keeps nothing there; a kept one
+  whose sides come to line up as the layers move draws a marker labelled 0 (or its own label), one
+  zero-length line in `lines`, until they part again. In the app
   they show in the design and in Developer Mode while View ▸ Measurements (`view.measurements
   {on?}`) is on: a click on a line or its label picks one (Delete or Backspace removes it, Escape
   lets it go), a drag moves its lines off the layers across the line grabbed, a double-click edits

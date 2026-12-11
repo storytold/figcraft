@@ -117,23 +117,37 @@ pub struct DevUi {
     press: Option<Press>,
     /// The callouts drawn last frame (screen rects, the topmost last), for the pointer.
     callouts: Vec<(Rect, Picked)>,
-    /// The measurement labels drawn last frame (screen rects, wherever they were placed), with the
-    /// direction their line moves across itself, for the pointer. The overlay draws them from a
-    /// shared borrow of the app.
-    labels: std::cell::RefCell<Vec<(Rect, Picked, Vec2)>>,
+    /// The measurement labels drawn last frame (screen rects, wherever they were placed), with
+    /// their line, for the pointer. The overlay draws them from a shared borrow of the app.
+    labels: std::cell::RefCell<Vec<(Rect, LineOf)>>,
     /// A measurement's lines where a drag would leave them, drawn instead of its own.
     preview: Vec<Guide>,
-    /// The measurement whose label is being edited on the canvas, the text typed so far, and
-    /// whether its field had the keyboard yet.
-    label_edit: Option<(Picked, String, bool)>,
-    /// The menu a right-click on a callout or measurement opened: where, for what, and the frame
-    /// it opened in.
-    menu: Option<(Pos2, Picked, u64)>,
+    /// The measurement whose label is being edited on the canvas, the line whose label it is over,
+    /// the text typed so far, and whether its field had the keyboard yet.
+    label_edit: Option<(Picked, usize, String, bool)>,
+    /// The menu a right-click on a callout or measurement opened: where, for what (and which of a
+    /// measurement's lines), and the frame it opened in.
+    menu: Option<(Pos2, Picked, usize, u64)>,
+    /// The document what the canvas holds belongs to: another one lets it all go.
+    held_in: Option<u64>,
+    /// The selection a pick that an edit elsewhere removed was made with: while it stands, the next
+    /// Delete, Backspace or Escape is still the canvas's, so it never reaches the layer instead.
+    gone: Option<Vec<NodeId>>,
+}
+
+/// One line of a measurement kept on the canvas as drawn: its measurement, which of its lines,
+/// and the way that line moves across itself (screen).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineOf {
+    pub what: Picked,
+    pub line: usize,
+    pub across: Vec2,
 }
 
 /// An annotation callout (its layer and index) or a measurement (the layer it starts from and its
 /// index) on the canvas, with a print of what it is that moving it (or relabelling a measurement)
-/// leaves alone, to find it again when an edit elsewhere moves it in its list.
+/// leaves alone, to find it again when an edit elsewhere moves it in its list. A note's print
+/// counts the same notes before it on its layer, so two alike stay apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picked {
     Annotation(NodeId, usize, u64),
@@ -141,9 +155,12 @@ pub enum Picked {
 }
 
 impl Picked {
-    /// Annotation `index` of layer `id`, which is `a`.
-    pub fn annotation(id: NodeId, index: usize, a: &Annotation) -> Self {
-        Self::Annotation(id, index, print((&a.label, &a.properties, &a.category)))
+    /// Annotation `index` of layer `id`, whose notes are `list`.
+    pub fn annotation(id: NodeId, index: usize, list: &[Annotation]) -> Option<Self> {
+        let what = |a: &Annotation| (a.label.clone(), a.properties.clone(), a.category.clone());
+        let a = what(list.get(index)?);
+        let nth = list[..index].iter().filter(|b| what(b) == a).count();
+        Some(Self::Annotation(id, index, print((a, nth))))
     }
 
     /// Measurement `index` from layer `from`, which is `m`.
@@ -158,13 +175,14 @@ impl Picked {
     }
 
     /// Where it is in `doc` now: at its index while that still holds it, else where an edit to its
-    /// list (the Inspect tab, an agent, a collaborator, an undo) moved it; `None` once it is gone.
+    /// list (the Inspect tab, an agent, a collaborator, an undo) moved it; `None` once it is gone,
+    /// or when a note just like it went and which one is left can't be told.
     pub fn find(self, doc: &Document) -> Option<Self> {
         let (Self::Annotation(id, index, _) | Self::Measurement(id, index, _)) = self;
         let n = doc.node(id)?;
         let at = |k: usize| {
             match self {
-                Self::Annotation(..) => n.annotations.get(k).map(|a| Self::annotation(id, k, a)),
+                Self::Annotation(..) => Self::annotation(id, k, &n.annotations),
                 Self::Measurement(..) => n.measurements.get(k).map(|m| Self::measurement(id, k, m)),
             }
             .filter(|p| p.print() == self.print())
@@ -187,25 +205,35 @@ struct Press {
     at: Pos2,
     /// The callout's top-left corner when pressed (a measurement: unused).
     origin: Pos2,
-    /// The way the measurement line pressed on moves across itself (a callout: unused).
+    /// Which of a measurement's lines was pressed, and the way it moves across itself (a callout:
+    /// unused).
+    line: usize,
     across: Vec2,
     moved: bool,
 }
 
 /// Keep what the canvas holds (the picked callout or measurement, a press, its menu, the label
 /// being edited) on the same item when an edit elsewhere moved it in its list, and let it go once
-/// it is gone, so nothing acts on another item that took its index.
+/// it is gone or another document shows, so nothing acts on another item that took its index.
 fn follow(app: &mut FigApp) {
     refresh_measurements(app);
-    let Ok(doc) = app.session.doc() else { return };
-    let dev = &mut app.ui.dev;
-    dev.picked = dev.picked.take().and_then(|(w, sel)| Some((w.find(doc)?, sel)));
+    let Ok(ds) = app.session.ds() else { return };
+    let (doc, dev) = (&ds.doc, &mut app.ui.dev);
+    if dev.held_in.replace(ds.uid).is_some_and(|uid| uid != ds.uid) {
+        (dev.picked, dev.press, dev.menu, dev.label_edit, dev.gone) = (None, None, None, None, None);
+    }
+    if let Some((w, sel)) = dev.picked.take() {
+        match w.find(doc) {
+            Some(w) => dev.picked = Some((w, sel)),
+            None => dev.gone = Some(sel),
+        }
+    }
     dev.press = dev.press.take().and_then(|p| Some(Press { what: p.what.find(doc)?, ..p }));
     if dev.press.is_none() {
         dev.preview.clear();
     }
-    dev.menu = dev.menu.take().and_then(|(at, w, frame)| Some((at, w.find(doc)?, frame)));
-    dev.label_edit = dev.label_edit.take().and_then(|(w, text, focused)| Some((w.find(doc)?, text, focused)));
+    dev.menu = dev.menu.take().and_then(|(at, w, line, frame)| Some((at, w.find(doc)?, line, frame)));
+    dev.label_edit = dev.label_edit.take().and_then(|(w, line, text, focused)| Some((w.find(doc)?, line, text, focused)));
 }
 
 /// How far a press moves before it drags (screen px).
@@ -281,7 +309,8 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         let r = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
         let x = r.max.x + CALLOUT_GAP;
         let beside_shown = !(x > clip.max.x || x + CALLOUT_W < clip.min.x || r.min.y > clip.max.y);
-        let away = |k: usize, a: &Annotation| a.position.is_some() || dragged.is_some_and(|d| d.what == Picked::annotation(*id, k, a));
+        let away =
+            |k: usize, a: &Annotation| a.position.is_some() || dragged.is_some_and(|d| Some(d.what) == Picked::annotation(*id, k, &n.annotations));
         if !beside_shown && !n.annotations.iter().enumerate().any(|(k, a)| away(k, a)) {
             continue;
         }
@@ -289,7 +318,7 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         let mut y = r.min.y;
         let mut first = true;
         for (k, a) in n.annotations.iter().enumerate().filter(|(_, a)| filter.shows(&ds.doc, a)) {
-            let what = Picked::annotation(*id, k, a);
+            let Some(what) = Picked::annotation(*id, k, &n.annotations) else { continue };
             let at = a.position.map(|[dx, dy]| app.to_screen(b.x1 + dx, b.y0 + dy));
             if at.is_none() && (!beside_shown || y > clip.max.y) {
                 continue;
@@ -302,10 +331,7 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
             let rect = match at {
                 Some(p) => Rect::from_min_size(p, size),
                 None => {
-                    let mut rect = Rect::from_min_size(pos2(x, y), size);
-                    while let Some(below) = placed.iter().filter(|p| p.intersects(rect.expand(3.0))).map(|p| p.max.y).reduce(f32::max) {
-                        rect = rect.translate(vec2(0.0, below + 6.0 - rect.min.y));
-                    }
+                    let rect = stack_below(&placed, Rect::from_min_size(pos2(x, y), size));
                     y = rect.max.y + 6.0;
                     rect
                 }
@@ -334,6 +360,19 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     app.ui.dev.callouts = hits;
 }
 
+/// Callout `rect` moved down below every callout `placed` that it would overlap. Far off screen,
+/// where a step can round away in `f32`, it stops where it can't move further.
+pub(crate) fn stack_below(placed: &[Rect], mut rect: Rect) -> Rect {
+    while let Some(below) = placed.iter().filter(|p| p.intersects(rect.expand(3.0))).map(|p| p.max.y).reduce(f32::max) {
+        let next = rect.translate(vec2(0.0, below + 6.0 - rect.min.y));
+        if next.min.y <= rect.min.y {
+            break;
+        }
+        rect = next;
+    }
+    rect
+}
+
 /// Bring the current page's measurements up to date (when the document, its revision or the page
 /// changed).
 pub fn refresh_measurements(app: &mut FigApp) {
@@ -352,19 +391,23 @@ fn measurement_shown(ds: &figcraft_engine::DocState, m: &Placed) -> bool {
 }
 
 /// The lines of the measurements kept on the canvas, drawn with the hover measurements (while
-/// View ▸ Measurements is on; one being dragged where it would be left), each with its measurement.
-pub fn saved_lines(app: &FigApp) -> impl Iterator<Item = (Picked, &Guide)> {
+/// View ▸ Measurements is on; one being dragged where it would be left), each with its measurement
+/// and which of its lines it is.
+pub fn saved_lines(app: &FigApp) -> impl Iterator<Item = (LineOf, &Guide)> {
     let ds = app.session.ds().ok().filter(|_| shows_measurements(app));
     let pressed = app.ui.dev.press.map(|p| p.what);
     let dragged = app.ui.dev.press.filter(|p| p.moved).map(|p| p.what);
+    fn line_of(what: Picked, (line, g): (usize, &Guide)) -> (LineOf, &Guide) {
+        (LineOf { what, line, across: across(g) }, g)
+    }
     app.ui
         .dev
         .measured
         .iter()
         .map(|m| (m, placed_pick(m)))
         .filter(move |(m, what)| ds.is_some_and(|ds| measurement_shown(ds, m)) && dragged != Some(*what))
-        .flat_map(|(m, what)| m.lines.iter().map(move |g| (what, g)))
-        .chain(app.ui.dev.preview.iter().filter_map(move |g| Some((pressed.filter(|_| ds.is_some())?, g))))
+        .flat_map(move |(m, what)| m.lines.iter().enumerate().map(move |l| line_of(what, l)))
+        .chain(app.ui.dev.preview.iter().enumerate().filter_map(move |l| Some(line_of(pressed.filter(|_| ds.is_some())?, l))))
 }
 
 /// The measurement `m` is.
@@ -372,9 +415,9 @@ fn placed_pick(m: &Placed) -> Picked {
     Picked::measurement(m.from, m.index, &m.measurement)
 }
 
-/// Keep the measurement labels the overlay drew this frame (screen rects, with their measurement
-/// and its line), for the pointer.
-pub fn labels_drawn(app: &FigApp, labels: Vec<(Rect, Picked, Vec2)>) {
+/// Keep the measurement labels the overlay drew this frame (screen rects, with their line), for
+/// the pointer.
+pub fn labels_drawn(app: &FigApp, labels: Vec<(Rect, LineOf)>) {
     *app.ui.dev.labels.borrow_mut() = labels;
 }
 
@@ -413,20 +456,34 @@ fn near_segment(p: Pos2, a: Pos2, b: Pos2, tol: f32) -> bool {
 }
 
 /// The callout (the topmost) or measurement under `pos`: on its label as drawn or near one of its
-/// distance lines. With where the callout's corner is, and the way the measurement line under the
-/// pointer moves across itself.
-fn hit(app: &FigApp, pos: Pos2) -> Option<(Picked, Pos2, Vec2)> {
+/// distance lines. With where the callout's corner is, and the measurement line under the pointer
+/// (a callout: line 0, not moving across).
+fn hit(app: &FigApp, pos: Pos2) -> Option<(LineOf, Pos2)> {
     if let Some((r, what)) = app.ui.dev.callouts.iter().rev().find(|(r, _)| r.contains(pos)) {
-        return Some((*what, r.min, Vec2::ZERO));
+        return Some((LineOf { what: *what, line: 0, across: Vec2::ZERO }, r.min));
     }
     let ds = app.session.ds().ok().filter(|_| shows_measurements(app))?;
-    if let Some((_, what, across)) = app.ui.dev.labels.borrow().iter().rev().find(|(r, ..)| r.contains(pos)) {
-        return Some((what.find(&ds.doc)?, pos, *across));
+    if let Some((_, l)) = app.ui.dev.labels.borrow().iter().rev().find(|(r, _)| r.contains(pos)) {
+        return Some((LineOf { what: l.what.find(&ds.doc)?, ..*l }, pos));
     }
     app.ui.dev.measured.iter().rev().filter(|m| measurement_shown(ds, m)).find_map(|m| {
-        let g =
-            m.lines.iter().filter(|g| g.label.is_some()).find(|g| near_segment(pos, app.to_screen(g.x0, g.y0), app.to_screen(g.x1, g.y1), 5.0))?;
-        Some((placed_pick(m), pos, across(g)))
+        let (line, g) = m
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.label.is_some())
+            .find(|(_, g)| near_segment(pos, app.to_screen(g.x0, g.y0), app.to_screen(g.x1, g.y1), 5.0))?;
+        Some((LineOf { what: placed_pick(m), line, across: across(g) }, pos))
+    })
+}
+
+/// Where a primary button went up this frame, if it did.
+fn released_at(ctx: &egui::Context) -> Option<Pos2> {
+    ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        })
     })
 }
 
@@ -449,6 +506,7 @@ fn pick(app: &mut FigApp, what: Picked) {
         app.run("select.set", json!({"ids": [id]}));
     }
     app.ui.dev.picked = Some((what, app.session.selection()));
+    app.ui.dev.gone = None;
 }
 
 /// The pointer over the callouts and measurements on the canvas: a press picks one, a drag moves
@@ -458,7 +516,8 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
     follow(app);
     let (pressed, down, secondary) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_pressed()));
     if let Some(mut p) = app.ui.dev.press.take() {
-        // Where the pointer is, also when this frame let go: the drop lands there.
+        // Where the pointer is, or where this frame let go: the drop lands there.
+        let pos = if down { pos } else { released_at(ctx).unwrap_or(pos) };
         p.moved |= (pos - p.from).length() > DRAG_SLOP;
         p.at = pos;
         if down {
@@ -476,15 +535,15 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
             } else if let Picked::Measurement(..) = p.what
                 && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
             {
-                app.ui.dev.label_edit = label_edit_of(app, p.what);
+                app.ui.dev.label_edit = label_edit_of(app, p.what, p.line);
             }
         }
         return true;
     }
-    let Some((what, origin, across)) = hit(app, pos) else {
+    let Some((LineOf { what, line, across }, origin)) = hit(app, pos) else {
         // A press anywhere else lets the picked one go.
         if pressed || secondary {
-            app.ui.dev.picked = None;
+            (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
         }
         return false;
     };
@@ -493,9 +552,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
         pick(app, what);
     }
     if pressed {
-        app.ui.dev.press = Some(Press { what, from: pos, at: pos, origin, across, moved: false });
+        app.ui.dev.press = Some(Press { what, from: pos, at: pos, origin, line, across, moved: false });
     } else if secondary {
-        app.ui.dev.menu = Some((pos, what, ctx.cumulative_frame_nr()));
+        app.ui.dev.menu = Some((pos, what, line, ctx.cumulative_frame_nr()));
     }
     true
 }
@@ -503,6 +562,12 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
 /// Whether a callout or measurement is being pressed or dragged (it keeps the pointer).
 pub fn pressing(app: &FigApp) -> bool {
     app.ui.dev.press.is_some()
+}
+
+/// Which line's label the canvas label field is over, while one is open.
+#[cfg(test)]
+pub fn label_line(app: &FigApp) -> Option<usize> {
+    app.ui.dev.label_edit.as_ref().map(|e| e.1)
 }
 
 /// A callout or measurement let go off the canvas (over a panel, or outside the window) lands
@@ -544,9 +609,20 @@ fn remove(app: &mut FigApp, what: Picked) {
 }
 
 /// Delete or Backspace removes what is picked on the canvas, Escape lets it go: only while it
-/// shows and the selection it was picked with stands. True when the key was taken.
+/// shows and the selection it was picked with stands. One that an edit elsewhere removed still
+/// takes the next of these keys while that selection stands, so it never reaches the layer. True
+/// when the key was taken.
 pub fn key(app: &mut FigApp, key: Key) -> bool {
     follow(app);
+    let ours = matches!(key, Key::Delete | Key::Backspace | Key::Escape);
+    if let Some(sel) = app.ui.dev.gone.take()
+        && sel == app.session.selection()
+    {
+        if ours {
+            return true;
+        }
+        app.ui.dev.gone = Some(sel);
+    }
     let Some((what, sel)) = app.ui.dev.picked.take() else { return false };
     let shown = match what {
         Picked::Annotation(..) => shows_annotations(app),
@@ -566,17 +642,20 @@ pub fn key(app: &mut FigApp, key: Key) -> bool {
     true
 }
 
-/// The canvas field that edits measurement `what`'s label, starting from the label it has.
-fn label_edit_of(app: &FigApp, what: Picked) -> Option<(Picked, String, bool)> {
+/// The canvas field that edits measurement `what`'s label over the label of its line `line`,
+/// starting from the label it has.
+fn label_edit_of(app: &FigApp, what: Picked, line: usize) -> Option<(Picked, usize, String, bool)> {
     let Picked::Measurement(from, index, _) = what else { return None };
     let m = app.session.doc().ok()?.node(from)?.measurements.get(index)?;
-    Some((what, m.label.clone().unwrap_or_default(), false))
+    Some((what, line, m.label.clone().unwrap_or_default(), false))
 }
 
-/// Edit measurement `index` from `from`'s label on the canvas (the Inspect tab's pencil).
+/// Edit measurement `index` from `from`'s label on the canvas (the Inspect tab's pencil), over its
+/// first label.
 fn edit_label(app: &mut FigApp, from: NodeId, index: usize) {
     let what = app.session.doc().ok().and_then(|d| Some(Picked::measurement(from, index, d.node(from)?.measurements.get(index)?)));
-    app.ui.dev.label_edit = what.and_then(|w| label_edit_of(app, w));
+    let first = app.ui.dev.measured.iter().find(|m| Some(placed_pick(m)) == what).and_then(|m| m.lines.iter().position(|g| g.label.is_some()));
+    app.ui.dev.label_edit = what.and_then(|w| label_edit_of(app, w, first.unwrap_or(0)));
 }
 
 /// Pick the measurement the Measurement tool just kept (`{from, index}`).
@@ -590,7 +669,7 @@ pub fn pick_kept(app: &mut FigApp, data: &serde_json::Value) {
 
 /// The menu a right-click on a callout or a measurement opened.
 pub fn menu(app: &mut FigApp, ctx: &egui::Context) {
-    let Some((at, what, opened)) = app.ui.dev.menu else { return };
+    let Some((at, what, line, opened)) = app.ui.dev.menu else { return };
     let doc = app.session.doc().ok();
     let mut action: Option<(&str, serde_json::Value)> = None;
     let mut relabel = false;
@@ -628,7 +707,7 @@ pub fn menu(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.dev.menu = None;
     }
     if relabel {
-        app.ui.dev.label_edit = label_edit_of(app, what);
+        app.ui.dev.label_edit = label_edit_of(app, what, line);
     }
     if let Some((cmd, params)) = action {
         app.ui.dev.picked = None;
@@ -639,14 +718,16 @@ pub fn menu(app: &mut FigApp, ctx: &egui::Context) {
 /// The field that edits a measurement's label on the canvas, over the label: Enter or a click
 /// away keeps it (empty: the measured distance again), Escape leaves it as it was.
 pub fn label_editor(app: &mut FigApp, ctx: &egui::Context) {
-    let Some((what @ Picked::Measurement(from, index, print), mut text, focused)) = app.ui.dev.label_edit.take() else { return };
+    let Some((what @ Picked::Measurement(from, index, print), line, mut text, focused)) = app.ui.dev.label_edit.take() else { return };
     let Some(m) = app.ui.dev.measured.iter().find(|m| placed_pick(m) == what) else { return };
-    let Some(g) = m.lines.iter().find(|g| g.label.is_some()) else { return };
+    // The line whose label was clicked (its first labelled one, if that went).
+    let line = if m.lines.get(line).is_some_and(|g| g.label.is_some()) { line } else { m.lines.iter().position(|g| g.label.is_some()).unwrap_or(0) };
+    let Some(g) = m.lines.get(line) else { return };
     let Ok(doc) = app.session.doc() else { return };
     let measured = Measurement { label: None, ..m.measurement.clone() };
-    let distance = dev_measurements::lines(doc, from, &measured).into_iter().find_map(|g| g.label).unwrap_or_default();
-    // Over its label where the overlay put it, else the middle of its line.
-    let drawn = app.ui.dev.labels.borrow().iter().find(|(_, w, _)| *w == what).map(|(r, ..)| r.center());
+    let distance = dev_measurements::lines(doc, from, &measured).into_iter().nth(line).and_then(|g| g.label).unwrap_or_default();
+    // Over that label where the overlay put it, else the middle of its line.
+    let drawn = app.ui.dev.labels.borrow().iter().find(|(_, l)| l.what == what && l.line == line).map(|(r, _)| r.center());
     let at = drawn.unwrap_or_else(|| app.to_screen((g.x0 + g.x1) / 2.0, (g.y0 + g.y1) / 2.0));
     // Keyed by what it measures, so an edit elsewhere that moves it in its list keeps the field.
     let te = Id::unique(("measure_label_field", from, print));
@@ -671,7 +752,7 @@ pub fn label_editor(app: &mut FigApp, ctx: &egui::Context) {
         }
         return;
     }
-    app.ui.dev.label_edit = Some((what, text, true));
+    app.ui.dev.label_edit = Some((what, line, text, true));
 }
 
 /// One annotation as a card: its category, its note (up to six lines) and its pinned properties

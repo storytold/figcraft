@@ -433,6 +433,87 @@ fn what_is_picked_on_the_canvas_stays_itself_when_an_earlier_one_goes() {
 }
 
 #[test]
+fn two_notes_alike_stay_apart_and_delete_never_falls_through_to_the_layer() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    // The same note twice on b, in two places.
+    for y in [0.0, 120.0] {
+        u.run("annotation.add", json!({"id": b, "label": "Same", "position": {"x": 40.0, "y": y}}));
+    }
+    u.frames(2, Vec::new);
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let second = u.app.to_screen(bounds.x1 + 40.0, bounds.y0 + 120.0) + egui::vec2(10.0, 10.0);
+    // The second picked (b selected with it), then removed elsewhere: Delete takes neither the
+    // first note nor b.
+    u.button(second, true);
+    u.button(second, false);
+    assert_eq!(u.app.session.selection(), [b]);
+    u.run("annotation.remove", json!({"id": b, "index": 1}));
+    u.frame(vec![]);
+    u.key(second, egui::Key::Delete);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(b), "the layer stays");
+    assert_eq!(doc.node(b).unwrap().annotations.len(), 1, "the other note stays");
+    // That one Delete was the canvas's: the next one deletes the selected layer as usual.
+    u.key(second, egui::Key::Delete);
+    assert!(!u.app.session.doc().unwrap().contains(b));
+}
+
+#[test]
+fn callouts_far_off_screen_stack_without_stalling() {
+    let card = |y: f32| egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(220.0, 30.0));
+    // So far up that a card's height and the gap round away.
+    let r = crate::dev_mode::stack_below(&[card(-9.0e8)], card(-9.0e8));
+    assert!(r.min.y >= -9.0e8);
+    // Near the view it still moves below.
+    assert!(crate::dev_mode::stack_below(&[card(0.0)], card(0.0)).min.y > 30.0);
+}
+
+#[test]
+fn a_drag_let_go_over_a_comment_pin_lands_there() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "left"}));
+    u.run("view.comments", json!({"on": true}));
+    u.frames(2, Vec::new);
+    let zoom = u.app.session.ds().unwrap().view.zoom;
+    let line = kept_line(&u, |_| true);
+    let drop = line + egui::vec2(60.0, 0.0);
+    // A comment pin just where the measurement is let go.
+    let pin = u.app.to_page(drop + egui::vec2(-5.0, 5.0));
+    u.run("comment.add", json!({"x": pin.x, "y": pin.y, "text": "Here", "author": "You"}));
+    u.frames(2, Vec::new);
+    drag(&mut u, line, drop);
+    let m = &u.app.session.doc().unwrap().node(a).unwrap().measurements[0];
+    assert!((m.offset - 60.0 / zoom).abs() <= 1.0, "dropped where let go: {} at zoom {zoom}", m.offset);
+    assert!(!crate::dev_mode::pressing(&u.app));
+}
+
+#[test]
+fn the_label_field_opens_over_the_label_double_clicked() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": a}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    // The last of its labelled lines, not the first.
+    let lines: Vec<_> = crate::dev_mode::saved_lines(&u.app).filter(|(_, g)| g.label.is_some()).map(|(l, g)| (l.line, g.clone())).collect();
+    let (line, g) = lines.last().cloned().unwrap();
+    assert!(line > lines[0].0);
+    let at = u.app.to_screen((g.x0 + g.x1) / 2.0, (g.y0 + g.y1) / 2.0);
+    for pressed in [true, false, true, false] {
+        u.button(at, pressed);
+    }
+    assert_eq!(crate::dev_mode::label_line(&u.app), Some(line));
+}
+
+#[test]
 fn a_drag_let_go_off_the_canvas_lands_where_it_left_it() {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());

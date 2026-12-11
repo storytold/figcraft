@@ -383,6 +383,11 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if resp.hovered() {
         zoom_or_scroll(app, pos, zoom_delta, scroll, mods.shift);
     }
+    // A callout or kept measurement being dragged has the pointer until it is let go, over a comment
+    // pin or anything else on the canvas.
+    if !app.canvas.dragging && crate::dev_mode::pressing(app) && crate::dev_mode::input(app, &ctx, pos) {
+        return false;
+    }
     if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
         return true;
     }
@@ -406,7 +411,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         return false;
     }
     // Annotation callouts and kept measurements: picked, dragged, relabelled, removed.
-    if !app.canvas.dragging && (resp.hovered() || crate::dev_mode::pressing(app)) && crate::dev_mode::input(app, &ctx, pos) {
+    if !app.canvas.dragging && resp.hovered() && crate::dev_mode::input(app, &ctx, pos) {
         return false;
     }
     if !app.canvas.dragging && resp.hovered() && crate::guides::input(app, &ctx, pos) {
