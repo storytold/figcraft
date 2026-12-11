@@ -74,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             (out["width"], out["height"]) = (json!(n.width), json!(n.height));
             if let Some(path) = string(p, "path") {
                 let scale = num(p, "scale").filter(|k| k.is_finite()).map_or(2.0, |k| k.clamp(0.01, 16.0));
-                let png = crate::cmd::file::export_bytes(&copy, &[inst], ExportFormat::Png, scale)?;
+                let png = crate::cmd::file::design_bytes(&copy, &[inst], ExportFormat::Png, scale)?;
                 crate::file_access::write(&path, &png)?;
                 out["path"] = json!(path);
             }

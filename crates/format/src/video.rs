@@ -405,6 +405,83 @@ pub fn poster(bytes: &[u8]) -> Option<Picture> {
     Player::new(Clip::new(Arc::new(bytes.to_vec()), movie, track))?.frame_at(0.0)
 }
 
+/// A WebM being written: VP9 video of frames drawn as RGBA, at a fixed frame rate.
+pub struct WebmWriter {
+    encoder: craft_video::vp9::Vp9Encoder,
+    mux: matroska::MkvWriter<std::io::Cursor<Vec<u8>>>,
+    /// The frames' size as drawn, and as encoded (each side rounded up to even, for 4:2:0 chroma).
+    drawn: (usize, usize),
+    coded: (u32, u32),
+    /// Nanoseconds one frame shows.
+    frame_ns: u64,
+    frames: u64,
+}
+
+impl WebmWriter {
+    /// A video of `width` × `height` frames (at most [`MAX_SIDE`] a side) at `fps` frames a second.
+    pub fn new(width: u32, height: u32, fps: u32) -> Result<WebmWriter, String> {
+        if !fits(width, height) {
+            return Err(format!("a {width} × {height} video is too large; videos up to {MAX_SIDE} pixels a side can be written"));
+        }
+        if fps == 0 {
+            return Err("a video needs a frame rate".into());
+        }
+        let even = |n: u32| n + n % 2;
+        let (w, h) = (even(width), even(height));
+        let config = craft_video::vp9::EncoderConfig { width: w, height: h, frame_rate: f64::from(fps), ..Default::default() };
+        let encoder = craft_video::vp9::Vp9Encoder::new(config);
+        let frame_ns = (1e9 / f64::from(fps)).round() as u64;
+        let mut spec = matroska::TrackSpec::new(matroska::TrackKind::Video, "V_VP9");
+        spec.video_size = Some((w, h));
+        // Every frame shows this long, the last one included, so the file's duration counts it.
+        spec.default_duration_ns = Some(frame_ns);
+        // One tick a frame: millisecond ticks would round 1/60 or 1/240 s, and a reader adding the
+        // rounded frames up would loop early or late.
+        let opts = matroska::MuxOptions { doc_type: "webm".into(), timestamp_scale: frame_ns, ..matroska::MuxOptions::default() };
+        let mux = matroska::MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![spec], opts).map_err(|e| e.to_string())?;
+        Ok(WebmWriter { encoder, mux, drawn: (width as usize, height as usize), coded: (w, h), frame_ns, frames: 0 })
+    }
+
+    /// The picture size encoded: the size asked for, each odd side one pixel larger.
+    pub fn size(&self) -> (u32, u32) {
+        self.coded
+    }
+
+    /// The next frame: `width` × `height` straight RGBA pixels, row by row; what isn't opaque
+    /// shows over white.
+    pub fn push(&mut self, rgba: &[u8]) -> Result<(), String> {
+        let ((dw, dh), (w, h)) = (self.drawn, self.coded);
+        if rgba.len() != dw * dh * 4 {
+            return Err(format!("a frame of {} bytes isn't a {dw} × {dh} picture", rgba.len()));
+        }
+        // Opaque over white at the coded size, an odd last row and column repeated.
+        let mut opaque = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h as usize {
+            let row = &rgba[y.min(dh - 1) * dw * 4..][..dw * 4];
+            for x in 0..w as usize {
+                let p = &row[x.min(dw - 1) * 4..][..4];
+                let a = u32::from(p[3]);
+                let over = |c: u8| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8;
+                opaque.extend_from_slice(&[over(p[0]), over(p[1]), over(p[2]), 255]);
+            }
+        }
+        // BT.709, the matrix the encoder signals in the stream, at limited range.
+        let (luma, cb, cr) = craft_video::vp9::rgba_to_yuv420(&opaque, w, h, false);
+        let data = self.encoder.encode_yuv420(&luma, &cb, &cr);
+        // A profile 0 frame header: frame marker, profile, show_existing_frame, then frame_type (0: key).
+        let key = data.first().is_some_and(|b| b & 0b0000_1100 == 0);
+        let pts = i64::try_from(self.frames.saturating_mul(self.frame_ns)).map_err(|e| e.to_string())?;
+        self.mux.write_frame(0, pts, key, &data, Some(self.frame_ns)).map_err(|e| e.to_string())?;
+        self.frames += 1;
+        Ok(())
+    }
+
+    /// The finished file.
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        Ok(self.mux.finish().map_err(|e| e.to_string())?.into_inner())
+    }
+}
+
 /// Writes straight RGBA pictures, one per frame at a fixed rate, as an H.264 MP4. The stream is
 /// 4:2:0 BT.709 limited range, tagged so; an MP4 has no alpha, so pictures are shown over white.
 /// An odd side is coded one pixel larger, its last row or column repeated.

@@ -46,6 +46,7 @@ mod cycles;
 mod diff;
 mod guard;
 mod instances;
+mod map;
 mod patch;
 mod rebase;
 mod sync;
@@ -59,6 +60,7 @@ pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_defa
 pub use guard::{check_override_edit, check_slot_edit, check_structure_edit, refused_override, slot_refusal, unlink_layers};
 pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
 pub(crate) use instances::{copy_group, path_map};
+pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
 pub use patch::sync_after_edit;
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};
@@ -273,6 +275,29 @@ pub fn instances_of(doc: &Document, component: NodeId) -> Vec<NodeId> {
 /// The component set a variant belongs to.
 pub fn variant_set(doc: &Document, component: NodeId) -> Option<NodeId> {
     doc.node(component).and_then(|c| c.parent).filter(|p| doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. })))
+}
+
+/// The description and documentation link shown for `id` (trimmed, empty when none): a component's
+/// or set's own, an instance's main component's. A variant without one takes its set's, each on
+/// its own.
+pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
+    let main = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => *component,
+        _ => id,
+    };
+    let (mut description, mut url) = (String::new(), String::new());
+    let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
+    for c in [Some(main), set].into_iter().flatten() {
+        let Some(n) = doc.node(c) else { continue };
+        let (NodeKind::Component { description: d, .. } | NodeKind::ComponentSet { description: d }) = &n.kind else { continue };
+        if description.is_empty() {
+            description = d.trim().to_string();
+        }
+        if url.is_empty() {
+            url = n.docs_url().trim().to_string();
+        }
+    }
+    (description, url)
 }
 
 /// The layer name a fresh instance of `component` gets: the set's name for variants.

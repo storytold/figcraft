@@ -164,7 +164,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -216,7 +216,10 @@ are identical.
   plays its own page's timeline (with `--page`, it must be on that page). A page with
   nothing animated, more than 3600 frames, more than 2 billion pixels in all or a side past 8192
   pixels is refused with the reason. It is `motion.export {format: "mp4"}` (see `docs/mcp.md`).
-- `--strict` (with `fig`, `jam`, `penpot` or `xml`, the formats that report what they can't hold) turns
+- `--format webm` (or an `<out>` ending in `.webm`) writes the same frames as a VP9 video in a
+  WebM file, refused for the same reasons. It holds pictures only: the page's audio tracks are
+  left out, with a `note:` line saying so. It is `motion.export {format: "webm"}`.
+- `--strict` (with `fig`, `jam`, `penpot`, `xml` or `webm`, the formats that report what they can't hold) turns
   those notes into a failure: when the export would leave out or change anything, nothing is
   written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of
   drawables is written only when none of its files leaves anything out. With another format, or

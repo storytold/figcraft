@@ -297,7 +297,7 @@ fn check(command: &Command) -> CliResult<()> {
     };
     match command {
         Command::Export(a) if a.strict && !files::export_reports_losses(a.format.as_deref(), &a.out) => {
-            return unchecked(&format!("--out {}", a.out), "fig, jam, penpot and xml exports");
+            return unchecked(&format!("--out {}", a.out), "fig, jam, penpot, xml and webm exports");
         }
         Command::Export(a) if a.strict && a.vd_compat == figcraft_doc::VdCompat::Ignore && files::export_writes_xml(a.format.as_deref(), &a.out) => {
             return Err(CliError::Usage("--strict can't check --vd-compat ignore, which drops what it can't draw without saying so".into()));

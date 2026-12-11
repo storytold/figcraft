@@ -811,6 +811,52 @@ fn unsupported_paints_and_effects_are_reported() {
 }
 
 #[test]
+fn a_fill_hidden_from_exports_is_reported() {
+    let mut doc = Document::new("Lossy");
+    let p = page(&doc);
+    let id = add(&mut doc, p, NodeKind::Rectangle, "Lossy", 0.0, 0.0, 10.0, 10.0);
+    let mut fill = Paint::solid(Color::BLACK);
+    doc.node_mut(id).unwrap().fills = vec![fill.clone()];
+    assert!(!export(&doc).unwrap().1.iter().any(|w| w.contains("hidden from exports")), "an ordinary fill is no loss");
+    fill.show_in_export = false;
+    doc.node_mut(id).unwrap().fills = vec![fill];
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+}
+
+#[test]
+fn a_frame_whose_fills_are_hidden_from_exports_keeps_them_hidden() {
+    let mut doc = Document::new("Board");
+    let p = page(&doc);
+    let board = add(&mut doc, p, NodeKind::Frame, "Board", 0.0, 0.0, 10.0, 10.0);
+    doc.node_mut(board).unwrap().fills = vec![Paint { show_in_export: false, ..Paint::solid(Color::BLACK) }];
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+    assert_eq!(shape(&entries(&bytes), "Board")["hideFillOnExport"], json!(true));
+    let (back, _) = import(&bytes).unwrap();
+    let fills = &back.node(named(&back, "Board")).unwrap().fills;
+    assert!(!fills.is_empty() && fills.iter().all(|f| !f.show_in_export), "{fills:?}");
+
+    let mixed = vec![Paint::solid(Color::WHITE), Paint { show_in_export: false, ..Paint::solid(Color::BLACK) }];
+    doc.node_mut(board).unwrap().fills = mixed;
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "a frame with only some fills hidden cannot be represented");
+    assert_eq!(shape(&entries(&bytes), "Board")["hideFillOnExport"], json!(false));
+}
+
+#[test]
+fn a_region_fill_hidden_from_exports_is_reported() {
+    let mut doc = Document::new("Vector");
+    let p = page(&doc);
+    let fill = Paint { show_in_export: false, ..Paint::solid(Color::BLACK) };
+    let mut network = VectorNetwork::default();
+    network.regions.push(figcraft_doc::Region { fills: Some(vec![fill]), ..Default::default() });
+    add(&mut doc, p, NodeKind::Vector { network: network.into() }, "Shape", 0.0, 0.0, 10.0, 10.0);
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+}
+
+#[test]
 fn a_coloured_run_does_not_recolour_the_rest_of_the_text() {
     let mut text = TextData::new("plain red");
     text.style.fills = Some(vec![Paint::solid(Color::BLACK)]);

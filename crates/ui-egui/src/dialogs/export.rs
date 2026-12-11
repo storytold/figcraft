@@ -72,8 +72,8 @@ enum ExportChoice {
     Fig,
     /// A board as FigJam's `.jam` (experimental).
     Jam,
-    /// The page's Motion timeline as JSON (`motion.export {format: "json"}`).
-    Motion,
+    /// The page's Motion timeline in a format (`motion.export {format}`): json, or webm, a video.
+    Motion(&'static str),
 }
 
 /// The app project layouts the Export dialog offers: `layout`, its row and the files it writes.
@@ -181,7 +181,12 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
             ui.add_space(4.0);
             let tip = tr("Every animated layer's keyframes, easing and clips, for developers");
             if row_tip(ui, tr("Motion timeline as JSON"), Some(tip)) {
-                choice = Some(ExportChoice::Motion);
+                choice = Some(ExportChoice::Motion("json"));
+            }
+            // The browser version has no video encoder: no row it would refuse.
+            let tip = tr("Every frame of the timeline at its frame rate, as a WebM video");
+            if cfg!(not(target_arch = "wasm32")) && row_tip(ui, tr("Motion timeline as WebM video"), Some(tip)) {
+                choice = Some(ExportChoice::Motion("webm"));
             }
             divider(ui);
         }
@@ -211,7 +216,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         Some(ExportChoice::Once(_) | ExportChoice::App(_)) => app.toast(tr("Nothing to export")),
         Some(ExportChoice::Fig) => save_fig(app, &doc.name, "fig"),
         Some(ExportChoice::Jam) => save_fig(app, &doc.name, "jam"),
-        Some(ExportChoice::Motion) => crate::menus::export_page_file(app, "motion.export", "json", json!({"format": "json"})),
+        Some(ExportChoice::Motion(format)) => crate::menus::export_motion(app, format),
         None => {}
     }
     if close {

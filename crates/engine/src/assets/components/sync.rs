@@ -461,6 +461,7 @@ fn fresh_root(
     fresh.annotations = root.annotations.clone();
     // Code links belong to the main component; instances read them from it.
     fresh.code_links.clear();
+    fresh.docs_url = None;
     // An instance's own dev resources (its main's are listed with them, not copied).
     fresh.dev_resources = root.dev_resources.clone();
     fresh.measurements = root.measurements.clone();

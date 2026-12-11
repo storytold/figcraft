@@ -310,6 +310,27 @@ pub fn specs() -> Vec<CommandSpec> {
             ))
             }
         ),
+        spec!(
+            "component.map",
+            "List component dependencies",
+            "{} → {components: [{id, name, type, library?, uses: [ids of the components and sets its layers place instances of, nested instances swapped there included], usedBy: [ids], missing: [\"description\" | \"docsUrl\": the documentation it lacks; none for library copies]}]}  (components not in a set and component sets, by name; a variant counts as its set, so a variant nesting another of its set makes the set use itself; designSystem.open shows it)",
+            false,
+            |s, _| {
+                let doc = s.doc()?;
+                let rows: Vec<Value> = crate::components::dependency_map(doc)
+                    .into_iter()
+                    .filter_map(|e| {
+                        let n = doc.node(e.id)?;
+                        let mut v = json!({"id": e.id, "name": n.name, "type": n.kind.type_name(), "uses": e.uses, "usedBy": e.used_by, "missing": e.missing});
+                        if doc.is_remote(e.id) {
+                            v["library"] = json!(true);
+                        }
+                        Some(v)
+                    })
+                    .collect();
+                Ok(json!({"components": rows}))
+            }
+        ),
     ]
 }
 

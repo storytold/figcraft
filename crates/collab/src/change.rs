@@ -190,6 +190,7 @@ node_props! {
     Motion => motion,
     ShowMask => show_mask,
     Markdown => markdown,
+    DocsUrl => docs_url,
 }
 
 /// A document-level property. Lists of entries with ids (styles, comments, variable collections,

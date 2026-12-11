@@ -83,14 +83,13 @@ fn width_profile_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], profile: Opt
 }
 
 /// A brush drawn along a short line across `rect`, as outlines (egui fills only convex shapes).
-pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, preset: &str, col: Color32) {
+pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col: Color32) {
     use figcraft_geom::kurbo::{self, PathEl};
     let mut line = figcraft_geom::BezPath::new();
     line.move_to((0.0, 0.0));
     line.line_to((f64::from(rect.width()), 0.0));
-    let brush = Brush::new(preset);
     let props = StrokeProps { weight: f64::from(rect.height()), align: StrokeAlign::Center, brush: Some(brush.clone()), ..Default::default() };
-    let Some(out) = figcraft_pathops::brush::outline(&line, props.weight, &props, &brush) else { return };
+    let Some(out) = figcraft_pathops::brush::outline(&line, props.weight, &props, brush) else { return };
     for sub in figcraft_geom::split_subpaths(&out) {
         let mut pts = Vec::new();
         kurbo::flatten(sub.iter(), 0.25, |el| {
@@ -112,10 +111,14 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
         Some(b) => b.as_ref().and_then(|b| preset(&b.preset)).map_or(tr("None"), |p| tr(p.label)),
     };
     widgets::setting_row(ui, tr("Brush"), |ui| {
-        // A brush shows its look across the label area (its name on hover), as the width profile does.
+        // The dropdown and the direction share the control's width, as the width profile and its
+        // flip do. A brush shows its look across the label area (its name on hover).
+        let width = widgets::SETTING_CONTROL - 24.0 - ui.spacing().item_spacing.x;
         let resp = match &brush {
-            Some(Some(b)) => widgets::dropdown_art(ui, label, widgets::SETTING_CONTROL, |pt, r| brush_art(pt, r, &b.preset, t.icon_secondary)),
-            _ => widgets::dropdown(ui, label, widgets::SETTING_CONTROL, None),
+            Some(Some(b)) => widgets::dropdown_art(ui, label, width, |pt, r| {
+                brush_art(pt, r, &Brush { reversed: b.reversed, ..Brush::new(b.preset.as_str()) }, t.icon_secondary);
+            }),
+            _ => widgets::dropdown(ui, label, width, None),
         };
         a11y::combo(&resp, tr("Brush"), label, a11y::menu_open(&resp));
         menu_popup(&resp).show(|ui| {
@@ -128,7 +131,7 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
                     brush_art(
                         pt,
                         Rect::from_min_max(pos2(r.max.x - 8.0 - 64.0, r.center().y - 5.0), pos2(r.max.x - 8.0, r.center().y + 5.0)),
-                        p.id,
+                        &Brush::new(p.id),
                         col,
                     );
                 };
@@ -138,6 +141,15 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
                 }
             }
         });
+        // Direction: the brush runs from the path's end to its start.
+        let reversed = brush.as_ref().and_then(|b| b.as_ref()).is_some_and(|b| b.reversed);
+        let flip = icons::button(ui, Icon::FlipH, 24.0, reversed, tr("Reverse brush direction"));
+        a11y::toggle(&flip, tr("Reverse brush direction"), reversed);
+        if flip.clicked()
+            && let Some(Some(b)) = &brush
+        {
+            app.set_props(ids, json!({"brush": Brush { reversed: !b.reversed, ..b.sanitized() }}));
+        }
     });
     // A scatter brush's spacing and jitter.
     let Some(Some(b)) =

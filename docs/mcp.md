@@ -460,6 +460,18 @@ whatever FigCraft's settings say, as above.
   `isolation:isolate`, a PDF isolated group). Plus darker is exact in renders and pixel exports;
   PDF has no such mode (multiply) and SVG writes the CSS `plus-darker` keyword. Inspecting a layer
   reports a paint's `blend` when it isn't normal.
+- **Fills hidden from exports**: a fill with `showInExport: false` (`fill.set {index,
+  showInExport}`, also on a vector's `regions`, or in a paint passed to `node.set {fills}` or a
+  text's `textFills`) still draws on the canvas, but the PNG, JPG, WebP, SVG, PDF and Vector
+  Drawable exports, the Export panel's preview and Copy as PNG leave it out, so an export of a
+  frame is transparent where that fill was (white in a JPG). Screenshots (`screenshot`), the
+  component playground's preview and an offline prototype (`file.exportPrototypeHtml`) show it,
+  as the canvas does. Each fill row, and the Fill row of a selected text range, has a "Hide from
+  exports" toggle button for it. Inspecting a layer reports the flag on such a fill, so a fill read
+  and written back keeps it. A Penpot export keeps it for a frame whose fills are all hidden from
+  exports, through Penpot's frame setting, and a Penpot import reads that setting back. `.fig` files
+  have no such setting, and Penpot has none for other layers or for some of a frame's fills: those
+  exports write the fill as an ordinary one and say so in their `warnings`.
 - **Drop shadows** hide behind what their layer covers, its fills (translucent and 0% ones too)
   and strokes, unless the effect has `showBehind: true`; groups, and layers whose pixels a layer
   blur or texture moves, hide them behind their pixels instead. SVG exports cut them out the same
@@ -494,7 +506,16 @@ whatever FigCraft's settings say, as above.
   `image.deletePreset {name}` removes one and `image.presets` lists both kinds.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode
-  on the canvas. The crop itself is the paint's `crop` transform (`fill.set`).
+  on the canvas. The crop itself is the paint's `crop` transform (`fill.set`). Crop mode's bar runs
+  three more, each one undo step that keeps the picture where it is on the page:
+  `image.cropRatio {ids?, index?, ratio}` (`original`, `"w:h"` such as `"16:9"`, or a number) gives
+  the layer's box that aspect ratio at about its area, centred and kept on the image;
+  `image.cropZoom {ids?, index?, zoom}` (1–5, 1 is the image just covering the box) scales the image
+  about the middle of the box; `image.resizeToFit {ids?, index?}` sizes the layer to the image's
+  whole rectangle. The ratio and Resize to fit return `{width, height}`, the size the layer took;
+  like a resize they set a fixed size and let go of a size bound to a variable. They refuse a text
+  layer (its box follows its text), a box its auto layout won't let it take (a minimum or maximum
+  size) and a ratio too far out to draw, and then change nothing.
   `image.vectorize {ids?, colors? (1–32, default 8), detail? (0–1, default 0.5), keepOriginal?}`
   traces each layer's visible image fills, as they draw in its box, into a group of filled vector
   layers in its place, one per colour, the largest area at the bottom and each reaching under the
@@ -694,6 +715,19 @@ whatever FigCraft's settings say, as above.
   and a segment whose properties ease differently is sampled into linear stops. Gradient and
   stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
   0 and nothing is written. Without `path` the CSS comes back as `text`.
+- **Motion as WebM video**: `motion.export {format: "webm", page?, node?, scale? | size?,
+  contentsOnly?, includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a
+  `path` ending in `.webm`, or Motion timeline as WebM video in File ▸ Export…) draws the same
+  frames as the MP4 (see Motion as video below), refused for the same reasons, and writes them as
+  a VP9 video in a WebM file, BT.709, each frame lasting 1/fps so the file's duration counts the
+  last one. It holds pictures only: the page's audio tracks are left out, and `warnings` says so.
+  A frame is drawn as a PNG export with `contentsOnly` and `includeBoundingBox` draws it, at
+  `scale` (default 1), or at `size` (`2x`, `512w`, `512h`, taken over `scale` as `file.export`
+  takes it, the width or height being the whole video's). Returns
+  `{format, frames, fps, width, height, warnings}` (the size encoded: an odd side is one pixel
+  larger than the render, its edge repeated), with `path` and `bytes`, or the file as base64
+  `data` without `path`. As the MP4 does, in the desktop window it runs on a background thread
+  (the dialog's export with its toast counting the frames drawn, then what was left out).
 - **Motion as JSON**: `motion.export {format: "json", page?, node?, path?}` writes the page's
   timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the
   app, File ▸ Export… lists it as Motion timeline as JSON when the page has an animation. It
@@ -833,14 +867,14 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
-| `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; `id` reads that one as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
+| `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; the guideline documents of enabled libraries follow as `{library, name, markdown}`; `id` reads one of the file's as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
 | `export_assets {ids?, dir?, dryRun?}` | Write the selection's images and vectors into `dir` as files named by their content: see [Asset handoff](#asset-handoff). |
 | `compare_design {image, id?, density?, tolerance?}` | Compare a capture of the built page with a frame, on this computer: see [Visual verification](#visual-verification). |
 | `component_mappings {ids?, unmapped?, root?}` | Which code component each design component is: `import`, `name`, `source` (and `sourceFound` under `root`, default the server's folder), a ready `snippet`, `properties` with variants, and `values` that need translating. |
 | `sync_mappings {direction, path?}` | Apply a code repository's `figcraft.connect.json` to the open design (`import`) or write the design's mappings to it (`export`); `path` defaults to that file in the server's folder. |
 | `select {ids}` | Replace the selection (`[]` deselects). |
-| `export {ids, format, scale \| size, path?, bleed?, cropMarks?, bleedMarks?, cmyk?, contentsOnly?, includeBoundingBox?, svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, vdCompat?, colorProfile?, quality?}` | png, jpg, svg, webp, pdf, xml (an Android Vector Drawable: `svgIdAttribute` writes `android:name`, `vdCompat` is `bestEffort` (default: approximated with a warning), `exact` (left out with a warning) or `ignore` (no warnings: overlapping layer opacity dropped, even-odd fills kept as `fillType="evenOdd"`, diamond gradients left out), and the result lists `warnings` for what was changed or left out), or `fig`: the whole file as `.fig`, experimental (see Exporting `.fig` files below); `size` is `2x`, `512w` or `512h`; `quality` is the JPG quality, 1 to 100 (default 90). The image covers what the layers paint (shadows towards their offset, strokes, unclipped children, a mask group's mask; hidden layers take no room; a slice is its area with everything under it, or only the frame or group it sits in while `contentsOnly` is on); `contentsOnly: false` also draws every other layer showing in that area, `includeBoundingBox` exports the layers' own boxes; SVG: `svgOutlineText: false` keeps `<text>`, `svgIdAttribute` writes unique ids from layer names, `svgSimplifyStroke: false` writes every stroke as an outline; png, jpg and webp: `colorProfile` is `sameAsFile` (default: the document's profile), `srgb` or `displayP3`, the pixels converted (out-of-gamut colors clip) and the file tagged for it (PNG: `sRGB` chunk, or ICC and `cICP` for Display P3; JPG: ICC profile; WebP: ICC profile for Display P3, none for sRGB) (SVG, XML and RGB PDF output are always sRGB; PDF with `cmyk` is DeviceCMYK). The same options go in export settings (`export.add` / `export.update`). PDF: frames one page each (sized in points), anything else together on one page; print options: `bleed` (points or a length like `"3mm"`, `"0.125in"`), crop and bleed marks, CMYK colour and `outputIntent` (see Exports below), also taken by `file.export`, `file.exportLayers`, `file.exportFramesPdf` and stored per export setting by `export.add` / `export.update`; `run_command` `file.exportFramesPdf {page?, path?}` writes every top-level frame of a page. Without `path`, images come back as MCP image content, SVG as text, XML as text followed by `{format, bytes, warnings}`. Layers' own export settings: `run_command` with `export.add` / `export.update {index, size?, suffix?, format?}` / `export.remove` and `file.exportLayers {ids?, dir?, assets?}` (every layer once per setting, named `<layer><suffix>.<format>`, a slash in a layer name making a folder; `assets: true` exports the Inspect tab's assets instead: icons as SVG, images as PNG; `layout: "flutter" | "ios" | "android"` exports the layers as PNGs in that app project's folders instead: `2.0x/` and `3.0x/` folders, an `.imageset` with `@2x`, `@3x` and `Contents.json`, or `drawable-mdpi` … `drawable-xxxhdpi`, names in lower snake case). |
+| `export {ids, format, scale \| size, path?, bleed?, cropMarks?, bleedMarks?, cmyk?, contentsOnly?, includeBoundingBox?, svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, vdCompat?, colorProfile?, quality?}` | png, jpg, svg, webp, pdf, xml (an Android Vector Drawable: `svgIdAttribute` writes `android:name`, `vdCompat` is `bestEffort` (default: approximated with a warning), `exact` (left out with a warning) or `ignore` (no warnings: overlapping layer opacity dropped, even-odd fills kept as `fillType="evenOdd"`, diamond gradients left out), and the result lists `warnings` for what was changed or left out), or `fig`: the whole file as `.fig`, experimental (see Exporting `.fig` files below), or `webm`: the page's Motion timeline as a video (`motion.export`, see Motion as WebM video; one layer in `ids`, else the whole current page); `size` is `2x`, `512w` or `512h`; `quality` is the JPG quality, 1 to 100 (default 90). The image covers what the layers paint (shadows towards their offset, strokes, unclipped children, a mask group's mask; hidden layers take no room; a slice is its area with everything under it, or only the frame or group it sits in while `contentsOnly` is on); `contentsOnly: false` also draws every other layer showing in that area, `includeBoundingBox` exports the layers' own boxes; SVG: `svgOutlineText: false` keeps `<text>`, `svgIdAttribute` writes unique ids from layer names, `svgSimplifyStroke: false` writes every stroke as an outline; png, jpg and webp: `colorProfile` is `sameAsFile` (default: the document's profile), `srgb` or `displayP3`, the pixels converted (out-of-gamut colors clip) and the file tagged for it (PNG: `sRGB` chunk, or ICC and `cICP` for Display P3; JPG: ICC profile; WebP: ICC profile for Display P3, none for sRGB) (SVG, XML and RGB PDF output are always sRGB; PDF with `cmyk` is DeviceCMYK). The same options go in export settings (`export.add` / `export.update`). PDF: frames one page each (sized in points), anything else together on one page; print options: `bleed` (points or a length like `"3mm"`, `"0.125in"`), crop and bleed marks, CMYK colour and `outputIntent` (see Exports below), also taken by `file.export`, `file.exportLayers`, `file.exportFramesPdf` and stored per export setting by `export.add` / `export.update`; `run_command` `file.exportFramesPdf {page?, path?}` writes every top-level frame of a page. Without `path`, images come back as MCP image content, SVG as text, XML as text followed by `{format, bytes, warnings}`. Layers' own export settings: `run_command` with `export.add` / `export.update {index, size?, suffix?, format?}` / `export.remove` and `file.exportLayers {ids?, dir?, assets?}` (every layer once per setting, named `<layer><suffix>.<format>`, a slash in a layer name making a folder; `assets: true` exports the Inspect tab's assets instead: icons as SVG, images as PNG; `layout: "flutter" | "ios" | "android"` exports the layers as PNGs in that app project's folders instead: `2.0x/` and `3.0x/` folders, an `.imageset` with `@2x`, `@3x` and `Contents.json`, or `drawable-mdpi` … `drawable-xxxhdpi`, names in lower snake case). |
 | `screenshot {ids?, scale?, maxSize?, window?}` | PNG of the page (with background) or of layers, scaled to fit `maxSize` (default 1600). `window: true` captures the app window in front when attached, a window id (see Windows below) that window. |
 | `open_file {path, variables?, reload?}` / `save_file {path?}` | Open `.figcraft`, `.json` (FigCraft JSON or REST API file JSON with its variables, see below), `.fig` or FigJam `.jam` (best effort, see below), `.sketch` (Sketch 48 and newer, best effort), `.xd` (Adobe XD, best effort, with `warnings`), `.svg` (see Importing SVG below) or an image; save as `.figcraft`. `open_file` returns `opened` (for a file opened anew, a `summary` of `name`, `pages`, `layers` and `images`, and `warnings` or `repairs`; a file that was already open gives its `index`, with `stale: true` when the file changed on disk since that tab read or saved it; `reload: true` reads it again into the tab, refused while the tab has unsaved changes) and the document's `document` outline. `save_file` refuses to write over the open file when it changed on disk since the tab read or saved it (another session or app wrote to it), with or without `path`: a `path` naming the open file, or another spelling of it, gets the same check as a save without one. Through `run_command`, `file.revert` loads those changes (dropping the tab's unsaved edits) and `file.save {overwrite: true}` replaces them. |
 | `undo` / `redo` | Step through history. |
@@ -982,7 +1016,7 @@ without these options the output stays sparse. `outline: true` cannot be combine
 An agent can start from a template instead of an empty page. `run_command {command: "template.list"}`
 returns the starter templates, each `{id, name, description, kind, size}` (`kind`: `app`, `website`,
 `kit` or `media`): `mobile-app`, `landing-page`, `dashboard`, `design-system`, `wireframe-kit`,
-`social-posts`, `slides` and `icon-set`. `run_command {command: "file.newFromTemplate", params:
+`social-posts`, `slides`, `icon-set` and `watch-face`. `run_command {command: "file.newFromTemplate", params:
 {template, name?}}` builds one as a new, unsaved document, makes it the active one and returns
 `{index, template}`; open documents are left alone. The templates are built in code from the same
 commands an agent uses (frames with auto layout, components and instances, colour and text styles,
@@ -1354,6 +1388,15 @@ when), so agents read them whole: the `design_documents` tool, and a `figcraft:/
 resource per document in `resources/list`. The in-app agent is sent them with every conversation
 ([harness](harness.md)).
 
+A library carries its file's documents as guidelines: `library.publish` takes every document with
+text along (but those whose name starts with `.` or `_`), and an edit of one alone is a change to
+publish. In a file that enables the library, `design_documents` lists them after the file's own,
+each as `{library, name, markdown}` with the library's name, and `unavailable: [{library, error}]`
+names a library whose guidelines couldn't be read. `library.list {documents: true}` gives each
+enabled library's `documents: [{name, markdown}]`; when a team library's server can't be asked
+(confined to automation roots, offline) they come from the version the file already has. The
+Assets panel's publish form lists the documents that go along under Guidelines.
+
 ### Sections, handoff and arrow keys
 
 `run_command` with `object.wrapInSection {ids?, name?}` (Wrap in new section: layers on the page or
@@ -1451,6 +1494,13 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   with the file and opens it for everyone, whichever page the saver was on).
 - `component.list`: each component's `folder` (the Assets panel's folders: its page, the frames
   holding it, then its name's slash parts) and `label` (the name on its tile).
+- `component.map`: the design-system map. Each component not in a set and each component set (a
+  variant counts as its set, so a variant nesting another of its set makes the set use itself),
+  library copies included, sorted by name, with `uses` (the components and sets whose instances
+  its layers hold, not counting layers of those nested instances unless swapped there),
+  `usedBy`, and `missing` (`"description"`, `"docsUrl"`: the documentation it lacks; empty for
+  library copies, which the file can't document). `designSystem.open` shows the same map in the
+  Assets panel.
 - `view.contextMenu` (`Shift+F10`): the selection's context menu, at its layer row when the layers
   panel has the keyboard (after F6 or a click on a row), else on the canvas below the selection; the
   menu takes the keyboard and gives it back when it closes (no-op headless).
@@ -3097,15 +3147,17 @@ through the outlines of its layers.
 
 ### Brushes and pen pressure
 
-- `stroke.brush {ids?, preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}` draws a
+- `stroke.brush {ids?, preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?, reversed?}` draws a
   layer's stroke with a brush (`preset: null` back to a plain stroke; a layer without a stroke gets
   a black one); `node.set {brush}` takes the same (a preset id, an object or `null`) and `get_node`
   shows `brush`. Stretch brushes bend one shape along each subpath: `taper`, `ink`, `ribbon`,
   `bristle`. Scatter brushes drop copies along it every `spacing` stroke weights (default 1.5; at
   most 5,000 copies a path): `dots`, `stars`, `confetti`, `leaves`, varied by `sizeJitter` (0–1),
   `rotationJitter` (0–1, up to half a turn) and `scatter` (0–4 weights off the path), repeatably
-  from `seed`. The stroke weight sets the brush's size and a width profile scales it along the
-  path. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
+  from `seed`. `reversed: true` draws the brush from the path's end to its start: a stretch shape
+  turned end for end, scatter copies laid from the end and pointing back (the stroke panel's
+  direction button next to the brush). The stroke weight sets the brush's size and a width profile
+  scales it along the path, staying with the path when the brush is reversed. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
   flattens them; dashes don't apply to brushes. The layer's caps and joins don't change a brush,
   but a point's own (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) do: a stretch brush draws a
   point's join on the outside of a bend there, on each strand of the brush and as far out as the
@@ -3175,16 +3227,25 @@ characters still inherit. Each mutating command is one undo step (an interaction
 
 ### Colour contrast
 
-`inspect.contrast {id, at?}` reads what the colour picker's contrast row shows: the WCAG 2 ratio of
-a layer's fills against the nearest solid colour behind it (a layer painted below it, its frame or
-the page). The fills are composited by their alpha, paint opacity and layer opacity first; `at` (a
-character index) reads a text range's fill and size. It returns `{ratio, color, backdrop, text,
-needed: {AA, AAA}, passes: {AA, AAA}}`: `ratio` rounded down to two decimals, `color` the fill as it
-shows, `text` `normal`, `large` (24 px, or 18.66 px at weight 700 or more) or null for a layer that
-isn't text. Text needs 4.5:1 at AA and 7:1 at AAA (large text 3:1 and 4.5:1); other layers 3:1 at
-both levels. When there is no single colour to compare (a gradient, image or blend mode in the fills
-or behind the layer, or characters in different colours) it fails instead of guessing. It changes
-nothing.
+`inspect.contrast {id, at?, category?, fill?}` reads what the colour picker's contrast row shows: the WCAG 2
+ratio of a layer's fills against the nearest solid colour behind it (a layer painted below it, its
+frame or the page). The fills are composited by their alpha, paint opacity and layer opacity first;
+`at` (a character index) reads a text range's fill and size. It returns `{ratio, color, backdrop,
+text, category, needed: {AA, AAA}, passes: {AA, AAA}, nearest: {AA, AAA}}`: `ratio` rounded down to
+two decimals, `color` the fill as it shows, `text` `normal`, `large` (24 px, or 18.66 px at weight
+700 or more) or null for a layer that isn't text. `category` is what the ratio is judged as:
+`large`, `normal` or `graphics`, by default the layer's own (its text by size, anything else
+graphics), or the one passed, as the picker's category menu picks it by hand. Normal text needs
+4.5:1 at AA and 7:1 at AAA, large text 3:1 and 4.5:1, graphics 3:1 at both levels. `nearest` gives,
+for each level, the hex colour a fill would need to pass: with `fill` (an index), that fill of the
+layer with the others kept, as the picker edits it; without, one fill in place of the layer's (or
+the range's). The hex carries the fill's alpha with its paint opacity folded in, so set it with
+the paint's opacity at 1. Of the same hue and alpha, it is the step nearest the current colour on
+the colour area's saturation by brightness square (1% steps), what a click on a failing result in
+the picker applies; the current colour when it already passes as hex, null when no colour of that
+hue does or that fill isn't a visible solid colour. When there is no
+single colour to compare (a gradient, image or blend mode in the fills or behind the layer, or
+characters in different colours) it fails instead of guessing. It changes nothing.
 
 ### Paint, effect and layout grid lists
 

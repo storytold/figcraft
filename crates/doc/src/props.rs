@@ -157,11 +157,15 @@ pub struct Brush {
     /// Scatter: how far copies stray from the path, in stroke weights, 0..4.
     pub scatter: f64,
     pub seed: u32,
+    /// Drawn from the path's end to its start: a stretch shape turned end for end, scatter copies
+    /// laid from the end and pointing back along the path.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reversed: bool,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { preset: String::new(), spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0 }
+        Self { preset: String::new(), spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0, reversed: false }
     }
 }
 
@@ -181,6 +185,7 @@ impl Brush {
             rotation_jitter: c(self.rotation_jitter, 0.0, 1.0, 0.0),
             scatter: c(self.scatter, 0.0, 4.0, 0.0),
             seed: self.seed,
+            reversed: self.reversed,
         }
     }
 

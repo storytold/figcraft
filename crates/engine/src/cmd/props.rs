@@ -18,7 +18,7 @@ pub const STROKE_SIDES: [&str; 4] = ["strokeTopWeight", "strokeRightWeight", "st
 /// Keys `node.set` understands (documented for agents).
 pub const KEYS: &str = "name, visible, locked, opacity (0-1 or \"50%\"), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page: the layer's angle plus its parents', what the Design panel's field shows; one of the two per call), \
 fills (paints or colours; gradients as {type: linearGradient|radialGradient|angularGradient|diamondGradient, stops: [\"#hex\", ...], from?, to?} too), fill (colour, {$var: variable id or name}, or \"none\"/null: no fill), strokes, stroke (colour, {$var: variable id or name}, or \"none\"/null: no stroke), strokeWeight, strokeAlign (inside|center|outside), strokeSides [t,r,b,l], strokeTopWeight / strokeRightWeight / strokeBottomWeight / strokeLeftWeight (one side; turns on individual strokes), \
-strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed} or null), dynamicStroke (a hand-drawn wobble: {frequency? (turns per 100 px, 0.1-100), wiggle? (px, 0-100), smoothing? (0-1)}: keys left out keep the layer's values; wiggle 0, null or false turns it off; true for the defaults), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), effects, \
+strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed, reversed} or null), dynamicStroke (a hand-drawn wobble: {frequency? (turns per 100 px, 0.1-100), wiggle? (px, 0-100), smoothing? (0-1)}: keys left out keep the layer's values; wiggle 0, null or false turns it off; true for the defaults), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave|notch), cornerSmoothing (0-1), effects, \
 clip, isMask, maskType (alpha|vector|luminance), showMask (the mask draws as a layer too, under what it masks), layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
 mainAlign (min|center|max, or the auto gaps spaceBetween|spaceAround|spaceEvenly), crossAlign (min|center|max|baseline: first text baselines, horizontal layouts), contentAlign (wrapped lines: auto = packed where crossAlign says | spaceBetween), wrap (rows of a horizontal layout, columns of a vertical one), strokesIncluded (the frame's inside stroke takes up space), reverseZ (canvas stacking: true = first on top), \
 columnGap / rowGap (aliases of gap / crossGap), gridColumns, gridRows, columnTracks / rowTracks ([120 | \"1fr\" | \"auto\" | {sizing, value}]), \
@@ -34,7 +34,7 @@ fontVariations / variationSettings ({axis: number}, e.g. {\"wght\": 550, \"wdth\
 path (a vector's SVG path data: replaces its geometry, keeping the layer, its paints, styles and bindings; width/height in the same call scale it as \
 node.create does; its own box goes at the layer's x/y, or with x/y given, at x + its left edge and y + its top as node.create places it), pointCount, innerRadius, arcStart, arcSweep, \
 arcInner, booleanOperation (a boolean group's operation, or an operand's own; null: the group's), operandOperation (a layer in a boolean \
-group: how it combines with the operands below it; null: the group's), constrainProportions, description, markdown (a document's Markdown source), interactions, overflow, pluginData {k: v}";
+group: how it combines with the operands below it; null: the group's), constrainProportions, description, docsUrl (a component's or set's documentation link: https:// or http://; \"\" or null removes it), markdown (a document's Markdown source), interactions, overflow, pluginData {k: v}";
 
 /// CRLF, bare CR, U+2028 and U+2029 become LF, the only line ending text layout understands (editor insertion does the same).
 pub(crate) fn normalize_line_endings(s: &str) -> String {
@@ -231,9 +231,9 @@ pub(crate) const WIDTH_PROFILE_HELP: &str = "widthProfile: a preset (uniform|wed
 /// The stroke caps `strokeCap`, `startCap` and `endCap` take (every [`StrokeCap`]).
 pub(crate) const STROKE_CAP_HELP: &str = "none|round|square|lineArrow|triangleArrow|reversedTriangle|circleFilled|diamondFilled";
 
-pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?}, or null (a plain stroke)";
+pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?, reversed? (true: drawn from the path's end to its start)}, or null (a plain stroke)";
 
-/// A brush from a preset id, `{preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}`
+/// A brush from a preset id, `{preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?, reversed?}`
 /// or null. `Some(None)` = no brush; `None` = not a brush (or an unknown preset).
 pub fn brush_of(v: &Value) -> Option<Option<Brush>> {
     let b = match v {
@@ -1171,6 +1171,20 @@ fn apply_shape(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) ->
             NodeKind::Component { description, .. } | NodeKind::ComponentSet { description } => *description = string_val(v).unwrap_or_default(),
             _ => return Err(bad(cmd, "description applies to components")),
         },
+        "docsUrl" => {
+            // Empty or null clears it; anything else must be a web link.
+            let url = match v {
+                Value::Null => String::new(),
+                Value::String(s) if s.trim().is_empty() => String::new(),
+                Value::String(s) => crate::doc_urls::check_docs_url(s).map_err(|e| bad(cmd, format!("docsUrl: {e}")))?,
+                _ => return Err(bad(cmd, "docsUrl is an https:// or http:// link")),
+            };
+            let n = doc.get_mut(id)?;
+            if !matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }) {
+                return Err(bad(cmd, "docsUrl applies to components"));
+            }
+            n.docs_url = (!url.is_empty()).then(|| figcraft_doc::Shared::new(url));
+        }
         "pluginData" => {
             let n = doc.get_mut(id)?;
             if let Some(o) = v.as_object() {

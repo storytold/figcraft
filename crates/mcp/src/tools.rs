@@ -284,7 +284,7 @@ fn tools() -> Vec<Value> {
         tool(
             "design_documents",
             "Design-language documents",
-            "The file's design-language documents: its Markdown document layers, where the team writes the rules for this design (voice, spacing, which component to use when). Each comes back with its id, name, page and Markdown source whole. Follow them when designing in this file. `id` reads one document.",
+            "The file's design-language documents: its Markdown document layers, where the team writes the rules for this design (voice, spacing, which component to use when). Each comes back with its id, name, page and Markdown source whole; the guideline documents of the libraries the file uses follow, each with the name of its `library` instead of an id and page; `unavailable` names a library whose guidelines couldn't be read, and why. Follow them when designing in this file. `id` reads one document of the file.",
             obj(json!({"id": id_schema("A document layer (default every document in the file)")}), &[]),
             true,
         ),
@@ -370,11 +370,11 @@ fn tools() -> Vec<Value> {
         tool(
             "export",
             "Export",
-            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
+            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to export (several are composited into one image)"),
-                    "format": {"type": "string", "enum": ["png", "jpg", "svg", "webp", "pdf", "xml", "fig"], "description": "Format (default png, or from the path's extension)"},
+                    "format": {"type": "string", "enum": ["png", "jpg", "svg", "webp", "pdf", "xml", "fig", "webm"], "description": "Format (default png, or from the path's extension)"},
                     "scale": num("Pixel scale for raster formats (default 1, max 64)"),
                     "size": string("Instead of `scale`: `2x`, or a width or height in pixels like `512w` / `512h`"),
                     "path": string("Output file path"),
@@ -556,8 +556,24 @@ fn design_documents(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolR
         let Some(md) = n.get("markdown").and_then(Value::as_str) else { return Err(format!("layer {id} is not a document")) };
         return Ok(ToolResult::json(&json!({"documents": [{"id": id, "name": n.get("name"), "markdown": md}]})));
     }
-    let docs: Vec<Value> = crate::resources::design_documents(b)?.iter().map(|d| d.to_json()).collect();
-    Ok(ToolResult::json(&json!({"documents": docs})))
+    let mut docs: Vec<Value> = crate::resources::design_documents(b)?.iter().map(|d| d.to_json()).collect();
+    // The guideline documents of enabled libraries, under the library each came from.
+    let list = exec(b, "library.list", json!({"documents": true}))?;
+    let mut unavailable = Vec::new();
+    for lib in list.get("libraries").and_then(Value::as_array).into_iter().flatten() {
+        let Some(found) = lib.get("documents").and_then(Value::as_array) else {
+            unavailable.push(json!({"library": lib.get("name"), "error": lib.get("error")}));
+            continue;
+        };
+        for d in found {
+            docs.push(json!({"library": lib.get("name"), "name": d.get("name"), "markdown": d.get("markdown")}));
+        }
+    }
+    let mut out = json!({"documents": docs});
+    if !unavailable.is_empty() {
+        out["unavailable"] = json!(unavailable);
+    }
+    Ok(ToolResult::json(&out))
 }
 
 /// `file.exportAssets` into `dir`, made absolute here: an attached app runs in another folder.
@@ -1263,20 +1279,27 @@ fn select(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
 
 fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let mut params = Map::new();
-    if let Some(ids) = ids_arg(a, "ids")? {
+    let ids = ids_arg(a, "ids")?;
+    let format = s_arg(a, "format")?.map(str::to_ascii_lowercase);
+    // Without `format`, a path ending in .webm asks for the video, as other formats follow the path.
+    let webm_path = s_arg(a, "path")?.and_then(|p| std::path::Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("webm"));
+    let scale = n_arg(a, "scale")?;
+    if scale.is_some_and(|s| s <= 0.0) {
+        return Err("`scale` must be positive".into());
+    }
+    if format.as_deref().map_or(webm_path, |f| f == "webm") {
+        return export_video(b, a, ids, scale);
+    }
+    if let Some(ids) = ids {
         params.insert("ids".into(), json!(ids));
     }
-    let format = s_arg(a, "format")?.map(str::to_ascii_lowercase);
     if let Some(f) = &format {
         if !["png", "jpg", "jpeg", "svg", "webp", "pdf", "xml", "fig"].contains(&f.as_str()) {
-            return Err(format!("unknown format `{f}` (png|jpg|svg|webp|pdf|xml|fig)"));
+            return Err(format!("unknown format `{f}` (png|jpg|svg|webp|pdf|xml|fig|webm)"));
         }
         params.insert("format".into(), json!(f));
     }
-    if let Some(s) = n_arg(a, "scale")? {
-        if s <= 0.0 {
-            return Err("`scale` must be positive".into());
-        }
+    if let Some(s) = scale {
         params.insert("scale".into(), json!(s));
     }
     if let Some(s) = s_arg(a, "size")? {
@@ -1331,6 +1354,26 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
             Ok(ToolResult::json(&out))
         }
     }
+}
+
+/// `export` as webm: the page's Motion timeline as a video (`motion.export`), of the one layer in
+/// `ids`, else of the whole current page, at `scale` (checked by `export`).
+fn export_video(b: &mut dyn Backend, a: &Map<String, Value>, ids: Option<Vec<u64>>, scale: Option<f64>) -> Result<ToolResult, String> {
+    let mut params = json!({"format": "webm"});
+    match ids.as_deref() {
+        None | Some([]) => {}
+        Some([id]) => params["node"] = json!(id),
+        Some(_) => return Err("webm exports one layer's timeline, or the whole page's without `ids`".into()),
+    }
+    if let Some(s) = scale {
+        params["scale"] = json!(s);
+    }
+    for k in ["size", "path", "contentsOnly", "includeBoundingBox"] {
+        if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
+            params[k] = v.clone();
+        }
+    }
+    exec(b, "motion.export", params).map(|v| ToolResult::json(&v))
 }
 
 fn screenshot(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {

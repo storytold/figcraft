@@ -205,8 +205,14 @@ impl Drop for Fonts {
 
 /// Offer `family`'s faces as the font scan would: by style, from their files.
 fn scanned(db: &mut FontDb, family: &str, faces: &[(&str, &Path)]) {
-    let entries =
-        faces.iter().map(|(style, path)| Pending { path: path.to_path_buf(), index: 0, style: (*style).into(), postscript: None, local: None });
+    let entries = faces.iter().map(|(style, path)| Pending {
+        path: path.to_path_buf(),
+        index: 0,
+        style: (*style).into(),
+        postscript: None,
+        local: None,
+        variable: false,
+    });
     db.merge_scan(BTreeMap::from([(family.to_lowercase(), (family.to_string(), entries.collect()))]));
 }
 

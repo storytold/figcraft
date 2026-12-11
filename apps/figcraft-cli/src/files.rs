@@ -117,7 +117,7 @@ fn encode(doc: &Document, pix: &figcraft_render::Pixmap, e: &str) -> CliResult<V
 /// `--strict` has something to hold it to.
 pub(crate) fn export_reports_losses(format: Option<&str>, out: &str) -> bool {
     let format = format.map_or_else(|| ext(out), str::to_ascii_lowercase);
-    matches!(format.as_str(), "fig" | "jam" | "penpot" | "xml")
+    matches!(format.as_str(), "fig" | "jam" | "penpot" | "xml" | "webm")
 }
 
 /// Whether `export` to `out` (in `format`, else by its extension) writes Android Vector Drawables.
@@ -161,10 +161,10 @@ pub fn write_doc(doc: &Document, page: NodeId, out: &str, strict: bool, io: &mut
             let v = figcraft_format::to_json(doc).map_err(|e| CliError::Failed(e.to_string()))?;
             serde_json::to_vec_pretty(&v).map_err(|e| CliError::Failed(e.to_string()))?
         }
-        "svg" => figcraft_svg::try_export_svg(&doc.in_srgb(), &children(doc, page), &Default::default())
+        "svg" => figcraft_svg::try_export_svg(&doc.for_export().in_srgb(), &children(doc, page), &Default::default())
             .map_err(|e| CliError::Failed(e.to_string()))?
             .into_bytes(),
-        "png" | "jpg" | "jpeg" | "webp" => encode(doc, &render_page(doc, page, 1.0)?, &e)?,
+        "png" | "jpg" | "jpeg" | "webp" => encode(doc, &render_page(&doc.for_export(), page, 1.0)?, &e)?,
         "pdf" => page_pdf(doc, page, &PrintSettings::default())?,
         "fig" => fig_bytes(doc, out, strict, io)?,
         "jam" => jam_bytes(doc, out, strict, io)?,
@@ -325,6 +325,11 @@ fn folder_ids(doc: &Document, page: NodeId, target: Option<NodeId>) -> Vec<NodeI
 
 pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> {
     let layout = t.layout.as_deref().filter(|l| *l != "flat");
+    // `.mp4` and `.webm`: the page's Motion timeline (or the layer's part of it) as a video.
+    let video = ["mp4", "webm"].into_iter().find(|v| t.format.as_deref().map_or(ext(out) == *v, |f| f.eq_ignore_ascii_case(v)));
+    if let (Some(layout), Some(video)) = (layout, video) {
+        return Err(CliError::Usage(format!("--layout {layout} writes a folder of images, not {video} video")));
+    }
     // A layout writes a folder: an image, `.fig`, `.jam` or `.penpot` file name would write something else.
     if let Some(layout) = layout
         && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "jam" | "penpot"))
@@ -350,8 +355,7 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         return Ok(0);
     }
     let page = page_named(&doc, t.page.as_deref())?;
-    // `.mp4`: the page's Motion timeline (or the layer's part of it) as a video.
-    if t.format.as_deref().map_or(ext(out) == "mp4", |f| f.eq_ignore_ascii_case("mp4")) {
+    if let Some(video) = video {
         // A layer plays its own page's timeline; `--page` with it must be that page.
         let (page, ids) = match t.node.as_deref() {
             Some(q) => {
@@ -364,19 +368,25 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
             }
             None => (page, children(&doc, page)),
         };
-        let video =
-            figcraft_engine::cmd::animation::video::mp4(&doc, page, &ids, t.scale, &|_, _| {}).map_err(|e| CliError::Failed(e.to_string()))?;
-        write(out, &video.bytes)?;
+        use figcraft_engine::cmd::animation::video as encode;
+        let made = if video == "mp4" {
+            encode::mp4(&doc, page, &ids, t.scale, &|_, _| {})
+        } else {
+            encode::webm(&doc, page, &ids, ExportSetting::default(), Some(t.scale), &|_, _| {})
+        };
+        let made = made.map_err(|e| CliError::Failed(e.to_string()))?;
+        notes(out, made.warnings, t.strict, io)?;
+        write(out, &made.bytes)?;
         outln!(io, "{out}");
         return Ok(0);
     }
     let (scale, node, print) = (t.scale, t.node.as_deref(), &t.print);
+    let target = node.map(|q| find_node(&doc, page, q)).transpose()?;
     let fmt = match t.format.as_deref() {
         Some(f) => image_format(&f.to_ascii_lowercase())
-            .ok_or_else(|| CliError::Usage(format!("unknown --format `{f}` (png|jpg|svg|webp|pdf|xml|fig|jam|penpot)")))?,
+            .ok_or_else(|| CliError::Usage(format!("unknown --format `{f}` (png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm)")))?,
         None => image_format(&ext(out)).unwrap_or(ExportFormat::Png),
     };
-    let target = node.map(|q| find_node(&doc, page, q)).transpose()?;
     let single = image_format(&ext(out)).is_some();
     if let Some(layout) = layout {
         let ids = folder_ids(&doc, page, target);
@@ -684,6 +694,53 @@ mod tests {
         std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
         assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
         assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `export --format webm` writes into a folder that doesn't exist yet, as every other format
+    /// does, and refuses a folder layout, whatever the output is named.
+    #[test]
+    fn a_webm_export_makes_its_folder_and_refuses_a_layout() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-webm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        for (time, x) in [(0, 0.0), (200, 30.0)] {
+            let key = json!({"ids": [id], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0.0}}});
+            s.execute("motion.keyframe", &key).unwrap();
+        }
+        s.execute("motion.timeline", &json!({"duration": 200, "fps": 10})).unwrap();
+        let file = dir.join("doc.figcraft");
+        let mut doc = s.doc().unwrap().clone();
+        let page = doc.first_page().unwrap();
+        // A sound on the timeline, which the video leaves out.
+        let track = figcraft_doc::anim::motion::AudioTrack::new(0, "Beat", "beat", 200);
+        figcraft_doc::anim::motion::audio_of_mut(doc.node_mut(page).unwrap()).unwrap().push(track);
+        write_doc(&doc, page, file.to_str().unwrap(), false, io!()).unwrap();
+
+        let target = |format: Option<&str>, layout: Option<&str>| Target {
+            format: format.map(str::to_string),
+            scale: 1.0,
+            page: None,
+            node: None,
+            print: PrintSettings::default(),
+            vd_compat: VdCompat::default(),
+            strict: false,
+            layout: layout.map(str::to_string),
+        };
+        let out = dir.join("new").join("motion.webm");
+        assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &target(None, None), io!()).unwrap(), 0);
+        assert!(std::fs::read(&out).unwrap().starts_with(&[0x1a, 0x45, 0xdf, 0xa3]), "a Matroska file in the new folder");
+        // `--strict` holds the left-out sound against it.
+        let strict = dir.join("strict.webm");
+        let refused = export(file.to_str().unwrap(), strict.to_str().unwrap(), &Target { strict: true, ..target(None, None) }, io!());
+        assert!(matches!(&refused, Err(CliError::Failed(e)) if e.contains("audio")), "{refused:?}");
+        assert!(!strict.exists(), "nothing written");
+
+        let assets = dir.join("assets");
+        let refused = export(file.to_str().unwrap(), assets.to_str().unwrap(), &target(Some("webm"), Some("ios")), io!());
+        assert!(matches!(refused, Err(CliError::Usage(_))), "a layout and a video don't mix");
+        assert!(!assets.exists(), "nothing written");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

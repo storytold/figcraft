@@ -1,17 +1,20 @@
-//! `motion.export {format: "mp4"}`: a page's Motion timeline as H.264 video. Each frame is the
-//! timeline evaluated at that frame's time and drawn as a PNG export of the same layers would draw
-//! it, over one area that holds every frame, so moving layers stay in the picture.
+//! `motion.export {format: "mp4" | "webm"}`: a page's Motion timeline as video, H.264 in an MP4 or
+//! VP9 in a WebM. Each frame is the timeline evaluated at that frame's time and drawn as a PNG
+//! export of the same layers would draw it, over one area that holds every frame, so moving layers
+//! stay in the picture. [`Frames`] is that step, shared by both formats.
 
 use super::LaidOutText;
-use super::smil::exported;
+use super::smil::{export_setting, exported};
+use crate::cmd::file::{backdrop_layers, drawn_layers, export_area};
 use crate::params::{num, string};
 use crate::{EngineError, Result, Session, bad};
-use figcraft_doc::anim::motion;
+use figcraft_doc::anim::motion::{self, TimelineSettings};
 use figcraft_doc::{Document, ExportSetting, ExportSize, NodeId};
-use figcraft_format::video::{MAX_SIDE, Mp4Encoder};
+use figcraft_format::video::{MAX_SIDE, Mp4Encoder, WebmWriter};
 use figcraft_geom::Rect;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const CMD: &str = "motion.export";
@@ -21,7 +24,7 @@ pub const MAX_FRAMES: u32 = 3600;
 /// a second), so a long or huge export is refused up front instead of stalling.
 pub const MAX_PIXELS: u64 = 2_000_000_000;
 
-/// An MP4 of a page's timeline and what it holds.
+/// A video of a page's timeline and what it holds.
 pub struct Video {
     pub bytes: Vec<u8>,
     pub frames: u32,
@@ -31,105 +34,210 @@ pub struct Video {
     /// The encoded picture's size.
     pub width: u32,
     pub height: u32,
+    /// What the video leaves out (a WebM: the page's audio tracks).
+    pub warnings: Vec<String>,
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    Mp4Export::prepare(s, p)?.run()
+    Job::prepare(s, p)?.run(&|_, _| {})
 }
 
-/// A `motion.export {format: "mp4"}` call read on the session's thread, with a snapshot of its
-/// document, so the slow part ([`Mp4Export::run`]) can run on another thread (the window's control
-/// channel does) and answer what the command would have.
-pub struct Mp4Export {
+/// A `motion.export {format: "mp4" | "webm"}` call read on the session's thread, with a snapshot of
+/// its document, so the slow part ([`Job::run`]) can run on another thread (the window runs its own
+/// exports and its control channel's there) and answer what the command would have.
+pub struct Job {
     doc: Arc<Document>,
     page: NodeId,
     ids: Vec<NodeId>,
-    scale: f64,
-    path: Option<String>,
+    webm: bool,
+    setting: ExportSetting,
+    scale: Option<f64>,
+    path: Option<PathBuf>,
 }
 
-impl Mp4Export {
+impl Job {
     /// Refuses what [`Session::execute`] would before running the command.
-    pub fn prepare(s: &Session, p: &Value) -> Result<Mp4Export> {
+    pub fn prepare(s: &Session, p: &Value) -> Result<Job> {
         crate::cmd::refuse_unknown_params(CMD, p)?;
         crate::board::refuse_on_board(s, CMD)?;
         let (page, ids) = exported(s, p)?;
-        Ok(Mp4Export { doc: Arc::clone(&s.ds()?.doc), page, ids, scale: num(p, "scale").unwrap_or(1.0), path: string(p, "path") })
+        let webm = string(p, "format").is_some_and(|f| f.trim().eq_ignore_ascii_case("webm"));
+        // A WebM reads file.export's PNG options, and as there `size` (parsed into them) wins over `scale`.
+        let (setting, sized) =
+            if webm { (export_setting(p, "png")?, p.get("size").is_some_and(|v| !v.is_null())) } else { (ExportSetting::default(), false) };
+        let scale = (!sized).then(|| num(p, "scale").unwrap_or(1.0));
+        Ok(Job { doc: Arc::clone(&s.ds()?.doc), page, ids, webm, setting, scale, path: string(p, "path").map(PathBuf::from) })
+    }
+
+    /// The job, writing its video to `path`.
+    pub fn write_to(self, path: PathBuf) -> Job {
+        Job { path: Some(path), ..self }
     }
 
     /// The video, written to `path` (under the file access roots of the thread it runs on) or
-    /// returned as base64 `data`: the command's result.
-    pub fn run(self) -> Result<Value> {
-        let v = mp4(&self.doc, self.page, &self.ids, self.scale, &|_, _| {})?;
-        let mut r = json!({"format": "mp4", "frames": v.frames, "fps": v.fps, "duration": v.duration_ms, "width": v.width, "height": v.height});
-        match self.path {
-            Some(path) => {
-                crate::file_access::write(&path, &v.bytes)?;
-                r["path"] = json!(path);
-                r["bytes"] = json!(v.bytes.len());
-            }
-            None => {
-                use base64::Engine as _;
-                r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&v.bytes));
-            }
+    /// returned as base64 `data`: the command's result. `progress` hears (frames drawn, frames in
+    /// all) after each frame.
+    pub fn run(self, progress: &dyn Fn(u32, u32)) -> Result<Value> {
+        let (doc, page, ids) = (&self.doc, self.page, &self.ids);
+        let v = if self.webm {
+            webm(doc, page, ids, self.setting, self.scale, progress)?
+        } else {
+            mp4(doc, page, ids, self.scale.unwrap_or(1.0), progress)?
+        };
+        let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height});
+        if self.webm {
+            r["warnings"] = json!(v.warnings);
+        } else {
+            r["duration"] = json!(v.duration_ms);
         }
-        Ok(r)
+        deliver(self.path, &v.bytes, r)
     }
 
-    /// Whether a command call is `motion.export` with `format: "mp4"`.
+    /// Whether a command call is `motion.export` with `format: "mp4"` or `"webm"`.
     pub fn is_call(cmd: &str, p: &Value) -> bool {
-        cmd == CMD && string(p, "format").is_some_and(|f| f.trim().eq_ignore_ascii_case("mp4"))
+        cmd == CMD && string(p, "format").is_some_and(|f| ["mp4", "webm"].iter().any(|v| f.trim().eq_ignore_ascii_case(v)))
     }
+}
+
+/// `r` with the video written to `path` (and its `path` and `bytes`), else with it as base64 `data`.
+fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
+    match path {
+        Some(path) => {
+            crate::file_access::write(&path, bytes)?;
+            r["path"] = json!(path.to_string_lossy());
+            r["bytes"] = json!(bytes.len());
+        }
+        None => {
+            use base64::Engine as _;
+            r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+    }
+    Ok(r)
 }
 
 /// `ids` (on `page`: its top-level layers, or one layer) as an MP4 of the page's timeline at
 /// `scale`; refused with the reason when nothing they show is animated or past the budgets.
 /// `progress` hears (frames drawn, frames in all) after each frame.
 pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
-    if !(scale.is_finite() && scale > 0.0 && scale <= ExportSize::MAX_SCALE) {
-        return Err(bad(CMD, format!("`scale` must be above 0 and at most {}", ExportSize::MAX_SCALE)));
-    }
-    // What they show moves with them, and with the frames and groups they sit in.
-    let shown: HashSet<NodeId> = ids.iter().flat_map(|i| doc.subtree(*i).into_iter().chain(doc.ancestors(*i))).collect();
-    if !motion::animated_nodes(doc, page).iter().any(|i| shown.contains(i)) {
-        let what = match ids {
-            [n] if doc.node(page).is_some_and(|pg| pg.children != [*n]) => format!("layer {} has no animation", n.0),
-            _ => "nothing on this page has an animation".to_string(),
-        };
-        return Err(bad(CMD, format!("{what}: add keyframes or an animation clip on the timeline first")));
-    }
-    let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
-    let frames = timeline.frame_count();
-    if frames > MAX_FRAMES {
-        return Err(bad(
-            CMD,
-            format!(
-                "the timeline is {frames} frames ({} ms at {} fps); a video can have up to {MAX_FRAMES}: shorten it or lower its frame rate",
-                timeline.duration_ms, timeline.fps
-            ),
-        ));
-    }
-    let at = |i: u32| motion::evaluate_measured(doc, page, f64::from(timeline.frame_time_ms(i)), &LaidOutText);
-    let setting = ExportSetting::default();
-    // The area grows frame by frame; past a budget it is refused there, before the frames left.
-    let mut area: Option<Rect> = None;
-    for i in 0..frames {
-        if let Some(a) = super::super::file::export_area(&at(i), ids, &setting) {
-            let grown = area.map_or(a, |b| b.union(a));
-            fits(grown, scale, frames)?;
-            area = Some(grown);
-        }
-    }
-    let area = area.ok_or_else(|| EngineError::Disabled(CMD.into(), "nothing to export".into()))?;
-    let (w, h) = fits(area, scale, frames)?;
-    let mut video = Mp4Encoder::new(w, h, timeline.fps).map_err(EngineError::Other)?;
-    for i in 0..frames {
-        video.push(&frame(&at(i), ids, area, scale)?).map_err(EngineError::Other)?;
-        progress(i + 1, frames);
+    let frames = Frames::new(doc, page, ids, ExportSetting::default(), Some(scale))?;
+    let timeline = frames.timeline;
+    let mut video = Mp4Encoder::new(frames.width, frames.height, timeline.fps).map_err(EngineError::Other)?;
+    for i in 0..frames.count {
+        video.push(&frames.render(i)?).map_err(EngineError::Other)?;
+        progress(i + 1, frames.count);
     }
     let (width, height) = video.size();
     let bytes = video.finish(u64::from(timeline.duration_ms)).map_err(EngineError::Other)?;
-    Ok(Video { bytes, frames, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height })
+    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings: Vec::new() })
+}
+
+/// `ids` (on `page`) drawn with `setting` as a VP9 WebM of the page's timeline at `scale`, else at
+/// the setting's size of the area the frames cover; refused as [`mp4`] is. Its `warnings` name the
+/// page's audio tracks, which it leaves out. `progress` hears (frames drawn, frames in all) after
+/// each frame.
+pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: Option<f64>, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+    let frames = Frames::new(doc, page, ids, setting, scale)?;
+    let timeline = frames.timeline;
+    let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
+    let mut out = WebmWriter::new(frames.width, frames.height, timeline.fps).map_err(encode_err)?;
+    for i in 0..frames.count {
+        out.push(&frames.render(i)?).map_err(encode_err)?;
+        progress(i + 1, frames.count);
+    }
+    // The size encoded: an odd side is a pixel larger than the render.
+    let (width, height) = out.size();
+    let bytes = out.finish().map_err(encode_err)?;
+    // shortcut: the video carries pictures only; mux the page's audio tracks once craft-audio encodes Opus or Vorbis.
+    let warnings: Vec<String> = match doc.node(page).map_or(0, |n| motion::audio_of(n).len()) {
+        0 => Vec::new(),
+        1 => vec!["the timeline's audio track is not in the video: the WebM export writes pictures only".into()],
+        n => vec![format!("the timeline's {n} audio tracks are not in the video: the WebM export writes pictures only")],
+    };
+    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
+}
+
+/// The frames of a video export: `ids` through the page's timeline, one per frame of its rate,
+/// all over one area.
+pub struct Frames<'a> {
+    doc: &'a Document,
+    page: NodeId,
+    ids: &'a [NodeId],
+    setting: ExportSetting,
+    area: Rect,
+    scale: f64,
+    pub timeline: TimelineSettings,
+    /// How many, and their size in pixels.
+    pub count: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl<'a> Frames<'a> {
+    /// `ids` (on `page`: its top-level layers, or one layer) drawn with `setting` at `scale`, else
+    /// at the setting's size of the area all frames cover; refused with the reason when nothing
+    /// they show is animated or past the budgets.
+    pub fn new(doc: &'a Document, page: NodeId, ids: &'a [NodeId], setting: ExportSetting, scale: Option<f64>) -> Result<Self> {
+        if let Some(scale) = scale
+            && !(scale.is_finite() && scale > 0.0 && scale <= ExportSize::MAX_SCALE)
+        {
+            return Err(bad(CMD, format!("`scale` must be above 0 and at most {}", ExportSize::MAX_SCALE)));
+        }
+        // What they show moves with them, and with the frames and groups they sit in.
+        let shown: HashSet<NodeId> = ids.iter().flat_map(|i| doc.subtree(*i).into_iter().chain(doc.ancestors(*i))).collect();
+        if !motion::animated_nodes(doc, page).iter().any(|i| shown.contains(i)) {
+            let what = match ids {
+                [n] if doc.node(page).is_some_and(|pg| pg.children != [*n]) => format!("layer {} has no animation", n.0),
+                _ => "nothing on this page has an animation".to_string(),
+            };
+            return Err(bad(CMD, format!("{what}: add keyframes or an animation clip on the timeline first")));
+        }
+        let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
+        let count = timeline.frame_count();
+        if count > MAX_FRAMES {
+            return Err(bad(
+                CMD,
+                format!(
+                    "the timeline is {count} frames ({} ms at {} fps); a video can have up to {MAX_FRAMES}: shorten it or lower its frame rate",
+                    timeline.duration_ms, timeline.fps
+                ),
+            ));
+        }
+        let mut frames = Frames { doc, page, ids, setting, area: Rect::ZERO, scale: 1.0, timeline, count, width: 0, height: 0 };
+        // The area grows frame by frame; at a scale given, past a budget it is refused there, before
+        // the frames left.
+        let mut area: Option<Rect> = None;
+        for i in 0..count {
+            if let Some(a) = export_area(&frames.at(i), ids, &frames.setting) {
+                let grown = area.map_or(a, |b| b.union(a));
+                if let Some(scale) = scale {
+                    fits(grown, scale, count)?;
+                }
+                area = Some(grown);
+            }
+        }
+        frames.area = area.ok_or_else(|| EngineError::Disabled(CMD.into(), "nothing to export".into()))?;
+        // A size ("2x", "512w") applies to the whole video's area, as it does to one image's.
+        frames.scale = scale.unwrap_or_else(|| frames.setting.size.scale_for(frames.area.width(), frames.area.height()));
+        (frames.width, frames.height) = fits(frames.area, frames.scale, count)?;
+        Ok(frames)
+    }
+
+    /// The page as the timeline has it at frame `i`.
+    fn at(&self, i: u32) -> Document {
+        motion::evaluate_measured(self.doc, self.page, f64::from(self.timeline.frame_time_ms(i)), &LaidOutText)
+    }
+
+    /// Frame `i`, drawn as a raster export draws it, as straight sRGB RGBA.
+    pub fn render(&self, i: u32) -> Result<Vec<u8>> {
+        let frame = self.at(i);
+        let drawn = drawn_layers(&frame, self.ids, &self.setting);
+        // As in a raster export: layers on their own still read the page beneath them for a background blur.
+        let backdrop = if self.setting.contents_only { backdrop_layers(&frame, self.ids) } else { Vec::new() };
+        let mut pix = figcraft_render::render_area_over(&frame, &drawn, &backdrop, self.area, self.scale)
+            .ok_or_else(|| EngineError::Other(format!("frame {i} failed to render")))?;
+        figcraft_render::to_srgb(&mut pix, frame.color_profile);
+        Ok(figcraft_render::to_rgba8(&pix))
+    }
 }
 
 /// `area`'s pixel size at `scale`, when a side and all `frames` of it are within the budgets.
@@ -150,14 +258,4 @@ fn fits(area: Rect, scale: f64, frames: u32) -> Result<(u32, u32)> {
         ));
     }
     Ok((w, h))
-}
-
-/// `ids` drawn over `area` in `doc` (one frame of the timeline) as straight sRGB RGBA.
-fn frame(doc: &Document, ids: &[NodeId], area: Rect, scale: f64) -> Result<Vec<u8>> {
-    let setting = ExportSetting::default();
-    let drawn = super::super::file::drawn_layers(doc, ids, &setting);
-    let page = super::super::file::backdrop_layers(doc, ids);
-    let mut pix = figcraft_render::render_area_over(doc, &drawn, &page, area, scale).ok_or_else(|| EngineError::Other("render failed".into()))?;
-    figcraft_render::to_srgb(&mut pix, doc.color_profile);
-    Ok(figcraft_render::to_rgba8(&pix))
 }

@@ -377,6 +377,10 @@ mod component_codegen_tests;
 #[cfg(test)]
 mod component_cycle_tests;
 #[cfg(test)]
+mod component_docs_tests;
+#[cfg(test)]
+mod component_map_tests;
+#[cfg(test)]
 mod components_behaviour_tests;
 #[cfg(test)]
 mod components_scale_tests;
@@ -519,6 +523,8 @@ mod image_edit_tests;
 #[cfg(test)]
 mod image_hit_tests;
 #[cfg(test)]
+mod image_place_queue_tests;
+#[cfg(test)]
 mod image_readable_tests;
 #[cfg(test)]
 mod image_vectorize_tests;
@@ -622,6 +628,8 @@ mod mind_map_handle_tests;
 mod motion_svg_tests;
 #[cfg(test)]
 mod motion_video_tests;
+#[cfg(test)]
+mod motion_webm_tests;
 #[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
