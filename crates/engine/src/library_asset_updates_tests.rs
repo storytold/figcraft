@@ -360,11 +360,28 @@ fn existing_assets_that_bring_new_variables_are_accepted_only_with_them() {
 }
 
 /// A component of library B now binds a variable just published in library A, whose collection
-/// this file extends: the component names A's new variable, and is accepted only with it.
+/// this file extends ([`tint_across_libraries`]): the component names A's new variable, and is
+/// accepted only with it.
 #[test]
 fn a_component_bringing_another_librarys_new_variable_is_accepted_only_with_it() {
     let d = dir("two-libraries");
-    let (path_a, path_b) = (path_in(&d, "tokens.figcraft"), path_in(&d, "kit.figcraft"));
+    let (_, mut s, _) = tint_across_libraries(&d);
+    let tint = rows(&mut s, json!({}), "variables").into_iter().find(|r| r["name"] == "tint").unwrap()["asset"].clone();
+    let comp = rows(&mut s, json!({}), "components").remove(0);
+    assert_eq!(comp["requires"], json!([tint]), "the component names the other library's new variable");
+
+    assert!(s.execute("library.acceptUpdates", &json!({"assets": [comp["asset"]]})).is_err(), "not without it");
+    assert_eq!(rows(&mut s, json!({}), "variables").len(), 1, "nothing was accepted");
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [comp["asset"], tint]}));
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0);
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Library A (tokens, `path_a`) whose Theme this file extends, and library B whose Button binds A's
+/// `base`, placed here; A then gains `tint` and B's Button binds it. Returns (A, the file, A's id).
+fn tint_across_libraries(d: &std::path::Path) -> (Session, Session, String) {
+    let (path_a, path_b) = (path_in(d, "tokens.figcraft"), path_in(d, "kit.figcraft"));
     let mut a = Session::new();
     ex(&mut a, "variable.createCollection", json!({"name": "Theme"}));
     ex(&mut a, "variable.create", json!({"collection": "Theme", "name": "base", "type": "color", "value": "#ff0000"}));
@@ -382,20 +399,57 @@ fn a_component_bringing_another_librarys_new_variable_is_accepted_only_with_it()
     ex(&mut s, "library.add", json!({"path": path_b}));
     ex(&mut s, "library.extendCollection", json!({"library": la, "collection": "Theme", "name": "Mine"}));
     ex(&mut s, "library.place", json!({"library": lb, "component": "Button", "x": 0, "y": 0}));
-    // A gains a variable; B's Button binds it.
     ex(&mut a, "variable.create", json!({"collection": "Theme", "name": "tint", "type": "color", "value": "#0000ff"}));
     republish(&mut a);
     ex(&mut b, "library.bindVariable", json!({"library": la, "variable": "tint", "field": "fill", "ids": [button]}));
     republish(&mut b);
-    let tint = rows(&mut s, json!({}), "variables").into_iter().find(|r| r["name"] == "tint").unwrap()["asset"].clone();
-    let comp = rows(&mut s, json!({}), "components").remove(0);
-    assert_eq!(comp["requires"], json!([tint]), "the component names the other library's new variable");
+    (a, s, la)
+}
 
-    assert!(s.execute("library.acceptUpdates", &json!({"assets": [comp["asset"]]})).is_err(), "not without it");
-    assert_eq!(rows(&mut s, json!({}), "variables").len(), 1, "nothing was accepted");
-    ex(&mut s, "library.acceptUpdates", json!({"assets": [comp["asset"], tint]}));
+/// A then makes `tint` an alias of a variable newer still, published after B's Button: the Button
+/// names both, as accepting it brings both in, and is accepted with them.
+#[test]
+fn a_component_names_every_new_variable_it_brings_through_another_library() {
+    let d = dir("transitive");
+    let (mut a, mut s, _) = tint_across_libraries(&d);
+    ex(&mut a, "variable.create", json!({"collection": "Theme", "name": "deep", "type": "color", "value": "#000080"}));
+    ex(&mut a, "variable.set", json!({"variable": "tint", "value": {"alias": "deep"}}));
+    republish(&mut a);
+    let vars = rows(&mut s, json!({}), "variables");
+    let asset = |name: &str| vars.iter().find(|r| r["name"] == name).unwrap()["asset"].clone();
+    let (tint, deep) = (asset("tint"), asset("deep"));
+    let comp = rows(&mut s, json!({}), "components").remove(0);
+    let mut needs = comp["requires"].as_array().cloned().unwrap_or_default();
+    needs.sort_by_key(|v| v.to_string());
+    let mut both = vec![tint.clone(), deep.clone()];
+    both.sort_by_key(|v| v.to_string());
+    assert_eq!(needs, both, "what the other library's new variable reads comes in too");
+
+    assert!(s.execute("library.acceptUpdates", &json!({"assets": [comp["asset"], tint]})).is_err(), "not without the variable it reads");
+    assert_eq!(rows(&mut s, json!({}), "variables").len(), 2, "nothing was accepted");
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [comp["asset"], tint, deep]}));
     assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0);
     healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A's file can't be read: B's Button would bring A's new variable into the collection this file
+/// extends without A to check it, so accepting the Button alone is refused and changes nothing.
+#[test]
+fn a_component_bringing_a_new_variable_of_an_unreadable_library_is_refused() {
+    let d = dir("unreadable");
+    let (_, mut s, la) = tint_across_libraries(&d);
+    std::fs::remove_file(path_in(&d, "tokens.figcraft")).unwrap();
+    let u = ex(&mut s, "library.updates", json!({}));
+    assert!(u["errors"].as_array().is_some_and(|e| !e.is_empty()), "A can't be read: {u}");
+    let comp = rows(&mut s, json!({}), "components").remove(0);
+    assert_eq!(comp["unchecked"], json!(la), "{comp}");
+
+    let before = s.doc().unwrap().variables.variables.len();
+    let err = s.execute("library.acceptUpdates", &json!({"assets": [comp["asset"]]})).unwrap_err().to_string();
+    assert!(err.contains(&la), "{err}");
+    assert_eq!(s.doc().unwrap().variables.variables.len(), before, "nothing came in");
+    assert_eq!(rows(&mut s, json!({}), "components").len(), 1, "the Button stays offered");
     let _ = std::fs::remove_dir_all(&d);
 }
 

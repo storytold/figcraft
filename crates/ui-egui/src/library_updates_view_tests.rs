@@ -190,7 +190,17 @@ fn values_that_differ_never_read_alike() {
     };
     let gutter = |k: &figcraft_doc::StyleKind| crate::style_picker::style_properties(k).into_iter().find(|(l, _)| l.ends_with("Gutter")).unwrap().1.1;
     assert_ne!(gutter(&grid(20.0000001)), gutter(&grid(20.0000002)));
+    // A double that a single-precision number would round to is still another double.
+    assert_ne!(gutter(&grid(20.1)), gutter(&grid(f64::from(20.1_f32))));
     assert_eq!(gutter(&grid(20.0)), "20");
+    // A single-precision setting reads as its own shortest digits, not its double's.
+    let noise = |opacity: f32| {
+        let fx = figcraft_doc::Effect { kind: figcraft_doc::EffectKind::Noise(figcraft_doc::Noise { opacity, ..Default::default() }), visible: true };
+        let props = crate::style_picker::style_properties(&figcraft_doc::StyleKind::Effect { effects: vec![fx] });
+        props.into_iter().find(|(l, _)| l.ends_with("Opacity")).unwrap().1.1
+    };
+    assert_eq!(noise(0.3), "0.3");
+    assert_ne!(noise(0.3), noise(f32::from_bits(0.3_f32.to_bits() + 1)));
 }
 
 /// A new variable that reads another new one says on its row that it brings it.

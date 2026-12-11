@@ -349,8 +349,8 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     h.finish()
 }
 
-/// Every library's new variables ([`library::offered_variables`]), with their names by asset id.
-type Offered = (Vec<figcraft_doc::ImportedRecord>, HashMap<String, String>);
+/// Every library's pending updates, with their new variables' names by asset id.
+type Offered<'a> = (library::Offers<'a>, HashMap<String, String>);
 
 /// The updated assets `p` of library `lib` (enabled as `lid`), marked when `used` on the current
 /// page, each with the `offered` new variables it brings in.
@@ -396,10 +396,11 @@ fn update_rows(
         let v = m.variable(&r.key)?;
         Some(row(library::asset_id(r), v.name.clone(), (r.version, v.version), Preview::Lines(variable_lines(doc, &r.local, &lib.doc, &r.key))))
     }));
-    // New variables an asset brings in are named on its row before Accept, which takes them too.
-    let (new, names) = offered;
+    // New variables an asset brings in are named on its row before Accept, which takes them too
+    // (one it can't check, as a library can't be read, library.acceptUpdates refuses and says why).
+    let (offers, names) = offered;
     for row in &mut out {
-        row.with = library::requires(doc, lib, p, new, &row.asset);
+        row.with = offers.requires(doc, &row.asset).unwrap_or_default();
         row.also = row.with.iter().filter_map(|id| names.get(id).cloned()).collect::<Vec<_>>().join(", ");
     }
     out
@@ -455,15 +456,17 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64, 
     let mut used: Option<HashSet<String>> = None;
     // What one library's asset brings in can be any library's new variable.
     let read: Vec<&figcraft_doc::PublishedLibrary> = library::read_libraries(&app.session.libraries, doc).map(|(_, lib)| lib.as_ref()).collect();
-    let offered = library::offered_variables(doc, read.iter().copied());
-    let named: HashMap<String, String> = offered
+    let unread = doc.libraries.enabled.iter().filter(|l| !read.iter().any(|r| r.manifest.id == l.id)).map(|l| l.id.clone()).collect();
+    let offers = library::Offers::new(doc, read.iter().copied(), unread);
+    let named: HashMap<String, String> = offers
+        .new_variables()
         .iter()
         .filter_map(|r| {
             let lib = read.iter().find(|l| l.manifest.id == r.library)?;
             Some((library::asset_id(r), lib.manifest.variable(&r.key)?.name.clone()))
         })
         .collect();
-    let offered = (offered, named);
+    let offered = (offers, named);
     let mut libraries = Vec::new();
     for l in &doc.libraries.enabled {
         let mut sec = Section { id: l.id.clone(), name: l.name.clone(), doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };

@@ -1348,56 +1348,99 @@ pub fn asset_id(r: &ImportedRecord) -> String {
     if r.local.is_empty() { format!("{}:{}", r.library, r.key) } else { r.local.clone() }
 }
 
-/// The asset ids of the variables new to an extended collection (in `p`, all of `lib`'s pending
-/// updates) that accepting `asset` alone brings in, as [`accept_pending`]'s imports reach them:
-/// what a variable reads, what an accepted style binds, and what the component copies an accepted
-/// component writes (with their styles) bind. They are accepted together or not at all.
-/// `offered` is every enabled library's variables new to an extended collection
-/// ([`offered_variables`]): a variable `lib` has from another library this file links comes in as
-/// that library's, as the importer takes it.
-pub fn requires(doc: &Document, lib: &PublishedLibrary, p: &Pending, offered: &[ImportedRecord], asset: &str) -> Vec<String> {
-    if offered.is_empty() {
-        return Vec::new();
-    }
-    let src = lib.doc.as_ref();
-    let lid = &lib.manifest.id;
-    // A copy this file has is written only when it is the one accepted.
-    let copied_style = |key: &str| {
-        let (from, from_key, _) = origin(doc, lib, &lib.doc.libraries.styles, key, 0);
-        record_of(&doc.libraries.styles, from, from_key, |l| doc.styles.iter().any(|s| s.id == l)).is_some()
-    };
-    let style_binds = |keys: &mut dyn Iterator<Item = &String>| -> Vec<VariableId> {
-        keys.filter_map(|k| src.styles.iter().find(|s| s.id == *k)).flat_map(|s| s.bound.values().cloned()).collect()
-    };
-    let seeds: Vec<VariableId> = if let Some(r) = p.components.iter().find(|r| r.root.0.to_string() == asset) {
-        let copied = |u: NodeId| doc.libraries.components.iter().any(|x| x.library == *lid && x.key == u && doc.contains(x.root));
-        let written: Vec<NodeId> = closure(src, &[r.key]).into_iter().filter(|u| *u == r.key || !copied(*u)).collect();
-        let styles = linked_styles(src, &written);
-        let mut seeds: Vec<VariableId> = used_variables(src, &written).0.into_iter().collect();
-        seeds.extend(style_binds(&mut styles.iter().filter(|k| !copied_style(k))));
-        seeds
-    } else if let Some(r) = p.styles.iter().find(|r| asset_id(r) == asset) {
-        style_binds(&mut std::iter::once(&r.key))
-    } else if let Some(r) = p.variables.iter().find(|r| asset_id(r) == asset) {
-        vec![r.key.clone()]
-    } else {
-        Vec::new()
-    };
-    let reads = alias_closure(&src.variables, seeds);
-    let mut out: Vec<String> = Vec::new();
-    for v in &reads {
-        let (from, from_key, _) = origin(doc, lib, &lib.doc.libraries.variables, v, 0);
-        let hit = offered.iter().find(|x| x.library == from && x.key == from_key).map(asset_id);
-        if let Some(id) = hit.filter(|id| id != asset && !out.contains(id)) {
-            out.push(id);
-        }
-    }
-    out
+/// Every enabled library's pending updates, to work out which new variables accepting one asset
+/// brings in ([`Offers::requires`]): library.updates lists them and library.acceptUpdates and the
+/// Assets panel check them the same way.
+pub struct Offers<'a> {
+    libs: Vec<(&'a PublishedLibrary, Pending)>,
+    /// Every library's variables new to a collection this file extends (no copy yet).
+    new: Vec<ImportedRecord>,
+    /// The ids of enabled libraries that could not be read.
+    unread: Vec<String>,
 }
 
-/// Every library's variables new to a collection this file extends (pending, with no copy yet).
-pub fn offered_variables<'a>(doc: &Document, libs: impl IntoIterator<Item = &'a PublishedLibrary>) -> Vec<ImportedRecord> {
-    libs.into_iter().flat_map(|lib| pending(doc, lib).variables).filter(|r| r.local.is_empty()).collect()
+impl<'a> Offers<'a> {
+    pub fn new(doc: &Document, libs: impl IntoIterator<Item = &'a PublishedLibrary>, unread: Vec<String>) -> Self {
+        let libs: Vec<_> = libs.into_iter().map(|lib| (lib, pending(doc, lib))).collect();
+        let new = libs.iter().flat_map(|(_, p)| p.variables.iter().filter(|r| r.local.is_empty()).cloned()).collect();
+        Offers { libs, new, unread }
+    }
+
+    /// Every library's variables new to a collection this file extends (no copy yet).
+    pub fn new_variables(&self) -> &[ImportedRecord] {
+        &self.new
+    }
+
+    /// The asset ids of the variables new to an extended collection that accepting `asset` alone
+    /// brings in, of any library and through every step (a new variable can read another), as
+    /// [`accept_pending`]'s imports reach them: what a variable reads, what an accepted style
+    /// binds, and what the component copies an accepted component writes (with their styles)
+    /// bind. They are accepted together or not at all. Err names a library that could not be read
+    /// whose variable it would bring into a collection this file extends: what that brings in can't
+    /// be checked.
+    pub fn requires(&self, doc: &Document, asset: &str) -> std::result::Result<Vec<String>, String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut todo = vec![asset.to_string()];
+        while let Some(cur) = todo.pop() {
+            let Some((lib, p)) = self.libs.iter().find(|(_, p)| p.ids().any(|id| id == cur)) else { continue };
+            for id in self.direct(doc, lib, p, &cur)? {
+                if id != asset && !out.contains(&id) && out.len() < MAX_ASSETS {
+                    out.push(id.clone());
+                    todo.push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`requires`](Self::requires) one step: what `asset` of `lib` (`p`: its pending updates) reads itself.
+    fn direct(&self, doc: &Document, lib: &PublishedLibrary, p: &Pending, asset: &str) -> std::result::Result<Vec<String>, String> {
+        if self.new.is_empty() && self.unread.is_empty() {
+            return Ok(Vec::new());
+        }
+        let src = lib.doc.as_ref();
+        let lid = &lib.manifest.id;
+        // A copy this file has is written only when it is the one accepted.
+        let copied_style = |key: &str| {
+            let (from, from_key, _) = origin(doc, lib, &lib.doc.libraries.styles, key, 0);
+            record_of(&doc.libraries.styles, from, from_key, |l| doc.styles.iter().any(|s| s.id == l)).is_some()
+        };
+        let style_binds = |keys: &mut dyn Iterator<Item = &String>| -> Vec<VariableId> {
+            keys.filter_map(|k| src.styles.iter().find(|s| s.id == *k)).flat_map(|s| s.bound.values().cloned()).collect()
+        };
+        let seeds: Vec<VariableId> = if let Some(r) = p.components.iter().find(|r| r.root.0.to_string() == asset) {
+            let copied = |u: NodeId| doc.libraries.components.iter().any(|x| x.library == *lid && x.key == u && doc.contains(x.root));
+            let written: Vec<NodeId> = closure(src, &[r.key]).into_iter().filter(|u| *u == r.key || !copied(*u)).collect();
+            let styles = linked_styles(src, &written);
+            let mut seeds: Vec<VariableId> = used_variables(src, &written).0.into_iter().collect();
+            seeds.extend(style_binds(&mut styles.iter().filter(|k| !copied_style(k))));
+            seeds
+        } else if let Some(r) = p.styles.iter().find(|r| asset_id(r) == asset) {
+            style_binds(&mut std::iter::once(&r.key))
+        } else if let Some(r) = p.variables.iter().find(|r| asset_id(r) == asset) {
+            vec![r.key.clone()]
+        } else {
+            Vec::new()
+        };
+        let reads = alias_closure(&src.variables, seeds);
+        let copied = |from: &str, key: &str| record_of(&doc.libraries.variables, from, key, |l| doc.variables.get_by_id(l).is_some()).is_some();
+        let in_extended = |v: &str| {
+            src.variables.get_by_id(v).is_some_and(|var| {
+                let (from, key, _) = origin(doc, lib, &src.libraries.collections, &var.collection, 0);
+                extended_keys(doc, from).contains(key)
+            })
+        };
+        let mut out: Vec<String> = Vec::new();
+        for v in &reads {
+            let (from, from_key, _) = origin(doc, lib, &src.libraries.variables, v, 0);
+            if let Some(x) = self.new.iter().find(|x| x.library == from && x.key == from_key) {
+                out.push(asset_id(x));
+            } else if self.unread.iter().any(|u| u == from) && !copied(from, from_key) && in_extended(v) {
+                return Err(from.to_string());
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// The asset ids (as [`Pending::ids`]) of the library copies layers of `page` use: the components
@@ -1446,18 +1489,19 @@ fn stale(records: &[ImportedRecord], lid: &str, exists: impl Fn(&str) -> bool, v
     records.iter().filter(|r| r.library == lid && exists(&r.local) && version(&r.key).is_some_and(|v| v > r.version)).cloned().collect()
 }
 
+/// The keys (in library `lid`) of the collections this file extends.
+fn extended_keys<'a>(doc: &'a Document, lid: &str) -> BTreeSet<&'a str> {
+    let libs = &doc.libraries;
+    let local = doc.variables.collections.iter().filter_map(|c| libs.collection_import(c.extends.as_deref()?));
+    local.filter(|r| r.library == lid).map(|r| r.key.as_str()).collect()
+}
+
 /// Pending updates of `doc`'s copies of library `lib`. Variables a library collection gained count
 /// too when one of `doc`'s collections extends it (they have no copy yet: `local` is empty).
 pub fn pending(doc: &Document, lib: &PublishedLibrary) -> Pending {
     let (m, libs, vars) = (&lib.manifest, &doc.libraries, &doc.variables);
     let mut variables = stale(&libs.variables, &m.id, |l| vars.variables.iter().any(|v| v.id == l), |k| m.variable(k).map(|x| x.version));
-    let extended: BTreeSet<&str> = vars
-        .collections
-        .iter()
-        .filter_map(|c| libs.collection_import(c.extends.as_deref()?))
-        .filter(|r| r.library == m.id)
-        .map(|r| r.key.as_str())
-        .collect();
+    let extended = extended_keys(doc, &m.id);
     let copied = |key: &str| libs.variables.iter().any(|r| r.library == m.id && r.key == key && vars.get_by_id(&r.local).is_some());
     variables.extend(published_variables(lib).filter(|v| extended.contains(v.collection.as_str()) && !copied(&v.id)).map(|v| ImportedRecord {
         library: m.id.clone(),

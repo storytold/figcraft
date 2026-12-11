@@ -1046,23 +1046,20 @@ pub(crate) fn style_shown(kind: &StyleKind) -> (Option<figcraft_color::Color>, S
 /// style compare line by line, so each line names its effect or grid too ("Drop shadow · Blur").
 pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraft_color::Color>, String))> {
     type Props = Vec<(String, (Option<figcraft_color::Color>, String))>;
-    // The fewest decimals (up to six) of `v` that `back` reads as the value itself, else every
-    // digit: lines compare by their text, so values that differ always read differently.
-    fn shortest(v: f64, back: impl Fn(f64) -> bool) -> String {
+    // Lines compare by their text, so values that differ always read differently: a number as the
+    // shortest text that reads back as it.
+    fn exact(v: f64) -> String {
+        format!("{v}")
+    }
+    // A stop's position (0..1, single precision) as a percentage: the fewest decimals (up to six)
+    // that read back as it, else every digit.
+    fn percent(p: f32) -> String {
+        let v = f64::from(p) * 100.0;
         let at = |d: usize| {
             let t = format!("{v:.d$}");
             if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t }
         };
-        (0..=6).map(at).find(|t| t.parse::<f64>().is_ok_and(&back)).unwrap_or_else(|| format!("{v}"))
-    }
-    // A number; one stored in single precision reads back in it.
-    fn exact(v: f64) -> String {
-        let single = f64::from(v as f32) == v;
-        shortest(v, |x| x == v || (single && x as f32 == v as f32))
-    }
-    // A stop's position (0..1) as a percentage.
-    fn percent(p: f32) -> String {
-        shortest(f64::from(p) * 100.0, |x| (x / 100.0) as f32 == p)
+        (0..=6).map(at).find(|t| t.parse::<f64>().is_ok_and(|x| (x / 100.0) as f32 == p)).unwrap_or_else(|| format!("{v}"))
     }
     fn num(out: &mut Props, label: String, v: f64) {
         out.push((label, (None, exact(v))));
@@ -1079,7 +1076,9 @@ pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraf
     // Every other setting of `v` (an object, by its stored names), a line each, so a change to
     // one no line above names still shows with its values.
     fn rest(out: &mut Props, name: &str, v: impl serde::Serialize, shown: &[&str]) {
-        let Ok(Value::Object(map)) = serde_json::to_value(v) else { return };
+        // Through JSON text, as a value would widen a single-precision number to its double's digits:
+        // the text holds each number's shortest digits in its own precision.
+        let Ok(Value::Object(map)) = serde_json::to_string(&v).and_then(|t| serde_json::from_str(&t)) else { return };
         for (k, val) in map.into_iter().filter(|(k, _)| k != "type" && !shown.contains(&k.as_str())) {
             let words = k.replace('_', " ");
             let mut label: String = words.chars().flat_map(|c| if c.is_uppercase() { vec![' ', c.to_ascii_lowercase()] } else { vec![c] }).collect();
