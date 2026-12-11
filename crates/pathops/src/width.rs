@@ -16,7 +16,7 @@ pub use figcraft_geom::measure::{Polyline, polylines};
 
 /// Every subpath gets at least this many width samples, so the width varies smoothly along long
 /// straight runs.
-pub(crate) const SAMPLES_PER_SUBPATH: f64 = 128.0;
+const SAMPLES_PER_SUBPATH: f64 = 128.0;
 /// The most dashes a dashed stroke makes ([`dashes_fit`]).
 const MAX_DASHES: usize = 20_000;
 
@@ -298,6 +298,13 @@ fn resample(line: &Polyline, max_step: f64, budget: &mut usize) -> Option<(Vec<P
     }
     *budget -= pts.len();
     Some((pts, lens, at))
+}
+
+/// Whether a width profile's outliner can sample every subpath of `path` within its budget.
+pub(crate) fn resamples_within_budget(path: &BezPath) -> bool {
+    let mut budget = MAX_WIDTH_SAMPLES;
+    polylines(path)
+        .is_some_and(|lines| lines.iter().filter(|l| l.length() > 1e-9).all(|l| resample(l, l.length() / SAMPLES_PER_SUBPATH, &mut budget).is_some()))
 }
 
 /// The filled outline of a stroke of `width` along `path` whose width follows `profile` (its

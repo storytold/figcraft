@@ -133,6 +133,28 @@ fn brushes_and_width_profiles_still_draw_on_a_long_dense_wobble() {
 }
 
 #[test]
+fn many_short_subpaths_with_a_width_profile_still_wobble() {
+    // Hundreds of straight lines, each sampled again by the width profile: the wobble draws
+    // coarser to fit instead of being dropped.
+    let mut path = BezPath::new();
+    for i in 0..303 {
+        let y = 10.0 * f64::from(i);
+        path.move_to((0.0, y));
+        path.line_to((50.0, y));
+    }
+    let props = StrokeProps {
+        weight: 2.0,
+        width_profile: figcraft_doc::WidthPreset::Wedge.profile(),
+        dynamic: Some(Box::new(wobbly(20.0, 2.0, 0.5))),
+        ..Default::default()
+    };
+    let wobbled = crate::dynamic::wobble(&path, &props).expect("it wobbles");
+    assert_ne!(wobbled, path);
+    let profile = props.profile().unwrap().clone();
+    assert!(crate::width::variable_outline(&wobbled, 2.0, &props, &profile).is_some(), "the width profile draws");
+}
+
+#[test]
 fn hostile_settings_and_paths_draw_without_crashing() {
     for d in [wobbly(f64::NAN, f64::INFINITY, -1.0), wobbly(1e9, 1e9, 1e9), wobbly(-5.0, 3.0, 0.5)] {
         for p in [line(0.0), line(1e6), BezPath::new()] {

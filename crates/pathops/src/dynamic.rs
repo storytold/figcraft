@@ -6,7 +6,7 @@
 //! whether it is stroked whole or in parts, as text is stroked a style at a time.
 
 use crate::brush::rand;
-use crate::width::{MAX_WIDTH_SAMPLES, Polyline, SAMPLES_PER_SUBPATH, polylines};
+use crate::width::{self, MAX_WIDTH_SAMPLES, Polyline, polylines};
 use figcraft_doc::{DynamicStroke, StrokeProps};
 use figcraft_geom::kurbo::{BezPath, Point, Vec2};
 
@@ -26,12 +26,10 @@ pub fn wobble(path: &BezPath, props: &StrokeProps) -> Option<BezPath> {
     let lines = polylines(path)?;
     let gap = 100.0 / d.frequency;
     let mut knots: Vec<usize> = lines.iter().map(|l| ((l.length() / gap).round() as usize).clamp(1, MAX_KNOTS)).collect();
-    // Every point of the path stays, and each subpath may close with one more segment. A width
-    // profile then samples every subpath at least so often (with a point to spare for rounding).
-    let per_line = if props.profile().is_some() { SAMPLES_PER_SUBPATH as usize + 3 } else { 1 };
-    let room = MAX_WIDTH_SAMPLES.saturating_sub(lines.iter().map(|l| l.points.len() + per_line).sum::<usize>());
+    // Every point of the path stays, and each subpath may close with one more segment.
+    let room = MAX_WIDTH_SAMPLES.saturating_sub(lines.iter().map(|l| l.points.len() + 1).sum::<usize>());
     let total: usize = knots.iter().sum();
-    let steps = if total * STEPS_PER_KNOT <= room {
+    let mut steps = if total * STEPS_PER_KNOT <= room {
         STEPS_PER_KNOT
     } else if total <= room {
         room / total
@@ -44,11 +42,24 @@ pub fn wobble(path: &BezPath, props: &StrokeProps) -> Option<BezPath> {
     if knots.iter().sum::<usize>() * steps > room {
         return None;
     }
-    let mut out = BezPath::new();
-    for (line, k) in lines.iter().zip(knots) {
-        wobble_line(&mut out, line, k, steps, &d);
+    loop {
+        let mut out = BezPath::new();
+        for (line, k) in lines.iter().zip(&knots) {
+            wobble_line(&mut out, line, *k, steps, &d);
+        }
+        // A width profile samples every subpath again, at least so often: past its budget the
+        // wobble draws coarser (fewer steps, then fewer knots) rather than lose the profile.
+        if props.profile().is_none() || width::resamples_within_budget(&out) {
+            return Some(out);
+        }
+        if steps > 1 {
+            steps /= 2;
+        } else if knots.iter().any(|k| *k > 1) {
+            knots.iter_mut().for_each(|k| *k = (*k / 2).max(1));
+        } else {
+            return None;
+        }
     }
-    Some(out)
 }
 
 /// A subpath's own seed: where it starts and how long it is (to 1/64 unit, so the same outline
