@@ -1028,8 +1028,9 @@ pub fn image(resp: &Response, label: &str) {
 }
 
 /// A picture drawn without a widget of its own (an image in a presented prototype), node `id` at
-/// `rect`, described by `label`.
+/// `rect`, described by `label`, in `ui`'s container.
 pub fn image_at(ui: &Ui, id: Id, rect: Rect, label: &str) {
+    ui.ctx().register_accesskit_parent(id, ui.unique_id());
     ui.ctx().accesskit_node_builder(id, |n| {
         n.set_role(Role::Image);
         n.set_label(label);

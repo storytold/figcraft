@@ -47,6 +47,24 @@ fn alt_text_goes_to_the_image_fills_named_and_survives_a_save() {
 }
 
 #[test]
+fn a_texts_alt_text_goes_to_the_image_fill_its_characters_show() {
+    let mut s = Session::new();
+    let text = id_of(&ex(&mut s, "text.create", json!({"text": "Hello", "x": 0, "y": 0}))["id"]).unwrap();
+    // The layer's own fill is a solid; every character shows one image fill of its own.
+    let n = s.doc_mut().unwrap().get_mut(text).unwrap();
+    n.fills = vec![Paint::solid(Color::BLACK)];
+    let figcraft_doc::NodeKind::Text(t) = &mut n.kind else { panic!("a text") };
+    t.style.fills = Some(vec![Paint::image("a", ImageScaleMode::Fill)]);
+
+    ex(&mut s, "image.altText", json!({"id": text, "index": 0, "alt": "Sunset"}));
+    let n = s.doc().unwrap().node(text).unwrap();
+    let shown = crate::cmd::lists::character_fills(n).unwrap();
+    let PaintKind::Image(img) = &shown[0].kind else { panic!("the characters still show the image: {shown:?}") };
+    assert_eq!(img.alt, "Sunset", "the image the Fill section lists takes it");
+    assert_eq!(ex(&mut s, "image.altText", json!({"id": text}))["alt"], json!("Sunset"), "and reads it back");
+}
+
+#[test]
 fn alt_text_needs_an_image_fill_and_text() {
     let (mut s, id, plain) = setup();
     for (p, says) in [

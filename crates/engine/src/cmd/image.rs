@@ -141,8 +141,10 @@ fn alt_text(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc()?;
     let mut targets = Vec::with_capacity(ids.len());
     for id in ids {
-        let fills = &doc.get(id)?.fills;
-        let at = images(fills);
+        // A text's fills are what its characters show, as the Fill section lists them.
+        let fills = crate::cmd::lists::character_fills(doc.get(id)?)
+            .ok_or_else(|| bad(cmd, format!("the characters of layer {id} have different fills: give them one fill first")))?;
+        let at = images(&fills);
         let Some(&first) = at.first() else {
             return Err(bad(
                 cmd,
@@ -165,7 +167,10 @@ fn alt_text(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let doc = s.doc_mut()?;
     for (id, at, alt) in targets {
-        let fills = &mut doc.get_mut(id)?.fills;
+        let n = doc.get_mut(id)?;
+        // The list the characters shared becomes the layer's, in the same order (as `image.adjust`).
+        crate::cmd::lists::take_character_fills(n);
+        let fills = &mut n.fills;
         for k in at {
             if let Some(PaintKind::Image(img)) = fills.get_mut(k).map(|f| &mut f.kind) {
                 img.alt.clone_from(&alt);

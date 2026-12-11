@@ -188,26 +188,41 @@ fn field_editor(p: &mut Presenter, ui: &mut Ui, l: &Layout) {
     }
 }
 
-/// Screen readers read each visible image of the screen shown (the top overlay, else the frame) by
-/// its alt text; images without any are decoration and left out.
+/// Screen readers read each image fill shown on the screen (the top overlay, else the frame) by its
+/// alt text, one node per fill, where it shows; images without any are decoration and left out.
+/// What doesn't show isn't read: hidden or fully transparent layers and what they hold, invisible
+/// or fully transparent fills, and what the clipping frames around a layer cut away.
 fn alt_texts(ui: &Ui, l: &Layout, current: figcraft_doc::NodeId) {
     let (root, place, clip) = l.active(current);
     let doc = &l.disp;
-    let mut hidden = std::collections::HashSet::new();
+    // Each shown layer's clip on the page (None: nothing clips it), as the hotspots work it out.
+    let mut clips: std::collections::HashMap<figcraft_doc::NodeId, Option<figcraft_geom::Rect>> = std::collections::HashMap::new();
     for id in doc.subtree(root) {
         let Some(n) = doc.node(id) else { continue };
-        if !n.visible || n.parent.is_some_and(|p| hidden.contains(&p)) {
-            hidden.insert(id);
+        let parent_clip = match n.parent.filter(|_| id != root) {
+            Some(p) => match clips.get(&p) {
+                Some(c) => *c,
+                // The parent doesn't show.
+                None => continue,
+            },
+            None => None,
+        };
+        if !n.visible || n.opacity <= 0.0 {
             continue;
         }
-        let alt = n.fills.iter().rev().find_map(|f| match &f.kind {
-            figcraft_color::PaintKind::Image(img) if f.visible && !img.alt.is_empty() => Some(img.alt.as_str()),
-            _ => None,
-        });
-        if let (Some(alt), Some(b)) = (alt, doc.world_bounds(id)) {
-            let rect = place.rect(b).intersect(clip);
-            if rect.is_positive() {
-                crate::a11y::image_at(ui, ui.scope_id().with(("present_alt", id)), rect, alt);
+        let bounds = doc.world_bounds(id);
+        let shown = bounds.map(|b| parent_clip.map_or(b, |c| c.intersect(b)));
+        clips.insert(id, if n.clip && n.kind.is_frame_like() { shown.or(parent_clip) } else { parent_clip });
+        let Some(rect) = shown.map(|b| place.rect(b).intersect(clip)).filter(|r| r.is_positive()) else { continue };
+        // A text's fills are what its characters show.
+        let fills = figcraft_engine::cmd::lists::character_fills(n).unwrap_or_else(|| n.fills.clone());
+        for (k, f) in fills.iter().enumerate() {
+            if let figcraft_color::PaintKind::Image(img) = &f.kind
+                && f.visible
+                && f.opacity > 0.0
+                && !img.alt.is_empty()
+            {
+                crate::a11y::image_at(ui, ui.scope_id().with(("present_alt", id, k)), rect, &img.alt);
             }
         }
     }

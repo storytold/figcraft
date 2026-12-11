@@ -66,23 +66,59 @@ fn the_alt_text_field_works_by_keyboard() {
     assert_eq!(alt(&u.app.session, n), "A red bicycle", "Enter starts the edit and commits it");
 }
 
+fn set_alt(s: &mut Session, n: NodeId, index: usize, alt: &str) {
+    ex(s, "image.altText", json!({"ids": [n], "index": index, "alt": alt}));
+}
+
 #[test]
-fn a_presented_image_is_named_by_its_alt_text() {
+fn a_presented_image_is_named_by_its_alt_text_where_it_shows() {
     use crate::present_tests::Ui;
     let mut s = Session::new();
-    let frame = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "A"})));
-    let (named, hidden) = (image_layer(&mut s, Some(frame), 20.0), image_layer(&mut s, Some(frame), 180.0));
-    ex(&mut s, "image.altText", json!({"ids": [named], "alt": "A red bicycle"}));
-    ex(&mut s, "image.altText", json!({"ids": [hidden], "alt": "Hidden picture"}));
+    let frame = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300, "name": "A"})));
+    // Two image fills on one layer, each described.
+    let two = image_layer(&mut s, Some(frame), 20.0);
+    s.doc_mut().unwrap().get_mut(two).unwrap().fills.push(Paint::image("other", ImageScaleMode::Fit));
+    set_alt(&mut s, two, 0, "A red bicycle");
+    set_alt(&mut s, two, 1, "A blue helmet");
+    // What doesn't show: a hidden layer, a transparent layer, a transparent fill, and an image the
+    // clipping frame around it cuts away.
+    let hidden = image_layer(&mut s, Some(frame), 100.0);
+    set_alt(&mut s, hidden, 0, "Hidden picture");
     ex(&mut s, "object.toggleVisible", json!({"ids": [hidden]}));
+    let clear = image_layer(&mut s, Some(frame), 180.0);
+    set_alt(&mut s, clear, 0, "Transparent layer");
+    ex(&mut s, "node.set", json!({"id": clear, "props": {"opacity": 0}}));
+    let clear_fill = image_layer(&mut s, Some(frame), 260.0);
+    set_alt(&mut s, clear_fill, 0, "Transparent fill");
+    s.doc_mut().unwrap().get_mut(clear_fill).unwrap().fills[0].opacity = 0.0;
+    let window = id(&ex(&mut s, "frame.create", json!({"x": 20, "y": 200, "width": 40, "height": 40, "parent": frame, "name": "Window"})));
+    s.doc_mut().unwrap().get_mut(window).unwrap().clip = true;
+    let cut = image_layer(&mut s, Some(window), 300.0);
+    set_alt(&mut s, cut, 0, "Clipped away");
+    // A text whose characters show an image fill of their own.
+    let text = id(&ex(&mut s, "text.create", json!({"text": "Hello", "x": 100, "y": 120, "parent": frame})));
+    let figcraft_doc::NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(text).unwrap().kind else { panic!("a text") };
+    t.style.fills = Some(vec![Paint::image("letters", ImageScaleMode::Fill)]);
+    set_alt(&mut s, text, 0, "Sunset letters");
+
     let mut u = Ui::new(s);
     u.run("proto.present", json!({"start": frame}));
     u.ctx.enable_accesskit();
     u.frame(vec![]);
-    let images: Vec<Node> = nodes(u.frame_output(vec![])).into_iter().filter(|n| n.role() == Role::Image).collect();
-    let labels: Vec<_> = images.iter().filter_map(|n| n.label()).collect();
-    assert!(!labels.contains(&"Hidden picture"), "a hidden image isn't read: {labels:?}");
-    let named = images.iter().find(|n| n.label() == Some("A red bicycle")).unwrap_or_else(|| panic!("the image is read by its alt text: {labels:?}"));
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let images: Vec<_> = update.nodes.iter().filter(|(_, n)| n.role() == Role::Image).collect();
+    let labels: Vec<_> = images.iter().filter_map(|(_, n)| n.label()).collect();
+    for read in ["A red bicycle", "A blue helmet", "Sunset letters"] {
+        assert!(labels.contains(&read), "{read:?} is read: {labels:?}");
+    }
+    for unread in ["Hidden picture", "Transparent layer", "Transparent fill", "Clipped away"] {
+        assert!(!labels.contains(&unread), "{unread:?} doesn't show, so isn't read: {labels:?}");
+    }
+    let (node_id, named) = images.iter().find(|(_, n)| n.label() == Some("A red bicycle")).expect("the bicycle");
     let b = named.bounds().expect("it has a place on screen");
     assert!(b.x1 > b.x0 && b.y1 > b.y0);
+    // It belongs to the player's part of the tree, not straight to the window's root.
+    let parent = update.nodes.iter().find(|(_, n)| n.children().contains(node_id)).map(|(id, _)| *id).expect("it has a parent");
+    let root = update.tree.as_ref().map(|t| t.root);
+    assert_ne!(Some(parent), root, "it isn't left at the window's root");
 }
