@@ -14,6 +14,8 @@ use crate::theme::{Tokens, regular};
 use crate::{FigApp, TitleBar};
 
 pub const HEIGHT: f32 = 40.0;
+/// The shortest bar: its icons with a little room above and below.
+const MIN_HEIGHT: f32 = BAR_ICON + 4.0;
 
 /// The tab bar's height and the room its content leaves at the start for the window's own buttons.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,9 +42,16 @@ impl Default for Fit {
 /// The bar for the traffic lights AppKit drew (macOS inset windows): as tall as the band the lights
 /// are centred in and starting where they end, the Craft apps' convention. Without lights (full
 /// screen, other systems) the usual height and no inset. The lights are measured in the screen's
-/// points and the bar is laid out in egui's, which the interface size `zoom` scales.
+/// points and the bar is laid out in egui's, which the interface size `zoom` scales. At a large
+/// interface size the band is shorter than the bar's icons in egui points: the bar keeps
+/// [`MIN_HEIGHT`] so nothing is cut off, and the lights sit above its centre line until craft-window
+/// can place them.
 pub fn fit(lights: Option<craft_window::policy::MacInset>, zoom: f32) -> Fit {
-    lights.map_or_else(Fit::default, |l| Fit { height: 2.0 * l.centre_from_top / zoom, inset: l.leading / zoom, lights_right: l.lights_right })
+    lights.map_or_else(Fit::default, |l| Fit {
+        height: (2.0 * l.centre_from_top / zoom).max(MIN_HEIGHT),
+        inset: l.leading / zoom,
+        lights_right: l.lights_right,
+    })
 }
 
 /// Whether this window's bar sits beside macOS's own traffic lights.
@@ -60,15 +69,21 @@ fn measure_fit(app: &mut FigApp, ctx: &egui::Context) -> Fit {
         return Fit::default();
     }
     use craft_window::mac;
-    fit(app.ui.mac_lights.inset(ctx.pixels_per_point(), fullscreen(ctx), mac::os_default, mac::measure), ctx.zoom_factor())
+    let full = fullscreen(ctx);
+    let lights = app.ui.mac_lights.inset(ctx.pixels_per_point(), full, mac::os_default, mac::measure);
+    if !full && lights.is_some() {
+        // The cache forgets its measurement in full screen; a tab dragged out of it needs it.
+        app.ui.mac_windowed_lights = lights;
+    }
+    fit(lights, ctx.zoom_factor())
 }
 
 /// The bar a tab dragged off the strip gets in its new window, which never opens full screen: this
-/// window's own, or the lights' default one when this window is full screen and has none.
+/// window's own or, when this window is full screen and has no lights, the bar of its last windowed
+/// measurement.
 fn detached_fit(app: &FigApp, ctx: &egui::Context) -> Fit {
     if beside_lights(app) && fullscreen(ctx) {
-        let lights = craft_window::mac::os_default().with_lights_right(app.ui.mac_lights.lights_right());
-        fit(Some(lights), ctx.zoom_factor())
+        fit(Some(app.ui.mac_windowed_lights.unwrap_or_else(craft_window::mac::os_default)), ctx.zoom_factor())
     } else {
         app.ui.tab_bar
     }
@@ -377,7 +392,9 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
 fn strip_end(app: &mut FigApp, ui: &mut Ui, t: &Tokens, rect: Rect, x: f32, end_w: f32) {
     let rtl = app.ui.mirrored;
     let flip = |r: Rect| crate::widgets::flip_rect(rtl, rect, r);
-    let nr = flip(Rect::from_center_size(pos2(x + 22.0, rect.center().y), Vec2::splat(BAR_BUTTON)));
+    // A bar shorter than the buttons (a large interface size on macOS) gets buttons that fit it.
+    let button = BAR_BUTTON.min(rect.height());
+    let nr = flip(Rect::from_center_size(pos2(x + 22.0, rect.center().y), Vec2::splat(button)));
     let nresp = ui.interact(nr, ui.scope_id().with("newtab"), Sense::click()).tip(crate::shortcuts::tip(tr("New design file"), "file.new"));
     if nresp.hovered() {
         ui.painter().rect_filled(nr, CornerRadius::same(5), t.hover);
@@ -388,11 +405,11 @@ fn strip_end(app: &mut FigApp, ui: &mut Ui, t: &Tokens, rect: Rect, x: f32, end_
         app.run("file.new", json!({}));
         app.ui.home = false;
     }
-    let theme_r = theme_toggle(app, ui, t, flip(Rect::from_center_size(pos2(rect.max.x - end_w - 26.0, rect.center().y), Vec2::splat(BAR_BUTTON))));
+    let theme_r = theme_toggle(app, ui, t, flip(Rect::from_center_size(pos2(rect.max.x - end_w - 26.0, rect.center().y), Vec2::splat(button))));
     // The bell before the theme toggle, on its left (its right when mirrored).
     let fx = |x: f32| crate::widgets::flip_x(rtl, rect, x);
     let bell_at = pos2(fx(fx(theme_r.center().x) - BELL_ROOM), theme_r.center().y);
-    let bell_r = crate::notices::bell(app, ui, t, bell_at, BAR_BUTTON, BAR_ICON);
+    let bell_r = crate::notices::bell(app, ui, t, bell_at, button, BAR_ICON);
     if app.ui.title_bar != TitleBar::Native {
         let (from, to) = if rtl { (bell_r.max.x, nr.min.x) } else { (nr.max.x, bell_r.min.x) };
         drag_free_space(ui, rect, from, to);
@@ -1156,11 +1173,15 @@ mod layout_tests {
             let fit = super::fit(Some(lights), 1.0);
             assert_eq!(fit.height / 2.0, centre, "the lights' centre is the bar's centre");
             assert!(fit.inset >= 70.0, "the content starts past the buttons");
-            // A larger or smaller interface size keeps the lights on the centre line on screen.
-            for zoom in [0.75, 1.25] {
+            // A smaller interface size keeps the lights on the centre line on screen.
+            let small = super::fit(Some(lights), 0.75);
+            assert!((small.height * 0.75 / 2.0 - centre).abs() < 1e-3, "at 0.75x the bar's centre on screen is the lights'");
+            for zoom in crate::ui_scale::SIZES.map(|z| z as f32) {
                 let scaled = super::fit(Some(lights), zoom);
-                assert!((scaled.height * zoom / 2.0 - centre).abs() < 1e-3, "at {zoom}x the bar's centre on screen is the lights'");
                 assert!((scaled.inset * zoom - fit.inset).abs() < 1e-3, "at {zoom}x the content starts past the buttons on screen");
+                // However large the interface, the bar's icons fit and the lights stay in its upper half.
+                assert!(scaled.height > super::BAR_ICON, "at {zoom}x the icons fit the bar");
+                assert!(scaled.height * zoom >= 2.0 * centre - 1e-3, "at {zoom}x the lights are not below the bar's centre");
             }
         }
         // Lights at the right (a right-to-left system language) leave the start of an unmirrored

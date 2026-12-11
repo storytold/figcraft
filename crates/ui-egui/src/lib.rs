@@ -727,6 +727,8 @@ pub struct UiState {
     /// The tab bar's height and start inset as of the last frame; the traffic lights' measurement behind them.
     pub tab_bar: tabs::Fit,
     pub mac_lights: craft_window::mac::Cache,
+    /// The lights as last measured outside full screen, which the cache forgets there.
+    pub mac_windowed_lights: Option<craft_window::policy::MacInset>,
     /// The window buttons of a [`TitleBar::Custom`] bar: their look and the desktop's order of them.
     pub captions: craft_window::policy::Captions,
     /// Every icon on one screen, for reviewing the set (control channel `ui.set {iconGallery}`).
@@ -992,6 +994,7 @@ impl Default for UiState {
             title_bar: TitleBar::Native,
             tab_bar: tabs::Fit::default(),
             mac_lights: craft_window::mac::Cache::default(),
+            mac_windowed_lights: None,
             captions: craft_window::policy::Captions {
                 family: craft_window::policy::CaptionFamily::Windows,
                 layout: craft_window::Layout::default(),
