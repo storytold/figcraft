@@ -864,11 +864,51 @@ fn origin<'a>(doc: &Document, lib: &'a PublishedLibrary, theirs: &'a [ImportedRe
     }
 }
 
+/// Which copies a document already has an import may refresh to the library's newer version.
+#[derive(Clone, Copy, Debug)]
+pub enum Refresh<'a> {
+    Nothing,
+    Everything,
+    /// Only these pending updates; every other copy stays as it is.
+    Only(&'a Pending),
+}
+
+impl From<bool> for Refresh<'_> {
+    fn from(update: bool) -> Self {
+        if update { Refresh::Everything } else { Refresh::Nothing }
+    }
+}
+
+impl Refresh<'_> {
+    fn component(self, key: NodeId) -> bool {
+        match self {
+            Refresh::Nothing => false,
+            Refresh::Everything => true,
+            Refresh::Only(p) => p.components.iter().any(|r| r.key == key),
+        }
+    }
+
+    /// Whether the copy recorded as `r` may be refreshed, `list` picking its kind's updates.
+    fn record(self, list: fn(&Pending) -> &[ImportedRecord], r: &ImportedRecord) -> bool {
+        match self {
+            Refresh::Nothing => false,
+            Refresh::Everything => true,
+            Refresh::Only(p) => list(p).iter().any(|x| x.library == r.library && x.key == r.key),
+        }
+    }
+}
+
 /// Copy library styles `keys` into `doc` as linked remote styles (with `update`, copies older than
-/// the library's are refreshed). The variables a written copy binds are imported too and its
+/// the library's are refreshed, as far as it allows). The variables a written copy binds are imported too and its
 /// bindings point at their copies (never at this file's variables of the same ids). Returns library
 /// style id → local id.
-pub fn import_styles(doc: &mut Document, lib: &PublishedLibrary, keys: &BTreeSet<String>, update: bool) -> BTreeMap<String, String> {
+pub fn import_styles<'a>(
+    doc: &mut Document,
+    lib: &PublishedLibrary,
+    keys: &BTreeSet<String>,
+    update: impl Into<Refresh<'a>>,
+) -> BTreeMap<String, String> {
+    let update = update.into();
     let mut out = BTreeMap::new();
     let mut hashes = BTreeSet::new();
     // Local ids of the copies written now, with the library style they copy.
@@ -879,8 +919,8 @@ pub fn import_styles(doc: &mut Document, lib: &PublishedLibrary, keys: &BTreeSet
         let (from, from_key, version) = origin(doc, lib, &lib.doc.libraries.styles, key, version);
         let local = match record_of(&doc.libraries.styles, from, from_key, |l| doc.styles.iter().any(|s| s.id == l)) {
             Some(r) => {
-                if update
-                    && version > r.version
+                if version > r.version
+                    && update.record(|p| &p.styles, &r)
                     && let Some(slot) = doc.styles.iter_mut().find(|s| s.id == r.local)
                 {
                     *slot = Style { id: r.local.clone(), ..style.clone() };
@@ -929,13 +969,14 @@ pub struct VariableMap {
 /// (with those of the variables) into `doc` as linked, read-only copies. Copies the document
 /// already has are kept, or with `update` refreshed in place (same ids, so bindings, aliases and
 /// explicit modes follow) when the library has a newer version.
-pub fn import_variables(
+pub fn import_variables<'a>(
     doc: &mut Document,
     lib: &PublishedLibrary,
     keys: &BTreeSet<VariableId>,
     collections: &BTreeSet<CollectionId>,
-    update: bool,
+    update: impl Into<Refresh<'a>>,
 ) -> VariableMap {
+    let update = update.into();
     let (m, src) = (&lib.manifest, &lib.doc.variables);
     let vars = alias_closure(src, keys.iter().cloned());
     let colls: BTreeSet<&CollectionId> = collections.iter().chain(vars.iter().filter_map(|v| src.get_by_id(v)).map(|v| &v.collection)).collect();
@@ -948,8 +989,8 @@ pub fn import_variables(
         let exists = |d: &Document, l: &str| d.variables.collections.iter().any(|x| x.id == l);
         let local = match record_of(&doc.libraries.collections, from, from_key, |l| exists(doc, l)) {
             Some(r) => {
-                if update
-                    && version > r.version
+                if version > r.version
+                    && update.record(|p| &p.collections, &r)
                     && let Some(slot) = doc.variables.collections.iter_mut().find(|x| x.id == r.local)
                 {
                     *slot = Collection { id: r.local.clone(), extends: None, ..c.clone() };
@@ -975,7 +1016,7 @@ pub fn import_variables(
         let (from, from_key, version) = origin(doc, lib, &lib.doc.libraries.variables, &v.id, version);
         let local = match record_of(&doc.libraries.variables, from, from_key, |l| doc.variables.variables.iter().any(|x| x.id == l)) {
             Some(r) => {
-                if update && version > r.version {
+                if version > r.version && update.record(|p| &p.variables, &r) {
                     write.push((v, r.local.clone(), version, false, from, from_key));
                 }
                 r.local
@@ -1093,7 +1134,8 @@ fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles
 /// use, into `doc`'s library store. Copies the document already has are kept, or with `update`
 /// re-imported in place (same layer ids, so instances keep their overrides) when the library has
 /// a newer version. Returns library id → local id for every layer of those assets.
-pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], update: bool) -> Result<BTreeMap<NodeId, NodeId>> {
+pub fn import<'a>(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], update: impl Into<Refresh<'a>>) -> Result<BTreeMap<NodeId, NodeId>> {
+    let update = update.into();
     let src = lib.doc.as_ref();
     let lid = lib.manifest.id.clone();
     let roots: Vec<NodeId> = keys.iter().filter_map(|k| asset_root(src, *k)).collect();
@@ -1105,8 +1147,11 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
     let records: BTreeMap<NodeId, ImportedComponent> =
         doc.libraries.components.iter().filter(|r| r.library == lid && doc.contains(r.root)).map(|r| (r.key, r.clone())).collect();
     let version_of = |u: NodeId| lib.manifest.component(u).map_or(lib.manifest.version, |a| a.version);
-    let write: Vec<(NodeId, Vec<NodeId>)> =
-        units.iter().filter(|u| records.get(u).is_none_or(|r| update && version_of(**u) > r.version)).map(|u| (*u, src.subtree(*u))).collect();
+    let write: Vec<(NodeId, Vec<NodeId>)> = units
+        .iter()
+        .filter(|u| records.get(u).is_none_or(|r| version_of(**u) > r.version && update.component(**u)))
+        .map(|u| (*u, src.subtree(*u)))
+        .collect();
     // Kept copies keep their ids; re-imported ones reuse them where the library layer remains.
     let mut map: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     for u in &units {
@@ -1188,23 +1233,23 @@ impl Pending {
     /// The asset ids of what is listed, as [`asset_id`] names them.
     pub fn ids(&self) -> impl Iterator<Item = String> + '_ {
         let records = self.styles.iter().chain(&self.collections).chain(&self.variables);
-        self.components.iter().map(|r| r.root.0.to_string()).chain(records.map(|r| asset_id(r).to_string()))
+        self.components.iter().map(|r| r.root.0.to_string()).chain(records.map(asset_id))
     }
 
     /// Keep only the assets whose [`asset_id`] `keep` accepts.
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.components.retain(|r| keep(&r.root.0.to_string()));
         for list in [&mut self.styles, &mut self.collections, &mut self.variables] {
-            list.retain(|r| keep(asset_id(r)));
+            list.retain(|r| keep(&asset_id(r)));
         }
     }
 }
 
 /// How a pending style, collection or variable is named for accepting it alone: its copy's id (a
-/// variable new to an extended collection, with no copy yet, by its library key). A component is
-/// named by its copy's root layer id.
-pub fn asset_id(r: &ImportedRecord) -> &str {
-    if r.local.is_empty() { &r.key } else { &r.local }
+/// variable new to an extended collection, with no copy yet, by its library and its key there, as
+/// libraries' own ids can be alike). A component is named by its copy's root layer id.
+pub fn asset_id(r: &ImportedRecord) -> String {
+    if r.local.is_empty() { format!("{}:{}", r.library, r.key) } else { r.local.clone() }
 }
 
 /// The asset ids (as [`Pending::ids`]) of the library copies layers of `page` use: the components
@@ -1212,18 +1257,37 @@ pub fn asset_id(r: &ImportedRecord) -> &str {
 /// or set modes of.
 pub fn page_uses(doc: &Document, page: NodeId) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
+    let mut vars: Vec<String> = Vec::new();
+    let mut colls: Vec<String> = Vec::new();
     for n in doc.subtree(page).into_iter().filter_map(|id| doc.node(id)) {
         if let NodeKind::Instance { component, .. } = &n.kind
             && let Some(root) = asset_root(doc, *component)
         {
             out.insert(root.0.to_string());
         }
-        out.extend(style_links(n).cloned());
-        for v in n.bound_variables() {
-            out.insert(v.clone());
-            out.extend(doc.variables.get_by_id(v).map(|v| v.collection.clone()));
+        for st in style_links(n) {
+            out.insert(st.clone());
+            // A style's own bindings count as the page's.
+            vars.extend(doc.styles.iter().find(|x| x.id == *st).into_iter().flat_map(|x| x.bound.values().cloned()));
         }
-        out.extend(n.var_modes.keys().cloned());
+        vars.extend(n.bound_variables().cloned());
+        colls.extend(n.var_modes.keys().cloned());
+    }
+    // What a variable reads (aliases, calculations, the variable it extends) and its collection
+    // (with the one that collection extends) count too.
+    while let Some(v) = vars.pop() {
+        if !out.insert(v.clone()) {
+            continue;
+        }
+        let Some(var) = doc.variables.get_by_id(&v) else { continue };
+        vars.extend(var.values.values().flat_map(|x| x.references()).cloned());
+        vars.extend(var.extends.clone());
+        colls.push(var.collection.clone());
+    }
+    while let Some(c) = colls.pop() {
+        if out.insert(c.clone()) {
+            colls.extend(doc.variables.collection_by_id(&c).and_then(|x| x.extends.clone()));
+        }
     }
     out
 }
@@ -1275,19 +1339,27 @@ pub fn accept_updates(doc: &mut Document, lib: &PublishedLibrary) -> Result<Pend
 /// Pull library `lib`'s updates of the copies `p` lists (some of [`pending`]'s), with what they
 /// use; the others stay offered. Once nothing of `lib` is pending, its version counts as seen.
 pub fn accept_pending(doc: &mut Document, lib: &PublishedLibrary, p: Pending) -> Result<Pending> {
+    let before = doc.clone();
+    // What the named assets use keeps its version unless it is named too.
+    let only = Refresh::Only(&p);
     if !p.components.is_empty() {
         let keys: Vec<NodeId> = p.components.iter().map(|r| r.key).collect();
-        import(doc, lib, &keys, true)?;
+        import(doc, lib, &keys, only)?;
     }
     if !p.styles.is_empty() {
-        import_styles(doc, lib, &p.styles.iter().map(|r| r.key.clone()).collect(), true);
+        import_styles(doc, lib, &p.styles.iter().map(|r| r.key.clone()).collect(), only);
     }
     if !p.variables.is_empty() || !p.collections.is_empty() {
         let keys = |list: &[ImportedRecord]| list.iter().map(|r| r.key.clone()).collect::<BTreeSet<_>>();
-        import_variables(doc, lib, &keys(&p.variables), &keys(&p.collections), true);
+        import_variables(doc, lib, &keys(&p.variables), &keys(&p.collections), only);
     }
     crate::cmd::variables::sync_extensions(doc);
     let m = &lib.manifest;
+    // Instances follow their updated mains first: a main that no longer holds another copy's
+    // instance can leave that copy unused, and pruning drops it (and its pending update) before
+    // what is left is counted.
+    crate::derived::normalize(doc, &before);
+    prune(doc, &m.id)?;
     let seen = pending(doc, lib).is_empty();
     if let Some(l) = doc.libraries_mut().enabled.iter_mut().find(|l| l.id == m.id)
         && ((seen && l.version != m.version) || l.name != m.name)
@@ -1297,7 +1369,6 @@ pub fn accept_pending(doc: &mut Document, lib: &PublishedLibrary, p: Pending) ->
         }
         l.name = m.name.clone();
     }
-    prune(doc, &m.id)?;
     Ok(p)
 }
 

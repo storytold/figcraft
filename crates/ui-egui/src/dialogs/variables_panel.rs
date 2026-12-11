@@ -1943,8 +1943,8 @@ fn alpha_text(ui: &Ui, c: &figcraft_color::Color, body: Rect) {
     ui.painter().text(pos2(body.max.x - 8.0, body.center().y), Align2::RIGHT_CENTER, pct, regular(11.0), t.text_secondary);
 }
 
-/// A value that only shows (a library's): its swatch and hex for colours, else its text.
-pub(crate) fn read_only_value(ui: &Ui, val: &VariableValue, body: Rect) {
+/// How a value shows: a colour's swatch and hex, else its text.
+pub(crate) fn value_shown(val: &VariableValue) -> (Option<figcraft_color::Color>, String) {
     let swatch = match val {
         VariableValue::Color(c) => Some(*c),
         _ => None,
@@ -1953,12 +1953,18 @@ pub(crate) fn read_only_value(ui: &Ui, val: &VariableValue, body: Rect) {
         VariableValue::Boolean(b) => (if *b { tr("True") } else { tr("False") }).to_string(),
         other => other.display(),
     };
+    (swatch, text)
+}
+
+/// A value that only shows (a library's): its swatch and hex for colours, else its text.
+fn read_only_value(ui: &Ui, val: &VariableValue, body: Rect) {
+    let (swatch, text) = value_shown(val);
     read_only_cell(ui, body, swatch, text, true);
 }
 
 /// A cell that only shows: the colour's swatch (and its alpha at the right end when `alpha`), then
 /// `text`.
-fn read_only_cell(ui: &Ui, body: Rect, swatch: Option<figcraft_color::Color>, text: String, alpha: bool) {
+pub(crate) fn read_only_cell(ui: &Ui, body: Rect, swatch: Option<figcraft_color::Color>, text: String, alpha: bool) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(body, CornerRadius::same(5), t.field);
     let mut x = body.min.x + 8.0;

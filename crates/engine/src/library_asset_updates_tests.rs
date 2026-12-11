@@ -100,3 +100,182 @@ fn accepting_one_updated_component_leaves_the_other_offered() {
     assert_eq!(seen(&s), Some(2), "nothing pending: the version is taken");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A scratch directory for one test.
+fn dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("figcraft-asset-updates-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn path_in(d: &std::path::Path, file: &str) -> String {
+    d.join(file).to_string_lossy().into_owned()
+}
+
+fn idv(v: &Value) -> NodeId {
+    id_of(&v["id"]).unwrap()
+}
+
+/// The `kind` rows (components, styles, collections, variables) `library.updates` lists, every
+/// library's.
+fn rows(s: &mut Session, p: Value, kind: &str) -> Vec<Value> {
+    let u = ex(s, "library.updates", p);
+    u["libraries"].as_array().into_iter().flatten().flat_map(|l| l[kind].as_array().cloned().unwrap_or_default()).collect()
+}
+
+fn republish(lib: &mut Session) {
+    ex(lib, "library.publish", json!({}));
+    ex(lib, "file.save", json!({}));
+}
+
+fn healthy(s: &Session) {
+    let doc = s.doc().unwrap();
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+    assert!(crate::components::mirror_issues(doc).is_empty(), "{:?}", crate::components::mirror_issues(doc));
+}
+
+/// A Card holding a Button instance, both changed: accepting the Card alone leaves the Button's
+/// copy, and so its own instances, at its version, still offered.
+#[test]
+fn accepting_a_component_leaves_the_updated_component_it_holds_alone() {
+    let d = dir("nested");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    let b = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    ex(&mut lib, "node.set", json!({"id": b, "props": {"fill": "#ff0000"}}));
+    let button = idv(&ex(&mut lib, "component.create", json!({"ids": [b]})));
+    let c = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 100, "width": 100, "height": 60, "name": "Card"})));
+    ex(&mut lib, "instance.create", json!({"component": button, "x": 10, "y": 10, "parent": c}));
+    let card = idv(&ex(&mut lib, "component.create", json!({"ids": [c]})));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let card_inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Card", "x": 0, "y": 0})));
+    let button_inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 300, "y": 0})));
+    ex(&mut lib, "node.set", json!({"id": button, "props": {"fill": "#00ff00"}}));
+    ex(&mut lib, "node.set", json!({"id": card, "props": {"fill": "#0000ff"}}));
+    republish(&mut lib);
+    assert_eq!(rows(&mut s, json!({}), "components").len(), 2);
+
+    let card_asset = rows(&mut s, json!({}), "components").into_iter().find(|r| r["name"] == "Card").unwrap()["asset"].clone();
+    let r = ex(&mut s, "library.acceptUpdates", json!({"assets": [card_asset]}));
+    assert_eq!(r["components"], 1);
+    assert_eq!(fill(&s, card_inst), "0000FF", "the Card is updated");
+    assert_eq!(fill(&s, button_inst), "FF0000", "the Button it holds isn't");
+    let nested = s.doc().unwrap().node(card_inst).unwrap().children[0];
+    let left: Vec<Value> = rows(&mut s, json!({}), "components").into_iter().map(|r| r["name"].clone()).collect();
+    assert_eq!(left, [json!("Button")], "the Button stays offered");
+    healthy(&s);
+    // Accepting it then updates both places.
+    let button_asset = rows(&mut s, json!({}), "components")[0]["asset"].clone();
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [button_asset]}));
+    assert_eq!((fill(&s, button_inst), fill(&s, nested)), ("00FF00".to_string(), "00FF00".to_string()));
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A Card's new version no longer holds the Button its copy brought along, and the Button changed
+/// too: accepting the Card drops the Button's copy, its pending update with it, so the library's
+/// new version is taken.
+#[test]
+fn an_update_pruned_by_an_accept_leaves_nothing_pending() {
+    let d = dir("pruned");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    let b = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    ex(&mut lib, "node.set", json!({"id": b, "props": {"fill": "#ff0000"}}));
+    let button = idv(&ex(&mut lib, "component.create", json!({"ids": [b]})));
+    let c = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 100, "width": 100, "height": 60, "name": "Card"})));
+    let held = idv(&ex(&mut lib, "instance.create", json!({"component": button, "x": 10, "y": 10, "parent": c})));
+    ex(&mut lib, "component.create", json!({"ids": [c]}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    ex(&mut s, "library.place", json!({"library": lid, "component": "Card", "x": 0, "y": 0}));
+    ex(&mut lib, "edit.delete", json!({"ids": [held]}));
+    ex(&mut lib, "node.set", json!({"id": button, "props": {"fill": "#00ff00"}}));
+    republish(&mut lib);
+    assert_eq!(rows(&mut s, json!({}), "components").len(), 2);
+
+    let card = rows(&mut s, json!({}), "components").into_iter().find(|r| r["name"] == "Card").unwrap()["asset"].clone();
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [card]}));
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0, "the Button's copy went with its last use");
+    assert_eq!(s.doc().unwrap().libraries.link(&lid).map(|l| l.version), Some(2));
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two libraries whose files gave a variable the same id each add one to a collection this file
+/// extends: each is accepted by its own asset id.
+#[test]
+fn new_variables_of_two_libraries_with_alike_ids_are_accepted_apart() {
+    let d = dir("alike");
+    let mut libs = Vec::new();
+    let mut s = Session::new();
+    for name in ["core", "brand"] {
+        let path = path_in(&d, &format!("{name}.figcraft"));
+        let mut lib = Session::new();
+        ex(&mut lib, "variable.createCollection", json!({"name": "Theme", "modes": ["Light", "Dark"]}));
+        ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "size", "type": "number", "value": 1}));
+        let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+        ex(&mut lib, "file.saveAs", json!({"path": path}));
+        ex(&mut s, "library.add", json!({"path": path}));
+        ex(&mut s, "library.extendCollection", json!({"library": lid, "collection": "Theme", "name": name}));
+        libs.push((lib, lid));
+    }
+    for (lib, _) in &mut libs {
+        ex(lib, "variable.create", json!({"collection": "Theme", "name": "gap", "type": "number", "value": 8}));
+        republish(lib);
+    }
+    let new = rows(&mut s, json!({}), "variables");
+    assert_eq!(new.len(), 2, "{new:?}");
+    assert_eq!(new[0]["key"], new[1]["key"], "the libraries' own ids are alike");
+    assert_ne!(new[0]["asset"], new[1]["asset"], "their asset ids aren't");
+
+    let r = ex(&mut s, "library.acceptUpdates", json!({"assets": [new[0]["asset"]]}));
+    assert_eq!(r["variables"], 1);
+    let left = rows(&mut s, json!({}), "variables");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["asset"], new[1]["asset"], "the other library's stays offered");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The page uses a library variable through a style's binding and another through an alias: both
+/// count as used on the page.
+#[test]
+fn assets_a_page_uses_through_styles_and_aliases_are_on_the_page() {
+    let d = dir("indirect");
+    let path = path_in(&d, "kit.figcraft");
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "base", "type": "color", "value": "#ff0000"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "deep", "type": "color", "value": "#ff0000"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#000000"}));
+    ex(&mut lib, "variable.set", json!({"variable": "accent", "value": {"alias": "deep"}}));
+    ex(&mut lib, "style.create", json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#ff0000"}]}));
+    ex(&mut lib, "style.bind", json!({"style": "Brand", "field": "fill", "variable": "base"}));
+    let lid = ex(&mut lib, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let a = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "select.set", json!({"ids": [a]}));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Brand"}));
+    let b = idv(&ex(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 40, "height": 40})));
+    ex(&mut s, "library.bindVariable", json!({"library": lid, "variable": "accent", "field": "fill", "ids": [b]}));
+    // Only what is read underneath changes.
+    ex(&mut lib, "variable.set", json!({"variable": "base", "value": "#00ff00"}));
+    ex(&mut lib, "variable.set", json!({"variable": "deep", "value": "#00ff00"}));
+    republish(&mut lib);
+    let mut all: Vec<Value> = rows(&mut s, json!({}), "variables").into_iter().map(|r| r["name"].clone()).collect();
+    all.sort_by_key(|v| v.to_string());
+    assert_eq!(all, [json!("base"), json!("deep")]);
+    let on_page = rows(&mut s, json!({"page": true}), "variables");
+    assert_eq!(on_page.len(), 2, "both reach the page: {on_page:?}");
+    // On another page, neither does.
+    ex(&mut s, "page.add", json!({"name": "Empty"}));
+    assert!(rows(&mut s, json!({"page": true}), "variables").is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}

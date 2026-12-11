@@ -1021,6 +1021,26 @@ fn effect_binding(fx: &figcraft_doc::Effect, i: usize) -> Option<(String, figcra
     }
 }
 
+/// What a style sets, in one line: a paint style's first colour (for its swatch) and its paints, a
+/// text style's font, size and line height, an effect style's effects, a grid style's grids, an
+/// animation style's kind, timing and easing.
+pub(crate) fn style_shown(kind: &StyleKind) -> (Option<figcraft_color::Color>, String) {
+    let joined = |parts: Vec<String>| parts.join(", ");
+    match kind {
+        StyleKind::Paint { paints } => (paints.first().and_then(Paint::solid_color), joined(paints.iter().map(widgets::paint_name).collect())),
+        StyleKind::Text { style, .. } => (None, format!("{} {}", style.font_family, text_meta(style))),
+        StyleKind::Effect { effects } => (None, joined(effects.iter().map(|fx| tr(fx.label()).to_string()).collect())),
+        StyleKind::Grid { grids } => (None, joined(grids.iter().map(grid_label).collect())),
+        StyleKind::Animation { animation: a } => (
+            None,
+            trf(
+                "{kind} · {duration} ms · delay {delay} ms · {easing}",
+                &[("kind", &tr(a.kind.name())), ("duration", &a.duration_ms), ("delay", &a.delay_ms), ("easing", &tr(a.easing.name()))],
+            ),
+        ),
+    }
+}
+
 /// A layout grid's summary ("Columns 12", "Grid 8").
 fn grid_label(g: &figcraft_doc::LayoutGrid) -> String {
     match g.kind {
@@ -1400,12 +1420,8 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
                 }
             }
             StyleKind::Text { style: def, .. } => text_properties(ui, doc, &style, def, out),
-            StyleKind::Animation { animation: a } => {
-                let label = trf(
-                    "{kind} · {duration} ms · delay {delay} ms · {easing}",
-                    &[("kind", &tr(a.kind.name())), ("duration", &a.duration_ms), ("delay", &a.delay_ms), ("easing", &tr(a.easing.name()))],
-                );
-                property_row(ui, &label, None, slot);
+            StyleKind::Animation { .. } => {
+                property_row(ui, &style_shown(&style.kind).1, None, slot);
             }
         }
     });

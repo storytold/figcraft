@@ -266,6 +266,8 @@ mod layout_settings_tests;
 #[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
+mod library_updates_view_tests;
+#[cfg(test)]
 mod link_paste_tests;
 #[cfg(test)]
 mod live_chat_tests;

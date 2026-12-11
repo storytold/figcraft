@@ -12,7 +12,7 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 
 use super::CommandSpec;
 use crate::library::{
-    Pending, Selection, absolute_path, accept_pending, asset_root, default_selection, find_link, import, import_styles, import_variables,
+    Pending, Selection, absolute_path, accept_pending, asset_id, asset_root, default_selection, find_link, import, import_styles, import_variables,
     is_remote_variable, page_uses, pending, prune, publish, publishable, published_collections, published_variables,
 };
 use crate::library_relink::{matches, relink, unlinked};
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.updates",
             "Library updates",
-            "{page? (true: only the assets layers of the current page use)}  → the components, styles, variable collections and variables with a newer published version, each with its `version` here and the library's `newVersion`, and variables new to a library collection this file extends (listed without an `id`: no copy yet)",
+            "{page? (true: only the assets layers of the current page use)}  → the components, styles, variable collections and variables with a newer published version, each with the `asset` id library.acceptUpdates takes, its `version` here and the library's `newVersion`, and variables new to a library collection this file extends (listed without an `id`: no copy yet)",
             false,
             updates
         ),
@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.acceptUpdates",
             "Accept library updates",
-            "{ids? [library ids; all when omitted], assets? [updated assets as library.updates lists them: each one's `id`, or its `key` when it has none; only these, with what they use, are pulled in and the rest stay offered]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
+            "{ids? [library ids; all when omitted], assets? [updated assets by the `asset` library.updates gives each; only these are pulled in, and the rest, those they use included, stay as they are and stay offered]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
             true,
             accept
         ),
@@ -891,14 +891,14 @@ fn updates(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|r| {
                     let (name, newer) = of(&r.key).unwrap_or_default();
                     // A variable new to an extended collection has no copy yet: no `id`.
-                    json!({"id": (!r.local.is_empty()).then_some(&r.local), "key": r.key, "name": name, "version": r.version, "newVersion": newer})
+                    json!({"id": (!r.local.is_empty()).then_some(&r.local), "key": r.key, "asset": asset_id(r), "name": name, "version": r.version, "newVersion": newer})
                 })
                 .collect::<Vec<_>>()
         };
         let components = p
             .components
             .iter()
-            .map(|r| json!({"id": r.root, "key": r.key, "name": name(r), "version": r.version, "newVersion": m.component(r.key).map(|a| a.version)}));
+            .map(|r| json!({"id": r.root, "key": r.key, "asset": r.root.0.to_string(), "name": name(r), "version": r.version, "newVersion": m.component(r.key).map(|a| a.version)}));
         out.push(json!({
             "id": l.id,
             "name": m.name,

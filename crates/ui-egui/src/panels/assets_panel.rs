@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind, VariableValue};
+use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
 use figcraft_engine::library;
 use figcraft_engine::library_server::{is_server_link, shown_path};
 use serde_json::{Value, json};
@@ -143,10 +143,35 @@ struct Section {
 enum Preview {
     /// The copy's root layer here and the component's id in the library (thumbnails).
     Component(NodeId, NodeId),
-    Style(Box<(Option<StyleKind>, Option<StyleKind>)>),
-    /// A variable's value in its collection's first mode.
-    Value(Option<VariableValue>, Option<VariableValue>),
-    None,
+    /// What the asset sets, line by line.
+    Lines(Vec<Line>),
+}
+
+/// How a value shows in a cell: a colour's swatch, and its text.
+type Shown = (Option<figcraft_color::Color>, String);
+
+/// One line of an update's comparison: what it is (a mode's name; empty: nothing to say) and the
+/// asset's value here and in the library (`None`: it has none there).
+#[derive(Clone, PartialEq)]
+struct Line {
+    label: String,
+    old: Option<Shown>,
+    new: Option<Shown>,
+}
+
+/// A preview line's height (with its label's, when it has one).
+fn line_height(l: &Line) -> f32 {
+    if l.label.is_empty() { 32.0 } else { 46.0 }
+}
+
+impl Preview {
+    /// The height of both sides' cells.
+    fn height(&self) -> f32 {
+        match self {
+            Preview::Component(..) => 72.0,
+            Preview::Lines(lines) => lines.iter().map(line_height).sum::<f32>() - 4.0,
+        }
+    }
 }
 
 /// A library asset of this file with a newer published version.
@@ -320,8 +345,10 @@ fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, 
         versions,
         preview,
     };
-    let style = |d: &Document, id: &str| d.styles.iter().find(|s| s.id == id).map(|s| s.kind.clone());
-    let value = |d: &Document, id: &str| d.variables.resolve(id, &Default::default());
+    let style = |d: &Document, id: &str| d.styles.iter().find(|s| s.id == id).map(|s| crate::style_picker::style_shown(&s.kind));
+    let modes = |d: &Document, id: &str| {
+        d.variables.collection_by_id(id).map(|c| (None, c.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")))
+    };
     let mut out: Vec<UpdateRow> = p
         .components
         .iter()
@@ -331,18 +358,36 @@ fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, 
         .collect();
     out.extend(p.styles.iter().filter_map(|r| {
         let s = m.style(&r.key)?;
-        Some(row(r.local.clone(), s.name.clone(), (r.version, s.version), Preview::Style(Box::new((style(doc, &r.local), style(&lib.doc, &r.key))))))
+        let line = Line { label: String::new(), old: style(doc, &r.local), new: style(&lib.doc, &r.key) };
+        Some(row(r.local.clone(), s.name.clone(), (r.version, s.version), Preview::Lines(vec![line])))
     }));
     out.extend(p.collections.iter().filter_map(|r| {
         let c = m.collection(&r.key)?;
-        Some(row(r.local.clone(), c.name.clone(), (r.version, c.version), Preview::None))
+        let line = Line { label: tr("Modes").to_string(), old: modes(doc, &r.local), new: modes(&lib.doc, &r.key) };
+        Some(row(r.local.clone(), c.name.clone(), (r.version, c.version), Preview::Lines(vec![line])))
     }));
     out.extend(p.variables.iter().filter_map(|r| {
         let v = m.variable(&r.key)?;
-        let old = (!r.local.is_empty()).then(|| value(doc, &r.local)).flatten();
-        Some(row(library::asset_id(r).to_string(), v.name.clone(), (r.version, v.version), Preview::Value(old, value(&lib.doc, &r.key))))
+        Some(row(library::asset_id(r), v.name.clone(), (r.version, v.version), Preview::Lines(variable_lines(doc, &r.local, &lib.doc, &r.key))))
     }));
     out
+}
+
+/// A variable's values here (copy `local`; empty: none yet) and in the library (`key` there), mode
+/// by mode: the modes whose values differ, or the first mode when none do.
+fn variable_lines(doc: &Document, local: &str, lib: &Document, key: &str) -> Vec<Line> {
+    let theirs = lib.variables.get_by_id(key);
+    let modes = theirs.and_then(|v| lib.variables.collection_by_id(&v.collection)).map(|c| c.modes.clone()).unwrap_or_default();
+    let mine = (!local.is_empty()).then(|| doc.variables.get_by_id(local)).flatten();
+    // A copy keeps its collection's mode ids.
+    let at = |d: &Document, v: Option<&figcraft_doc::Variable>, mode: &str| {
+        let v = v?;
+        d.variables.resolve(&v.id, &[(v.collection.clone(), mode.to_string())].into()).map(|x| crate::variables_panel::value_shown(&x))
+    };
+    let label = |name: &str| if modes.len() > 1 { name.to_string() } else { String::new() };
+    let lines: Vec<Line> = modes.iter().map(|m| Line { label: label(&m.name), old: at(doc, mine, &m.id), new: at(lib, theirs, &m.id) }).collect();
+    let changed: Vec<Line> = lines.iter().filter(|l| l.old != l.new).cloned().collect();
+    if changed.is_empty() { lines.into_iter().take(1).collect() } else { changed }
 }
 
 fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64, NodeId)) -> Listing {
@@ -486,9 +531,15 @@ fn accept_updates(app: &mut FigApp, assets: Option<Vec<String>>, name: Option<St
     app.toast(match name {
         Some(name) => trf("Updated \"{name}\"", &[("name", &name)]),
         None => {
-            let (c, s) = (v["components"].as_u64().unwrap_or(0), v["styles"].as_u64().unwrap_or(0));
-            let (c, s) = (trn("{n} components", c as usize, &[]), trn("{n} styles", s as usize, &[]));
-            trf("Updated {components} and {styles}", &[("components", &c), ("styles", &s)])
+            let count = |k: &str| v[k].as_u64().unwrap_or(0) as usize;
+            let (c, s) = (count("components"), count("styles"));
+            let all = c + s + count("collections") + count("variables");
+            if all == c + s {
+                let (c, s) = (trn("{n} components", c, &[]), trn("{n} styles", s, &[]));
+                trf("Updated {components} and {styles}", &[("components", &c), ("styles", &s)])
+            } else {
+                trf("Library assets updated: {n}", &[("n", &all)])
+            }
         }
     });
 }
@@ -550,8 +601,14 @@ fn update_list(
             crate::widgets::separator(ui);
             title(ui, w, name);
         }
+        let cell_h = row.preview.height();
+        let (all, _) = ui.allocate_exact_size(vec2(w, 28.0 + cell_h + 26.0), Sense::hover());
+        // As with the tiles, only rows in (or a row from) the view are drawn and ask for thumbnails.
+        if !ui.is_rect_visible(all.expand2(vec2(0.0, all.height()))) {
+            continue;
+        }
         // The name, with Accept at the row's end.
-        let (head, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+        let head = Rect::from_min_size(all.min, vec2(w, 28.0));
         let at = pos2(flip_x(rtl, head, head.min.x + PAD), head.center().y);
         crate::bidi::paint_name_from(ui.painter(), at, rtl, &row.name, semibold(11.0), t.text, w - PAD * 2.0 - 72.0);
         let end = flip_rect(rtl, head, Rect::from_min_max(pos2(head.max.x - PAD - 64.0, head.min.y + 2.0), pos2(head.max.x - PAD, head.max.y)));
@@ -563,54 +620,63 @@ fn update_list(
             *act = Some(Act::Accept(Some(vec![row.asset.clone()]), Some(row.name.clone())));
         }
         // This file's version beside the library's.
-        let cell_h = if matches!(row.preview, Preview::Component(..)) { 72.0 } else { 28.0 };
-        let (cells, _) = ui.allocate_exact_size(vec2(w, cell_h + 20.0), Sense::hover());
+        let cells = Rect::from_min_size(pos2(all.min.x, head.max.y), vec2(w, cell_h));
+        let side = |k: usize, r: Rect| {
+            flip_rect(rtl, cells, Rect::from_min_size(pos2(cells.min.x + PAD + k as f32 * (cell_w + TILE_GAP), r.min.y), vec2(cell_w, r.height())))
+        };
+        match &row.preview {
+            Preview::Component(here, there) => {
+                let keys = [(Source::Local, *here), (Source::Library(row.library.clone()), *there)];
+                for (k, key) in keys.into_iter().enumerate() {
+                    let r = side(k, cells);
+                    ui.painter().rect_filled(r, CornerRadius::same(6), t.field);
+                    thumbnail_in(ui, r, thumbs.map.get(&key).and_then(Option::as_ref));
+                    wanted.push(key);
+                }
+            }
+            Preview::Lines(lines) => {
+                let mut y = cells.min.y;
+                for l in lines {
+                    if !l.label.is_empty() {
+                        let at = pos2(flip_x(rtl, cells, cells.min.x + PAD), y + 7.0);
+                        crate::bidi::paint_name_from(ui.painter(), at, rtl, &l.label, regular(10.0), t.text_secondary, w - PAD * 2.0);
+                        y += 14.0;
+                    }
+                    let line = Rect::from_min_size(pos2(cells.min.x, y), vec2(w, 28.0));
+                    for (k, shown) in [&l.old, &l.new].into_iter().enumerate() {
+                        let r = side(k, line);
+                        match shown {
+                            Some((swatch, text)) => crate::variables_panel::read_only_cell(ui, r, *swatch, text.clone(), false),
+                            None => {
+                                ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
+                            }
+                        }
+                    }
+                    y += 32.0;
+                }
+            }
+        }
         let old = (row.versions.0 > 0).then(|| trf("This file · v{v}", &[("v", &row.versions.0)]));
         let captions = [old.unwrap_or_else(|| tr("Not in this file yet").to_string()), trf("Library · v{v}", &[("v", &row.versions.1)])];
         for (k, caption) in captions.iter().enumerate() {
-            let r = flip_rect(
-                rtl,
-                cells,
-                Rect::from_min_size(pos2(cells.min.x + PAD + k as f32 * (cell_w + TILE_GAP), cells.min.y), vec2(cell_w, cell_h)),
-            );
-            ui.painter().rect_filled(r, CornerRadius::same(6), t.field);
-            preview(ui, r, &row.library, &row.preview, k == 1, thumbs, wanted);
+            let r = side(k, cells);
             let at = pos2(if rtl { r.max.x } else { r.min.x }, r.max.y + 10.0);
             crate::bidi::paint_name_from(ui.painter(), at, rtl, caption, regular(10.0), t.text_secondary, cell_w);
         }
-        ui.add_space(6.0);
     }
 }
 
-/// One side of an update's preview in `r`: as in this file or, with `new`, in the library.
-fn preview(ui: &Ui, r: Rect, library: &str, p: &Preview, new: bool, thumbs: &Thumbs, wanted: &mut Vec<(Source, NodeId)>) {
-    let t = Tokens::get(ui.ctx());
-    match p {
-        Preview::Component(here, there) => {
-            let key = if new { (Source::Library(library.to_string()), *there) } else { (Source::Local, *here) };
-            match thumbs.map.get(&key).and_then(Option::as_ref) {
-                Some(tex) => {
-                    let size = tex.size_vec2();
-                    let fit = (r.width() - 12.0) / size.x;
-                    let fit = fit.min((r.height() - 12.0) / size.y).min(1.0 / ui.ctx().pixels_per_point());
-                    let img = Rect::from_center_size(r.center(), size * fit);
-                    ui.painter().image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                }
-                None => icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(20.0, 20.0)), Icon::Component, COMPONENT),
-            }
-            wanted.push(key);
+/// A component's thumbnail fitted in `r` (never past 1:1 physical pixels), or its icon while it
+/// renders.
+fn thumbnail_in(ui: &Ui, r: Rect, tex: Option<&egui::TextureHandle>) {
+    match tex {
+        Some(tex) => {
+            let size = tex.size_vec2();
+            let fit = ((r.width() - 12.0) / size.x).min((r.height() - 12.0) / size.y).min(1.0 / ui.ctx().pixels_per_point());
+            let img = Rect::from_center_size(r.center(), size * fit);
+            ui.painter().image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
-        Preview::Style(kinds) => {
-            if let Some(kind) = if new { &kinds.1 } else { &kinds.0 } {
-                style_icon(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), kind, t.icon_secondary);
-            }
-        }
-        Preview::Value(old, newer) => {
-            if let Some(v) = if new { newer } else { old } {
-                crate::variables_panel::read_only_value(ui, v, r);
-            }
-        }
-        Preview::None => {}
+        None => icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(20.0, 20.0)), Icon::Component, COMPONENT),
     }
 }
 
@@ -923,7 +989,16 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let collapsed: HashSet<String> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if reviewing {
-            if shown.is_empty() {
+            // A library that couldn't be read (or isn't yet) isn't known to be up to date: say so.
+            for sec in listing.libraries.iter().filter(|l| l.doc.is_none()) {
+                title(ui, w, &sec.name);
+                match &sec.error {
+                    Some(e) => hint(ui, &trf("Can't read this library: {e}", &[("e", e)])),
+                    None => hint(ui, tr("Reading the library…")),
+                }
+            }
+            let all_read = listing.libraries.iter().all(|l| l.doc.is_some());
+            if shown.is_empty() && all_read {
                 hint(ui, if on_page { tr("No asset used on this page has an update.") } else { tr("Every library asset is up to date.") });
             }
             update_list(ui, w, &listing, &shown, &thumbs, &mut wanted, &mut act);
