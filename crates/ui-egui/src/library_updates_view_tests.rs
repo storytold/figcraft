@@ -172,6 +172,27 @@ fn effect_order_and_fractional_stop_updates_show() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Gradient stops however close, and numbers however close, never read alike when they differ;
+/// values stored in single precision read as typed.
+#[test]
+fn values_that_differ_never_read_alike() {
+    let paint = |at: f64| -> figcraft_doc::StyleKind {
+        serde_json::from_value(json!({"type": "paint", "paints": [{"type": "gradient", "kind": "linear", "from": [0, 0.5], "to": [1, 0.5],
+            "width": [0, 0], "stops": [{"position": at, "color": "#ff0000"}]}]}))
+        .unwrap()
+    };
+    let shown = |k: &figcraft_doc::StyleKind| crate::style_picker::style_properties(k)[0].1.1.clone();
+    let (a, b) = (shown(&paint(0.000000001)), shown(&paint(0.000000002)));
+    assert_ne!(a, b, "{a} and {b}");
+    assert_eq!(shown(&paint(0.3)), "Gradient: FF0000 30%");
+    let grid = |gutter: f64| -> figcraft_doc::StyleKind {
+        serde_json::from_value(json!({"type": "grid", "grids": [{"kind": "columns", "gutter": gutter}]})).unwrap()
+    };
+    let gutter = |k: &figcraft_doc::StyleKind| crate::style_picker::style_properties(k).into_iter().find(|(l, _)| l.ends_with("Gutter")).unwrap().1.1;
+    assert_ne!(gutter(&grid(20.0000001)), gutter(&grid(20.0000002)));
+    assert_eq!(gutter(&grid(20.0)), "20");
+}
+
 /// A new variable that reads another new one says on its row that it brings it.
 #[test]
 fn a_new_alias_row_names_the_new_variable_it_brings() {

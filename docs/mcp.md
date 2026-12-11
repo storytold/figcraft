@@ -1795,7 +1795,8 @@ name and sets them this way);
   component shows the components it holds as this file has them, at their sizes here unless the
   publisher sized them). Each row lists in `requires` the variables new to an extended collection
   that accepting it brings in (that it reads, binds, or that the component copies it writes
-  bind): it is refused unless they are named too (the Assets panel shows them on its row, and its
+  bind; from any enabled library, as a library's copy of another's variable comes in as that
+  library's): it is refused unless they are named too (the Assets panel shows them on its row, and its
   Accept takes them). A collection that lost a mode loses it
   from all its variables (one left with no value keeps the one it showed, in the new default
   mode), and layers set to it go back to the default.

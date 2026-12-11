@@ -1352,15 +1352,20 @@ pub fn asset_id(r: &ImportedRecord) -> String {
 /// updates) that accepting `asset` alone brings in, as [`accept_pending`]'s imports reach them:
 /// what a variable reads, what an accepted style binds, and what the component copies an accepted
 /// component writes (with their styles) bind. They are accepted together or not at all.
-pub fn requires(doc: &Document, lib: &PublishedLibrary, p: &Pending, asset: &str) -> Vec<String> {
-    let new: Vec<&ImportedRecord> = p.variables.iter().filter(|x| x.local.is_empty() && x.library == lib.manifest.id).collect();
-    if new.is_empty() {
+/// `offered` is every enabled library's variables new to an extended collection
+/// ([`offered_variables`]): a variable `lib` has from another library this file links comes in as
+/// that library's, as the importer takes it.
+pub fn requires(doc: &Document, lib: &PublishedLibrary, p: &Pending, offered: &[ImportedRecord], asset: &str) -> Vec<String> {
+    if offered.is_empty() {
         return Vec::new();
     }
     let src = lib.doc.as_ref();
     let lid = &lib.manifest.id;
     // A copy this file has is written only when it is the one accepted.
-    let copied_style = |key: &str| record_of(&doc.libraries.styles, lid, key, |l| doc.styles.iter().any(|s| s.id == l)).is_some();
+    let copied_style = |key: &str| {
+        let (from, from_key, _) = origin(doc, lib, &lib.doc.libraries.styles, key, 0);
+        record_of(&doc.libraries.styles, from, from_key, |l| doc.styles.iter().any(|s| s.id == l)).is_some()
+    };
     let style_binds = |keys: &mut dyn Iterator<Item = &String>| -> Vec<VariableId> {
         keys.filter_map(|k| src.styles.iter().find(|s| s.id == *k)).flat_map(|s| s.bound.values().cloned()).collect()
     };
@@ -1379,7 +1384,20 @@ pub fn requires(doc: &Document, lib: &PublishedLibrary, p: &Pending, asset: &str
         Vec::new()
     };
     let reads = alias_closure(&src.variables, seeds);
-    new.into_iter().filter(|x| asset_id(x) != asset && reads.contains(&x.key)).map(asset_id).collect()
+    let mut out: Vec<String> = Vec::new();
+    for v in &reads {
+        let (from, from_key, _) = origin(doc, lib, &lib.doc.libraries.variables, v, 0);
+        let hit = offered.iter().find(|x| x.library == from && x.key == from_key).map(asset_id);
+        if let Some(id) = hit.filter(|id| id != asset && !out.contains(id)) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Every library's variables new to a collection this file extends (pending, with no copy yet).
+pub fn offered_variables<'a>(doc: &Document, libs: impl IntoIterator<Item = &'a PublishedLibrary>) -> Vec<ImportedRecord> {
+    libs.into_iter().flat_map(|lib| pending(doc, lib).variables).filter(|r| r.local.is_empty()).collect()
 }
 
 /// The asset ids (as [`Pending::ids`]) of the library copies layers of `page` use: the components

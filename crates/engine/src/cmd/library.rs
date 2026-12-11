@@ -13,7 +13,7 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 use super::CommandSpec;
 use crate::library::{
     Pending, Selection, absolute_path, accept_pending, asset_id, asset_root, default_selection, find_link, import, import_styles, import_variables,
-    is_remote_variable, page_uses, pending, prune, publish, publishable, published_collections, published_variables, requires,
+    is_remote_variable, offered_variables, page_uses, pending, prune, publish, publishable, published_collections, published_variables, requires,
 };
 use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
@@ -864,18 +864,17 @@ fn updates(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let links = s.doc()?.libraries.enabled.clone();
     let (mut out, mut errors, mut count) = (Vec::new(), Vec::new(), 0);
+    let mut read = Vec::new();
     for l in links {
-        let lib = match s.fetch_library(&l.path, true) {
-            Ok(lib) if lib.manifest.id == l.id => lib,
-            Ok(_) => {
-                errors.push(json!({"id": l.id, "name": l.name, "error": "the file now holds another library"}));
-                continue;
-            }
-            Err(e) => {
-                errors.push(json!({"id": l.id, "name": l.name, "error": e.to_string()}));
-                continue;
-            }
-        };
+        match s.fetch_library(&l.path, true) {
+            Ok(lib) if lib.manifest.id == l.id => read.push((l, lib)),
+            Ok(_) => errors.push(json!({"id": l.id, "name": l.name, "error": "the file now holds another library"})),
+            Err(e) => errors.push(json!({"id": l.id, "name": l.name, "error": e.to_string()})),
+        }
+    }
+    // What one library's asset brings in can be another's new variable.
+    let offered = offered_variables(s.doc()?, read.iter().map(|(_, lib)| lib.as_ref()));
+    for (l, lib) in read {
         let all = pending(s.doc()?, &lib);
         let mut p = all.clone();
         if let Some(used) = &used {
@@ -908,7 +907,7 @@ fn updates(s: &mut Session, p: &Value) -> Result<Value> {
         ];
         // New variables an asset brings in: acceptUpdates takes them with it or not at all.
         for row in lists.iter_mut().flatten() {
-            row["requires"] = json!(requires(s.doc()?, &lib, &all, row["asset"].as_str().unwrap_or_default()));
+            row["requires"] = json!(requires(s.doc()?, &lib, &all, &offered, row["asset"].as_str().unwrap_or_default()));
         }
         let [components, styles, collections, variables] = lists;
         out.push(json!({
@@ -958,6 +957,15 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
             .collect::<Result<_>>()?,
         None => s.doc()?.libraries.enabled.clone(),
     };
+    // What one library's asset brings in can be any enabled library's new variable.
+    let new_vars = match &assets {
+        Some(_) => {
+            let enabled: Vec<String> = s.doc()?.libraries.enabled.iter().map(|l| l.id.clone()).collect();
+            let libs: Vec<_> = enabled.iter().filter_map(|id| library(s, cmd, &json!({"library": id})).ok().map(|(_, lib)| lib)).collect();
+            offered_variables(s.doc()?, libs.iter().map(|lib| lib.as_ref()))
+        }
+        None => Vec::new(),
+    };
     // Every library is read first, so an asset nothing offers fails before anything changes.
     let (mut todo, mut skipped) = (Vec::new(), Vec::new());
     for l in links {
@@ -978,7 +986,7 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // New variables an asset brings in are named with it, or nothing is accepted.
             for id in p.ids() {
-                let missing: Vec<String> = requires(s.doc()?, &lib, &all, &id).into_iter().filter(|x| !a.contains(x)).collect();
+                let missing: Vec<String> = requires(s.doc()?, &lib, &all, &new_vars, &id).into_iter().filter(|x| !a.contains(x)).collect();
                 if !missing.is_empty() {
                     let msg = format!("asset `{id}` brings in new variables offered on their own: name them too ({})", missing.join(", "));
                     return Err(bad(cmd, msg));

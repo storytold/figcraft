@@ -349,9 +349,19 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     h.finish()
 }
 
+/// Every library's new variables ([`library::offered_variables`]), with their names by asset id.
+type Offered = (Vec<figcraft_doc::ImportedRecord>, HashMap<String, String>);
+
 /// The updated assets `p` of library `lib` (enabled as `lid`), marked when `used` on the current
-/// page.
-fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, p: &library::Pending, used: &HashSet<String>) -> Vec<UpdateRow> {
+/// page, each with the `offered` new variables it brings in.
+fn update_rows(
+    doc: &Document,
+    lid: &str,
+    lib: &figcraft_doc::PublishedLibrary,
+    p: &library::Pending,
+    used: &HashSet<String>,
+    offered: &Offered,
+) -> Vec<UpdateRow> {
     let m = &lib.manifest;
     let row = |asset: String, name: String, versions, preview| UpdateRow {
         library: lid.to_string(),
@@ -387,10 +397,10 @@ fn update_rows(doc: &Document, lid: &str, lib: &figcraft_doc::PublishedLibrary, 
         Some(row(library::asset_id(r), v.name.clone(), (r.version, v.version), Preview::Lines(variable_lines(doc, &r.local, &lib.doc, &r.key))))
     }));
     // New variables an asset brings in are named on its row before Accept, which takes them too.
-    let name = |id: &String| p.variables.iter().find(|x| library::asset_id(x) == *id).and_then(|x| m.variable(&x.key)).map(|x| x.name.clone());
+    let (new, names) = offered;
     for row in &mut out {
-        row.with = library::requires(doc, lib, p, &row.asset);
-        row.also = row.with.iter().filter_map(name).collect::<Vec<_>>().join(", ");
+        row.with = library::requires(doc, lib, p, new, &row.asset);
+        row.also = row.with.iter().filter_map(|id| names.get(id).cloned()).collect::<Vec<_>>().join(", ");
     }
     out
 }
@@ -443,6 +453,17 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64, 
     let mut updates = Vec::new();
     // What the current page uses, worked out only once something has an update.
     let mut used: Option<HashSet<String>> = None;
+    // What one library's asset brings in can be any library's new variable.
+    let read: Vec<&figcraft_doc::PublishedLibrary> = library::read_libraries(&app.session.libraries, doc).map(|(_, lib)| lib.as_ref()).collect();
+    let offered = library::offered_variables(doc, read.iter().copied());
+    let named: HashMap<String, String> = offered
+        .iter()
+        .filter_map(|r| {
+            let lib = read.iter().find(|l| l.manifest.id == r.library)?;
+            Some((library::asset_id(r), lib.manifest.variable(&r.key)?.name.clone()))
+        })
+        .collect();
+    let offered = (offered, named);
     let mut libraries = Vec::new();
     for l in &doc.libraries.enabled {
         let mut sec = Section { id: l.id.clone(), name: l.name.clone(), doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
@@ -451,7 +472,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64, 
                 let p = library::pending(doc, lib);
                 if !p.is_empty() {
                     let used = used.get_or_insert_with(|| library::page_uses(doc, key.3).into_iter().collect());
-                    updates.extend(update_rows(doc, &l.id, lib, &p, used));
+                    updates.extend(update_rows(doc, &l.id, lib, &p, used, &offered));
                 }
                 let m = &lib.manifest;
                 sec.name = m.name.clone();

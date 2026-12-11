@@ -359,6 +359,46 @@ fn existing_assets_that_bring_new_variables_are_accepted_only_with_them() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A component of library B now binds a variable just published in library A, whose collection
+/// this file extends: the component names A's new variable, and is accepted only with it.
+#[test]
+fn a_component_bringing_another_librarys_new_variable_is_accepted_only_with_it() {
+    let d = dir("two-libraries");
+    let (path_a, path_b) = (path_in(&d, "tokens.figcraft"), path_in(&d, "kit.figcraft"));
+    let mut a = Session::new();
+    ex(&mut a, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut a, "variable.create", json!({"collection": "Theme", "name": "base", "type": "color", "value": "#ff0000"}));
+    let la = ex(&mut a, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut a, "file.saveAs", json!({"path": path_a}));
+    let mut b = Session::new();
+    ex(&mut b, "library.add", json!({"path": path_a}));
+    let f = idv(&ex(&mut b, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    ex(&mut b, "library.bindVariable", json!({"library": la, "variable": "base", "field": "fill", "ids": [f]}));
+    let button = idv(&ex(&mut b, "component.create", json!({"ids": [f]})));
+    let lb = ex(&mut b, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut b, "file.saveAs", json!({"path": path_b}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path_a}));
+    ex(&mut s, "library.add", json!({"path": path_b}));
+    ex(&mut s, "library.extendCollection", json!({"library": la, "collection": "Theme", "name": "Mine"}));
+    ex(&mut s, "library.place", json!({"library": lb, "component": "Button", "x": 0, "y": 0}));
+    // A gains a variable; B's Button binds it.
+    ex(&mut a, "variable.create", json!({"collection": "Theme", "name": "tint", "type": "color", "value": "#0000ff"}));
+    republish(&mut a);
+    ex(&mut b, "library.bindVariable", json!({"library": la, "variable": "tint", "field": "fill", "ids": [button]}));
+    republish(&mut b);
+    let tint = rows(&mut s, json!({}), "variables").into_iter().find(|r| r["name"] == "tint").unwrap()["asset"].clone();
+    let comp = rows(&mut s, json!({}), "components").remove(0);
+    assert_eq!(comp["requires"], json!([tint]), "the component names the other library's new variable");
+
+    assert!(s.execute("library.acceptUpdates", &json!({"assets": [comp["asset"]]})).is_err(), "not without it");
+    assert_eq!(rows(&mut s, json!({}), "variables").len(), 1, "nothing was accepted");
+    ex(&mut s, "library.acceptUpdates", json!({"assets": [comp["asset"], tint]}));
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 0);
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The publisher replaces a collection's only mode with another one: accepting the collection
 /// alone leaves the kept variable its value (in the new mode), still offered.
 #[test]

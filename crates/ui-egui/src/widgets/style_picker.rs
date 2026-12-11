@@ -1046,18 +1046,23 @@ pub(crate) fn style_shown(kind: &StyleKind) -> (Option<figcraft_color::Color>, S
 /// style compare line by line, so each line names its effect or grid too ("Drop shadow · Blur").
 pub(crate) fn style_properties(kind: &StyleKind) -> Vec<(String, (Option<figcraft_color::Color>, String))> {
     type Props = Vec<(String, (Option<figcraft_color::Color>, String))>;
-    // Two decimals where they say it all, else up to six: values that differ read differently.
-    fn exact(v: f64) -> String {
-        let short = trim_num(v);
-        if short.parse::<f64>().is_ok_and(|s| (s - v).abs() <= 1e-9 * v.abs().max(1.0)) {
-            return short;
-        }
-        format!("{v:.6}").trim_end_matches('0').trim_end_matches('.').to_string()
+    // The fewest decimals (up to six) of `v` that `back` reads as the value itself, else every
+    // digit: lines compare by their text, so values that differ always read differently.
+    fn shortest(v: f64, back: impl Fn(f64) -> bool) -> String {
+        let at = |d: usize| {
+            let t = format!("{v:.d$}");
+            if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t }
+        };
+        (0..=6).map(at).find(|t| t.parse::<f64>().is_ok_and(&back)).unwrap_or_else(|| format!("{v}"))
     }
-    // A stop's position as a percentage, with the fewest decimals that still give it back exactly.
+    // A number; one stored in single precision reads back in it.
+    fn exact(v: f64) -> String {
+        let single = f64::from(v as f32) == v;
+        shortest(v, |x| x == v || (single && x as f32 == v as f32))
+    }
+    // A stop's position (0..1) as a percentage.
     fn percent(p: f32) -> String {
-        let at = |d: usize| format!("{:.*}", d, f64::from(p) * 100.0);
-        (0..=6).map(at).find(|t| t.parse::<f64>().is_ok_and(|v| (v / 100.0) as f32 == p)).unwrap_or_else(|| at(6))
+        shortest(f64::from(p) * 100.0, |x| (x / 100.0) as f32 == p)
     }
     fn num(out: &mut Props, label: String, v: f64) {
         out.push((label, (None, exact(v))));
