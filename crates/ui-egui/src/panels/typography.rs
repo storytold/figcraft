@@ -50,28 +50,36 @@ const FEATURES: [(&str, &str, bool); 12] = [
     ("smcp", tr_noop("Small capitals"), false),
 ];
 
-/// Further features Details lists only where the font has them (see [`more_features`]).
-const MORE_FEATURES: [(&str, &str, bool); 9] = [
-    ("kern", tr_noop("Kerning"), true),
-    ("cpsp", tr_noop("Capital spacing"), false),
-    ("c2sc", tr_noop("Small capitals from capitals"), false),
-    ("onum", tr_noop("Old-style figures"), false),
-    ("lnum", tr_noop("Lining figures"), false),
-    ("pnum", tr_noop("Proportional figures"), false),
-    ("dlig", tr_noop("Discretionary ligatures"), false),
-    ("swsh", tr_noop("Swashes"), false),
-    ("ordn", tr_noop("Ordinals"), false),
+/// Further features Details lists only where the fonts have them (see [`more_features`]): (tags
+/// one toggle sets together, label, on by default in fonts).
+const MORE_FEATURES: [(&[&str], &str, bool); 9] = [
+    (&["kern"], tr_noop("Kerning"), true),
+    (&["cpsp"], tr_noop("Capital spacing"), false),
+    // Small capitals for the lower case and from the capitals: every letter.
+    (&["smcp", "c2sc"], tr_noop("All small caps"), false),
+    (&["onum"], tr_noop("Old-style figures"), false),
+    (&["lnum"], tr_noop("Lining figures"), false),
+    (&["pnum"], tr_noop("Proportional figures"), false),
+    (&["dlig"], tr_noop("Discretionary ligatures"), false),
+    (&["swsh"], tr_noop("Swashes"), false),
+    (&["ordn"], tr_noop("Ordinals"), false),
 ];
 
-/// The Details rows after [`FEATURES`] that pass `listed`: [`MORE_FEATURES`], then stylistic sets
-/// 6–20 and character variants 1–99, as (tag, label, on by default in fonts).
-fn more_features(listed: impl Fn(&str) -> bool) -> Vec<(String, String, bool)> {
-    let fixed = MORE_FEATURES.iter().filter(|f| listed(f.0)).map(|&(tag, label, on)| (tag.to_owned(), tr(label).to_owned(), on));
+/// One Details toggle: the tags it sets together, its label, and whether fonts apply it by default.
+type FeatureRow = (Vec<String>, String, bool);
+
+/// The Details rows after [`FEATURES`] whose tags all pass `offered`: [`MORE_FEATURES`], then
+/// stylistic sets 6–20 and character variants 1–99.
+fn more_features(offered: impl Fn(&str) -> bool) -> Vec<FeatureRow> {
+    let fixed = MORE_FEATURES
+        .iter()
+        .filter(|f| f.0.iter().all(|t| offered(t)))
+        .map(|&(tags, label, on)| (tags.iter().map(|t| (*t).to_owned()).collect(), tr(label).to_owned(), on));
     let numbered = [("ss", 6..=20u8, tr_noop("Stylistic set {n}")), ("cv", 1..=99, tr_noop("Character variant {n}"))]
         .into_iter()
         .flat_map(|(prefix, range, label)| range.map(move |n| (format!("{prefix}{n:02}"), n, label)))
-        .filter(|(tag, ..)| listed(tag))
-        .map(|(tag, n, label)| (tag, trf(label, &[("n", &n)]), false));
+        .filter(|(tag, ..)| offered(tag))
+        .map(|(tag, n, label)| (vec![tag], trf(label, &[("n", &n)]), false));
     fixed.chain(numbered).collect()
 }
 
@@ -503,9 +511,12 @@ mod feature_tests {
 
     #[test]
     fn further_features_list_only_what_the_font_has() {
-        let has = ["onum", "ss12", "cv07"];
-        let rows = more_features(|tag| has.contains(&tag));
-        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), has);
+        let tags = |has: &[&str]| more_features(|tag| has.contains(&tag)).into_iter().map(|r| r.0.join(" ")).collect::<Vec<_>>();
+        assert_eq!(tags(&["onum", "ss12", "cv07"]), ["onum", "ss12", "cv07"]);
+        // All small caps needs both of its features.
+        assert!(tags(&["c2sc"]).is_empty());
+        assert_eq!(tags(&["smcp", "c2sc"]), ["smcp c2sc"]);
+        let rows = more_features(|tag| tag == "ss12");
         assert!(rows.iter().all(|r| !r.1.contains('{')), "numbered labels are filled in: {rows:?}");
     }
 }

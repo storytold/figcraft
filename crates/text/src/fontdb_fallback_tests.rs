@@ -17,6 +17,12 @@ fn synthetic_font(family: &str) -> Vec<u8> {
 
 /// Original, outline-less ASCII face with controlled metrics; no installed font is needed.
 pub(super) fn synthetic_font_with_advance(family: &str, advance: u16) -> Vec<u8> {
+    synthetic_font_with(family, advance, &[])
+}
+
+/// [`synthetic_font_with_advance`] with GSUB `features`, each one turning the digits into the
+/// glyphs of `a`–`j` (so applying it visibly changes them).
+pub(crate) fn synthetic_font_with(family: &str, advance: u16, features: &[&[u8; 4]]) -> Vec<u8> {
     let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
     let glyphs: u16 = 1 + (0x7E - 0x20 + 1);
     let mut head = Vec::new();
@@ -69,7 +75,8 @@ pub(super) fn synthetic_font_with_advance(family: &str, advance: u16) -> Vec<u8>
     name.extend(storage);
     let mut post = 0x0003_0000u32.to_be_bytes().to_vec();
     post.extend_from_slice(&[0; 28]);
-    let tables: [(&[u8; 4], Vec<u8>); 9] = [
+    let gsub = (!features.is_empty()).then(|| gsub_digits(features));
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = [
         (b"cmap", cmap),
         (b"glyf", glyf),
         (b"head", head),
@@ -79,7 +86,11 @@ pub(super) fn synthetic_font_with_advance(family: &str, advance: u16) -> Vec<u8>
         (b"maxp", maxp),
         (b"name", name),
         (b"post", post),
-    ];
+    ]
+    .into_iter()
+    .chain(gsub.map(|g| (b"GSUB", g)))
+    .collect();
+    tables.sort_by_key(|(tag, _)| **tag);
     let mut font = 0x0001_0000u32.to_be_bytes().to_vec();
     for x in [tables.len() as u16, 128, 3, 16] {
         be16(&mut font, x);
@@ -97,6 +108,45 @@ pub(super) fn synthetic_font_with_advance(family: &str, advance: u16) -> Vec<u8>
         font.resize(font.len().next_multiple_of(4), 0);
     }
     font
+}
+
+/// A GSUB table whose `features` (sorted) all apply one single substitution: digits 0–9 (glyphs
+/// 17–26) to a–j (glyphs 66–75), for the default script.
+fn gsub_digits(features: &[&[u8; 4]]) -> Vec<u8> {
+    let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
+    let n = features.len() as u16;
+    let mut scripts = Vec::new();
+    be16(&mut scripts, 1);
+    scripts.extend_from_slice(b"DFLT");
+    for x in [8u16, 4, 0, 0, 0xFFFF, n] {
+        be16(&mut scripts, x); // Script record offset; Script: default LangSys; LangSys
+    }
+    (0..n).for_each(|i| be16(&mut scripts, i));
+    let mut list = Vec::new();
+    be16(&mut list, n);
+    for (i, tag) in features.iter().enumerate() {
+        list.extend_from_slice(*tag);
+        be16(&mut list, 2 + 6 * n + 6 * i as u16);
+    }
+    for _ in features {
+        for x in [0u16, 1, 0] {
+            be16(&mut list, x); // Feature: no params, one lookup, index 0
+        }
+    }
+    let mut lookups = Vec::new();
+    // Lookup list; Lookup (single substitution); format 1 with delta 49; coverage: one range.
+    for x in [1u16, 4, 1, 0, 1, 8, 1, 6, 49, 2, 1, 17, 26, 0] {
+        be16(&mut lookups, x);
+    }
+    let mut gsub = Vec::new();
+    let feature_at = 10 + scripts.len() as u16;
+    for x in [1u16, 0, 10, feature_at, feature_at + list.len() as u16] {
+        be16(&mut gsub, x);
+    }
+    gsub.extend(scripts);
+    gsub.extend(list);
+    gsub.extend(lookups);
+    gsub
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);

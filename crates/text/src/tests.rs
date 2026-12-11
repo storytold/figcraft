@@ -147,13 +147,27 @@ fn positioning_features_are_detected_and_switch_off() {
     let kerned = layout(&t, None, None);
     t.features.insert("kern".into(), false);
     assert!(layout(&t, None, None).width > kerned.width, "switching kerning off spreads AV apart");
-    if face.has_feature(b"onum") {
-        let mut t = TextData::new("1234567890");
-        let lining = layout(&t, None, None);
-        t.features.insert("onum".into(), true);
-        let gids = |l: &TextLayout| l.glyphs.iter().map(|g| g.gid).collect::<Vec<_>>();
-        assert_ne!(gids(&layout(&t, None, None)), gids(&lining), "old-style figures change the digits");
-    }
+}
+
+#[test]
+fn old_style_figures_are_found_and_drawn_only_in_a_font_that_has_them() {
+    use crate::fontdb::fallback_tests::synthetic_font_with;
+    let (with, without) = ("Figures Old Style", "Figures Lining Only");
+    load_font_bytes(synthetic_font_with(with, 500, &[b"onum"]));
+    load_font_bytes(synthetic_font_with(without, 500, &[]));
+    let has_onum = |family: &str| find_face(family, "Regular").filter(|f| f.family == family).map(|f| f.has_feature(b"onum"));
+    assert_eq!(has_onum(with), Some(true));
+    assert_eq!(has_onum(without), Some(false));
+    let digits = |family: &str, onum: bool| {
+        let mut t = TextData::new("2026");
+        t.style.font_family = family.into();
+        if onum {
+            t.features.insert("onum".into(), true);
+        }
+        layout(&t, None, None).glyphs.iter().map(|g| g.gid).collect::<Vec<_>>()
+    };
+    assert_ne!(digits(with, true), digits(with, false), "old-style figures change the digits");
+    assert_eq!(digits(without, true), digits(without, false), "a font without them draws the same digits");
 }
 
 #[test]

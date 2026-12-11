@@ -477,17 +477,25 @@ fn type_settings(
         position_row(app, ui, doc, ids, apply_style, w);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             let state_of = |tag: &str| common(doc, ids, |n| n.kind.text().map(|t| t.features.get(tag).copied())).flatten();
-            let has = |tag: &str| face.as_ref().map(|f| <[u8; 4]>::try_from(tag.as_bytes()).is_ok_and(|t| f.has_feature(&t)));
-            let core = FEATURES.iter().map(|&(tag, label, on)| (tag.to_owned(), tr(label).to_owned(), on));
-            // The rest only where the font has them, or the selection sets them (so they can be cleared).
-            let more = more_features(|tag| has(tag) == Some(true) || state_of(tag) != Some(None));
-            for (tag, label, default_on) in core.chain(more) {
-                let on = state_of(&tag).map(|s| s.unwrap_or(default_on));
-                if feature_row(ui, &tag, &label, on, has(&tag).unwrap_or(true)) {
+            // Every font in the selection; None when one isn't available.
+            let mut names: Vec<_> = styles.iter().map(|s| (s.font_family.as_str(), s.font_style.as_str())).collect();
+            names.sort_unstable();
+            names.dedup();
+            let fonts: Option<Vec<_>> = names.into_iter().map(|(f, s)| figcraft_text::find_face(f, s)).collect();
+            let has = |tag: &str| fonts.as_ref().map(|fs| <[u8; 4]>::try_from(tag.as_bytes()).is_ok_and(|t| fs.iter().all(|f| f.has_feature(&t))));
+            let core = FEATURES.iter().map(|&(tag, label, on)| (vec![tag.to_owned()], tr(label).to_owned(), on));
+            // The rest only where every selected font has them.
+            let more = more_features(|tag| has(tag) == Some(true));
+            for (tags, label, default_on) in core.chain(more) {
+                let mut states = tags.iter().map(|tag| state_of(tag).map(|s| s.unwrap_or(default_on)));
+                let first = states.next().flatten();
+                let on = if states.all(|s| s == first) { first } else { None };
+                if feature_row(ui, &tags.join(" "), &label, on, tags.iter().all(|t| has(t).unwrap_or(true))) {
                     let want = !on.unwrap_or(false);
                     // Back to the font's default clears the override.
                     let v = if want == default_on { Value::Null } else { json!(want) };
-                    app.run("text.setFeatures", json!({"ids": ids, "features": {tag: v}}));
+                    let features: serde_json::Map<String, Value> = tags.into_iter().map(|t| (t, v.clone())).collect();
+                    app.run("text.setFeatures", json!({"ids": ids, "features": features}));
                 }
             }
         });

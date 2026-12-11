@@ -2110,7 +2110,7 @@ mod names_tests;
 
 #[cfg(test)]
 #[path = "fontdb_fallback_tests.rs"]
-mod fallback_tests;
+pub(crate) mod fallback_tests;
 
 #[cfg(test)]
 #[path = "fontdb_precedence_tests.rs"]
