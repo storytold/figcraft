@@ -84,7 +84,7 @@ impl Filter {
 const FILTER_OPEN: &str = "font_filter_open";
 
 /// The filter dropdown above the font list; returns the filter picked, else `filter`.
-fn filter_dropdown(ui: &mut Ui, filter: Filter) -> Filter {
+fn filter_dropdown(ui: &mut Ui, filter: Filter, search: Id) -> Filter {
     let resp = widgets::dropdown(ui, filter.label(), ui.available_width(), None).on_hover_text(tr("Filter fonts"));
     // Open by its own flag: egui keeps one popup open by memory, and that one is the font menu.
     let open_id = Id::unique(FILTER_OPEN);
@@ -100,7 +100,8 @@ fn filter_dropdown(ui: &mut Ui, filter: Filter) -> Filter {
     if picked.is_some() {
         // Enter or Space picks without a click, which is what closes a popup by itself.
         open = false;
-        resp.request_focus();
+        // Back to the search field: Up, Down and Enter go on through the font list from there.
+        ui.memory_mut(|m| m.request_focus(search));
     }
     ui.data_mut(|d| d.insert_temp(open_id, open));
     // The dropdown tells its menu open by egui's popup memory, which this one doesn't use.
@@ -228,7 +229,7 @@ fn picker(
                 let mut filter = Filter::All;
                 if store {
                     let was = ui.data(|d| d.get_temp::<Filter>(filter_id)).unwrap_or_default();
-                    filter = filter_dropdown(ui, was);
+                    filter = filter_dropdown(ui, was, search.id);
                     if filter != was {
                         // Up and Down start again in the new list.
                         ui.data_mut(|d| {
@@ -550,5 +551,11 @@ mod tests {
         assert_eq!(ctx.data(|d| d.get_temp::<bool>(Id::unique(FILTER_OPEN))), Some(false), "the filter's menu closes");
         assert!(drawn_at(&shown, tr("Variable fonts")).is_none());
         assert!(drawn_at(&shown, "FigCraft Missing Filter").is_some(), "the font menu stays open on the new list");
+        // Focus is back in the search field: Down highlights the list's first family, and Enter
+        // picks that one.
+        let in_file = figcraft_engine::fonts::families(doc);
+        frame(&ctx, doc, vec![key(egui::Key::ArrowDown)]);
+        let (picked, _) = frame(&ctx, doc, vec![key(egui::Key::Enter)]);
+        assert_eq!(picked.as_ref(), in_file.first(), "Enter picks the highlighted family");
     }
 }

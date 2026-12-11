@@ -234,7 +234,8 @@ fn family_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], family: Option<&str
         ask = offer && local_fonts_item(ui);
         ask
     };
-    let doc = app.session.doc().ok();
+    // Without a live preview's fonts (In this file lists what the file itself uses).
+    let doc = app.session.ds().ok().map(|ds| ds.document_itself().as_ref());
     let pick = font_picker(ui, &resp, family, w.max(240.0), doc, before_search);
     if ask {
         app.services.ask_for_local_fonts();
