@@ -76,8 +76,9 @@ fn a_selected_width_point_has_a_heavier_outline_than_the_handles_beside_it() {
     assert!(point.iter().any(|w| *w > thinnest), "the selected point's outline {point:?} is heavier than the handles' {handles:?}");
 }
 
-#[test]
-fn a_progressive_blurs_filled_end_stands_apart_from_its_hollow_start_in_a_white_accent() {
+/// A selected rectangle with a progressive blur whose row is open (its two end handles on the
+/// canvas), on a `page` in the dark theme with `accent`: the frame drawn.
+fn blur_ends(page: &str, accent: &str) -> egui::FullOutput {
     let mut s = Session::new();
     let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap();
     {
@@ -90,14 +91,37 @@ fn a_progressive_blurs_filled_end_stands_apart_from_its_hollow_start_in_a_white_
         doc.mark_dirty([NodeId(r)]);
     }
     s.execute("select.set", &json!({"ids": [r]})).unwrap();
-    let mut u = on_a_dark_page_in_white(s);
+    s.execute("page.setBackground", &json!({"color": page})).unwrap();
+    s.execute("view.themeDark", &json!({})).unwrap();
+    s.execute("pref.accentColor", &json!({"color": accent})).unwrap();
+    let mut u = Ui::new(s);
     // The blur's row is open in the Design panel: its handles show on the canvas.
     u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", 0usize)), true));
     u.frame(vec![]);
-    let out = u.frame_output(vec![]);
-    let ends = circles(&out, 5.0);
+    u.frame_output(vec![])
+}
+
+#[test]
+fn a_progressive_blurs_filled_end_stands_apart_from_its_hollow_start_in_a_white_accent() {
+    let ends = circles(&blur_ends("#1E1E1E", "#FFFFFF"), 5.0);
     assert!(ends.contains(&Color32::WHITE), "the hollow start is white: {ends:?}");
     assert!(ends.iter().any(|c| ratio(*c, Color32::WHITE) >= 1.5), "the filled end is apart from white: {ends:?}");
+}
+
+// A near-white accent on a black page fills the blur's end close to white: the two ends still differ
+// by the weight of their outlines.
+#[test]
+fn a_progressive_blurs_ends_differ_by_their_outlines_in_a_near_white_accent() {
+    let out = blur_ends("#000000", "#D0D0D0");
+    let edges: Vec<f32> = crate::live_tests::flat(&out.shapes)
+        .into_iter()
+        .filter_map(|s| match s {
+            Shape::Circle(c) if (c.radius - 5.0).abs() < 0.01 && c.stroke.width > 0.0 => Some(c.stroke.width),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edges.len(), 2, "the two ends' outlines: {edges:?}");
+    assert!((edges[0] - edges[1]).abs() >= 0.5, "one end's outline is heavier: {edges:?}");
 }
 
 /// A frame drawn on a bare context with a white accent on a #1E1E1E page: `draw` paints with the
@@ -149,21 +173,24 @@ fn a_hot_board_or_mind_map_handles_glyph_reads_on_a_white_accent() {
 }
 
 // A mid-grey page and an accent of the same grey: no fill both carries white and stands out from
-// the page, so the draft comment's bubble keeps its shape by an edge that does.
+// the page, so the draft comment's bubble keeps its shape by an edge that does. In the presenter
+// the colour under it is not known: over a prototype of that grey it shows all the same.
 #[test]
 fn the_draft_comment_bubble_shows_on_a_page_of_the_accents_own_grey() {
     let grey = Color32::from_gray(0x50);
-    let ctx = egui::Context::default();
-    crate::theme::apply(&ctx, crate::theme::Tokens::dark().with_accent(grey));
-    crate::theme::set_canvas_page(&ctx, grey);
-    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-        crate::canvas::comments::paint_draft(ui.painter(), egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(28.0, 28.0)));
-    });
-    out.textures_delta.clear();
-    let shapes = crate::live_tests::flat(&out.shapes);
-    let shows = shapes.iter().any(|s| match s {
-        Shape::Rect(r) => (r.fill.a() == 255 && ratio(r.fill, grey) >= 3.0) || (r.stroke.width > 0.0 && ratio(r.stroke.color, grey) >= 3.0),
-        _ => false,
-    });
-    assert!(shows, "the bubble's fill or edge stands out from the page: {shapes:?}");
+    for (tokens, ground) in [(crate::theme::Tokens::dark(), Some(grey)), (crate::theme::Tokens::light(), None)] {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, tokens.with_accent(grey));
+        crate::theme::set_canvas_page(&ctx, grey);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::canvas::comments::paint_draft(ui.painter(), egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(28.0, 28.0)), ground);
+        });
+        out.textures_delta.clear();
+        let shapes = crate::live_tests::flat(&out.shapes);
+        let shows = shapes.iter().any(|s| match s {
+            Shape::Rect(r) => (r.fill.a() == 255 && ratio(r.fill, grey) >= 3.0) || (r.stroke.width > 0.0 && ratio(r.stroke.color, grey) >= 3.0),
+            _ => false,
+        });
+        assert!(shows, "{ground:?}: the bubble's fill or edge stands out from the grey under it: {shapes:?}");
+    }
 }

@@ -16,6 +16,9 @@ use crate::{FigApp, RightTab};
 
 pub(crate) const PINK: Color32 = Color32::from_rgb(0xF2, 0x48, 0x8C);
 
+/// The outline of a progressive blur's filled end: heavier than its hollow start's.
+const BLUR_END_EDGE: f32 = 2.5;
+
 pub(crate) fn pink_label(painter: &egui::Painter, label: String, center: Pos2) {
     let galley = painter.layout_no_wrap(label, semibold(10.0), Color32::WHITE);
     let rect = Rect::from_center_size(center, galley.size() + vec2(8.0, 4.0));
@@ -623,9 +626,11 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
         // The start is hollow (least blur), the end filled (most blur by default).
         painter.circle_filled(a, 5.0, Color32::WHITE);
         painter.circle_stroke(a, 5.0, Stroke::new(1.5, crate::theme::canvas_accent(painter.ctx())));
-        // Filled apart from the hollow start's white, whatever the accent.
+        // Filled apart from the hollow start's white, whatever the accent, and with a heavier
+        // edge, so the two ends differ by more than colour (a near-white accent fills it close
+        // to white).
         painter.circle_filled(b, 5.0, crate::theme::selected_point(crate::theme::canvas_accent(painter.ctx())));
-        painter.circle_stroke(b, 5.0, Stroke::new(1.5, Color32::WHITE));
+        painter.circle_stroke(b, 5.0, Stroke::new(BLUR_END_EDGE, Color32::WHITE));
         return;
     }
     if let Some((id, _, _, img, r)) = crop_target(app) {

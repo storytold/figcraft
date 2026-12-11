@@ -212,14 +212,15 @@ fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context
     {
         let t = Tokens::get(ctx);
         let mark = crate::theme::accent_over(&t, t.canvas);
-        // A layer reaching the screen's edges is outlined inside them, where the outline still shows.
-        let r = place.rect(b).intersect(clip.shrink(INSPECT_HALO));
-        if r.is_positive() {
-            let clipped = painter.with_clip_rect(clip);
-            // A contrasting halo outside the line keeps it visible over any colour the prototype has.
-            clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(INSPECT_HALO, crate::theme::ink_on(mark)), StrokeKind::Outside);
-            clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, mark), StrokeKind::Outside);
-        }
+        // A layer reaching the screen's edges is outlined inside them, where the outline still shows;
+        // one too thin for that (a line along an edge) keeps its own bounds, clipped to the screen.
+        let whole = place.rect(b);
+        let inset = whole.intersect(clip.shrink(INSPECT_HALO));
+        let r = if inset.is_positive() { inset } else { whole };
+        let clipped = painter.with_clip_rect(clip);
+        // A contrasting halo outside the line keeps it visible over any colour the prototype has.
+        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(INSPECT_HALO, crate::theme::ink_on(mark)), StrokeKind::Outside);
+        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, mark), StrokeKind::Outside);
     }
 }
 

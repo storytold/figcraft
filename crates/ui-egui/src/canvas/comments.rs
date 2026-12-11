@@ -476,20 +476,26 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
         }
     }
     if let Some((x, y, _)) = &app.ui.comments.draft {
-        paint_draft(painter, pin_rect(app.to_screen(*x, *y)));
+        paint_draft(painter, pin_rect(app.to_screen(*x, *y)), Some(crate::theme::canvas_page(painter.ctx())));
     }
 }
 
-/// The draft comment's bubble at `r`: a white dot on a fill made to carry white and to stand out
-/// from the page; on a page no such fill stands out from (a mid grey), an edge in black or white
-/// keeps the bubble's shape.
-pub(crate) fn paint_draft(painter: &egui::Painter, r: Rect) {
+/// The draft comment's bubble at `r` over `ground` (None: over a prototype, whose colour there is
+/// not known): a white dot on a fill made to carry white and to stand out from the ground. On a
+/// ground no such fill stands out from (a mid grey), an edge in black or white keeps the bubble's
+/// shape; over an unknown one, an edge that contrasts with the fill always does, so the bubble
+/// shows over a colour matching either.
+pub(crate) fn paint_draft(painter: &egui::Painter, r: Rect, ground: Option<Color32>) {
     let t = Tokens::get(painter.ctx());
-    let page = crate::theme::canvas_page(painter.ctx());
-    let fill = crate::theme::accent_fill(&t, page);
+    let fill = crate::theme::accent_fill(&t, ground.unwrap_or(t.canvas));
     painter.rect_filled(r, BUBBLE, fill);
-    if crate::theme::ratio(fill, page) < 3.0 {
-        painter.rect_stroke(r, BUBBLE, Stroke::new(1.5, crate::theme::ink_on(page)), StrokeKind::Outside);
+    let edge = match ground {
+        Some(g) if crate::theme::ratio(fill, g) >= 3.0 => None,
+        Some(g) => Some(crate::theme::ink_on(g)),
+        None => Some(crate::theme::ink_on(fill)),
+    };
+    if let Some(edge) = edge {
+        painter.rect_stroke(r, BUBBLE, Stroke::new(1.5, edge), StrokeKind::Outside);
     }
     painter.circle_filled(r.center(), 3.0, Color32::WHITE);
 }
@@ -1481,10 +1487,7 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
                 // Cut at the edge of the view, as the other pins are.
                 ui.set_clip_rect(clip);
                 let (rr, _) = ui.allocate_exact_size(r.size(), Sense::hover());
-                let t = Tokens::get(ui.ctx());
-                // A white dot on a fill made to carry white and to stand out from the backdrop.
-                ui.painter().rect_filled(rr, BUBBLE, crate::theme::accent_fill(&t, t.canvas));
-                ui.painter().circle_filled(rr.center(), 3.0, Color32::WHITE);
+                paint_draft(ui.painter(), rr, None);
             },
         );
         draft_composer(app, ctx, at, bounds, doc.page_of(frame).map(|page| (page, frame)));
