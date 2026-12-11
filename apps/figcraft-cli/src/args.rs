@@ -153,7 +153,7 @@ pub struct ExportArgs {
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
     pub vd_compat: VdCompat,
     /// Write nothing and fail (exit 1, listing why) when the export would leave out or change
-    /// content. For fig, jam, penpot and xml, the formats that report what they can't hold
+    /// content. For fig, jam, penpot, xml and webm, the formats that report what they can't hold
     #[arg(long)]
     pub strict: bool,
     /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per

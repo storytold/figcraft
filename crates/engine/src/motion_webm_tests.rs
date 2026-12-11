@@ -55,6 +55,18 @@ fn a_moving_rectangle_exports_as_a_webm_of_every_frame() {
 }
 
 #[test]
+fn a_timeline_with_audio_exports_its_pictures_and_warns_the_sound_is_left_out() {
+    let (mut s, id) = moving_rectangle();
+    let silent = ex(&mut s, "motion.export", json!({"node": id, "format": "webm"}));
+    assert!(silent["warnings"].as_array().is_some_and(Vec::is_empty), "{silent}");
+    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(300, 8000));
+    ex(&mut s, "motion.audio", json!({"data": wav}));
+    let out = ex(&mut s, "motion.export", json!({"node": id, "format": "webm"}));
+    assert!(out["data"].as_str().is_some_and(|d| !d.is_empty()), "the video is still written");
+    assert!(out["warnings"].to_string().contains("audio"), "the result says the sound isn't in it: {out}");
+}
+
+#[test]
 fn an_odd_sized_export_reports_the_size_it_encoded() {
     let mut s = Session::new();
     let id = ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 21, "height": 13}))["id"].as_u64().expect("id");

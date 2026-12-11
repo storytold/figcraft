@@ -1267,8 +1267,12 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
     let format = s_arg(a, "format")?.map(str::to_ascii_lowercase);
     // Without `format`, a path ending in .webm asks for the video, as other formats follow the path.
     let webm_path = s_arg(a, "path")?.and_then(|p| std::path::Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("webm"));
+    let scale = n_arg(a, "scale")?;
+    if scale.is_some_and(|s| s <= 0.0) {
+        return Err("`scale` must be positive".into());
+    }
     if format.as_deref().map_or(webm_path, |f| f == "webm") {
-        return export_video(b, a, ids);
+        return export_video(b, a, ids, scale);
     }
     if let Some(ids) = ids {
         params.insert("ids".into(), json!(ids));
@@ -1279,10 +1283,7 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
         }
         params.insert("format".into(), json!(f));
     }
-    if let Some(s) = n_arg(a, "scale")? {
-        if s <= 0.0 {
-            return Err("`scale` must be positive".into());
-        }
+    if let Some(s) = scale {
         params.insert("scale".into(), json!(s));
     }
     if let Some(s) = s_arg(a, "size")? {
@@ -1340,15 +1341,18 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
 }
 
 /// `export` as webm: the page's Motion timeline as a video (`motion.export`), of the one layer in
-/// `ids`, else of the whole current page.
-fn export_video(b: &mut dyn Backend, a: &Map<String, Value>, ids: Option<Vec<u64>>) -> Result<ToolResult, String> {
+/// `ids`, else of the whole current page, at `scale` (checked by `export`).
+fn export_video(b: &mut dyn Backend, a: &Map<String, Value>, ids: Option<Vec<u64>>, scale: Option<f64>) -> Result<ToolResult, String> {
     let mut params = json!({"format": "webm"});
     match ids.as_deref() {
         None | Some([]) => {}
         Some([id]) => params["node"] = json!(id),
         Some(_) => return Err("webm exports one layer's timeline, or the whole page's without `ids`".into()),
     }
-    for k in ["scale", "size", "path", "contentsOnly", "includeBoundingBox"] {
+    if let Some(s) = scale {
+        params["scale"] = json!(s);
+    }
+    for k in ["size", "path", "contentsOnly", "includeBoundingBox"] {
         if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
             params[k] = v.clone();
         }

@@ -212,8 +212,9 @@ are identical.
 - `--format webm` (or an `<out>` ending in `.webm`) writes the page's Motion timeline as a VP9
   video, one frame per frame of the timeline at its frame rate, drawn at `--scale`; with `--node`,
   only that layer. Every frame shows one area, which holds the layers all through the timeline.
-  A video holds at most 3600 frames, 8192 pixels a side and 2 billion pixels in all.
-- `--strict` (with `fig`, `jam`, `penpot` or `xml`, the formats that report what they can't hold) turns
+  A video holds at most 3600 frames, 8192 pixels a side and 2 billion pixels in all. It holds
+  pictures only: the page's audio tracks are left out, with a `note:` line saying so.
+- `--strict` (with `fig`, `jam`, `penpot`, `xml` or `webm`, the formats that report what they can't hold) turns
   those notes into a failure: when the export would leave out or change anything, nothing is
   written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of
   drawables is written only when none of its files leaves anything out. With another format, or

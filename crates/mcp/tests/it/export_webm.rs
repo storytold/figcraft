@@ -24,6 +24,10 @@ fn webm_exports_one_layers_timeline_as_a_video() {
     let wide = c.ok("export", json!({"ids": [id], "format": "webm", "size": "120w", "scale": 1}));
     assert_eq!(wide["width"].as_u64(), Some(120), "size wins over scale: {wide}");
     assert!(c.err("export", json!({"ids": [id], "format": "webm", "size": "huge"})).contains("size"));
+    // A scale is checked as for an image, not clamped into one.
+    for scale in [json!(0), json!(-2), json!("big")] {
+        assert!(c.err("export", json!({"ids": [id], "format": "webm", "scale": scale})).contains("scale"), "{scale}");
+    }
 
     // Without `format`, a .webm path asks for the video, not a PNG under that name.
     let dir = std::env::temp_dir().join(format!("figcraft-mcp-webm-{}", std::process::id()));

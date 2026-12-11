@@ -115,7 +115,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `motion.export {format: "webm"}`'s file, without writing it (`path` is not read), and what the
-/// command answers about it: `{format, frames, fps, width, height}`.
+/// command answers about it: `{format, frames, fps, width, height, warnings}` (`warnings`: what the
+/// video leaves out, the page's audio tracks).
 pub fn webm(s: &Session, p: &Value) -> Result<(Vec<u8>, Value)> {
     // A build without the encoder (the browser's) refuses before anything renders.
     if let Some(why) = figcraft_format::video::no_encoder() {
@@ -137,6 +138,12 @@ pub fn webm(s: &Session, p: &Value) -> Result<(Vec<u8>, Value)> {
     // The size encoded: an odd side is a pixel larger than the render.
     let (width, height) = out.size();
     let bytes = out.finish().map_err(encode_err)?;
-    let r = json!({"format": "webm", "frames": frames.count, "fps": timeline.fps.max(1), "width": width, "height": height});
+    // shortcut: the video carries pictures only; mux the page's audio tracks once craft-audio encodes Opus or Vorbis.
+    let warnings: Vec<String> = match doc.node(page).map_or(0, |n| motion::audio_of(n).len()) {
+        0 => Vec::new(),
+        1 => vec!["the timeline's audio track is not in the video: the WebM export writes pictures only".into()],
+        n => vec![format!("the timeline's {n} audio tracks are not in the video: the WebM export writes pictures only")],
+    };
+    let r = json!({"format": "webm", "frames": frames.count, "fps": timeline.fps.max(1), "width": width, "height": height, "warnings": warnings});
     Ok((bytes, r))
 }

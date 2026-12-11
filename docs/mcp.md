@@ -698,7 +698,8 @@ whatever FigCraft's settings say, as above.
   includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a `path` ending in
   `.webm`, or File ▸ Export animation as WebM…, or Motion timeline as WebM video in File ▸
   Export…) renders every frame of the page's timeline at its
-  frame rate, with every track played, and writes them as a VP9 video in a WebM file, BT.709,
+  frame rate, with every keyframe track and clip played, and writes them as a VP9 video in a WebM
+  file, pictures only (the page's audio tracks are left out, and `warnings` says so), BT.709,
   each frame lasting 1/fps so the file's duration counts the last one. A frame is the layer's
   export (the whole page's without `node`) as a PNG export draws it at `scale` (default 1), or at
   `size` (`2x`, `512w`, `512h`, taken over `scale` as `file.export` takes it, the width or height
@@ -706,8 +707,8 @@ whatever FigCraft's settings say, as above.
   area, which holds the layers all through the timeline. A video holds at most 3600 frames of up
   to 8192 pixels a side, and 2 billion pixels in all: a longer, faster or larger one is refused
   with what to lower. The browser version has no video encoder and refuses it. Returns
-  `{format, frames, fps, width, height}` (the size encoded: an odd side is one pixel larger than
-  the render, its edge repeated), with `path` and `bytes`, or the file as base64 `data` without
+  `{format, frames, fps, width, height, warnings}` (the size encoded: an odd side is one pixel
+  larger than the render, its edge repeated), with `path` and `bytes`, or the file as base64 `data` without
   `path`.
 - **Motion as JSON**: `motion.export {format: "json", page?, node?, path?}` writes the page's
   timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the

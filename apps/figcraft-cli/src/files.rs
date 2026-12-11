@@ -117,7 +117,7 @@ fn encode(doc: &Document, pix: &figcraft_render::Pixmap, e: &str) -> CliResult<V
 /// `--strict` has something to hold it to.
 pub(crate) fn export_reports_losses(format: Option<&str>, out: &str) -> bool {
     let format = format.map_or_else(|| ext(out), str::to_ascii_lowercase);
-    matches!(format.as_str(), "fig" | "jam" | "penpot" | "xml")
+    matches!(format.as_str(), "fig" | "jam" | "penpot" | "xml" | "webm")
 }
 
 /// Whether `export` to `out` (in `format`, else by its extension) writes Android Vector Drawables.
@@ -364,7 +364,9 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         if let Some(id) = target {
             p["node"] = json!(id);
         }
-        let (bytes, _) = figcraft_engine::cmd::animation::webm(&Session::with_document(doc), &p).map_err(|e| CliError::Failed(e.to_string()))?;
+        let (bytes, r) = figcraft_engine::cmd::animation::webm(&Session::with_document(doc), &p).map_err(|e| CliError::Failed(e.to_string()))?;
+        let warnings = r["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
+        notes(out, warnings, t.strict, io)?;
         write(out, &bytes)?;
         outln!(io, "{out}");
         return Ok(0);
@@ -698,8 +700,12 @@ mod tests {
         }
         s.execute("motion.timeline", &json!({"duration": 200, "fps": 10})).unwrap();
         let file = dir.join("doc.figcraft");
-        let doc = s.doc().unwrap();
-        write_doc(doc, doc.first_page().unwrap(), file.to_str().unwrap(), false, io!()).unwrap();
+        let mut doc = s.doc().unwrap().clone();
+        let page = doc.first_page().unwrap();
+        // A sound on the timeline, which the video leaves out.
+        let track = figcraft_doc::anim::motion::AudioTrack::new(0, "Beat", "beat", 200);
+        figcraft_doc::anim::motion::audio_of_mut(doc.node_mut(page).unwrap()).unwrap().push(track);
+        write_doc(&doc, page, file.to_str().unwrap(), false, io!()).unwrap();
 
         let target = |format: Option<&str>, layout: Option<&str>| Target {
             format: format.map(str::to_string),
@@ -714,6 +720,11 @@ mod tests {
         let out = dir.join("new").join("motion.webm");
         assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &target(None, None), io!()).unwrap(), 0);
         assert!(std::fs::read(&out).unwrap().starts_with(&[0x1a, 0x45, 0xdf, 0xa3]), "a Matroska file in the new folder");
+        // `--strict` holds the left-out sound against it.
+        let strict = dir.join("strict.webm");
+        let refused = export(file.to_str().unwrap(), strict.to_str().unwrap(), &Target { strict: true, ..target(None, None) }, io!());
+        assert!(matches!(&refused, Err(CliError::Failed(e)) if e.contains("audio")), "{refused:?}");
+        assert!(!strict.exists(), "nothing written");
 
         let assets = dir.join("assets");
         let refused = export(file.to_str().unwrap(), assets.to_str().unwrap(), &target(Some("webm"), Some("ios")), io!());
