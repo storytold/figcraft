@@ -61,6 +61,19 @@ fn a_width_keeps_the_images_proportions() {
 }
 
 #[test]
+fn files_with_a_design_file_or_an_svg_among_them_change_nothing() {
+    let mut s = Session::new();
+    let pages = s.doc().unwrap().pages.len();
+    let before = layers(&s);
+    let other = base64::engine::general_purpose::STANDARD.encode(b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>");
+    for name in ["other.figcraft", "icon.svg"] {
+        let files = json!([{"data": png(), "name": "p.png"}, {"data": other, "name": name}]);
+        assert!(s.execute("file.import", &json!({"files": files})).is_err(), "{name}");
+        assert_eq!((s.doc().unwrap().pages.len(), layers(&s)), (pages, before), "{name}: nothing came in");
+    }
+}
+
+#[test]
 fn files_refuse_another_file_or_unknown_keys() {
     let mut s = Session::new();
     let one = json!({"data": png(), "name": "p.png"});

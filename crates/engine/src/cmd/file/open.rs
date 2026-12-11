@@ -366,6 +366,12 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
     Ok(out)
 }
 
+/// Whether `file.import` places the file `name` as an image layer (pictures, camera raw files and
+/// videos), not as an SVG frame or a design file's pages.
+fn places_as_image(name: &str) -> bool {
+    !matches!(ext(name).as_str(), "svg" | "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd")
+}
+
 /// Space between the files `file.import {files}` places side by side.
 const PLACE_ALL_GAP: f64 = 20.0;
 
@@ -378,14 +384,21 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     if ["path", "data", "target", "width"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad(CMD, "pass `files`, or `path` or `data` for one file"));
     }
-    let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-    let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
-    let (mut ids, mut warnings) = (Vec::new(), Vec::new());
+    // Every entry is checked before any is imported: a refused list changes nothing.
     for f in files {
         let entry = f.as_object().ok_or_else(|| bad(CMD, "each of `files` is {path} or {data, name}"))?;
         if let Some(k) = entry.keys().find(|k| !matches!(k.as_str(), "path" | "data" | "name")) {
             return Err(bad(CMD, format!("`files` entries take path, data and name, not `{k}`")));
         }
+        let name = string(f, "path").or_else(|| string(f, "name")).unwrap_or_else(|| "import.png".into());
+        if !places_as_image(&name) {
+            return Err(bad(CMD, format!("`files` takes images only, not {}", file_stem(&name))));
+        }
+    }
+    let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+    let (mut ids, mut warnings) = (Vec::new(), Vec::new());
+    for f in files {
         let mut one = f.clone();
         one["x"] = json!(x);
         one["y"] = json!(y);
@@ -424,12 +437,10 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let page = s.page()?;
     let (x, y) = (num(p, "x"), num(p, "y"));
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-    let kind = ext(&name);
-    let image = !matches!(kind.as_str(), "svg" | "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd");
-    if !image && (p.get("target").is_some() || p.get("width").is_some()) {
+    if !places_as_image(&name) && (p.get("target").is_some() || p.get("width").is_some()) {
         return Err(bad("file.import", "`target` and `width` are for images"));
     }
-    match kind.as_str() {
+    match ext(&name).as_str() {
         "svg" => {
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));

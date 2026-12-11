@@ -24,6 +24,12 @@ pub trait Services {
     fn pick_open_contents(&mut self, _title: &str, _exts: &[&str]) -> Option<ContentsFuture> {
         None
     }
+    /// [`Services::pick_open_contents`] for one or more files at once (Place image); never an
+    /// empty list. By default one file, through `pick_open_contents`.
+    fn pick_open_contents_many(&mut self, title: &str, exts: &[&str]) -> Option<ManyContentsFuture> {
+        let one = self.pick_open_contents(title, exts)?;
+        Some(Box::pin(async move { one.await.map(|file| vec![file]) }))
+    }
     fn pick_save(&mut self, _title: &str, _name: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
     }
@@ -210,6 +216,10 @@ pub type TextFuture = Pin<Box<dyn Future<Output = Result<Option<String>, ()>>>>;
 /// was cancelled, `Err` with what to tell the user when the file couldn't be read.
 pub type ContentsFuture = Pin<Box<dyn Future<Output = Option<Result<(String, Vec<u8>), String>>>>>;
 
+/// The files [`Services::pick_open_contents_many`] picked, each read as
+/// [`ContentsFuture`]'s file is; `None` when the picker was cancelled.
+pub type ManyContentsFuture = Pin<Box<dyn Future<Output = Option<Vec<Result<(String, Vec<u8>), String>>>>>>;
+
 /// A dropped file's contents, read once they arrive (`Err`: what to tell the user when they
 /// couldn't be read).
 pub type ReadFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>>>>;
@@ -226,26 +236,40 @@ pub(crate) enum Picked {
     Paths(Vec<PathBuf>),
     Contents(String, Vec<u8>),
     Unreadable(String),
+    /// Several files' names and contents ([`Services::pick_open_contents_many`]), or why each
+    /// couldn't be read.
+    Several(Vec<Result<(String, Vec<u8>), String>>),
 }
 
 impl Picked {
     /// The file as `file.open` and `file.import` take it (`Err`: what to tell the user instead);
     /// of several, the first.
     pub(crate) fn file_params(self) -> Result<Value, String> {
-        self.files().map(|files| files.into_iter().next().unwrap_or_else(|| json!({})))
+        let (files, unread) = self.files();
+        files.into_iter().next().ok_or_else(|| unread.join("\n"))
     }
 
-    /// Every file picked, each as [`Picked::file_params`] gives it.
-    pub(crate) fn files(self) -> Result<Vec<Value>, String> {
+    /// Every file picked, each as [`Picked::file_params`] gives it, and what to tell the user about
+    /// those that couldn't be read.
+    pub(crate) fn files(self) -> (Vec<Value>, Vec<String>) {
+        use base64::Engine as _;
         let path = |p: &PathBuf| json!({"path": p.to_string_lossy()});
+        let contents = |name: String, bytes: Vec<u8>| json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes), "name": name});
         match self {
-            Picked::Path(p) => Ok(vec![path(&p)]),
-            Picked::Paths(paths) => Ok(paths.iter().map(path).collect()),
-            Picked::Contents(name, bytes) => {
-                use base64::Engine as _;
-                Ok(vec![json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes), "name": name})])
+            Picked::Path(p) => (vec![path(&p)], Vec::new()),
+            Picked::Paths(paths) => (paths.iter().map(path).collect(), Vec::new()),
+            Picked::Contents(name, bytes) => (vec![contents(name, bytes)], Vec::new()),
+            Picked::Unreadable(why) => (Vec::new(), vec![why]),
+            Picked::Several(read) => {
+                let (mut files, mut unread) = (Vec::new(), Vec::new());
+                for file in read {
+                    match file {
+                        Ok((name, bytes)) => files.push(contents(name, bytes)),
+                        Err(why) => unread.push(why),
+                    }
+                }
+                (files, unread)
             }
-            Picked::Unreadable(why) => Err(why),
         }
     }
 }

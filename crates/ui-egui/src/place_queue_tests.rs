@@ -21,13 +21,49 @@ fn png() -> String {
 
 /// Three images waiting, and a 100×100 rectangle in the middle of the view.
 fn setup() -> (Ui, NodeId) {
+    setup_with((0..3).map(|i| json!({"data": png(), "name": format!("p{i}.png")})).collect())
+}
+
+/// [`setup`] with `files` waiting.
+fn setup_with(files: Vec<Value>) -> (Ui, NodeId) {
     let mut u = Ui::new(Session::new());
     let c = u.app.to_page(u.app.canvas.rect.center());
     let rect = u.app.run("shape.rectangle", json!({"x": c.x - 50.0, "y": c.y - 50.0, "width": 100, "height": 100})).unwrap();
-    let files: Vec<Value> = (0..3).map(|i| json!({"data": png(), "name": format!("p{i}.png")})).collect();
     crate::place_queue::start(&mut u.app, files);
     u.frame(vec![]);
     (u, NodeId(rect["id"].as_u64().unwrap()))
+}
+
+/// Three files waiting, the first of them no image at all.
+fn setup_with_a_broken_first() -> Ui {
+    let broken = json!({"data": base64::engine::general_purpose::STANDARD.encode(b"not an image"), "name": "broken.png"});
+    setup_with(vec![broken, json!({"data": png(), "name": "a.png"}), json!({"data": png(), "name": "b.png"})]).0
+}
+
+/// The bounds of the layer placed last.
+fn last_placed(u: &Ui) -> figcraft_geom::Rect {
+    let ds = u.app.session.ds().unwrap();
+    let placed = *ds.doc.node(ds.page).unwrap().children.last().unwrap();
+    ds.doc.world_bounds(placed).unwrap()
+}
+
+/// Hover over `p` until the next image's thumbnail (made on a thread) has read its proportions.
+fn wait_for_thumbnail(u: &mut Ui, p: Pos2) {
+    for _ in 0..500 {
+        u.frame(vec![Event::PointerMoved(p)]);
+        if crate::place_queue::next_aspect(&u.app).is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the thumbnail was never made");
+}
+
+/// Drag from `from` to `to` and let go there.
+fn drag(u: &mut Ui, from: Pos2, to: Pos2) {
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
 }
 
 fn layers(u: &Ui) -> usize {
@@ -114,4 +150,86 @@ fn place_all_places_the_rest_in_one_undo_step() {
     assert!(u.app.canvas.placing.is_none());
     u.app.run("edit.undo", json!({}));
     assert_eq!(layers(&u), before);
+}
+
+#[test]
+fn an_image_that_cannot_be_placed_stays_next_in_the_queue() {
+    let mut u = setup_with_a_broken_first();
+    let before = layers(&u);
+    let p = spot(&u, 0);
+    click(&mut u, p);
+    assert_eq!(layers(&u), before, "nothing was placed");
+    assert_eq!(crate::place_queue::waiting(&u.app), 3, "the queue keeps all three");
+}
+
+#[test]
+fn place_all_with_an_image_that_cannot_be_placed_keeps_the_queue() {
+    let mut u = setup_with_a_broken_first();
+    let before = layers(&u);
+    crate::place_queue::place_all(&mut u.app);
+    u.frame(vec![]);
+    assert_eq!(layers(&u), before, "nothing was placed");
+    assert_eq!(crate::place_queue::waiting(&u.app), 3, "the queue keeps all three");
+}
+
+/// A drag mostly down places the image as tall as the drag, at its proportions, in the box its
+/// preview showed; one up and to the left places it with its far corner at the press.
+#[test]
+fn a_drag_in_any_direction_places_the_image_in_the_box_it_previewed() {
+    let (mut u, _) = setup();
+    let zoom = u.app.session.ds().unwrap().view.zoom as f32;
+    let from = u.app.canvas.rect.left_top() + vec2(60.0, 80.0);
+    wait_for_thumbnail(&mut u, from);
+    let to = from + vec2(10.0, 200.0);
+    let shown = crate::place_queue::drag_box(from, to, crate::place_queue::next_aspect(&u.app));
+    drag(&mut u, from, to);
+    let b = last_placed(&u);
+    assert!((b.height() as f32 - 200.0 / zoom).abs() < 1.0, "as tall as the drag: {b:?}");
+    assert!((b.width() as f32 - shown.width() / zoom).abs() < 1.0 && b.width() > b.height() * 1.9, "at its proportions: {b:?}");
+    let press = spot(&u, 2) + vec2(300.0, 0.0);
+    wait_for_thumbnail(&mut u, press);
+    drag(&mut u, press, press - vec2(150.0, 20.0));
+    let b = last_placed(&u);
+    let corner = u.app.to_page(press);
+    assert!((b.x1 - corner.x).abs() < 1.0 && (b.y1 - corner.y).abs() < 1.0, "its far corner at the press: {b:?} {corner:?}");
+    assert!((b.width() as f32 - 150.0 / zoom).abs() < 1.0, "as wide as the drag: {b:?}");
+}
+
+#[test]
+fn a_click_on_a_boolean_shape_fills_it() {
+    let (mut u, _) = setup();
+    let c = u.app.to_page(u.app.canvas.rect.center());
+    let (x, y) = (c.x - 300.0, c.y);
+    let id = |v: Value| NodeId(v["id"].as_u64().unwrap());
+    let a = id(u.app.run("shape.rectangle", json!({"x": x - 50.0, "y": y - 50.0, "width": 80, "height": 80})).unwrap());
+    let b = id(u.app.run("shape.rectangle", json!({"x": x - 20.0, "y": y - 20.0, "width": 80, "height": 80})).unwrap());
+    let union = id(u.app.run("bool.union", json!({"ids": [a, b]})).unwrap());
+    u.frame(vec![]);
+    let p = u.app.to_screen(x, y);
+    click(&mut u, p);
+    let fill = u.app.session.doc().unwrap().node(union).unwrap().fills.last().map(|f| f.kind.clone());
+    assert!(matches!(fill, Some(PaintKind::Image(_))), "the boolean takes the image");
+}
+
+/// The browser hands over the files' contents.
+struct BrowserPicks(Vec<Result<(String, Vec<u8>), String>>);
+
+impl crate::Services for BrowserPicks {
+    fn pick_open_contents_many(&mut self, _title: &str, _exts: &[&str]) -> Option<crate::ManyContentsFuture> {
+        Some(Box::pin(std::future::ready(Some(self.0.clone()))))
+    }
+}
+
+/// Picking several images in the browser starts the queue with those it could read, and says why
+/// the others weren't.
+#[test]
+fn several_images_picked_in_the_browser_wait_in_the_queue() {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(png()).unwrap();
+    let mut picks: Vec<_> = (0..3).map(|i| Ok((format!("p{i}.png"), bytes.clone()))).collect();
+    picks.push(Err("Couldn't read big.png.".to_string()));
+    let mut app = crate::FigApp::new(Session::new(), Box::new(BrowserPicks(picks)));
+    app.import_dialog(true);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(crate::place_queue::waiting(&app), 3);
+    assert_eq!(app.ui.last_error.as_deref(), Some("Couldn't read big.png."));
 }

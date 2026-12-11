@@ -1,14 +1,17 @@
 //! Several images picked with Place image wait in a placement queue: each click on the canvas
-//! places the next one there, a drag places it as wide as the drag, and a click on a shape makes it
-//! that shape's fill. The pointer carries the next image's thumbnail and how many are left; Escape
-//! drops the rest, and Place all places them all side by side in one step (`file.import {files}`).
+//! places the next one there, a drag places it in the box the drag spans at the image's
+//! proportions, and a click on a shape makes it that shape's fill. The pointer carries the next
+//! image's thumbnail and how many are left; Escape drops the rest, and Place all places them all
+//! side by side in one step (`file.import {files}`). An image leaves the queue only once it is
+//! placed: one that can't be keeps its place, and the user is told why.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Stroke, StrokeKind, vec2};
-use figcraft_doc::NodeId;
+use figcraft_doc::{NodeId, NodeKind};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -29,10 +32,28 @@ pub struct Queue {
     files: VecDeque<Value>,
     /// Where the press that places the next image began (screen), while it is held.
     press: Option<Pos2>,
-    /// The next image's thumbnail (`None`: it can't be shown), and how many were placed when it
-    /// was made: it is the next image's while that count holds.
-    thumb: Option<(usize, Option<egui::TextureHandle>)>,
+    /// The next image's thumbnail, and how many were placed when it was started: it is the next
+    /// image's while that count holds.
+    thumb: Option<(usize, Thumb)>,
     placed: usize,
+}
+
+/// A queued image's thumbnail: made on a thread of its own, so a large file doesn't hold up the
+/// canvas, then kept.
+enum Thumb {
+    Making(mpsc::Receiver<Option<Preview>>),
+    /// `texture`: `None` when the picture can't be shown; `aspect` (width over height): `None`
+    /// when its size can't be read.
+    Made {
+        texture: Option<egui::TextureHandle>,
+        aspect: Option<f32>,
+    },
+}
+
+/// What a thumbnail is made from: the picture at thumbnail size, and the image's proportions.
+struct Preview {
+    image: Option<egui::ColorImage>,
+    aspect: f32,
 }
 
 /// Place the picked `files`: one at once, as an import does; several wait in the queue.
@@ -89,41 +110,69 @@ pub(super) fn input(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response
     true
 }
 
-/// Place the next image for a press at `from` let go at `to` (screen points).
+/// The box a drag from `from` to `to` places an image of proportions `aspect` (width over height)
+/// in, on the screen: from the press towards the pointer, as large as the drag reaches across or
+/// down, whichever is further. Without the proportions, the dragged area itself.
+pub(crate) fn drag_box(from: Pos2, to: Pos2, aspect: Option<f32>) -> Rect {
+    let d = to - from;
+    let Some(aspect) = aspect.filter(|a| a.is_finite() && *a > 0.0) else { return Rect::from_two_pos(from, to) };
+    let width = d.x.abs().max(d.y.abs() * aspect);
+    Rect::from_two_pos(from, from + vec2(width.copysign(d.x), (width / aspect).copysign(d.y)))
+}
+
+/// Place the next image for a press at `from` let go at `to` (screen points). It leaves the queue
+/// only once it is placed.
 fn place_next(app: &mut FigApp, from: Pos2, to: Pos2) {
-    let (a, b) = (app.to_page(from), app.to_page(to));
     let target = shape_at(app, from);
-    let Some(q) = app.canvas.placing.as_mut() else { return };
-    let Some(mut file) = q.files.pop_front() else { return };
-    q.placed += 1;
+    let aspect = next_aspect(app);
+    let Some(mut file) = app.canvas.placing.as_ref().and_then(|q| q.files.front().cloned()) else { return };
     if from.distance(to) > DRAG_PX {
-        file["x"] = json!(a.x.min(b.x));
-        file["y"] = json!(a.y.min(b.y));
-        file["width"] = json!((b.x - a.x).abs().max(1.0));
+        let b = drag_box(from, to, aspect);
+        let (min, max) = (app.to_page(b.min), app.to_page(b.max));
+        file["x"] = json!(min.x);
+        file["y"] = json!(min.y);
+        file["width"] = json!((max.x - min.x).max(1.0));
     } else if let Some(shape) = target {
         file["target"] = json!(shape);
     } else {
-        file["x"] = json!(a.x);
-        file["y"] = json!(a.y);
+        let at = app.to_page(from);
+        file["x"] = json!(at.x);
+        file["y"] = json!(at.y);
     }
-    if q.files.is_empty() {
-        app.canvas.placing = None;
+    if app.run_user("file.import", file).is_none() {
+        return;
     }
-    app.run_user("file.import", file);
+    if let Some(q) = app.canvas.placing.as_mut() {
+        q.files.pop_front();
+        q.placed += 1;
+        if q.files.is_empty() {
+            app.canvas.placing = None;
+        }
+    }
 }
 
-/// The shape under `at` (screen) that a click fills with the next image.
+/// The layer under `at` (screen) that a click fills with the next image: one that takes an image
+/// fill ([`figcraft_engine::cmd::create::accepts_image_fill`]), except a frame (the image goes
+/// over it), text and a line. A shape inside a boolean draws only as part of it: the outermost
+/// boolean around it takes the image.
 fn shape_at(app: &FigApp, at: Pos2) -> Option<NodeId> {
     let ds = app.session.ds().ok()?;
-    let id = app.session.hit_pick(&ds.doc, ds.page, app.to_page(at), 2.0 / ds.view.zoom.max(1e-6), true)?;
+    let hit = app.session.hit_pick(&ds.doc, ds.page, app.to_page(at), 2.0 / ds.view.zoom.max(1e-6), true)?;
+    let boolean = |a: &&NodeId| ds.doc.node(**a).is_some_and(|n| matches!(n.kind, NodeKind::BooleanOp { .. }));
+    let id = ds.doc.ancestors(hit).iter().rev().find(boolean).copied().unwrap_or(hit);
     let kind = &ds.doc.node(id)?.kind;
-    (kind.is_shape() && !matches!(kind, figcraft_doc::NodeKind::Line)).then_some(id)
+    let fills =
+        figcraft_engine::cmd::create::accepts_image_fill(kind) && !kind.is_frame_like() && !matches!(kind, NodeKind::Text(_) | NodeKind::Line);
+    fills.then_some(id)
 }
 
-/// Place every image still waiting, side by side in the middle of the view, in one step.
+/// Place every image still waiting, side by side in the middle of the view, in one step. Nothing
+/// leaves the queue unless all of them are placed.
 pub(crate) fn place_all(app: &mut FigApp) {
-    let Some(q) = app.canvas.placing.take() else { return };
-    app.run_user("file.import", json!({"files": Vec::from(q.files)}));
+    let Some(files) = app.canvas.placing.as_ref().map(|q| q.files.iter().cloned().collect::<Vec<_>>()) else { return };
+    if app.run_user("file.import", json!({"files": files})).is_some() {
+        app.canvas.placing = None;
+    }
 }
 
 /// The bar over the canvas while images wait: how many, Place all and Cancel.
@@ -150,17 +199,17 @@ pub fn banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
 }
 
 /// By the pointer: the next image's thumbnail and how many are left; the shape a click would fill
-/// outlined, and a drag's area while one is under way.
+/// outlined, and while a drag is under way the box the image will take.
 pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     let ctx = painter.ctx().clone();
     let Some(at) = ctx.input(|i| i.pointer.hover_pos()).filter(|p| app.canvas.rect.contains(*p)) else { return };
-    let thumb = thumb(app, &ctx);
+    let (thumb, aspect) = thumb(app, &ctx);
     let Some(q) = app.canvas.placing.as_ref() else { return };
     let (n, press) = (q.files.len(), q.press);
     let accent = crate::theme::canvas_accent(&ctx);
     match press.filter(|p| p.distance(at) > DRAG_PX) {
         Some(from) => {
-            painter.rect_stroke(Rect::from_two_pos(from, at), CornerRadius::ZERO, Stroke::new(1.0, accent), StrokeKind::Inside);
+            painter.rect_stroke(drag_box(from, at, aspect), CornerRadius::ZERO, Stroke::new(1.0, accent), StrokeKind::Inside);
         }
         None => {
             if let Some(b) = shape_at(app, at).and_then(|id| app.session.doc().ok()?.world_bounds(id)) {
@@ -191,34 +240,85 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     painter.text(badge, Align2::CENTER_CENTER, n.to_string(), semibold(10.0), t.accent_on);
 }
 
-/// The next image's thumbnail, made once for it.
-fn thumb(app: &mut FigApp, ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let q = app.canvas.placing.as_mut()?;
-    if let Some((placed, tex)) = &q.thumb
-        && *placed == q.placed
-    {
-        return tex.clone();
+/// The next image's proportions (width over height), once its thumbnail has read them.
+pub(crate) fn next_aspect(app: &FigApp) -> Option<f32> {
+    let q = app.canvas.placing.as_ref()?;
+    match &q.thumb {
+        Some((placed, Thumb::Made { aspect, .. })) if *placed == q.placed => *aspect,
+        _ => None,
     }
-    let side = f64::from(THUMB_PX * ctx.pixels_per_point());
-    let tex = q.files.front().and_then(file_bytes).and_then(|bytes| {
-        let (w, h) = figcraft_render::images::dimensions(&bytes)?;
-        let data = figcraft_doc::ImageData::new(Arc::new(bytes), w, h);
-        // Its own cache key: a queued file isn't one of the document's images.
-        let key = format!("place-queue/{}/{}", q.serial, q.placed);
-        let profile = figcraft_color::ColorProfile::Srgb;
-        let pix = figcraft_render::images::shown(&key, Some(&data), &figcraft_color::ImageFilters::default(), profile, side)?;
-        Some(ctx.load_texture("place-queue-thumb", crate::render_worker::screen_image(&pix, profile), egui::TextureOptions::LINEAR))
-    });
-    q.thumb = Some((q.placed, tex.clone()));
-    tex
 }
 
-/// A queued file's contents: its `data`, or the file at its `path`.
+/// The next image's thumbnail and proportions: started for it once, then `None` until made.
+fn thumb(app: &mut FigApp, ctx: &egui::Context) -> (Option<egui::TextureHandle>, Option<f32>) {
+    let Some(q) = app.canvas.placing.as_mut() else { return (None, None) };
+    if q.thumb.as_ref().is_none_or(|(placed, _)| *placed != q.placed) {
+        let Some(file) = q.files.front().cloned() else { return (None, None) };
+        // Its own cache key: a queued file isn't one of the document's images.
+        let key = format!("place-queue/{}/{}", q.serial, q.placed);
+        q.thumb = Some((q.placed, make(ctx, file, key)));
+    }
+    let Some((_, t)) = q.thumb.as_mut() else { return (None, None) };
+    if let Thumb::Making(rx) = t {
+        *t = match rx.try_recv() {
+            Ok(preview) => made(ctx, preview),
+            Err(mpsc::TryRecvError::Empty) => return (None, None),
+            Err(mpsc::TryRecvError::Disconnected) => made(ctx, None),
+        };
+    }
+    match t {
+        Thumb::Made { texture, aspect } => (texture.clone(), *aspect),
+        Thumb::Making(_) => (None, None),
+    }
+}
+
+/// Start the thumbnail of queued `file` on a thread of its own; the window is woken once it's made.
+#[cfg(not(target_arch = "wasm32"))]
+fn make(ctx: &egui::Context, file: Value, key: String) -> Thumb {
+    let (tx, rx) = mpsc::channel();
+    let (wake, side) = (ctx.clone(), f64::from(THUMB_PX * ctx.pixels_per_point()));
+    let work = move || {
+        let _ = tx.send(preview(&file, &key, side));
+        wake.request_repaint();
+    };
+    match std::thread::Builder::new().name("figcraft-place-thumb".into()).stack_size(figcraft_render::RENDER_STACK).spawn(work) {
+        Ok(_) => Thumb::Making(rx),
+        Err(_) => made(ctx, None),
+    }
+}
+
+/// The browser has no threads to spare: the thumbnail is made here, from contents already read.
+#[cfg(target_arch = "wasm32")]
+fn make(ctx: &egui::Context, file: Value, key: String) -> Thumb {
+    let (tx, rx) = mpsc::channel();
+    let _ = tx.send(preview(&file, &key, f64::from(THUMB_PX * ctx.pixels_per_point())));
+    Thumb::Making(rx)
+}
+
+fn made(ctx: &egui::Context, preview: Option<Preview>) -> Thumb {
+    let aspect = preview.as_ref().map(|p| p.aspect);
+    let texture = preview.and_then(|p| p.image).map(|img| ctx.load_texture("place-queue-thumb", img, egui::TextureOptions::LINEAR));
+    Thumb::Made { texture, aspect }
+}
+
+/// Queued `file`'s picture at most `side` pixels across, and its proportions.
+fn preview(file: &Value, key: &str, side: f64) -> Option<Preview> {
+    let bytes = file_bytes(file)?;
+    let (w, h) = figcraft_render::images::dimensions(&bytes).filter(|(w, h)| *w > 0 && *h > 0)?;
+    let data = figcraft_doc::ImageData::new(Arc::new(bytes), w, h);
+    let profile = figcraft_color::ColorProfile::Srgb;
+    let image = figcraft_render::images::shown(key, Some(&data), &figcraft_color::ImageFilters::default(), profile, side)
+        .map(|pix| crate::render_worker::screen_image(&pix, profile));
+    Some(Preview { image, aspect: w as f32 / h as f32 })
+}
+
+/// A queued file's contents: its `data`, or the file at its `path`, read as an import reads an
+/// image (no larger than a document takes one, and only a regular file).
 fn file_bytes(file: &Value) -> Option<Vec<u8>> {
     use base64::Engine as _;
     match (file["data"].as_str(), file["path"].as_str()) {
-        (Some(data), _) => base64::engine::general_purpose::STANDARD.decode(data).ok(),
-        (None, Some(path)) => std::fs::read(path).ok(),
+        (Some(data), _) => base64::engine::general_purpose::STANDARD.decode(data.split_once(',').map_or(data, |(_, b)| b).trim()).ok(),
+        (None, Some(path)) => figcraft_engine::file_access::read_capped(path, figcraft_doc::ImageData::MAX_BYTES).ok(),
         _ => None,
     }
 }

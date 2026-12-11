@@ -2,7 +2,7 @@
 
 use figcraft_engine::Session;
 use figcraft_engine::cmd::file::FileSnapshot;
-use figcraft_ui_egui::{ContentsFuture, Delivery, FigApp, Services, TextFuture};
+use figcraft_ui_egui::{ContentsFuture, Delivery, FigApp, ManyContentsFuture, Services, TextFuture};
 use wasm_bindgen::JsCast as _;
 
 const CANVAS_ID: &str = "figcraft_canvas";
@@ -397,6 +397,16 @@ impl Services for WebServices {
             })
         }))
     }
+    /// [`Self::pick_open_contents`] with the input taking several files.
+    fn pick_open_contents_many(&mut self, _title: &str, exts: &[&str]) -> Option<ManyContentsFuture> {
+        let accept = exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(",");
+        Some(Box::pin(async move {
+            pick_files(&accept, true).await.unwrap_or_else(|e| {
+                log::error!("couldn't open files: {e:?}");
+                None
+            })
+        }))
+    }
     fn downloads(&self) -> bool {
         true
     }
@@ -538,23 +548,36 @@ impl Services for WebServices {
 /// name; `None` when the picker is cancelled, `Some(Err)` with what to tell the user when the file
 /// can't be read.
 async fn pick_file(accept: &str) -> Result<Option<Result<(String, Vec<u8>), String>>, wasm_bindgen::JsValue> {
+    Ok(pick_files(accept, false).await?.and_then(|files| files.into_iter().next()))
+}
+
+/// [`pick_file`] for one or, when `multiple`, several files: each read in turn, in the order the
+/// picker lists them; `None` when the picker is cancelled or picked nothing.
+async fn pick_files(accept: &str, multiple: bool) -> Result<Option<Vec<Result<(String, Vec<u8>), String>>>, wasm_bindgen::JsValue> {
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
     let body = document.body().ok_or("no body")?;
     let input: web_sys::HtmlInputElement = document.create_element("input")?.dyn_into()?;
     input.set_type("file");
     input.set_accept(accept);
+    input.set_multiple(multiple);
     input.set_hidden(true);
     // Some browsers (older Safari) open the picker only for an input in the page.
     body.append_child(&input)?;
     let (closed, picker) = PickerClosed::new(&window, input.clone());
     input.click();
     let result = wasm_bindgen_futures::JsFuture::from(closed).await;
-    let file = input.files().and_then(|files| files.get(0));
+    let files: Vec<web_sys::File> = input.files().map(|files| (0..files.length()).filter_map(|i| files.get(i)).collect()).unwrap_or_default();
     drop(picker);
     result?;
-    let Some(file) = file else { return Ok(None) };
-    Ok(Some(read_file(&file).await.map(|bytes| (file.name(), bytes))))
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut read = Vec::with_capacity(files.len());
+    for file in &files {
+        read.push(read_file(file).await.map(|bytes| (file.name(), bytes)));
+    }
+    Ok(Some(read))
 }
 
 /// The contents of a file the browser handed over, or why they can't be read.

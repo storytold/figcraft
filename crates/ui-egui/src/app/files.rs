@@ -194,8 +194,8 @@ impl FigApp {
         self.start_pick(
             |services| -> PickFuture {
                 let title = i18n::tr("Place image");
-                match services.pick_open_contents(title, &exts) {
-                    Some(read) => picked_contents(read),
+                match services.pick_open_contents_many(title, &exts) {
+                    Some(read) => Box::pin(async move { read.await.map(Picked::Several) }),
                     None => {
                         let pick = services.pick_open_many(title, &exts);
                         Box::pin(async move { pick.await.map(Picked::Paths) })
@@ -203,9 +203,13 @@ impl FigApp {
                 }
             },
             true,
-            |app, picked| match picked.files() {
-                Ok(files) => crate::place_queue::start(app, files),
-                Err(why) => app.show_error(why),
+            |app, picked| {
+                // Those that could be read are placed; the user is told about the others.
+                let (files, unread) = picked.files();
+                if !unread.is_empty() {
+                    app.show_error(unread.join("\n"));
+                }
+                crate::place_queue::start(app, files);
             },
         );
     }
