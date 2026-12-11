@@ -460,6 +460,18 @@ whatever FigCraft's settings say, as above.
   `isolation:isolate`, a PDF isolated group). Plus darker is exact in renders and pixel exports;
   PDF has no such mode (multiply) and SVG writes the CSS `plus-darker` keyword. Inspecting a layer
   reports a paint's `blend` when it isn't normal.
+- **Fills hidden from exports**: a fill with `showInExport: false` (`fill.set {index,
+  showInExport}`, also on a vector's `regions`, or in a paint passed to `node.set {fills}` or a
+  text's `textFills`) still draws on the canvas, but the PNG, JPG, WebP, SVG, PDF and Vector
+  Drawable exports, the Export panel's preview and Copy as PNG leave it out, so an export of a
+  frame is transparent where that fill was (white in a JPG). Screenshots (`screenshot`), the
+  component playground's preview and an offline prototype (`file.exportPrototypeHtml`) show it,
+  as the canvas does. Each fill row, and the Fill row of a selected text range, has a "Hide from
+  exports" toggle button for it. Inspecting a layer reports the flag on such a fill, so a fill read
+  and written back keeps it. A Penpot export keeps it for a frame whose fills are all hidden from
+  exports, through Penpot's frame setting, and a Penpot import reads that setting back. `.fig` files
+  have no such setting, and Penpot has none for other layers or for some of a frame's fills: those
+  exports write the fill as an ordinary one and say so in their `warnings`.
 - **Drop shadows** hide behind what their layer covers, its fills (translucent and 0% ones too)
   and strokes, unless the effect has `showBehind: true`; groups, and layers whose pixels a layer
   blur or texture moves, hide them behind their pixels instead. SVG exports cut them out the same

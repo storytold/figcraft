@@ -305,8 +305,10 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
         let first = it.next()?;
         it.all(|f| f == first).then_some(first)
     });
+    // The paint the row shows can be kept out of exports, as on a fill row.
+    let shown = fills.as_ref().and_then(|f| f.first()).is_some();
     row(ui, 32.0, |ui| {
-        let w = ui.available_width() - 28.0;
+        let w = ui.available_width() - if shown { 56.0 } else { 28.0 };
         let (r, _) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::hover());
         ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
         let sw = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
@@ -322,7 +324,16 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
                         widgets::text_field_inline(&mut child, Id::unique("range_hex"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
                         && let Some(nc) = figcraft_color::Color::from_hex_or_name(&h)
                     {
-                        app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": [nc.to_css_hex()]}));
+                        // Only the colour changes, as `fill.set {color}` does: the paint keeps its
+                        // opacity, blend, visibility and export setting, and the list its others.
+                        let mut list = fills.clone().unwrap_or_default();
+                        if let Some(first) = list.first_mut() {
+                            first.kind = PaintKind::Solid { color: nc.with_alpha(1.0) };
+                            if nc.a < 1.0 {
+                                (first.opacity, first.color_alpha) = (nc.a, nc.a);
+                            }
+                        }
+                        app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": list}));
                     }
                 } else {
                     ui.painter().text(pos2(text_r.min.x, r.center().y), Align2::LEFT_CENTER, tr("Gradient"), regular(11.0), t.text);
@@ -332,6 +343,19 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
                 ui.painter().text(pos2(text_r.min.x, r.center().y), Align2::LEFT_CENTER, tr("Mixed"), regular(11.0), t.text_secondary);
                 let response = ui.interact(r, Id::unique("range_mixed"), Sense::click());
                 app.picker_control(crate::colorpicker::PickerTarget::TextRange { id, start, end }, &response);
+            }
+        }
+        if let Some(mut list) = fills.clone()
+            && let Some(first) = list.first_mut()
+        {
+            let label = tr("Hide from exports");
+            let hidden = !first.show_in_export;
+            let r = icons::button(ui, Icon::Export, 24.0, hidden, label);
+            crate::a11y::toggle(&r, label, hidden);
+            if r.clicked() {
+                // The whole list goes back, so the paints keep everything else they have.
+                first.show_in_export = hidden;
+                app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": list}));
             }
         }
         // Back to the layer's fill.
@@ -558,7 +582,8 @@ fn paint_row(
         None => shown.map_or_else(|| p.clone(), |c| Paint { kind: PaintKind::Solid { color: c }, ..p.clone() }),
     };
     let resp = row_target(ui, 32.0, highlight, |ui| {
-        let w = ui.available_width() - 60.0 - if animated { 32.0 } else { 0.0 };
+        // A fill row has a third button (hide from exports), 28 more with its gap.
+        let w = ui.available_width() - 60.0 - if fills { 28.0 } else { 0.0 } - if animated { 32.0 } else { 0.0 };
         let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), &display, w, |child, text_r| {
             let r = child.max_rect();
             // The variable bound to this paint's colour (its key on the layers: `fill` or `fills/<i>/color`).
@@ -630,13 +655,24 @@ fn paint_row(
             }
             None => {}
         }
-        // The row's two buttons are one group on the grid: 24 each, 4 between them.
-        let (toggle, remove) = widgets::tight_end(ui, |ui| {
+        // The row's buttons are one group on the grid: 24 each, 4 between them. A fill's first
+        // one keeps it on the canvas but out of exports: pressed while it is.
+        let (export, toggle, remove) = widgets::tight_end_n(ui, if fills { 3 } else { 2 }, |ui| {
+            let export = fills.then(|| {
+                let label = tr("Hide from exports");
+                let r = icons::button(ui, Icon::Export, 24.0, !p.show_in_export, label);
+                crate::a11y::toggle(&r, label, !p.show_in_export);
+                r.clicked()
+            });
             (
+                export.unwrap_or(false),
                 icons::button(ui, if p.visible { Icon::Eye } else { Icon::EyeOff }, 24.0, false, tr("Toggle visibility")).clicked(),
                 icons::button(ui, Icon::Minus, 24.0, false, tr("Remove")).clicked(),
             )
         });
+        if export {
+            app.run(cmd, json!({"ids": ids, "index": i, "showInExport": !p.show_in_export}));
+        }
         if toggle {
             app.run(cmd, json!({"ids": ids, "index": i, "visible": !p.visible}));
         }

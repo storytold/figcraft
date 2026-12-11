@@ -28,8 +28,8 @@ pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 use export::add_member;
 pub(super) use export::export_setting;
 pub use export::{
-    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs, export_scale,
-    exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes, safe_file_name,
+    ExportJob, backdrop_layers, copy_png, design_bytes, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs,
+    export_scale, exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes, safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use export_html::export_prototype_html;
@@ -388,8 +388,14 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// [`export_bytes_with`] and what the export changed or left out (Android Vector Drawable only;
-/// empty for the other formats).
+/// empty for the other formats). Fills hidden from exports are left out.
 pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
+    encode_file(&doc.for_export(), ids, setting, scale)
+}
+
+/// [`export_file`] with every fill drawn as the canvas draws it, fills hidden from exports
+/// included: for what shows the design rather than exporting it (an offline prototype's screens).
+fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
     let nothing = || EngineError::Disabled("file.export".into(), "nothing to export".into());
     if ids.is_empty() {
         return Err(nothing());

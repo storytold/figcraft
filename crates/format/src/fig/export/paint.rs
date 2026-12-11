@@ -11,6 +11,9 @@ impl<'d> Exporter<'d> {
     }
 
     fn paint(&mut self, p: &Paint, at: (bool, usize), bound: &Bound) -> Option<Kv<'static>> {
+        if !p.show_in_export {
+            self.warn("fills hidden from exports were written as ordinary fills: the format has no such setting");
+        }
         let mut f: Fields = vec![("visible", b(p.visible)), ("blendMode", e(blend_name(p.blend)))];
         let mut opacity = f64::from(p.opacity);
         match &p.kind {

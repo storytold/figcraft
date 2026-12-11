@@ -433,7 +433,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "fill.set",
             "Set fill",
-            "{ids?, index?, paint | color, opacity?, visible?, blend?, regions? (a vector's regions by index: their own fills, as the regions selected in edit mode)}",
+            "{ids?, index?, paint | color, opacity?, visible?, showInExport? (off: exports leave the fill out), blend?, regions? (a vector's regions by index: their own fills, as the regions selected in edit mode)}",
             true,
             |s, p| paint_set(s, p, true)
         ),
