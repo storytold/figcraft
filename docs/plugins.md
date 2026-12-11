@@ -841,8 +841,9 @@ again from each call back.
 - **Watchface layer names** (`theme-names`, API 2): checks the selected layers' names (or the
   whole page's) against our team's naming convention for a Theme Studio handoff — the
   `bg_`/`time_`/`date_`/`comp_`/`hand_`/`aod_`/`label_` prefixes. Check logs the findings and
-  remembers the checked scope with each layer's name; Fix renames only the suggested layers in
-  that scope still carrying that name, in one undo step.
+  remembers the checked scope with each layer's name for this panel/session only; Fix applies
+  to the last Check in this panel/session and renames only the suggested layers in that scope
+  still carrying that name, in one undo step.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and

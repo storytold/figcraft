@@ -5,12 +5,12 @@
 //! our design-organisation convention, not a Huawei rule: Theme Studio assigns its
 //! groups itself and slice names are its own numbered file names, so this only keeps
 //! our layers recognisable before export. Checking only logs the findings, returns
-//! them and remembers the checked layers; fixing renames just the layers with a known
-//! suggested name — and only from that last checked scope, in the document it was
-//! checked in, whatever is selected by then (one undo step, since one run is one undo
-//! step) — and leaves the rest for manual naming.
+//! them and remembers the checked layers for this panel/session only; fixing renames
+//! just the layers with a known suggested name — and only from that last checked
+//! scope, in the document it was checked in, whatever is selected by then (one undo
+//! step, since one run is one undo step) — and leaves the rest for manual naming.
 
-use figcraft_plugin_sdk::{Event, Input, Result, Value, call, close_ui, delete_setting, entry, json, log, notify, set_setting, setting, show_ui};
+use figcraft_plugin_sdk::{Event, Input, Result, Value, call, close_ui, entry, json, log, notify, show_ui};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -33,12 +33,6 @@ const MAX_LOG_BYTES: usize = 512 * 1024;
 
 /// A name in a log line is cut at this many characters (plus an ellipsis) when longer.
 const MAX_LOG_NAME_CHARS: usize = 60;
-
-/// The checked-scope setting, at most: settings are capped at 64 KB per plugin, so a
-/// scope whose JSON does not fit is kept only while this module stays loaded (see
-/// [`remember_scope`]).
-const MAX_SETTING_BYTES: usize = 60_000;
-const SETTING_SCOPE: &str = "checkedScope";
 
 /// The prefixes a name in our Theme Studio handoff convention may start with.
 const VALID_PREFIXES: &[&str] = &["bg_", "time_", "date_", "comp_", "hand_", "aod_", "label_"];
@@ -138,9 +132,11 @@ struct Scope {
     document: Option<u64>,
 }
 
-/// The last Check's scope while this module stays loaded (a panel session); a scope too
-/// large for the settings is remembered here only (see [`remember_scope`]). The guest is
-/// single-threaded, so this lock is never contended.
+/// The last Check's scope in this panel/session, while this module stays loaded. It is
+/// deliberately never persisted to settings: document ids restart from 1 in every
+/// process, so a scope saved across a restart could bind to a different document that
+/// happens to reuse the id (and the layer ids and names). The guest is single-threaded,
+/// so this lock is never contended.
 static CHECKED: Mutex<Option<Scope>> = Mutex::new(None);
 
 /// One run's log budget: [`LogBudget::emit`] stops logging past the line/byte caps, so
@@ -175,71 +171,23 @@ fn short(text: &str) -> String {
     }
 }
 
-/// `scope` as its settings value: the layer ids and the name each had at the Check,
-/// paired by position, plus how the scope was taken.
-fn scope_value(scope: &Scope) -> Value {
-    json!({
-        "ids": scope.views.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        "names": scope.views.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>(),
-        "wholePage": scope.whole_page,
-        "truncated": scope.truncated,
-        "document": scope.document,
-    })
-}
-
-/// The scope a settings value holds, if it is one: its (id, expected name) pairs — once
-/// each, in order — and whether they were the whole page, truncated at the layer limit.
-/// A value without paired names (the older ids-only shape) is not a scope: without the
-/// expected names a Fix could not tell this document's layers from another's.
-fn scope_from_value(value: &Value) -> Option<Scope> {
-    let ids = value.get("ids")?.as_array()?;
-    let names = value.get("names")?.as_array()?;
-    let mut seen = HashSet::new();
-    let mut views = Vec::new();
-    for (id, name) in ids.iter().zip(names.iter()) {
-        let (Some(id), Some(name)) = (id.as_u64(), name.as_str()) else {
-            continue;
-        };
-        if seen.insert(id) {
-            views.push((id, name.to_string()));
-        }
-    }
-    Some(Scope {
-        views,
-        whole_page: value.get("wholePage").and_then(Value::as_bool).unwrap_or(false),
-        truncated: value.get("truncated").and_then(Value::as_bool).unwrap_or(false),
-        document: value.get("document").and_then(Value::as_u64),
-    })
-}
-
-/// Remember `scan`'s layers as the scope Fix may touch: in this module while it stays
-/// loaded, and as a setting for later runs when it fits in the settings budget (an older
-/// setting is dropped when it does not, so a later Fix can never fall back to a stale
-/// scope). Returns whether the setting was stored.
-fn remember_scope(scan: &Scan) -> bool {
+/// Remember `scan`'s layers as the scope Fix may touch, for this panel/session only:
+/// the scope is never persisted (see [`CHECKED`]), so a Fix in a later run or process
+/// starts from no scope and asks for a fresh Check.
+fn remember_scope(scan: &Scan) {
     let scope = Scope { views: scan.views.clone(), whole_page: scan.whole_page, truncated: scan.truncated, document: scan.document };
-    let stored = scope_value(&scope);
-    let persisted = stored.to_string().len() <= MAX_SETTING_BYTES && set_setting(SETTING_SCOPE, &stored).is_ok();
-    if !persisted {
-        delete_setting(SETTING_SCOPE);
-    }
     match CHECKED.lock() {
         Ok(mut slot) => *slot = Some(scope),
         Err(poisoned) => *poisoned.into_inner() = Some(scope),
     }
-    persisted
 }
 
-/// The last checked scope: this session's first, then the remembered setting.
+/// The last checked scope of this panel/session, if a Check ran in it.
 fn remembered_scope() -> Option<Scope> {
-    let current = match CHECKED.lock() {
+    match CHECKED.lock() {
         Ok(slot) => slot.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
-    };
-    if let Some(scope) = current {
-        return Some(scope);
     }
-    setting(SETTING_SCOPE).and_then(|v| scope_from_value(&v))
 }
 
 /// The id of the document active for this run, from `doc.list` — the read-only command
@@ -616,9 +564,8 @@ fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value
     let scan = scan(selection, children, whole_page)?;
     let mut budget = LogBudget::new();
     report(&scan, 0, 0, &mut budget);
-    if !remember_scope(&scan) {
-        budget.emit("theme-names: the checked scope is too large to remember between runs; Fix works from it only while this panel stays open");
-    }
+    remember_scope(&scan);
+    budget.emit("theme-names: Fix applies to the last Check in this panel/session — it does not carry to a later standalone Fix run");
     notify(&format!("{} — nothing renamed", summary(&scan)));
     Ok(findings_json(&scan))
 }
@@ -628,12 +575,12 @@ fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value
 /// in the document the Check ran in, while each layer still carries the name the Check
 /// saw, so another document reusing its ids and names is never renamed from (one undo
 /// step for the run). Each rename is logged within the same budget as the findings;
-/// the rest is reported but untouched. Without a previous Check, or in another
-/// document, it renames nothing.
+/// the rest is reported but untouched. Without a previous Check in this panel/session,
+/// or in another document, it renames nothing.
 fn do_fix() -> Result<Value> {
     let Some(scope) = remembered_scope() else {
-        log("theme-names: Fix skipped — run Check first; Fix only renames layers from the last checked scope");
-        notify("Run Check first — Fix renames only layers from the last Check");
+        log("theme-names: Fix skipped — run Check first in this panel/session; Fix applies to the last Check in this panel/session");
+        notify("Run Check first in this panel/session — Fix applies to the last Check in this panel/session");
         return Ok(
             json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": true, "truncated": false, "incompleteScan": false}),
         );
@@ -697,13 +644,10 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
             let scan = scan(selection, children, whole_page)?;
             let mut budget = LogBudget::new();
             report(&scan, 0, 0, &mut budget);
-            if !remember_scope(&scan) {
-                budget
-                    .emit("theme-names: the checked scope is too large to remember between runs; Fix works from it only while this panel stays open");
-            }
+            remember_scope(&scan);
             panel(
                 &format!(
-                    "{} Nothing renamed yet — see the plugin log. Fix renames only within this checked scope, even if the selection changes.",
+                    "{} Nothing renamed yet — see the plugin log. Fix applies to the last Check in this panel/session, even if the selection changes.",
                     summary(&scan)
                 ),
                 &event.values,
@@ -713,7 +657,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
         "fix" => {
             let result = do_fix()?;
             let note = if result["needsCheck"].as_bool().unwrap_or(false) {
-                "Nothing renamed: run Check first — Fix only renames layers from the last checked scope.".to_string()
+                "Nothing renamed: run Check first in this panel/session — Fix applies to the last Check in this panel/session.".to_string()
             } else if result["wrongDocument"].as_bool().unwrap_or(false) {
                 "Nothing renamed: checked in another document — run Check again in this document.".to_string()
             } else {
@@ -750,7 +694,7 @@ fn run(input: Input) -> Result<Value> {
     }
     match input.command.as_str() {
         "panel" => panel(
-            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered with their names, in this document. Fix then renames only suggested layers from that checked scope whose name is unchanged since the Check (even if the selection changes), in one undo step; in another document it renames nothing. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
+            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered with their names, in this document. Fix applies to the last Check in this panel/session: it renames only suggested layers from that checked scope whose name is unchanged since the Check (even if the selection changes), in one undo step; in another document it renames nothing. A standalone Fix run has no scope of its own — Check in the same panel/session first. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
             &Value::Null,
         ),
         "fix" => do_fix(),
@@ -764,12 +708,29 @@ entry!(run);
 mod tests {
     use super::{
         Finding, LogBudget, Scan, Scope, analyze, escaped_len, finding_line, findings_json, partition_current, remember_scope, remembered_scope,
-        reported_count, scope_belongs, scope_from_value, scope_value, short, slugify,
+        reported_count, scope_belongs, short, slugify,
     };
 
     /// What `name` would be renamed to, if anything (the fix's suggestion).
     fn fix(name: &str) -> Option<String> {
         analyze(name).and_then(|(_, suggested)| suggested)
+    }
+
+    /// Serializes the tests that touch the one remembered scope, so they cannot race.
+    static SCOPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn scope_lock() -> std::sync::MutexGuard<'static, ()> {
+        match SCOPE_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn clear_scope() {
+        match super::CHECKED.lock() {
+            Ok(mut slot) => *slot = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
     }
 
     #[test]
@@ -856,30 +817,23 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_value_round_trips_its_views_once_each() {
-        let scope = Scope {
-            views: vec![(3, "steps".into()), (1, "BG Dial".into()), (2, "heart".into())],
-            whole_page: true,
-            truncated: true,
-            document: Some(7),
+    fn after_a_restart_fix_refuses_without_a_fresh_check() {
+        let _guard = scope_lock();
+        // A fresh instance (app restart, a new panel session, a standalone Fix run): no
+        // Check has run in it. Scopes are never persisted, so nothing — not an older
+        // build's saved scope in the settings, which no code reads back any more — can
+        // be renamed from; Fix asks for a fresh Check and renames nothing.
+        clear_scope();
+        let Ok(result) = super::do_fix() else {
+            panic!("Fix with no checked scope should answer, not fail");
         };
-        let parsed = scope_from_value(&scope_value(&scope));
-        assert_eq!(parsed, Some(scope), "ids, expected names, both flags and the document survive the setting");
-        let Some(deduped) =
-            scope_from_value(&figcraft_plugin_sdk::json!({"ids": [3, 1, 3, "x", 2], "names": ["a", "b", "dup", "bad", "c"], "wholePage": true}))
-        else {
-            panic!("a scope object should parse");
-        };
-        assert_eq!(deduped.views, [(3, "a".into()), (1, "b".into()), (2, "c".into())]);
-        assert!(deduped.whole_page && !deduped.truncated && deduped.document.is_none());
-        // The older ids-only shape has no expected names to bind a Fix to: not a scope.
-        assert!(scope_from_value(&figcraft_plugin_sdk::json!({"ids": [1, 2], "wholePage": true})).is_none());
-        assert!(scope_from_value(&figcraft_plugin_sdk::json!([1, 2])).is_none());
-        assert!(scope_from_value(&figcraft_plugin_sdk::Value::Null).is_none());
+        assert_eq!(result["needsCheck"].as_bool(), Some(true));
+        assert_eq!(result["renamed"].as_u64(), Some(0));
     }
 
     #[test]
     fn a_truncated_scan_carries_its_flag_into_the_remembered_scope() {
+        let _guard = scope_lock();
         let scan = Scan {
             checked: 2,
             findings: Vec::new(),
