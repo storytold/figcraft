@@ -9,7 +9,8 @@ use super::{
 pub fn variable_groups(n: &Node, src: &Node) -> Vec<&'static str> {
     let mut out = Vec::new();
     for (k, v) in &n.bound {
-        let Some(g) = binding_group(k) else { continue };
+        // One bound property says nothing of the instance's other property values.
+        let Some(g) = binding_group(k).filter(|g| *g != "props") else { continue };
         if src.bound.get(k) == Some(v) && !out.contains(&g) {
             out.push(g);
         }
@@ -17,12 +18,12 @@ pub fn variable_groups(n: &Node, src: &Node) -> Vec<&'static str> {
     out
 }
 
-/// The override group a variable binding key feeds (`None` for component property and layout
-/// grid bindings, which follow other rules).
+/// The override group a variable binding key feeds (`None` for layout grid bindings, which follow
+/// other rules).
 pub(super) fn binding_group(key: &str) -> Option<&'static str> {
     use crate::cmd::lists::{BoundList, list_binding};
     if key.starts_with(PROP_BINDING) {
-        return None;
+        return Some("props");
     }
     match list_binding(key).map(|(l, _, _)| l) {
         Some(BoundList::Fills) => Some("fills"),
