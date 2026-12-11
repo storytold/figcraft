@@ -91,7 +91,7 @@ pollster = "1"
 # EffectCraft and PhotoCraft) registers the handler behind a safe API (Objective-C interop needs
 # unsafe, which the workspace forbids). Pinned exactly: review the diff before bumping.
 [target.'cfg(target_os = "macos")'.dependencies]
-fmv-macos-events = "=0.1.0"
+fmv-macos-events = "=0.2.0"
 # Paste reads the clipboard's public.png as is, keeping the screen density a screenshot records.
 # `NSEvent`: the modifier keys held as the app starts (Shift skips the last session, start_shift.rs).
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSEvent"] }
