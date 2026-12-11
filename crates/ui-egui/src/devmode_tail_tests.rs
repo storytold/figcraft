@@ -465,6 +465,70 @@ fn two_notes_alike_stay_apart_and_delete_never_falls_through_to_the_layer() {
 }
 
 #[test]
+fn a_picked_note_removed_and_added_again_at_once_is_not_taken_for_its_twin() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    let note = |y: f64| json!({"id": b, "label": "Same", "position": {"x": 40.0, "y": y}});
+    for y in [0.0, 120.0] {
+        u.run("annotation.add", note(y));
+    }
+    u.frames(2, Vec::new);
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let first = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
+    u.button(first, true);
+    u.button(first, false);
+    // Elsewhere, in one batch: the picked note goes and the same note comes back last, so the list
+    // reads as before with the other one first.
+    u.run(
+        "command.batch",
+        json!({"commands": [
+            {"command": "annotation.remove", "params": {"id": b, "index": 0}},
+            {"command": "annotation.add", "params": note(0.0)},
+        ]}),
+    );
+    u.key(first, egui::Key::Delete);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(b));
+    assert_eq!(doc.node(b).unwrap().annotations.len(), 2, "neither note is removed");
+}
+
+#[test]
+fn a_measurement_picked_off_the_page_or_hidden_is_not_deleted() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 120, "height": 40, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": a, "to": b}));
+    let count = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().measurements.len();
+    let page = u.app.session.ds().unwrap().page;
+    // Picked with nothing selected, then another page shown: Delete there leaves it.
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let line = kept_line(&u, |_| true);
+    u.button(line, true);
+    u.button(line, false);
+    u.run("page.add", json!({}));
+    assert_ne!(u.app.session.ds().unwrap().page, page);
+    u.frame(vec![]);
+    u.key(line, egui::Key::Delete);
+    assert_eq!(count(&u), 1, "a measurement on another page stays");
+    // Picked, then a layer it measures to hidden: it no longer shows, and Delete leaves it.
+    u.run("page.select", json!({"id": page}));
+    u.frames(2, Vec::new);
+    u.button(line, true);
+    u.button(line, false);
+    u.run("node.set", json!({"id": b, "props": {"visible": false}}));
+    u.frame(vec![]);
+    u.key(line, egui::Key::Delete);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(count(&u), 1, "a hidden measurement stays");
+    assert!(doc.contains(a) && doc.contains(b));
+}
+
+#[test]
 fn a_callout_the_category_filter_hides_is_not_deleted() {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());

@@ -90,6 +90,11 @@ fn est_kind_bytes(kind: &NodeKind) -> usize {
     }
 }
 
+/// A measurement list's size: each one, with the bytes of its custom label.
+fn est_measurements_bytes(v: &[Measurement]) -> usize {
+    v.iter().fold(0usize, |a, m| a.saturating_add(size_of::<Measurement>()).saturating_add(m.label.as_ref().map_or(0, String::len)))
+}
+
 pub(super) fn est_node_bytes(n: &Node) -> usize {
     let ov: usize = n.overrides.iter().fold(0, |a, s| a.saturating_add(s.len()).saturating_add(24));
     size_of::<Node>()
@@ -106,7 +111,7 @@ pub(super) fn est_node_bytes(n: &Node) -> usize {
         .saturating_add(n.annotations.len().saturating_mul(size_of::<Annotation>()))
         .saturating_add(n.code_links.len().saturating_mul(size_of::<CodeLink>()))
         .saturating_add(n.dev_resources.len().saturating_mul(size_of::<DevResource>()))
-        .saturating_add(n.measurements.len().saturating_mul(size_of::<Measurement>()))
+        .saturating_add(est_measurements_bytes(&n.measurements))
         .saturating_add(est_kind_bytes(&n.kind))
         .saturating_add(ov)
         .saturating_add(est_str_map(&n.bound))
@@ -137,7 +142,7 @@ pub(super) fn est_deltas_extra_bytes(deltas: &[FieldDelta], vector_sizes: &[usiz
             FieldDelta::Annotations(v) => v.len().saturating_mul(size_of::<Annotation>()),
             FieldDelta::CodeLinks(v) => v.len().saturating_mul(size_of::<CodeLink>()),
             FieldDelta::DevResources(v) => v.len().saturating_mul(size_of::<DevResource>()),
-            FieldDelta::Measurements(v) => v.len().saturating_mul(size_of::<Measurement>()),
+            FieldDelta::Measurements(v) => est_measurements_bytes(v),
             _ => 0,
         };
         acc.saturating_add(extra)

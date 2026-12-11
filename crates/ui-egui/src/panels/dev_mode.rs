@@ -17,6 +17,7 @@ use figcraft_engine::plugins::Access;
 use figcraft_engine::snap::Guide;
 use figcraft_engine::{components, dev_resources, responsive};
 use serde_json::json;
+use std::sync::Arc;
 
 use crate::FigApp;
 use crate::a11y::Tip;
@@ -130,6 +131,8 @@ pub struct DevUi {
     menu: Option<(Pos2, Picked, usize, u64)>,
     /// The document what the canvas holds belongs to: another one lets it all go.
     held_in: Option<u64>,
+    /// The file as what the canvas holds was last checked against it (or last edited from here).
+    doc_seen: std::sync::Weak<Document>,
     /// The selection a pick that an edit elsewhere removed was made with: while it stands, the next
     /// Delete, Backspace or Escape is still the canvas's, so it never reaches the layer instead.
     gone: Option<Vec<NodeId>>,
@@ -157,13 +160,24 @@ pub enum Picked {
 impl Picked {
     /// Annotation `index` of layer `id`, whose notes are `list`.
     pub fn annotation(id: NodeId, index: usize, list: &[Annotation]) -> Option<Self> {
-        let what = |a: &Annotation| (a.label.clone(), a.properties.clone(), a.category.clone());
-        let a = what(list.get(index)?);
+        let a = Self::note(list.get(index)?);
+        let what = Self::note;
         // Which of the notes alike it is, and how many there are: removing or adding one of them
         // changes every one's print, so a pick on any lets go rather than land on a twin.
         let nth = list[..index].iter().filter(|b| what(b) == a).count();
         let alike = nth + list[index..].iter().filter(|b| what(b) == a).count();
         Some(Self::Annotation(id, index, print((a, nth, alike))))
+    }
+
+    /// What tells a note from another: what it says, not where its callout was dragged to.
+    fn note(a: &Annotation) -> (&String, &Vec<String>, &Option<String>) {
+        (&a.label, &a.properties, &a.category)
+    }
+
+    /// Whether note `index` of `list` has a twin on its layer, which an edit could put in its place
+    /// without its print telling.
+    fn twinned(list: &[Annotation], index: usize) -> bool {
+        list.get(index).is_some_and(|a| list.iter().filter(|b| Self::note(b) == Self::note(a)).nth(1).is_some())
     }
 
     /// Measurement `index` from layer `from`, which is `m`.
@@ -227,11 +241,21 @@ fn follow(app: &mut FigApp) {
     if dev.held_in.replace(ds.uid).is_some_and(|uid| uid != ds.uid) {
         (dev.picked, dev.press, dev.menu, dev.label_edit, dev.gone) = (None, None, None, None, None);
     }
-    let filter = &dev.categories;
+    // An edit to the file since the last look: a note with a twin may now be the other one.
+    let edited = !std::ptr::eq(dev.doc_seen.as_ptr(), Arc::as_ptr(&ds.doc));
+    dev.doc_seen = Arc::downgrade(&ds.doc);
+    let (filter, measured) = (&dev.categories, &dev.measured);
     let find = |w: Picked| {
         w.find(doc).filter(|w| match *w {
-            Picked::Annotation(id, k, _) => shows.0 && doc.node(id).and_then(|n| n.annotations.get(k)).is_some_and(|a| filter.shows(doc, a)),
-            Picked::Measurement(..) => shows.1,
+            Picked::Annotation(id, k, _) => {
+                shows.0
+                    && doc.page_of(id) == Some(ds.page)
+                    && ds.focused().is_none_or(|f| doc.is_ancestor(f, id))
+                    && doc.node(id).filter(|n| n.visible).is_some_and(|n| {
+                        n.annotations.get(k).is_some_and(|a| filter.shows(doc, a)) && !(edited && Picked::twinned(&n.annotations, k))
+                    })
+            }
+            Picked::Measurement(..) => shows.1 && measured.iter().any(|m| placed_pick(m) == *w && measurement_shown(ds, m)),
         })
     };
     let picked = dev.picked.take().map(|(w, sel)| (find(w), sel));
@@ -603,6 +627,10 @@ fn drop_moved(app: &mut FigApp, p: Press) {
             let at = app.to_page(p.origin + (p.at - p.from));
             let round = |v: f64| (v * 10.0).round() / 10.0;
             app.run("annotation.edit", json!({"id": id, "index": index, "position": {"x": round(at.x - b.x1), "y": round(at.y - b.y0)}}));
+            // Our own move: the note in its place is still the one it was.
+            if let Ok(ds) = app.session.ds() {
+                app.ui.dev.doc_seen = Arc::downgrade(&ds.doc);
+            }
         }
         Picked::Measurement(from, index, _) => {
             if let Some((offset, _)) = moved_measurement(app, p.what, p.at - p.from, p.across) {
@@ -1434,8 +1462,10 @@ pub fn measurements_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: 
     let mut relabel = None;
     widgets::separator(ui);
     widgets::section_header(ui, tr("Measurements"), &[], rows.is_empty());
+    let (shows, ds) = (shows_measurements(app), app.session.ds().ok());
     for m in &rows {
-        if let Some(a) = measurement_row(ui, &t, doc, m, &mut relabel) {
+        let on_canvas = shows && ds.is_some_and(|ds| measurement_shown(ds, m));
+        if let Some(a) = measurement_row(ui, &t, doc, m, on_canvas, &mut relabel) {
             action = Some(a);
         }
     }
@@ -1474,13 +1504,14 @@ pub fn measurements_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: 
 
 /// One measurement in the Inspect tab, on two lines: what it measures, and its distances (or its
 /// own label) below. A click selects the layer it starts from, the pencil asks for its label
-/// (`relabel`), reset gives back the measured distance on the layers and − removes it: the command
-/// to run.
+/// (`relabel`; only while it shows `on_canvas`), reset gives back the measured distance on the
+/// layers and − removes it: the command to run.
 fn measurement_row(
     ui: &mut Ui,
     t: &Tokens,
     doc: &Document,
     m: &Placed,
+    on_canvas: bool,
     relabel: &mut Option<(NodeId, usize)>,
 ) -> Option<(&'static str, serde_json::Value)> {
     let name = |id: NodeId| doc.node(id).map_or(String::new(), |n| n.name.clone());
@@ -1506,8 +1537,14 @@ fn measurement_row(
     if resp.clicked() {
         action = Some(("select.set", json!({"ids": [m.from]})));
     }
-    if widgets::icon_button_at(ui, Id::unique(("measure_label", m.from, m.index)), pen, Icon::Pencil, tr("Edit label")) {
+    // The label is edited over it on the canvas: only while it shows there.
+    let pen_id = Id::unique(("measure_label", m.from, m.index));
+    if ui.add_enabled_ui(on_canvas, |ui| widgets::icon_button_at(ui, pen_id, pen, Icon::Pencil, tr("Edit label"))).inner {
         *relabel = Some((m.from, m.index));
+    }
+    if !on_canvas {
+        ui.interact(pen, pen_id.with("why"), Sense::hover())
+            .on_hover_text(tr("Show it on the canvas (View ▸ Measurements, its layers shown) to edit its label"));
     }
     // Its own label and a spot off the layers go back to the measured distance on the layers.
     if custom && widgets::icon_button_at(ui, Id::unique(("measure_reset", m.from, m.index)), reset, Icon::Reset, tr("Reset label and position")) {

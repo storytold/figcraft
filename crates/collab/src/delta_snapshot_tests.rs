@@ -401,6 +401,22 @@ fn bound_map_amplification_and_oversized_metadata_are_rejected_by_budget() {
 }
 
 #[test]
+fn measurement_label_amplification_is_rejected_by_budget() {
+    // A source whose measurements carry long labels, mirrored 1,000 times: the labels count.
+    let label = "v".repeat(2048);
+    let measurements = vec![format!(r#"{{"side":"top","label":"{label}"}}"#); 100].join(",");
+    let mut recs = format!(
+        r#"{{"meta":{{"name":"LabelBomb"}},"records":[{{"r":"full","pos":"a0","node":{{"id":1,"name":"P","type":"page","width":0,"height":0}}}},{{"r":"full","pos":"a0","node":{{"id":2,"name":"Src","parent":1,"type":"rectangle","width":10,"height":10,"measurements":[{measurements}]}}}}"#
+    );
+    for i in 3..1003u64 {
+        recs.push_str(&format!(r#",{{"r":"mirror","id":{i},"parent":1,"pos":"a{i:04}1","source":2}}"#));
+    }
+    recs.push_str("]}");
+    let err = decode_delta_snapshot(&make_raw_delta_payload(&recs, None), 16 << 20, Limits::default().max_nodes).unwrap_err();
+    assert!(matches!(err, Error::TooLarge(_)), "measurement-label amplification must fail TooLarge, got {err:?}");
+}
+
+#[test]
 fn server_falls_back_to_legacy_snapshot_when_delta_exceeds_decode_budget() {
     // 2,000 mirrors of a 256 KiB text node exceed the client's 64x materialized ceiling:
     // the server must fall back to `CatchUp::Snapshot` so capable clients still join cleanly.
@@ -459,7 +475,7 @@ fn a_mirror_of_a_mirror_decodes_within_the_budget_it_was_encoded_for() {
         8
     ];
     first.dev_resources = vec![DevResource::default(); 8];
-    first.measurements = vec![Measurement::default(); 8];
+    first.measurements = vec![Measurement { side: Some(figcraft_doc::Side::Top), label: Some("Gutter".repeat(64)), ..Default::default() }; 8];
     let first_id = first.id;
     let snap = first.clone();
     doc.insert(first, page, None).unwrap();
