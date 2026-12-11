@@ -1983,8 +1983,17 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
 - **Text on a path**: `text.onPath {text?, path?, start?, flip?}` (default: the selected text layer
   and the other selected layer) puts a text layer on a vector's or shape's path: the text takes the
   path layer's place, transform and box, and the path layer is removed (`edit.undo` brings it back).
-  The text also takes the path layer's effects when it has any, and its fills when one of them
-  shows, each with its style and variable bindings; otherwise the text keeps its own.
+  The text also takes the path layer's effects when it has any, and its fills when text in them
+  shows where it goes: the fills it draws (a fill at no opacity, or a gradient whose stops are all
+  clear, draws nothing), laid bottom to top over what the canvas draws behind the path layer at 32
+  places along the way the text runs from `start` (the other way with `flip`; centred or
+  right-aligned text from half or all of its width before it; only as far as the text reaches when
+  a font lays it out), each sampled a quarter and half a
+  font size above the path on the side the glyphs stand, come out at least
+  0.15 away from it in OKLab at each of four places within the first two font sizes and at nine in
+  ten of them all. A
+  gradient or image is judged by the colour it paints at each of those places, as it would on the
+  text, which takes the path layer's box; a fill in a blend mode other than normal never counts. The fills go with their style and variable bindings; otherwise the text keeps its own.
   The baseline follows the path from `start` (0..1 of its length); the text's horizontal alignment
   places it there (left starts, centre centres, right ends at it); `flip` runs it on the other side
   the other way. Glyphs past an open path's end are hidden; a closed path (ellipse, rectangle) wraps
@@ -1995,7 +2004,8 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   (PDF too: not selectable); underline and strikethrough aren't drawn on a path. With the tool
   `tool.textOnPath`, a `pointer` press within 6 screen pixels of a shape's or vector's first
   subpath puts a new, empty text layer on it, starting at the press, and starts typing: the text
-  also takes the path layer's constraints and effects, and its fills when one of them shows. Ending
+  also takes the path layer's constraints and effects, and its fills by the same rule (else the
+  usual text fill: black, or white where most of what is drawn behind the first glyphs is dark). Ending
   the edit with nothing typed puts the path layer back with no undo step. Locked layers and layers
   inside instances are skipped.
 - **Pattern fills**: `fill.pattern {source (layer id), ids?, index?, tile? (grid|horizontalHex|
