@@ -50,6 +50,31 @@ const FEATURES: [(&str, &str, bool); 12] = [
     ("smcp", tr_noop("Small capitals"), false),
 ];
 
+/// Further features Details lists only where the font has them (see [`more_features`]).
+const MORE_FEATURES: [(&str, &str, bool); 9] = [
+    ("kern", tr_noop("Kerning"), true),
+    ("cpsp", tr_noop("Capital spacing"), false),
+    ("c2sc", tr_noop("Small capitals from capitals"), false),
+    ("onum", tr_noop("Old-style figures"), false),
+    ("lnum", tr_noop("Lining figures"), false),
+    ("pnum", tr_noop("Proportional figures"), false),
+    ("dlig", tr_noop("Discretionary ligatures"), false),
+    ("swsh", tr_noop("Swashes"), false),
+    ("ordn", tr_noop("Ordinals"), false),
+];
+
+/// The Details rows after [`FEATURES`] that pass `listed`: [`MORE_FEATURES`], then stylistic sets
+/// 6–20 and character variants 1–99, as (tag, label, on by default in fonts).
+fn more_features(listed: impl Fn(&str) -> bool) -> Vec<(String, String, bool)> {
+    let fixed = MORE_FEATURES.iter().filter(|f| listed(f.0)).map(|&(tag, label, on)| (tag.to_owned(), tr(label).to_owned(), on));
+    let numbered = [("ss", 6..=20u8, tr_noop("Stylistic set {n}")), ("cv", 1..=99, tr_noop("Character variant {n}"))]
+        .into_iter()
+        .flat_map(|(prefix, range, label)| range.map(move |n| (format!("{prefix}{n:02}"), n, label)))
+        .filter(|(tag, ..)| listed(tag))
+        .map(|(tag, n, label)| (tag, trf(label, &[("n", &n)]), false));
+    fixed.chain(numbered).collect()
+}
+
 /// Shown for differing values (translated where shown: `tr(MIXED)`).
 const MIXED: &str = tr_noop("Mixed");
 
@@ -469,5 +494,18 @@ mod variable_tests {
         p.frame(vec![]);
         assert!(on(&p).is_empty(), "chars that differ: {:?}", on(&p));
         assert!(p.app.ui.last_error.is_none(), "{:?}", p.app.ui.last_error);
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn further_features_list_only_what_the_font_has() {
+        let has = ["onum", "ss12", "cv07"];
+        let rows = more_features(|tag| has.contains(&tag));
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), has);
+        assert!(rows.iter().all(|r| !r.1.contains('{')), "numbered labels are filled in: {rows:?}");
     }
 }

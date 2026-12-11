@@ -5,8 +5,8 @@ use super::spacing::{SpacingField, commit_spacing, parse_letter_spacing, parse_l
 use super::{
     Arc, DecorationLength, Document, FEATURES, FIELD_H, FieldEdit, FigApp, Icon, Id, Lead, LeadingTrim, ListStyle, MIXED, NodeId, SIZES, Sense, TABS,
     TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextDirection, TextStyle, Tokens, Ui, Value, VariableType, WordBreak,
-    common, field_row, icons, json, live, menu_item, menu_popup, regular, row, semibold, text_style_params, tr, tr_noop, trf, trim_num, uniform,
-    vec2, widgets,
+    common, field_row, icons, json, live, menu_item, menu_popup, more_features, regular, row, semibold, text_style_params, tr, tr_noop, trf,
+    trim_num, uniform, vec2, widgets,
 };
 
 /// The font rows: family, style and size, line height and letter spacing.
@@ -476,11 +476,14 @@ fn type_settings(
         widgets::label(ui, &face_name, t.text_secondary);
         position_row(app, ui, doc, ids, apply_style, w);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            for (tag, label, default_on) in FEATURES {
-                let state = common(doc, ids, |n| n.kind.text().map(|t| t.features.get(tag).copied())).flatten();
-                let on = state.map(|s| s.unwrap_or(default_on));
-                let supported = face.as_ref().is_none_or(|f| f.has_feature(tag.as_bytes().try_into().unwrap_or(b"    ")));
-                if feature_row(ui, tag, tr(label), on, supported) {
+            let state_of = |tag: &str| common(doc, ids, |n| n.kind.text().map(|t| t.features.get(tag).copied())).flatten();
+            let has = |tag: &str| face.as_ref().map(|f| <[u8; 4]>::try_from(tag.as_bytes()).is_ok_and(|t| f.has_feature(&t)));
+            let core = FEATURES.iter().map(|&(tag, label, on)| (tag.to_owned(), tr(label).to_owned(), on));
+            // The rest only where the font has them, or the selection sets them (so they can be cleared).
+            let more = more_features(|tag| has(tag) == Some(true) || state_of(tag) != Some(None));
+            for (tag, label, default_on) in core.chain(more) {
+                let on = state_of(&tag).map(|s| s.unwrap_or(default_on));
+                if feature_row(ui, &tag, &label, on, has(&tag).unwrap_or(true)) {
                     let want = !on.unwrap_or(false);
                     // Back to the font's default clears the override.
                     let v = if want == default_on { Value::Null } else { json!(want) };

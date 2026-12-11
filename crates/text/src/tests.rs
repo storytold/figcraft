@@ -138,6 +138,25 @@ fn opentype_features_change_shaping() {
 }
 
 #[test]
+fn positioning_features_are_detected_and_switch_off() {
+    let Some(face) = inter() else { return };
+    // Kerning lives in GPOS (or the old `kern` table); Type settings lists it only when detected.
+    assert!(face.has_feature(b"kern"), "Inter kerns: {:?}", face.feature_tags());
+    let mut t = TextData::new("AVAVAV");
+    t.style.font_size = 40.0;
+    let kerned = layout(&t, None, None);
+    t.features.insert("kern".into(), false);
+    assert!(layout(&t, None, None).width > kerned.width, "switching kerning off spreads AV apart");
+    if face.has_feature(b"onum") {
+        let mut t = TextData::new("1234567890");
+        let lining = layout(&t, None, None);
+        t.features.insert("onum".into(), true);
+        let gids = |l: &TextLayout| l.glyphs.iter().map(|g| g.gid).collect::<Vec<_>>();
+        assert_ne!(gids(&layout(&t, None, None)), gids(&lining), "old-style figures change the digits");
+    }
+}
+
+#[test]
 fn small_caps_native_or_synthesised() {
     let Some(face) = inter() else { return };
     let mut t = TextData::new("Ab");
