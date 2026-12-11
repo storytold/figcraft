@@ -1201,14 +1201,16 @@ fn zero_weight_stroke_is_visible_only_with_side_weights() {
 /// stroke weight; the unpainted middle stays hollow (#3572).
 #[test]
 fn a_border_round_a_large_corner_is_hit_where_it_is_painted() {
-    // (box, radius, bottom width, alignment, point, painted)
-    for (size, radius, bottom, align, (x, y), painted) in [
+    // (box, radius, bottom width, alignment, overall weight, point, painted)
+    for (size, radius, bottom, align, weight, (x, y), painted) in [
         // The inside edge curves above the straight band.
-        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Inside, (40.0, 153.0), true),
+        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Inside, 0.0, (40.0, 153.0), true),
         // The outside corner grows more down than across: no circle round the box's own corner.
-        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Outside, (20.0, 280.0), false),
-        ((100.0, 60.0), 30.0, 20.0, StrokeAlign::Outside, (2.0, 70.0), false),
-        ((100.0, 60.0), 30.0, 20.0, StrokeAlign::Outside, (50.0, 70.0), true),
+        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Outside, 0.0, (20.0, 280.0), false),
+        // Choosing one side keeps the overall weight; it paints nothing.
+        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Outside, 80.0, (5.0, 220.0), false),
+        ((100.0, 60.0), 30.0, 20.0, StrokeAlign::Outside, 0.0, (2.0, 70.0), false),
+        ((100.0, 60.0), 30.0, 20.0, StrokeAlign::Outside, 0.0, (50.0, 70.0), true),
     ] {
         let mut d = Document::new("x");
         let p = page(&d);
@@ -1216,7 +1218,7 @@ fn a_border_round_a_large_corner_is_hit_where_it_is_painted() {
         let n = d.get_mut(r).unwrap();
         n.fills.clear();
         n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
-        (n.stroke.weight, n.stroke.sides, n.stroke.align) = (0.0, Some([0.0, 0.0, bottom, 0.0]), align);
+        (n.stroke.weight, n.stroke.sides, n.stroke.align) = (weight, Some([0.0, 0.0, bottom, 0.0]), align);
         n.corners.radii = [radius; 4];
         let hit = crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
         assert_eq!(hit, painted.then_some(r), "{align:?} radius {radius} at ({x}, {y})");

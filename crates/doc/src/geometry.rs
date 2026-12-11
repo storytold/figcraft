@@ -131,7 +131,10 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     }
     // Only a stroke with nothing filled gets the wider band: a filled shape's edge keeps the plain one.
     let stroke_only = n.has_visible_stroke() && !filled;
-    let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol * STROKE_REACH } else { tol });
+    // A per-side border replaces the overall weight ([`hits_side_strokes`] has its widths).
+    let per_side = n.stroke.sides.is_some() && n.kind.has_independent_corners();
+    let half_weight = if per_side { 0.0 } else { n.stroke.max_weight() / 2.0 };
+    let reach = half_weight.max(if stroke_only { tol * STROKE_REACH } else { tol });
     if !path.bounding_box().inflate(reach, reach).contains(lp) {
         return false;
     }
