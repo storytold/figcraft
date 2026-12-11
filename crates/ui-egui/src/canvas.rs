@@ -34,6 +34,7 @@ pub use input::open_context_menu;
 pub(crate) use outline::{TextOnScreen, node_quad};
 use overlays::{accent, overlays};
 use render::{JobKey, request_render, shows};
+pub(crate) use rulers::RULER;
 pub use rulers::fmt;
 pub(crate) use rulers::{status_badge, status_label};
 pub mod board_bar;

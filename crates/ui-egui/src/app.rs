@@ -544,9 +544,11 @@ impl FigApp {
             let x = if at_right { ctx.content_rect().max.x - MOBILE_STRIP + 4.0 } else { ctx.content_rect().min.x + 4.0 };
             self.mobile_buttons(&ctx, egui::pos2(x, rows.min + 8.0));
         } else if minimized {
-            // Where the navigation bar was: on the right in a mirrored window.
-            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + 8.0 };
-            self.expand_button(&ctx, egui::pos2(x, rows.min + 8.0));
+            // Where the navigation bar was: on the right in a mirrored window. Inside the corner the
+            // rulers leave, not on them (they run along the canvas's top and left edges).
+            let ruler = self.ruler_inset();
+            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + ruler + 8.0 };
+            self.expand_button(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         }
         // The panels' edges, over the canvas and the panels (drawn after them: they take the press).
         for (name, x, shown, grows) in edges {

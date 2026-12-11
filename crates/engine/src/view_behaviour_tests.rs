@@ -326,6 +326,11 @@ fn rulers() {
     let mut s = Session::new();
     assert!(!view(&s).rulers, "docs silent: the rulers start hidden (pinned)");
     assert_eq!(ex(&mut s, "view.rulers", json!({})), json!({"on": true}), "View ▸ Rulers (Shift+R) shows them");
+    assert!(view(&s).rulers_shown());
+    ex(&mut s, "view.toggleUi", json!({}));
+    assert!(!view(&s).rulers_shown() && view(&s).rulers, "hiding the interface hides the rulers without turning them off");
+    ex(&mut s, "view.toggleUi", json!({}));
+    assert!(view(&s).rulers_shown(), "showing the interface again brings them back");
     // (zoom, labelled tick spacing in page pixels, derivation)
     let rows: Vec<(f64, f64, &str)> = vec![
         (1.0, 50.0, "docs silent: rulers count page pixels with labels at least 50 points apart (pinned)"),

@@ -371,6 +371,11 @@ impl FigApp {
 
     /// The way back from a minimized interface by mouse: a small Panels button at the top left of
     /// the canvas, where the navigation bar was (the shortcut works too).
+    /// How far the rulers reach in from the canvas's top and left edges: 0 while they're hidden.
+    pub(super) fn ruler_inset(&self) -> f32 {
+        if self.session.ds().is_ok_and(|d| d.view.rulers_shown()) { crate::canvas::RULER } else { 0.0 }
+    }
+
     pub(super) fn expand_button(&mut self, ctx: &egui::Context, at: egui::Pos2) {
         use a11y::Tip as _;
         let t = theme::Tokens::get(ctx);

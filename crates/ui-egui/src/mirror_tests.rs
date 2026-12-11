@@ -193,6 +193,27 @@ fn a_minimized_window_has_its_expand_button_where_the_rail_was() {
     }
 }
 
+/// With the rulers on, the minimized window's Expand button sits in the canvas past them, not on
+/// them: below the top ruler, and right of the left one when it's on that side.
+#[test]
+fn a_minimized_window_keeps_its_expand_button_off_the_rulers() {
+    use egui::accesskit::Role;
+    for mirrored in [true, false] {
+        let mut u = ui(mirrored);
+        u.app.run("select.set", json!({"ids": []}));
+        u.app.run("view.minimize", json!({"on": true}));
+        u.app.run("view.rulers", json!({"on": true}));
+        u.frame(vec![]);
+        let canvas = u.app.canvas.rect;
+        let expand = crate::panel_width_tests::control(&mut u, Role::Button, "Expand the interface").expect("the Expand button");
+        // The button is 32 points square, `expand` its centre.
+        assert!(expand.y - 16.0 > canvas.min.y + crate::canvas::RULER, "below the top ruler (mirrored: {mirrored})");
+        if !mirrored {
+            assert!(expand.x - 16.0 > canvas.min.x + crate::canvas::RULER, "right of the left ruler");
+        }
+    }
+}
+
 /// Mirrored, a layer's icon sits at its row's right end (8 + 4 + 22 points in from it), and a
 /// double-click there zooms to the layer instead of renaming it, as on the left in English.
 #[test]
