@@ -51,6 +51,171 @@ pub(crate) fn on_dark_background(doc: &Document, parent: NodeId) -> bool {
         .unwrap_or(false)
 }
 
+/// How far apart (in OKLab, lightness 0 to 1) a fill and the background behind it must be for
+/// text in that fill to show. Not measured against another app: a new shape's grey is 0.08 from
+/// a new page's colour and 0.11 from white, while a bright green or yellow on white, low in
+/// contrast but plainly seen, is 0.2 or more.
+const SEEN_DIFFERENCE: f32 = 0.15;
+
+/// The distance between two opaque colours in OKLab.
+fn oklab_distance(a: figcraft_color::Color, b: figcraft_color::Color) -> f32 {
+    let lab = |c: figcraft_color::Color| {
+        let o = figcraft_color::Oklch::from_color(c);
+        let h = o.h.to_radians();
+        [o.l, o.c * h.cos(), o.c * h.sin()]
+    };
+    let (a, b) = (lab(a), lab(b));
+    a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()
+}
+
+/// Whether a paint puts anything on the canvas: shown, at some opacity, and for a gradient with a
+/// stop that isn't fully transparent.
+fn drawn(p: &figcraft_color::Paint) -> bool {
+    p.visible
+        && p.opacity > 0.0
+        && match &p.kind {
+            figcraft_color::PaintKind::Gradient(g) => g.stops.iter().any(|s| s.color.a > 0.0),
+            _ => true,
+        }
+}
+
+/// How many points along a path [`colours_along`] samples.
+const ALONG_SAMPLES: usize = 32;
+
+/// The share of [`colours_along`] a fill must stand out from for text in it to count as shown.
+const SHOWN_SHARE: f64 = 0.9;
+
+/// How many places [`colours_along`] samples where the first glyphs go, half a font size apart from
+/// where the text starts: they decide the fallback colour, and a fill must show on every one.
+const NEAR_SAMPLES: usize = 4;
+
+/// Heights above the baseline, in font sizes, at which [`colours_along`] samples each place: inside
+/// the glyphs' ink, which stands on the path rather than straddling it.
+const GLYPH_HEIGHTS: [f64; 2] = [0.25, 0.5];
+
+/// How many of [`colours_along`]'s colours are where the first glyphs go.
+const NEAR_POINTS: usize = NEAR_SAMPLES * GLYPH_HEIGHTS.len();
+
+/// The colours drawn behind `path` (the layer text goes onto) along its first subpath, where the
+/// text runs, each with what text taking `path`'s fills (and its box, which places a gradient or
+/// image) draws there over it: the page drawn without `path`, sampled first at [`NEAR_SAMPLES`] places where the
+/// first glyphs of text `size` go, then at [`ALONG_SAMPLES`] places along the rest of the way the
+/// text runs from `start` (0..1 by length; a closed path goes round, an open one ends; `flip` runs
+/// it the other way, as `figcraft_text::onpath` lays it out). `size` and `shift` (how far before
+/// `start` centred or right-aligned text begins) are in the layer's own units, as the text, which
+/// takes the layer's transform, lays out in them, as is `width`, the length of text already
+/// written: its samples stay within it. With no width (0: no text yet, as the tool starts typing)
+/// they take the whole rest of the way, where text may yet go. Each place is sampled at [`GLYPH_HEIGHTS`] above
+/// the path on the side the glyphs stand, so the first [`NEAR_POINTS`] colours are where the first
+/// glyphs go. What is behind is what the canvas draws there,
+/// whatever its shape (an ellipse, a turned layer, one that covers part of the path). Empty when it
+/// can't be drawn. Sample once and pass the colours to [`fills_show_on`] and
+/// [`readable_text_fills_over`].
+pub(crate) fn colours_along(
+    doc: &Document,
+    path: &figcraft_doc::Node,
+    start: f64,
+    flip: bool,
+    size: f64,
+    shift: f64,
+    width: f64,
+) -> Vec<(figcraft_color::Color, figcraft_color::Color)> {
+    let (Some(page), Some(geom)) = (doc.page_of(path.id), figcraft_doc::geometry::stroke_geometry(path)) else { return Vec::new() };
+    let Some(line) = figcraft_geom::measure::polylines(&geom).and_then(|l| l.into_iter().next()) else { return Vec::new() };
+    let len = line.length().max(1e-9);
+    let start = if start.is_finite() { start.clamp(0.0, 1.0) } else { 0.0 };
+    let origin = start - if shift.is_finite() { shift.max(0.0) } else { 0.0 } / len;
+    // As the text lays out: a subpath ending where it starts goes round.
+    let closed = line.closed || matches!((line.points.first(), line.points.last()), (Some(a), Some(b)) if (*a - *b).hypot() < 1e-6);
+    // How far along the text reaches (by length): its width, else as far as it may go.
+    let reach = if width.is_finite() && width > 0.0 { width / len } else { f64::INFINITY };
+    let span = if closed { 1.0 } else { (1.0 - origin).clamp(0.0, 1.0) }.min(reach);
+    let world = doc.world_transform(path.id);
+    let size = if size.is_finite() && size > 0.0 { size } else { 12.0 };
+    let em = size / len;
+    let near = (1..=NEAR_SAMPLES).map(|k| (em * k as f64 / 2.0).min(reach));
+    let rest = (0..ALONG_SAMPLES).map(|i| span * (i as f64 + 0.5) / ALONG_SAMPLES as f64);
+    // Past an open path's ends glyphs are hidden: its ends stand in for them.
+    let at = |d: f64| if closed { (origin + d).rem_euclid(1.0) } else { (origin + d).clamp(0.0, 1.0) };
+    let points: Option<Vec<Point>> = near
+        .chain(rest)
+        .flat_map(|d| {
+            // Glyphs stand against the normal, or along it when flipped (`figcraft_text::onpath`).
+            let place = line.at(if flip { 1.0 - at(d) } else { at(d) }).map(|(p, n)| (p, if flip { n } else { -n }));
+            GLYPH_HEIGHTS.map(|h| place.map(|(p, up)| world * (p + up * (h * size))))
+        })
+        .collect();
+    let Some(points) = points.filter(|p| p.iter().all(|p| p.x.is_finite() && p.y.is_finite())) else { return Vec::new() };
+    let (x0, y0) = points.iter().fold((f64::MAX, f64::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)));
+    let (x1, y1) = points.iter().fold((f64::MIN, f64::MIN), |(x, y), p| (x.max(p.x), y.max(p.y)));
+    let (x0, y0) = (x0 - 2.0, y0 - 2.0);
+    let (w, h) = (x1 + 2.0 - x0, y1 + 2.0 - y0);
+    // At most 512 pixels a side: a sample is one pixel, and a large path needs no more.
+    let scale = (512.0 / w.max(h).max(1.0)).min(1.0);
+    let view = figcraft_render::View {
+        origin: (x0, y0),
+        scale,
+        width: (w * scale).ceil().clamp(1.0, 512.0) as u32,
+        height: (h * scale).ceil().clamp(1.0, 512.0) as u32,
+    };
+    let mut without = doc.clone();
+    let Ok(n) = without.get_mut(path.id) else { return Vec::new() };
+    n.visible = false;
+    let Some(pix) = figcraft_render::render_view(&without, page, &view, &figcraft_render::Options::default()) else { return Vec::new() };
+    let mut filled = pix.clone();
+    let to_pixmap = Affine::scale(scale) * Affine::translate((-x0, -y0)) * world;
+    if !figcraft_render::paint::fill_over(&mut filled, &path.fills, path.width, path.height, to_pixmap, doc) {
+        return Vec::new();
+    }
+    let (behind, over) = (figcraft_render::to_rgba8(&pix), figcraft_render::to_rgba8(&filled));
+    let colour = |rgba: &[u8], i: usize| Some(figcraft_color::Color::from_rgba8(*rgba.get(i)?, *rgba.get(i + 1)?, *rgba.get(i + 2)?, 255));
+    points
+        .iter()
+        .filter_map(|p| {
+            let x = (((p.x - x0) * scale) as u32).min(view.width - 1);
+            let y = (((p.y - y0) * scale) as u32).min(view.height - 1);
+            let i = ((y * view.width + x) * 4) as usize;
+            Some((colour(&behind, i)?, colour(&over, i)?))
+        })
+        .collect()
+}
+
+/// Whether text painted with the fills of `path` (the layer text goes onto) shows where it runs:
+/// the colour its fills draw over what is behind the path at each sample of [`colours_along`] (a
+/// gradient's or image's colour where it falls there, at its opacity) comes out [`SEEN_DIFFERENCE`]
+/// or more away from what is behind at each of the first [`NEAR_POINTS`] and at [`SHOWN_SHARE`] of
+/// all of them. Not when no fill is drawn ([`drawn`]), nor with a fill in a blend mode other than
+/// normal (not taken on trust). When nothing behind can be drawn, drawn fills are taken to show.
+/// Text on a path takes the fills of the shape it goes onto by this test: a shape's fill is often
+/// about the colour of the page behind it (a new shape's grey on a light page), and text in it
+/// could not be seen (#3352).
+pub(crate) fn fills_show_on(path: &figcraft_doc::Node, samples: &[(figcraft_color::Color, figcraft_color::Color)]) -> bool {
+    use figcraft_color::BlendMode;
+    let fills: Vec<_> = path.fills.iter().filter(|p| drawn(p)).collect();
+    if fills.is_empty() || fills.iter().any(|p| !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough)) {
+        return false;
+    }
+    let shown = |(behind, over): &&(figcraft_color::Color, figcraft_color::Color)| oklab_distance(*over, *behind) >= SEEN_DIFFERENCE;
+    samples.iter().take(NEAR_POINTS).all(|s| shown(&s)) && samples.iter().filter(shown).count() as f64 >= samples.len() as f64 * SHOWN_SHARE
+}
+
+/// The fill text takes when the fills of the path it goes onto don't show there
+/// ([`fills_show_on`]): white where most of what is drawn `behind` the path where typing starts
+/// (the first [`NEAR_POINTS`] of [`colours_along`]) is dark (None: the model's default, black);
+/// when nothing behind can be drawn, as [`readable_text_fills`] decides for `parent`.
+pub(crate) fn readable_text_fills_over(
+    doc: &Document,
+    samples: &[(figcraft_color::Color, figcraft_color::Color)],
+    parent: NodeId,
+) -> Option<Vec<figcraft_color::Paint>> {
+    if samples.is_empty() {
+        return readable_text_fills(doc, parent);
+    }
+    let near = &samples[..samples.len().min(NEAR_POINTS)];
+    (near.iter().filter(|(behind, _)| behind.is_dark()).count() * 2 > near.len())
+        .then(|| vec![figcraft_color::Paint::solid(figcraft_color::Color::WHITE)])
+}
+
 /// The fill new text takes to be readable where it is drawn, in `parent`: white on a dark
 /// background (None: the model's default, black). For text made in the app: by the Text tool, or
 /// by a command that names no fill while the interface is up.

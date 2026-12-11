@@ -1,8 +1,8 @@
 use super::common::{export_setting, layout_grid, outlined, prop_type, variant_pairs};
 use super::{
-    AUX, AutoLayout, BoolOp, Bound, ContentAlign, CrossAlign, Exporter, Fields, HConstraint, Kv, LAYERS, LayoutMode, MAX_DEPTH, MainAlign, MaskType,
-    Node, NodeId, NodeKind, STASH, Sizing, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing, guid, int, matrix, o, position,
-    root_fields, s, u, xy,
+    AUX, AutoLayout, BoolOp, Bound, ContentAlign, CrossAlign, Exporter, Fields, HConstraint, Kv, LAYERS, LayoutMode, LetterSpacing, LineHeight,
+    MAX_DEPTH, MainAlign, MaskType, Node, NodeId, NodeKind, STASH, Sizing, StyleKind, VConstraint, VariableValue, WindingRule, arr, b, blend_name,
+    color, e, fl, grid_sizing, guid, int, matrix, o, position, root_fields, s, u, xy,
 };
 
 impl<'d> Exporter<'d> {
@@ -314,7 +314,7 @@ impl<'d> Exporter<'d> {
             ("styleIdForStrokeFill", &n.styles.stroke, true),
             ("styleIdForEffect", &n.styles.effect, true),
             ("styleIdForGrid", &n.styles.grid, n.kind.is_frame_like()),
-            ("styleIdForText", &n.styles.text, text),
+            ("styleIdForText", self.text_style_link(n), text),
         ];
         for (key, id, fits) in links {
             let Some(id) = id else { continue };
@@ -350,6 +350,54 @@ impl<'d> Exporter<'d> {
         if n.plugin_data.keys().any(|k| !own(k)) {
             self.warn("plugin data was left out");
         }
+    }
+
+    /// The text style link to write for `n`. A linked style's typography wins over the layer's
+    /// own copy on open, so a layer that changes it on top of its style (a mobile size of a
+    /// desktop heading, #3491) keeps its values unlinked. Case and decoration set on the layer
+    /// are kept beside the link. A layer inside an instance with the same link as the layer it
+    /// mirrors follows that layer, so an instance doesn't link again what its main left
+    /// unlinked; its own changes on top go in override rows, which beat the link. The layer that
+    /// sets the link (a main's, or an instance's that links another style than the layer it
+    /// mirrors, writing the link in the same row as its values, where the link wins) is checked
+    /// against the style itself.
+    fn text_style_link<'n>(&mut self, n: &'n Node) -> &'n Option<String> {
+        let mut origin = n;
+        for _ in 0..MAX_DEPTH {
+            match origin.source.and_then(|s| self.doc.node(s)) {
+                Some(src) if self.in_instance(origin) && src.styles.text == origin.styles.text => origin = src,
+                _ => break,
+            }
+        }
+        // shortcut: a relinked layer of a scaled instance holds scaled values and is left unlinked too, with the warning.
+        if !self.unlike_text_style(origin) {
+            return &n.styles.text;
+        }
+        self.warn("text style links of layers whose font, size, line height or letter spacing differ from their style were left out (the layers keep their values)");
+        &None
+    }
+
+    /// Whether text layer `n` shows typography its linked text style would replace on open: the
+    /// style as `n` sees it, its fields bound to variables resolved in `n`'s modes (the style
+    /// stores the default modes' values, and the variable bindings are written with it). A bound
+    /// font weight is not written, so the style's stored face and axes are what a reader shows.
+    fn unlike_text_style(&self, n: &Node) -> bool {
+        const FREE: [&str; 3] = ["case", "decoration", "decorationLook"];
+        let (NodeKind::Text(td), Some(def)) = (&n.kind, n.styles.text.as_deref().and_then(|id| self.doc.style(id))) else { return false };
+        let StyleKind::Text { style, .. } = &def.kind else { return false };
+        let mut style = style.clone();
+        let modes = if def.bound.is_empty() { Default::default() } else { self.doc.modes_for(n.id) };
+        for (key, var) in &def.bound {
+            match (key.as_str(), self.doc.variables.resolve(var, &modes)) {
+                ("fontSize", Some(VariableValue::Number(x))) => style.font_size = x,
+                ("lineHeight", Some(VariableValue::Number(x))) => style.line_height = LineHeight::Pixels(x),
+                ("letterSpacing", Some(VariableValue::Number(x))) => style.letter_spacing = LetterSpacing::Pixels(x),
+                ("fontFamily", Some(VariableValue::String(f))) => style.font_family = f,
+                ("fontStyle", Some(VariableValue::String(f))) => style.set_font_style(f),
+                _ => {}
+            }
+        }
+        td.style.text_style_changes(&style).iter().any(|c| !FREE.contains(c))
     }
 
     /// The variable modes layer (or page) `n` sets for what is in it.

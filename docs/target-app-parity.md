@@ -162,7 +162,7 @@ graphic or a simple mockup. Same method, with the core features a casual user to
 | Colour picker, fills and strokes; place and crop images | 10 | 72% | no HEIC images |
 | Layers panel: rename, hide, lock, reorder | 7 | 80% | |
 | Basic auto layout (add, gap, padding) | 6 | 70% | |
-| Undo / redo | 5 | 90% | unlimited, one step per gesture |
+| Undo / redo | 5 | 90% | unlimited, one step per gesture; Cmd/Ctrl+Z and redo work on the page shown: its newest step, past later edits on other pages (which stay), never changing page, also in live sessions; with nothing of the page left they say which page the file's next step is on (#3421; the file-wide history is `scope: "file"`) |
 | Export PNG, JPG, SVG, PDF | 6 | 85% | |
 | Copy and paste, incl. images from other apps | 3 | 75% | |
 | **Weighted** | 100 | **77.8%** | |

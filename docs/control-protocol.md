@@ -295,12 +295,16 @@ texture (`canvas.previewLatencyMs`, `canvas.refineLatencyMs`, on a monotonic clo
 included in the browser too; the GPU upload and presenting the frame come after; `null` until
 there was one), and the share of the canvas only the page colour covered last frame, no render
 reaching it (`canvas.uncovered`, 0 to 1: past the canvas image the desktop shows a coarse image of the
-area around the view). `importReport` holds the Import report window's content (`{name, pages, layers, images, appended, placed, warnings, warningCount}`,
+area around the view). `importReport` holds the Import report window's content (`{name, pages, layers, images, appended, placed, exported, warnings, warningCount}`,
 `null` while none is open). The window opens only for a file the user opened or imported in the app
 (File ▸ Open or Import, Open recent, a recent file on the home screen, a drop, a paste, the system's open event).
 Emulated user input counts as the user's action: `ui.input` and `ui.key` (for example a Cmd+V paste or a click
 on a menu item) can open it. Commands sent through this channel with `engine.execute`, MCP, `window.new {path}`
 and files named on the command line never open it.
+The same window reports a `.fig` export the user saved from the app (File ▸ Export or Save as, the Export
+dialog, a browser download) when the export left something out or changed it, its `warnings` listing what;
+an export with no warnings opens none. `exported` is `true` for that Export report (the document stays
+unchanged; `pages`, `layers` and `images` are then `null`) and `false` for an Import report.
 `file.open` and `file.import` return the counts as `summary`. While a prototype plays, `presenter`
 (full window) and `preview` (the preview pane) hold the player's state: the `current` frame and its
 `name`, `start`, `history`, open `overlays`, how many delayed mouse triggers are `waiting`, the screen's `scroll` offset and `scrollRange`, the

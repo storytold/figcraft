@@ -17,6 +17,7 @@ use crate::theme::{Tokens, regular, semibold};
 mod batch_rename;
 mod color_profile;
 mod export;
+mod find;
 mod menu_input;
 
 pub use batch_rename::BatchRenameUi;
@@ -27,6 +28,10 @@ pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
 pub(crate) use export::{fig_exported, file_saved};
+use find::find_dialog;
+pub use find::{FindResult, FindUi};
+#[cfg(test)]
+pub(crate) use find::{replace_picked, search, step_to};
 use menu_input::menu_input_dialog;
 pub use menu_input::{MenuInput, SIMPLIFY_DEFAULT, simplify_tolerance};
 pub mod branch_ui;
@@ -432,44 +437,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     #[cfg(not(target_arch = "wasm32"))]
     agent_settings(app, ctx);
     crate::shortcuts_panel::show(app, ctx);
-    if let Some((mut find, mut replace)) = app.ui.find.clone() {
-        let mut open = true;
-        let mut action = None;
-        egui::Window::new(tr("Find and replace"))
-            .id(egui::Id::unique("Find and replace"))
-            .open(&mut open)
-            .anchor(Align2::LEFT_TOP, vec2(260.0, 120.0))
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.set_width(280.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut find).hint_text(tr("Find")).desired_width(260.0));
-                crate::widgets::select_all_on_focus(ui, &r, &find);
-                let r = ui.add(egui::TextEdit::singleline(&mut replace).hint_text(tr("Replace with")).desired_width(260.0));
-                crate::widgets::select_all_on_focus(ui, &r, &replace);
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Find")).clicked() {
-                        action = Some(false);
-                    }
-                    if ui.button(tr("Replace all")).clicked() {
-                        action = Some(true);
-                    }
-                });
-            });
-        if let Some(rep) = action
-            && !find.is_empty()
-        {
-            let r = if rep {
-                app.run("edit.findReplace", json!({"find": find, "replace": replace, "layerNames": false}))
-            } else {
-                app.run("edit.findReplace", json!({"find": find, "layerNames": true}))
-            };
-            if let Some(v) = r {
-                let n = v["matches"].as_array().map(|a| a.len()).unwrap_or(0);
-                app.toast(trn("{n} matches", n, &[]));
-            }
-        }
-        app.ui.find = if open { Some((find, replace)) } else { None };
-    }
+    find_dialog(app, ctx);
     batch_rename_dialog(app, ctx);
     menu_input_dialog(app, ctx);
     crate::variables_panel::show(app, ctx);

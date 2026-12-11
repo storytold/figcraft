@@ -1,6 +1,6 @@
 use super::{
-    Affine, BTreeMap, BTreeSet, EngineError, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num, req_string,
-    req_targets, roots,
+    Affine, BTreeMap, BTreeSet, Document, EngineError, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num,
+    req_string, req_targets, roots,
 };
 
 pub(super) fn layers_at(s: &mut Session, p: &Value) -> Result<Value> {
@@ -124,14 +124,20 @@ pub(super) fn select_sibling(s: &mut Session, dir: i64) -> Result<Value> {
     Ok(json!({"selection": [id]}))
 }
 
+/// What `select.matching` selects: every layer on `page` with the name and type of the first of
+/// `sel`. The canvas previews the same set before the command runs.
+pub fn matching_layers(doc: &Document, page: NodeId, sel: &[NodeId]) -> Vec<NodeId> {
+    let Some(first) = sel.first().and_then(|i| doc.node(*i)) else { return Vec::new() };
+    let ty = first.kind.type_name();
+    doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.name == first.name && n.kind.type_name() == ty)).collect()
+}
+
 pub(super) fn select_matching(s: &mut Session, _p: &Value) -> Result<Value> {
-    let doc = s.doc()?;
-    let sel = s.selection();
-    let Some(first) = sel.first().and_then(|i| doc.node(*i)) else { return Ok(json!({"selection": []})) };
-    let (name, ty) = (first.name.clone(), first.kind.type_name());
-    let page = s.page()?;
-    let ids: Vec<NodeId> =
-        doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.name == name && n.kind.type_name() == ty)).collect();
+    let (sel, page) = (s.selection(), s.page()?);
+    let ids = matching_layers(s.doc()?, page, &sel);
+    if ids.is_empty() {
+        return Ok(json!({"selection": []}));
+    }
     s.set_selection(ids.clone());
     Ok(json!({"selection": ids}))
 }
