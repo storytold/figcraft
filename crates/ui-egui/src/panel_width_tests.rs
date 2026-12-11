@@ -251,6 +251,50 @@ fn minimize_ui_hides_the_panels_and_keeps_their_widths() {
     assert_eq!(u.app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap(), centre);
 }
 
+/// A canvas already drawn at 1200 x 800 (the size a view starts with before it is first sized)
+/// isn't taken for a first sizing when the panels come back: the page keeps its place and zoom.
+#[test]
+fn panels_shown_beside_a_1200_by_800_canvas_keep_the_page() {
+    let (mut u, _) = ui();
+    u.app.run("view.toggleUi", json!({"on": true}));
+    u.frame(vec![]);
+    let size = u.app.canvas.rect.size();
+    u.screen += vec2(1200.0, 800.0) - size;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(u.app.canvas.rect.size(), vec2(1200.0, 800.0));
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 40, "cy": 30}));
+    u.frame(vec![]);
+    let (page, zoom) = (page_on_screen(&u), u.app.session.ds().unwrap().view.zoom);
+    u.app.run("view.toggleUi", json!({"on": false}));
+    u.frame(vec![]);
+    assert_ne!(u.app.canvas.rect.size(), vec2(1200.0, 800.0), "the panels take some of the window");
+    assert_eq!((page_on_screen(&u), u.app.session.ds().unwrap().view.zoom), (page, zoom));
+}
+
+/// Switching tabs leaves the other file's view where it was, even when the canvas it comes back
+/// to has the size that file was last drawn at but sits elsewhere in the window.
+#[test]
+fn switching_tabs_keeps_each_files_view() {
+    let (mut u, _) = ui();
+    let a = u.app.session.ds().unwrap().view.clone();
+    let a_size = (a.vw, a.vh);
+    u.app.run("file.new", json!({"name": "B"}));
+    u.app.run("view.toggleUi", json!({"on": true}));
+    u.frame(vec![]);
+    // B's canvas, with the interface hidden, as big as A's was with its panels.
+    let size = u.app.canvas.rect.size();
+    u.screen += vec2(a_size.0 as f32, a_size.1 as f32) - size;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(u.app.canvas.rect.size(), vec2(a_size.0 as f32, a_size.1 as f32));
+    u.app.run("doc.switch", json!({"index": 0}));
+    u.app.run("view.toggleUi", json!({"on": false}));
+    u.frame(vec![]);
+    let v = &u.app.session.ds().unwrap().view;
+    assert_eq!((v.cx, v.cy, v.zoom), (a.cx, a.cy, a.zoom));
+}
+
 /// The middle of the accessible control with `role` and `label`, if one shows.
 pub(crate) fn control(u: &mut Ui, role: egui::accesskit::Role, label: &str) -> Option<Pos2> {
     u.ctx.enable_accesskit();
