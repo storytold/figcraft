@@ -301,15 +301,15 @@ impl Server {
                 }
                 Ok(call_tool(&mut self.as_agent(), name, &args).to_value())
             }
-            "resources/list" => Ok(resources::list()),
+            "resources/list" => Ok(resources::list(&mut self.as_agent())),
             "resources/templates/list" => Ok(resources::templates()),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing `uri` (a string)".to_string()))?;
-                let v = resources::read(&mut self.as_agent(), uri).map_err(|e| match e {
+                let (mime, text) = resources::read(&mut self.as_agent(), uri).map_err(|e| match e {
                     resources::ReadError::NotFound(uri) => (RESOURCE_NOT_FOUND, format!("resource not found: {uri}")),
                     resources::ReadError::Backend(why) => (INTERNAL_ERROR, why),
                 })?;
-                Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&v).unwrap_or_default()}]}))
+                Ok(json!({"contents": [{"uri": uri, "mimeType": mime, "text": text}]}))
             }
             "prompts/list" => Ok(prompts::list()),
             "prompts/get" => {

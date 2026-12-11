@@ -5,18 +5,20 @@
 //! of the kinds opens there, the dragged-from one's own kind first with the keyboard on it; the one chosen is
 //! made there, joined by a connector leaving by the handle's side (Escape or a click elsewhere
 //! makes nothing); let go on another sticky or shape (inside a section too) and a connector joins
-//! the two; let go off the canvas or over the toolbar, nothing. The bar above the selection stays
-//! away while a "+" is dragged or its picker is open, as for any drag.
+//! the two; let go off the canvas or over the toolbar, nothing. Under the kinds, a row of the
+//! connector types (straight, elbow, curved): the one chosen last this session, else the Connector
+//! tool's. The bar above the selection stays away while a "+" is dragged or its picker is open,
+//! as for any drag.
 
 use egui::{Area, Color32, CornerRadius, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
-use figcraft_doc::{BoardItem, BoardShape, NodeId};
+use figcraft_doc::{BoardItem, BoardShape, NodeId, Routing};
 use figcraft_engine::ToolId;
 use figcraft_engine::board::{STICKY, connected_place, sticky_or_shape_at};
 use serde_json::json;
 
 use crate::FigApp;
 use crate::a11y;
-use crate::board_bar::{Mark, paint_choice};
+use crate::board_bar::{Mark, paint_choice, routings};
 use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::theme::Tokens;
@@ -39,14 +41,15 @@ fn drag_id() -> Id {
 }
 
 /// A "+" let go on empty board: the picker of the next one's kind, open at `at` (a point of the
-/// page) until one is chosen. `hot`: the choice the keyboard is on (Enter takes it), the first at
-/// the start.
+/// page) until one is chosen. `hot`: the kind Enter takes, the first at the start; `line`: the
+/// keyboard is on the row of connector types instead.
 #[derive(Clone)]
 struct Pick {
     from: NodeId,
     side: &'static str,
     at: (f64, f64),
     hot: usize,
+    line: bool,
 }
 
 /// The picker's area (and its key in egui's data while open).
@@ -59,11 +62,24 @@ const CELL: f32 = 28.0;
 const PICK_PAD: f32 = 6.0;
 const PICK_GAP: f32 = 2.0;
 const PICK_COLUMNS: usize = 6;
+/// The room between the kinds and the row of connector types under them.
+const LINE_GAP: f32 = 9.0;
+
+/// The connector type chosen last in the picker this session.
+fn routing_id() -> Id {
+    Id::unique("board_connect_routing")
+}
 
 /// Cell `i` of the picker whose box is `area`.
 pub(crate) fn pick_cell(area: Rect, i: usize) -> Rect {
     let (col, row) = ((i % PICK_COLUMNS) as f32, (i / PICK_COLUMNS) as f32);
     Rect::from_min_size(area.min + vec2(PICK_PAD + col * (CELL + PICK_GAP), PICK_PAD + row * (CELL + PICK_GAP)), vec2(CELL, CELL))
+}
+
+/// Connector type `j`'s cell ([`routings`]) in the row along the bottom of the picker whose box is
+/// `area`.
+pub(crate) fn line_cell(area: Rect, j: usize) -> Rect {
+    Rect::from_min_size(pos2(area.min.x + PICK_PAD + j as f32 * (CELL + PICK_GAP), area.max.y - PICK_PAD - CELL), vec2(CELL, CELL))
 }
 
 /// What the picker offers after a sticky (`None`) or a shape: its own kind first, then the shapes.
@@ -237,7 +253,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             }
             None => {
                 let q = app.to_page(pointer);
-                ctx.data_mut(|d| d.insert_temp(pick_id(), Pick { from, side, at: (q.x, q.y), hot: 0 }));
+                ctx.data_mut(|d| d.insert_temp(pick_id(), Pick { from, side, at: (q.x, q.y), hot: 0, line: false }));
             }
         }
     } else if !ctx.input(|i| i.pointer.any_down()) {
@@ -249,10 +265,12 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 /// The picker, while open for `id` (whose box on the page is `b`, the next one `next` big): the
 /// next one's box at the drop point with the connector's line to it, and beside it a cell for each
 /// kind. A cell chosen makes that one there and starts typing in it; Escape or a press elsewhere
-/// closes it, making nothing. The keyboard is the picker's while it is open: the arrows move
-/// through the kinds, Enter or Space takes the one it is on.
+/// closes it, making nothing. Under the kinds, the connector types, the one the connector takes lit.
+/// The keyboard is the picker's while it is open: the arrows move through the kinds and, down from
+/// their last row, to the connector types, where left and right choose one (up goes back); Enter or
+/// Space makes the kind it was last on.
 fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_geom::Rect, (f64, f64)), t: &Tokens) {
-    let Some(Pick { from, side, at, hot }) = ctx.data(|d| d.get_temp::<Pick>(pick_id())) else { return };
+    let Some(Pick { from, side, at, hot, line }) = ctx.data(|d| d.get_temp::<Pick>(pick_id())) else { return };
     if from != id || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         end_pick(ctx);
         return;
@@ -264,11 +282,16 @@ fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_
     let centre = app.to_screen(at.0, at.1);
     drag_preview(app, ctx, (b, next, side), centre, None);
     let kinds = kinds(own);
-    let (moved, taken) = pick_keys(ctx, hot, kinds.len());
+    let was = ctx.data(|d| d.get_temp::<Routing>(routing_id())).unwrap_or(app.session.tool.board.routing);
+    let types = routings();
+    let was = types.iter().position(|r| r.2 == was).unwrap_or(0);
+    let (moved, on_line, typed, taken) = pick_keys(ctx, (hot, line, was), (kinds.len(), types.len()));
+    let mut routing = typed.unwrap_or(was);
     let mut chosen = taken.and_then(|i| kinds.get(i).copied());
     let ghost = Rect::from_center_size(centre, app.to_screen(next.0, next.1) - app.to_screen(0.0, 0.0));
     let rows = kinds.len().div_ceil(PICK_COLUMNS) as f32;
-    let size = vec2(PICK_COLUMNS as f32 * (CELL + PICK_GAP) - PICK_GAP, rows * (CELL + PICK_GAP) - PICK_GAP) + vec2(2.0, 2.0) * PICK_PAD;
+    let size =
+        vec2(PICK_COLUMNS as f32 * (CELL + PICK_GAP) - PICK_GAP, rows * (CELL + PICK_GAP) - PICK_GAP + LINE_GAP + CELL) + vec2(2.0, 2.0) * PICK_PAD;
     let canvas = app.canvas.rect;
     // Right of the next one's box, or left of it when the canvas ends first.
     let right = ghost.max.x + 8.0;
@@ -290,7 +313,7 @@ fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_
             let cell = ui.interact(r, Id::unique(("board_connect_pick", i)), Sense::click()).on_hover_text(label);
             a11y::menu_item(&cell, label, "", None);
             a11y::own_focus(&cell);
-            if i == moved && moved != hot {
+            if !on_line && i == moved && (moved != hot || line) {
                 cell.request_focus();
             }
             let lit = cell.hovered() || i == moved;
@@ -302,35 +325,74 @@ fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_
                 chosen = Some(*kind);
             }
         }
-        rect
+        let divider = line_cell(rect, 0).min.y - LINE_GAP / 2.0;
+        ui.painter().hline(rect.x_range().shrink(PICK_PAD), divider, Stroke::new(1.0, t.border));
+        let mut clicked = false;
+        for (j, (icon, tip, _)) in types.into_iter().enumerate() {
+            let r = line_cell(rect, j);
+            let cell = crate::toolbar::tool_cell(ui, t, r, ("board_connect_line", j), icon, j == routing, tip);
+            if cell.clicked() {
+                (routing, clicked) = (j, true);
+            } else if on_line && j == routing {
+                if !line || typed.is_some() {
+                    cell.request_focus();
+                }
+                ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.5, t.focus), StrokeKind::Outside);
+            }
+        }
+        (rect, clicked)
     });
-    let pressed_off = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.inner.contains(p)));
+    let (rect, clicked) = area.inner;
+    let on_line = on_line || clicked;
+    // A type chosen is remembered even when it is the Connector tool's now, which may change.
+    if clicked || typed.is_some() {
+        ctx.data_mut(|d| d.insert_temp(routing_id(), types[routing].2));
+    }
+    let pressed_off = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)));
     if let Some(kind) = chosen {
         end_pick(ctx);
         let shape = kind.map_or("sticky", BoardShape::id);
-        app.run("board.addConnected", json!({"id": from, "side": side, "at": [at.0, at.1], "shape": shape, "edit": true}));
+        let style = types[routing].2.id();
+        app.run("board.addConnected", json!({"id": from, "side": side, "at": [at.0, at.1], "shape": shape, "style": style, "edit": true}));
     } else if pressed_off {
         end_pick(ctx);
-    } else if moved != hot {
-        ctx.data_mut(|d| d.insert_temp(pick_id(), Pick { from, side, at, hot: moved }));
+    } else if (moved, on_line) != (hot, line) {
+        ctx.data_mut(|d| d.insert_temp(pick_id(), Pick { from, side, at, hot: moved, line: on_line }));
     }
 }
 
-/// The picker's keys this frame, taken from the canvas and the shortcuts: where the arrows move
-/// the choice from `hot` among `count` (a row is [`PICK_COLUMNS`]), and the choice Enter or Space
-/// takes.
-fn pick_keys(ctx: &egui::Context, hot: usize, count: usize) -> (usize, Option<usize>) {
+/// The picker's keys this frame, taken from the canvas and the shortcuts: where the arrows move the
+/// keyboard from kind `hot` among `count` (a row is [`PICK_COLUMNS`]), or, on the row of connector
+/// types (`line`), from type `routing` among `types`; down from the last row of kinds is that row,
+/// up from it the kinds again. Returns the kind, whether on that row, the type left or right chose
+/// (if they were pressed there), and the kind Enter or Space takes.
+fn pick_keys(
+    ctx: &egui::Context,
+    (hot, line, routing): (usize, bool, usize),
+    (count, types): (usize, usize),
+) -> (usize, bool, Option<usize>, Option<usize>) {
+    // egui moves the focus with the arrows too, which would take it out of the picker.
+    if ctx.input(|i| [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown].iter().any(|k| i.key_pressed(*k))) {
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
     ctx.input_mut(|i| {
-        let mut at = hot as isize;
+        let (mut at, mut line, mut routing, mut typed) = (hot as isize, line, routing as isize, false);
         let row = PICK_COLUMNS as isize;
+        let last_row = (count as isize - 1) / row;
         for (key, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1), (Key::ArrowUp, -row), (Key::ArrowDown, row)] {
             while i.consume_key(Modifiers::NONE, key) {
-                at = (at + step).clamp(0, count as isize - 1);
+                match (line, key) {
+                    (true, Key::ArrowUp) => line = false,
+                    (true, Key::ArrowLeft | Key::ArrowRight) => (routing, typed) = ((routing + step).clamp(0, types as isize - 1), true),
+                    (true, _) => {}
+                    (false, Key::ArrowDown) if at / row == last_row => line = true,
+                    (false, _) => at = (at + step).clamp(0, count as isize - 1),
+                }
             }
         }
         let at = at.max(0) as usize;
         let take = i.consume_key(Modifiers::NONE, Key::Enter) | i.consume_key(Modifiers::NONE, Key::Space);
-        (at, take.then_some(at))
+        (at, line, typed.then_some(routing as usize), take.then_some(at))
     })
 }
 

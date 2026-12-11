@@ -1,7 +1,7 @@
 //! Node geometry: local outline paths, and hit testing with Figma's click-target rules.
 
 use crate::color::{ImagePaint, Paint, PaintKind};
-use crate::{Document, Node, NodeId, NodeKind};
+use crate::{Document, Node, NodeId, NodeKind, StrokeAlign};
 use figcraft_geom::{BezPath, Point, Rect, Shape};
 
 /// The node's outline in its local space (`None` for groups, booleans, text and pages, whose
@@ -80,7 +80,8 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
         NodeKind::Group | NodeKind::BooleanOp { .. } | NodeKind::Page { .. } => false,
         NodeKind::Text(_) | NodeKind::Slice => n.local_rect().inflate(tol_l, tol_l).contains(lp),
         NodeKind::Line => {
-            let half = (n.stroke.weight / 2.0).max(tol_l * STROKE_REACH);
+            // As far as the stroke reaches: a wobble, brush or width profile reaches past its weight.
+            let half = (n.stroke.max_weight() / 2.0).max(tol_l * STROKE_REACH);
             lp.x >= -half && lp.x <= n.width + half && lp.y.abs() <= half
         }
         NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. } | NodeKind::Section { .. } => {
@@ -104,7 +105,11 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol_l * STROKE_REACH } else { tol_l });
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
-        _ => shape_path(n).is_some_and(|path| hits_path(n, &path, lp, tol_l, !outline && is_closed(n) && fills_point(n, &path, lp), image)),
+        // Outline mode shows no border widths, so there only the outline counts.
+        _ => shape_path(n).is_some_and(|path| {
+            (!outline && hits_side_strokes(n, &path, lp, tol_l))
+                || hits_path(n, &path, lp, tol_l, !outline && is_closed(n) && fills_point(n, &path, lp), image)
+        }),
     }
 }
 
@@ -132,6 +137,29 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
         return false;
     }
     near_path(path, lp, reach)
+}
+
+/// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Where corners are
+/// rounded, `lp` must also be on the shape `path`, or as near it as the borders reach outside.
+fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
+    let Some(sides) = n.stroke.sides.filter(|_| n.kind.has_independent_corners() && n.has_visible_stroke()) else { return false };
+    let [t, r, b, l] = sides.map(|w| w.max(0.0));
+    // How much of each width lies outside the box.
+    let out = match n.stroke.align {
+        StrokeAlign::Inside => 0.0,
+        StrokeAlign::Center => 0.5,
+        StrokeAlign::Outside => 1.0,
+    };
+    let (x0, y0, x1, y1) = (-l * out, -t * out, n.width + r * out, n.height + b * out);
+    lp.x >= x0 - tol
+        && lp.x <= x1 + tol
+        && lp.y >= y0 - tol
+        && lp.y <= y1 + tol
+        && ((t > 0.0 && lp.y <= y0 + t + tol)
+            || (b > 0.0 && lp.y >= y1 - b - tol)
+            || (l > 0.0 && lp.x <= x0 + l + tol)
+            || (r > 0.0 && lp.x >= x1 - r - tol))
+        && (n.corners.uniform() == Some(0.0) || path.winding(lp) != 0 || near_path(path, lp, tol + out * t.max(r).max(b).max(l)))
 }
 
 /// Whether a visible fill of `n` covers local point `lp`: an image fill only where its pixels show.

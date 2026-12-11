@@ -8,6 +8,12 @@ pub fn export_bytes(doc: &Document, ids: &[NodeId], format: ExportFormat, scale:
     export_bytes_with(doc, ids, &ExportSetting { format, ..Default::default() }, scale)
 }
 
+/// `ids` (or the page) in `format` at `scale` as the canvas draws them, fills hidden from exports
+/// included: for what shows the design rather than exporting it (screenshots, previews).
+pub fn design_bytes(doc: &Document, ids: &[NodeId], format: ExportFormat, scale: f64) -> Result<Vec<u8>> {
+    super::encode_file(doc, ids, &ExportSetting { format, ..Default::default() }, scale).map(|(bytes, _)| bytes)
+}
+
 /// The page area exporting `ids` with `setting` covers: what they paint (a clipping frame's own
 /// area), or their boxes with "include bounding box" and for slices. Hidden layers paint nothing,
 /// so they take no room next to visible ones (a hidden-only export keeps its own area).
@@ -73,9 +79,27 @@ pub fn export_bytes_with(doc: &Document, ids: &[NodeId], setting: &ExportSetting
     export_file(doc, ids, setting, scale).map(|(bytes, _)| bytes)
 }
 
+/// Name for the clipboard's outer SVG viewport and its suggested filename.
+pub fn clipboard_selection_name<'a>(doc: &'a Document, ids: &[NodeId]) -> &'a str {
+    match ids {
+        [id] => doc.node(*id).map_or("Selection", |n| n.name.as_str()),
+        _ => "Selection",
+    }
+}
+
+/// The selected layers as clipboard SVG, with their exact names and hidden state.
+pub fn copy_svg(doc: &Document, ids: &[NodeId]) -> Option<String> {
+    let setting = ExportSetting::default();
+    let area = export_area(doc, ids, &setting)?;
+    let name = clipboard_selection_name(doc, ids);
+    let opts = figcraft_svg::SvgOptions { bounds: Some(area), clipboard_name: Some(name.to_owned()), ..Default::default() };
+    figcraft_svg::export_svg(&doc.in_srgb(), &drawn_layers(doc, ids, &setting), &opts)
+}
+
 /// What Copy as PNG puts on the clipboard: the layers together, at 2x (in the document's colour
 /// profile; the clipboard wants sRGB).
 pub fn copy_png(doc: &Document, ids: &[NodeId]) -> Option<figcraft_render::Pixmap> {
+    let doc = &*doc.for_export();
     let area = export_area(doc, ids, &ExportSetting::default())?;
     figcraft_render::render_area(doc, &crate::cmd::edit::z_sorted(doc, ids), area, 2.0)
 }
@@ -88,6 +112,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     match whole_file.as_str() {
         "fig" => return export_fig(s, p),
+        "jam" => return export_jam(s, p),
         "penpot" => return export_penpot(s, p),
         _ => {}
     }
@@ -133,6 +158,29 @@ pub(super) fn export_fig(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+/// A board as a FigJam `.jam` file (experimental, as `.fig`), with the warnings about what was
+/// left out or written as plain layers. A design file is refused.
+fn export_jam(s: &mut Session, p: &Value) -> Result<Value> {
+    let doc = s.doc()?;
+    if !crate::board::is_board(doc) {
+        return Err(EngineError::Disabled("file.export".into(), "only a board exports as .jam: export a design file as .fig".into()));
+    }
+    let (bytes, warnings) = jam_bytes(doc)?;
+    match string(p, "path") {
+        Some(path) => {
+            write(&path, &bytes)?;
+            Ok(json!({"path": path, "bytes": bytes.len(), "format": "jam", "warnings": warnings}))
+        }
+        None => Ok(json!({"format": "jam", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "warnings": warnings})),
+    }
+}
+
+/// Board `doc` as a `.jam` file (with a thumbnail) and the warnings about what was left out or
+/// written as plain layers; a design file is refused.
+pub fn jam_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
+    figcraft_format::fig::export_jam(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))
+}
+
 fn export_penpot(s: &mut Session, p: &Value) -> Result<Value> {
     let (bytes, warnings) = penpot_bytes(s.doc()?)?;
     match string(p, "path") {
@@ -155,6 +203,8 @@ pub fn fig_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
 
 /// The scale that gives `ids` (their export area together) `setting`'s export size.
 pub fn export_scale(doc: &Document, ids: &[NodeId], setting: &ExportSetting) -> f64 {
+    // Measured as [`export_file`] draws it, fills hidden from exports left out.
+    let doc = &*doc.for_export();
     // Size-based exports ask for bounds before encoding. Let encoding report the depth error
     // without entering a recursive bounds walk here; SVG/PDF do not use this raster scale.
     if setting.format.is_vector() && figcraft_render::check_export_depth(doc, ids).is_err() {
@@ -455,7 +505,7 @@ pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result
         return Err(EngineError::Disabled("file.exportFramesPdf".into(), "the page has no visible frames".into()));
     }
     let groups: Vec<Vec<NodeId>> = frames.iter().map(|f| vec![*f]).collect();
-    Ok((pdf_bytes(&doc.in_srgb(), &groups, print, None)?, frames.len()))
+    Ok((pdf_bytes(&doc.for_export().in_srgb(), &groups, print, None)?, frames.len()))
 }
 
 /// Every top-level frame of a page (reading order), one PDF page each.
@@ -474,6 +524,29 @@ pub(super) fn export_frames_pdf(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(json!({"path": path, "bytes": bytes.len(), "pages": pages}))
         }
         None => Ok(json!({"format": "pdf", "pages": pages, "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
+    }
+}
+
+/// `file.exportMarkdown`: a document's source as written, as a `.md` file.
+pub(super) fn export_markdown(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.exportMarkdown";
+    let doc = s.doc()?;
+    let from = match crate::params::opt_id(cmd, p, "id")? {
+        Some(i) => i,
+        None => match s.selection()[..] {
+            [i] => i,
+            _ => return Err(EngineError::Disabled(cmd.into(), "select a document".into())),
+        },
+    };
+    doc.get(from)?;
+    let d = crate::markdown_doc::document_of(doc, from).ok_or_else(|| bad(cmd, format!("{from} is not a document or in one")))?;
+    let source = doc.get(d)?.markdown.clone().unwrap_or_default();
+    match string(p, "path") {
+        Some(path) => {
+            write(&path, source.as_bytes())?;
+            Ok(json!({"id": d, "path": path, "bytes": source.len()}))
+        }
+        None => Ok(json!({"id": d, "format": "md", "data": base64::engine::general_purpose::STANDARD.encode(source.as_bytes())})),
     }
 }
 

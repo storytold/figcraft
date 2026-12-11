@@ -27,6 +27,22 @@ pub(super) fn sync_instance_depth(
         return;
     }
     let eff_props = effective_props(&comp, root_props);
+    if (root.plugin_data.contains_key("fig.file")
+        || root.plugin_data.contains_key("fig.main")
+        || root.plugin_data.contains_key(figcraft_doc::FIGMA_MAIN_KEY))
+        && before.and_then(|d| d.node(inst)).is_some_and(|n| matches!(n.kind, NodeKind::Instance { component: old,.. } if old != component))
+    {
+        // Swaps and variant changes replace the target identity. fig.file scopes this layer's
+        // own guid, including a nested instance authored inside another main, so keep it intact.
+        super::forget_pasted_main(&mut root);
+        if let (Some(file), Some(guid)) = (comp.plugin_data.get("fig.file"), comp.plugin_data.get("fig.guid")) {
+            root.plugin_data.insert("fig.mainFile".into(), file.clone());
+            root.plugin_data.insert("fig.main".into(), guid.clone());
+        }
+        if let Some(key) = comp.plugin_data.get("fig.key") {
+            root.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key.clone());
+        }
+    }
     // Old layers (kept alive for their overrides), by (parent, source), by source alone (when only
     // one layer mirrors it) and, only when those don't match, by name path.
     let (mut old, by_source, by_src) = index_old_layers(doc, inst, spare);
@@ -265,11 +281,11 @@ fn follow_geometry_overrides(
     for s in src {
         let Some(nid) = map.get(s).copied() else { continue };
         let Some(o) = old.get(&nid) else { continue };
-        // A frame that kept the size its own resizing gave it: its layers (copied at their main
-        // layers' places) follow their constraints from its main layer's size.
-        if o.overrides.contains("resizing")
-            && !o.overrides.contains("size")
-            && doc.node(nid).is_some_and(|n| n.kind.is_frame_like() && n.layout.is_none())
+        // A frame that kept the size its own resizing or its auto layout parent gave it: its layers
+        // (copied at their main layers' places) follow their constraints from its main layer's size.
+        let flows = |n: &Node| !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some());
+        if !o.overrides.contains("size")
+            && doc.node(nid).is_some_and(|n| n.kind.is_frame_like() && n.layout.is_none() && (o.overrides.contains("resizing") || flows(n)))
             && let Some((mw, mh)) = doc.node(*s).map(|m| (m.width, m.height))
         {
             figcraft_layout::apply_constraints(doc, nid, mw, mh);
@@ -461,6 +477,7 @@ fn fresh_root(
     fresh.annotations = root.annotations.clone();
     // Code links belong to the main component; instances read them from it.
     fresh.code_links.clear();
+    fresh.docs_url = None;
     // An instance's own dev resources (its main's are listed with them, not copied).
     fresh.dev_resources = root.dev_resources.clone();
     fresh.measurements = root.measurements.clone();

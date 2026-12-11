@@ -225,12 +225,7 @@ impl Store {
     pub fn sweep(&mut self) -> Vec<String> {
         let t = now();
         self.next_sweep = t.saturating_add(SWEEP_EVERY);
-        // Files kept loaded after everyone left let go once their time is up.
-        for e in self.files.values_mut() {
-            if e.parked.as_ref().is_some_and(|p| p.at.elapsed() > PARK_FOR) {
-                e.parked = None;
-            }
-        }
+        self.unpark_due();
         let due: Vec<String> =
             self.files.iter().filter(|(_, e)| e.log.is_none() && self.expires(&e.meta).is_some_and(|x| x <= t)).map(|(id, _)| id.clone()).collect();
         for id in &due {
@@ -296,6 +291,7 @@ impl Store {
     pub(super) fn park(&mut self, file: &str, server: Server, log: super::Log) {
         let size = self.bytes(file);
         if size > MAX_PARKED_BYTES {
+            log::info!("event=unloaded file={file} reason=too_large");
             return;
         }
         let mut parked: Vec<(String, Instant, u64)> =
@@ -309,6 +305,7 @@ impl Store {
             }
             if let Some(e) = self.files.get_mut(id) {
                 e.parked = None;
+                log::info!("event=unloaded file={id} reason=room");
             }
             n -= 1;
             held = held.saturating_sub(*b);
@@ -321,7 +318,40 @@ impl Store {
     /// `file`'s session as it was left, while it is still kept loaded ([`PARK_FOR`]).
     pub(super) fn unpark(&mut self, file: &str) -> Option<(Server, super::Log)> {
         let p = self.files.get_mut(file)?.parked.take()?;
-        (p.at.elapsed() <= PARK_FOR).then_some((p.server, p.log))
+        if p.at.elapsed() >= PARK_FOR {
+            log::info!("event=unloaded file={file} reason=idle");
+            return None;
+        }
+        Some((p.server, p.log))
+    }
+
+    /// When the next file kept loaded after everyone left is let go ([`PARK_FOR`]).
+    pub(super) fn unpark_at(&self) -> Option<Instant> {
+        self.files.values().filter_map(|e| e.parked.as_ref()).map(|p| p.at + PARK_FOR).min()
+    }
+
+    /// Let go of the files kept loaded whose time is up: their memory goes back.
+    pub(super) fn unpark_due(&mut self) {
+        for (id, e) in &mut self.files {
+            if e.parked.as_ref().is_some_and(|p| p.at.elapsed() >= PARK_FOR) {
+                e.parked = None;
+                log::info!("event=unloaded file={id} reason=idle");
+            }
+        }
+    }
+
+    /// How many files are kept loaded after everyone left (tests).
+    #[cfg(test)]
+    pub fn parked(&self) -> usize {
+        self.files.values().filter(|e| e.parked.is_some()).count()
+    }
+
+    /// Make the files kept loaded look left `by` longer ago (tests: their time up without waiting).
+    #[cfg(test)]
+    pub fn age_parked(&mut self, by: std::time::Duration) {
+        for p in self.files.values_mut().filter_map(|e| e.parked.as_mut()) {
+            p.at = p.at.checked_sub(by).unwrap_or(p.at);
+        }
     }
 
     /// What the server says about its hosting (with `file`'s expiry).

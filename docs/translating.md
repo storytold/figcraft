@@ -186,7 +186,11 @@ checks of long labels in the right panel.
    [`crates/ui-egui/src/i18n.rs`](../crates/ui-egui/src/i18n.rs). A missing form reads `other`;
    a missing key uses the fallback catalog's own plural rule. Czech uses `one` for 1, `few` for
    2–4 and `other` for 0 and 5+ (e.g. `{n} vrstva`, `{n} vrstvy`, `{n} vrstev`). Keep `{n}` in all
-   three forms. Czech's CLDR `many` applies only to decimals; `trn` takes integer counts.
+   three forms. Czech's CLDR `many` applies only to decimals (`trn_decimal`, "1,5 sekundy"); give
+   it where a string takes a decimal count, else decimals read `other`. Decimal counts
+   (`trn_decimal`) follow CLDR's rule for numbers with a fraction: Bosnian picks by the fraction
+   digits (1,1 `one`, 1,2 `few`, 1,5 `other`), French and Brazilian Portuguese take `one` below 2,
+   Hindi, Bengali and Hebrew `one` below 1, Russian, Polish and the rest `other`.
    Polish uses `one` for 1 only, `few` like Russian (2–4, 22–24… except 12–14) and `many` for
    the other integers, including 0 and 21 (e.g. `{n} warstwa`, `{n} warstwy`, `{n} warstw`).
    Bosnian uses `one` for 1, 21, 31… except 11, `few` for 2–4, 22–24… except 12–14, and `other`
@@ -210,7 +214,7 @@ until a maintainer approves it (its `status` says which).
 ## Adding strings in code
 
 Wrap every string a user sees or a screen reader hears: `tr` for plain text, `trf` for `{named}`
-placeholders, `trn` for counts, `tr_noop` for literals in `const` tables that are looked up later
+placeholders, `trn` for counts, `trn_decimal` for decimal counts ("1.5 seconds"), `tr_noop` for literals in `const` tables that are looked up later
 with `tr(label)`. The key must be a string literal as the first argument (the check reads the
 source). Don't wrap ids, command ids, JSON, log messages, file extensions or document content. Then
 add the key to `en.toml`; translations may follow later.

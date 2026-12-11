@@ -76,7 +76,7 @@ fn paint(r: &mut Lcg, image: &str) -> Paint {
             p.kind
         }
     };
-    Paint { kind, opacity: r.pick(&[1.0, 0.5, 0.25]), visible: r.chance(85), blend: r.pick(&BLENDS), color_alpha: 1.0 }
+    Paint { kind, opacity: r.pick(&[1.0, 0.5, 0.25]), visible: r.chance(85), blend: r.pick(&BLENDS), color_alpha: 1.0, show_in_export: true }
 }
 
 fn effect(r: &mut Lcg) -> Effect {
@@ -543,8 +543,15 @@ impl Gen {
                 Easing::Gentle,
                 Easing::CustomBezier { x1: 0.25, y1: 0.125, x2: 0.5, y2: 1.0 },
             ]);
-            let it =
-                Interaction { trigger, actions: vec![action], transition, duration_ms: 10 * (1 + self.r.below(100) as u32), easing, delay_ms: 0 };
+            let it = Interaction {
+                trigger,
+                actions: vec![action],
+                transition,
+                duration_ms: 10 * (1 + self.r.below(100) as u32),
+                easing,
+                delay_ms: 0,
+                bound: Default::default(),
+            };
             let fixed = self.r.chance(20);
             let n = self.doc.node_mut(id).unwrap();
             n.interactions.push(it);
@@ -729,7 +736,8 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
             | Action::OpenOverlay { dest, .. }
             | Action::SwapOverlay { dest }
             | Action::ChangeTo { dest }
-            | Action::ScrollTo { dest, .. } => *dest = ix(*dest),
+            | Action::ScrollTo { dest, .. }
+            | Action::Video { dest, .. } => *dest = ix(*dest),
             _ => {}
         });
         let animated = it.actions.iter().any(|a| {
@@ -829,6 +837,22 @@ fn a_boolean_groups_corner_radius_round_trips() {
 }
 
 #[test]
+fn a_fill_hidden_from_exports_is_written_with_a_warning() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut fill = Paint::solid(Color::BLACK);
+    doc.get_mut(r).unwrap().fills = vec![fill.clone()];
+    assert!(!export(&doc, None).unwrap().1.iter().any(|w| w.contains("hidden from exports")), "an ordinary fill is no loss");
+    fill.show_in_export = false;
+    doc.get_mut(r).unwrap().fills = vec![fill];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    assert_eq!(back.nodes().find(|n| n.name == "R").unwrap().fills.len(), 1, "the fill itself is kept");
+}
+
+#[test]
 fn a_shader_effect_is_left_out_with_a_warning_and_the_others_kept() {
     let mut doc = Document::new("t");
     let page = doc.first_page().unwrap();
@@ -841,6 +865,25 @@ fn a_shader_effect_is_left_out_with_a_warning_and_the_others_kept() {
     let n = back.nodes().find(|n| n.name == "R").unwrap();
     let kinds: Vec<&str> = n.effects.iter().map(Effect::label).collect();
     assert_eq!(kinds, vec![shadow.label(), blur.label()], "the rest keep their order");
+}
+
+/// A tile grid placed away from its layer's corner (a boolean group's, #3423) has no field in the
+/// file: the export says so, and an upright grid at the corner says nothing.
+#[test]
+fn a_tile_grid_placed_in_its_layer_is_a_warning() {
+    use figcraft_doc::color::{ImageScaleMode, Paint, PaintKind};
+    for (placement, warns) in [([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], false), ([0.0, 1.0, -1.0, 0.0, 30.0, -12.0], true)] {
+        let mut doc = Document::new("t");
+        let page = doc.first_page().unwrap();
+        let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+        let mut paint = Paint::image("tiles", ImageScaleMode::Tile);
+        if let PaintKind::Image(img) = &mut paint.kind {
+            img.tile_transform = placement;
+        }
+        doc.get_mut(r).unwrap().fills = vec![paint];
+        let (_, warnings) = export(&doc, None).unwrap();
+        assert_eq!(warnings.iter().any(|w| w.contains("tiled images")), warns, "{placement:?}: {warnings:?}");
+    }
 }
 
 #[test]
@@ -1162,6 +1205,7 @@ fn junk_documents_never_panic() {
                 duration_ms: u32::MAX,
                 easing: Easing::default(),
                 delay_ms: u32::MAX,
+                bound: Default::default(),
             });
             match &mut n.kind {
                 NodeKind::Vector { network } => {
@@ -1827,4 +1871,62 @@ fn an_ellipse_starting_many_turns_round_comes_back_the_same() {
             assert!((w - sweep).abs() < 1e-5, "start {start}, sweep {sweep}: came back sweeping {w}");
         }
     }
+}
+
+/// Video triggers and every video action are written as the media triggers and the media runtime
+/// action, with their times, and come back the same without a warning.
+#[test]
+fn video_triggers_and_actions_round_trip() {
+    use figcraft_doc::proto::VideoOp;
+    let mut doc = Document::new("Videos");
+    let page = doc.first_page().unwrap();
+    let (video, _, _) = crate::add_image(&mut doc, crate::video::test_clip(&[40, 200, 120]).unwrap()).unwrap();
+    let clip = doc.create(page, NodeKind::Rectangle, "Clip", 0.0, 0.0, 64.0, 64.0).unwrap();
+    let other = doc.create(page, NodeKind::Rectangle, "Other", 100.0, 0.0, 64.0, 64.0).unwrap();
+    for id in [clip, other] {
+        doc.node_mut(id).unwrap().fills = vec![Paint::image(video.clone(), ImageScaleMode::Fill)];
+    }
+    let v = |dest, op, secs| Action::Video { dest, op, secs };
+    let actions = vec![
+        v(clip, VideoOp::Play, 0.0),
+        v(other, VideoOp::Pause, 0.0),
+        v(other, VideoOp::PlayPause, 0.0),
+        v(other, VideoOp::Mute, 0.0),
+        v(other, VideoOp::Unmute, 0.0),
+        v(other, VideoOp::MuteUnmute, 0.0),
+        v(other, VideoOp::SkipForward, 5.0),
+        v(other, VideoOp::SkipBackward, 2.5),
+        v(clip, VideoOp::SkipTo, 0.1),
+    ];
+    let it = |trigger, actions| Interaction {
+        trigger,
+        actions,
+        transition: Transition::Instant,
+        duration_ms: 300,
+        easing: Easing::EaseOut,
+        delay_ms: 0,
+        bound: Default::default(),
+    };
+    doc.node_mut(clip).unwrap().interactions = vec![
+        it(Trigger::AfterVideoEnds, vec![v(other, VideoOp::Play, 0.0)]),
+        it(Trigger::VideoTime { secs: 0.2 }, vec![v(clip, VideoOp::Pause, 0.0)]),
+        it(Trigger::VideoTime { secs: 75.25 }, vec![v(other, VideoOp::SkipTo, 12.125)]),
+        it(Trigger::OnClick, actions.clone()),
+    ];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, warnings) = import(&bytes, "Videos").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_same(&doc, &back, "video interactions");
+    let id = |name: &str| back.nodes().find(|n| n.name == name).unwrap().id;
+    let (clip_back, other_back) = (id("Clip"), id("Other"));
+    let its = &back.node(clip_back).unwrap().interactions;
+    let triggers: Vec<Trigger> = its.iter().map(|i| i.trigger.clone()).collect();
+    assert_eq!(triggers, [Trigger::AfterVideoEnds, Trigger::VideoTime { secs: 0.2 }, Trigger::VideoTime { secs: 75.25 }, Trigger::OnClick]);
+    let relink = |a: &Action| match a {
+        Action::Video { dest, op, secs } => v(if *dest == clip { clip_back } else { other_back }, *op, *secs),
+        a => a.clone(),
+    };
+    assert_eq!(its[2].actions, [v(other_back, VideoOp::SkipTo, 12.125)]);
+    assert_eq!(its[3].actions, actions.iter().map(relink).collect::<Vec<_>>());
 }

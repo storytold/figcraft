@@ -31,6 +31,11 @@ impl std::error::Error for ExportDepthError {}
 /// The walk uses one iterator per ancestor (bounded auxiliary memory), rather than recursion or
 /// collecting a whole subtree. A cycle also reaches the depth limit and is refused.
 pub fn check_export_depth(doc: &Document, roots: &[NodeId]) -> Result<(), ExportDepthError> {
+    check_export_depth_with_hidden(doc, roots, false)
+}
+
+/// Also preflight hidden descendants when the output preserves them as switchable layers.
+pub fn check_export_depth_with_hidden(doc: &Document, roots: &[NodeId], include_hidden: bool) -> Result<(), ExportDepthError> {
     for root in roots {
         let mut stack = vec![(std::slice::from_ref(root).iter(), 0)];
         while let Some((siblings, depth)) = stack.last_mut() {
@@ -40,7 +45,7 @@ pub fn check_export_depth(doc: &Document, roots: &[NodeId]) -> Result<(), Export
             };
             let depth = *depth;
             let Some(node) = doc.node(id) else { continue };
-            if !node.visible {
+            if !node.visible && !include_hidden {
                 continue;
             }
             if depth > MAX_EXPORT_DEPTH {

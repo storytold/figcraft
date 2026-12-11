@@ -12,7 +12,7 @@ the flags; this page explains what they do.
 0. So does `--help` or `-h` after a subcommand (`figcraft-cli mcp --help`), even after a mistake on
 the same line. `--version` (or `-V`, also after a subcommand) prints the version. Bad arguments are usage errors, caught
 before any work starts: an option the subcommand doesn't take, an option given twice (only the
-automation roots repeat), a missing or bad value (`--scale 0`, `--format bmp`, `--attach nope`)
+automation roots and `convert --library` repeat), a missing or bad value (`--scale 0`, `--format bmp`, `--attach nope`)
 and `mcp --attach` with automation roots. They print `error: …` on stderr and exit with code 2.
 Failures exit with 1. The CLI never panics on input.
 
@@ -81,6 +81,32 @@ Every subcommand takes `--no-system-fonts` (or set `FIGCRAFT_NO_SYSTEM_FONTS=1`,
 app honours too) to use only the built-in fonts, for renders that come out the same on every
 machine, e.g. in CI.
 
+Text set in a family that isn't installed draws in a stand-in: a close installed family for
+well-known UI and code families (SF Pro in Inter, Menlo in a monospaced font), else the default
+face. `FIGCRAFT_FONT_STAND_INS` names stand-ins of your own, checked before the built-in ones. It
+is read once, when fonts are first indexed, by the CLI, the MCP server and the desktop app alike:
+
+```sh
+FIGCRAFT_FONT_STAND_INS="SF Pro=Pretendard,Inter;Menlo=JetBrains Mono" figcraft-cli render design.fig -o out.png
+```
+
+Each `;`-separated entry is a missing family, `=`, then the installed families to draw it with, best
+first, separated by `,`. Names are matched however they are spelt (case, spaces and hyphens). The
+text draws in the first of them that is installed; when none is, the built-in stand-in and then
+the default face apply. Only what draws changes: the family is still reported as missing (`info`
+prints its `missing font` line, naming the stand-in) and the layers keep its name. Entries that
+aren't `Family=A,B`, name an empty or overlong family, or name the family for itself are ignored;
+`text.standIns` lists why under `notes`, and also notes an entry none of whose families is
+installed (it is kept, so a family installed later draws). In a script, `text.standIn`, `text.standIns` and
+`text.clearStandIn` set, list and clear them for the rest of the run
+([mcp.md](mcp.md) describes them, beside `text.missingFonts`).
+
+A character the text's own face lacks, in an installed family too, draws from the first fallback
+font that has it (Latin, CJK and other script faces, then symbol fonts). The last is SF Pro, or the
+macOS system font it names: Apple's symbols are private-use characters (U+100000 on) that a face
+such as SF Compact may lack. They draw only where such a face is available to the process; with
+`--no-system-fonts`, or on a system without it, they stay missing glyphs.
+
 On Linux and other Unix systems except macOS, user fonts are read from
 `$XDG_DATA_HOME/fonts`, or `$HOME/.local/share/fonts` when `XDG_DATA_HOME` is unset,
 empty or relative. The legacy `$HOME/.fonts` directory is also scanned.
@@ -107,8 +133,10 @@ be open to the public: [server.md](server.md#running-a-public-server)). See [ser
 Pages, node counts, top-level frames (id, type, name, size), style/variable/image counts. Repairs
 of a damaged file and import warnings go to stderr as `note:` lines (`notes` with `--json`). Fonts the
 file names that aren't installed are listed as `missing font` lines (`missingFonts: [{family,
-layers}]` with `--json`); their text renders in a fallback font (a close stand-in for well-known UI
-and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`).
+layers, shownIn}]` with `--json`); their text renders in a fallback font (a close stand-in for well-known UI
+and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`), which each line names:
+`missing font "SF Pro": 2 text layers (shown in Inter)`. When the styles the file uses draw in
+different families (a weight installed as a family of its own), the line names each of them.
 
 Every subcommand that reads a file also takes the public REST API file JSON (the response of
 `GET /v1/files/:key` or of its nodes endpoint, written to a `.json` file): it is imported on the fly.
@@ -142,7 +170,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -155,7 +183,7 @@ are identical.
 - `<out>` has an image extension: one file with the given `--node`, or the whole page composited.
 - `--page` defaults to the first non-divider page: empty pages whose names start with `-` are
   skipped. If all pages are dividers, the first is used. `--page NAME` can select one explicitly.
-  The `.fig` and `.penpot` formats export the whole document and ignore `--page`.
+  The `.fig`, `.jam` and `.penpot` formats export the whole document and ignore `--page`.
 - `--node` takes a layer id (`12` or `0:12`) or a layer name.
 - `--format fig` (or an `<out>` ending in `.fig`) writes the whole file as `.fig`, experimental:
   written from public format notes, including variables with their modes and bindings and shared
@@ -163,6 +191,17 @@ are identical.
   documents and small test files, in other software; other apps may not open every file. What was
   left out (comments, Developer Mode data, some bindings and settings…) is printed as `note:` lines;
   `docs/file-format-parity.md` lists what was checked and what is unchecked.
+- `--format jam` (or an `<out>` ending in `.jam`) writes a board as a FigJam whiteboard file,
+  experimental: the `.fig` archive with FigJam's header, its stickies (colour, note, author, size)
+  and shapes with text (all 30 kinds, their colours, line, text and size) as FigJam's own objects,
+  its connectors as FigJam connectors (each end attached to the layer it joins by its side, or a
+  free point; straight, elbow or curved, with a path reshaped by hand; caps, dashes, weight, colour,
+  and the label as the connector's text), and every other layer as `--format fig` writes it. Ink
+  strokes, tables, code blocks, stamps, stickers, mind maps, washi tape and link cards are written
+  as their plain layers, with a `note:`
+  line each naming the object, so `--strict` refuses them. A sticky or shape holding other layers
+  of its own (an image or shape put inside it) keeps them as a plain frame, with a `note:` line too. A design file is refused (export it as `.fig`). Checked by
+  opening the file again in FigCraft; not yet checked in FigJam.
 - `--format xml` (or an `<out>` ending in `.xml`) writes an Android Vector Drawable, e.g.
   `figcraft-cli export app.figcraft --node Icon -o ic_icon.xml`. What the format can't draw is
   printed as `note:` lines; `--vd-compat` picks how it's handled: `bestEffort` (default:
@@ -176,7 +215,17 @@ are identical.
   Layers opened from a `.penpot` keep their Penpot ids, and unchanged text, layouts, interactions
   and tokens are written back from the original. What Penpot cannot represent is printed as
   `note:` lines.
-- `--strict` (with `fig`, `penpot` or `xml`, the formats that report what they can't hold) turns
+- `--format mp4` (or an `<out>` ending in `.mp4`) writes the page's Motion timeline as an H.264
+  video, e.g. `figcraft-cli export promo.figcraft --page Intro -o intro.mp4 --scale 2`: one frame
+  per frame of the timeline at its frame rate, for its duration, drawn as a PNG export draws the
+  page's top-level layers (or `--node`) over an area that holds every frame, on white. `--node`
+  plays its own page's timeline (with `--page`, it must be on that page). A page with
+  nothing animated, more than 3600 frames, more than 2 billion pixels in all or a side past 8192
+  pixels is refused with the reason. It is `motion.export {format: "mp4"}` (see `docs/mcp.md`).
+- `--format webm` (or an `<out>` ending in `.webm`) writes the same frames as a VP9 video in a
+  WebM file, refused for the same reasons. It holds pictures only: the page's audio tracks are
+  left out, with a `note:` line saying so. It is `motion.export {format: "webm"}`.
+- `--strict` (with `fig`, `jam`, `penpot`, `xml` or `webm`, the formats that report what they can't hold) turns
   those notes into a failure: when the export would leave out or change anything, nothing is
   written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of
   drawables is written only when none of its files leaves anything out. With another format, or
@@ -187,7 +236,7 @@ are identical.
   (`Home Icon` → `home_icon`): `flutter` writes `name.png`, `2.0x/name.png` and `3.0x/name.png`;
   `ios` an image set, `name.imageset/` with `name.png`, `name@2x.png`, `name@3x.png` and its
   `Contents.json`; `android` `drawable-mdpi/` to `drawable-xxxhdpi/` at 1x, 1.5x, 2x, 3x and 4x.
-  `flat` (the default) is the usual export. `<out>` must be a folder (an image, `.fig` or `.penpot`
+  `flat` (the default) is the usual export. `<out>` must be a folder (an image, `.fig`, `.jam` or `.penpot`
   name is a usage error), and `--format` and `--scale` don't go with it. One export writes at most
   1000 files: past that, the error says how many layers were left out and the exit code is 1. It is
   `file.exportLayers {layout}` (see `docs/mcp.md`).
@@ -220,9 +269,10 @@ figcraft-cli export app.figcraft -o hero.svg --node "Hero"
 figcraft-cli export app.figcraft -o screens.pdf --page "Screens"
 figcraft-cli export app.figcraft -o poster.pdf --node "Poster" --bleed 3mm --crop-marks --cmyk
 figcraft-cli export app.figcraft -o handoff.fig
+figcraft-cli export retro.figcraft -o retro.jam
 ```
 
-### `convert <in> <out> [--in-place] [--strict]`
+### `convert <in> <out> [--in-place] [--strict] [--library <path>]…`
 
 By extension. Inputs: `.figcraft`, `.json` (FigCraft or REST API file JSON), `.fig` (best effort), `.sketch` (Sketch 48 or newer, best effort),
 `.xd` (Adobe XD, best effort), `.penpot` (Penpot 2.x archive, best effort), `.svg` (an editable frame: groups,
@@ -231,12 +281,29 @@ shapes, text, gradients, masks and effects; `info` lists what it left out as `no
 containers craft-raw reads: an image layer of the picture developed with the camera's as-shot white balance and a
 neutral tone curve; the document keeps that picture, not the raw file). Outputs: `.figcraft`, `.json` (FigCraft JSON, pretty-printed), `.svg`,
 `.png/.jpg/.webp` (the current page rendered at 1x with its background), `.pdf` (the current page's
-frames, one page each), `.fig` (the whole file, experimental, as `export --format fig`), `.penpot`
+frames, one page each), `.fig` (the whole file, experimental, as `export --format fig`), `.jam`
+(a board, experimental, as `export --format jam`), `.penpot`
 (the whole file as a Penpot 2.x archive, as `export --format penpot`).
 
 When converting from a `.penpot` file, import warnings are printed to stderr as `note:` lines.
-`--strict` refuses to write a `.fig` or `.penpot` `<out>` that would leave out or change content,
-as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error.
+`--strict` refuses to write a `.fig`, `.jam` or `.penpot` `<out>` that would leave out or change content,
+as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error,
+unless `--library` is given.
+
+`--library <path>` (repeatable) links a REST JSON import to its libraries. A REST import brings an
+instance of a library component in as a frame that keeps the component's key; for each `.figcraft`
+library file given, `convert` enables it as `library.add {path}` does, then runs `library.relink`
+(Link instances to library) on it, so the frames whose key the library publishes become instances of
+the library's component before `<out>` is written. stderr says how many frames were linked and how
+many stayed frames, for example `library: linked 12 frame(s), 1 unlinked`. A library that can't be
+read (missing, not a `.figcraft` file, or not a published library) is a usage error, exit 2, and
+nothing is written. With `--strict`, a frame left unlinked fails the conversion (exit 1) and nothing
+is written, whatever the output format. An `<out>` that is one of the `--library` files is a usage
+error, even with `--in-place`: a library other files link to is never replaced by a conversion.
+
+```sh
+figcraft-cli convert screen.json screen.figcraft --library kit.figcraft --library icons.figcraft
+```
 
 ### `render <file> -o <out.png> [--scale N] [--page NAME]`
 
@@ -311,6 +378,14 @@ figcraft-cli run start.json --out dashboard.figcraft
 figcraft-cli export dashboard.figcraft -o dashboard.png
 ```
 
+A step can export too. This writes the first page's Motion timeline as JSON for developers (the
+format is under Motion as JSON in [MCP server](mcp.md)):
+
+```sh
+echo '[{"command": "motion.export", "params": {"format": "json", "path": "motion.json"}}]' > export-motion.json
+figcraft-cli run export-motion.json --in app.figcraft
+```
+
 ### Confining a run: `--automation-read-root DIR` / `--automation-write-root DIR`
 
 `info`, `diff`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they
@@ -370,7 +445,10 @@ The one-shot `run` has no network link.
 The desktop app's own command line is `figcraft [--control PORT] [--fresh] [files…]
 [figcraft://join?…]`: files and an invite link open in front of the windows and tabs from last
 time, which open again by themselves (unless Preferences ▸ Start on the Home screen); `--fresh`
-starts without them once (`session.restore` still brings them back in that run).
+starts without them once (`session.restore` still brings them back in that run). Holding Shift
+while the app starts does the same as `--fresh`: the Home screen opens, with Restore last session
+on offer. The key is read on Windows, macOS and X11; on Wayland the app can't tell whether it is
+held and starts as usual.
 
 ### `plugin publish <folder> --server ws://host:port/[?key=KEY] [--key KEY]`
 

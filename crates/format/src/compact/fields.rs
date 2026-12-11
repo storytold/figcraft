@@ -13,7 +13,7 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, StrokeProps,
+    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, Shared, StrokeProps,
     StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
 };
 use serde::Serialize;
@@ -152,6 +152,8 @@ compact_mirror_fields! {
         "dev_resources" => dev_resources: Vec<DevResource> => eq_plain,
         "measurements" => measurements: Vec<Measurement> => eq_vec_exact,
         "board" => board: Option<BoardItem> => eq_opt_exact,
+        "markdown" => markdown: Option<Shared<String>> => eq_plain,
+        "docs_url" => docs_url: Option<Shared<String>> => eq_plain,
     ]
 }
 
@@ -207,9 +209,11 @@ fn every_node_field_visited(n: &Node) {
         plugin_data: _,
         annotations: _,
         code_links: _,
+        docs_url: _,
         dev_resources: _,
         measurements: _,
         board: _,
+        markdown: _,
     } = n;
 }
 
@@ -264,7 +268,7 @@ fn is_finite_paint(p: &Paint) -> bool {
 fn est_paint_bytes(p: &Paint) -> usize {
     let extra = match &p.kind {
         PaintKind::Gradient(g) => g.stops.len().saturating_mul(32),
-        PaintKind::Image(img) => img.image.len(),
+        PaintKind::Image(img) => img.image.len() + img.rendition.as_ref().map_or(0, |r| r.original.len() + r.image.len()),
         PaintKind::Solid { .. } | PaintKind::Pattern(_) => 0,
     };
     std::mem::size_of::<Paint>().saturating_add(extra)
@@ -299,6 +303,7 @@ pub(super) fn est_node_bytes(node: &Node) -> usize {
         NodeKind::Component { description, props, prop_order } => {
             description.len().saturating_add(props.len().saturating_mul(64)).saturating_add(prop_order.len().saturating_mul(24))
         }
+        NodeKind::ComponentSet { description } => description.len(),
         NodeKind::Instance { props, .. } => props.len().saturating_mul(64),
         _ => 0,
     };
@@ -330,6 +335,7 @@ pub(super) fn est_node_bytes(node: &Node) -> usize {
     std::mem::size_of::<Node>()
         .saturating_add(node.name.len())
         .saturating_add(node.dev_note.len())
+        .saturating_add(node.docs_url().len())
         .saturating_add(node.children.len().saturating_mul(8))
         .saturating_add(est_paint_slice_bytes(&node.fills))
         .saturating_add(est_paint_slice_bytes(&node.strokes))
@@ -415,7 +421,7 @@ fn eq_stroke(a: &StrokeProps, b: &StrokeProps) -> bool {
         (Some(x), Some(y)) => x.iter().zip(&y).all(|(l, r)| eq_f64(l, r)),
         _ => false,
     };
-    sides_ok && eq_opt_exact(&a.width_profile, &b.width_profile) && eq_opt_exact(&a.brush, &b.brush)
+    sides_ok && eq_opt_exact(&a.width_profile, &b.width_profile) && eq_opt_exact(&a.brush, &b.brush) && eq_opt_exact(&a.dynamic, &b.dynamic)
 }
 
 fn eq_json<T: Serialize + ?Sized>(a: &T, b: &T) -> bool {
@@ -439,7 +445,12 @@ fn eq_opt_exact<T: Serialize + PartialEq>(a: &Option<T>, b: &Option<T>) -> bool 
 }
 
 fn eq_paint(a: &Paint, b: &Paint) -> bool {
-    if a.visible != b.visible || a.blend != b.blend || !eq_f32(&a.opacity, &b.opacity) || !eq_f32(&a.color_alpha, &b.color_alpha) {
+    if a.visible != b.visible
+        || a.show_in_export != b.show_in_export
+        || a.blend != b.blend
+        || !eq_f32(&a.opacity, &b.opacity)
+        || !eq_f32(&a.color_alpha, &b.color_alpha)
+    {
         return false;
     }
     match (&a.kind, &b.kind) {
@@ -473,7 +484,7 @@ fn eq_region(a: &Region, b: &Region) -> bool {
         (Some(pa), Some(pb)) => eq_f64(&pa.width, &pb.width) && eq_f64(&pa.height, &pb.height) && eq_affine(&pa.transform, &pb.transform),
         _ => false,
     };
-    a.winding == b.winding && a.loops == b.loops && fills_ok && space_ok
+    a.winding == b.winding && a.loops == b.loops && fills_ok && space_ok && a.fill_style == b.fill_style && a.bound == b.bound
 }
 
 pub(super) fn exact_vector_network_eq(a: &VectorNetwork, b: &VectorNetwork) -> bool {

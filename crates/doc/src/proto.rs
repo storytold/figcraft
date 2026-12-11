@@ -1,6 +1,6 @@
 //! Prototype data: interactions (trigger → actions) with transitions, flows and overflow.
 
-use crate::{CollectionId, ModeId, NodeId, Variables};
+use crate::{CollectionId, ModeId, NodeId, VariableId, VariableType, VariableValue, Variables};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -30,7 +30,14 @@ pub enum Trigger {
     AfterDelay {
         ms: u32,
     },
+    /// A key or controller button goes down; with a hold time (the interaction's `delay_ms`),
+    /// once it has been held that long instead (letting go sooner cancels it).
     KeyPress {
+        key: String,
+    },
+    /// A key or controller button comes back up; with a hold time (the interaction's
+    /// `delay_ms`), only when it was held at least that long.
+    KeyRelease {
         key: String,
     },
     /// The layer's video came to its end (each time round when it loops).
@@ -56,8 +63,18 @@ impl Trigger {
             // A controller button names itself ("Gamepad A").
             Trigger::KeyPress { key } if is_gamepad_button(key) => key.clone(),
             Trigger::KeyPress { key } => format!("Key/Gamepad {key}"),
+            Trigger::KeyRelease { key } if is_gamepad_button(key) => format!("{key} release"),
+            Trigger::KeyRelease { key } => format!("Key/Gamepad release {key}"),
             Trigger::AfterVideoEnds => "After video ends".into(),
             Trigger::VideoTime { secs } => format!("Video reaches {secs}s"),
+        }
+    }
+
+    /// The key (a combination, or a controller button) of a key/gamepad press or release trigger.
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Trigger::KeyPress { key } | Trigger::KeyRelease { key } => Some(key),
+            _ => None,
         }
     }
 
@@ -66,10 +83,22 @@ impl Trigger {
     /// button is a key named from [`GAMEPAD_BUTTONS`], pressed without modifiers.
     pub fn fires_on_key(&self, key: &str, mods: KeyMods) -> bool {
         let Trigger::KeyPress { key: want } = self else { return false };
-        let (m, k) = KeyMods::split(want);
-        // The window uses Right while saved prototypes use ArrowRight; normalize both sides.
-        m == mods && (k.eq_ignore_ascii_case(key) || key_alias(k).is_some_and(|alias| key_alias(key) == Some(alias)))
+        key_matches(want, key, mods)
     }
+
+    /// A key release trigger fires when the key named `key`, pressed with exactly the modifiers
+    /// `mods` (those held as it went down), comes back up: as [`fires_on_key`](Self::fires_on_key).
+    pub fn fires_on_key_release(&self, key: &str, mods: KeyMods) -> bool {
+        let Trigger::KeyRelease { key: want } = self else { return false };
+        key_matches(want, key, mods)
+    }
+}
+
+/// Whether a trigger's key `want` (a combination such as `Shift+K`) is `key` pressed with `mods`.
+fn key_matches(want: &str, key: &str, mods: KeyMods) -> bool {
+    let (m, k) = KeyMods::split(want);
+    // The window uses Right while saved prototypes use ArrowRight; normalize both sides.
+    m == mods && (k.eq_ignore_ascii_case(key) || key_alias(k).is_some_and(|alias| key_alias(key) == Some(alias)))
 }
 
 /// The modifier keys of a key combination.
@@ -174,7 +203,7 @@ pub fn is_gamepad_button(key: &str) -> bool {
 /// Whether any layer of `doc` has a key/gamepad trigger on a controller button (the player then
 /// polls controllers).
 pub fn uses_gamepad(doc: &crate::Document) -> bool {
-    doc.nodes().any(|n| n.interactions.iter().any(|it| matches!(&it.trigger, Trigger::KeyPress { key } if is_gamepad_button(key))))
+    doc.nodes().any(|n| n.interactions.iter().any(|it| it.trigger.key().is_some_and(is_gamepad_button)))
 }
 
 /// Alternative spellings people type for keys, as the keys' names.
@@ -858,12 +887,63 @@ pub struct Interaction {
     pub duration_ms: u32,
     #[serde(default)]
     pub easing: Easing,
-    /// Mouse enter, leave, down and up: how long after the gesture the actions run (ms).
+    /// Mouse enter, leave, down and up: how long after the gesture the actions run (ms). Key/gamepad
+    /// press and release: how long the key must be held (ms), see [`Interaction::hold_secs`].
     #[serde(default, alias = "delayMs", skip_serializing_if = "is_zero")]
     pub delay_ms: u32,
+    /// Variables bound to its timing, by [`Interaction::BINDABLE`] field: number variables (ms) for
+    /// `duration` and `delay`, an easing variable for `easing`. Resolving writes their values into
+    /// the fields above, in the modes of the layer that holds it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bound: BTreeMap<String, VariableId>,
 }
 
 impl Interaction {
+    /// The fields a variable can be bound to, with the type of variable each takes.
+    pub const BINDABLE: [(&'static str, VariableType); 3] =
+        [("duration", VariableType::Number), ("delay", VariableType::Number), ("easing", VariableType::Easing)];
+
+    /// The type of variable field `field` takes, None when it takes none.
+    pub fn bindable(field: &str) -> Option<VariableType> {
+        Self::BINDABLE.iter().find(|(f, _)| *f == field).map(|(_, t)| *t)
+    }
+
+    /// Whether it is the same interaction as `other` but for the values its bound variables wrote:
+    /// a bound field's value depends on the modes it was resolved in, not on what was set.
+    pub fn same_definition(&self, other: &Interaction) -> bool {
+        self.bound == other.bound && self.definition() == other.definition()
+    }
+
+    /// A copy with every bound field at its default, for [`Self::same_definition`].
+    fn definition(&self) -> Interaction {
+        let mut d = self.clone();
+        for field in self.bound.keys() {
+            match field.as_str() {
+                "duration" => d.duration_ms = default_duration(),
+                "delay" => d.delay_ms = 0,
+                "easing" => d.easing = Easing::default(),
+                _ => {}
+            }
+        }
+        d
+    }
+
+    /// Write the values its bound variables have in `modes` into its fields (a variable that doesn't
+    /// resolve, or to another type, leaves its field as it is). True when a field changed.
+    pub fn resolve_bound(&mut self, vars: &Variables, modes: &BTreeMap<CollectionId, ModeId>) -> bool {
+        let before = (self.duration_ms, self.delay_ms, self.easing);
+        let ms = |v: f64, max: u32| if v.is_finite() { v.round().clamp(0.0, f64::from(max)) as u32 } else { 0 };
+        for (field, var) in &self.bound {
+            match (field.as_str(), vars.resolve(var, modes)) {
+                ("duration", Some(VariableValue::Number(v))) => self.duration_ms = ms(v, MAX_DURATION_MS),
+                ("delay", Some(VariableValue::Number(v))) => self.delay_ms = ms(v, MAX_DELAY_MS),
+                ("easing", Some(VariableValue::Easing(e))) => self.easing = e,
+                _ => {}
+            }
+        }
+        before != (self.duration_ms, self.delay_ms, self.easing)
+    }
+
     /// Seconds between the gesture and the actions: the delay of a mouse enter, leave, down or up
     /// trigger (other triggers have none; "after delay" times itself).
     pub fn delay_secs(&self) -> f64 {
@@ -872,10 +952,23 @@ impl Interaction {
             _ => 0.0,
         }
     }
+
+    /// Seconds a key or controller button must be held: a key/gamepad press fires once it has
+    /// been held that long (none: as it goes down), a release only after a hold at least that long
+    /// (none: whenever it comes up). Other triggers have none.
+    pub fn hold_secs(&self) -> f64 {
+        match self.trigger {
+            Trigger::KeyPress { .. } | Trigger::KeyRelease { .. } => f64::from(self.delay_ms.min(MAX_DELAY_MS)) / 1000.0,
+            _ => 0.0,
+        }
+    }
 }
 
 /// Longest delay a trigger waits (ms).
 pub const MAX_DELAY_MS: u32 = 600_000;
+
+/// Longest animation an interaction plays (ms).
+pub const MAX_DURATION_MS: u32 = 60_000;
 
 fn default_duration() -> u32 {
     300
@@ -1191,4 +1284,43 @@ impl PrototypeSettings {
         let d = self.model()?;
         Some(if self.landscape() { Device { width: d.height, height: d.width, ..d } } else { d })
     }
+}
+
+/// Layer names from below `root` down to `id`, joined (the smart-animate matching key).
+pub fn name_path(doc: &crate::Document, root: NodeId, id: NodeId) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cur = id;
+    for _ in 0..1024 {
+        if cur == root {
+            parts.reverse();
+            return Some(parts.join("\u{1f}"));
+        }
+        let n = doc.node(cur)?;
+        parts.push(n.name.as_str());
+        cur = n.parent?;
+    }
+    None
+}
+
+/// Smart-animate pairs `(from layer, to layer)`: same name path below the two roots; repeated
+/// paths pair up in layer order. The player's transition and Motion's keyframes from two states
+/// both pair layers this way.
+pub fn match_layers(from: &crate::Document, from_root: NodeId, to: &crate::Document, to_root: NodeId) -> Vec<(NodeId, NodeId)> {
+    use std::collections::{HashMap, VecDeque};
+    let mut pool: HashMap<String, VecDeque<NodeId>> = HashMap::new();
+    for id in from.subtree(from_root).into_iter().skip(1) {
+        if let Some(p) = name_path(from, from_root, id) {
+            pool.entry(p).or_default().push_back(id);
+        }
+    }
+    let mut out = Vec::new();
+    for id in to.subtree(to_root).into_iter().skip(1) {
+        if let Some(p) = name_path(to, to_root, id)
+            && let Some(q) = pool.get_mut(&p)
+            && let Some(f) = q.pop_front()
+        {
+            out.push((f, id));
+        }
+    }
+    out
 }

@@ -79,6 +79,9 @@ fn limits(n: &Node) -> Vec<Value> {
         if n.stroke.brush.is_some() {
             limit(&mut out, "brush", "CSS has no brush strokes");
         }
+        if n.stroke.dynamic.is_some() {
+            limit(&mut out, "dynamicStroke", "CSS has no hand-drawn strokes");
+        }
     }
     for p in n.fills.iter().chain(&n.strokes) {
         match &p.kind {
@@ -225,6 +228,14 @@ fn layer(doc: &Document, id: NodeId, depth: usize, cap: usize, used: &mut Used) 
     if let Some(owner) = code_connect::owner(doc, id) {
         used.components.insert(owner);
     }
+    // The link this instance or variant shows, which can be a variant's own rather than the set's
+    // listed under `components` (a component's own is in `explicit` already).
+    if matches!(n.kind, NodeKind::Instance { .. } | NodeKind::Component { .. }) {
+        let (_, url) = crate::components::component_docs(doc, id);
+        if !url.is_empty() && out.get("explicit").and_then(|e| e.get("docsUrl")).is_none() {
+            out.insert("docsUrl".into(), json!(url));
+        }
+    }
     let connected = code(doc, id);
     // An instance built from a code component needs its call, not its layers.
     let stop = matches!(n.kind, NodeKind::Instance { .. }) && !connected.is_empty();
@@ -357,10 +368,12 @@ fn components_json(doc: &Document, ids: &BTreeSet<NodeId>) -> Value {
     for id in ids {
         let Some(n) = doc.node(*id) else { continue };
         let mut v = json!({"name": n.name, "type": n.kind.type_name(), "properties": describe_props(doc, *id)["properties"]});
-        if let NodeKind::Component { description, .. } = &n.kind
-            && !description.is_empty()
-        {
+        let (description, docs_url) = crate::components::component_docs(doc, *id);
+        if !description.is_empty() {
             v["description"] = json!(description);
+        }
+        if !docs_url.is_empty() {
+            v["docsUrl"] = json!(docs_url);
         }
         if !n.code_links.is_empty() {
             v["codeLinks"] = json!(n.code_links.iter().map(code_connect::link_fields).collect::<Vec<_>>());

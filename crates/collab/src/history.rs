@@ -84,6 +84,9 @@ pub(crate) struct Step {
     taken: BTreeSet<Target>,
     /// Nodes others created again after this step (by their undo): it never deletes them.
     taken_nodes: BTreeSet<NodeId>,
+    /// The pages shown when the step was made and right after it, in that order (the app says,
+    /// see [`Client::note_step_pages`](crate::Client::note_step_pages)); empty until then.
+    pub origin: Vec<NodeId>,
 }
 
 /// What `changes` (a batch that turned `pre` into `post`) wrote, oriented `[pre, post]`; with
@@ -118,7 +121,10 @@ fn capture(pre: &Replica, post: &Replica, changes: &[Change], same: bool) -> Res
                 let (x, y) = (pre.value(&t)?, post.value(&t)?);
                 // A node created or deleted by the batch is recorded whole above.
                 let missing = matches!(t, Target::Node(..)) && (x.is_none() || y.is_none());
-                if !missing && (same || x != y) {
+                // A current page written unchanged (with a newly chosen opening page) is still the
+                // step's write: what it replaces on the server is what undo gives back.
+                let explicit = matches!(other, Change::SetDoc { prop: DocProp::CurrentPage, .. });
+                if !missing && (same || explicit || x != y) {
                     writes.insert(t, [x, y]);
                 }
             }
@@ -141,6 +147,7 @@ impl Step {
             nodes,
             taken: BTreeSet::new(),
             taken_nodes: BTreeSet::new(),
+            origin: Vec::new(),
             in_flight: None,
         })
     }
@@ -229,6 +236,109 @@ impl Step {
                 self.taken_nodes.insert(*id);
             }
         }
+    }
+
+    /// The layers the step changed: those it wrote and those it created or deleted.
+    fn layers(&self) -> BTreeSet<NodeId> {
+        let written = self.writes.keys().filter_map(|t| match t {
+            Target::Node(id, _) => Some(*id),
+            _ => None,
+        });
+        written.chain(self.nodes.keys().copied()).collect()
+    }
+
+    /// The parents the step's layers have on either side of it: those a layer it moved left and
+    /// went to, and those a layer it creates or brings back goes under. Taking it back or again
+    /// needs them.
+    fn parents(&self) -> BTreeSet<NodeId> {
+        let moved = self
+            .writes
+            .iter()
+            .filter(|(t, _)| matches!(t, Target::Node(_, Prop::Parent)))
+            .flat_map(|(_, sides)| sides.iter().flatten().filter_map(|v| v.read::<Option<NodeId>>("parent").ok().flatten()));
+        let made = self.nodes.values().flat_map(|s| s.iter().flatten()).filter_map(|c| match c {
+            Change::Create { parent: Some(p), .. } => Some(*p),
+            _ => None,
+        });
+        moved.chain(made).collect()
+    }
+
+    /// The pages whose setting the step changed (a page's motion timeline) and its
+    /// [`parents`](Self::parents): they place the step on pages besides its layers.
+    fn page_anchors(&self) -> Vec<NodeId> {
+        let timelines = self.writes.keys().filter_map(|t| match t {
+            Target::Entry(Entry::Timeline(page)) => Some(*page),
+            _ => None,
+        });
+        self.parents().into_iter().chain(timelines).collect()
+    }
+
+    /// The pages in `doc` the layers the step changed are on, with those of its
+    /// [`page_anchors`](Self::page_anchors) (a layer moved off a page belongs to that page too);
+    /// a layer `doc` doesn't have counts on the page of the parent the step would bring it back
+    /// under.
+    pub fn pages(&self, doc: &figcraft_doc::Document) -> BTreeSet<NodeId> {
+        let page_in = |mut id: NodeId| {
+            for _ in 0..=self.nodes.len() {
+                if let Some(p) = doc.page_of(id) {
+                    return Some(p);
+                }
+                id = self.nodes.get(&id)?.iter().flatten().find_map(|c| match c {
+                    Change::Create { parent: Some(p), .. } => Some(*p),
+                    _ => None,
+                })?;
+            }
+            None
+        };
+        self.layers().into_iter().chain(self.page_anchors()).filter_map(page_in).collect()
+    }
+
+    /// The pages the step belongs to, the first of them that is left, when none of the pages of
+    /// [`pages`](Self::pages) is (a deleted page): the one shown when it was made, then the one
+    /// shown right after it. None for a step that changed no layer and no page's setting (a
+    /// style, a variable): that belongs to every page.
+    pub fn fallback_pages(&self) -> &[NodeId] {
+        if self.layers().is_empty() && self.page_anchors().is_empty() { &[] } else { &self.origin }
+    }
+
+    /// The main components of the instances the step creates, brings back or turns layers into:
+    /// a step that changed one of them can't be taken back without this one.
+    fn mains(&self) -> BTreeSet<NodeId> {
+        let main = |kind: &Json| match kind.read::<figcraft_doc::NodeKind>("kind") {
+            Ok(figcraft_doc::NodeKind::Instance { component, .. }) => Some(component),
+            _ => None,
+        };
+        let made = self.nodes.values().flat_map(|s| s.iter().flatten()).filter_map(|c| match c {
+            Change::Create { kind, .. } => main(kind),
+            _ => None,
+        });
+        let turned = self
+            .writes
+            .iter()
+            .filter(|(t, _)| matches!(t, Target::Node(_, Prop::Kind)))
+            .flat_map(|(_, sides)| sides.iter().flatten().filter_map(main));
+        made.chain(turned).collect()
+    }
+
+    /// Whether `self` can be undone or redone without `other`, a step the history takes before it
+    /// (a later one for undo, an earlier one for redo): they changed nothing in common (no layer,
+    /// no file-wide value); neither changed a parent the other's layers go under (a layer moved
+    /// out of a frame that was deleted next goes back only once the frame is back) nor a main
+    /// component the other's instances use; and neither changed anything in the file beyond
+    /// layers and pages' settings (a layer may use a style, variable or image the other made),
+    /// as for a file of your own.
+    pub fn independent_of(&self, other: &Step) -> bool {
+        let wide = |s: &Step| s.writes.keys().any(|t| !matches!(t, Target::Node(..) | Target::Entry(Entry::Timeline(_))));
+        if wide(self) || wide(other) {
+            return false;
+        }
+        let (mine, theirs) = (self.layers(), other.layers());
+        mine.is_disjoint(&theirs)
+            && self.parents().is_disjoint(&theirs)
+            && other.parents().is_disjoint(&mine)
+            && self.mains().is_disjoint(&theirs)
+            && other.mains().is_disjoint(&mine)
+            && self.writes.keys().filter(|t| matches!(t, Target::Entry(_))).all(|t| !other.writes.contains_key(t))
     }
 
     /// The batches since this step are unknown (a reconnect brought a snapshot): every target

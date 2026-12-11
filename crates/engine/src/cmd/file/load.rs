@@ -2,16 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{DocState, Document, EngineError, LineHeight, NodeId, NodeKind, Result, StyleKind, TextStyle, Value, bad, get, json};
 
-/// The recovery copy at `path` as a document with unsaved changes and no path.
-pub(crate) fn recovered(path: &str) -> Result<DocState> {
+/// The recovery copy at `path` as a document with unsaved changes and no path, and how many of
+/// its images weren't loaded (past what is read from one file).
+pub(crate) fn recovered(path: &str) -> Result<(DocState, usize)> {
     recovered_from(&read(path)?)
 }
 
 /// A recovery copy's bytes as a document with unsaved changes and no path (the browser keeps its
-/// copies in the page's storage, not in files).
-pub(crate) fn recovered_from(bytes: &[u8]) -> Result<DocState> {
+/// copies in the page's storage, not in files), and how many of its images weren't loaded.
+pub(crate) fn recovered_from(bytes: &[u8]) -> Result<(DocState, usize)> {
     let loaded = figcraft_format::load_bytes_with_versions(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved())
+    let left_out = loaded.images_past_budget;
+    Ok((DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved(), left_out))
 }
 
 /// The largest file opened or imported as a document. A `.figcraft` file keeps its images as
@@ -483,8 +485,13 @@ pub(crate) fn load_fig(bytes: &[u8], name: &str) -> Option<Result<figcraft_forma
 
 /// A `.fig` read (`None` when `bytes` are not one) for layers pasted from the clipboard, whose mains keep their Figma identity so
 /// instances pasted later can link to them.
-pub(crate) fn load_fig_pasted(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
-    let r = figcraft_format::fig::try_import_pasted(bytes, name)?;
+pub(crate) fn load_fig_pasted(
+    bytes: &[u8],
+    name: &str,
+    image: &dyn Fn(&str) -> Option<Vec<u8>>,
+    renditions: &figcraft_format::rest::SourceRenditions,
+) -> Option<Result<figcraft_format::Loaded>> {
+    let r = figcraft_format::fig::try_import_pasted_with_renditions(bytes, name, image, renditions)?;
     Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
         link_instances(&mut doc, true);
         installed_fonts_first();

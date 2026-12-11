@@ -180,6 +180,10 @@ impl Session {
                     } else if let Some(k) = keep.filter(|k| sel.as_slice() != [*k]) {
                         self.set_selection(vec![k]);
                     }
+                    // A document's link is followed on the press, as no release ends a gesture here.
+                    if !(ev.shift || ev.cmd || ev.alt) {
+                        self.document_link_click(ev.p(), ev.tol() * 2.0)?;
+                    }
                     return Ok(());
                 }
                 // Locked layers selected in the layers panel stay put.
@@ -455,6 +459,8 @@ impl Session {
                         }
                     }
                     drop_target = (flow && !ev.space && target != page).then_some(target);
+                    // Stickies let go here stack (or leave their stack), as the drop will have it.
+                    shifted &= !crate::board::stack_drops(doc, &moving, &moving);
                     Ok(())
                 })?;
                 if let Some(it) = self.ds_mut()?.interaction.as_mut() {
@@ -541,7 +547,7 @@ impl Session {
                 if handle == crate::shape_handles::ShapeHandle::FontSize {
                     self.preview(|doc, _| crate::shape_handles::scale_text(doc, id, start, ev.p(), ev.zoom))?;
                 } else if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
-                    self.preview(|doc, _| crate::cmd::props::apply("node.set", doc, id, &props))?;
+                    self.preview_props(id, &props)?;
                 }
                 self.tool.overlay.shape = shape_hint(self.doc()?, id, handle, ev.zoom);
                 self.tool.overlay.shape_hover = Some(handle);
@@ -563,11 +569,16 @@ impl Session {
                     return Ok(());
                 }
                 pencil_add(&mut pts, &mut pressure, ev);
-                if self.tool.tool != ToolId::Highlighter {
+                if self.tool.tool != ToolId::Highlighter && pts.len() < 2 {
                     self.tool.overlay.pen = pts.iter().map(|p| [p.x, p.y]).collect();
                     self.tool.overlay.pen_breaks.clear();
+                } else if self.tool.tool != ToolId::Highlighter {
+                    // The preview is the smoothed stroke that letting go makes (#3224), flattened
+                    // to within a quarter of a screen pixel.
+                    let fitted = super::pen::fitted_ink_path(&pts, ev.zoom);
+                    (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = crate::board::preview_points(&fitted, 0.25 / ev.zoom.max(1e-6));
                 } else if pts.len() >= 2 {
-                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts).to_svg())?;
+                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts, ev.zoom).to_svg())?;
                 }
                 self.tool.gesture = Gesture::Pencil { points: pts, pressure };
                 if let Ok(ds) = self.ds_mut() {
@@ -582,6 +593,10 @@ impl Session {
                 Ok(())
             }
             Gesture::Vector(_) | Gesture::ShapeBuild { .. } | Gesture::Origin => Ok(()),
+            Gesture::CommentArea { start } => {
+                self.tool.overlay.comment_area = super::comment_area(ev, *start);
+                Ok(())
+            }
             Gesture::Connect { from, start } => {
                 let (from, start) = (*from, *start);
                 self.connect_drag(ev, from, start);
@@ -742,7 +757,7 @@ impl Session {
         self.preview(|doc, _| {
             if single {
                 let Some((id, world, _, _)) = nodes.first() else { return Ok(()) };
-                let kept = if keeps(doc, *id) { crate::cmd::props::children_worlds(doc, *id) } else { Vec::new() };
+                let keep = keeps(doc, *id);
                 let t = dragged_box(*world, (nx0, ny0));
                 // Text reflow and auto layout can recompute this box after the preview (a size bound
                 // to a variable lets go of it: the resize is an explicit edit). A text keeps its
@@ -755,15 +770,7 @@ impl Session {
                     let fills = cropped_image_fills(doc, n, *world, t, (nw, nh));
                     doc.get_mut(*id)?.fills = fills;
                 }
-                doc.set_world_transform(*id, t)?;
-                if kept.is_empty() {
-                    crate::cmd::props::resize_node(doc, *id, nw.max(0.01), nh.max(0.01))?;
-                } else {
-                    let old = doc.get(*id).map(|n| (n.width, n.height))?;
-                    figcraft_layout::set_size(doc, *id, nw.max(0.01), nh.max(0.01));
-                    crate::cmd::props::give_size(doc, *id, old, (nw.max(0.01), nh.max(0.01)));
-                    crate::cmd::props::restore_worlds(doc, &kept)?;
-                }
+                place_box(doc, *id, t, (nw.max(0.01), nh.max(0.01)), keep)?;
                 let n = doc.get_mut(*id)?;
                 if matches!(handle, Handle::Corner(_) | Handle::Edge(1) | Handle::Edge(3)) {
                     n.child_layout.sizing_h = Sizing::Fixed;
@@ -839,7 +846,8 @@ impl Session {
             PaintKind::Image(img) if img.scale_mode != ImageScaleMode::Tile => {
                 let data = snapshot.images.get(&img.image)?;
                 let crop = img.effective_crop(f64::from(data.width), f64::from(data.height), n.width, n.height);
-                let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::crop_rect(crop);
+                // A turned image (a boolean group's) stops the crop at the box around it.
+                let (x0, y0, x1, y1) = figcraft_doc::color::ImagePaint::image_bounds(crop)?;
                 Some((x0 * n.width, y0 * n.height, x1 * n.width, y1 * n.height))
             }
             _ => None,
@@ -943,10 +951,24 @@ fn only_shifted(doc: &Document, moving: &[NodeId]) -> bool {
     })
 }
 
+/// Puts layer `id` at world transform `t`, `w` × `h`; with `keep`, what's in it stays where it is
+/// on the page instead of following its constraints.
+pub(crate) fn place_box(doc: &mut Document, id: NodeId, t: Affine, (w, h): (f64, f64), keep: bool) -> Result<()> {
+    let kept = if keep { crate::cmd::props::children_worlds(doc, id) } else { Vec::new() };
+    doc.set_world_transform(id, t)?;
+    if kept.is_empty() {
+        return crate::cmd::props::resize_node(doc, id, w, h);
+    }
+    let old = doc.get(id).map(|n| (n.width, n.height))?;
+    figcraft_layout::set_size(doc, id, w, h);
+    crate::cmd::props::give_size(doc, id, old, (w, h));
+    crate::cmd::props::restore_worlds(doc, &kept)
+}
+
 /// `before`'s fills (from the snapshot `doc`) with each image cropped to the box `dragged` (the
 /// layer's new transform, `nw` × `nh`), its pixels left where they were on the page (`world`:
 /// the layer's transform before the drag).
-fn cropped_image_fills(
+pub(crate) fn cropped_image_fills(
     doc: &Document,
     before: &figcraft_doc::Node,
     world: Affine,

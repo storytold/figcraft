@@ -13,8 +13,10 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub mod measure;
 mod simplify;
+mod smooth;
 mod transform;
 pub use simplify::simplify_path;
+pub use smooth::smooth_stroke;
 pub use transform::*;
 
 /// Corner radii in clockwise order from the top-left: `[tl, tr, br, bl]`.
@@ -674,6 +676,18 @@ pub fn points_bounds(points: impl IntoIterator<Item = Point>) -> Option<Rect> {
 pub fn transform_rect_bbox(xf: Affine, rect: Rect) -> Rect {
     let pts = [Point::new(rect.x0, rect.y0), Point::new(rect.x1, rect.y0), Point::new(rect.x1, rect.y1), Point::new(rect.x0, rect.y1)];
     points_bounds(pts.into_iter().map(|p| xf * p)).unwrap_or(Rect::ZERO)
+}
+
+/// The tight bounding box of the ellipse inscribed in `rect` after `xf`. Where
+/// [`transform_rect_bbox`] takes the box of the rect's four corners, this takes the inscribed
+/// ellipse's own extremes: with `xf`'s coeffs `[a, b, c, d, e, f]` (x' = a*x + c*y + e), the
+/// centre is `xf * rect.center()`, the half width `hypot(a*rx, c*ry)` and the half height
+/// `hypot(b*rx, d*ry)`.
+pub fn transform_ellipse_bbox(xf: Affine, rect: Rect) -> Rect {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let center = xf * rect.center();
+    let (rx, ry) = (rect.width() / 2.0, rect.height() / 2.0);
+    Rect::from_center_size(center, Size::new(2.0 * (a * rx).hypot(c * ry), 2.0 * (b * rx).hypot(d * ry)))
 }
 
 #[cfg(test)]

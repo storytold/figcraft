@@ -27,7 +27,7 @@ use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeK
 use figcraft_color::{Color, Paint, PaintKind};
 use figcraft_doc::proto::{
     Action, Device, DeviceColor, Direction, Easing, KeyMods, Overflow, OverlayAnchor, OverlayPosition, PrototypeSettings, ScrollPosition, Transition,
-    Trigger,
+    Trigger, match_layers,
 };
 use figcraft_doc::{Document, HConstraint, Node, NodeId, NodeKind, VConstraint};
 use figcraft_geom::{Affine, Point};
@@ -58,16 +58,21 @@ mod picture_tests;
 
 #[cfg(test)]
 use chrome::choose_device;
+#[cfg(test)]
+pub(crate) use chrome::{COMMENTS_W, side_layout};
 pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, show_pane, show_window};
 #[cfg(test)]
 pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
+#[cfg(test)]
+use figcraft_doc::proto::name_path;
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};
+pub use navigate::flow_frames;
 #[cfg(test)]
 use navigate::next_delay;
 pub use scroll::{apply_scroll, fit_viewport, fling_axis, page_settings, raise_fixed, rubber_band, scroll_range, scroll_range_in, viewport};
-pub use transition::{FramePlacement, direction_vec, lerp_transform, match_layers, name_path, overlay_rect, smart_interpolate, transition_frames};
+pub use transition::{FramePlacement, direction_vec, lerp_transform, overlay_rect, smart_interpolate, transition_frames};
 
 /// A mouse trigger waiting out its delay: interaction `k` of `node`, hit at `rect` while `root`
 /// (the screen or the top overlay) showed; due at `due` on the player's clock.
@@ -78,6 +83,35 @@ struct Waiting {
     rect: Option<Rect>,
     root: NodeId,
     due: f64,
+}
+
+/// A key or controller button held down in the player: its name (and the keyboard's key, none for
+/// a controller button), the modifiers held as it went down, since when (the player's clock), and
+/// the key/gamepad presses with a hold time it has fired.
+#[derive(Clone, Debug)]
+struct Held {
+    name: String,
+    key: Option<egui::Key>,
+    mods: KeyMods,
+    since: f64,
+    fired: Vec<(NodeId, usize)>,
+    /// The prototype took it as it went down (it has a press or release on it then; a controller
+    /// button always): only then do its hold times and release play, and its repeats are the
+    /// player's too. One that went down as the editor's stays the editor's until let go of.
+    owned: bool,
+}
+
+/// A key or controller button going down or up in the player: its name, the keyboard's key and
+/// modifiers (none for a controller button), and when (the player's clock).
+#[derive(Clone, Debug)]
+struct KeyEvent {
+    name: String,
+    key: Option<(egui::Key, egui::Modifiers)>,
+    down: bool,
+    at: f64,
+    /// The prototype took it from the editor as it arrived (a controller button always is). One
+    /// left to the editor then is never played by the prototype later, so a key can't act twice.
+    claimed: bool,
 }
 
 /// A page in the player's history (what Back returns to, and how).
@@ -226,7 +260,8 @@ pub struct PresentView {
     pub scale: PresentScale,
     /// Draw the device's body around its screen.
     pub device_frame: bool,
-    /// Show the comments on the presented frame (Shift+C).
+    /// The comment mode (C, Shift+C): pins on the presented frame, a click there places a comment,
+    /// and the comments sidebar lists the threads on the flow's screens.
     pub comments: bool,
     /// A click where nothing reacts flashes the hotspots (the layers with interactions).
     pub hotspot_hints: bool,
@@ -332,6 +367,9 @@ pub struct Presenter {
     /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
     /// which the detail waits out.
     last_view: Option<(figcraft_geom::Rect, f64)>,
+    /// Where the pointer is this frame on the page of each root shown (the screen and its open
+    /// overlays, each placed on its own): what their code shaders read as `pointer`.
+    pointers: Vec<(NodeId, Point)>,
     /// Small current-screen preview in the full-window bar, cached until its content changes.
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
@@ -390,14 +428,79 @@ pub struct Presenter {
     sections: HashMap<NodeId, NodeId>,
     /// The frame shown last, where it was placed and what it could draw into (comment pins go there).
     shown: Option<(NodeId, Place, Rect)>,
-    /// Controller buttons pressed since the last frame (as key trigger names), for the next frame.
-    pub pads: Vec<String>,
+    /// Controller buttons pressed (true) and let go of (false) since the last frame, in order (as
+    /// key trigger names), for the next frame.
+    pub pads: Vec<(String, bool)>,
+    /// Keys and controller buttons going down and up, in order, that the player hasn't played yet
+    /// (one interaction fires a frame: the rest wait for the next).
+    key_queue: Vec<KeyEvent>,
+    /// The keys and controller buttons held down, for key/gamepad hold times and releases.
+    held: Vec<Held>,
     /// The prototype has gamepad triggers: the player polls the controllers.
     uses_pads: bool,
     /// The controller buttons held at the last poll (bit i: standard layout index i).
     pads_held: u32,
-    /// Clicks on widgets' clickable parts (widget, target), for [`Presenter::click_widgets`].
-    widget_clicks: Vec<(NodeId, String)>,
+    /// Clicks on widgets' clickable parts and values typed into their fields, in the order they
+    /// happened, for [`Presenter::click_widgets`].
+    widget_events: Vec<WidgetEvent>,
+    /// The widget field being typed in (a click on it starts it).
+    field_edit: Option<FieldEdit>,
+    /// The timers widgets asked for on the player's copy (those that fire while presenting).
+    widget_timers: figcraft_engine::widgets::CopyTimers,
+}
+
+/// What the player hands a widget's plugin after the frame.
+#[derive(Clone, Debug, PartialEq)]
+enum WidgetEvent {
+    /// A click on a clickable part: the widget and its target.
+    Click(NodeId, String),
+    /// A value typed into a field: the field's text layer and the value.
+    Text(NodeId, String),
+    /// Typing starts in a field once what came before it ran: the widget, the field's name and
+    /// which of its layers (see [`figcraft_engine::widgets::field_place`]), found again in the
+    /// widget as those callbacks redrew it.
+    Edit(NodeId, String, usize),
+}
+
+/// A widget's editable field typed in in the prototype: a text box over it, with the field's
+/// placeholder, length and single line. Ending it sends the value to the widget's plugin on the
+/// prototype's own copy, as a click on a widget does.
+pub(crate) struct FieldEdit {
+    /// The field's text layer.
+    layer: NodeId,
+    value: String,
+    /// The value it had: ending with it unchanged calls nothing, as on the canvas.
+    was: String,
+    options: figcraft_engine::widgets::FieldOptions,
+    /// The box takes the keyboard on its first frame.
+    focus: bool,
+    /// The box had the keyboard at the end of the last frame (its Escape is then its own).
+    had_focus: bool,
+}
+
+impl FieldEdit {
+    /// Typing into field `layer` of `doc`, as it is now.
+    fn new(doc: &Document, layer: NodeId) -> Self {
+        let value = figcraft_engine::widgets::field_value(doc, layer).unwrap_or_default();
+        FieldEdit { layer, was: value.clone(), value, options: figcraft_engine::widgets::field_limits(doc, layer), focus: true, had_focus: false }
+    }
+
+    /// What ending it hands to the widget: the field and its new value, when it changed.
+    fn ended(self) -> Option<WidgetEvent> {
+        (self.value != self.was).then_some(WidgetEvent::Text(self.layer, self.value))
+    }
+}
+
+impl Presenter {
+    /// End typing in a widget's field: its value, when it changed, goes to the plugin after
+    /// what happened before it and before what comes after. Typing still waiting to start (see
+    /// [`WidgetEvent::Edit`]) ends unstarted.
+    fn end_field_edit(&mut self) {
+        self.widget_events.retain(|e| !matches!(e, WidgetEvent::Edit(..)));
+        if let Some(ended) = self.field_edit.take().and_then(FieldEdit::ended) {
+            self.widget_events.push(ended);
+        }
+    }
 }
 
 impl Presenter {
@@ -436,6 +539,7 @@ impl Presenter {
             detail_asked: None,
             detail_worker: None,
             last_view: None,
+            pointers: Vec::new(),
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
@@ -466,9 +570,13 @@ impl Presenter {
             sections: HashMap::new(),
             shown: None,
             pads: Vec::new(),
+            key_queue: Vec::new(),
+            held: Vec::new(),
             uses_pads: false,
             pads_held: 0,
-            widget_clicks: Vec::new(),
+            widget_events: Vec::new(),
+            field_edit: None,
+            widget_timers: figcraft_engine::widgets::CopyTimers::default(),
         }
     }
 
@@ -536,6 +644,9 @@ mod tail_tests;
 mod delay_tests;
 #[cfg(test)]
 mod media_tests;
+
+#[cfg(test)]
+mod key_hold_tests;
 
 #[cfg(test)]
 mod afterdelay_chain_tests;

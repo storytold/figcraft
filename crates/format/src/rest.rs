@@ -23,6 +23,7 @@
 mod blur_tests;
 #[cfg(test)]
 mod conditional_tests;
+pub(crate) mod connector_path;
 #[cfg(test)]
 mod effects_tests;
 mod fig_sources;
@@ -37,6 +38,8 @@ mod library_key_tests;
 #[cfg(test)]
 mod pattern_tests;
 pub(crate) mod props;
+mod renditions;
+pub use renditions::SourceRenditions;
 pub(crate) mod proto;
 #[cfg(test)]
 mod proto_variable_tests;
@@ -48,11 +51,13 @@ mod text;
 #[cfg(test)]
 mod text_position_tests;
 mod variables;
+#[cfg(test)]
+mod video_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use figcraft_doc::color::{Paint, PaintKind};
+use figcraft_doc::color::{ImageFilterModel, Paint, PaintKind};
 use figcraft_doc::geom::{Affine, BezPath, Rect, Shape};
 use figcraft_doc::proto::Flow;
 use figcraft_doc::{
@@ -70,6 +75,9 @@ pub const MAX_NODES: usize = 200_000;
 const MAX_DEPTH: usize = 256;
 /// The `.fig` mapping's private handoffs, read only by the `.fig` import ([`import_with_networks`]).
 pub(crate) use craft_fig::rest::{FIG_CAPPED_MAINS_FIELD, FIG_LIBRARY_CONTEXTS_FIELD, FIG_SOURCE_FIELD};
+/// The `.fig` mapping's handoff naming the shared paint style a vector region's fills come from
+/// (an id of `styleDefinitions`), next to the region's `_figRegionFills`.
+pub(crate) const FIG_REGION_FILL_STYLE: &str = "_figRegionFillStyle";
 /// Longest SVG path string read from one geometry entry.
 const MAX_PATH_BYTES: usize = 4 << 20;
 /// Most path elements in one vector.
@@ -176,7 +184,7 @@ pub fn import(v: &Value, images: ImageResolver) -> Result<(Document, Vec<String>
 /// in the file JSON (a `meta` with `variableCollections`, or `variableCollections` and
 /// `variables` at the top level) are read too; the first definition of an id wins.
 pub fn import_with(v: &Value, variables: Option<&Value>, images: ImageResolver) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, variables, images, Vec::new(), MAX_NODES, false, false)
+    import_parts(v, variables, images, Vec::new(), MAX_NODES, ImageFilterModel::DesignApi, None)
 }
 
 /// Internal .fig JSON path: GUID provenance is not part of the public REST import contract.
@@ -195,7 +203,7 @@ pub(crate) fn import_with_networks(
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, true, false)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, None)
 }
 
 /// [`import_with_networks`] that also records each main's Figma identity in its plugin data
@@ -203,11 +211,12 @@ pub(crate) fn import_with_networks(
 /// for it: a file that is opened carries no identity.
 pub(crate) fn import_with_identity(
     v: &Value,
+    renditions: &SourceRenditions,
     images: ImageResolver,
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, true, true)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, Some(renditions))
 }
 
 /// [`import_with_networks`] for imports other than `.fig` (no `.fig` source identities): the
@@ -218,7 +227,7 @@ pub(crate) fn import_with_networks_plain(
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, false, false)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::Native, None)
 }
 
 fn import_parts(
@@ -227,8 +236,8 @@ fn import_parts(
     images: ImageResolver,
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
-    fig_sources: bool,
-    identity: bool,
+    filter_model: ImageFilterModel,
+    pasted: Option<&SourceRenditions>,
 ) -> Result<(Document, Vec<String>), FormatError> {
     let entries: Vec<&Value> = if is_document(v) { vec![v] } else { nodes_entries(v).collect() };
     if entries.is_empty() {
@@ -236,8 +245,11 @@ fn import_parts(
     }
     let name = text(v, "name").filter(|n| !n.trim().is_empty()).map_or("Imported file", clip_str);
     let mut cx = Ctx::new(Document::new(name), images);
+    let fig_sources = filter_model == ImageFilterModel::DesignArchive;
+    cx.filter_model = filter_model;
     cx.fig_sources = fig_sources.then(|| fig_sources::Sources::new(max_nodes));
-    cx.keep_identity = identity;
+    cx.keep_identity = pasted.is_some();
+    cx.renditions = pasted;
     let blank = cx.doc.first_page();
     let mut loose: Option<NodeId> = None;
     for e in &entries {
@@ -341,6 +353,7 @@ fn restore_stroke(n: &mut Node, original: &Value) -> bool {
     sp.weight = sp.weight.clamp(0.0, props::MAX_SIZE);
     sp.width_profile = sp.width_profile.take().map(|p| p.sanitized());
     sp.brush = sp.brush.take().map(|b| b.sanitized());
+    sp.dynamic = sp.dynamic.take().map(|d| Box::new(d.sanitized()));
     sp.dashes.truncate(64);
     o.fills.truncate(64);
     o.strokes.truncate(64);
@@ -408,18 +421,24 @@ pub(crate) struct Ctx<'a> {
     images: ImageResolver<'a>,
     /// `imageRef` → key in `doc.images`.
     image_keys: BTreeMap<String, String>,
+    renditions: Option<&'a SourceRenditions>,
+    verified_rendition_sources: BTreeSet<String>,
     missing_images: usize,
     warnings: Warnings,
     count: usize,
     /// REST node id → imported node.
     ids: BTreeMap<String, NodeId>,
     fig_sources: Option<fig_sources::Sources<'a>>,
+    filter_model: ImageFilterModel,
     component_meta: BTreeMap<&'a str, &'a Value>,
     set_meta: BTreeMap<&'a str, &'a Value>,
     style_meta: BTreeMap<&'a str, &'a Value>,
     /// The ids of the styles imported so far (`doc.styles` is a Vec: a lookup per reference
     /// would be quadratic in a document with many distinct references).
     style_ids: BTreeSet<String>,
+    /// The ids of the styles the file's own style nodes built (`styleDefinitions`): they hold what
+    /// the file saved for them and never take bindings from the layers that use them.
+    defined_styles: BTreeSet<String>,
     /// Instances (imported as frames until their main is resolved) with their JSON.
     instances: Vec<(NodeId, &'a Value)>,
     /// `SLOT` layers (imported as frames until their slot property is resolved) with their JSON.
@@ -460,15 +479,19 @@ impl<'a> Ctx<'a> {
             doc,
             images,
             image_keys: BTreeMap::new(),
+            renditions: None,
+            verified_rendition_sources: BTreeSet::new(),
             missing_images: 0,
             warnings: Warnings::default(),
             count: 0,
             ids: BTreeMap::new(),
             fig_sources: None,
+            filter_model: ImageFilterModel::Native,
             component_meta: BTreeMap::new(),
             set_meta: BTreeMap::new(),
             style_meta: BTreeMap::new(),
             style_ids: BTreeSet::new(),
+            defined_styles: BTreeSet::new(),
             instances: Vec::new(),
             slots: Vec::new(),
             slot_defaults: BTreeMap::new(),
@@ -506,6 +529,12 @@ impl<'a> Ctx<'a> {
         let modes = self.modes(c);
         if let Some(n) = self.doc.node_mut(page).filter(|_| !modes.is_empty()) {
             n.var_modes = modes;
+        }
+        // The ruler guides only the `.fig` mapping hands over.
+        if self.fig_sources.is_some()
+            && let Some(n) = self.doc.node_mut(page)
+        {
+            n.guides = crate::fig::layer_guides(c);
         }
         if let Some(bg) = c.get("backgroundColor").and_then(props::color)
             && let Some(NodeKind::Page { background, .. }) = self.doc.node_mut(page).map(|n| &mut n.kind)
@@ -583,6 +612,9 @@ impl<'a> Ctx<'a> {
         }
         n.transform = local(space.world, world);
         self.common(&mut n, j, parent_mode);
+        if self.fig_sources.is_some() {
+            n.guides = crate::fig::layer_guides(j);
+        }
         let (container, follows, mode) = (n.kind.is_container(), n.kind.bounds_follow_children(), n.layout.as_ref().map(|l| l.mode));
         if self.doc.insert(n, parent, None).is_err() {
             return;
@@ -844,6 +876,8 @@ impl<'a> Ctx<'a> {
     /// on the layer, as fractions of its box) or a page point `{x, y}`; `routing` is straight,
     /// elbow or curved; `branch: true` makes one joining two layers a mind map's branch, from the
     /// parent to the child. One whose ends don't resolve is ignored with a warning (it stays a vector).
+    /// `controlPoints` keep a path reshaped by hand ([`connector_path`]); `reversedCaps`
+    /// (`[start, end]`) turns a triangle cap into a reversed one.
     /// A label's `connector` is the REST id of a connector beside it; labels resolve after every
     /// connector, and one whose connector isn't one is ignored with a warning. A stamp sits on the
     /// sticky or shape it is in, or else on the topmost layer beside it under its middle, as one
@@ -852,6 +886,7 @@ impl<'a> Ctx<'a> {
         let (stamps, pending): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.pending_boards).into_iter().partition(|(_, b)| text(b, "type") == Some("stamp"));
         let (labels, connectors): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, b)| text(b, "type") == Some("label"));
+        let mut redrawn = BTreeSet::new();
         for (id, b) in connectors {
             let end = |e: &Value| -> Option<figcraft_doc::End> {
                 let Some(rest_id) = text(e, "node") else {
@@ -872,7 +907,25 @@ impl<'a> Ctx<'a> {
             // A mind map's branch joins two layers; one with a free end is a plain connector.
             let branch = flag(b, "branch") == Some(true) && ends.is_some_and(|(f, t)| f.node().is_some() && t.node().is_some());
             let item = ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch }));
+            let attached = item.is_some();
             self.set_board(id, item);
+            // A triangle cap the file keeps as reversed (written as a triangle, the format's nearest).
+            if attached
+                && let [Some(start), Some(end)] = [0, 1].map(|i| b.get("reversedCaps").and_then(|r| r.get(i)).and_then(Value::as_bool))
+                && let Some(n) = self.doc.node_mut(id)
+            {
+                for (reversed, cap) in [(start, &mut n.stroke.cap_start), (end, &mut n.stroke.cap_end)] {
+                    if reversed && *cap == figcraft_doc::StrokeCap::TriangleArrow {
+                        *cap = figcraft_doc::StrokeCap::ReversedTriangle;
+                    }
+                }
+            }
+            if attached
+                && let Some(points) = connector_path::controls(b)
+                && connector_path::apply(&mut self.doc, id, &points)
+            {
+                redrawn.insert(id);
+            }
         }
         for (id, b) in labels {
             let connector = text(b, "connector").and_then(|c| self.ids.get(c)).copied().filter(|c| {
@@ -880,6 +933,9 @@ impl<'a> Ctx<'a> {
                 c.is_some_and(|c| matches!(c.board, Some(figcraft_doc::BoardItem::Connector(_))) && c.parent == label.and_then(|l| l.parent))
             });
             self.set_board(id, connector.map(|connector| figcraft_doc::BoardItem::Label { connector }));
+            if let Some(c) = connector.filter(|c| redrawn.contains(c)) {
+                connector_path::centre_label(&mut self.doc, id, c);
+            }
         }
         // Every stamp first, so one stamp never takes another for what it sits on.
         let stamps: Vec<_> = stamps.into_iter().filter_map(|(id, b)| Some((id, text(b, "stamp").and_then(figcraft_doc::Stamp::from_id)?))).collect();
@@ -954,6 +1010,16 @@ impl<'a> Ctx<'a> {
                         if region.fills.as_ref().is_some_and(|parsed| parsed.len() < before) {
                             self.warn("invalid vector region paints were skipped");
                         }
+                        // A shared paint style the region shows stays linked; its own paints are
+                        // what it shows when the style isn't there. Variables bound to the style's
+                        // paints are the style's, so only an unlinked region keeps its own.
+                        region.fill_style = source.get(FIG_REGION_FILL_STYLE).and_then(Value::as_str).map(clip_str).and_then(|sid| {
+                            let shows = |st: &Style| matches!(&st.kind, StyleKind::Paint { paints } if Some(paints) == region.fills.as_ref());
+                            self.doc.style(sid).filter(|st| shows(st)).map(|st| st.id.clone())
+                        });
+                        if region.fill_style.is_none() {
+                            self.region_bindings(region, list);
+                        }
                     }
                 }
                 network
@@ -962,7 +1028,15 @@ impl<'a> Ctx<'a> {
         };
         if let Some(net) = net {
             match net {
-                Some(network) => {
+                Some(mut network) => {
+                    if self.fig_sources.is_some()
+                        && n.is_mask
+                        && network.regions.is_empty()
+                        && (n.mask_type == figcraft_doc::MaskType::Vector || n.fills.iter().any(|p| p.visible))
+                        && let Some(contour) = closed_mask_contour(&network)
+                    {
+                        network.regions.push(figcraft_doc::Region { loops: vec![contour], ..Default::default() });
+                    }
                     n.kind = NodeKind::Vector { network: network.into() };
                     return false;
                 }
@@ -1031,7 +1105,7 @@ impl<'a> Ctx<'a> {
                         self.slot_defaults.insert((owner, name.clone()), d);
                     }
                     self.slot_notes(d);
-                    PropDef::Slot { preferred: Vec::new() }
+                    PropDef::Slot { preferred: Vec::new(), settings: Default::default() }
                 }
                 _ => {
                     self.warn("unknown component property types were skipped");
@@ -1099,10 +1173,12 @@ impl<'a> Ctx<'a> {
                     sample.kind = NodeKind::Text(text::text_data(self, node).into());
                     "text"
                 }
+                StyleKind::Animation { .. } => continue,
             };
             self.bindings(&mut sample, node);
             let bound = sample.bound.iter().filter_map(|(k, v)| Some((style_binding(slot, k)?, v.clone()))).collect();
             self.style_ids.insert(id.to_string());
+            self.defined_styles.insert(id.to_string());
             self.doc.styles.push(Style { id: id.to_string(), name, description, kind, bound });
         }
     }
@@ -1139,7 +1215,9 @@ impl<'a> Ctx<'a> {
 
     /// Variables bound to what a layer takes from a shared style belong to the style: a style
     /// without bindings of its own takes them from the first layer that has some, and the layers
-    /// keep none on those fields (the style gives them their values, each in its own modes).
+    /// keep none on those fields (the style gives them their values, each in its own modes). A
+    /// style the file's own style node built (`styleDefinitions`) is authoritative: it never takes
+    /// a layer's bindings, and the layer keeps them.
     fn styles_take_bindings(&mut self) {
         let ids: Vec<NodeId> = self.doc.nodes().filter(|n| !n.styles.is_empty() && !n.bound.is_empty()).map(|n| n.id).collect();
         for id in ids {
@@ -1152,9 +1230,10 @@ impl<'a> Ctx<'a> {
                 if found.is_empty() {
                     continue;
                 }
-                // A style that has bindings already keeps them: only what agrees leaves the layer.
+                // A style the file's own style node built never takes a layer's binding. A style
+                // that has bindings already keeps them: only what agrees leaves the layer.
                 let Some(st) = self.doc.styles.iter_mut().find(|s| s.id == sid) else { continue };
-                let takes = st.bound.is_empty();
+                let takes = st.bound.is_empty() && !self.defined_styles.contains(sid.as_str());
                 for (key, style_key, var) in found {
                     if takes {
                         st.bound.insert(style_key, var);
@@ -1182,6 +1261,11 @@ impl<'a> Ctx<'a> {
             return k.clone();
         }
         let resolved = if image_ref.is_empty() { None } else { (self.images)(image_ref) };
+        if self.renditions.is_some_and(|rs| rs.contains_source(image_ref))
+            && resolved.as_deref().is_some_and(|b| crate::fig::image_reference(b) == image_ref && ImageData::is_still_png_or_jpeg(b))
+        {
+            self.verified_rendition_sources.insert(image_ref.to_owned());
+        }
         let key = match resolved.and_then(|b| crate::add_image(&mut self.doc, b).ok()) {
             Some((hash, _, _)) => hash,
             None => {
@@ -1247,7 +1331,7 @@ impl<'a> Ctx<'a> {
         }
         self.rename_props();
         for (id, j) in std::mem::take(&mut self.protos) {
-            let list = self.interactions(j);
+            let list = self.interactions(id, j);
             if let Some(n) = self.doc.node_mut(id) {
                 n.interactions = list;
             }
@@ -1325,20 +1409,29 @@ impl<'a> Ctx<'a> {
     /// ([`figcraft_doc::FIGMA_MAIN_PROPS`]), so `library.relink` can make it an instance again.
     /// Whether the response gave the main a key.
     fn keep_main_key(&mut self, frame: NodeId, main: Option<&str>, j: &Value) -> bool {
-        if self.fig_sources.is_some() {
+        if self.fig_sources.is_some() && !self.keep_identity {
             return false;
         }
-        let Some(key) = main.and_then(|m| library_key(&self.component_meta, m)).map(str::to_string) else { return false };
+        let key = main.and_then(|m| library_key(&self.component_meta, m)).map(str::to_string);
+        let pasted_main = main.filter(|m| self.keep_identity && !m.is_empty() && m.len() <= 41);
+        if key.is_none() && pasted_main.is_none() {
+            return false;
+        }
         // Text and boolean values only: an instance swap value names a layer by its id in this
         // document, which a copy of the frame into another file would carry along unchanged.
         let props: serde_json::Map<String, Value> =
             self.instance_props(j).into_iter().filter(|(_, v)| matches!(v, Value::String(_) | Value::Bool(_))).collect();
         let Some(n) = self.doc.node_mut(frame) else { return false };
-        n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key);
+        if let Some(m) = pasted_main {
+            n.plugin_data.insert("fig.main".into(), m.into());
+        }
+        if let Some(key) = &key {
+            n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key.clone());
+        }
         if !props.is_empty() {
             n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_PROPS.into(), Value::Object(props).to_string());
         }
-        true
+        key.is_some()
     }
 
     /// Point each pattern paint at the layer it tiles ([`props::pattern`]); one whose layer
@@ -1453,7 +1546,11 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let props = self.instance_props(j);
+            let main_key = self.keep_identity.then(|| self.doc.node(c)?.plugin_data.get("fig.key").cloned()).flatten();
             if let Some(n) = self.doc.node_mut(inst) {
+                if let Some(k) = main_key {
+                    n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), k);
+                }
                 n.kind = NodeKind::Instance { component: c, props };
                 linked.push((inst, j));
             }
@@ -1758,6 +1855,29 @@ fn local(parent: Affine, world: Affine) -> Affine {
     if l.as_coeffs().iter().all(|c| c.is_finite()) { l } else { Affine::IDENTITY }
 }
 
+/// A native design mask can carry a single closed outline without declaring its interior as
+/// a region. Walk the original segment indices so curves and editable anchors survive. Open
+/// paths, branches and disconnected contours provide no unambiguous single region.
+fn closed_mask_contour(network: &VectorNetwork) -> Option<Vec<usize>> {
+    let first = network.segments.first()?;
+    let mut incident = vec![[None; 2]; network.vertices.len()];
+    for (i, edge) in network.segments.iter().enumerate() {
+        for vertex in [edge.a, edge.b] {
+            *incident.get_mut(vertex)?.iter_mut().find(|slot| slot.is_none())? = Some(i);
+        }
+    }
+    let mut contour = vec![0];
+    let (mut vertex, mut last) = (first.b, 0);
+    while vertex != first.a {
+        let [Some(a), Some(b)] = *incident.get(vertex)? else { return None };
+        last = if a == last { b } else { a };
+        let edge = network.segments.get(last)?;
+        vertex = if edge.a == vertex { edge.b } else { edge.a };
+        contour.push(last);
+    }
+    (contour.len() == network.segments.len()).then_some(contour)
+}
+
 /// Finite path data within the coordinate cap.
 /// A vector network in our own JSON shape, when it's within bounds and refers only to what it has.
 pub(crate) fn network(v: &Value) -> Option<VectorNetwork> {
@@ -1775,6 +1895,7 @@ pub(crate) fn network(v: &Value) -> Option<VectorNetwork> {
     for r in &mut net.regions {
         r.fills = None;
         r.paint_space = None;
+        r.unlink();
     }
     for p in &mut net.vertices {
         p.radius = p.radius.clamp(0.0, MAX_SIZE);

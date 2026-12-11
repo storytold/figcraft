@@ -13,7 +13,7 @@ use crate::a11y;
 use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::motion::icon_button;
-use crate::motion::{ClipDrag, ClipEdge, LayerDrag, MotionUi, SelItem, SelectedKey, SelectedTrack};
+use crate::motion::{AudioDrag, ClipDrag, ClipEdge, LayerDrag, MotionUi, SelItem, SelectedKey, SelectedTrack};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets;
 
@@ -45,13 +45,19 @@ const SCROLL_SPEED: f32 = 1200.0;
 enum RowKind {
     Layer,
     Property(AnimProperty),
+    /// The header the rows of a property group (Text) sit under.
+    Group,
     Clip,
+    /// One of the page's audio tracks.
+    Audio,
 }
 
 enum RowData {
     Layer { span: Option<(u32, u32)> },
+    Group,
     Property { keys: Vec<u32>, visible: bool },
     Clip { id: u32, start: u32, end: u32 },
+    Audio(motion::AudioTrack),
 }
 
 struct Row {
@@ -95,6 +101,15 @@ enum Act {
         orig: motion::NodeMotion,
         dx_ms: i64,
     },
+    /// Recompute an audio track (moved or trimmed) from its state at the drag start.
+    AudioDrag {
+        page: NodeId,
+        edge: ClipEdge,
+        orig: motion::AudioTrack,
+        dx_ms: i64,
+    },
+    /// An audio track's volume (0–1), typed in its row.
+    SetVolume(NodeId, u32, f32),
     /// A drag began: later edits go into this one undo step.
     BeginEdit(&'static str),
     /// The drag ended: commit the step (nothing changed records nothing).
@@ -138,11 +153,14 @@ fn value_at_prop(app: &FigApp, node: NodeId, prop: AnimProperty) -> Option<motio
 fn value_text(prop: AnimProperty, v: motion::AnimValue) -> String {
     match v {
         motion::AnimValue::Scalar(x) => format!("{:.2}{}", x * prop.display_factor(), prop.unit()),
-        motion::AnimValue::Vec2(p) => format!("{:.1}, {:.1}", p.x, p.y),
-        motion::AnimValue::Color(c) => {
-            let [r, g, b, _] = c.to_rgba8();
-            format!("#{r:02X}{g:02X}{b:02X}")
+        // A gradient handle reads as percentages of the box, like its inspector fields.
+        motion::AnimValue::Vec2(p) if prop.is_gradient() => {
+            let f = prop.display_factor();
+            format!("{:.1}{u}, {:.1}{u}", p.x * f, p.y * f, u = prop.unit())
         }
+        motion::AnimValue::Vec2(p) => format!("{:.1}, {:.1}", p.x, p.y),
+        // `#RRGGBBAA` when translucent, so an animated alpha reads as it changes.
+        motion::AnimValue::Color(c) => c.to_css_hex(),
     }
 }
 
@@ -171,16 +189,38 @@ fn build_rows(app: &FigApp, page: NodeId) -> Vec<Row> {
                 data: RowData::Clip { id: c.id, start: c.delay_ms, end: c.end_ms(dur) },
             });
         }
-        for track in n.motion.tracks.iter().filter(|t| !t.is_empty()) {
+        // The tracks in inspector order (a gradient's stops and handles under Fill), whatever order
+        // they were keyed in; a group's (Text) under its header.
+        let mut tracks: Vec<&motion::Track> = n.motion.tracks.iter().filter(|t| !t.is_empty()).collect();
+        tracks.sort_by_key(|t| t.property);
+        let mut header = None;
+        for track in tracks {
+            let group = track.property.group();
+            if let Some(name) = group
+                && header != group
+            {
+                rows.push(Row { node: id, kind: RowKind::Group, label: tr(name).to_string(), data: RowData::Group });
+            }
+            header = group;
             rows.push(Row {
                 node: id,
                 kind: RowKind::Property(track.property),
-                label: tr(track.property.name()).to_string(),
+                label: tr(&track.property.name()).to_string(),
                 data: RowData::Property { keys: track.keys.iter().map(|k| k.time_ms).collect(), visible: track.visible },
             });
         }
     }
+    // The page's audio tracks, under the layers: they play with the whole page.
+    for a in doc.node(page).map(motion::audio_of).unwrap_or_default() {
+        rows.push(Row { node: page, kind: RowKind::Audio, label: a.name.clone(), data: RowData::Audio(a.clone()) });
+    }
     rows
+}
+
+/// The labels of the rows the timeline lists on `page`, top to bottom.
+#[cfg(test)]
+pub(crate) fn row_labels(app: &FigApp, page: NodeId) -> Vec<String> {
+    build_rows(app, page).into_iter().map(|r| r.label).collect()
 }
 
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
@@ -202,6 +242,8 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     }
 
     let full = ui.max_rect();
+    app.ui.motion.area = Some(full);
+    take_dropped_audio(app, ui, page, &settings, full);
     app.ui.motion.scrubbing = false;
     a11y::container(ui, egui::accesskit::Role::Pane, tr("Animation"));
     ui.painter().rect_filled(full, CornerRadius::ZERO, t.panel);
@@ -222,6 +264,19 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     acts.extend(header_row(app, ui, header, &t, &settings));
     acts.extend(ruler(app, ui, header, &t, &settings));
     apply(app, ui, page, full, acts);
+    if !ui.input(|i| i.pointer.any_down()) {
+        end_lost_audio_drag(app);
+    }
+    // The sound follows what the acts left: playing or not, and from where.
+    let settings = page_settings(app, page);
+    if let Ok(doc) = app.session.doc() {
+        app.ui.motion.sound.sync(doc, page, &settings, app.ui.motion.playing, app.ui.motion.playhead_ms);
+    }
+    if app.ui.motion.sound.waiting() {
+        // Decoding finishes on its own thread, and a file refused for want of memory may fit now
+        // that tracks went: look again soon to draw the waveform.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
     // Border on the top edge, like the other panels.
     ui.painter().line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, t.border));
 }
@@ -232,7 +287,8 @@ fn advance(app: &mut FigApp, ui: &Ui, settings: &TimelineSettings) {
     }
     let dt = ui.ctx().input(|i| i.stable_dt) as f64 * 1000.0;
     let dur = app.ui.motion.drag_duration.unwrap_or(settings.duration_ms).max(1) as f64;
-    let mut ph = app.ui.motion.playhead_ms + dt;
+    // While audio plays, its clock moves the playhead, so the picture keeps with the sound.
+    let mut ph = app.ui.motion.sound.clock_ms().unwrap_or(app.ui.motion.playhead_ms + dt);
     if ph >= dur {
         if settings.looping {
             ph %= dur;
@@ -277,6 +333,11 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     // Collapse / expand every layer.
     if icon_button(ui, at(163.0, 22.0, 24.0), Icon::ChevronUp, "fold", tr("Collapse layers"), false, t).clicked() {
         acts.push(Act::FoldAll);
+    }
+    // Keyframes from the selected frame to another one, picked in a dialog.
+    let label = crate::i18n::command("motion.fromStates", "Keyframes from two states");
+    if icon_button(ui, at(186.0, 22.0, 24.0), Icon::Prototype, "from_states", &label, false, t).clicked() {
+        crate::menus::invoke(app, "motion.fromStates");
     }
     // While it plays: the frames per second actually drawn, next to the page's target.
     if playing {
@@ -329,7 +390,7 @@ fn time_field(ui: &mut Ui, rect: Rect, key: &str, text: &str, t: &Tokens) -> Opt
     }
     ui.data_mut(|d| d.insert_temp(id, buf.clone()));
     let commit = lost || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-    commit.then(|| buf.trim().parse::<f64>().ok()).flatten()
+    commit.then(|| buf.trim().trim_end_matches('%').trim().parse::<f64>().ok()).flatten()
 }
 
 /// Milliseconds per point, the same in the ruler and the tracks. The small right pad leaves just
@@ -339,12 +400,18 @@ fn pxms(track_x: f32, right: f32, duration_ms: u32) -> f32 {
     ((right - track_x - TIME_PAD - 16.0).max(40.0)) / duration_ms.max(1) as f32
 }
 
+/// The length the ruler and lanes are scaled to: while an audio track is dragged, the length the
+/// drag began at, so the track stays under the pointer as the timeline grows to hold it.
+fn drawn_duration(app: &FigApp, settings: &TimelineSettings) -> u32 {
+    app.ui.motion.audio_drag.as_ref().map_or(settings.duration_ms, |d| d.duration_ms)
+}
+
 /// The time ruler: the top-right band beside the header controls (same height as the header).
 fn ruler(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings: &TimelineSettings) -> Vec<Act> {
     let track_x = header.left() + LEFT_W;
     let ruler = Rect::from_min_max(pos2(track_x, header.top()), pos2(header.right(), header.bottom()));
     let dur = settings.duration_ms.max(1) as f64;
-    let scale = pxms(track_x, header.right(), settings.duration_ms);
+    let scale = pxms(track_x, header.right(), drawn_duration(app, settings));
     let scroll = app.ui.motion.scroll_x;
     let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
     let step = tick_step(dur).max(1.0);
@@ -429,7 +496,7 @@ fn duration_handle(app: &mut FigApp, ui: &mut Ui, body: Rect, settings: &Timelin
     if ui.interact(lane, ui.scope_id().with("motion_lane"), Sense::click()).clicked() {
         acts.push(Act::ClearSelection);
     }
-    let scale = pxms(track_x, track_right, settings.duration_ms);
+    let scale = pxms(track_x, track_right, drawn_duration(app, settings));
     // The duration edge sets a new length, so it may pass the current one (up to the model's cap):
     // clamping to `dur` here is what stopped the drag dead at the current length.
     let snap_dur = |time: f64| settings.snap_to_frame(time.clamp(0.0, TimelineSettings::MAX_DURATION_MS as f64) as f32) as f64;
@@ -501,7 +568,7 @@ fn draw_rows(
     let shift = ui.input(|i| i.modifiers.shift);
     let track_x = body.min.x + LEFT_W;
     let track_right = body.max.x;
-    let scale = pxms(track_x, track_right, settings.duration_ms);
+    let scale = pxms(track_x, track_right, drawn_duration(app, settings));
     // Read the scroll *after* the duration drag updated it, so the rows and the ruler (drawn next)
     // agree: one frame of lag between them is what made the ruler stutter while the edge was held out.
     let scroll = app.ui.motion.scroll_x;
@@ -550,6 +617,7 @@ fn draw_rows(
             };
             match &row.data {
                 RowData::Layer { .. } => layer_sel.then_some(main_bg),
+                RowData::Group => layer_sel.then_some(big_bg),
                 RowData::Property { .. } => {
                     if layer_sel {
                         Some(big_bg)
@@ -568,6 +636,7 @@ fn draw_rows(
                         None
                     }
                 }
+                RowData::Audio(a) => sel.contains(&SelItem::Audio(row.node, a.id)).then_some(t.selected_row),
             }
         };
         if let Some(bg) = bg {
@@ -576,8 +645,13 @@ fn draw_rows(
         let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll, ground: bg.unwrap_or(t.panel) };
         match &row.data {
             RowData::Layer { span } => draw_layer_row(app, ui, row, &g, &f, span, &mut acts),
+            RowData::Group => {
+                let name = widgets::elide(ui, &row.label, LEFT_W - NAME_X - 30.0);
+                ui.painter().text(pos2(name_x, cy), Align2::LEFT_CENTER, name, semibold(10.0), t.text_secondary);
+            }
             RowData::Property { keys, visible } => draw_property_row(app, ui, row, &g, &f, keys, *visible, &mut acts),
             RowData::Clip { id, start, end } => draw_clip_row(app, ui, row, &g, &f, *id, *start, *end, &mut acts),
+            RowData::Audio(track) => draw_audio_row(app, ui, row, &g, &f, track, &mut acts),
         }
     }
     // Vertical divider after the left column, and the playhead over everything.
@@ -636,16 +710,7 @@ fn draw_layer_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
         // and every frame recomputes it from that original plus the pointer's total delta, so the span
         // keeps its width when it cannot move left.
         let sresp = ui.interact(r, ui.scope_id().with(("motion_summary", i)), Sense::click_and_drag());
-        let edge = EDGE_HIT.min((x1 - x0).max(1.0) / 2.0);
-        let hit = |x: f32| {
-            if x - x0 <= edge {
-                ClipEdge::TrimStart
-            } else if x1 - x <= edge {
-                ClipEdge::TrimEnd
-            } else {
-                ClipEdge::Move
-            }
-        };
+        let hit = |x: f32| bar_edge(x0, x1, x);
         if let Some(p) = sresp.hover_pos().or_else(|| sresp.interact_pointer_pos()) {
             let e = app.ui.motion.layer_drag.as_ref().map_or_else(|| hit(p.x), |d| d.edge);
             ui.ctx().set_cursor_icon(match e {
@@ -902,18 +967,7 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     // the pointer's total delta, so frames never accumulate drift and a middle drag never changes the
     // length.
     let cresp = ui.interact(r, ui.scope_id().with(("motion_clip", i)), Sense::click_and_drag());
-    // 8 pt in from each end trims that end; the middle moves. Capped at half the width so a clip
-    // narrower than 16 pt still has two ends instead of one big zone.
-    let edge = EDGE_HIT.min((b - a).max(1.0) / 2.0);
-    let hit = |x: f32| {
-        if x - a <= edge {
-            ClipEdge::TrimStart
-        } else if b - x <= edge {
-            ClipEdge::TrimEnd
-        } else {
-            ClipEdge::Move
-        }
-    };
+    let hit = |x: f32| bar_edge(a, b, x);
     // `hover_pos` shows the cursor before the press; `interact_pointer_pos` only has a value once the
     // button is down.
     if let Some(p) = cresp.hover_pos().or_else(|| cresp.interact_pointer_pos()) {
@@ -953,6 +1007,182 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     }
     if cresp.clicked() {
         acts.push(Act::Click(SelItem::Clip(row.node, id), shift));
+    }
+}
+
+/// The part of a bar from `a` to `b` a press at `x` grabs: 8 pt in from each end trims that end,
+/// the middle moves. Capped at a third of the width, so a bar narrower than 24 pt still has two
+/// ends and a middle to move it by.
+fn bar_edge(a: f32, b: f32, x: f32) -> ClipEdge {
+    let edge = EDGE_HIT.min((b - a).max(1.0) / 3.0);
+    if x - a <= edge {
+        ClipEdge::TrimStart
+    } else if b - x <= edge {
+        ClipEdge::TrimEnd
+    } else {
+        ClipEdge::Move
+    }
+}
+
+/// An audio track: its speaker, name, why it is silent here when it is, and its volume on the
+/// left; on the lane, the waveform of the part of the file it plays, slid by the middle and
+/// trimmed by its ends.
+fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowFrame, track: &motion::AudioTrack, acts: &mut Vec<Act>) {
+    let RowFrame { body, shift, scale, scroll, t, .. } = *f;
+    let RowGeom { i, y, cy, name_x, track_x, track_right, .. } = *g;
+    let page = row.node;
+    let item = SelItem::Audio(page, track.id);
+    let left = Rect::from_min_max(pos2(body.min.x, y), pos2(body.min.x + LEFT_W, y + ROW_H));
+    if ui.interact(left, ui.scope_id().with(("motion_audio_row", i)), Sense::click()).clicked() {
+        acts.push(Act::Click(item, shift));
+    }
+    let kc = pos2(body.min.x + ROW_PAD + ROW_ICON + 8.0 + ROW_ICON / 2.0, cy);
+    crate::icons::paint(ui.painter(), Rect::from_center_size(kc, vec2(13.0, 13.0)), Icon::Sound, t.icon_secondary);
+    let name = widgets::elide(ui, &row.label, 110.0);
+    ui.painter().text(pos2(name_x, cy), Align2::LEFT_CENTER, name, regular(10.0), t.text_secondary);
+    // Why it is quiet here: the build or the system has no sound, or this file can't be played.
+    let clip = match app.session.doc() {
+        Ok(doc) => app.ui.motion.sound.clip(doc, &track.source),
+        Err(_) => Ok(None),
+    };
+    let silent = app.ui.motion.sound.silent_reason().map(|why| {
+        (
+            why.to_string(),
+            tr("The track keeps its place and timing here, and plays with the preview in the desktop app on Windows and macOS.").to_string(),
+        )
+    });
+    let status = silent.or_else(|| clip.as_ref().err().map(|why| (tr("Can't be played").to_string(), why.clone())));
+    if let Some((label, tip)) = status {
+        let at = pos2(name_x + 116.0, cy);
+        let shown = widgets::elide(ui, &label, (LEFT_W - 60.0 - (at.x - body.min.x)).max(20.0));
+        let r = ui.painter().text(at, Align2::LEFT_CENTER, shown, regular(9.5), t.text_tertiary);
+        let resp = ui.interact(r, ui.scope_id().with(("motion_audio_silent", i)), Sense::hover()).on_hover_text(&tip);
+        a11y::label(&resp, &label);
+    }
+    let vol = format!("{:.0}%", track.volume * 100.0);
+    let vr = Rect::from_center_size(pos2(body.min.x + LEFT_W - 30.0, cy), vec2(38.0, 18.0));
+    if let Some(v) = time_field(ui, vr, &format!("audio_volume_{}", track.id), &vol, t) {
+        acts.push(Act::SetVolume(page, track.id, (v / 100.0).clamp(0.0, 1.0) as f32));
+    }
+
+    // The bar over the part of the file that plays.
+    let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
+    let a = x_of(f64::from(track.start_ms));
+    let b = x_of(f64::from(track.end_ms())).max(a + 6.0);
+    let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
+    let selected = app.ui.motion.selection.contains(&item);
+    ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.18));
+    if let Ok(Some(c)) = &clip {
+        // One line every 2 pt across the part of the bar in view, as loud as the file is there.
+        let (x0, x1) = (r.left().max(track_x), r.right().min(track_right));
+        let half = r.height() / 2.0 - 3.0;
+        let mut x = x0;
+        while x < x1 {
+            let at = f64::from((x - track_x - TIME_PAD + scroll) / scale);
+            if let Some(ms) = track.source_ms(at) {
+                let h = (c.peak_at(ms) * half).max(0.5);
+                ui.painter().line_segment([pos2(x, cy - h), pos2(x, cy + h)], Stroke::new(1.0, t.accent.gamma_multiply(0.8)));
+            }
+            x += 2.0;
+        }
+    }
+    ui.painter().rect_stroke(
+        r,
+        CornerRadius::same(4),
+        Stroke::new(1.0, if selected { t.accent } else { t.accent.gamma_multiply(0.5) }),
+        egui::StrokeKind::Inside,
+    );
+    let resp = ui.interact(r, ui.scope_id().with(("motion_audio", i)), Sense::click_and_drag());
+    a11y::button(&resp, &row.label);
+    let hit = |x: f32| bar_edge(a, b, x);
+    if let Some(p) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
+        let edge = app.ui.motion.audio_drag.as_ref().map_or_else(|| hit(p.x), |d| d.edge);
+        ui.ctx().set_cursor_icon(if edge == ClipEdge::Move { egui::CursorIcon::Move } else { egui::CursorIcon::ResizeHorizontal });
+    }
+    if resp.drag_started()
+        && let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
+    {
+        app.ui.motion.audio_drag = Some(AudioDrag { page, edge: hit(p.x), origin_x: p.x, duration_ms: f.settings.duration_ms, orig: track.clone() });
+        if !selected {
+            acts.push(Act::Click(item, shift));
+        }
+        acts.push(Act::BeginEdit("Edit audio track"));
+    }
+    if resp.dragged()
+        && let (Some(drag), Some(p)) = (app.ui.motion.audio_drag.clone(), resp.interact_pointer_pos())
+    {
+        let dx_ms = ((p.x - drag.origin_x) / scale) as i64;
+        acts.push(Act::AudioDrag { page: drag.page, edge: drag.edge, orig: drag.orig, dx_ms });
+    }
+    if resp.drag_stopped() {
+        app.ui.motion.audio_drag = None;
+        acts.push(Act::EndEdit);
+    }
+    if resp.clicked() {
+        acts.push(Act::Click(item, shift));
+    }
+}
+
+/// The audio track as moved or trimmed by `dx_ms` from its state at the start of the drag:
+/// `Move` slides it, `TrimStart` cuts or brings back the file's start, `TrimEnd` its end.
+fn audio_dragged(orig: &motion::AudioTrack, edge: ClipEdge, dx_ms: i64) -> motion::AudioTrack {
+    let by = |t: u32| ms(i64::from(t).saturating_add(dx_ms));
+    match edge {
+        ClipEdge::Move => orig.moved_to(by(orig.start_ms)),
+        ClipEdge::TrimStart => orig.trimmed_start(by(orig.start_ms)),
+        ClipEdge::TrimEnd => orig.trimmed_end(by(orig.end_ms())),
+    }
+}
+
+/// Whether `path` names a sound file the timeline takes.
+pub(crate) fn is_audio(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| figcraft_format::audio::EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The timeline, while sound files are dragged over it: the canvas shows its drop overlay there.
+pub fn audio_drop_target(app: &FigApp, ctx: &egui::Context) -> Option<Rect> {
+    let area = app.ui.motion.area?;
+    let over = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos())).is_some_and(|p| area.contains(p));
+    let sound = ctx.input(|i| !i.raw.hovered_files.is_empty() && i.raw.hovered_files.iter().all(|f| f.path.as_deref().is_some_and(is_audio)));
+    (over && sound).then_some(area)
+}
+
+/// Sound files let go over the timeline become audio tracks of the page, starting where they were
+/// let go on the lane (at 0 over the rows' names), behind the card other dropped files wait behind.
+fn take_dropped_audio(app: &mut FigApp, ui: &Ui, page: NodeId, settings: &TimelineSettings, area: Rect) {
+    let pos = ui.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos())).filter(|p| area.contains(*p));
+    if pos.is_none() || ui.input(|i| i.raw.dropped_files.is_empty()) {
+        return;
+    }
+    let dropped = ui.ctx().input_mut(|i| {
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.raw.dropped_files).into_iter().partition(|f| is_audio(f.path()));
+        i.raw.dropped_files = rest;
+        mine
+    });
+    let track_x = area.left() + LEFT_W;
+    let scale = pxms(track_x, area.right(), settings.duration_ms);
+    let start =
+        pos.filter(|p| p.x > track_x).map_or(0.0, |p| settings.snap_to_frame(((p.x - track_x - TIME_PAD + app.ui.motion.scroll_x) / scale).max(0.0)));
+    let Some((uid, file)) = app.session.ds().ok().map(|d| (d.uid, d.doc.name.clone())) else { return };
+    for f in dropped {
+        let path = f.path().to_path_buf();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut params = json!({"page": page.0, "name": name, "start": start.round()});
+        let read = if path.exists() {
+            params["path"] = json!(path.to_string_lossy());
+            None
+        } else {
+            Some(crate::dropped_bytes(&f, &name))
+        };
+        let target = crate::pending_open::ImportTarget { uid, page, name: file.clone() };
+        app.ui.pending_opens.push(crate::pending_open::PendingOpen {
+            label: name,
+            params,
+            command: "motion.audio",
+            target: Some(target),
+            read,
+            opened: None,
+        });
     }
 }
 
@@ -1030,7 +1260,7 @@ fn apply(app: &mut FigApp, ui: &Ui, page: NodeId, area: Rect, acts: Vec<Act>) {
     // Drop selections whose layer is no longer in the canvas/document selection, so rows that vanished
     // don't keep stale highlights.
     let live = app.session.selection();
-    app.ui.motion.selection.retain(|s| live.contains(&s.node()));
+    app.ui.motion.selection.retain(|s| matches!(s, SelItem::Audio(p, _) if *p == page) || live.contains(&s.node()));
     for act in acts {
         apply_one(app, page, act);
     }
@@ -1127,6 +1357,16 @@ fn apply_one(app: &mut FigApp, page: NodeId, act: Act) {
             let c = clip_dragged(&orig, edge, dx_ms);
             app.run("motion.clipUpdate", json!({"node": node.0, "id": id, "clip": c}));
         }
+        Act::AudioDrag { page, edge, orig, dx_ms } => {
+            if app.ui.motion.edit_blocked {
+                return;
+            }
+            let a = audio_dragged(&orig, edge, dx_ms);
+            app.run("motion.audioUpdate", json!({"page": page.0, "id": a.id, "start": a.start_ms, "trimIn": a.trim_in_ms, "trimOut": a.trim_out_ms}));
+        }
+        Act::SetVolume(page, id, volume) => edit(app, "Audio volume", |a| {
+            a.run("motion.audioUpdate", json!({"page": page.0, "id": id, "volume": volume}));
+        }),
         Act::ToggleTrackVisible(n, prop) => {
             if app.session.begin_interaction("Toggle track visibility").is_ok() {
                 app.run("motion.track", json!({"node": n.0, "property": prop.name()}));
@@ -1149,10 +1389,20 @@ fn apply_one(app: &mut FigApp, page: NodeId, act: Act) {
             // frames then skip their command instead of failing one per frame.
             app.ui.motion.edit_blocked = app.session.begin_interaction(label).is_err();
         }
-        Act::EndEdit => {
-            let _ = app.session.commit_interaction();
-            app.ui.motion.edit_blocked = false;
-        }
+        Act::EndEdit => end_edit(app),
+    }
+}
+
+fn end_edit(app: &mut FigApp) {
+    let _ = app.session.commit_interaction();
+    app.ui.motion.edit_blocked = false;
+}
+
+/// Ends an audio track drag whose row never saw the release (scrolled away, or the timeline
+/// hidden or closed first), so the timeline doesn't stay drawn at the drag's scale.
+pub(crate) fn end_lost_audio_drag(app: &mut FigApp) {
+    if app.ui.motion.audio_drag.take().is_some() {
+        end_edit(app);
     }
 }
 
@@ -1215,8 +1465,10 @@ fn apply_click(app: &mut FigApp, page: NodeId, item: SelItem, shift: bool) {
 /// Keyboard shortcuts (Space/Comma/Period/Home/End) and Delete/Backspace, only when no text field
 /// holds the keyboard.
 fn apply_keys(app: &mut FigApp, ui: &Ui, page: NodeId, area: Rect) {
+    // The canvas holding the keyboard is no field: the timeline's keys still work then.
+    let typing = a11y::field_focused(ui.ctx());
     // Shortcuts, only when no text field has the keyboard: Space plays, , / . step one frame.
-    if ui.memory(|m| m.focused()).is_none() {
+    if !typing {
         let step = 1000.0 / settings_fps(app, page).max(1) as f64;
         // Only while the pointer is over the timeline: Space also pans the canvas when held.
         if ui.rect_contains_pointer(area) && ui.input(|i| i.key_pressed(Key::Space)) {
@@ -1238,7 +1490,6 @@ fn apply_keys(app: &mut FigApp, ui: &Ui, page: NodeId, area: Rect) {
     // Read the key before consuming it: consuming first made the check below see it as gone, so Delete
     // never removed the selected keyframe. A field that holds the keyboard keeps its own Delete and
     // Backspace, so the timeline leaves them alone then.
-    let typing = ui.memory(|m| m.focused()).is_some();
     let del = !typing && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace));
     if del && !app.ui.motion.selection.is_empty() {
         // Swallow the key so the global shortcut does not delete the whole layer.
@@ -1261,13 +1512,23 @@ fn apply_keys(app: &mut FigApp, ui: &Ui, page: NodeId, area: Rect) {
             .collect();
         let clips: Vec<(NodeId, u32)> =
             app.ui.motion.selection.iter().filter_map(|s| if let SelItem::Clip(n, cid) = *s { Some((n, cid)) } else { None }).collect();
-        let label = if keys.is_empty() { "Delete animation clip" } else { "Delete keyframe" };
+        let audio: Vec<(NodeId, u32)> =
+            app.ui.motion.selection.iter().filter_map(|s| if let SelItem::Audio(p, id) = *s { Some((p, id)) } else { None }).collect();
+        let label = match (keys.is_empty(), clips.is_empty()) {
+            (false, _) => "Delete keyframe",
+            (true, false) => "Delete animation clip",
+            (true, true) => "Delete audio track",
+        };
         edit(app, label, |app| {
             for k in keys {
                 delete_key(app, k);
             }
             for &(n, cid) in &clips {
                 delete_clip(app, n, cid);
+            }
+            for (p, id) in audio {
+                app.run("motion.audioDelete", json!({"page": p.0, "id": id}));
+                app.ui.motion.selection.remove(&SelItem::Audio(p, id));
             }
         });
         for (n, cid) in clips {
@@ -1457,6 +1718,71 @@ mod tests {
             assert_eq!(layer_dragged(&m, 0, 0, edge, 40), m, "{edge:?}: nothing to stretch");
             assert_eq!(layer_dragged(&m, 0, 0, edge, -40), m, "{edge:?}: nor backwards");
         }
+    }
+
+    /// A text layer's text tracks sit under a Text row in inspector order, after its other tracks,
+    /// whatever order they were keyed in.
+    #[test]
+    fn text_tracks_list_under_a_text_group_in_inspector_order() {
+        let mut s = figcraft_engine::Session::new();
+        let created = s.execute("text.create", &serde_json::json!({"text": "Hello", "x": 0, "y": 0})).unwrap();
+        let layer = figcraft_doc::NodeId(created["id"].as_u64().unwrap());
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        crate::motion::set_open(&mut u.app, true);
+        for (prop, v) in
+            [(AnimProperty::LineHeight, 150.0), (AnimProperty::Opacity, 0.5), (AnimProperty::FontSize, 20.0), (AnimProperty::LetterSpacing, 2.0)]
+        {
+            crate::motion::inspector::commit_anim_value(&mut u.app, layer, prop, AnimValue::Scalar(v));
+        }
+        let page = u.app.session.page().unwrap();
+        let rows: Vec<String> = super::build_rows(&u.app, page)
+            .iter()
+            .map(|r| match r.kind {
+                super::RowKind::Group => format!("[{}]", r.label),
+                _ => r.label.clone(),
+            })
+            .collect();
+        assert_eq!(rows[1..], ["Opacity", "[Text]", "Font size", "Line height", "Letter spacing"], "{rows:?}");
+    }
+
+    #[test]
+    fn property_rows_follow_the_inspector_with_the_gradient_under_fill() {
+        let mut s = figcraft_engine::Session::new();
+        let made = s.execute("node.create", &serde_json::json!({"type": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let layer = figcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        let page = s.page().unwrap();
+        {
+            let n = s.doc_mut().unwrap().node_mut(layer).unwrap();
+            // Keyed out of order: stroke, a stop's colour, the end handle, the solid fill, a stop's position.
+            let c = AnimValue::Color(figcraft_color::Color::BLACK);
+            let v = AnimValue::Vec2(figcraft_geom::Vec2::ZERO);
+            for (p, val) in [
+                (AnimProperty::StrokeColor, c),
+                (AnimProperty::GradientStopColor(1), c),
+                (AnimProperty::GradientEnd, v),
+                (AnimProperty::FillColor, c),
+                (AnimProperty::GradientStopPosition(1), AnimValue::Scalar(0.5)),
+                (AnimProperty::GradientStopColor(0), c),
+                (AnimProperty::Opacity, AnimValue::Scalar(1.0)),
+            ] {
+                n.motion.ensure_track(p).set_key(0, val, None);
+            }
+        }
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let u = crate::layers_drag_tests::Ui::new(s);
+        let rows: Vec<String> =
+            super::build_rows(&u.app, page).into_iter().filter(|r| matches!(r.kind, super::RowKind::Property(_))).map(|r| r.label).collect();
+        assert_eq!(rows, ["Opacity", "Fill", "Stop 1 color", "Stop 2 position", "Stop 2 color", "Gradient end", "Stroke"]);
+    }
+
+    #[test]
+    fn a_colour_value_shows_its_alpha() {
+        let half = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 0.5));
+        let opaque = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 1.0));
+        let stop = AnimProperty::GradientStopColor(0);
+        assert_eq!(super::value_text(stop, opaque), "#FFFFFF");
+        assert_eq!(super::value_text(stop, half), "#FFFFFF80", "a fade in alpha alone still reads");
     }
 
     #[test]

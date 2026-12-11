@@ -33,6 +33,7 @@ impl LiveLink for Hosting {
             network: false,
             access: Access::Edit,
             view: None,
+            comment: None,
         })
     }
     fn join(&mut self, _: u64, _: &str, _: &str) -> Result<(), String> {

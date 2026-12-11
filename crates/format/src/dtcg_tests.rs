@@ -105,3 +105,21 @@ fn junk_tokens_never_panic() {
     }
     assert!(import(&json!([1, 2]), ColorProfile::Srgb, &|_| None).is_none(), "not an object");
 }
+
+// A group whose tokens variables can't hold (a file of shadows) adds no empty collection, while an
+// empty collection FigCraft exported (its modes listed under our extension) still reads back.
+#[test]
+fn a_group_of_skipped_tokens_adds_no_collection() {
+    let shadow = json!({"$type": "shadow", "$value": {"color": "#000000", "offsetX": "0px", "offsetY": "1px", "blur": "2px"}});
+    let file = json!({
+        "elevation": {"low": shadow.clone(), "high": shadow},
+        "color": {"ink": {"$type": "color", "$value": "#111111"}},
+        "Empty": {"$extensions": {"ai.storyteller.figcraft": {"modes": ["Light", "Dark"]}}}
+    });
+    let (vars, warnings) = read(&file);
+    let names: Vec<&str> = vars.collections.iter().map(|c| c.name.as_str()).collect();
+    assert!(!names.contains(&"elevation"), "{names:?}");
+    assert!(names.contains(&"color") && names.contains(&"Empty"), "{names:?}");
+    assert!(warnings.iter().any(|w| w.contains("shadow")), "the skipped tokens are still said: {warnings:?}");
+    assert!(vars.variables.iter().all(|v| vars.collection_by_id(&v.collection).is_some()), "every variable keeps its collection");
+}

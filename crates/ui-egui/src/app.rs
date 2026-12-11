@@ -16,6 +16,9 @@ mod files;
 mod frame;
 mod ime;
 
+#[cfg(test)]
+pub(crate) use commands::TOGGLE_NOTES;
+
 impl FigApp {
     /// Construct `FigApp` from a session and services, taking panel widths and pages height
     /// from preferences and initializing UI, canvas, clocks, capture/IME and transient channel
@@ -33,6 +36,8 @@ impl FigApp {
             session,
             canvas: canvas::CanvasState::default(),
             services,
+            #[cfg(not(target_arch = "wasm32"))]
+            design_paste: Default::default(),
             worker: None,
             fonts_installed: false,
             script_fonts: None,
@@ -46,12 +51,15 @@ impl FigApp {
             #[cfg(not(target_arch = "wasm32"))]
             chat: crate::chat::Chat::default(),
             control_waits: Default::default(),
+            timer_music: Default::default(),
             control_input: Vec::new(),
             frame_stats: frame_stats::FrameStats::default(),
             windows: windows::Windows::default(),
             window_requests: Vec::new(),
             waiting: Vec::new(),
             monitors: Vec::new(),
+            monitor_scales: Vec::new(),
+            monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
             ui_context: None,
@@ -162,6 +170,66 @@ impl FigApp {
         }
     }
 
+    /// The open files a prototype of plays now, in any window: presented in a window (its present
+    /// tab's file), in a window that only presents (its files), in a presentation window of its
+    /// own, or in a preview pane (over the canvas or in a window of its own). Their widget timers wait unless they asked not to.
+    pub(crate) fn presented_files(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        // The window drawing now has its state in the app; the one it swapped out (the main
+        // window's, when another window draws) is in that window's place.
+        let current = self.windows.current;
+        self.played_in(&self.ui, current, &mut out);
+        for w in &self.windows.list {
+            self.played_in(&w.pane.ui, if w.id == current { 0 } else { w.id }, &mut out);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The files whose prototypes window `window` (0: the main window), with state `ui`, plays.
+    fn played_in(&self, ui: &UiState, window: u64, out: &mut Vec<u64>) {
+        let own = || self.session.docs.iter().map(|d| d.uid).filter(|u| self.windows.of(*u) == window);
+        if ui.view_only.is_some() {
+            out.extend(own());
+        }
+        if ui.present.is_some() {
+            match ui.present_active.and_then(|id| ui.presents.iter().find(|t| t.id == id)) {
+                Some(tab) => out.push(tab.doc_uid),
+                None => out.extend(own()),
+            }
+        }
+        if let Some(pane) = &ui.preview {
+            out.push(pane.doc_uid());
+        }
+        if let Some(w) = &ui.present_window {
+            out.push(w.doc_uid);
+        }
+    }
+
+    /// Fire the widget timers due in every open file (app-wide background work, see
+    /// [`Self::background_tick`]): the windows showing the files they changed draw again, and the
+    /// main window, whose background work this is, wakes for the next one.
+    pub(crate) fn widget_timers_tick(&mut self, ctx: &egui::Context) {
+        let presented = self.presented_files();
+        let (fired, wait) = self.session.widget_timers_tick(&presented);
+        for uid in fired {
+            ctx.request_repaint_of(windows::viewport(self.windows.of(uid)));
+        }
+        if let Some(wait) = wait {
+            ctx.request_repaint_after_for(wait, egui::ViewportId::ROOT);
+        }
+    }
+
+    /// After another window's frame, which runs none of the main window's background work: wake
+    /// the main window for the next widget timer that frame asked for or let fire (a presentation
+    /// it ended), so the timer tick finds it.
+    pub(crate) fn wake_for_widget_timers(&self, ctx: &egui::Context) {
+        if let Some(wait) = self.session.widget_timers_wait(&self.presented_files()) {
+            ctx.request_repaint_after_for(wait, egui::ViewportId::ROOT);
+        }
+    }
+
     /// Draw the whole UI: the main window (the other windows draw themselves).
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -187,6 +255,8 @@ impl FigApp {
         }
         windows::begin(self, &ctx);
         let (files, prefs) = (self.session.docs.len(), self.session.prefs.clone());
+        // The Comments panel says again which row the pointer is over, if it shows at all.
+        self.ui.comments.panel_hover = None;
         self.frame(ui);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
@@ -197,6 +267,8 @@ impl FigApp {
             windows::repaint_others(self, &ctx);
         }
         windows::show(self, &ctx);
+        // After every window drew: the music follows the timers as they stand now.
+        crate::timer_music::sync(self, &ctx);
         crate::restore::keep(self, &ctx);
         // The injected batch was applied by the frame that took it. A discarded sizing pass keeps
         // its acknowledgement for the presented pass but never replays the input (its side effects
@@ -210,6 +282,8 @@ impl FigApp {
         {
             self.save_prefs();
         }
+        // So is the project library, each time it changes.
+        self.save_projects();
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.ui.frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -217,8 +291,15 @@ impl FigApp {
         }
     }
 
-    /// One frame of the window drawing now.
+    /// One frame of the window drawing now (the main window and every other window). Around it
+    /// and its early returns: a Motion timeline that didn't draw stops its sound in this frame.
     pub(crate) fn frame(&mut self, ui: &mut egui::Ui) {
+        motion::begin_frame(self);
+        self.frame_body(ui);
+        motion::end_frame(self);
+    }
+
+    fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Before anything reads the keys: the window's Escape, which the runtime routes to no
         // component while nothing has the keyboard, reaches FigCraft's handlers through egui.
@@ -250,6 +331,8 @@ impl FigApp {
         let paste = shortcuts::paste_events(self, &ctx);
         // A dialog that closed acts first, in the window it was opened from.
         self.poll_dialog(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::design_paste::poll(self);
         // Control requests run first so their results reflect this frame.
         crate::control::drain(self, &ctx);
         windows::requests(self, &ctx);
@@ -273,6 +356,8 @@ impl FigApp {
         tabs::relink_presents(self);
         // A window that only presents has no tabs to go to (crate::view_only).
         let view_only = self.ui.view_only.is_some();
+        // An embed of a file's canvas: the editor below draws it, its interface hidden.
+        let embed_canvas = view_only && crate::view_only::canvas(self);
         // A presentation in a window of its own plays on whatever this window shows.
         present::show_window(self, &ctx);
         if !view_only {
@@ -281,7 +366,11 @@ impl FigApp {
         // Control/window work and this pass's physical tab click may have replaced the owner.
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
-        if self.ui.present.is_some() || view_only {
+        // First, on every screen the Local variables window shows over (the editor, Home, the
+        // presenter), before the panels, the canvas (an open comment thread closes on Escape) and the
+        // dialogs: Escape during a drag in that window ends the drag, and nothing else.
+        crate::variables_panel::keys(self, &ctx);
+        if self.ui.present.is_some() || (view_only && !embed_canvas) {
             // Leaving the editor ends the way back from a main component to its instance.
             self.leave_return_to_instance();
             // A close request can arrive while the presenter fills the window. Let its unsaved
@@ -320,9 +409,6 @@ impl FigApp {
             self.observe_ime(&ctx, false);
             return;
         }
-        // First, before the panels and the canvas (an open comment thread closes on Escape): Escape
-        // during a drag in the Local variables window ends the drag, and nothing else.
-        crate::variables_panel::keys(self, &ctx);
         let hidden = self.session.ds().map(|d| d.view.ui_hidden).unwrap_or(false);
         // Minimized (Shift+Cmd/Ctrl+\, the Minimize button by the file name): "collapses the
         // navigation bar, left sidebar, and right sidebar"; "If you select an object while the
@@ -377,8 +463,12 @@ impl FigApp {
         }
         // The panels are as wide as asked, less in a window too small for them and the canvas.
         let left_open = !hidden && !minimized && if narrow { mobile == Some(MobilePanel::Left) } else { !self.ui.left_collapsed };
+        // The buttons floating at the canvas's top left sit inside the corner the rulers leave, not
+        // on them; a narrow window's strip beside the open panel grows by the left ruler to hold them.
+        let ruler = self.ruler_inset();
+        let strip = MOBILE_STRIP + ruler;
         let (left_w, right_w) = if narrow {
-            let w = (ui.available_width() - MOBILE_STRIP).max(0.0);
+            let w = (ui.available_width() - strip).max(0.0);
             (if left_open { w } else { 0.0 }, w)
         } else {
             fit_panels(ui.available_width(), left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
@@ -414,6 +504,7 @@ impl FigApp {
                 });
         }
         self.ui.right_panel_rect = None;
+        self.ui.variant_preview.clear();
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
         self.ui.stroke_settings_button = None;
@@ -460,12 +551,12 @@ impl FigApp {
         if narrow {
             // In the strip beside the open panel; with none open, on the Design panel's side.
             let at_right = (mobile == Some(MobilePanel::Left)) != mirrored;
-            let x = if at_right { ctx.content_rect().max.x - MOBILE_STRIP + 4.0 } else { ctx.content_rect().min.x + 4.0 };
-            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + 8.0));
+            let x = if at_right { ctx.content_rect().max.x - strip } else { ctx.content_rect().min.x } + ruler + 4.0;
+            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         } else if minimized {
             // Where the navigation bar was: on the right in a mirrored window.
-            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + 8.0 };
-            self.expand_button(&ctx, egui::pos2(x, rows.min + 8.0));
+            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + ruler + 8.0 };
+            self.expand_button(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         }
         // The panels' edges, over the canvas and the panels (drawn after them: they take the press).
         for (name, x, shown, grows) in edges {
@@ -482,21 +573,26 @@ impl FigApp {
         }
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
-        present::show_pane(self, &ctx);
-        comments::keys(self, &ctx);
-        dev_compare::keys(self, &ctx);
-        branch_ui::keys(self, &ctx);
-        crate::version_compare::keys(self, &ctx);
-        live::dialog_keys(self, &ctx);
-        super::shortcuts_panel::keys(self, &ctx);
-        dialogs::keys(self, &ctx);
-        shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
-        menus::popups(self, &ctx);
-        variable_ui::picker(self, &ctx);
-        style_picker::show(self, &ctx);
-        crate::component_panel::prop_edit_window(self, &ctx);
-        crate::layout_panel::show(self, &ctx);
-        crate::right::show_stroke_settings(self, &ctx);
+        // An embed's canvas has no shortcuts, menus or editing windows: it is only looked at.
+        if embed_canvas {
+            shortcuts::clear_field_save_marker(&ctx);
+        } else {
+            present::show_pane(self, &ctx);
+            comments::keys(self, &ctx);
+            dev_compare::keys(self, &ctx);
+            branch_ui::keys(self, &ctx);
+            crate::version_compare::keys(self, &ctx);
+            live::dialog_keys(self, &ctx);
+            super::shortcuts_panel::keys(self, &ctx);
+            dialogs::keys(self, &ctx);
+            shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
+            menus::popups(self, &ctx);
+            variable_ui::picker(self, &ctx);
+            style_picker::show(self, &ctx);
+            crate::component_panel::prop_edit_window(self, &ctx);
+            crate::layout_panel::show(self, &ctx);
+            crate::right::show_stroke_settings(self, &ctx);
+        }
         self.end_unwanted_text_preview(&ctx);
         self.end_pen_outside_design();
         dialogs::show(self, &ctx);
@@ -570,8 +666,30 @@ impl FigApp {
             self.ui.motion.preview = None;
             return None;
         }
-        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate(doc, page, self.ui.motion.playhead_ms));
+        let measure = figcraft_engine::cmd::animation::LaidOutText;
+        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &measure));
         self.ui.motion.preview = Some((key, evaluated.clone()));
         Some(evaluated)
+    }
+
+    /// What code shaders on the page read while Motion is open: the playhead as their `time`, and
+    /// the pointer over the canvas. Still while it is closed, and for an input no shown shader on
+    /// the page reads, so the canvas redraws for neither. What the page's shaders read is kept per
+    /// document revision.
+    pub(crate) fn motion_live(&mut self, ctx: &egui::Context) -> figcraft_render::Live {
+        let Some(ds) = self.ui.motion_open.then(|| self.session.ds().ok()).flatten() else {
+            return figcraft_render::Live::default();
+        };
+        let key = motion::Preview { uid: ds.uid, revision: ds.revision, page: ds.page, playhead: 0 };
+        let (time, follows) = match self.ui.motion.live_reads {
+            Some((built, reads)) if built == key => reads,
+            _ => {
+                let reads = figcraft_render::shader::reads_live(&ds.doc, ds.page);
+                self.ui.motion.live_reads = Some((key, reads));
+                reads
+            }
+        };
+        let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|q| follows && self.canvas.rect.contains(*q)).map(|q| self.to_page(q));
+        figcraft_render::Live { time: if time { self.ui.motion.playhead_ms / 1000.0 } else { 0.0 }, pointer }
     }
 }

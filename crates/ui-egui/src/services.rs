@@ -10,12 +10,35 @@ pub trait Services {
     fn agent_config_path(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// Private desktop profile used for the optional paste-image connection and image cache.
+    fn design_image_dir(&self) -> Option<PathBuf> {
+        None
+    }
     fn pick_open(&mut self, _title: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
+    }
+    /// [`Services::pick_open`] for one or more files at once (Place image); never an empty list.
+    /// By default one file, through `pick_open`.
+    fn pick_open_many(&mut self, title: &str, exts: &[&str]) -> ManyFuture {
+        let one = self.pick_open(title, exts);
+        Box::pin(async move { one.await.map(|p| vec![p]) })
     }
     /// Pick a file and read it, where the platform hands over a file's name and contents rather
     /// than a path to it (the browser). `None`: the platform picks paths ([`Services::pick_open`]).
     fn pick_open_contents(&mut self, _title: &str, _exts: &[&str]) -> Option<ContentsFuture> {
+        None
+    }
+    /// [`Services::pick_open_contents`] for one or more files at once (Place image); never an
+    /// empty list. By default one file, through `pick_open_contents`.
+    fn pick_open_contents_many(&mut self, title: &str, exts: &[&str]) -> Option<ManyContentsFuture> {
+        let one = self.pick_open_contents(title, exts)?;
+        Some(Box::pin(async move { one.await.map(|file| vec![file]) }))
+    }
+    /// Encoded image `bytes` decoded at most `side` pixels on its longer side, away from the
+    /// drawing of frames (the browser's own image decoder), for a picture still to be placed;
+    /// `None` where there is no such decoder: the caller decodes it itself. The future gives `None`
+    /// when the picture couldn't be decoded.
+    fn picture_thumbnail(&mut self, _bytes: Vec<u8>, _side: u32) -> Option<ThumbnailFuture> {
         None
     }
     fn pick_save(&mut self, _title: &str, _name: &str, _exts: &[&str]) -> DialogFuture {
@@ -49,6 +72,10 @@ pub trait Services {
         Box::pin(std::future::ready(None))
     }
     fn clipboard_set_text(&mut self, _s: &str) {}
+    /// A layer copy. A desktop may offer a named SVG file alongside the same inline markup.
+    fn clipboard_set_svg(&mut self, svg: &str, _name: &str) {
+        self.clipboard_set_text(svg);
+    }
     /// Give native services access to the window context for platform clipboard output.
     fn set_egui_context(&mut self, _ctx: &egui::Context) {}
     fn clipboard_get_text(&mut self) -> Option<String> {
@@ -59,6 +86,11 @@ pub trait Services {
     /// where a read waits on the app that copied, that app can be this one.
     fn clipboard_read_text(&mut self) -> TextFuture {
         Box::pin(std::future::ready(Ok(self.clipboard_get_text())))
+    }
+    /// A native SVG flavor. With a cut-off SVG, a longer matching plain-text flavor may also
+    /// supply the missing part. Called only for an external paste with missing or damaged markup.
+    fn clipboard_get_svg(&mut self, _prefix: Option<&str>) -> Option<String> {
+        None
     }
     fn clipboard_get_html(&mut self) -> Option<String> {
         None
@@ -120,6 +152,17 @@ pub trait Services {
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// Keep the project library now (folders, favourites); `Err`: why it wasn't kept. Unless
+    /// `overwrite`, a library another app window saved since this one last read or kept it is
+    /// left as it is ([`ProjectsNotSaved::Changed`](crate::ProjectsNotSaved::Changed)).
+    fn save_projects(&mut self, _projects: &figcraft_engine::projects::Projects, _overwrite: bool) -> Result<(), crate::ProjectsNotSaved> {
+        Ok(())
+    }
+    /// The project library as it is kept now (another app window's changes), which later saves
+    /// build on.
+    fn reload_projects(&mut self) -> Result<figcraft_engine::projects::Projects, String> {
+        Err("no library is kept here".into())
+    }
     /// Why the last [`save_prefs`](Self::save_prefs) didn't keep the preferences, once: the app
     /// tells the person ([`FigApp::save_prefs`](crate::FigApp::save_prefs)).
     fn prefs_not_saved(&mut self) -> Option<String> {
@@ -146,6 +189,26 @@ pub trait Services {
     /// Ask for them (the browser asks the person): they join the font list by name, each read when
     /// text uses it.
     fn ask_for_local_fonts(&mut self) {}
+    /// The platform can play sound (the board timer's music). False: the timer stays silent and
+    /// its music settings say so.
+    fn sound(&self) -> bool {
+        false
+    }
+    /// Play `pcm` (one channel of samples from -1 to 1, `rate` a second) over and over from its
+    /// start at `volume` (0–1), in place of any loop playing. False when nothing plays (no sound
+    /// output on this computer, or it couldn't be opened).
+    fn loop_play(&mut self, _pcm: Arc<[f32]>, _rate: u32, _volume: f32) -> bool {
+        false
+    }
+    /// The loop playing goes on at `volume` (0–1).
+    fn loop_volume(&mut self, _volume: f32) {}
+    /// The loop [`Self::loop_play`] started isn't heard after all: its output failed once it was
+    /// started, or while it was still opening. The platform repaints when that happens.
+    fn loop_failed(&mut self) -> bool {
+        false
+    }
+    /// Silence the loop playing, if any.
+    fn loop_stop(&mut self) {}
 }
 
 /// How handing a document's own file over went ([`Services::deliver_document`]).
@@ -162,6 +225,9 @@ pub enum Delivery {
 
 pub type DialogFuture = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
 
+/// The files [`Services::pick_open_many`] picked; `None` when the picker was cancelled.
+pub type ManyFuture = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
+
 /// The clipboard's text once it's read ([`Services::clipboard_read_text`]): `Ok(None)` when it
 /// holds none, `Err` when it couldn't be read (the browser was refused, the read timed out).
 pub type TextFuture = Pin<Box<dyn Future<Output = Result<Option<String>, ()>>>>;
@@ -169,6 +235,13 @@ pub type TextFuture = Pin<Box<dyn Future<Output = Result<Option<String>, ()>>>>;
 /// A picked file's name and contents ([`Services::pick_open_contents`]); `None` when the picker
 /// was cancelled, `Err` with what to tell the user when the file couldn't be read.
 pub type ContentsFuture = Pin<Box<dyn Future<Output = Option<Result<(String, Vec<u8>), String>>>>>;
+
+/// The files [`Services::pick_open_contents_many`] picked, each read as
+/// [`ContentsFuture`]'s file is; `None` when the picker was cancelled.
+pub type ManyContentsFuture = Pin<Box<dyn Future<Output = Option<Vec<Result<(String, Vec<u8>), String>>>>>>;
+
+/// A picture [`Services::picture_thumbnail`] decoded: its size and unpremultiplied RGBA pixels.
+pub type ThumbnailFuture = Pin<Box<dyn Future<Output = Option<([usize; 2], Vec<u8>)>>>>;
 
 /// A dropped file's contents, read once they arrive (`Err`: what to tell the user when they
 /// couldn't be read).
@@ -182,20 +255,44 @@ pub(crate) type DialogDone = Box<dyn FnOnce(&mut FigApp, Picked)>;
 /// the picked file couldn't be read.
 pub(crate) enum Picked {
     Path(PathBuf),
+    /// Several files ([`Services::pick_open_many`]), never none.
+    Paths(Vec<PathBuf>),
     Contents(String, Vec<u8>),
     Unreadable(String),
+    /// Several files' names and contents ([`Services::pick_open_contents_many`]), or why each
+    /// couldn't be read.
+    Several(Vec<Result<(String, Vec<u8>), String>>),
 }
 
 impl Picked {
-    /// The file as `file.open` and `file.import` take it (`Err`: what to tell the user instead).
+    /// The file as `file.open` and `file.import` take it (`Err`: what to tell the user instead);
+    /// of several, the first.
     pub(crate) fn file_params(self) -> Result<Value, String> {
+        let (files, unread) = self.files();
+        files.into_iter().next().ok_or_else(|| unread.join("\n"))
+    }
+
+    /// Every file picked, each as [`Picked::file_params`] gives it, and what to tell the user about
+    /// those that couldn't be read.
+    pub(crate) fn files(self) -> (Vec<Value>, Vec<String>) {
+        use base64::Engine as _;
+        let path = |p: &PathBuf| json!({"path": p.to_string_lossy()});
+        let contents = |name: String, bytes: Vec<u8>| json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes), "name": name});
         match self {
-            Picked::Path(p) => Ok(json!({"path": p.to_string_lossy()})),
-            Picked::Contents(name, bytes) => {
-                use base64::Engine as _;
-                Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes), "name": name}))
+            Picked::Path(p) => (vec![path(&p)], Vec::new()),
+            Picked::Paths(paths) => (paths.iter().map(path).collect(), Vec::new()),
+            Picked::Contents(name, bytes) => (vec![contents(name, bytes)], Vec::new()),
+            Picked::Unreadable(why) => (Vec::new(), vec![why]),
+            Picked::Several(read) => {
+                let (mut files, mut unread) = (Vec::new(), Vec::new());
+                for file in read {
+                    match file {
+                        Ok((name, bytes)) => files.push(contents(name, bytes)),
+                        Err(why) => unread.push(why),
+                    }
+                }
+                (files, unread)
             }
-            Picked::Unreadable(why) => Err(why),
         }
     }
 }
@@ -206,9 +303,9 @@ pub fn unreadable(name: &str) -> String {
 }
 
 /// Why a document handed to a page hosting the browser build counts as not saved when the page
-/// never answered: it waited `secs` seconds.
-pub fn save_unconfirmed(secs: usize) -> String {
-    i18n::trn("the page hosting FigCraft didn't confirm it within {n} seconds", secs, &[])
+/// never answered: it waited `ms` milliseconds (shown in seconds to a tenth: "1.5 seconds").
+pub fn save_unconfirmed(ms: u64) -> String {
+    i18n::trn_decimal("the page hosting FigCraft didn't confirm it within {n} seconds", ms as f64 / 1000.0, 1, &[])
 }
 
 /// Why a document handed to a page hosting the browser build counts as not saved when the page

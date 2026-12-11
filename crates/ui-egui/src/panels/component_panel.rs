@@ -4,7 +4,8 @@
 //!   the selected layer's overrides, and Reset / Detach / Go to main / Push changes.
 //! - A component or component set: its properties (add, rename, default, delete), Add variant
 //!   (a lone main component becomes a set) and, for a set, a row per variant property whose Edit
-//!   property window sets its default and renames and adds its values.
+//!   property window sets its default and renames and adds its values; a slot's window sets its
+//!   preferred components and its settings (item limits, preferred only, empty outline, filling).
 //! - Several main components: Combine as variants.
 //! - A layer inside a component: bind its visibility / text / instance to a property, or make a
 //!   frame a slot.
@@ -12,11 +13,11 @@
 //!   (preferred ones first), select it, reset it to the main's default content.
 
 use egui::{Id, Sense, Ui, vec2};
-use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, VariableType};
+use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, SlotSettings, VariableType};
 use figcraft_engine::cmd::component::{can_add_variant, can_combine_variants};
 use figcraft_engine::components::{
     PROP_BINDING, default_variant, inside_instance, instance_prop_list, owning_component, owning_instance, prop_list, slot_def, slot_edited,
-    slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set,
+    slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set, variants_with,
 };
 use serde_json::{Value, json};
 
@@ -26,7 +27,7 @@ use crate::icons::{self, Icon};
 use crate::list_drag::ListDrag;
 use crate::right::{menu_item, menu_popup, row, row_rect};
 use crate::theme::{COMPONENT, Tokens, semibold};
-use crate::widgets;
+use crate::widgets::{self, FieldEdit};
 
 /// Entry point (called from the Design panel header for every selection).
 pub fn instance_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
@@ -40,21 +41,21 @@ pub fn instance_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[No
         NodeKind::Instance { .. } => instance_ui(app, ui, doc, n),
         NodeKind::ComponentSet { description } => {
             properties_ui(app, ui, doc, n.id);
-            description_ui(app, ui, n.id, description);
+            description_ui(app, ui, n.id, description, n.docs_url());
         }
         NodeKind::Component { description, .. } => {
             match variant_set(doc, n.id) {
                 Some(set) => current_variant_ui(app, ui, doc, n, set),
                 None => properties_ui(app, ui, doc, n.id),
             }
-            description_ui(app, ui, n.id, description);
+            description_ui(app, ui, n.id, description, n.docs_url());
         }
         _ => {}
     }
     if owning_instance(doc, n.id).is_some()
-        && let Some((name, preferred)) = slot_def(doc, n.id)
+        && let Some((name, preferred, settings)) = slot_def(doc, n.id)
     {
-        slot_section(app, ui, doc, n.id, name, preferred);
+        slot_section(app, ui, doc, n.id, name, preferred, settings.preferred_only);
     }
     if !matches!(n.kind, NodeKind::Instance { .. }) && n.source.is_some() && owning_instance(doc, n.id).is_some() {
         overrides_ui(app, ui, n);
@@ -80,15 +81,69 @@ fn combine_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     });
 }
 
-/// A component's description: a multi-line field, saved when it loses focus.
-fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str) {
+/// A component's description: a multi-line field, saved when it loses focus; and its documentation
+/// link, which the engine refuses unless it is a web link.
+fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str, docs_url: &str) {
     widgets::separator(ui);
     widgets::sublabels(ui, tr("Description"), None);
     if let Some(new) = widgets::multiline_field(ui, Id::unique(("comp_desc", id)), description, tr("Describe how and when to use this component"), 3)
     {
         app.run("node.set", json!({"id": id, "props": {"description": new.chars().take(10_000).collect::<String>()}}));
     }
+    ui.add_space(4.0);
+    widgets::sublabels(ui, tr("Documentation link"), None);
+    row(ui, 32.0, |ui| {
+        let w = (ui.available_width() - widgets::PAD_RIGHT).max(60.0);
+        if let Some(new) = widgets::text_field_named(ui, Id::unique(("comp_docs_url", id)), docs_url, w, tr("Documentation link")) {
+            app.run("node.set", json!({"id": id, "props": {"docsUrl": new}}));
+        }
+    });
+    docs_link(app, ui, docs_url);
     ui.add_space(8.0);
+}
+
+/// Opens a component's documentation link in the browser, through the platform's opener. It
+/// comes from the file (or a library), so it opens only when it passes the same check that
+/// setting one does.
+pub(crate) fn open_docs(app: &mut FigApp, url: &str) {
+    if let Ok(url) = figcraft_engine::doc_urls::check_docs_url(url) {
+        app.services.open_url(&url);
+    }
+}
+
+/// A component's documentation link as a row that opens it; nothing when it has none.
+pub(crate) fn docs_link(app: &mut FigApp, ui: &mut Ui, url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    row(ui, 24.0, |ui| {
+        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+        icons::paint(ui.painter(), ir, Icon::Link, t.icon_secondary);
+        let label = tr("View documentation");
+        let resp = ui.add(egui::Label::new(egui::RichText::new(label).font(crate::theme::regular(11.0)).color(t.accent_text)).sense(Sense::click()));
+        crate::a11y::link(&resp, label);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.on_hover_text(url).clicked() {
+            open_docs(app, url);
+        }
+    });
+}
+
+/// A component's description and documentation link (from
+/// [`figcraft_engine::components::component_docs`]), read-only.
+pub(crate) fn docs_ui(app: &mut FigApp, ui: &mut Ui, description: &str, url: &str) {
+    if !description.is_empty() {
+        let t = Tokens::get(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.add_space(crate::widgets::PAD);
+            ui.add(egui::Label::new(egui::RichText::new(description).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
+        });
+    }
+    docs_link(app, ui, url);
+    ui.add_space(4.0);
 }
 
 /// Local components (and component sets, not their variants), for swap menus: (id, label), page
@@ -153,7 +208,7 @@ fn type_icon(d: &PropDef) -> Icon {
 }
 
 /// A selected slot inside an instance: its fill menu.
-fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, name: &str, preferred: &[NodeId]) {
+fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, name: &str, preferred: &[NodeId], only_preferred: bool) {
     let t = Tokens::get(ui.ctx());
     let comps = local_components(app, ui, doc);
     widgets::separator(ui);
@@ -163,14 +218,20 @@ fn slot_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, nam
     row(ui, 32.0, |ui| {
         prop_label(ui, name, Icon::Slot);
         let w = ui.available_width().max(60.0);
-        slot_fill(app, ui, doc, slot, preferred, &comps, w);
+        slot_fill(app, ui, doc, slot, preferred, fill_choices(&comps, only_preferred), w);
     });
 }
 
+/// The components a slot's fill menu lists after its preferred ones: none when it takes only
+/// preferred components, else every local component `comps`.
+fn fill_choices(comps: &[(NodeId, String)], only_preferred: bool) -> &[(NodeId, String)] {
+    if only_preferred { &[] } else { comps }
+}
+
 /// The fill menu of slot `slot` inside an instance: its preferred components first, then every
-/// local component; select the slot; reset it to the main's default content.
+/// component of `comps` ([`fill_choices`]), under a search field as in the swap menus; then, in
+/// place while those scroll, select the slot and reset it to the main's default content.
 fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, preferred: &[NodeId], comps: &[(NodeId, String)], w: f32) {
-    let t = Tokens::get(ui.ctx());
     let edited = slot_edited(doc, slot);
     let label = match (edited, doc.node(slot).map_or(0, |n| n.children.len())) {
         (false, 0) => tr("Empty").to_string(),
@@ -178,38 +239,33 @@ fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, prefer
         (true, k) => trn("{n} layers", k, &[]),
     };
     let resp = widgets::dropdown(ui, &label, w, Some(Icon::Slot)).on_hover_text(tr("Add content to this slot"));
-    menu_popup(&resp).width(w.max(200.0)).show(|ui| {
-        let insert = |app: &mut FigApp, c: NodeId| app.run("instance.slotInsert", json!({"id": slot, "component": c.0}));
-        let heading = |ui: &mut Ui, text: &str| ui.label(egui::RichText::new(text).font(semibold(11.0)).color(t.text_secondary));
-        if !preferred.is_empty() {
-            heading(ui, tr("Preferred"));
-            for c in preferred.iter().filter(|c| doc.contains(**c)) {
-                let name = doc.node(*c).map(|n| n.name.clone()).unwrap_or_default();
-                if menu_item(ui, &name, "") {
-                    insert(app, *c);
-                    ui.close();
-                }
-            }
+    let groups = || {
+        let preferred: Vec<(NodeId, &str)> = preferred.iter().filter_map(|c| doc.node(*c).map(|n| (*c, n.name.as_str()))).collect();
+        // Never a component the slot is part of.
+        let all: Vec<(NodeId, &str)> = comps.iter().filter(|(c, _)| !doc.is_ancestor(*c, slot)).map(|(c, n)| (*c, n.as_str())).collect();
+        let mut groups = vec![(Some(tr("Preferred")), preferred)];
+        if !comps.is_empty() {
+            groups.push((Some(tr("All components")), all));
         }
-        heading(ui, tr("All components"));
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-            // Never a component the slot is part of.
-            for (c, name) in comps.iter().filter(|(c, _)| !doc.is_ancestor(*c, slot)) {
-                if menu_item(ui, name, "") {
-                    insert(app, *c);
-                    ui.close();
-                }
-            }
-        });
+        groups
+    };
+    let mut cmd = None;
+    let footer = |ui: &mut Ui| {
         if menu_item(ui, tr("Select slot"), "") {
-            app.run("select.set", json!({"ids": [slot.0]}));
+            cmd = Some(("select.set", json!({"ids": [slot.0]})));
             ui.close();
         }
         if edited && menu_item(ui, tr("Reset slot"), "") {
-            app.run("instance.resetSlot", json!({"id": slot.0}));
+            cmd = Some(("instance.resetSlot", json!({"id": slot.0})));
             ui.close();
         }
-    });
+    };
+    if let Some(c) = component_menu_with(ui, &resp, w.max(200.0), groups, |_| false, false, Some(footer)) {
+        app.run("instance.slotInsert", json!({"id": slot, "component": c.0}));
+    }
+    if let Some((name, params)) = cmd {
+        app.run(name, params);
+    }
 }
 
 /// The indent of a variant property's values line (under its name).
@@ -279,7 +335,7 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
         });
     }
     if variant_conflicts(doc, set).iter().any(|g| g.contains(&variant.id)) {
-        widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+        conflicts_warning(app, ui, doc, set);
     }
     // The set's other properties apply to this variant too, at their defaults: listed so they
     // don't look missing (#3020), edited on the set like the variant properties. A slot has no
@@ -303,6 +359,19 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
             }
         });
     }
+}
+
+/// The warning that variants of `set` share a combination of property values, with a button that
+/// selects every variant in the conflicting groups.
+fn conflicts_warning(app: &mut FigApp, ui: &mut Ui, doc: &Document, set: NodeId) {
+    let t = Tokens::get(ui.ctx());
+    widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+    row(ui, 32.0, |ui| {
+        if widgets::button(ui, tr("Select conflicting variants"), false, true).clicked() {
+            let ids: Vec<NodeId> = variant_conflicts(doc, set).into_iter().flatten().collect();
+            app.run("select.set", json!({"ids": ids}));
+        }
+    });
 }
 
 /// Where `owner`'s shared (non-variant) properties are read: they live on every variant of a set,
@@ -364,7 +433,7 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
         widgets::note(ui, tr("Add properties to make instances configurable"), t.text_tertiary);
     }
     if is_set && !variant_conflicts(doc, owner).is_empty() {
-        widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+        conflicts_warning(app, ui, doc, owner);
     }
     // Variant properties, one row each: the name (renamed in place), the values, a button that
     // opens Edit property (the default and the values) and delete. Dragged by their left margin to
@@ -386,13 +455,20 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
                 edit_button(app, ui, owner, k);
             });
         });
-        // Its values on a line under the name, as text: they are edited in the window.
+        // Its values on a line under the name, as text: they are edited in the window. The one under
+        // the pointer is marked, and the canvas outlines the variants that have it.
         row(ui, 18.0, |ui| {
             ui.add_space(INDENT);
             let values = vals.join(", ");
             let w = (ui.available_width() - widgets::PAD_RIGHT).max(0.0);
             let (r, resp) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
             let shown = widgets::elide(ui, &values, w);
+            let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), crate::theme::regular(11.0), egui::Color32::WHITE).size().x;
+            if let Some((i, span)) = resp.hover_pos().and_then(|p| hovered_value(vals, &shown, p.x - r.min.x, width)) {
+                let mark = egui::Rect::from_x_y_ranges(r.min.x + span.min - 2.0..=r.min.x + span.max + 2.0, r.y_range());
+                ui.painter().rect_filled(mark, egui::CornerRadius::same(3), t.hover);
+                app.ui.variant_preview = variants_with(doc, owner, k, &vals[i]);
+            }
             ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, &shown, crate::theme::regular(11.0), t.text_secondary);
             if shown != values {
                 resp.on_hover_text(&values);
@@ -460,6 +536,27 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     }
 }
 
+/// Which of `vals`, drawn as `shown` (their ", "-joined list, maybe elided), lies under `x` from
+/// the line's start, and the span of its visible text, `width` measuring text: none over a
+/// separator, the ellipsis or past the end, nor for a value cut off before any of its text shows.
+pub(crate) fn hovered_value(vals: &[String], shown: &str, x: f32, width: impl Fn(&str) -> f32) -> Option<(usize, egui::Rangef)> {
+    // The elided list is a prefix of the whole one (cut at a character, then trimmed) plus "…".
+    let visible = if shown == vals.join(", ") { shown } else { shown.strip_suffix('…').unwrap_or(shown) };
+    let mut from = 0;
+    for (i, v) in vals.iter().enumerate() {
+        if from >= visible.len() {
+            break;
+        }
+        let to = (from + v.len()).min(visible.len());
+        let span = egui::Rangef::new(width(&visible[..from]), width(&visible[..to]));
+        if span.contains(x) {
+            return Some((i, span));
+        }
+        from += v.len() + ", ".len();
+    }
+    None
+}
+
 /// The Edit property window of one property (#2345), opened from its row beside the Design panel:
 /// its name, and a variant property's default and values, or another property's default and (an
 /// instance swap's or a slot's) preferred components.
@@ -503,8 +600,42 @@ enum PropAct {
     Rename(String),
     Default(Value),
     Preferred(Vec<u64>),
+    /// Slot settings to change (`component.editProperty` parameters).
+    Slot(Value),
     RenameValue(String, String),
     AddValue,
+}
+
+/// A slot's settings in the Edit property window: its item limits and switches. Returns the
+/// `component.editProperty` parameters of a change.
+fn slot_settings_ui(ui: &mut Ui, owner: NodeId, name: &str, preferred: &[NodeId], s: &SlotSettings, w: f32) -> Option<Value> {
+    let t = Tokens::get(ui.ctx());
+    let mut out = None;
+    ui.add_space(4.0);
+    // Each limit keeps its label beside it, and the field is named after it for screen readers.
+    for (key, label, value) in [("minItems", tr("Minimum layers"), s.min_items), ("maxItems", tr("Maximum layers"), s.max_items)] {
+        ui.allocate_ui_with_layout(vec2(w, widgets::FIELD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            widgets::label(ui, label, t.text_secondary);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let id = Id::unique(("prop_edit_slot_limit", owner, name, key));
+                let empty = widgets::Empty::Text(tr("None"));
+                let edit = widgets::number_field_bindable(ui, id, widgets::Lead::Named(label), value.map(f64::from), "", 80.0, 1.0, None, empty).0;
+                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) = edit.and_then(widgets::Edit::settled) {
+                    out = Some(json!({key: v.round().clamp(0.0, 10_000.0) as u64}));
+                }
+            });
+        });
+    }
+    ui.add_space(4.0);
+    let only = widgets::checkbox(ui, s.preferred_only, tr("Only preferred components"));
+    let only = only.then(|| json!({"preferredOnly": !s.preferred_only}));
+    if preferred.is_empty() && s.preferred_only {
+        // With none picked the slot takes nothing: say so.
+        widgets::label(ui, tr("Nothing can go in until one is picked"), t.text_secondary);
+    }
+    let empty = widgets::checkbox(ui, s.show_empty, tr("Outline empty slots in instances")).then(|| json!({"showEmpty": !s.show_empty}));
+    let fill = widgets::checkbox(ui, s.fill_items, tr("Layers put in fill the slot")).then(|| json!({"fillItems": !s.fill_items}));
+    out.or(only).or(empty).or(fill)
 }
 
 /// The Edit property window (call once per frame). It closes when its component is no longer the
@@ -608,10 +739,12 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
                     }
                     PropDef::Variant { .. } | PropDef::Slot { .. } => {}
                 }
-                if let PropDef::Slot { preferred } | PropDef::InstanceSwap { preferred, .. } = def {
+                if let PropDef::Slot { preferred, .. } | PropDef::InstanceSwap { preferred, .. } = def {
                     ui.add_space(4.0);
                     widgets::label(ui, tr("Preferred components"), t.text_secondary);
-                    let tip = if matches!(def, PropDef::Slot { .. }) {
+                    let tip = if matches!(def, PropDef::Slot { settings, .. } if settings.preferred_only) {
+                        tr("Only these components can go into the slot")
+                    } else if matches!(def, PropDef::Slot { .. }) {
                         tr("Offered first when filling the slot (any content is allowed)")
                     } else {
                         tr("Offered first when swapping the instance (any component is allowed)")
@@ -621,18 +754,18 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
                         k => trn("{n} preferred components", k, &[]),
                     };
                     let resp = widgets::dropdown(ui, &label, w, None).on_hover_text(tip);
-                    menu_popup(&resp).width(w.max(200.0)).show(|ui| {
-                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                            for (c, cname) in comps.iter().filter(|(c, _)| *c != owner && first != Some(*c)) {
-                                let on = preferred.contains(c);
-                                if menu_item(ui, &format!("{}{cname}", if on { "✓ " } else { "" }), "") {
-                                    act = Some(PropAct::Preferred(
-                                        preferred.iter().filter(|p| *p != c).map(|p| p.0).chain((!on).then_some(c.0)).collect(),
-                                    ));
-                                }
-                            }
-                        });
-                    });
+                    // Searchable like the swap menus; it stays open so that several can be ticked.
+                    let all =
+                        || vec![(None, comps.iter().filter(|(c, _)| *c != owner && first != Some(*c)).map(|(c, n)| (*c, n.as_str())).collect())];
+                    if let Some(c) = component_menu_with(ui, &resp, w.max(200.0), all, |c| preferred.contains(&c), true, None::<fn(&mut Ui)>) {
+                        let on = preferred.contains(&c);
+                        act = Some(PropAct::Preferred(preferred.iter().filter(|p| **p != c).map(|p| p.0).chain((!on).then_some(c.0)).collect()));
+                    }
+                }
+                if let PropDef::Slot { preferred, settings } = def
+                    && let Some(v) = slot_settings_ui(ui, owner, &name, preferred, settings, w)
+                {
+                    act = Some(PropAct::Slot(v));
                 }
             }
         }
@@ -649,6 +782,11 @@ pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
         }
         Some(PropAct::Preferred(ids)) => {
             app.run("component.editProperty", json!({"id": owner, "name": name, "preferred": ids}));
+        }
+        Some(PropAct::Slot(mut params)) => {
+            params["id"] = json!(owner);
+            params["name"] = json!(name);
+            app.run("component.editProperty", params);
         }
         Some(PropAct::RenameValue(v, nv)) => {
             app.run("component.editProperty", json!({"id": owner, "name": name, "value": v, "newValue": nv}));
@@ -960,21 +1098,10 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             app.run("component.goToMain", json!({"id": id}));
         }
     });
-    // The main component's description (the set's when the variant has none).
-    let desc = [Some(*component), set]
-        .into_iter()
-        .flatten()
-        .filter_map(|c| match doc.node(c).map(|n| &n.kind) {
-            Some(NodeKind::Component { description, .. } | NodeKind::ComponentSet { description }) => Some(description.trim().to_string()),
-            _ => None,
-        })
-        .find(|d| !d.is_empty());
-    if let Some(d) = desc {
-        ui.horizontal(|ui| {
-            ui.add_space(crate::widgets::PAD);
-            ui.add(egui::Label::new(egui::RichText::new(d).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
-        });
-        ui.add_space(4.0);
+    // The main component's description and documentation link (the set's when the variant has none).
+    let (description, url) = figcraft_engine::components::component_docs(doc, id);
+    if !(description.is_empty() && url.is_empty()) {
+        docs_ui(app, ui, &description, &url);
     }
     // A nested instance inside a main component can expose its properties on the main's instances.
     if nested_in_main(doc, id) {
@@ -1150,9 +1277,9 @@ fn instance_props(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId],
                     }
                 }
                 PropDef::Variant { .. } => {}
-                PropDef::Slot { preferred } => {
+                PropDef::Slot { preferred, settings } => {
                     if let Some((slot, _)) = slots.iter().find(|(_, name)| *name == k) {
-                        slot_fill(app, ui, doc, *slot, &preferred, comps, w);
+                        slot_fill(app, ui, doc, *slot, &preferred, fill_choices(comps, settings.preferred_only), w);
                     }
                 }
             }
@@ -1234,6 +1361,8 @@ struct CompSearch<'a> {
     moved: bool,
     /// The component Enter picked.
     entered: Option<NodeId>,
+    /// The search field, which takes the keyboard back after a click on a row of a menu that stays open.
+    query: Id,
 }
 
 /// The menu `field` opens, at least `width` wide, listing `groups` (made only while it is open)
@@ -1248,26 +1377,55 @@ fn component_menu<'a>(
     groups: impl FnOnce() -> CompGroups<'a>,
     checked: impl Fn(NodeId) -> bool,
 ) -> Option<NodeId> {
-    let opened = field.clicked();
-    crate::combo_menu::Menu::new(ui, field)
-        .height(COMP_MENU_HEIGHT)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .style(crate::right::menu_style)
-        .show_ui_with_header(
-            |ui| comp_search(ui, field.id, width, opened, groups()),
-            |ui, found| found.entered.or_else(|| comp_rows(ui, &found, &checked)),
-        )
-        .flatten()
+    component_menu_with(ui, field, width, groups, checked, false, None::<fn(&mut Ui)>)
 }
 
-/// A component menu's search field over `groups`, and what it matches.
-fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, groups: CompGroups<'a>) -> CompSearch<'a> {
+/// [`component_menu`], with `footer` (rows such as commands) under the list, in place while the
+/// list scrolls. With `keep_open` picking a component (by click or Enter) leaves the menu open, so
+/// that several can be ticked in a row.
+fn component_menu_with<'a>(
+    ui: &Ui,
+    field: &egui::Response,
+    width: f32,
+    groups: impl FnOnce() -> CompGroups<'a>,
+    checked: impl Fn(NodeId) -> bool,
+    keep_open: bool,
+    footer: Option<impl FnOnce(&mut Ui)>,
+) -> Option<NodeId> {
+    let opened = field.clicked();
+    let menu = crate::combo_menu::Menu::new(ui, field)
+        .height(COMP_MENU_HEIGHT)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .style(crate::right::menu_style);
+    let header = |ui: &mut Ui| comp_search(ui, field.id, width, opened, keep_open, groups());
+    let list = |ui: &mut Ui, found: CompSearch| match found.entered {
+        // A menu that stays open keeps its rows (and so where its list is scrolled to) on that frame.
+        Some(c) if keep_open => comp_rows(ui, &found, &checked, keep_open).or(Some(c)),
+        Some(c) => Some(c),
+        None => comp_rows(ui, &found, &checked, keep_open),
+    };
+    match footer {
+        Some(footer) => menu.show_ui_with_header_and_footer(header, list, footer).and_then(|(picked, ())| picked),
+        None => menu.show_ui_with_header(header, list).flatten(),
+    }
+}
+
+/// A component menu's search field over `groups`, and what it matches (Enter closes the menu
+/// unless `keep_open`).
+fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, keep_open: bool, groups: CompGroups<'a>) -> CompSearch<'a> {
     ui.set_min_width(width);
     let state = field.with("comp_search");
     let (mut q, mut hi): (String, Option<usize>) = if opened { Default::default() } else { ui.data(|d| d.get_temp(state)).unwrap_or_default() };
     let before = q.clone();
+    let query = field.with("comp_query");
+    // Only while the search has the keyboard (or nothing has): a row such as Select slot that has
+    // it keeps its own Enter.
+    let searching = opened || ui.memory(|m| m.focused().is_none_or(|f| f == query));
     // Taken before the search field sees them (it would move its cursor, or give up the keyboard).
     let (step, enter) = ui.input_mut(|i| {
+        if !searching {
+            return (0, false);
+        }
         if !q.is_empty() && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
             q.clear();
         }
@@ -1276,7 +1434,7 @@ fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, groups: Com
     });
     let r = ui.add(
         egui::TextEdit::singleline(&mut q)
-            .id(field.with("comp_query"))
+            .id(query)
             // Escape clears the search (above) and keeps the keyboard here; with nothing to clear it closes the menu.
             .event_filter(egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: true })
             .hint_text(tr("Search"))
@@ -1304,16 +1462,16 @@ fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, groups: Com
         hi = usize::try_from(at.clamp(0, n as i64 - 1)).ok();
     }
     let entered = enter.then(|| groups.iter().flat_map(|(_, cs)| cs).nth(hi.unwrap_or(0)).map(|(c, _)| *c)).flatten();
-    if entered.is_some() {
+    if entered.is_some() && !keep_open {
         ui.close();
     }
     ui.data_mut(|d| d.insert_temp(state, (q, hi)));
-    CompSearch { groups, hi, moved, entered }
+    CompSearch { groups, hi, moved, entered, query }
 }
 
 /// A component menu's rows for what its search `found` (the one Up and Down are on lit); the
-/// component clicked.
-fn comp_rows(ui: &mut Ui, found: &CompSearch, checked: &impl Fn(NodeId) -> bool) -> Option<NodeId> {
+/// component clicked (which closes the menu unless `keep_open`).
+fn comp_rows(ui: &mut Ui, found: &CompSearch, checked: &impl Fn(NodeId) -> bool, keep_open: bool) -> Option<NodeId> {
     let t = Tokens::get(ui.ctx());
     if found.groups.is_empty() {
         widgets::label(ui, tr("No matching components"), t.text_tertiary);
@@ -1335,7 +1493,12 @@ fn comp_rows(ui: &mut Ui, found: &CompSearch, checked: &impl Fn(NodeId) -> bool)
             }
             if resp.clicked() {
                 picked = Some(*c);
-                ui.close();
+                if keep_open {
+                    // The click took the keyboard from the search: give it back, to type the next one.
+                    ui.memory_mut(|m| m.request_focus(found.query));
+                } else {
+                    ui.close();
+                }
             }
         }
     }

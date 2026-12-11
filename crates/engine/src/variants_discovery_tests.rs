@@ -202,3 +202,33 @@ fn a_variant_grown_past_its_clipping_set_is_warned_about() {
     let grown = s.execute("node.set", &json!({"id": a, "props": {"height": before * 3.0}})).unwrap();
     assert!(height(&s) > before && !warns(grown, a));
 }
+
+/// Hovering a value in a set's properties highlights the variants that have it (#3544): every
+/// variant with that value and no other, whatever its other properties.
+#[test]
+fn variants_with_a_value_are_the_ones_named_with_it() {
+    let mut s = Session::new();
+    let ids: Vec<NodeId> = ["Size=Small, State=Default", "Size=Large, State=Default", "Size=Small, State=Hover"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let c = component(&mut s, "C", i as f64 * 200.0);
+            ex(&mut s, "node.set", json!({"ids": [c], "props": {"name": name}}));
+            c
+        })
+        .collect();
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": ids})));
+    let doc = s.doc().unwrap();
+    let with = |p: &str, v: &str| crate::components::variants_with(doc, set, p, v);
+    assert_eq!(with("Size", "Small"), vec![ids[0], ids[2]]);
+    assert_eq!(with("State", "Default"), vec![ids[0], ids[1]]);
+    assert!(with("Size", "Medium").is_empty(), "a value no variant has");
+    assert!(with("Colour", "Small").is_empty(), "a property the set doesn't have");
+    assert!(crate::components::variants_with(doc, ids[0], "Size", "Small").is_empty(), "not a set");
+    // A plain frame holding a component named like a variant isn't a set either.
+    let holder = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 600, "width": 300, "height": 100})));
+    let lone = component(&mut s, "Size=Small", 0.0);
+    ex(&mut s, "node.reparent", json!({"ids": [lone], "parent": holder}));
+    assert_eq!(kids(&s, holder), vec![lone]);
+    assert!(crate::components::variants_with(s.doc().unwrap(), holder, "Size", "Small").is_empty(), "a frame isn't a set");
+}

@@ -20,6 +20,8 @@
 //! [`rest`] imports the public REST API file JSON; [`fig`] imports `.fig` files (best effort).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg_attr(target_arch = "wasm32", path = "audio_web.rs")]
+pub mod audio;
 pub mod dtcg;
 pub mod fig;
 #[cfg(not(target_arch = "wasm32"))]
@@ -227,6 +229,15 @@ fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
 /// Register encoded image bytes with the document; returns the hash and pixel size. A camera raw
 /// file is developed first and the document keeps the developed picture (see [`raw`]).
 pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32), FormatError> {
+    let (bytes, w, h) = prepare_image(bytes)?;
+    let hash = image_hash(&bytes);
+    doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));
+    Ok((hash, w, h))
+}
+
+/// Encoded image `bytes` as [`add_image`] keeps them (a camera raw file developed), with their
+/// pixel size, without registering them: what a preview of an image still to place shows.
+pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError> {
     let bytes = developed_if_raw(bytes)?;
     if let Some(format) = desktop_image_format(&bytes) {
         return Err(FormatError::Corrupt(format!("{} images require the desktop app; convert to PNG, JPEG or WebP for the browser", format.name())));
@@ -235,10 +246,17 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
     if video::looks_like_movie(&bytes) {
         return Err(FormatError::Corrupt(video::UNAVAILABLE.to_string()));
     }
-    let (w, h) = stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
-    let hash = image_hash(&bytes);
-    doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));
-    Ok((hash, w, h))
+    // A WebM is never an image, and is read once: its size, or why its video can't be decoded,
+    // as a HEIF variant says why.
+    #[cfg(not(target_arch = "wasm32"))]
+    let webm = video::webm_size(&bytes);
+    #[cfg(target_arch = "wasm32")]
+    let webm: Option<Result<(u32, u32), String>> = None;
+    let (w, h) = match webm {
+        Some(size) => size.map_err(FormatError::Corrupt)?,
+        None => stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?,
+    };
+    Ok((bytes, w, h))
 }
 
 /// Less-common codecs omitted from the browser package; desktop keeps the full codec set.
@@ -521,10 +539,12 @@ pub fn from_json(text: &str) -> Result<(Document, Vec<String>), FormatError> {
 fn parse_json(text: &str) -> Result<(Document, Vec<String>, ImageIndex), FormatError> {
     let (mut doc, header) = compact::parse_compact_document(text)?;
     let images = header.images.map(|hashes| hashes.into_iter().collect());
-    let issues = doc.validate();
+    let mut issues = doc.validate();
     if !issues.is_empty() {
         doc.repair();
     }
+    // Reported, not repaired: the code stays as written for whoever fixes it.
+    issues.extend(doc.shader_issues());
     Ok((doc, issues, images))
 }
 
@@ -1395,5 +1415,32 @@ mod tests {
         assert!(load_bytes(b"{\"nope\":1}").is_err());
         assert!(matches!(load_bytes(b"{\"version\":999}"), Err(FormatError::Newer(999))));
         assert!(add_image(&mut Document::new("x"), b"zzz".to_vec()).is_err());
+    }
+
+    #[test]
+    fn shader_code_that_cant_be_drawn_is_reported_on_open_and_kept() {
+        use figcraft_doc::{Effect, EffectKind, Shader, ShaderPattern};
+        let mut d = Document::new("shaders");
+        let p = d.first_page().unwrap();
+        let long = vec!["x"; 300].join(" + ");
+        let mut layers = Vec::new();
+        for (name, source) in [("Typo", "sin(x"), ("Long", long.as_str()), ("Fine", "fract(x)")] {
+            let r = d.create(p, NodeKind::Rectangle, name, 0.0, 0.0, 10.0, 10.0).unwrap();
+            let s = Shader { pattern: ShaderPattern::Code, source: source.into(), ..Shader::default() };
+            d.get_mut(r).unwrap().effects = vec![Effect { kind: EffectKind::Shader(s), visible: true }];
+            layers.push(r);
+        }
+        let (back, issues) = load_bytes(&save_bytes(&d, None).unwrap()).unwrap();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("“Typo”") && i.contains("character 5")), "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("“Long”") && i.contains("steps for every pixel")), "{issues:?}");
+        // The code is kept as written.
+        let sources: Vec<&str> = layers
+            .iter()
+            .filter_map(|r| back.node(*r))
+            .flat_map(|n| &n.effects)
+            .filter_map(|e| if let EffectKind::Shader(s) = &e.kind { Some(s.source.as_str()) } else { None })
+            .collect();
+        assert!(sources.contains(&"sin(x") && sources.contains(&long.as_str()), "{sources:?}");
     }
 }

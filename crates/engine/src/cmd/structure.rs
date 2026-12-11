@@ -78,6 +78,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("bool.flatten", "Flatten boolean", "{ids?}", true, flatten),
         spec!("vector.flatten", "Flatten", "{ids?}", true, flatten),
         spec!("vector.outlineStroke", "Outline stroke", "{ids?}", true, outline_stroke),
+        spec!(
+            "vector.split",
+            "Split vector",
+            "{ids?}  each vector made of pieces that share no point becomes one vector layer per piece, in its place and drawn as it was, gradient and image fills included; a hole stays with the shape around it (a shape inside the hole is a piece of its own), and pieces whose fills overlap or cross stay one. In an auto layout frame the pieces are grouped in the vector's place, keeping its sizing, limits and grid cell, so the frame doesn't move them apart (a vector that fills gets a frame without fill or clipping, its pieces scaling with it). Returns the resulting `ids`; refused when no selected vector has more than one piece. Layers inside instances are left alone",
+            true,
+            split_vector
+        ),
         spec!("layout.add", "Add auto layout", "{ids?, direction? (horizontal|vertical|grid)}", true, layout_add),
         spec!("layout.remove", "Remove auto layout", "{ids?}", true, |s, p| {
             for i in req_targets("layout.remove", s, p)? {
@@ -203,6 +210,43 @@ pub(crate) fn take_look(g: &mut Node, source: &Node) {
     g.effects = source.effects.clone();
 }
 
+/// Boolean group `g` took its fills from operand `source` ([`take_look`]), but its paints are laid
+/// out in its own box, which covers every operand: each image fill is cropped to that box so its
+/// pixels stay where `source` showed them on the page (#3423). Whole quarter turns of `source`
+/// against the group go into the image's own rotation, so the crop stays upright and editable. A
+/// tiled image keeps its grid: its placement follows `source`'s box into the group's, at any angle,
+/// scale or flip ([`keep_tiles_in_place`]). Call it once the box is fitted.
+pub(crate) fn keep_images_in_place(doc: &mut Document, g: NodeId, source: NodeId) -> Result<()> {
+    use figcraft_color::{ImageScaleMode, PaintKind};
+    let (Some(gn), Some(sn)) = (doc.node(g), doc.node(source)) else { return Ok(()) };
+    if gn.fills != sn.fills || !sn.fills.iter().any(|f| matches!(f.kind, PaintKind::Image(_))) {
+        return Ok(());
+    }
+    let (world, gworld) = (doc.world_transform(source), doc.world_transform(g));
+    let mut fills = crate::tools::cropped_image_fills(doc, sn, world, gworld, (gn.width, gn.height));
+    let to_group = gworld.inverse() * world;
+    for paint in &mut fills {
+        let PaintKind::Image(img) = &mut paint.kind else { continue };
+        match img.scale_mode {
+            ImageScaleMode::Tile => keep_tiles_in_place(img, to_group),
+            ImageScaleMode::Crop => img.fold_quarter_turns(),
+            _ => {}
+        }
+    }
+    doc.get_mut(g)?.fills = fills;
+    Ok(())
+}
+
+/// Tiled image `img` of a layer, drawn instead in a box whose axes `to_group` maps the layer's
+/// into: its grid's placement goes along with the layer's box, shifted, turned, scaled or flipped,
+/// so every tile stays where it was.
+fn keep_tiles_in_place(img: &mut figcraft_color::ImagePaint, to_group: Affine) {
+    let placed = (to_group * Affine::new(img.tile_transform)).as_coeffs();
+    if placed.iter().all(|v| v.is_finite()) && Affine::new(placed).determinant().abs() > 1e-12 {
+        img.tile_transform = placed;
+    }
+}
+
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,
 /// the command that asked.
 /// Group `ids` under a group named `name`, in place of the topmost; the group's id.
@@ -247,13 +291,13 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
         _ => Node::new(gid, kind, name, local.width(), local.height()),
     };
     g.transform = Affine::translate((local.x0, local.y0));
-    if let Wrap::Bool(op) = w {
-        // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
-        let source = if op == BoolOp::Subtract { ids.first() } else { ids.last() };
-        if let Some(first) = source.and_then(|i| doc.node(*i)) {
-            take_look(&mut g, first);
-        }
-        g.blend = figcraft_color::BlendMode::Normal;
+    // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
+    let look = match w {
+        Wrap::Bool(op) => if op == BoolOp::Subtract { ids.first() } else { ids.last() }.copied(),
+        _ => None,
+    };
+    if let Some(first) = look.and_then(|i| doc.node(i)) {
+        take_look(&mut g, first);
     }
     if let Wrap::Frame = w {
         g.clip = true;
@@ -266,6 +310,9 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     }
     if !matches!(w, Wrap::Frame | Wrap::Section) {
         let _ = doc.fit_to_children(gid);
+    }
+    if let Some(source) = look {
+        keep_images_in_place(doc, gid, source)?;
     }
     s.set_selection(vec![gid]);
     Ok(json!({"id": gid}))
@@ -413,6 +460,14 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         n.is_mask = !n.is_mask;
         return ok();
     }
+    // Every layer a mask already: the toggle takes them all off (the button's Release mask, #3234).
+    if releases_mask(s.doc()?, &ids) {
+        let doc = s.doc_mut()?;
+        for i in ids {
+            doc.get_mut(i)?.is_mask = false;
+        }
+        return ok();
+    }
     // Group, then the bottom-most child is the mask.
     let r = wrap(s, &json!({"ids": ids, "name": "Mask group"}), "object.mask", Wrap::Group)?;
     let gid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("group failed".into()))?;
@@ -421,6 +476,12 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         doc.get_mut(first)?.is_mask = true;
     }
     Ok(r)
+}
+
+/// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask
+/// already, so the button shows as on and takes the masks off instead of masking again.
+pub fn releases_mask(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.is_mask))
 }
 
 /// The outline of a node in its parent's space (shapes, text, booleans, groups).
@@ -472,7 +533,7 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         v.stroke = StrokeProps { align: StrokeAlign::Center, sides: None, ..f.stroke.clone() };
         v.effects = f.effects.clone();
         v.opacity = f.opacity;
-        v.blend = if matches!(f.blend, figcraft_color::BlendMode::PassThrough) { figcraft_color::BlendMode::Normal } else { f.blend };
+        v.blend = f.blend;
     }
     doc.insert(v, parent, index)?;
     for i in &ids {
@@ -590,6 +651,92 @@ fn append_flatten_part(
     );
 }
 
+/// Split each targeted vector into one vector layer per island (see `VectorNetwork::islands`). Every
+/// piece is a copy of the layer (fills, strokes, effects, name, place in the stack) holding its part
+/// of the network, its box fitted to that part, so nothing moves on screen.
+fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = req_targets("vector.split", s, p)?;
+    let doc = s.doc_mut()?;
+    let mut out = Vec::new();
+    let mut split_any = false;
+    for id in ids {
+        let n = doc.get(id)?.clone();
+        let pieces = match &n.kind {
+            NodeKind::Vector { network } if !crate::assets::components::inside_instance(doc, id) => {
+                in_layer_paint_frame(network, n.width, n.height).islands()
+            }
+            _ => Vec::new(),
+        };
+        let Some(parent) = n.parent.filter(|_| pieces.len() > 1) else {
+            out.push(id);
+            continue;
+        };
+        let index = doc.index_in_parent(id).map(|i| i + 1);
+        // In an auto layout flow each piece would take a slot of its own and move. A container
+        // stands in for the vector instead: its transform, box and layout settings (sizing, limits,
+        // grid cell), the pieces inside in the vector's own coordinates, so the box and every
+        // place stay as they were. A vector that fills is rescaled by the layout; a group's box
+        // follows its pieces and can't be, so a frame without fill or clipping holds them, the
+        // pieces scaling with it along the vector's own axes.
+        let in_flow = doc.node(parent).is_some_and(|p| p.layout.is_some()) && !n.child_layout.absolute;
+        let fills = n.child_layout.sizing_h == Sizing::Fill || n.child_layout.sizing_v == Sizing::Fill;
+        let (holder, at) = if in_flow {
+            let hid = doc.alloc_id();
+            let mut h = Node::new(hid, if fills { NodeKind::Frame } else { NodeKind::Group }, n.name.clone(), n.width, n.height);
+            (h.transform, h.child_layout, h.clip) = (n.transform, n.child_layout.clone(), false);
+            // Hidden layers and locked proportions change how the flow sizes and places the slot.
+            (h.visible, h.constrain_proportions) = (n.visible, n.constrain_proportions);
+            h.fills.clear();
+            doc.insert(h, parent, index)?;
+            (hid, None)
+        } else {
+            (parent, index)
+        };
+        for (k, piece) in pieces.into_iter().enumerate() {
+            let pid = doc.alloc_id();
+            let mut v = n.clone();
+            v.id = pid;
+            v.children.clear();
+            v.kind = NodeKind::Vector { network: piece.into() };
+            if in_flow {
+                (v.transform, v.child_layout) = (Affine::IDENTITY, Default::default());
+                if fills {
+                    v.constraints =
+                        figcraft_doc::Constraints { horizontal: figcraft_doc::HConstraint::Scale, vertical: figcraft_doc::VConstraint::Scale };
+                }
+            }
+            doc.insert(v, holder, at.map(|i| i + k))?;
+            crate::vectoredit::refit(doc, pid)?;
+            out.push(pid);
+        }
+        doc.remove(id)?;
+        split_any = true;
+    }
+    if !split_any {
+        return Err(EngineError::Disabled("vector.split".into(), "select a vector made of separate pieces".into()));
+    }
+    s.set_selection(out.clone());
+    Ok(json!({"ids": out}))
+}
+
+/// `network` drawn the same, with every region painted in the frame of its layer's box
+/// (`width` × `height`), so a gradient or image fill stays where it was when a piece's box is fitted
+/// to it. Regions without paints or a frame of their own fill as one, with one rule (even-odd when
+/// any asks for it); they become that one region first, as a region with a frame fills on its own.
+fn in_layer_paint_frame(network: &VectorNetwork, width: f64, height: f64) -> VectorNetwork {
+    let mut net = network.clone();
+    if !net.regions.is_empty() && net.regions.iter().all(|r| r.fills.is_none() && r.paint_space.is_none()) {
+        let winding = if net.regions.iter().any(|r| r.winding == WindingRule::EvenOdd) { WindingRule::EvenOdd } else { WindingRule::NonZero };
+        let loops = std::mem::take(&mut net.regions).into_iter().flat_map(|r| r.loops).collect();
+        net.regions = vec![Region { loops, winding, ..Default::default() }];
+    }
+    for region in &mut net.regions {
+        let (width, height, transform) = region.paint_frame(width, height);
+        region.paint_space = Some(RegionPaintSpace { width, height, transform });
+    }
+    net
+}
+
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("vector.outlineStroke", s, p)?;
     let mut out = Vec::new();
@@ -616,8 +763,13 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let closed = figcraft_doc::geometry::is_closed(&n);
         let Some((area, rule)) = (match &n.kind {
-            NodeKind::Text(_) => figcraft_render::node_outline(doc, &n)
-                .map(|(p, _)| (figcraft_render::draw::stroke_area(&n, &p, closed), figcraft_render::FillRule::Winding)),
+            // Stroked a style at a time in the layout's space and moved down after, as drawn.
+            NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(&n).map(|(areas, dy)| {
+                let mut all = BezPath::new();
+                areas.iter().for_each(|a| all.extend(a.elements().iter().copied()));
+                all.apply_affine(Affine::translate((0.0, dy)));
+                (std::sync::Arc::new(all), figcraft_render::FillRule::Winding)
+            }),
             _ => figcraft_render::stroke_fill(doc, &n),
         }) else {
             continue;
@@ -1119,7 +1271,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
             let (paint_width, paint_height, paint_transform) = source.regions[0].paint_frame(n.width, n.height);
             for region in &mut part.regions {
                 region.winding = WindingRule::EvenOdd;
-                region.fills = source.regions[0].fills.clone();
+                region.take_fills_of(&source.regions[0]);
                 region.paint_space = Some(RegionPaintSpace { width: paint_width, height: paint_height, transform: paint_transform });
             }
             append_network(&mut net, part);
@@ -1166,7 +1318,7 @@ fn append_region_path(net: &mut VectorNetwork, path: &BezPath, source: &Region, 
     let mut part = VectorNetwork::from_path(path);
     for region in &mut part.regions {
         region.winding = winding;
-        region.fills = source.fills.clone();
+        region.take_fills_of(source);
         region.paint_space = source.paint_space;
     }
     append_network(net, part);
@@ -1195,7 +1347,7 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 let last = network.vertices.len() - 1;
                 network.segments.push(Segment::line(last, 0));
                 let all: Vec<usize> = (0..network.segments.len()).collect();
-                network.regions.push(Region { loops: vec![all], winding: WindingRule::NonZero, fills: None, paint_space: None });
+                network.regions.push(Region { loops: vec![all], winding: WindingRule::NonZero, ..Default::default() });
             }
         }
         return ok();

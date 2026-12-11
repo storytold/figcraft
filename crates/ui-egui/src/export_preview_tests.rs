@@ -152,6 +152,23 @@ fn the_export_dialog_has_an_xml_preset() {
     assert!(nodes.iter().any(|(l, _)| l == "XML"), "no XML preset in {nodes:?}");
 }
 
+/// On a page with an animation, File > Export offers its timeline as JSON and, on the desktop,
+/// as a WebM video.
+#[test]
+fn the_export_dialog_offers_the_timeline_as_json_and_webm() {
+    let mut s = Session::new();
+    let r = crate::present_tests::id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 80})).unwrap());
+    s.execute("motion.keyframe", &json!({"ids": [r.0], "property": "Opacity", "time": 0, "value": {"Scalar": 0.0}})).unwrap();
+    s.execute("motion.keyframe", &json!({"ids": [r.0], "property": "Opacity", "time": 500, "value": {"Scalar": 1.0}})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.frame(vec![]);
+    crate::menus::invoke(&mut u.app, "file.export");
+    let nodes = labelled(&mut u);
+    for label in ["Motion timeline as JSON", "Motion timeline as WebM video"] {
+        assert!(nodes.iter().any(|(l, _)| l == label), "no {label} in {nodes:?}");
+    }
+}
+
 /// The advanced options: Ignore overlapping layers (the `contentsOnly` setting), and Include
 /// bounding box for text layers only. A setting that already has the bounding box on keeps it, and
 /// the option stays so it can be turned off.

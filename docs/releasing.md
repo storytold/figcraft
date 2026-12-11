@@ -116,12 +116,13 @@ rather than ship without them. The browser has no system fonts, so a web build w
 can't draw text.
 `crates/text/build.rs` reads both `fonts/manifest.txt` and `fonts/latin-manifest.txt`, so the pin
 must combine the Latin presentation catalog and the current core UI faces. Required web builds
-validate the emitted Inter Regular/SemiBold and Noto Sans Georgian Regular faces after filtering;
+validate the emitted Figtree Regular/SemiBold, Inter Regular/SemiBold, Noto Sans Georgian Regular and
+Noto Sans Arabic Regular faces after filtering;
 a missing required face, style or asset fails the required web build. Excluded Adobe rows
 are skipped before resolving their asset paths.
 Native builds retain the permitted Latin presentation faces. Source Sans 3 and Source Serif 4
 are filtered on every target under FigCraft's asset policy. The web build keeps its smaller
-allowlist: Inter, Noto Sans Georgian and Archivo SemiBold when supplied. A distribution whose
+allowlist: Figtree (the interface font), Inter, Noto Sans Georgian, Noto Sans Arabic and Archivo SemiBold when supplied. A distribution whose
 users write another script adds the manifest families it needs, comma-separated, with
 `FIGCRAFT_WEB_FONTS` (`FIGCRAFT_WEB_FONTS="Noto Sans Thai" trunk build --release`); a named family
 the build doesn't embed gets a warning, and each one adds its size to the wasm, which must stay
@@ -248,3 +249,15 @@ adds the repo to the org's Default runner group so `macos-15-xlarge` can pick up
   shellcheck, the AppRun test, a PowerShell parse, the MSI icon check, the FreeBSD dry run, a
   grep for other products' names, xmllint, `desktop-file-validate`, `appstreamcli validate` and
   the Flatpak manifest agreement check.
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/figcraft` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.

@@ -499,6 +499,29 @@ fn the_align_buttons_are_off_for_a_layer_alone_on_the_page() {
     assert!(!align_left(&tree(&mut u)), "one in a frame aligns to it");
 }
 
+#[test]
+fn shift_with_an_align_button_aligns_each_layer_to_its_own_frame() {
+    let (mut u, ..) = setup();
+    let mut make = |cmd: &str, p: serde_json::Value| id(u.app.session.execute(cmd, &p).unwrap());
+    let (fa, fb) = (
+        make("frame.create", json!({"x": 300, "y": 0, "width": 100, "height": 100})),
+        make("frame.create", json!({"x": 500, "y": 50, "width": 100, "height": 100})),
+    );
+    let a = make("shape.rectangle", json!({"x": 40, "y": 10, "width": 10, "height": 10, "parent": fa}));
+    let b = make("shape.rectangle", json!({"x": 70, "y": 10, "width": 10, "height": 10, "parent": fb}));
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    let nodes = tree(&mut u);
+    let r = nodes.iter().find(|n| n.label().is_some_and(|l| l.starts_with("Align left"))).and_then(Node::bounds).expect("the Align left button");
+    let at = pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32);
+    for pressed in [true, false] {
+        let press = Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT };
+        u.frame_with(vec![Event::PointerMoved(at), press], Modifiers::SHIFT);
+    }
+    u.frame(vec![]);
+    let x0 = |u: &Ui, n| u.app.session.doc().unwrap().world_bounds(n).unwrap().x0;
+    assert_eq!((x0(&u, a), x0(&u, b)), (x0(&u, fa), x0(&u, fb)), "each at its own frame's left edge");
+}
+
 /// Asserts side-panel and Pages edges are not focusable, and Tab never stops on the
 /// side-panel edges.
 #[test]
@@ -602,4 +625,32 @@ fn a_mixed_checkbox_paints_a_dash_and_a_checked_one_a_tick() {
     assert!(checked.iter().any(|r| r.width() >= 5.0 && r.height() > 3.5), "a tick is painted for the checked state: {checked:?}");
     assert!(!checked.iter().any(|r| r.width() >= 5.0 && r.height() <= 2.5), "no dash on a checked box: {checked:?}");
     assert!(box_marks(Some(false)).is_empty(), "an empty box paints no mark");
+}
+
+#[test]
+fn the_mask_button_is_a_toggle_pressed_while_it_releases_masks() {
+    // #3234: the Design panel's mask button reads Use as mask, unpressed; with only masks selected
+    // it reads Release mask, pressed, with the Use as mask key, and that key takes them all off.
+    let (mut u, a, b) = setup();
+    let nodes = tree(&mut u);
+    let off = find(&nodes, Role::Button, "Use as mask");
+    assert_eq!(off.toggled(), Some(Toggled::False));
+    for i in [a, b] {
+        u.app.session.execute("object.mask", &json!({"ids": [i]})).unwrap();
+    }
+    u.app.session.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let nodes = tree(&mut u);
+    let on = find(&nodes, Role::Button, "Release mask");
+    assert_eq!(on.toggled(), Some(Toggled::True));
+    // The key as the tooltip shows it on this platform (modifier glyphs on macOS).
+    let key = crate::shortcuts::shortcut("object.mask").map(|k| figcraft_engine::keymap::display(k, crate::shortcuts::platform()));
+    assert_eq!(on.keyboard_shortcut(), key.as_deref());
+    let page = u.app.session.page().unwrap();
+    let before = u.app.session.doc().unwrap().node(page).unwrap().children.clone();
+    crate::shortcuts::run_binding(&mut u.app, "object.mask");
+    let doc = u.app.session.doc().unwrap();
+    assert!(!doc.node(a).unwrap().is_mask && !doc.node(b).unwrap().is_mask);
+    assert_eq!(doc.node(page).unwrap().children, before, "released in place, not grouped");
+    let nodes = tree(&mut u);
+    assert_eq!(find(&nodes, Role::Button, "Use as mask").toggled(), Some(Toggled::False));
 }

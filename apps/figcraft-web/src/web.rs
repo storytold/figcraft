@@ -2,7 +2,7 @@
 
 use figcraft_engine::Session;
 use figcraft_engine::cmd::file::FileSnapshot;
-use figcraft_ui_egui::{ContentsFuture, Delivery, FigApp, Services, TextFuture};
+use figcraft_ui_egui::{ContentsFuture, Delivery, FigApp, ManyContentsFuture, Services, TextFuture, ThumbnailFuture};
 use wasm_bindgen::JsCast as _;
 
 const CANVAS_ID: &str = "figcraft_canvas";
@@ -11,6 +11,11 @@ const LOADING_ID: &str = "figcraft_loading";
 const STOPPED_ID: &str = "figcraft_stopped";
 /// The local storage key your name is kept under ([`crate::kept`]).
 const NAME_KEY: &str = "figcraft.userName";
+/// The local storage key the board timer's music settings are kept under ([`crate::kept`]).
+const MUSIC_KEY: &str = "figcraft.timerMusic";
+/// The local storage key your own keyboard shortcuts are kept under ([`crate::kept`]): a shortcuts
+/// file, as Save… in the Keyboard shortcuts panel writes it.
+const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
 /// base64 `.figcraft` files.
 const RECOVERY_KEY: &str = "figcraft.recovery";
@@ -46,12 +51,15 @@ pub fn start() {
         // The server the page names for itself: the default for sharing, and the only one a host's
         // `figcraft:publish` goes to.
         let page_server = page_meta("figcraft-server").as_deref().and_then(crate::query::page_server);
-        let bridge = crate::host::Bridge::connect(&canvas, confirms_saves, page_server.clone());
+        // `<web>embed`: the one page other sites may frame is only ever an embed (no host, no
+        // workspace, no editor), whatever its query or fragment says.
+        let embed_page = crate::query::embed_page(&web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default());
+        let bridge = (!embed_page).then(|| crate::host::Bridge::connect(&canvas, confirms_saves, page_server.clone())).flatten();
         // Workspace mode (`crate::workspace`): every file the page makes or opens is kept on its
         // server. Not in host mode, where the host keeps the files.
         let workspace = page_server
             .clone()
-            .filter(|_| bridge.is_none() && page_meta("figcraft-workspace").is_some_and(|c| c.trim().eq_ignore_ascii_case("on")))
+            .filter(|_| !embed_page && bridge.is_none() && page_meta("figcraft-workspace").is_some_and(|c| c.trim().eq_ignore_ascii_case("on")))
             .map(crate::workspace::Workspace::new);
         let app_bridge = bridge.clone();
         HOST_MODE.with(|h| h.set(bridge.is_some()));
@@ -63,6 +71,7 @@ pub fn start() {
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
         }
+        let pen_canvas = canvas.clone();
         let result = eframe::WebRunner::new()
             .start(
                 canvas,
@@ -79,34 +88,61 @@ pub fn start() {
                     // mode, where the host sends the files).
                     let present =
                         crate::query::present_entry(&hash).filter(|_| app_bridge.is_none()).map(|(file, start)| (decoded(file), start.map(decoded)));
-                    // A page that only presents keeps its file off the workspace.
-                    let workspace = workspace.filter(|_| present.is_none());
+                    // `<web>embed#join=<view link>`: the page shows that file read-only, framed by
+                    // another page; without a link it only says so.
+                    let embed = embed_page
+                        .then(|| crate::query::embed(&hash).map(|(link, play)| (decoded(link), play.is_some(), play.flatten().map(decoded))));
+                    let present = present.filter(|_| embed.is_none());
+                    // A page that only presents or embeds keeps its file off the workspace.
+                    let workspace = workspace.filter(|_| present.is_none() && embed.is_none());
                     // Host mode: the host sends the file to edit, so start with no document (the
                     // home screen), as the desktop app does without a file; so does a page that
-                    // only presents, and a workspace, whose files are on its server. Otherwise the
-                    // session starts with one new document.
-                    let empty = app_bridge.is_some() || present.is_some() || workspace.is_some();
+                    // only presents or embeds, and a workspace, whose files are on its server.
+                    // Otherwise the session starts with one new document.
+                    let empty = app_bridge.is_some() || present.is_some() || embed.is_some() || workspace.is_some();
                     let mut session = if empty { Session::empty() } else { Session::new() };
                     // The host names its own server: the default for sharing, codes and the team list.
                     if let Some(server) = page_server {
                         session.prefs.publish_server = server;
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
+                    crate::kept::restore_timer_music(&mut session, local_storage().and_then(|s| s.get_item(MUSIC_KEY).ok().flatten()));
+                    // Before the app is made, so the menus and the canvas start with your keys.
+                    let shortcuts_left_out =
+                        crate::kept::restore_shortcuts(&mut session, local_storage().and_then(|s| s.get_item(SHORTCUTS_KEY).ok().flatten()));
                     // A page that only presents leaves the files the last page kept for the editor, and so
-                    // does a host's page: the host keeps its files, and the copies are the origin's.
-                    let recovered = crate::recovery::reopen(&mut session, app_bridge.is_none() && present.is_none(), take_unsaved);
+                    // does a host's page: the host keeps its files, and the copies are the origin's. An
+                    // embed above all: the page framing it must never get this site's files.
+                    let editor = app_bridge.is_none() && present.is_none() && embed.is_none();
+                    let recovered = crate::recovery::reopen(&mut session, editor, take_unsaved);
                     // Live sessions: the browser joins sessions and publishes files to servers;
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
-                    let mut fig = FigApp::new(session, Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone() }));
+                    let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
+                    let music = crate::kept::KeptTimerMusic::new(&session.prefs);
+                    let mut fig = FigApp::new(
+                        session,
+                        Box::new(WebServices {
+                            reduce_motion,
+                            ctx: cc.egui_ctx.clone(),
+                            host: app_bridge.clone(),
+                            shortcuts,
+                            music,
+                            sound: crate::sound::WebSound::new(),
+                        }),
+                    );
                     fig.note_recovered(recovered);
+                    fig.note_shortcuts_left_out(&shortcuts_left_out);
                     // A workspace opens on its files: Home ▸ Online lists the team's.
                     if workspace.is_some() {
                         fig.ui.home_view.section = figcraft_ui_egui::home::Section::Online;
                     }
                     if let Err(e) = crate::pasted::install(cc.egui_ctx.clone()) {
                         log::error!("couldn't listen for pasted images: {e:?}");
+                    }
+                    if let Err(e) = crate::pen::install(&pen_canvas) {
+                        log::error!("couldn't listen for pen pressure: {e:?}");
                     }
                     // `?author=`: the host's name for the user signs this visit's comments and board
                     // notes (nothing is stored in the browser, so nothing needs keeping).
@@ -115,9 +151,12 @@ pub fn start() {
                     {
                         crate::host::Bridge::set_author(&mut fig, &author);
                     }
-                    // `#present=`: open the file and present it; `#join=<link>`: join that session, as
-                    // opening an invite link does on the desktop.
-                    if let Some((file, start)) = present {
+                    // An embed joins its view link at once; `#present=`: open the file and present it;
+                    // `#join=<link>`: join that session, as opening an invite link does on the desktop.
+                    if let Some(embed) = embed {
+                        let (link, play, start) = embed.map_or((None, false, None), |(link, play, start)| (Some(link), play, start));
+                        figcraft_ui_egui::view_only::embed(&mut fig, link.as_deref(), play, start);
+                    } else if let Some((file, start)) = present {
                         let (name, read) = fetch_prototype(&file);
                         figcraft_ui_egui::view_only::open(&mut fig, &name, read, start);
                     } else if let Some(link) = crate::query::join_link(&hash) {
@@ -312,6 +351,8 @@ impl eframe::App for WebShell {
         let events = figcraft_ui_egui::windows::take_input(&mut self.fig, raw_input.viewport_id);
         raw_input.events.extend(events);
         crate::pasted::begin_frame(&mut self.fig, raw_input, ctx);
+        // A pen's pressure from the page's pointer events, which egui's events don't carry (crate::pen).
+        self.fig.canvas.set_pen_pressure(crate::pen::take());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -337,6 +378,12 @@ struct WebServices {
     ctx: egui::Context,
     /// The host bridge in host mode: files are handed over instead of downloaded ([`crate::host`]).
     host: Option<crate::host::Bridge>,
+    /// The shortcuts the storage holds as far as this page knows: only a change here is written.
+    shortcuts: crate::kept::KeptShortcuts,
+    /// The timer music the storage holds as far as this page knows: only a change here is written.
+    music: crate::kept::KeptTimerMusic,
+    /// The board timer's music ([`crate::sound`]).
+    sound: crate::sound::WebSound,
 }
 
 impl Services for WebServices {
@@ -346,6 +393,24 @@ impl Services for WebServices {
         Some(Box::pin(async move {
             pick_file(&accept).await.unwrap_or_else(|e| {
                 log::error!("couldn't open a file: {e:?}");
+                None
+            })
+        }))
+    }
+    /// [`Self::pick_open_contents`] with the input taking several files.
+    fn pick_open_contents_many(&mut self, _title: &str, exts: &[&str]) -> Option<ManyContentsFuture> {
+        let accept = exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(",");
+        Some(Box::pin(async move {
+            pick_files(&accept, true).await.unwrap_or_else(|e| {
+                log::error!("couldn't open files: {e:?}");
+                None
+            })
+        }))
+    }
+    fn picture_thumbnail(&mut self, bytes: Vec<u8>, side: u32) -> Option<ThumbnailFuture> {
+        Some(Box::pin(async move {
+            picture_thumbnail(&bytes, side).await.unwrap_or_else(|e| {
+                log::error!("couldn't make a thumbnail: {e:?}");
                 None
             })
         }))
@@ -419,11 +484,43 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name is kept ([`crate::kept`]): the rest starts afresh with each page.
+    /// Only your name, your timer music and your own shortcuts are kept ([`crate::kept`]): the rest
+    /// starts afresh with each page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
-        if let Some(Err(e)) = local_storage().map(|s| s.set_item(NAME_KEY, &prefs.user_name)) {
+        let Some(storage) = local_storage() else { return };
+        if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
         }
+        // The music and the shortcuts only when they changed in this page: another tab may have
+        // kept newer ones.
+        if let Some(music) = self.music.changed(prefs) {
+            match storage.set_item(MUSIC_KEY, &music) {
+                Ok(()) => self.music.written(music),
+                Err(e) => log::warn!("couldn't keep the timer music: {e:?}"),
+            }
+        }
+        let Some(now) = self.shortcuts.changed(prefs) else { return };
+        let kept = match &now {
+            Some(file) => storage.set_item(SHORTCUTS_KEY, file),
+            None => storage.remove_item(SHORTCUTS_KEY),
+        };
+        match kept {
+            Ok(()) => self.shortcuts.written(now),
+            Err(e) => log::warn!("couldn't keep your shortcuts: {e:?}"),
+        }
+    }
+    /// Web Audio, where the browser has it.
+    fn sound(&self) -> bool {
+        self.sound.available()
+    }
+    fn loop_play(&mut self, pcm: std::sync::Arc<[f32]>, rate: u32, volume: f32) -> bool {
+        self.sound.play(&pcm, rate, volume)
+    }
+    fn loop_volume(&mut self, volume: f32) {
+        self.sound.set_volume(volume);
+    }
+    fn loop_stop(&mut self) {
+        self.sound.stop();
     }
     /// The browser's language (`navigator.language`).
     fn system_language(&self) -> Option<String> {
@@ -459,23 +556,70 @@ impl Services for WebServices {
 /// name; `None` when the picker is cancelled, `Some(Err)` with what to tell the user when the file
 /// can't be read.
 async fn pick_file(accept: &str) -> Result<Option<Result<(String, Vec<u8>), String>>, wasm_bindgen::JsValue> {
+    Ok(pick_files(accept, false).await?.and_then(|files| files.into_iter().next()))
+}
+
+/// [`pick_file`] for one or, when `multiple`, several files: each read in turn, in the order the
+/// picker lists them; `None` when the picker is cancelled or picked nothing.
+async fn pick_files(accept: &str, multiple: bool) -> Result<Option<Vec<Result<(String, Vec<u8>), String>>>, wasm_bindgen::JsValue> {
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
     let body = document.body().ok_or("no body")?;
     let input: web_sys::HtmlInputElement = document.create_element("input")?.dyn_into()?;
     input.set_type("file");
     input.set_accept(accept);
+    input.set_multiple(multiple);
     input.set_hidden(true);
     // Some browsers (older Safari) open the picker only for an input in the page.
     body.append_child(&input)?;
     let (closed, picker) = PickerClosed::new(&window, input.clone());
     input.click();
     let result = wasm_bindgen_futures::JsFuture::from(closed).await;
-    let file = input.files().and_then(|files| files.get(0));
+    let files: Vec<web_sys::File> = input.files().map(|files| (0..files.length()).filter_map(|i| files.get(i)).collect()).unwrap_or_default();
     drop(picker);
     result?;
-    let Some(file) = file else { return Ok(None) };
-    Ok(Some(read_file(&file).await.map(|bytes| (file.name(), bytes))))
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut read = Vec::with_capacity(files.len());
+    for file in &files {
+        read.push(read_file(file).await.map(|bytes| (file.name(), bytes)));
+    }
+    Ok(Some(read))
+}
+
+/// Image `bytes` decoded by the browser (`createImageBitmap`, which decodes away from the page's
+/// thread) and drawn at most `side` pixels on its longer side, at the size
+/// [`figcraft_ui_egui::place_queue::thumbnail_size`] gives; `None` when the browser can't
+/// decode them.
+async fn picture_thumbnail(bytes: &[u8], side: u32) -> Result<Option<([usize; 2], Vec<u8>)>, wasm_bindgen::JsValue> {
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen_futures::JsFuture;
+    let call = |target: &JsValue, name: &str, args: &[JsValue]| -> Result<JsValue, JsValue> {
+        let f: js_sys::Function = js_sys::Reflect::get(target, &name.into())?.dyn_into()?;
+        f.apply(target, &args.iter().collect::<js_sys::Array>())
+    };
+    let window = web_sys::window().ok_or("no window")?;
+    let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&js_sys::Uint8Array::from(bytes)))?;
+    let Ok(bitmap) = JsFuture::from(js_sys::Promise::from(call(&window, "createImageBitmap", &[blob.into()])?)).await else { return Ok(None) };
+    let size = |key: &str| js_sys::Reflect::get(&bitmap, &key.into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let (w, h) = (size("width"), size("height"));
+    if w < 1.0 || h < 1.0 {
+        return Ok(None);
+    }
+    let [tw, th] = figcraft_ui_egui::place_queue::thumbnail_size(w, h, side);
+    let canvas: web_sys::HtmlCanvasElement = window.document().ok_or("no document")?.create_element("canvas")?.dyn_into()?;
+    canvas.set_width(tw);
+    canvas.set_height(th);
+    let ctx: JsValue = canvas.get_context("2d")?.ok_or("no 2d context")?.into();
+    js_sys::Reflect::set(&ctx, &"imageSmoothingQuality".into(), &"high".into())?;
+    let (tw_js, th_js) = (JsValue::from(tw), JsValue::from(th));
+    let drawn = call(&ctx, "drawImage", &[bitmap.clone(), 0.into(), 0.into(), tw_js.clone(), th_js.clone()]);
+    call(&bitmap, "close", &[])?;
+    drawn?;
+    let image = call(&ctx, "getImageData", &[0.into(), 0.into(), tw_js, th_js])?;
+    let data: js_sys::Uint8ClampedArray = js_sys::Reflect::get(&image, &"data".into())?.dyn_into()?;
+    Ok(Some(([tw as usize, th as usize], data.to_vec())))
 }
 
 /// The contents of a file the browser handed over, or why they can't be read.

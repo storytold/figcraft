@@ -126,33 +126,113 @@ impl Menu {
         let ctx = self.0.ctx().clone();
         let bar_clicked = ctx.data(|d| d.get_temp::<Id>(bar_key)).is_some_and(|bar| ctx.interaction_snapshot(|i| i.clicked == Some(bar)));
         let popup = if bar_clicked { self.0.close_behavior(egui::PopupCloseBehavior::IgnoreClicks) } else { self.0 };
-        let rows_ui = egui::UiBuilder::new().scope_id(rows);
-        popup.show(|ui| {
-            let window = ui.ctx().content_rect().height();
-            let max_height = (window - ui.style().spacing.menu_margin.sum().y - 2.0 * MENU_WINDOW_GAP).max(0.0);
-            let rows_height = ui.scope_id().with("menu_rows_height");
-            let last = ui.data(|d| d.get_temp::<f32>(rows_height)).unwrap_or(0.0);
-            let (inner, height) = if last > max_height {
-                let out = egui::ScrollArea::vertical()
-                    .id_salt("menu_rows")
-                    .max_height(max_height)
-                    .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL | egui::scroll_area::ScrollSource::SCROLL_BAR)
-                    .show(ui, |ui| ui.scope_builder(rows_ui, content).inner);
-                // egui's id for a scroll area's vertical bar (a test in `menu_scroll_tests` clicks it).
-                ui.data_mut(|d| d.insert_temp(bar_key, out.id.with(1_usize)));
-                (out.inner, out.content_size.y)
-            } else {
-                let inner = ui.scope_builder(rows_ui, content).inner;
-                let height = ui.min_rect().height();
-                if height > max_height {
-                    ui.ctx().request_repaint();
-                }
-                (inner, height)
-            };
-            ui.data_mut(|d| d.insert_temp(rows_height, height));
-            inner
-        })
+        popup.show(|ui| fitted(ui, rows, bar_key, content))
     }
+}
+
+/// A menu's rows `content`, under the id `rows`: they scroll once they were taller than the window
+/// last frame. The scroll bar's id is kept under `bar_key`.
+fn fitted<R>(ui: &mut Ui, rows: Id, bar_key: Id, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let rows_ui = egui::UiBuilder::new().scope_id(rows);
+    let window = ui.ctx().content_rect().height();
+    let max_height = (window - ui.style().spacing.menu_margin.sum().y - 2.0 * MENU_WINDOW_GAP).max(0.0);
+    let rows_height = ui.scope_id().with("menu_rows_height");
+    let last = ui.data(|d| d.get_temp::<f32>(rows_height)).unwrap_or(0.0);
+    let (inner, height) = if last > max_height {
+        let out = egui::ScrollArea::vertical()
+            .id_salt("menu_rows")
+            .max_height(max_height)
+            .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL | egui::scroll_area::ScrollSource::SCROLL_BAR)
+            .show(ui, |ui| ui.scope_builder(rows_ui, content).inner);
+        // egui's id for a scroll area's vertical bar (a test in `menu_scroll_tests` clicks it).
+        ui.data_mut(|d| d.insert_temp(bar_key, out.id.with(1_usize)));
+        (out.inner, out.content_size.y)
+    } else {
+        let inner = ui.scope_builder(rows_ui, content).inner;
+        let height = ui.min_rect().height();
+        if height > max_height {
+            ui.ctx().request_repaint();
+        }
+        (inner, height)
+    };
+    ui.data_mut(|d| d.insert_temp(rows_height, height));
+    inner
+}
+
+/// The context menu of a row the keyboard can be on, `resp` (its visible part `rect`): a secondary
+/// click opens it at the pointer, and Shift+F10 or the Menu key with the row focused opens it below
+/// the row, its first item focused. Returns whether the row should get the keyboard back: a menu
+/// the keyboard opened closed, other than by a click elsewhere. For a window the app's own keyboard
+/// navigation leaves alone (`a11y::blocked`), which does this for other menus.
+pub(crate) fn row_menu(resp: &egui::Response, rect: Rect, content: impl FnOnce(&mut Ui)) -> bool {
+    let ctx = &resp.ctx;
+    // Set while a menu the keyboard opened is open: whether its first item has had the focus.
+    let key = resp.id.with("row_menu_entered");
+    let pressed = resp.has_focus().then(|| a11y::binding_pressed(ctx, &["view.contextMenu"])).flatten();
+    if let Some((_, k, m)) = pressed {
+        ctx.input_mut(|i| i.consume_key(m, k));
+        ctx.data_mut(|d| d.insert_temp(key, false));
+    } else if resp.secondary_clicked() {
+        ctx.data_mut(|d| d.remove::<bool>(key));
+    }
+    let entered = ctx.data(|d| d.get_temp::<bool>(key));
+    let mut menu = context_popup(resp);
+    if entered.is_some() {
+        menu = menu.open_below(pressed.is_some(), rect);
+    }
+    let Some(shown) = menu.show(content) else {
+        ctx.data_mut(|d| d.remove::<bool>(key));
+        return false;
+    };
+    if shown.response.should_close() {
+        // A submenu is a layer of its own: a click in it isn't one elsewhere.
+        let in_submenu = ctx.data(|d| d.get_temp(submenu_clicked())) == Some(ctx.cumulative_pass_nr());
+        // This Escape closed the menu: what is behind it leaves it alone.
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        ctx.data_mut(|d| d.remove::<bool>(key));
+        return entered.is_some() && (in_submenu || !shown.response.clicked_elsewhere());
+    }
+    if entered == Some(false) {
+        if let Some(first) = a11y::first_in(ctx, shown.response.layer_id) {
+            ctx.memory_mut(|m| m.request_focus(first));
+            ctx.data_mut(|d| d.insert_temp(key, true));
+        }
+        ctx.request_repaint();
+    }
+    false
+}
+
+/// A popup menu's item that opens a submenu of `content` beside it, on hover, a click, Enter or the
+/// arrow keys (egui's own submenu, so it needs no keyboard navigation of the app's). `ui.close()`
+/// in it closes the whole menu.
+pub(crate) fn submenu(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
+    const CHEVRON: f32 = 12.0;
+    let rtl = crate::widgets::rtl(ui);
+    let resp = menu_row(ui, label, "", CHEVRON, |p, r, col| {
+        let x = if rtl { r.min.x + MENU_PAD } else { r.max.x - MENU_PAD - CHEVRON };
+        let at = Rect::from_min_size(pos2(x, r.center().y - CHEVRON / 2.0), vec2(CHEVRON, CHEVRON));
+        crate::icons::paint(p, at, if rtl { crate::icons::Icon::ChevronLeft } else { crate::icons::Icon::ChevronRight }, col);
+    });
+    let id = egui::containers::menu::SubMenu::id_from_widget_id(resp.id);
+    // A click on the scroll bar of a tall submenu leaves it open; its items close it.
+    let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).style(menu_style);
+    let shown = egui::containers::menu::SubMenu::new().config(config).show(ui, &resp, |ui| {
+        // Measured from the width [`menu_popup`] measures from, so it fits its widest item too.
+        if ui.is_sizing_pass() {
+            ui.set_max_width(MENU_MIN_W);
+        }
+        fitted(ui, id.with("menu_rows"), id.with("scroll_bar"), content);
+    });
+    if shown.as_ref().is_some_and(|s| ui.input(|i| i.pointer.any_click()) && !s.response.clicked_elsewhere()) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(submenu_clicked(), pass));
+    }
+    a11y::submenu(&resp, label, shown.is_some());
+}
+
+/// Where [`submenu`] keeps the pass in which a click last landed in one, for [`row_menu`].
+fn submenu_clicked() -> Id {
+    Id::unique("figcraft_submenu_clicked")
 }
 
 pub fn menu_item(ui: &mut Ui, label: &str, shortcut: &str) -> bool {

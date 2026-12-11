@@ -13,7 +13,7 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -112,6 +112,7 @@ pub(crate) const SEEKABLE_ARCHIVE_LIMITS: craft_zip::SeekableLimits =
 struct StoreInner {
     archive: Option<craft_zip::SeekableArchive<File>>,
     lru: EncodedLru,
+    verified: HashSet<String>,
     max_member: u64,
     #[cfg(test)]
     disk_reads: u64,
@@ -244,6 +245,7 @@ impl ZipImageStore {
             inner: Mutex::new(StoreInner {
                 archive: Some(archive),
                 lru: EncodedLru::new(cache_bytes),
+                verified: HashSet::new(),
                 max_member: MAX_MEMBER,
                 #[cfg(test)]
                 disk_reads: 0,
@@ -279,8 +281,14 @@ impl ImageLoader for ZipImageStore {
         }
         let bytes = inner.read_member_bounded(&self.path, key).ok()??;
         let arc = Arc::new(bytes);
+        inner.verified.insert(key.to_string());
         inner.lru.insert(key.to_string(), Arc::clone(&arc));
         Some(arc)
+    }
+
+    fn available(&self, key: &str) -> bool {
+        let verified = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).verified.contains(key);
+        verified || self.load(key).is_some()
     }
 
     fn stream_to(&self, key: &str, out: &mut dyn Write) -> std::io::Result<bool> {
@@ -294,6 +302,7 @@ impl ImageLoader for ZipImageStore {
 
     fn replace_backing_file(&self, staging: &Path, dest: &Path) -> std::io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.verified.clear();
         // On Windows an open read handle blocks replacing `dest`, so release it before rename.
         // On Unix keep the original open inode handle intact until `rename` succeeds so a failed
         // overwrite (even after external deletion/replacement of `self.path`) still allows Save As.
@@ -320,11 +329,13 @@ impl ImageLoader for ZipImageStore {
 
     fn release_backing_handle(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.verified.clear();
         inner.archive = None;
     }
 
     fn reopen_backing_file(&self, path: &Path) {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.verified.clear();
         inner.archive = StoreInner::open_archive(path).ok();
     }
 }

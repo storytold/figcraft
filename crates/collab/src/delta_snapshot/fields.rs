@@ -116,6 +116,8 @@ delta_fields! {
         Measurements(Vec<Measurement>) => measurements via eq_vec_exact,
         Board(Option<BoardItem>) => board via eq_opt_exact,
         ShowMask(bool) => show_mask via eq_plain,
+        Markdown(Option<Shared<String>>) => markdown via eq_plain,
+        DocsUrl(Option<Shared<String>>) => docs_url via eq_plain,
     ]
 }
 
@@ -169,9 +171,11 @@ fn every_node_field_visited(n: &Node) {
         plugin_data: _,
         annotations: _,
         code_links: _,
+        docs_url: _,
         dev_resources: _,
         measurements: _,
         board: _,
+        markdown: _,
         // Not a delta: `encode_one_node` sends a node whose motion differs from its source in full.
         motion: _,
     } = n;
@@ -230,7 +234,12 @@ fn eq_opt_exact<T: Serialize + PartialEq>(a: &Option<T>, b: &Option<T>) -> bool 
 }
 
 fn eq_paint(a: &Paint, b: &Paint) -> bool {
-    if a.visible != b.visible || a.blend != b.blend || !eq_f32(&a.opacity, &b.opacity) || !eq_f32(&a.color_alpha, &b.color_alpha) {
+    if a.visible != b.visible
+        || a.show_in_export != b.show_in_export
+        || a.blend != b.blend
+        || !eq_f32(&a.opacity, &b.opacity)
+        || !eq_f32(&a.color_alpha, &b.color_alpha)
+    {
         return false;
     }
     match (&a.kind, &b.kind) {
@@ -264,7 +273,7 @@ fn eq_region(a: &Region, b: &Region) -> bool {
         (Some(pa), Some(pb)) => eq_f64(&pa.width, &pb.width) && eq_f64(&pa.height, &pb.height) && eq_affine(&pa.transform, &pb.transform),
         _ => false,
     };
-    a.winding == b.winding && a.loops == b.loops && fills_ok && space_ok
+    a.winding == b.winding && a.loops == b.loops && fills_ok && space_ok && a.fill_style == b.fill_style && a.bound == b.bound
 }
 
 pub(super) fn exact_vector_network_eq(a: &VectorNetwork, b: &VectorNetwork) -> bool {

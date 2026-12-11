@@ -227,7 +227,10 @@ pub(crate) fn handle_input(
                 }
             }
             Event::Cut => cut(app, ctx.input(|i| i.modifiers)),
-            Event::Paste(text) if !paste.drop_text => crate::menus::paste(app, Some(text), None),
+            Event::Paste(text) if !paste.drop_text => {
+                let (full, allow_css) = crate::framework::full_canvas_event(app, ctx, text);
+                crate::menus::paste_event(app, Some(full.as_deref().unwrap_or(text)), None, allow_css);
+            }
             Event::Key { key, physical_key, pressed: true, modifiers, repeat }
                 if key_event(app, *key, *physical_key, *modifiers, *repeat, now, ctx) =>
             {
@@ -400,6 +403,12 @@ pub(crate) fn take_field_save_cancellation(ctx: &Context, editor: egui::Id) -> b
     })
 }
 
+/// Whether a rejected field save waits for `editor` to drop its draft, left for it to take.
+pub(crate) fn field_save_cancelled(ctx: &Context, editor: egui::Id) -> bool {
+    let cancelled = field_save_cancellation(ctx, editor);
+    ctx.data(|d| d.get_temp::<bool>(cancelled).unwrap_or(false))
+}
+
 /// A shared custom field calls this after its TextEdit has consumed the current events, before
 /// its existing lost-focus commit branch. Only the original editor can consume the request.
 pub(crate) fn release_field_for_save(response: &egui::Response) {
@@ -480,7 +489,9 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
             app.ui.context_menu = None;
         }
         "edit.delete" if app.session.tool.pen.is_some() => {
-            let _ = app.session.pen_finish();
+            if let Err(e) = app.session.pen_finish() {
+                app.toast(e.to_string());
+            }
         }
         "edit.pickColor" if app.ui.picker.is_some() => {
             app.run("edit.pickColor", json!({"apply": false}));
@@ -503,6 +514,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         return true;
     }
     if key == Key::Escape && crate::selection_spacing::cancel(app, ctx) {
+        return true;
+    }
+    // Images waiting to be placed: Escape drops the rest.
+    if key == Key::Escape && crate::place_queue::cancel(app) {
         return true;
     }
     // The colour picker open: Escape closes it here, before the binding deselects — unless one of
@@ -532,6 +547,12 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     }
     // Enter or Escape finishes crop mode (the crop is already applied).
     if matches!(key, Key::Enter | Key::Escape) && m.is_none() && app.ui.crop.take().is_some() {
+        return true;
+    }
+    // So does Enter for the crop handles of a Crop image open in the colour picker (Escape closed
+    // the picker above), unless one of its dropdowns takes this Enter (#3347).
+    if key == Key::Enter && m.is_none() && !egui::Popup::is_any_open(ctx) && crate::handles::picker_cropping(app) {
+        crate::colorpicker::close(app);
         return true;
     }
     // A gradient open in the colour picker: Delete removes its selected stop.

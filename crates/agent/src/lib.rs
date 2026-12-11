@@ -15,6 +15,7 @@ pub mod bridge;
 pub mod brief;
 pub mod cli;
 pub mod config;
+pub mod documents;
 pub mod http;
 pub mod mcp_http;
 pub mod neutral;
@@ -240,19 +241,10 @@ impl Drop for Worker {
 
 /// The model ids an endpoint lists (`GET {base}/models`).
 pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
-    let http = http::Http::new();
-    let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
     if provider.kind.is_cli() {
         return cli::models(provider.kind).ok_or_else(|| format!("{} keeps its own model list", provider.kind.label()));
     }
-    let mut headers: Vec<(&str, String)> = match provider.kind {
-        ApiKind::AnthropicMessages => vec![("x-api-key", provider.api_key.trim().to_string()), ("anthropic-version", "2023-06-01".to_string())],
-        _ => vec![("authorization", format!("Bearer {}", provider.api_key.trim()))],
-    };
-    if provider.api_key.trim().is_empty() {
-        headers.retain(|(k, _)| *k == "anthropic-version");
-    }
-    let v = http.get_json(&url, &headers)?;
+    let v = fetch_models(&http::Http::new(), provider)?;
     let mut ids: Vec<String> = v
         .get("data")
         .and_then(Value::as_array)
@@ -264,6 +256,55 @@ pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
         return Err("the endpoint listed no models; type the model id instead".into());
     }
     Ok(ids)
+}
+
+/// The limits an endpoint reports for one model, in tokens; `None` where it reports none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelLimits {
+    pub context_window: Option<u32>,
+    pub max_output: Option<u32>,
+}
+
+/// The selected model's limits from the endpoint's `/models` metadata, where it lists them.
+pub fn model_limits(http: &http::Http, provider: &Provider) -> Result<ModelLimits, String> {
+    if provider.kind.is_cli() || provider.model.trim().is_empty() {
+        return Ok(ModelLimits::default());
+    }
+    Ok(limits_in(&fetch_models(http, provider)?, provider.model.trim()))
+}
+
+/// Reads `model`'s limits out of a `/models` answer. Endpoints name them differently: DeepSeek
+/// `context_window` / `max_output_tokens`, OpenRouter `context_length` and
+/// `top_provider.max_completion_tokens`, Anthropic `max_input_tokens` / `max_tokens`, LM Studio
+/// `max_context_length`.
+fn limits_in(list: &Value, model: &str) -> ModelLimits {
+    let Some(entry) = list.get("data").and_then(Value::as_array).and_then(|a| a.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(model)))
+    else {
+        return ModelLimits::default();
+    };
+    let first = |paths: &[&[&str]]| {
+        paths.iter().find_map(|path| {
+            let v = path.iter().try_fold(entry, |v, key| v.get(*key))?;
+            v.as_u64().filter(|n| *n > 0).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        })
+    };
+    ModelLimits {
+        context_window: first(&[&["context_window"], &["context_length"], &["max_input_tokens"], &["max_context_length"]]),
+        max_output: first(&[&["max_output_tokens"], &["max_completion_tokens"], &["top_provider", "max_completion_tokens"], &["max_tokens"]]),
+    }
+}
+
+/// `GET {base}/models`, with the key the endpoint's dialect expects.
+fn fetch_models(http: &http::Http, provider: &Provider) -> Result<Value, String> {
+    let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
+    let mut headers: Vec<(&str, String)> = match provider.kind {
+        ApiKind::AnthropicMessages => vec![("x-api-key", provider.api_key.trim().to_string()), ("anthropic-version", "2023-06-01".to_string())],
+        _ => vec![("authorization", format!("Bearer {}", provider.api_key.trim()))],
+    };
+    if provider.api_key.trim().is_empty() {
+        headers.retain(|(k, _)| *k == "anthropic-version");
+    }
+    http.get_json(&url, &headers)
 }
 
 /// Whether a saved conversation exists at `path`. A missing file is the normal first-chat case
@@ -296,5 +337,37 @@ mod history_present_tests {
         assert!(!history_present(&file.join("child")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod model_limits_tests {
+    use super::{ModelLimits, limits_in};
+    use serde_json::json;
+
+    #[test]
+    fn the_selected_models_window_and_output_limit_are_read() {
+        let list = json!({"data": [
+            {"id": "deepseek-chat", "context_window": 131072, "max_output_tokens": 8192},
+            {"id": "deepseek-flash", "context_window": 1048576, "max_output_tokens": 393216},
+        ]});
+        assert_eq!(limits_in(&list, "deepseek-flash"), ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) });
+    }
+
+    #[test]
+    fn other_endpoints_names_for_the_limits_are_read() {
+        let openrouter = json!({"data": [{"id": "a/b", "context_length": 200000, "top_provider": {"max_completion_tokens": 64000}}]});
+        assert_eq!(limits_in(&openrouter, "a/b"), ModelLimits { context_window: Some(200_000), max_output: Some(64_000) });
+        let anthropic = json!({"data": [{"id": "claude", "max_input_tokens": 200000, "max_tokens": 32000}]});
+        assert_eq!(limits_in(&anthropic, "claude"), ModelLimits { context_window: Some(200_000), max_output: Some(32_000) });
+    }
+
+    #[test]
+    fn a_list_without_the_model_or_its_limits_reports_none() {
+        let list = json!({"data": [{"id": "plain"}, {"id": "zero", "context_window": 0, "max_output_tokens": "lots"}]});
+        assert_eq!(limits_in(&list, "plain"), ModelLimits::default());
+        assert_eq!(limits_in(&list, "zero"), ModelLimits::default());
+        assert_eq!(limits_in(&list, "missing"), ModelLimits::default());
+        assert_eq!(limits_in(&json!({"error": "no"}), "plain"), ModelLimits::default());
     }
 }

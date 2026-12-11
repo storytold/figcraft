@@ -81,7 +81,7 @@ use std::collections::BTreeMap;
 
 use figcraft_doc::{Document, FileKind};
 
-pub use export::{SCHEMA as EXPORT_SCHEMA, export, pack_canvas};
+pub use export::{SCHEMA as EXPORT_SCHEMA, export, export_jam, pack_canvas, sha1_hex as image_reference};
 
 use crate::FormatError;
 #[cfg(test)]
@@ -92,6 +92,8 @@ pub use craft_fig::{JAM_HEADER, is_fig, kiwi};
 #[cfg(test)]
 use craft_fig::{MAX_CANVAS, chunks, network};
 pub(crate) use craft_figma_rest::style_name;
+/// The ruler guides the `.fig` mapping left on a mapped layer, for the importer.
+pub(crate) use map::layer_guides;
 
 /// Largest image member read.
 const MAX_IMAGE: u64 = figcraft_doc::ImageData::MAX_BYTES;
@@ -118,8 +120,28 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
 /// the design app (`fig.guid`, `fig.key`; instances keep `fig.main`) in its plugin data, so
 /// instances pasted later can link to it (#2022). A file that is opened carries none.
 pub fn try_import_pasted(bytes: &[u8], name: &str) -> Option<Result<(Document, Vec<String>), FormatError>> {
+    try_import_pasted_with_images(bytes, name, &|_| None)
+}
+
+/// Supply image fills by their original reference when neither the archive nor the clipboard
+/// canvas carries the bytes. The same importer maps paints, image hashes and warnings in both cases.
+pub fn try_import_pasted_with_images(
+    bytes: &[u8],
+    name: &str,
+    image: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<Result<(Document, Vec<String>), FormatError>> {
+    try_import_pasted_with_renditions(bytes, name, image, &Default::default())
+}
+
+/// Pasted editable layers with optional source-rendered variants for their original rasters.
+pub fn try_import_pasted_with_renditions(
+    bytes: &[u8],
+    name: &str,
+    image: &dyn Fn(&str) -> Option<Vec<u8>>,
+    renditions: &crate::rest::SourceRenditions,
+) -> Option<Result<(Document, Vec<String>), FormatError>> {
     is_fig(bytes)
-        .then(|| import_inner(bytes, name, MAX_IMAGE_BYTES, false, true).map(|imported| (imported.doc, imported.warnings)).map_err(|e| e.error))
+        .then(|| import_inner(bytes, name, MAX_IMAGE_BYTES, false, Some(renditions), image).map(|i| (i.doc, i.warnings)).map_err(|e| e.error))
 }
 
 /// Information about an import that reached a limit where a larger budget is available.
@@ -143,12 +165,12 @@ pub struct Imported {
 
 /// Try the same import with more room within the existing ceilings, on a 64-bit host.
 pub fn import_with_budget(bytes: &[u8], name: &str, higher: bool) -> Result<Imported, ImportFailure> {
-    import_inner(bytes, name, MAX_IMAGE_BYTES, higher, false)
+    import_inner(bytes, name, MAX_IMAGE_BYTES, higher, None, &|_| None)
 }
 
 #[cfg(test)]
 fn import_with_image_limit(bytes: &[u8], name: &str, image_limit: u64) -> Result<(Document, Vec<String>), FormatError> {
-    import_inner(bytes, name, image_limit, false, false).map(|imported| (imported.doc, imported.warnings)).map_err(|e| e.error)
+    import_inner(bytes, name, image_limit, false, None, &|_| None).map(|imported| (imported.doc, imported.warnings)).map_err(|e| e.error)
 }
 
 /// More room for this file only, kept within the decoder and mapper's hard caps.
@@ -163,7 +185,14 @@ fn budgets(packed: usize) -> ((usize, usize), (usize, usize)) {
     }
 }
 
-fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool, identity: bool) -> Result<Imported, ImportFailure> {
+fn import_inner(
+    bytes: &[u8],
+    name: &str,
+    image_limit: u64,
+    higher: bool,
+    pasted: Option<&crate::rest::SourceRenditions>,
+    external_image: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Imported, ImportFailure> {
     let mut archive = Archive::open_with(bytes, Limits { max_image: MAX_IMAGE, max_image_total: image_limit }).map_err(fig_err)?;
     // The budgets follow the compressed canvas, which the file itself bounds (its zip member may
     // inflate too).
@@ -185,8 +214,11 @@ fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool, identi
     let sides = map::far_padding_fields(&schema);
     // Video fills come in as image fills of their video, which the editor plays (#856).
     let mut posters = map::video_fills(&mut msg);
+    // Video triggers and actions pass the shared mapper parked, and are put back after it.
+    let video_actions = map::video_interactions(&mut msg);
     let file_name = archive.file_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(name);
     let (mut json, mut warnings, networks) = map::to_rest_with(&msg, file_name, max_nodes, board, sides);
+    map::restore_video_interactions(&mut json, &video_actions);
     // The message goes before the layers are built, so the images it carries are copied out first.
     let embedded = embedded_copies(&msg, MAX_IMAGE);
     drop(msg);
@@ -200,7 +232,12 @@ fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool, identi
             }
         }
     }
-    let fetch = |r: &str| archive.image(r).or_else(|| embedded.get(r).map(|b| b.to_vec()));
+    let fetch = |r: &str| {
+        archive
+            .image(r)
+            .or_else(|| embedded.get(r).map(|b| b.to_vec()))
+            .or_else(|| external_image(r).filter(|bytes| image_reference(bytes).eq_ignore_ascii_case(r)))
+    };
     // A video the file doesn't carry, or one the editor can't play (another codec, or the browser
     // version, which has no decoder), shows the still frame the file keeps with it. Whether it
     // plays is told by decoding its first frame: its container can describe a picture whose
@@ -219,8 +256,8 @@ fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool, identi
             _ => bytes,
         }
     };
-    let (mut doc, more) = if identity {
-        crate::rest::import_with_identity(&json, &images, networks, max_nodes)?
+    let (mut doc, more) = if let Some(renditions) = pasted {
+        crate::rest::import_with_identity(&json, renditions, &images, networks, max_nodes)?
     } else {
         crate::rest::import_with_networks(&json, &images, networks, max_nodes)?
     };

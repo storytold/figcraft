@@ -1,4 +1,4 @@
-use figcraft_doc::proto::{Expr, ExprOp, MAX_ACTION_DEPTH};
+use figcraft_doc::proto::{Expr, ExprOp, MAX_ACTION_DEPTH, VideoOp};
 use figcraft_doc::{VariableType, VariableValue};
 
 use super::common::key_codes;
@@ -60,6 +60,9 @@ impl<'d> Exporter<'d> {
 
     /// Encode the trigger and the actions that can be represented in the export.
     fn interaction(&mut self, it: &Interaction, extra_depth: usize) -> Option<Kv<'static>> {
+        if !it.bound.is_empty() {
+            self.warn("interaction timing bound to variables was written as its current values, unbound");
+        }
         let mut event: Fields = Vec::new();
         let ty = match &it.trigger {
             Trigger::OnClick => "ON_CLICK",
@@ -81,11 +84,20 @@ impl<'d> Exporter<'d> {
                 };
                 let device = e(if pad { "UNKNOWN_CONTROLLER" } else { "KEYBOARD" });
                 event.push(("keyTrigger", o(vec![("keyCodes", arr(codes.into_iter().map(int).collect())), ("triggerDevice", device)])));
+                if it.hold_secs() > 0.0 {
+                    self.warn("key triggers' hold times aren't in the format: they fire as the key goes down");
+                }
                 "ON_KEY_DOWN"
             }
-            Trigger::AfterVideoEnds | Trigger::VideoTime { .. } => {
-                self.warn("video triggers were left out");
+            Trigger::KeyRelease { .. } => {
+                self.warn("key release triggers aren't in the format and were left out");
                 return None;
+            }
+            // The layer's own video ends, or reaches the time.
+            Trigger::AfterVideoEnds => "ON_MEDIA_END",
+            Trigger::VideoTime { secs } => {
+                event.push(("mediaHitTime", fl(*secs)));
+                "ON_MEDIA_HIT"
             }
         };
         // A mouse trigger's delay is the event's timeout.
@@ -165,6 +177,7 @@ impl<'d> Exporter<'d> {
                             VariableType::Number => VariableValue::Number(value.as_f64()?),
                             VariableType::String => VariableValue::String(value.as_str()?.to_owned()),
                             VariableType::Color => VariableValue::Color(super::Color::parse_css(value.as_str()?)?),
+                            VariableType::Easing => return None,
                         };
                         literal_data(&literal)?
                     }
@@ -199,9 +212,29 @@ impl<'d> Exporter<'d> {
                 Some(o(vec![("connectionType", e("CONDITIONAL")), ("conditionalActions", arr(encoded))]))
             }
             Action::Conditional { .. } => None,
-            Action::Video { .. } => {
-                self.warn("video actions were left out");
-                None
+            Action::Video { dest, op, secs } => {
+                let Some(g) = self.guid_of(*dest) else {
+                    self.warn("prototype actions whose destination isn't written were left out");
+                    return None;
+                };
+                let media = match op {
+                    VideoOp::Play => "PLAY",
+                    VideoOp::Pause => "PAUSE",
+                    VideoOp::PlayPause => "TOGGLE_PLAY_PAUSE",
+                    VideoOp::Mute => "MUTE",
+                    VideoOp::Unmute => "UNMUTE",
+                    VideoOp::MuteUnmute => "TOGGLE_MUTE_UNMUTE",
+                    VideoOp::SkipForward => "SKIP_FORWARD",
+                    VideoOp::SkipBackward => "SKIP_BACKWARD",
+                    VideoOp::SkipTo => "SKIP_TO",
+                };
+                let mut f: Fields = vec![("transitionNodeID", g), ("connectionType", e("UPDATE_MEDIA_RUNTIME")), ("mediaAction", e(media))];
+                match op {
+                    VideoOp::SkipForward | VideoOp::SkipBackward => f.push(("mediaSkipByAmount", fl(*secs))),
+                    VideoOp::SkipTo => f.push(("mediaSkipToTime", fl(*secs))),
+                    _ => {}
+                }
+                Some(o(f))
             }
         }
     }
@@ -238,7 +271,7 @@ impl<'d> Exporter<'d> {
                 let var = self.doc.variables.get_by_id(variable)?;
                 let mode = self.mode_ids.get(&(var.collection.as_str(), mode.as_str()))?;
                 let args = vec![self.expression_alias(variable)?, variable_data("STRING", "STRING", ("textValue", s(&format!("{AUX}:{mode}"))))];
-                Some(expression_data("VAR_MODE_LOOKUP", super::common::resolved_type(var.kind), args))
+                Some(expression_data("VAR_MODE_LOOKUP", super::common::resolved_type(var.kind)?, args))
             }
             Expr::Mode { .. } | Expr::Op { .. } | Expr::InMode { .. } => None,
         }
@@ -248,7 +281,7 @@ impl<'d> Exporter<'d> {
     fn expression_alias(&self, variable: &str) -> Option<Kv<'static>> {
         let var = self.doc.variables.get_by_id(variable)?;
         let local = self.var_ids.get(variable)?;
-        Some(variable_data("ALIAS", super::common::resolved_type(var.kind), ("alias", o(vec![("guid", guid(LAYERS, *local))]))))
+        Some(variable_data("ALIAS", super::common::resolved_type(var.kind)?, ("alias", o(vec![("guid", guid(LAYERS, *local))]))))
     }
 
     /// An interaction's transition on one of its actions.

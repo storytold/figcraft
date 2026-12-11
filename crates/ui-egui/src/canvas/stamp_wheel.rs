@@ -1,6 +1,7 @@
-//! Boards in the UI: the stamp wheel (hold Y over a board: the stamps on an outer ring, the emotes
-//! on an inner one) and the emote bursts it and others in the live session start. A stamp goes on
-//! through `board.stamp`, as from the Stamp tool; an emote plays through `board.emote`.
+//! The stamp and emote wheel (hold Y over a board: the stamps on an outer ring, the emotes on an
+//! inner one; over a design file in a live session: the emotes alone) and the emote bursts it and
+//! others in the live session start. A stamp goes on through `board.stamp`, as from the Stamp tool;
+//! an emote plays through `board.emote` on a board and `collab.emote` in a design file.
 
 use egui::{Color32, CornerRadius, Event, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use figcraft_doc::{NodeId, Stamp};
@@ -32,12 +33,27 @@ pub enum Slot {
     Emote(Emote),
 }
 
-/// The segments in keyboard order: the stamps (outer ring), then the emotes (inner ring).
-pub fn slots() -> impl Iterator<Item = Slot> {
-    Stamp::ALL.into_iter().map(Slot::Stamp).chain(Emote::ALL.into_iter().map(Slot::Emote))
+/// The segments in keyboard order: on a board the stamps (outer ring), then the emotes (inner ring);
+/// elsewhere the emotes alone.
+pub fn slots(board: bool) -> impl Iterator<Item = Slot> {
+    let stamps: &[Stamp] = if board { &Stamp::ALL } else { &[] };
+    stamps.iter().copied().map(Slot::Stamp).chain(Emote::ALL.into_iter().map(Slot::Emote))
 }
 
-const SLOTS: usize = Stamp::ALL.len() + Emote::ALL.len();
+/// How many stamps the wheel has: a board's all of them, a design file's none.
+fn stamps_in(board: bool) -> usize {
+    if board { Stamp::ALL.len() } else { 0 }
+}
+
+/// How many segments the wheel has.
+fn count(board: bool) -> usize {
+    stamps_in(board) + Emote::ALL.len()
+}
+
+/// The wheel's outer edge: the stamp ring's on a board, else the emote ring's.
+fn edge(board: bool) -> f32 {
+    if board { OUTER } else { INNER }
+}
 
 impl Slot {
     /// Its name for screen readers and under the wheel.
@@ -58,26 +74,27 @@ impl Slot {
     }
 
     /// Its ring (radii) and its place on it: (inner radius, outer radius, index, count).
-    fn ring(i: usize) -> (f32, f32, usize, usize) {
-        let stamps = Stamp::ALL.len();
+    fn ring(i: usize, board: bool) -> (f32, f32, usize, usize) {
+        let stamps = stamps_in(board);
         if i < stamps { (INNER, OUTER, i, stamps) } else { (HOLE, INNER, i - stamps, Emote::ALL.len()) }
     }
 }
 
 /// The middle of segment `i`'s arc, as an angle (radians, clockwise from straight up on screen).
-fn angle_of(i: usize) -> f32 {
-    let (_, _, k, n) = Slot::ring(i);
+fn angle_of(i: usize, board: bool) -> f32 {
+    let (_, _, k, n) = Slot::ring(i, board);
     k as f32 * std::f32::consts::TAU / n as f32
 }
 
-/// The segment at `offset` from the wheel's middle: by the ring its distance falls in (past the
-/// outer edge still the stamps'), then its angle. None in the middle.
-pub fn slot_at(offset: Vec2) -> Option<usize> {
+/// The segment at `offset` from the middle of a board's wheel (`board`) or a design file's: by the
+/// ring its distance falls in (past the outer edge still the outer ring's), then its angle. None in
+/// the middle.
+pub fn slot_at(offset: Vec2, board: bool) -> Option<usize> {
     let r = offset.length();
     if r < HOLE {
         return None;
     }
-    let (first, n) = if r < INNER { (Stamp::ALL.len(), Emote::ALL.len()) } else { (0, Stamp::ALL.len()) };
+    let (first, n) = if r < INNER || !board { (stamps_in(board), Emote::ALL.len()) } else { (0, Stamp::ALL.len()) };
     let a = offset.x.atan2(-offset.y).rem_euclid(std::f32::consts::TAU);
     let step = std::f32::consts::TAU / n as f32;
     Some(first + ((a / step).round() as usize) % n)
@@ -85,11 +102,11 @@ pub fn slot_at(offset: Vec2) -> Option<usize> {
 
 /// The segment a click at `offset` from the wheel's middle lands on: None in the middle or
 /// outside the wheel.
-pub fn click_at(offset: Vec2) -> Option<usize> {
-    if offset.length() > OUTER {
+pub fn click_at(offset: Vec2, board: bool) -> Option<usize> {
+    if offset.length() > edge(board) {
         return None;
     }
-    slot_at(offset)
+    slot_at(offset, board)
 }
 
 /// The open wheel.
@@ -108,6 +125,8 @@ pub struct Wheel {
     pointer: Option<Pos2>,
     /// The keys moved the highlight: its segment takes the keyboard.
     keyed: bool,
+    /// A board's wheel, with the stamps; a design file's has the emotes alone.
+    pub board: bool,
 }
 
 /// The wheel is open: the canvas tools and shortcuts leave the pointer and keys to it.
@@ -118,8 +137,9 @@ pub fn open(app: &FigApp) -> bool {
 /// Open the wheel at `at` on screen (the point it places at).
 pub fn open_at(app: &mut FigApp, at: Pos2, now: f64, held: bool) {
     let Ok(of) = app.session.ds().map(|d| (d.uid, d.page)) else { return };
+    let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     let p = app.to_page(at);
-    app.canvas.wheel = Some(Wheel { at, page: (p.x, p.y), of, hi: None, opened: now, held, pointer: None, keyed: false });
+    app.canvas.wheel = Some(Wheel { at, page: (p.x, p.y), of, hi: None, opened: now, held, pointer: None, keyed: false, board });
 }
 
 /// Whether the wheel's key went down this frame, with no modifiers.
@@ -127,13 +147,20 @@ fn key_pressed(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key: KEY, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())))
 }
 
-/// Open it when its key goes down over a board (the pointer over the canvas, or the canvas with
-/// the keyboard: its middle), not while typing, with a dialog or menu open, or in the middle of a
-/// gesture on the canvas (which would then miss its release).
+/// Open it when its key goes down over a board, or over a design file whose live session takes
+/// emotes (the pointer over the canvas, or the canvas with the keyboard: its middle), not while
+/// typing, with a dialog or menu open, or in the middle of a gesture on the canvas (which would
+/// then miss its release).
 fn try_open(app: &mut FigApp, ctx: &egui::Context) {
     let editing = app.session.ds().is_ok_and(|d| d.text_edit.is_some());
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-    if !board || editing || gesture(app, ctx) || a11y::field_focused(ctx) || a11y::overlay_open(app, ctx) || !key_pressed(ctx) {
+    if !(board || app.session.emote_blocker().is_none())
+        || editing
+        || gesture(app, ctx)
+        || a11y::field_focused(ctx)
+        || a11y::overlay_open(app, ctx)
+        || !key_pressed(ctx)
+    {
         return;
     }
     let canvas = app.canvas.rect;
@@ -168,7 +195,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         ctx.input(|i| (i.time, i.pointer.hover_pos(), i.key_down(KEY), i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()));
     if pointer.is_some() && pointer != w.pointer {
         if w.pointer.is_some() {
-            w.hi = pointer.and_then(|p| slot_at(p - w.at));
+            w.hi = pointer.and_then(|p| slot_at(p - w.at, w.board));
             w.keyed = false;
         }
         w.pointer = pointer;
@@ -185,7 +212,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         // The arrows are the wheel's: egui doesn't move the keyboard to another control.
         ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
         let from = w.hi.map_or(if step > 0 { -1 } else { 0 }, |h| h as i32);
-        w.hi = Some((from + step).rem_euclid(SLOTS as i32) as usize);
+        w.hi = Some((from + step).rem_euclid(count(w.board) as i32) as usize);
         w.keyed = true;
     }
     let (escape, enter) = (take(Key::Escape), take(Key::Enter));
@@ -194,7 +221,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     } else if let Some(at) = clicked {
         // A click picks the segment under it; outside the wheel it cancels (only a held key let
         // go goes by direction past the edge).
-        Some(click_at(at - w.at))
+        Some(click_at(at - w.at, w.board))
     } else if enter {
         Some(w.hi)
     } else if w.held && !down {
@@ -209,7 +236,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         Some(choice) => {
             close(app, ctx, w.keyed);
             if let Some(i) = choice {
-                place(app, i, w.page);
+                place(app, i, w.page, w.board);
             }
         }
         None => draw(ctx, &w),
@@ -225,31 +252,34 @@ fn close(app: &mut FigApp, ctx: &egui::Context, refocus: bool) {
 }
 
 /// Segment `i`'s stamp at `page`, stuck to the object there (as the Stamp tool places it), or its
-/// emote there.
-pub fn place(app: &mut FigApp, i: usize, (x, y): (f64, f64)) {
-    match slots().nth(i) {
+/// emote there: a board's wheel (`board`) or a design file's, whose emotes go to its live session.
+pub fn place(app: &mut FigApp, i: usize, (x, y): (f64, f64), board: bool) {
+    match slots(board).nth(i) {
         Some(Slot::Stamp(s)) => app.run("board.stamp", json!({"x": x, "y": y, "stamp": s.id()})),
-        Some(Slot::Emote(e)) => app.run("board.emote", json!({"kind": e.id(), "x": x, "y": y})),
+        Some(Slot::Emote(e)) if board => app.run("board.emote", json!({"kind": e.id(), "x": x, "y": y})),
+        Some(Slot::Emote(e)) => app.run("collab.emote", json!({"kind": e.id(), "x": x, "y": y})),
         None => None,
     };
 }
 
-/// The wheel: a disc with the stamps around its edge and the emotes inside, the highlighted
-/// segment lit and named under it. Each segment is a menu item for screen readers; the one the
-/// keys moved to has the keyboard.
+/// The wheel: a disc with the stamps around its edge (a board's) and the emotes inside, the
+/// highlighted segment lit and named under it. Each segment is a menu item for screen readers; the
+/// one the keys moved to has the keyboard.
 fn draw(ctx: &egui::Context, w: &Wheel) {
     let t = Tokens::get(ctx);
-    let size = Vec2::splat(OUTER * 2.0 + 8.0);
+    let size = Vec2::splat(edge(w.board) * 2.0 + 8.0);
     egui::Area::new(egui::Id::unique("stamp_wheel")).order(egui::Order::Foreground).fixed_pos(w.at - size / 2.0).show(ctx, |ui| {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let c = rect.center();
         let p = ui.painter();
-        p.circle(c, OUTER, t.menu, Stroke::new(1.0, t.border));
-        p.circle_stroke(c, INNER, Stroke::new(1.0, t.border));
+        p.circle(c, edge(w.board), t.menu, Stroke::new(1.0, t.border));
+        if w.board {
+            p.circle_stroke(c, INNER, Stroke::new(1.0, t.border));
+        }
         p.circle_stroke(c, HOLE, Stroke::new(1.0, t.border));
-        for (i, slot) in slots().enumerate() {
-            let (r0, r1, _, n) = Slot::ring(i);
-            let a = angle_of(i);
+        for (i, slot) in slots(w.board).enumerate() {
+            let (r0, r1, _, n) = Slot::ring(i, w.board);
+            let a = angle_of(i, w.board);
             if w.hi == Some(i) {
                 p.add(egui::Shape::convex_polygon(sector(c, r0, r1, a, std::f32::consts::TAU / n as f32), t.menu_hover, Stroke::NONE));
             }
@@ -266,7 +296,7 @@ fn draw(ctx: &egui::Context, w: &Wheel) {
                 Slot::Emote(e) => paint_emote(p, cell, e, 1.0),
             }
         }
-        if let Some(name) = w.hi.and_then(|i| slots().nth(i)).map(Slot::name) {
+        if let Some(name) = w.hi.and_then(|i| slots(w.board).nth(i)).map(Slot::name) {
             let g = p.layout_no_wrap(name.to_string(), semibold(11.5), t.menu_text);
             let at = pos2(c.x, rect.max.y + 6.0);
             let pill = Rect::from_center_size(at + vec2(0.0, g.size().y / 2.0 + 4.0), g.size() + vec2(16.0, 8.0));

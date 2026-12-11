@@ -1,6 +1,6 @@
 use super::{
-    Affine, BTreeMap, BTreeSet, EngineError, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num, req_string,
-    req_targets, roots,
+    Affine, BTreeMap, BTreeSet, Document, EngineError, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num,
+    req_string, req_targets, roots,
 };
 
 pub(super) fn layers_at(s: &mut Session, p: &Value) -> Result<Value> {
@@ -124,14 +124,20 @@ pub(super) fn select_sibling(s: &mut Session, dir: i64) -> Result<Value> {
     Ok(json!({"selection": [id]}))
 }
 
+/// What `select.matching` selects: every layer on `page` with the name and type of the first of
+/// `sel`. The canvas previews the same set before the command runs.
+pub fn matching_layers(doc: &Document, page: NodeId, sel: &[NodeId]) -> Vec<NodeId> {
+    let Some(first) = sel.first().and_then(|i| doc.node(*i)) else { return Vec::new() };
+    let ty = first.kind.type_name();
+    doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.name == first.name && n.kind.type_name() == ty)).collect()
+}
+
 pub(super) fn select_matching(s: &mut Session, _p: &Value) -> Result<Value> {
-    let doc = s.doc()?;
-    let sel = s.selection();
-    let Some(first) = sel.first().and_then(|i| doc.node(*i)) else { return Ok(json!({"selection": []})) };
-    let (name, ty) = (first.name.clone(), first.kind.type_name());
-    let page = s.page()?;
-    let ids: Vec<NodeId> =
-        doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.name == name && n.kind.type_name() == ty)).collect();
+    let (sel, page) = (s.selection(), s.page()?);
+    let ids = matching_layers(s.doc()?, page, &sel);
+    if ids.is_empty() {
+        return Ok(json!({"selection": []}));
+    }
     s.set_selection(ids.clone());
     Ok(json!({"selection": ids}))
 }
@@ -190,6 +196,8 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     // A locked layer (or one in a locked layer) ignores the arrow keys.
     let ids: Vec<NodeId> = roots(doc, &ids).into_iter().filter(|i| !crate::tools::locked_in(doc, *i)).collect();
     let mut changed = false;
+    // Only freely moved layers can land on a sticky; a reordered flow child is not a drop.
+    let mut moved = Vec::new();
     // Children in an auto layout flow move one place instead (see `al_keys`).
     for i in &ids {
         if crate::al_keys::flowing_parent(doc, *i).is_none() && (dx, dy) != (0.0, 0.0) {
@@ -206,6 +214,7 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let n = doc.get_mut(*i)?;
             n.transform = Affine::translate((lx, ly)) * n.transform;
+            moved.push(*i);
             changed = true;
         }
     }
@@ -222,7 +231,17 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if changed {
+        // A sticky the arrow stacked stands for its stack, so the next arrow moves the stack, as
+        // after a drag.
+        let stacked = if crate::board::stack_drops(&mut work, &moved, &ids) {
+            Some(crate::board::select_stacks(s.doc()?, &work, &s.selection())).filter(|sel| *sel != s.selection())
+        } else {
+            None
+        };
         s.ds_mut()?.doc = std::sync::Arc::new(work);
+        if let Some(sel) = stacked {
+            s.set_selection(sel);
+        }
     }
     ok()
 }

@@ -135,9 +135,14 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
         if net.segments.is_empty() {
             return BezPath::new();
         }
+        let path = net.stroke_path();
+        // A dynamic stroke wobbles each part as it is, without the points' own styles.
+        if let Some(wobbled) = crate::dynamic::wobble(&path, props) {
+            return crate::centred(&wobbled, None, None, width, props);
+        }
         let styled = crate::points::Styled::new(net, props);
         let marks = props.brush.as_ref().and_then(|_| crate::brush::Marks::new(net));
-        crate::centred(&net.stroke_path(), styled.as_ref(), marks.as_ref(), width, props)
+        crate::centred(&path, styled.as_ref(), marks.as_ref(), width, props)
     };
     let op = if align == StrokeAlign::Inside { linesweeper::BinaryOp::Intersection } else { linesweeper::BinaryOp::Difference };
     let aligned = match &merged {

@@ -249,6 +249,42 @@ fn a_wider_cutter_leaves_an_absolutely_placed_layer_where_it_was() {
 }
 
 #[test]
+fn a_turned_circle_keeps_its_slot_in_the_layout_when_cut_inside() {
+    for (cmd, mask) in [("bool.subtractEach", false), ("bool.intersectEach", false), ("bool.subtractEach", true)] {
+        let mut s = Session::new();
+        let make = |s: &mut Session, c: &str, p: serde_json::Value| id_of(&ex(s, c, p)["id"]).unwrap();
+        let frame = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 200, "props": {"layout": "horizontal"}}));
+        let circle = make(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 100, "height": 100, "parent": frame.0}));
+        let sibling = make(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 100, "parent": frame.0}));
+        ex(&mut s, "node.set", json!({"id": circle, "props": {"rotation": 45, "isMask": mask}}));
+        let place = |s: &Session, i: NodeId| s.doc().unwrap().bounds_of(&[i]).unwrap();
+        let (slot, sibling_box) = (place(&s, circle), place(&s, sibling));
+        assert!((slot.width() - 100.0 * std::f64::consts::SQRT_2).abs() < 1e-6, "the turned circle's slot: {slot:?}");
+        let centre = slot.center();
+        let cutter = make(&mut s, "shape.rectangle", json!({"x": centre.x - 10.0, "y": centre.y - 10.0, "width": 20, "height": 20}));
+        let g = ids(&ex(&mut s, cmd, json!({"ids": [cutter, circle]})))[0];
+        let near =
+            |a: figcraft_geom::Rect, b: figcraft_geom::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6);
+        assert!(near(place(&s, g), slot), "{cmd} mask {mask}: the group takes the layer's slot, {:?} vs {slot:?}", place(&s, g));
+        assert!(near(place(&s, sibling), sibling_box), "{cmd} mask {mask}: the layer after it stays put, {:?}", place(&s, sibling));
+    }
+}
+
+#[test]
+fn a_half_turned_oval_cut_inside_needs_no_cut_area() {
+    let mut s = Session::new();
+    let make = |s: &mut Session, c: &str, p: serde_json::Value| id_of(&ex(s, c, p)["id"]).unwrap();
+    let frame = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 200, "props": {"layout": "horizontal"}}));
+    let oval = make(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 76, "height": 135, "parent": frame.0}));
+    // Turned half way it still fills its slot, but only to within rounding.
+    ex(&mut s, "node.set", json!({"id": oval, "props": {"rotation": 180}}));
+    let centre = s.doc().unwrap().bounds_of(&[oval]).unwrap().center();
+    let cutter = make(&mut s, "shape.rectangle", json!({"x": centre.x - 10.0, "y": centre.y - 10.0, "width": 20, "height": 20}));
+    let g = ids(&ex(&mut s, "bool.subtractEach", json!({"ids": [cutter, oval]})))[0];
+    assert_eq!(s.doc().unwrap().node(g).unwrap().children, vec![oval, cutter], "the cutter inside the oval stays a direct operand");
+}
+
+#[test]
 fn a_cutter_too_complex_to_combine_is_kept_as_it_is_in_the_layout() {
     use figcraft_geom::kurbo::{Rect, Shape};
     // Bars across and bars down: their union is past the path operations' caps.

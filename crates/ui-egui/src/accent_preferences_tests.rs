@@ -6,9 +6,28 @@ use egui::{Event, Key, Modifiers, Shape};
 
 use crate::live_tests::{Harness, text_center, texts};
 
+/// Preferences open, scrolled down a step at a time until the accent's hex field shows whole (the
+/// dialog scrolls once it is taller than the window).
 fn preferences(h: &mut Harness) -> Vec<Shape> {
     h.app.ui.preferences = true;
-    h.frames(3)
+    let mut shapes = h.frames(3);
+    let over = text_center(&shapes, "Keep tool selected after use");
+    let bottom = h.ctx.content_rect().max.y - 40.0;
+    for _ in 0..40 {
+        if texts(&shapes).iter().any(|(t, p, size)| t == "Accent color (hex)" && p.y + size.y < bottom) {
+            break;
+        }
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Unknown,
+            delta: egui::vec2(0.0, -60.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![Event::PointerMoved(over), wheel]);
+        shapes = h.frames(5);
+    }
+    shapes
 }
 
 /// Type `text` in the hex field (it shows `shown`) and press Enter.
@@ -31,23 +50,7 @@ fn the_accent_controls_fit_the_preferences_width() {
     for scale in [1.0, 2.0] {
         let (mut h, _) = Harness::new();
         h.app.session.execute("pref.uiScale", &serde_json::json!({"scale": scale})).unwrap();
-        let mut shapes = preferences(&mut h);
-        // At a larger size the dialog scrolls: down, a step at a time, until the hex field shows.
-        let over = text_center(&shapes, "Keep tool selected after use");
-        for _ in 0..20 {
-            if texts(&shapes).iter().any(|(t, _, _)| t == "Accent color (hex)") {
-                break;
-            }
-            let wheel = Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                source: egui::MouseWheelSource::Unknown,
-                delta: egui::vec2(0.0, -60.0),
-                phase: egui::TouchPhase::Move,
-                modifiers: Modifiers::NONE,
-            };
-            h.frame(vec![Event::PointerMoved(over), wheel]);
-            shapes = h.frames(5);
-        }
+        let shapes = preferences(&mut h);
         let all = texts(&shapes);
         let at = |s: &str| all.iter().find(|(t, _, _)| t == s).unwrap_or_else(|| panic!("{s} at {scale}x")).clone();
         let left = at("Accent color").1.x;
@@ -80,7 +83,10 @@ fn the_accent_is_picked_typed_refused_and_reset_in_preferences() {
     assert_eq!(accent(&h), "#C0FFEE", "what isn't a colour changes nothing");
     assert!(texts(&shapes).iter().any(|(t, _, _)| t == "#C0FFEE"), "the field shows the accent in force");
 
-    // Green: back to the default, which nothing is saved for.
+    // Green: back to the default, which nothing is saved for (once the refusal's note, shown over
+    // the bottom of the window, is gone).
+    h.skip(crate::clock::TOAST_SECS + 1.0);
+    let shapes = h.frames(3);
     h.click(text_center(&shapes, "Green"));
     h.frames(3);
     assert!(accent(&h).is_empty(), "the default is not saved");

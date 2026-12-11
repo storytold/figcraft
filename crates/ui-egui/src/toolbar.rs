@@ -114,7 +114,8 @@ const SHAPE: Group = Group::tools(
         (ToolId::Star, Icon::Star),
     ],
 );
-const TEXT: Group = Group::tools("text", tr_noop("Text"), &[(ToolId::Text, Icon::Text), (ToolId::TextOnPath, Icon::TextOnPath)]);
+const TEXT: Group =
+    Group::tools("text", tr_noop("Text"), &[(ToolId::Text, Icon::Text), (ToolId::TextOnPath, Icon::TextOnPath), (ToolId::Document, Icon::Page)]);
 const COMMENT: Group = Group::tools("comment", tr_noop("Comment"), &[(ToolId::Comment, Icon::Comment)]);
 const PEN: Group = Group::tools(
     "pen",
