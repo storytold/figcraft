@@ -137,3 +137,61 @@ fn grain_on_a_repeated_group_lands_where_the_png_draws_it() {
         }
     }
 }
+
+/// A white 240 × 240 frame holding a group repeated three times in a row: returns the frame and
+/// the group, without its layers.
+fn frame_with_a_repeated_group() -> (Document, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+    let mut d = Document::new("pdf repeat");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 240.0, 240.0).unwrap();
+    d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex("FFFFFF").unwrap())];
+    let g = d.create(f, NodeKind::Group, "G", 10.0, 20.0, 60.0, 60.0).unwrap();
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 10.0 }));
+    (d, f, g)
+}
+
+/// A hidden mask in a repeated group still ends the run of the mask below it: what is above it
+/// stays unmasked in the PDF as in the PNG.
+#[test]
+fn a_hidden_mask_in_a_repeat_still_ends_the_masks_run() {
+    let (mut d, f, g) = frame_with_a_repeated_group();
+    let round = NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 };
+    let layers = [
+        (round, "Mask", "000000", true, true),
+        (NodeKind::Rectangle, "Masked", "E03030", false, true),
+        (NodeKind::Rectangle, "Hidden mask", "000000", true, false),
+        (NodeKind::Rectangle, "Above", "3030E0", false, true),
+    ];
+    for (i, (kind, name, hex, mask, visible)) in layers.into_iter().enumerate() {
+        // The square above sits lower right, where the circle doesn't reach.
+        let at = if i == 3 { 20.0 } else { 0.0 };
+        let id = d.create(g, kind, name, at, at, 40.0, 40.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        n.fills = vec![Paint::solid(Color::from_hex(hex).unwrap())];
+        (n.is_mask, n.visible) = (mask, visible);
+    }
+    let (diff, png) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+    // The corner of the square above, outside the circle, is drawn.
+    let k = crate::PdfOptions::default().raster_scale;
+    assert_ne!(png.at((68.0 * k) as u32, (78.0 * k) as u32), png.at((230.0 * k) as u32, (230.0 * k) as u32));
+}
+
+/// A layer in a repeat tiling a pattern whose repeated source is in a hidden group beside it: each
+/// copy of the layer tiles the copy of the source made with it, drawn with its copies too.
+#[test]
+fn copies_tiling_a_copied_repeated_source_draw_as_the_png_does() {
+    let (mut d, f, g) = frame_with_a_repeated_group();
+    let filled = d.create(g, NodeKind::Rectangle, "Filled", 0.0, 0.0, 60.0, 60.0).unwrap();
+    let hidden = d.create(g, NodeKind::Group, "Hidden", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(hidden).unwrap().visible = false;
+    let source = d.create(hidden, NodeKind::Group, "Source", 0.0, 0.0, 20.0, 20.0).unwrap();
+    for (name, hex, (x, y, w, h)) in [("Bar", "E03030", (0.0, 0.0, 6.0, 20.0)), ("Dot", "3030E0", (14.0, 14.0, 6.0, 6.0))] {
+        let id = d.create(source, NodeKind::Rectangle, name, x, y, w, h).unwrap();
+        d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::from_hex(hex).unwrap())];
+    }
+    d.get_mut(source).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: -10.0 }));
+    d.get_mut(filled).unwrap().fills = vec![spaced_pattern(source)];
+    let (diff, _) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+}

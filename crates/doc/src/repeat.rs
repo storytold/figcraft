@@ -226,10 +226,7 @@ impl Document {
                 if !drawn.insert(n.id) {
                     continue;
                 }
-                todo.extend(n.paints().filter(|p| p.visible).filter_map(|p| match &p.kind {
-                    PaintKind::Pattern(pt) => Some(NodeId(pt.source)),
-                    _ => None,
-                }));
+                todo.extend(drawn_sources(self, n));
                 walk.extend(n.children.iter().filter(|c| shown(c)));
                 hidden.extend(n.children.iter().filter(|c| !shown(c)));
             }
@@ -239,15 +236,18 @@ impl Document {
         }
         let mut d = self.clone();
         // Hidden layers aren't drawn, so they aren't copied either: left out (but for a source
-        // drawn from one of them).
+        // drawn from one of them, and a hidden mask, which still ends the run of the mask below).
         let keep: HashSet<NodeId> = tops.iter().flat_map(|t| std::iter::once(*t).chain(self.ancestors(*t))).collect();
-        for h in hidden.into_iter().filter(|h| !keep.contains(h) && !drawn.contains(h)) {
+        let mask = |h: &NodeId| self.node(*h).is_some_and(|n| n.is_mask);
+        for h in hidden.into_iter().filter(|h| !keep.contains(h) && !drawn.contains(h) && !mask(h)) {
             if d.node(h).is_some() {
                 d.remove(h)?;
             }
         }
         // Outer tops first; one inside another top's copies is expanded with them. In each, outer
-        // repeats first, then down into their copies, which take the inner repeats along.
+        // repeats first, then down into their copies, which take the inner repeats along, and on
+        // to the sources their patterns tile: a copied layer tiles the copy of a source copied
+        // with it.
         tops.sort_by_key(|t| std::cmp::Reverse(self.ancestors(*t).len()));
         let (mut made, mut done) = (0, HashSet::new());
         while let Some(top) = tops.pop() {
@@ -257,12 +257,26 @@ impl Document {
                     continue;
                 }
                 made += d.expand_repeat(id, MAX_APPLIED_LAYERS - made)?;
-                let kids = d.node(id).map(|n| n.children.clone()).unwrap_or_default();
-                walk.extend(kids.into_iter().filter(|c| d.node(*c).is_some_and(|n| n.visible)));
+                let Some(n) = d.node(id) else { continue };
+                let next: Vec<NodeId> =
+                    n.children.iter().copied().filter(|c| d.node(*c).is_some_and(|c| c.visible)).chain(drawn_sources(&d, n)).collect();
+                walk.extend(next);
             }
         }
         Ok(Cow::Owned(d))
     }
+}
+
+/// The layers `n`'s showing pattern paints tile, as the writers draw them: not a switched-off or
+/// fully transparent paint, nor a page.
+fn drawn_sources<'a>(doc: &'a Document, n: &'a Node) -> impl Iterator<Item = NodeId> + 'a {
+    n.paints()
+        .filter(|p| p.visible && (p.opacity > 0.0 || p.opacity.is_nan()))
+        .filter_map(|p| match &p.kind {
+            PaintKind::Pattern(pt) => Some(NodeId(pt.source)),
+            _ => None,
+        })
+        .filter(|s| doc.node(*s).is_some_and(|n| !n.is_page()))
 }
 
 /// Where `n`'s noise and texture grains fall.

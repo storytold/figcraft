@@ -224,9 +224,14 @@ fn an_export_expands_only_the_repeats_it_draws() {
         figcraft_svg::try_export_svg(doc, &[id], &Default::default()).is_ok() && figcraft_pdf::export_nodes_pdf(doc, &[id]).is_ok()
     };
     assert!(exports(s.doc().unwrap(), frame));
-    // Nor is a pattern paint that is switched off.
-    s.doc_mut().unwrap().get_mut(lone).unwrap().fills = vec![figcraft_color::Paint { visible: false, ..figcraft_color::Paint::pattern(big.0) }];
-    assert!(exports(s.doc().unwrap(), lone));
+    // Nor is a pattern paint that is switched off, or fully transparent.
+    for paint in [
+        figcraft_color::Paint { visible: false, ..figcraft_color::Paint::pattern(big.0) },
+        figcraft_color::Paint { opacity: 0.0, ..figcraft_color::Paint::pattern(big.0) },
+    ] {
+        s.doc_mut().unwrap().get_mut(lone).unwrap().fills = vec![paint];
+        assert!(exports(s.doc().unwrap(), lone));
+    }
     // Nor are hidden layers inside a repeat that is drawn: only what shows is copied.
     let dot = shape(&mut s, "shape.rectangle", (0, 300, 4, 4), json!({"fill": "#0000FF"}));
     run(&mut s, "node.set", json!({"ids": [big], "props": {"visible": true}}));
@@ -274,4 +279,30 @@ fn an_svg_tiles_a_repeated_pattern_source_in_its_own_box() {
         assert_eq!(cell(&repeated), cell(&once), "the cell is the source's own box");
         assert_ne!(repeated, once, "the copies are written into it");
     }
+}
+
+/// A group a pattern tiles is the pattern's cell. Apply goes ahead when the copies stay within the
+/// group's box, the pattern drawing as before, and is refused when holding them would grow it.
+#[test]
+fn apply_keeps_the_cell_of_a_pattern_the_group_is_the_source_of() {
+    let mut s = Session::new();
+    let square = shape(&mut s, "shape.rectangle", (300, 0, 40, 40), json!({"fill": "#E03030"}));
+    let dot = shape(&mut s, "shape.rectangle", (304, 4, 8, 8), json!({"fill": "#3030E0"}));
+    // Turned about its own centre, a quarter at a time: the copies fill the same box.
+    let source = group(&mut s, &[square, dot], json!({"kind": "radial", "count": 4, "offset": 0}));
+    let filled = shape(&mut s, "shape.rectangle", (0, 0, 200, 200), json!({"fill": "#FFFFFF"}));
+    s.doc_mut().unwrap().get_mut(filled).unwrap().fills = vec![figcraft_color::Paint::pattern(source.0)];
+    let before = png(s.doc().unwrap(), filled);
+    run(&mut s, "object.applyRepeat", json!({"ids": [source]}));
+    assert_eq!(s.doc().unwrap().node(source).unwrap().repeat, None);
+    let after = png(s.doc().unwrap(), filled);
+    assert_eq!((after.0, after.1), (before.0, before.1));
+    assert!(changed(&after.2, &before.2) * 1000 < before.2.len(), "the pattern draws as before");
+
+    // Copies in a row would widen the box, and with it each tile: refused, nothing changed.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "node.set", json!({"ids": [source], "props": {"repeat": {"kind": "horizontal", "count": 3, "offset": 4}}}));
+    let doc = s.doc().unwrap().clone();
+    assert!(s.execute("object.applyRepeat", &json!({"ids": [source]})).is_err());
+    assert_eq!(s.doc().unwrap().node(source), doc.node(source));
 }
