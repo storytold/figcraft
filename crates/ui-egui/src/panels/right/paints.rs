@@ -305,8 +305,10 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
         let first = it.next()?;
         it.all(|f| f == first).then_some(first)
     });
+    // The paint the row shows can be kept out of exports, as on a fill row.
+    let shown = fills.as_ref().and_then(|f| f.first()).is_some();
     row(ui, 32.0, |ui| {
-        let w = ui.available_width() - 28.0;
+        let w = ui.available_width() - if shown { 56.0 } else { 28.0 };
         let (r, _) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::hover());
         ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
         let sw = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
@@ -332,6 +334,19 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
                 ui.painter().text(pos2(text_r.min.x, r.center().y), Align2::LEFT_CENTER, tr("Mixed"), regular(11.0), t.text_secondary);
                 let response = ui.interact(r, Id::unique("range_mixed"), Sense::click());
                 app.picker_control(crate::colorpicker::PickerTarget::TextRange { id, start, end }, &response);
+            }
+        }
+        if let Some(mut list) = fills.clone()
+            && let Some(first) = list.first_mut()
+        {
+            let label = tr("Hide from exports");
+            let hidden = !first.show_in_export;
+            let r = icons::button(ui, Icon::Export, 24.0, hidden, label);
+            crate::a11y::toggle(&r, label, hidden);
+            if r.clicked() {
+                // The whole list goes back, so the paints keep everything else they have.
+                first.show_in_export = hidden;
+                app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": list}));
             }
         }
         // Back to the layer's fill.

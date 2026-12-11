@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use base64::Engine as _;
 use egui::Context;
 use figcraft_doc::{ExportFormat, ExportSize, NodeId};
-use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, export_bytes, export_ids};
+use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, design_bytes, export_ids};
 use figcraft_engine::file_access::Roots;
 use serde_json::{Value, json};
 
@@ -195,7 +195,7 @@ fn dispatch_render(app: &mut FigApp, ctx: &Context, r: ControlRequest) {
     let repaint = ctx.clone();
     let spawned = std::thread::Builder::new().name("figcraft-mcp-render".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
         let result = figcraft_engine::file_access::confined(roots.as_ref(), || {
-            let bytes = export_bytes(&doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string())?;
+            let bytes = design_bytes(&doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string())?;
             match path {
                 Some(path) => {
                     figcraft_engine::file_access::write(&path, &bytes).map_err(|e| e.to_string())?;

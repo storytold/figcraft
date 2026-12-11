@@ -675,3 +675,29 @@ fn an_offline_prototype_keeps_fills_hidden_from_exports() {
     let screen = pixels(&base64::engine::general_purpose::STANDARD.decode(png).unwrap());
     assert_eq!(screen.get_pixel(2, 2).0, [255, 0, 0, 255], "the screen shows the frame's fill");
 }
+
+/// Text in two runs, the second hidden from exports and sent as whole paints the way the Fill
+/// section's range row sends them: the run keeps the flag, and the export leaves that run out
+/// while the other still exports. The pixels are compared where a font lays the text out (CI has
+/// no fonts, so nothing draws there).
+#[test]
+fn a_text_run_hidden_from_exports_stays_out_and_the_other_run_exports() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 400.0, 100.0, true);
+    let t = id(&ex(&mut s, "text.create", json!({"text": "HHHHHH", "x": 10, "y": 10, "parent": f})));
+    ex(&mut s, "text.style", json!({"id": t, "start": 0, "end": 6, "fontSize": 48, "textFills": ["#0000FF"]}));
+    let mut red = figcraft_color::Paint::solid(figcraft_color::Color::from_hex("FF0000").unwrap());
+    red.show_in_export = false;
+    ex(&mut s, "text.style", json!({"id": t, "start": 3, "end": 6, "textFills": [red]}));
+    let tx = s.doc().unwrap().node(t).unwrap().kind.text().unwrap().clone();
+    let flag = |i: usize| tx.style_at(i).fills.clone().unwrap()[0].show_in_export;
+    assert!(flag(0) && !flag(4), "only the second run is hidden from exports");
+    if figcraft_text::layout_node(s.doc().unwrap().node(t).unwrap()).is_none_or(|(l, _)| l.glyphs.is_empty()) {
+        return;
+    }
+    let blue = |img: &image::RgbaImage| img.pixels().filter(|p| p.0[2] > 200 && p.0[0] < 60 && p.0[1] < 60 && p.0[3] > 200).count();
+    let (exported, canvas) = export_vs_canvas(s.doc().unwrap(), &[f]);
+    assert!(red_pixels(&canvas) > 0 && blue(&canvas) > 0, "the canvas draws both runs");
+    assert_eq!(red_pixels(&exported), 0, "the export leaves the hidden run out");
+    assert_eq!(blue(&exported), blue(&canvas), "the other run exports as it draws");
+}

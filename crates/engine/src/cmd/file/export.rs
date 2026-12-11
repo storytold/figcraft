@@ -8,6 +8,12 @@ pub fn export_bytes(doc: &Document, ids: &[NodeId], format: ExportFormat, scale:
     export_bytes_with(doc, ids, &ExportSetting { format, ..Default::default() }, scale)
 }
 
+/// `ids` (or the page) in `format` at `scale` as the canvas draws them, fills hidden from exports
+/// included: for what shows the design rather than exporting it (screenshots, previews).
+pub fn design_bytes(doc: &Document, ids: &[NodeId], format: ExportFormat, scale: f64) -> Result<Vec<u8>> {
+    super::encode_file(doc, ids, &ExportSetting { format, ..Default::default() }, scale).map(|(bytes, _)| bytes)
+}
+
 /// The page area exporting `ids` with `setting` covers: what they paint (a clipping frame's own
 /// area), or their boxes with "include bounding box" and for slices. Hidden layers paint nothing,
 /// so they take no room next to visible ones (a hidden-only export keeps its own area).
