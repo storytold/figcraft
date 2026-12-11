@@ -5,7 +5,8 @@
 //! this file and for every enabled library, with a "Library updates available" banner. The
 //! libraries view publishes this file as a library (to the file, or to its server for the team,
 //! with how other files use it), enables library files and team libraries (by a share link), and
-//! swaps one library for another.
+//! swaps one library for another. The design-system map view ([`super::design_map`]) shows which
+//! components use which, and which lack documentation.
 //!
 //! Thousands of assets stay smooth: only the tiles in view are laid out, and thumbnails render
 //! when their tile first shows (a few per frame), are cached, and re-render only when their
@@ -46,7 +47,7 @@ const LIBRARY_REFRESH: f64 = 2.0;
 const SERVER_REFRESH: f64 = 30.0;
 /// Components listed in a team library's usage.
 const USAGE_ROWS: usize = 8;
-const PAD: f32 = 16.0;
+pub(super) const PAD: f32 = 16.0;
 /// The team library commands the panel runs without waiting for the server.
 const TO_SERVER: &str = "library.publishToServer";
 const USAGE: &str = "library.usage";
@@ -349,7 +350,7 @@ pub(crate) fn refresh_libraries(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// The search field with the libraries button; returns the lowercase query.
+/// The search field with the design-system map and libraries buttons; returns the lowercase query.
 fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let t = Tokens::get(ui.ctx());
     let filter_id = Id::unique("asset_filter");
@@ -357,7 +358,7 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let (fr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
     // Mirrored, the field starts at the row's right end and the Libraries button ends it on the left.
     let rtl = rtl(ui);
-    let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 44.0, fr.max.y - 4.0)));
+    let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 72.0, fr.max.y - 4.0)));
     let r = crate::widgets::search_box(ui, field, Id::unique("asset_filter_field"), &mut filter, tr("Search assets"));
     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         filter.clear();
@@ -371,6 +372,10 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     icons::paint(ui.painter(), br.shrink(4.0), Icon::Library, t.icon);
     if bresp.clicked() {
         app.ui.libraries = true;
+    }
+    let mr = br.translate(vec2(if rtl { 28.0 } else { -28.0 }, 0.0));
+    if crate::widgets::icon_button_at(ui, Id::unique("asset_map_btn"), mr, Icon::Branch, tr("Design system map")) {
+        app.ui.design_map = true;
     }
     filter.trim().to_lowercase()
 }
@@ -403,7 +408,7 @@ fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
 }
 
 /// A section title row.
-fn title(ui: &mut Ui, w: f32, text: &str) {
+pub(super) fn title(ui: &mut Ui, w: f32, text: &str) {
     let t = Tokens::get(ui.ctx());
     let (hr, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
     let rtl = rtl(ui);
@@ -476,7 +481,7 @@ fn folders(
 }
 
 /// Secondary text, wrapped to the panel.
-fn hint(ui: &mut Ui, text: &str) {
+pub(super) fn hint(ui: &mut Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let galley = ui.painter().layout(text.to_string(), regular(11.0), t.text_secondary, (w - PAD * 2.0).max(40.0));
@@ -679,6 +684,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     }
     if app.ui.libraries {
         libraries_view(app, ui);
+        return;
+    }
+    if app.ui.design_map {
+        super::design_map::show(app, ui);
         return;
     }
     let w = ui.available_width();
@@ -903,26 +912,31 @@ struct PublishForm {
     description: Option<String>,
 }
 
-/// The libraries view: publish this file, and the library files this file uses.
-fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
+/// A view's header: Back to assets (true when clicked) and the view's `name`, then a separator.
+pub(super) fn back_header(ui: &mut Ui, w: f32, id: &str, name: &str) -> bool {
     let t = Tokens::get(ui.ctx());
-    let w = ui.available_width();
     let (hr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
     // Mirrored, Back is at the header's right end and points right.
     let rtl = rtl(ui);
     let back = Rect::from_center_size(pos2(flip_x(rtl, hr, hr.min.x + 24.0), hr.center().y), vec2(24.0, 24.0));
-    let bresp = ui.interact(back, Id::unique("asset_libraries_back"), Sense::click()).tip(tr("Back to assets"));
+    let bresp = ui.interact(back, Id::unique(id), Sense::click()).tip(tr("Back to assets"));
     if bresp.hovered() {
         ui.painter().rect_filled(back, CornerRadius::same(5), t.hover);
     }
     icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(back), if rtl { Icon::ChevronRight } else { Icon::ChevronLeft }, t.icon);
     let title_x = if rtl { back.min.x - 6.0 } else { back.max.x + 6.0 };
-    ui.painter().text(pos2(title_x, hr.center().y), start_align(rtl), tr("Libraries"), semibold(12.0), t.text);
-    if bresp.clicked() {
+    ui.painter().text(pos2(title_x, hr.center().y), start_align(rtl), name, semibold(12.0), t.text);
+    crate::widgets::separator(ui);
+    bresp.clicked()
+}
+
+/// The libraries view: publish this file, and the library files this file uses.
+fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
+    let w = ui.available_width();
+    if back_header(ui, w, "asset_libraries_back", tr("Libraries")) {
         app.ui.libraries = false;
         return;
     }
-    crate::widgets::separator(ui);
     let Ok(doc) = app.session.doc().cloned() else { return };
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         publish_form(app, ui, w, &doc);

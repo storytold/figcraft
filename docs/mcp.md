@@ -1482,6 +1482,12 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   with the file and opens it for everyone, whichever page the saver was on).
 - `component.list`: each component's `folder` (the Assets panel's folders: its page, the frames
   holding it, then its name's slash parts) and `label` (the name on its tile).
+- `component.map`: the design-system map. Each component not in a set and each component set (a
+  variant counts as its set), library copies included, sorted by name, with `uses` (the components
+  and sets whose instances its layers hold, not counting layers of those nested instances),
+  `usedBy`, and `missing` (`"description"`, `"docsUrl"`: the documentation it lacks; empty for
+  library copies, which the file can't document). `designSystem.open` shows the same map in the
+  Assets panel.
 - `view.contextMenu` (`Shift+F10`): the selection's context menu, at its layer row when the layers
   panel has the keyboard (after F6 or a click on a row), else on the canvas below the selection; the
   menu takes the keyboard and gives it back when it closes (no-op headless).

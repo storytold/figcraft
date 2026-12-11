@@ -85,6 +85,8 @@ mod code_connect_panel_tests;
 #[cfg(test)]
 mod control_async_tests;
 #[cfg(test)]
+mod design_map_tests;
+#[cfg(test)]
 mod embed_tests;
 #[cfg(test)]
 mod emoji_font_tests;
@@ -936,6 +938,9 @@ pub struct UiState {
     pub auto_saving: Vec<(u64, AutoSaveEncoding)>,
     /// The Assets panel shows the libraries view (publish this file, enabled libraries).
     pub libraries: bool,
+    /// The Assets panel shows the design-system map (which components use which, and those
+    /// missing documentation).
+    pub design_map: bool,
     /// Keyboard navigation: the region with the keyboard, keyboard mode (F6, Tab).
     pub nav: a11y::Nav,
     /// The Manage plugins window is open.
@@ -1109,6 +1114,7 @@ impl Default for UiState {
             auto_save_at: None,
             auto_saving: Vec::new(),
             libraries: false,
+            design_map: false,
             nav: a11y::Nav::default(),
             plugins_window: false,
             plugins_manage: plugins_ui::PluginsWindow::default(),
