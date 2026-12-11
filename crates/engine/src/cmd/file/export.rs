@@ -147,7 +147,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// The whole document as a `.fig` file (experimental: only round trips through our own importer
 /// are verified), with the warnings about what was left out.
 pub(super) fn export_fig(s: &mut Session, p: &Value) -> Result<Value> {
-    let (bytes, warnings) = fig_bytes(s.doc()?)?;
+    let doc = s.doc()?;
+    let (bytes, warnings) = fig_bytes(doc)?;
     match string(p, "path") {
         Some(path) => {
             write(&path, &bytes)?;
@@ -195,15 +196,23 @@ pub fn penpot_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
     figcraft_format::penpot::export(doc).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// `doc` exported as a `.fig` file (with a thumbnail) and the warnings about what was left out or
-/// changed. Characters a text's font lacks name the font that draws them here.
+/// `doc` as a `.fig` file (with a thumbnail) and the warnings about what was left out.
 pub fn fig_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
-    let (changed, notes) = super::fig_fonts::name_fallback_fonts(doc);
-    // The thumbnail is of the document as it is; only the written layers name the fallbacks.
-    let (bytes, mut warnings) =
-        figcraft_format::fig::export(changed.as_ref().unwrap_or(doc), thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))?;
-    warnings.extend(notes);
+    let (bytes, mut warnings) = figcraft_format::fig::export(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))?;
+    warnings.extend(fallback_font_warning(doc));
     Ok((bytes, warnings))
+}
+
+/// What to say about characters drawn here with a fallback font that whoever opens the file isn't
+/// expected to use (#2524). The file names only the text's own font, and the app that made the
+/// format takes characters a font lacks from a Noto font: another font is another width.
+fn fallback_font_warning(doc: &Document) -> Option<String> {
+    let families: std::collections::BTreeSet<String> =
+        doc.nodes().filter_map(|n| n.kind.text()).flat_map(figcraft_text::fallback_families).filter(|family| !family.starts_with("Noto ")).collect();
+    let list = families.into_iter().collect::<Vec<_>>().join(", ");
+    (!list.is_empty()).then(|| {
+        format!("characters a text's font lacks are drawn here with {list}; the app that opens the file picks its own font for them, so lines can break differently there")
+    })
 }
 
 /// The scale that gives `ids` (their export area together) `setting`'s export size.

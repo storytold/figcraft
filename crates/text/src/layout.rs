@@ -1,7 +1,7 @@
 //! Text layout: shaping styled spans, fallback fonts, bidirectional text, line breaking,
 //! alignment and decorations.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use figcraft_doc::{
@@ -650,44 +650,20 @@ fn shape_text(text: &TextData) -> ShapedText {
     ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in, installed }
 }
 
-/// Characters a text's own font can't draw, and the fallback font that does.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FallbackSpan {
-    pub start: usize,
-    pub end: usize,
-    pub family: String,
-    pub style: String,
-}
-
-/// The characters of `text` that [`layout`] draws with a font of another family than theirs, as
-/// char ranges in text order, neighbours drawn by the same font merged. Colour emoji are not
-/// listed, nor is text whose own family is missing altogether (a stand-in draws all of it).
-pub fn fallback_spans(text: &TextData) -> Vec<FallbackSpan> {
+/// The families [`layout`] takes characters of `text` from because the text's own font lacks them.
+/// Colour emoji are left out, as is text whose own family is missing altogether (a stand-in draws
+/// all of it).
+pub fn fallback_families(text: &TextData) -> BTreeSet<String> {
     let shaped = shape_text(text);
-    let mut drawn: Vec<Option<(&Arc<Face>, &str)>> = vec![None; shaped.chars.len()];
+    let mut families = BTreeSet::new();
     for item in &shaped.items {
         let Some(Some(own)) = shaped.faces.get(item.style) else { continue };
         let missing = !shaped.installed.get(item.style).copied().unwrap_or(false);
-        if missing || is_line_break(item.ch) || item.face.family == own.family || item.face.has_color() {
-            continue;
-        }
-        let end = item.char_end.max(item.char_start.saturating_add(1)).min(drawn.len());
-        if let Some(chars) = drawn.get_mut(item.char_start..end) {
-            // The text's own style name where the font draws it (a variable font does, in the
-            // weight asked), else the name of the face that stood in.
-            let asked = shaped.styles.get(item.style).map(|s| s.font_style.as_str()).filter(|s| item.face.draws_style(s));
-            chars.fill(Some((&item.face, asked.unwrap_or(&item.face.style))));
+        if !missing && !is_line_break(item.ch) && item.face.family != own.family && !item.face.has_color() && !families.contains(&item.face.family) {
+            families.insert(item.face.family.clone());
         }
     }
-    let mut spans: Vec<FallbackSpan> = Vec::new();
-    for (i, face) in drawn.iter().enumerate() {
-        let Some((face, style)) = *face else { continue };
-        match spans.last_mut() {
-            Some(last) if last.end == i && last.family == face.family && last.style == style => last.end = i + 1,
-            _ => spans.push(FallbackSpan { start: i, end: i + 1, family: face.family.clone(), style: style.to_string() }),
-        }
-    }
-    spans
+    families
 }
 
 /// The face a grapheme cluster `cl` is shaped with. A letter and its marks come from one face that
