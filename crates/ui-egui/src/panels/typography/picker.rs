@@ -41,9 +41,73 @@ pub(crate) struct FontPick {
     pub hovered: Option<String>,
 }
 
-/// The most the font menu is tall (its search field and the "Apply variable" row above the list
-/// included); the list scrolls past that.
-const MENU_HEIGHT: f32 = LIST_HEIGHT + 40.0;
+/// The most the font menu is tall (its search field, filter and the "Apply variable" row above the
+/// list included); the list scrolls past that.
+const MENU_HEIGHT: f32 = LIST_HEIGHT + 70.0;
+
+/// Which families the font menu lists (its filter dropdown; kept while the app runs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Filter {
+    /// The installed families, recent first, and those the font store has when searching.
+    #[default]
+    All,
+    /// The families the file's text is set in, installed or not, as the menu opened.
+    InFile,
+    Variable,
+    /// Those installed on this computer or loaded from a file, not only built into the app.
+    Installed,
+    /// The font store's families that aren't installed.
+    ToDownload,
+}
+
+impl Filter {
+    /// The filters offered: no font store in the browser.
+    const OFFERED: &[Filter] = if cfg!(target_arch = "wasm32") {
+        &[Filter::All, Filter::InFile, Filter::Variable, Filter::Installed]
+    } else {
+        &[Filter::All, Filter::InFile, Filter::Variable, Filter::Installed, Filter::ToDownload]
+    };
+
+    fn label(self) -> &'static str {
+        match self {
+            Filter::All => tr("All fonts"),
+            Filter::InFile => tr("In this file"),
+            Filter::Variable => tr("Variable fonts"),
+            Filter::Installed => tr("Installed fonts"),
+            Filter::ToDownload => tr("Available to download"),
+        }
+    }
+}
+
+/// Whether the filter dropdown's menu is open (the font menu ignores clicks meanwhile, as they land
+/// outside it).
+const FILTER_OPEN: &str = "font_filter_open";
+
+/// The filter dropdown above the font list; returns the filter picked, else `filter`.
+fn filter_dropdown(ui: &mut Ui, filter: Filter, search: Id) -> Filter {
+    let resp = widgets::dropdown(ui, filter.label(), ui.available_width(), None).on_hover_text(tr("Filter fonts"));
+    // Open by its own flag: egui keeps one popup open by memory, and that one is the font menu.
+    let open_id = Id::unique(FILTER_OPEN);
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) != resp.clicked();
+    let mut picked = None;
+    egui::Popup::menu(&resp).width(resp.rect.width()).style(crate::right::menu_style).open_bool(&mut open).show(|ui| {
+        for f in Filter::OFFERED {
+            if crate::right::menu_check(ui, *f == filter, f.label(), "") {
+                picked = Some(*f);
+            }
+        }
+    });
+    if picked.is_some() {
+        // Enter or Space picks without a click, which is what closes a popup by itself.
+        open = false;
+        // Back to the search field: Up, Down and Enter go on through the font list from there.
+        ui.memory_mut(|m| m.request_focus(search));
+    }
+    ui.data_mut(|d| d.insert_temp(open_id, open));
+    // The dropdown tells its menu open by egui's popup memory, which this one doesn't use.
+    crate::a11y::combo(&resp, "", filter.label(), open);
+    picked.unwrap_or(filter)
+}
 
 /// What the menu's header worked out for its list.
 #[derive(Default)]
@@ -77,7 +141,9 @@ fn downloadable(ui: &Ui, q: &str, installed: usize) -> Vec<String> {
 /// The searchable family menu under `anchor`: click a family, or step through it with Up and Down
 /// and press Enter. Hovering a family previews it on the canvas (closing without picking restores
 /// the original). Searching also lists the free families the font store has that aren't installed
-/// (the caller downloads one picked from there). `before_search` draws the rows above the search field and returns true when one
+/// (the caller downloads one picked from there). A filter dropdown under the search field narrows
+/// the list to the families `doc` uses, variable, installed or available to download ones.
+/// `before_search` draws the rows above the search field and returns true when one
 /// of them handled the menu (it closed it). None while the menu is closed.
 ///
 /// The search field and those rows stay in place; only the list scrolls. Headers ("Recent",
@@ -87,18 +153,20 @@ pub(crate) fn font_picker(
     anchor: &egui::Response,
     current: Option<&str>,
     width: f32,
+    doc: Option<&figcraft_doc::Document>,
     before_search: impl FnOnce(&mut Ui) -> bool,
 ) -> Option<FontPick> {
-    picker(ui, anchor, current, width, before_search, true)
+    picker(ui, anchor, current, width, before_search, true, doc)
 }
 
-/// [`font_picker`] of the installed families only: searching doesn't list the font store's, so
-/// whatever is picked is installed.
+/// [`font_picker`] of the installed families only, without filters: searching doesn't list the
+/// font store's, so whatever is picked is installed.
 pub(crate) fn installed_font_picker(ui: &Ui, anchor: &egui::Response, current: Option<&str>, width: f32) -> Option<FontPick> {
-    picker(ui, anchor, current, width, |_| false, false)
+    picker(ui, anchor, current, width, |_| false, false, None)
 }
 
-/// [`font_picker`], with the font store's families in search results when `store` is set.
+/// [`font_picker`]; with `store`, the filters (In this file lists `doc`'s families) and the font
+/// store's families in search results.
 fn picker(
     ui: &Ui,
     anchor: &egui::Response,
@@ -106,15 +174,29 @@ fn picker(
     width: f32,
     before_search: impl FnOnce(&mut Ui) -> bool,
     store: bool,
+    doc: Option<&figcraft_doc::Document>,
 ) -> Option<FontPick> {
     let t = Tokens::get(ui.ctx());
     let just_opened = anchor.clicked();
     let hi_id = Id::unique("font_highlight");
     let q_id = Id::unique("font_query");
     let search_id = Id::unique("font_search");
+    let filter_id = Id::unique("font_filter");
+    let filter_open = Id::unique(FILTER_OPEN);
+    let in_file_id = Id::unique("font_in_file");
+    if just_opened {
+        ui.data_mut(|d| d.remove::<bool>(filter_open));
+        // Worked out as the menu opens: hovering a family previews it in the document, which
+        // would change this list under the pointer.
+        if store {
+            let in_file = doc.map(figcraft_engine::fonts::families).unwrap_or_default();
+            ui.data_mut(|d| d.insert_temp(in_file_id, in_file));
+        }
+    }
+    let filtering = ui.data(|d| d.get_temp::<bool>(filter_open)).unwrap_or(false);
     crate::combo_menu::Menu::new(ui, anchor)
         .height(MENU_HEIGHT)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .close_behavior(if filtering { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClickOutside })
         .style(crate::right::menu_style)
         .show_rows_with_header(
             |ui| {
@@ -128,23 +210,59 @@ fn picker(
                     q.clear();
                     ui.data_mut(|d| d.remove::<(String, usize)>(hi_id));
                 }
-                // Taken before the search field sees them (it would move its cursor).
-                let step = ui.input_mut(|i| {
-                    i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
-                        - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64
-                });
+                // Taken before the search field sees them (it would move its cursor), unless the
+                // filter's menu is open: they move through that.
+                let step = if filtering {
+                    0
+                } else {
+                    ui.input_mut(|i| {
+                        i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
+                            - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64
+                    })
+                };
                 let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), egui::Sense::hover());
                 let search = widgets::search_box(ui, field, search_id, &mut q, tr("Search fonts"));
                 if just_opened {
                     search.request_focus();
                 }
                 ui.data_mut(|d| d.insert_temp(q_id, q.clone()));
+                let mut filter = Filter::All;
+                if store {
+                    let was = ui.data(|d| d.get_temp::<Filter>(filter_id)).unwrap_or_default();
+                    filter = filter_dropdown(ui, was, search.id);
+                    if filter != was {
+                        // Up and Down start again in the new list.
+                        ui.data_mut(|d| {
+                            d.insert_temp(filter_id, filter);
+                            d.remove::<(String, usize)>(hi_id);
+                        });
+                    }
+                    if filter == Filter::Variable && figcraft_text::has_unread_browser_fonts() {
+                        // Not shown as non-variable without saying so.
+                        widgets::label(ui, tr("Fonts from this computer show here once text uses them"), t.text_tertiary);
+                    }
+                }
                 let ql = q.trim().to_lowercase();
                 let all = figcraft_text::family_names();
-                let matches: Vec<String> = all.iter().filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql)).cloned().collect();
-                let store = if ql.is_empty() || !store { Vec::new() } else { downloadable(ui, &ql, all.len()) };
+                let listed = match filter {
+                    Filter::All => None,
+                    Filter::InFile => Some(
+                        ui.data(|d| d.get_temp::<Vec<String>>(in_file_id))
+                            .unwrap_or_else(|| doc.map(figcraft_engine::fonts::families).unwrap_or_default()),
+                    ),
+                    Filter::Variable => Some(figcraft_text::variable_families()),
+                    Filter::Installed => Some(figcraft_text::installed_families()),
+                    Filter::ToDownload => Some(Vec::new()),
+                };
+                let matches: Vec<String> =
+                    listed.as_deref().unwrap_or(&all).iter().filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql)).cloned().collect();
+                let in_store = match filter {
+                    Filter::All if store && !ql.is_empty() => downloadable(ui, &ql, all.len()),
+                    Filter::ToDownload => downloadable(ui, &ql, all.len()),
+                    _ => Vec::new(),
+                };
                 let mut rows: Vec<PickRow> = Vec::new();
-                if ql.is_empty() {
+                if ql.is_empty() && filter == Filter::All {
                     let recent: Vec<String> =
                         recent_families(ui.ctx()).into_iter().filter(|f| all.iter().any(|a| a.eq_ignore_ascii_case(f))).collect();
                     if !recent.is_empty() {
@@ -153,15 +271,18 @@ fn picker(
                         rows.push(PickRow::Header(tr("All fonts")));
                     }
                 }
-                if matches.is_empty() && store.is_empty() {
+                if matches.is_empty() && in_store.is_empty() {
                     widgets::label(ui, tr("No fonts match"), t.text_tertiary);
                     return Header::default();
                 }
                 rows.extend(matches.into_iter().map(PickRow::Family));
                 let store_from = rows.len();
-                if !store.is_empty() {
-                    rows.push(PickRow::Header(tr("Available to download")));
-                    rows.extend(store.into_iter().map(PickRow::Family));
+                if !in_store.is_empty() {
+                    // The filter names them already.
+                    if filter == Filter::All {
+                        rows.push(PickRow::Header(tr("Available to download")));
+                    }
+                    rows.extend(in_store.into_iter().map(PickRow::Family));
                 }
                 let family = |i: usize| match rows.get(i) {
                     Some(PickRow::Family(f)) => Some(f.clone()),
@@ -196,7 +317,10 @@ fn picker(
                     None => ui.data_mut(|d| d.remove::<(String, usize)>(hi_id)),
                 }
                 let mut entered = None;
-                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // Enter in the search field gives up its focus; Tab to the filter dropdown hands
+                // it on, and an Enter there is the dropdown's.
+                let enter_in_search = search.lost_focus() && ui.memory(|m| m.focused().is_none());
+                if enter_in_search && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let first = rows.iter().find_map(|r| match r {
                         PickRow::Family(f) => Some(f.clone()),
                         PickRow::Header(_) => None,
@@ -287,4 +411,151 @@ fn picker(
                 FontPick { highlighted, picked, hovered: hovered_family }
             },
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIELD: Rect = Rect { min: pos2(10.0, 10.0), max: pos2(210.0, 34.0) };
+
+    /// A frame with the font menu's field (and the menu, once open): the family picked, and what
+    /// was drawn.
+    fn frame(ctx: &egui::Context, doc: &figcraft_doc::Document, events: Vec<egui::Event>) -> (Option<String>, Vec<egui::epaint::ClippedShape>) {
+        let mut picked = None;
+        let mut shown = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let resp = ui.interact(FIELD, Id::unique("filter_field"), Sense::click());
+            picked = font_picker(ui, &resp, None, 240.0, Some(doc), |_| false).and_then(|p| p.picked);
+        });
+        shown.textures_delta.clear();
+        (picked, std::mem::take(&mut shown.shapes))
+    }
+
+    /// Moves to `at` and clicks there (a frame each).
+    fn click(ctx: &egui::Context, doc: &figcraft_doc::Document, at: egui::Pos2) -> (Option<String>, Vec<egui::epaint::ClippedShape>) {
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(ctx, doc, vec![egui::Event::PointerMoved(at)]);
+        frame(ctx, doc, vec![button(true)]);
+        let released = frame(ctx, doc, vec![button(false)]);
+        // A menu the click opened draws from the next frame.
+        let (_, shown) = frame(ctx, doc, vec![]);
+        (released.0, shown)
+    }
+
+    /// Where `text` was drawn.
+    fn drawn_at(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == text => Some(t.pos + t.galley.rect.center().to_vec2()),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| walk(&c.shape, text))
+    }
+
+    /// Opens the font menu under the filter `filter` and presses Enter: the family it picks (the
+    /// list's first).
+    fn first_listed(filter: Filter, doc: &figcraft_doc::Document) -> Option<String> {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("font_filter"), filter));
+        frame(&ctx, doc, vec![]);
+        click(&ctx, doc, FIELD.center());
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(&ctx, doc, vec![enter]).0
+    }
+
+    fn doc_with_text() -> figcraft_engine::Session {
+        figcraft_text::scan_system_fonts();
+        let mut s = figcraft_engine::Session::new();
+        let made = s.execute("text.create", &serde_json::json!({"text": "Ag", "x": 0, "y": 0, "props": {"fontFamily": "FigCraft Missing Filter"}}));
+        assert!(made.is_ok(), "{made:?}");
+        s
+    }
+
+    #[test]
+    fn filters_narrow_the_list() {
+        let s = doc_with_text();
+        let doc = s.doc().unwrap();
+        let in_file = figcraft_engine::fonts::families(doc);
+        let picked = first_listed(Filter::InFile, doc);
+        assert!(picked.as_ref().is_some_and(|f| in_file.contains(f)), "{picked:?} of {in_file:?}");
+        let variable = figcraft_text::variable_families();
+        let picked = first_listed(Filter::Variable, doc);
+        assert_eq!(picked.is_some(), !variable.is_empty());
+        assert!(picked.is_none_or(|f| variable.contains(&f)));
+    }
+
+    /// Picking a filter from its dropdown keeps the font menu open, on the new list.
+    #[test]
+    fn the_filter_dropdown_keeps_the_menu_open() {
+        let s = doc_with_text();
+        let doc = s.doc().unwrap();
+        let ctx = egui::Context::default();
+        frame(&ctx, doc, vec![]);
+        let (_, shown) = click(&ctx, doc, FIELD.center());
+        let dropdown = drawn_at(&shown, tr("All fonts")).expect("the filter dropdown shows All fonts");
+        let (_, shown) = click(&ctx, doc, dropdown);
+        let item = drawn_at(&shown, tr("In this file")).expect("its menu lists In this file");
+        let (_, shown) = click(&ctx, doc, item);
+        assert_eq!(ctx.data(|d| d.get_temp::<Filter>(Id::unique("font_filter"))), Some(Filter::InFile));
+        assert!(drawn_at(&shown, "FigCraft Missing Filter").is_some(), "the menu stays open, listing the file's fonts");
+        assert!(drawn_at(&shown, tr("Variable fonts")).is_none(), "the filter's menu closes");
+        // A click outside closes the font menu as before.
+        let (_, shown) = click(&ctx, doc, pos2(600.0, 500.0));
+        assert!(drawn_at(&shown, tr("In this file")).is_none());
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// Hovering a family previews it in the document: In this file keeps listing what the file used
+    /// as the menu opened, so the rows don't move under the pointer.
+    #[test]
+    fn a_preview_does_not_change_the_in_this_file_list() {
+        let before = doc_with_text();
+        let mut previewed = doc_with_text();
+        let id = previewed.doc().unwrap().nodes().find(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_))).map(|n| n.id).unwrap();
+        if let figcraft_doc::NodeKind::Text(t) = &mut previewed.doc_mut().unwrap().get_mut(id).unwrap().kind {
+            t.style.font_family = "FigCraft Previewed".into();
+        }
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("font_filter"), Filter::InFile));
+        frame(&ctx, before.doc().unwrap(), vec![]);
+        click(&ctx, before.doc().unwrap(), FIELD.center());
+        let (_, shown) = frame(&ctx, previewed.doc().unwrap(), vec![]);
+        assert!(drawn_at(&shown, "FigCraft Missing Filter").is_some(), "the file's font stays listed");
+        assert!(drawn_at(&shown, "FigCraft Previewed").is_none(), "the previewed font doesn't join the list");
+    }
+
+    /// The filter's menu works from the keyboard: Tab to the dropdown, Enter opens it, Tab to a
+    /// filter and Enter picks it; its menu closes and the font menu stays open on the new list.
+    #[test]
+    fn a_filter_is_picked_from_the_keyboard() {
+        let s = doc_with_text();
+        let doc = s.doc().unwrap();
+        let ctx = egui::Context::default();
+        frame(&ctx, doc, vec![]);
+        click(&ctx, doc, FIELD.center());
+        frame(&ctx, doc, vec![key(egui::Key::Tab)]);
+        frame(&ctx, doc, vec![key(egui::Key::Enter)]);
+        let (_, shown) = frame(&ctx, doc, vec![]);
+        assert!(drawn_at(&shown, tr("In this file")).is_some(), "Enter opens the filter's menu");
+        frame(&ctx, doc, vec![key(egui::Key::Tab)]);
+        frame(&ctx, doc, vec![key(egui::Key::Tab)]);
+        frame(&ctx, doc, vec![key(egui::Key::Enter)]);
+        let (_, shown) = frame(&ctx, doc, vec![]);
+        assert_eq!(ctx.data(|d| d.get_temp::<Filter>(Id::unique("font_filter"))), Some(Filter::InFile));
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(Id::unique(FILTER_OPEN))), Some(false), "the filter's menu closes");
+        assert!(drawn_at(&shown, tr("Variable fonts")).is_none());
+        assert!(drawn_at(&shown, "FigCraft Missing Filter").is_some(), "the font menu stays open on the new list");
+        // Focus is back in the search field: Down highlights the list's first family, and Enter
+        // picks that one.
+        let in_file = figcraft_engine::fonts::families(doc);
+        frame(&ctx, doc, vec![key(egui::Key::ArrowDown)]);
+        let (picked, _) = frame(&ctx, doc, vec![key(egui::Key::Enter)]);
+        assert_eq!(picked.as_ref(), in_file.first(), "Enter picks the highlighted family");
+    }
 }

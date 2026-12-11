@@ -288,8 +288,15 @@ impl FigApp {
         }
     }
 
-    /// One frame of the window drawing now.
+    /// One frame of the window drawing now (the main window and every other window). Around it
+    /// and its early returns: a Motion timeline that didn't draw stops its sound in this frame.
     pub(crate) fn frame(&mut self, ui: &mut egui::Ui) {
+        motion::begin_frame(self);
+        self.frame_body(ui);
+        motion::end_frame(self);
+    }
+
+    fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Before anything reads the keys: the window's Escape, which the runtime routes to no
         // component while nothing has the keyboard, reaches FigCraft's handlers through egui.

@@ -60,7 +60,7 @@ fn search_and_enter(installed_only: bool, query: &str) -> Option<String> {
             let pick = if installed_only {
                 crate::typography::installed_font_picker(ui, &resp, None, 240.0)
             } else {
-                crate::typography::font_picker(ui, &resp, None, 240.0, |_| false)
+                crate::typography::font_picker(ui, &resp, None, 240.0, None, |_| false)
             };
             picked = pick.and_then(|p| p.picked);
         });

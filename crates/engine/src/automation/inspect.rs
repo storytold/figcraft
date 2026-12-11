@@ -37,6 +37,7 @@ pub const NODE_KEYS: &[&str] = &[
     "devNote",
     "devResources",
     "devStatus",
+    "docsUrl",
     "effects",
     "endCap",
     "exports",
@@ -584,11 +585,16 @@ fn kind_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, 
                 insert_prop(o, options, "componentProperties", || json!(props));
             }
         }
-        NodeKind::Component { description, props, .. } => {
+        NodeKind::Component { description, .. } | NodeKind::ComponentSet { description } => {
             if !description.is_empty() {
                 insert_prop(o, options, "description", || json!(description));
             }
-            if !props.is_empty() {
+            if !n.docs_url().is_empty() {
+                insert_prop(o, options, "docsUrl", || json!(n.docs_url()));
+            }
+            if let NodeKind::Component { props, .. } = &n.kind
+                && !props.is_empty()
+            {
                 insert_prop(o, options, "componentPropertyDefinitions", || serde_json::to_value(props).unwrap_or(Value::Null));
             }
         }

@@ -128,7 +128,7 @@ mod session;
 mod view_state;
 
 pub use derived::{changed_nodes, normalize};
-pub use doc_state::{DocState, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
+pub use doc_state::{DocState, Footprint, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
@@ -377,6 +377,8 @@ mod component_codegen_tests;
 #[cfg(test)]
 mod component_cycle_tests;
 #[cfg(test)]
+mod component_docs_tests;
+#[cfg(test)]
 mod components_behaviour_tests;
 #[cfg(test)]
 mod components_scale_tests;
@@ -517,6 +519,8 @@ mod image_edit_tests;
 #[cfg(test)]
 mod image_hit_tests;
 #[cfg(test)]
+mod image_place_queue_tests;
+#[cfg(test)]
 mod image_readable_tests;
 #[cfg(test)]
 mod image_vectorize_tests;
@@ -621,6 +625,10 @@ mod mind_map_handle_tests;
 #[cfg(test)]
 mod motion_svg_tests;
 #[cfg(test)]
+mod motion_video_tests;
+#[cfg(test)]
+mod motion_webm_tests;
+#[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
 mod moved_by_tests;
@@ -656,6 +664,8 @@ mod page_delete_neighbour_tests;
 mod page_opening_tests;
 #[cfg(test)]
 mod page_target_tests;
+#[cfg(test)]
+mod page_undo_tests;
 #[cfg(test)]
 mod paint_index_tests;
 #[cfg(test)]
@@ -808,6 +818,8 @@ mod shift_double_click_tests;
 mod shortcut_parity_tests;
 #[cfg(test)]
 mod sketch_import_tests;
+#[cfg(test)]
+mod slot_settings_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]

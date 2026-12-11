@@ -163,11 +163,22 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     // A board object's text (a sticky's note) stays when emptied; the object is selected again.
     let owner = s.doc().ok().and_then(|d| crate::board::owner_of_text(d, te.id));
-    let empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
+    let mut empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
     if empty {
-        let doc = s.doc_mut()?;
-        let _ = doc.remove(te.id);
-        s.ds_mut()?.selection.clear();
+        let ds = s.ds_mut()?;
+        let kept = ds.doc.clone();
+        let base = ds.interaction.as_ref().map_or_else(|| kept.clone(), |it| it.doc.clone());
+        let parent = kept.node(te.id).and_then(|n| n.parent);
+        let _ = ds.doc_mut().remove(te.id);
+        // An instance's slot keeps the layers its minimum asks for: the emptied text stays.
+        match parent.and_then(|p| crate::components::slot_refusal(&base, &ds.doc, p)) {
+            Some(why) => {
+                ds.doc = kept;
+                s.message = Some(why);
+                empty = false;
+            }
+            None => ds.selection.clear(),
+        }
     }
     if empty && te.created {
         // Nothing to undo for a text box that was never filled. The gesture snapshot was taken

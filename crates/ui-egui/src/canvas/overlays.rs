@@ -58,6 +58,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
         draw_outline(app, painter, &doc, h, stroke(outline_colour(&doc, h, accent(painter)), 1.5));
     }
     pick_outline(app, painter, &doc);
+    match_outlines(app, painter, &doc, page, &sel);
     // Inside a boolean group (an operand selected or in vector edit mode): every operand's outline,
     // so the shapes making the live result stay visible while one of them changes.
     let editing = ds.vector_edit.as_ref().map(|ve| ve.id);
@@ -1027,6 +1028,19 @@ pub(super) fn accent(p: &egui::Painter) -> Color32 {
 fn pick_outline(app: &FigApp, painter: &egui::Painter, doc: &Document) {
     if let Some(p) = app.picked().filter(|p| doc.node(*p).is_some()) {
         draw_outline(app, painter, doc, p, stroke(crate::handles::PINK, 2.0));
+    }
+}
+
+/// Shift held on Select matching: the layers it would select, outlined as a hovered layer is.
+fn match_outlines(app: &FigApp, painter: &egui::Painter, doc: &Arc<Document>, page: NodeId, sel: &[NodeId]) {
+    if app.ui.match_preview {
+        // Kept while the document, page and selection stay the same: the match walks the whole page.
+        let ids = crate::selection_cache::cached(painter.ctx(), "matching", doc, sel, &[page.0], || {
+            figcraft_engine::cmd::edit::matching_layers(doc, page, sel)
+        });
+        for id in ids {
+            draw_outline(app, painter, doc, id, stroke(outline_colour(doc, id, accent(painter)), 1.5));
+        }
     }
 }
 

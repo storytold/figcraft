@@ -414,13 +414,28 @@ fn need_width(ui: &Ui, w: f32) {
 }
 
 pub(crate) fn item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool, checked: bool, t: &Tokens) -> bool {
+    item_row(ui, label, shortcut, enabled, checked, t).0
+}
+
+/// A menu row: whether it was clicked, and whether it is highlighted (hovered or the keyboard's).
+pub(super) fn item_row(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool, checked: bool, t: &Tokens) -> (bool, bool) {
     indented_item(ui, label, shortcut, enabled, checked, false, 0.0, t)
 }
 
 /// A menu row whose label starts `indent` pixels further in (nested layers); `locked` paints a
-/// padlock in the leading column (a checked row shows the check instead).
+/// padlock in the leading column (a checked row shows the check instead). Returns whether it was
+/// clicked and whether it is highlighted.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn indented_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool, checked: bool, locked: bool, indent: f32, t: &Tokens) -> bool {
+pub(super) fn indented_item(
+    ui: &mut Ui,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    checked: bool,
+    locked: bool,
+    indent: f32,
+    t: &Tokens,
+) -> (bool, bool) {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
     a11y::menu_item(&resp, label, shortcut, checked.then_some(true));
@@ -451,7 +466,8 @@ pub(super) fn indented_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: b
     if let Some(k) = keys {
         ui.painter().galley(pos2(r.max.x - 10.0 - k.size().x, r.center().y - k.size().y / 2.0), k, col);
     }
-    resp.clicked()
+    // A disabled row never activates.
+    (resp.clicked() && enabled, hov)
 }
 
 fn paint_submenu_row(ui: &mut Ui, r: Rect, label: &str, highlight: bool, t: &Tokens, themed: bool) {
