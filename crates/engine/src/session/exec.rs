@@ -291,7 +291,7 @@ impl Session {
         }
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
         if ds.view.variant_multi_edit && !Arc::ptr_eq(&ds.doc, bdoc) {
-            components::mirror_variant_edits(ds.doc_mut(), bdoc);
+            components::mirror_variant_edits(ds.doc_mut(), bdoc, None);
         }
     }
 

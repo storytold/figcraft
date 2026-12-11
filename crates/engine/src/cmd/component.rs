@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.multiEditVariants",
             "Edit matching layers in all variants",
-            "{on? (default: toggle)}  while on, an edit to a layer inside a variant also goes to the layers with the same name path in every other variant of its set (same layer type only; layers without one are left alone), in the same undo step; adding, removing and moving layers in the tree stay in their variant. A mode of this file's window, not saved → {on}",
+            "{on? (default: toggle)}  while on, an edit to a layer inside a variant also goes to the layers with the same name path in every other variant of its set (only the fields it changed, where the matching layer has them; variants without one are left alone), in the same undo step; what changes the tree (adding, removing, reordering, detaching, swapping, changing a layer's type) stays in its variant. A mode of this file's window, not saved → {on}",
             false,
             |s, p| super::view::toggle(s, p, "component.multiEditVariants")
         ),

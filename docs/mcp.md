@@ -1323,13 +1323,19 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   back in (`on: false`; without `on` it toggles). The sign of it is the name: hiding puts a `.`
   before it, showing takes the leading `.` and `_` away. Returns `{ids, hidden}`; one undo step.
 - `component.multiEditVariants {on?}` → `{on}` (Alt+Shift+Cmd/Ctrl+M): edit matching layers in
-  all variants. While on, an edit to a layer inside a variant also goes to the layer with the same
-  name path (`Frame/Label`, `#n` for same-named siblings) in every other variant of its set, when
-  it is of the same type; variants without one are left alone. The changed fields take the edited
-  layer's new value, and a move, turn or resize goes to each layer from where it is. It is the same
-  undo step as the edit. Adding, removing or reordering layers stays in their variant, and so do
-  canvas drags and file, version, branch, live-session and library commands. A mode of the file's
-  window, never saved; without `on` it toggles.
+  all variants. While on, an edit to a layer inside a variant also goes to the layer at the same
+  name path in every other variant of its set: the same names from the variant down, and the same
+  place among layers of the same name beside it. Variants without one are left alone. Only the
+  fields the edit changed go over (a stroke weight leaves the stroke's alignment and dashes alone, a
+  font size the letter spacing), and only those the matching layer has, whatever its type. A fill
+  set this way takes the matching layer's fill off its variable and reaches every one of its
+  characters. A move or turn goes to each layer from where it is, along the parent's axes. It is
+  the same undo step as the edit, for commands, canvas drags and resizes, and text typed on the
+  canvas (the other variants take the text when the edit ends). A layer inside an instance takes
+  only what an instance overrides (its fill, not its place). What changes the tree stays in its
+  variant: adding, removing or reordering layers, detaching or swapping an instance, changing a
+  layer's type, a vector's path, and file, version, branch, live-session and library commands. A
+  mode of the file's window, never saved; without `on` it toggles.
 - New files and pages: `file.new` gives its page the colour `#F5F5F5`. Only the app with its dark
   theme showing makes it `#1E1E1E`; headless sessions (the CLI, this server) have no theme.
   `page.add` gives the new page the current page's colour, wherever it runs. Text made with `text.create` or `node.create` is black whatever the page here; in the

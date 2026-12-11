@@ -87,7 +87,7 @@ impl Session {
         if res.is_ok() {
             cmd::styles::detach_edited(&mut doc, &before);
             if ds.view.variant_multi_edit {
-                components::mirror_variant_edits(&mut doc, &it.doc);
+                components::mirror_variant_edits(&mut doc, &it.doc, None);
             }
             normalize(&mut doc, &it.doc);
             // The same preview again (a handle held still) keeps the document: a new one would
