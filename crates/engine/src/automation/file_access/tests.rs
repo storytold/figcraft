@@ -257,6 +257,18 @@ fn writing_through_a_file_link_outside_the_root_to_a_target_inside_it() {
 
 #[cfg(windows)]
 #[test]
+fn verbatim_unc_roots_are_opened_under_the_plain_unc_spelling() {
+    use super::ambient_root_path;
+    // cap-primitives mishandles the extended prefix on UNC roots when building
+    // paths for creation/rename/removal, so the handle is opened under the
+    // plain spelling; authorization keeps the canonical one.
+    assert_eq!(ambient_root_path(Path::new(r"\\?\UNC\server\share\out")), PathBuf::from(r"\\server\share\out"));
+    assert_eq!(ambient_root_path(Path::new(r"\\?\C:\work\out")), PathBuf::from(r"\\?\C:\work\out"));
+    assert_eq!(ambient_root_path(Path::new(r"\\server\share\out")), PathBuf::from(r"\\server\share\out"));
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_case_devices_and_streams() {
     let f = Fixture::new("windows");
     let r = f.rw();
