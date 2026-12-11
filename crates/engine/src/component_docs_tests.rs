@@ -47,15 +47,43 @@ fn a_set_link_shows_on_its_variants_instances_and_only_web_links_are_taken() {
     assert_eq!(docs_url(&s, inst), URL);
     // Anything but an http(s) link is refused and changes nothing.
     let before = s.doc().unwrap().clone();
-    for bad in [json!("javascript:alert(1)"), json!("ftp://example.com"), json!("example.com"), json!("https://"), json!(42)] {
+    // Malformed links a browser couldn't open are refused too, so every link taken opens.
+    let bad_links = [
+        json!("javascript:alert(1)"),
+        json!("ftp://example.com"),
+        json!("mailto:design@example.com"),
+        json!("example.com"),
+        json!("https://"),
+        json!("https://example.com/a<b"),
+        json!("https://exa|mple.com"),
+        json!("https://example.com/\"x\""),
+        json!(42),
+    ];
+    for bad in bad_links {
         assert!(s.execute("node.set", &json!({"id": set, "props": {"docsUrl": bad}})).is_err(), "{bad} is refused");
         assert_eq!(s.doc().unwrap(), &before, "a refused {bad} changes nothing");
     }
     // Only components and sets have one.
     assert!(s.execute("node.set", &json!({"id": inst, "props": {"docsUrl": URL}})).is_err());
+    // Plain web links with a path, query, fragment or port are taken.
+    for good in ["http://example.com", "https://example.com:8443/docs/button?tab=usage#states"] {
+        ok(&mut s, "node.set", json!({"id": v[0], "props": {"docsUrl": good}}));
+        assert_eq!(docs_url(&s, v[0]), good);
+    }
     // Agents read it.
     let read = ok(&mut s, "node.get", json!({"id": set}));
     assert_eq!(read["docsUrl"], URL, "{read}");
+}
+
+#[test]
+fn the_design_context_gives_the_link_the_instance_shows() {
+    let mut s = Session::new();
+    let (set, v, inst) = button_set(&mut s);
+    let own = "https://design.example.com/hover";
+    ok(&mut s, "node.set", json!({"id": v[1], "props": {"docsUrl": own}}));
+    let ctx = ok(&mut s, "inspect.designContext", json!({"ids": [inst]}));
+    assert_eq!(ctx["nodes"][0]["docsUrl"], own, "the variant's own link, not the set's: {ctx}");
+    assert_eq!(ctx["components"][set.to_string()]["docsUrl"], URL, "{ctx}");
 }
 
 #[test]

@@ -86,6 +86,7 @@ fn est_kind_bytes(kind: &NodeKind) -> usize {
             .saturating_add(docs_url.len())
             .saturating_add(props.len().saturating_mul(96))
             .saturating_add(prop_order.len().saturating_mul(32)),
+        NodeKind::ComponentSet { description, docs_url } => description.len().saturating_add(docs_url.len()),
         NodeKind::Instance { props, .. } => props.len().saturating_mul(96),
         _ => 0,
     }

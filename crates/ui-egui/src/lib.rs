@@ -144,6 +144,8 @@ mod comments_tests;
 #[cfg(test)]
 mod component_conflicts_tests;
 #[cfg(test)]
+mod component_docs_link_tests;
+#[cfg(test)]
 mod component_header_tests;
 #[cfg(test)]
 mod component_props_reorder_tests;

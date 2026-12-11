@@ -175,6 +175,8 @@ enum Act {
     Toggle(String),
     /// Hide the local component when publishing, or show it again.
     Hide(NodeId, bool),
+    /// Open a component's documentation link.
+    OpenDocs(String),
 }
 
 /// Stable egui id for the assets drag payload.
@@ -553,7 +555,7 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
                         if local { crate::right::menu_item_beside_checks(ui, label, "") } else { crate::right::menu_item(ui, label, "") }
                     };
                     if !item.docs_url.is_empty() && view(ui) {
-                        crate::component_panel::open_docs(ui.ctx(), &item.docs_url);
+                        *act = Some(Act::OpenDocs(item.docs_url.clone()));
                         ui.close();
                     }
                 });
@@ -764,6 +766,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 app.run("component.hideWhenPublishing", json!({"ids": [id], "on": on}));
             }
         }
+        Some(Act::OpenDocs(url)) => crate::component_panel::open_docs(app, &url),
         Some(Act::Toggle(id)) => {
             let mut c = collapsed;
             if !c.remove(&id) {

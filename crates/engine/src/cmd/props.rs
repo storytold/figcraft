@@ -1152,7 +1152,7 @@ fn apply_shape(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) ->
             let url = match v {
                 Value::Null => String::new(),
                 Value::String(s) if s.trim().is_empty() => String::new(),
-                Value::String(s) => crate::dev_resources::check_url(s).map_err(|e| bad(cmd, format!("docsUrl: {e}")))?,
+                Value::String(s) => crate::doc_urls::check_docs_url(s).map_err(|e| bad(cmd, format!("docsUrl: {e}")))?,
                 _ => return Err(bad(cmd, "docsUrl is an https:// or http:// link")),
             };
             match &mut doc.get_mut(id)?.kind {

@@ -225,6 +225,14 @@ fn layer(doc: &Document, id: NodeId, depth: usize, cap: usize, used: &mut Used) 
     if let Some(owner) = code_connect::owner(doc, id) {
         used.components.insert(owner);
     }
+    // The link this instance or variant shows, which can be a variant's own rather than the set's
+    // listed under `components` (a component's own is in `explicit` already).
+    if matches!(n.kind, NodeKind::Instance { .. } | NodeKind::Component { .. }) {
+        let (_, url) = crate::components::component_docs(doc, id);
+        if !url.is_empty() && out.get("explicit").and_then(|e| e.get("docsUrl")).is_none() {
+            out.insert("docsUrl".into(), json!(url));
+        }
+    }
     let connected = code(doc, id);
     // An instance built from a code component needs its call, not its layers.
     let stop = matches!(n.kind, NodeKind::Instance { .. }) && !connected.is_empty();

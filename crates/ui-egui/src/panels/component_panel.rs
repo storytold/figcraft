@@ -93,24 +93,25 @@ fn description_ui(app: &mut FigApp, ui: &mut Ui, id: NodeId, description: &str, 
     widgets::sublabels(ui, tr("Documentation link"), None);
     row(ui, 32.0, |ui| {
         let w = (ui.available_width() - widgets::PAD_RIGHT).max(60.0);
-        if let Some(new) = widgets::text_field(ui, Id::unique(("comp_docs_url", id)), docs_url, w, tr("Paste a link (https://…)")) {
+        if let Some(new) = widgets::text_field_named(ui, Id::unique(("comp_docs_url", id)), docs_url, w, tr("Documentation link")) {
             app.run("node.set", json!({"id": id, "props": {"docsUrl": new}}));
         }
     });
-    docs_link(ui, docs_url);
+    docs_link(app, ui, docs_url);
     ui.add_space(8.0);
 }
 
-/// Opens a component's documentation link in the browser. It comes from the file, so only a web
-/// link opens.
-pub(crate) fn open_docs(ctx: &egui::Context, url: &str) {
-    if figcraft_engine::doc_urls::openable(url) {
-        ctx.open_url(egui::OpenUrl::new_tab(url));
+/// Opens a component's documentation link in the browser, through the platform's opener. It
+/// comes from the file (or a library), so it opens only when it passes the same check that
+/// setting one does.
+pub(crate) fn open_docs(app: &mut FigApp, url: &str) {
+    if let Ok(url) = figcraft_engine::doc_urls::check_docs_url(url) {
+        app.services.open_url(&url);
     }
 }
 
 /// A component's documentation link as a row that opens it; nothing when it has none.
-pub(crate) fn docs_link(ui: &mut Ui, url: &str) {
+pub(crate) fn docs_link(app: &mut FigApp, ui: &mut Ui, url: &str) {
     if url.is_empty() {
         return;
     }
@@ -125,14 +126,14 @@ pub(crate) fn docs_link(ui: &mut Ui, url: &str) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if resp.on_hover_text(url).clicked() {
-            open_docs(ui.ctx(), url);
+            open_docs(app, url);
         }
     });
 }
 
 /// A component's description and documentation link (from
 /// [`figcraft_engine::components::component_docs`]), read-only.
-pub(crate) fn docs_ui(ui: &mut Ui, description: &str, url: &str) {
+pub(crate) fn docs_ui(app: &mut FigApp, ui: &mut Ui, description: &str, url: &str) {
     if !description.is_empty() {
         let t = Tokens::get(ui.ctx());
         ui.horizontal(|ui| {
@@ -140,7 +141,7 @@ pub(crate) fn docs_ui(ui: &mut Ui, description: &str, url: &str) {
             ui.add(egui::Label::new(egui::RichText::new(description).font(crate::theme::regular(11.0)).color(t.text_secondary)).wrap());
         });
     }
-    docs_link(ui, url);
+    docs_link(app, ui, url);
     ui.add_space(4.0);
 }
 
@@ -1015,7 +1016,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     // The main component's description and documentation link (the set's when the variant has none).
     let (description, url) = figcraft_engine::components::component_docs(doc, id);
     if !(description.is_empty() && url.is_empty()) {
-        docs_ui(ui, &description, &url);
+        docs_ui(app, ui, &description, &url);
     }
     // A nested instance inside a main component can expose its properties on the main's instances.
     if nested_in_main(doc, id) {

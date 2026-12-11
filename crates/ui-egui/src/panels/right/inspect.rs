@@ -250,7 +250,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     if !(description.is_empty() && url.is_empty()) {
         widgets::separator(ui);
         widgets::section_header(ui, tr("Component documentation"), &[], false);
-        crate::component_panel::docs_ui(ui, &description, &url);
+        crate::component_panel::docs_ui(app, ui, &description, &url);
     }
     crate::dev_mode::dev_resources_section(app, ui, &doc, first);
     crate::dev_mode::measurements_section(app, ui, &doc, &sel);
