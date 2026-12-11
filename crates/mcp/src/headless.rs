@@ -219,6 +219,11 @@ impl Headless {
         let (w, h) = crate::png_size(&bytes).unwrap_or((0, 0));
         match p.get("path").and_then(Value::as_str) {
             Some(path) => {
+                if let Some(parent) = std::path::Path::new(path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        figcraft_engine::file_access::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
                 figcraft_engine::file_access::write(path, &bytes).map_err(|e| e.to_string())?;
                 Ok(json!({"path": path, "width": w, "height": h, "bytes": bytes.len()}))
             }
@@ -284,6 +289,11 @@ impl Headless {
                 let (w, h) = crate::png_size(&bytes).unwrap_or((0, 0));
                 match p.get("path").and_then(Value::as_str) {
                     Some(path) => {
+                        if let Some(parent) = std::path::Path::new(path).parent() {
+                            if !parent.as_os_str().is_empty() {
+                                figcraft_engine::file_access::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                        }
                         figcraft_engine::file_access::write(path, &bytes).map_err(|e| e.to_string())?;
                         Ok(json!({"path": path, "width": w, "height": h}))
                     }
