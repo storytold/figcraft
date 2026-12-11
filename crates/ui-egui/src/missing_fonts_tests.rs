@@ -324,3 +324,36 @@ fn another_face_of_the_same_version_shows_its_postscript_names() {
     let here_ps = here.postscript.unwrap();
     assert!(shown.iter().any(|t| t.contains("FigCraftTest-Other") && t.contains(&here_ps)), "{shown:?}");
 }
+
+/// The open window names the stand-in a missing family draws in after it changes, also when no
+/// layer changes size (a fixed-size text box).
+#[test]
+fn the_open_window_follows_a_changed_stand_in() {
+    if !fonts_indexed() {
+        eprintln!("skipped: system fonts opted out");
+        return;
+    }
+    let family = "FigCraft Missing Window Stand-in";
+    let Some(target) = figcraft_text::family_names().into_iter().find(|f| figcraft_text::stand_in_family(family, "Regular").as_deref() != Some(f))
+    else {
+        eprintln!("skipped: no second font on this machine");
+        return;
+    };
+    let mut s = Session::new();
+    let id = s.execute("text.create", &json!({"text": "Hamburgefonstiv", "x": 0, "y": 0, "props": {"fontFamily": family}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    if let figcraft_doc::NodeKind::Text(t) = &mut s.doc_mut().unwrap().get_mut(figcraft_doc::NodeId(id)).unwrap().kind {
+        t.auto_resize = figcraft_doc::TextAutoResize::None;
+    }
+    let mut u = Ui::new(s);
+    u.app.run("text.missingFonts", json!({}));
+    u.frame(vec![]);
+    assert_eq!(listed(&u)["families"][0]["shownIn"], stand_in(family));
+    u.app.run("text.standIn", json!({"family": family, "use": [target]}));
+    u.frame(vec![]);
+    assert_eq!(listed(&u)["families"][0]["shownIn"], json!([target]));
+    u.app.run("text.clearStandIn", json!({"family": family}));
+    u.frame(vec![]);
+    assert_eq!(listed(&u)["families"][0]["shownIn"], stand_in(family));
+}

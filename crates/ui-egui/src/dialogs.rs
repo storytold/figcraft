@@ -17,6 +17,7 @@ use crate::theme::{Tokens, regular, semibold};
 mod batch_rename;
 mod color_profile;
 mod export;
+mod find;
 mod menu_input;
 
 pub use batch_rename::BatchRenameUi;
@@ -27,6 +28,10 @@ pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
 pub(crate) use export::{fig_exported, file_saved};
+use find::find_dialog;
+pub use find::{FindResult, FindUi};
+#[cfg(test)]
+pub(crate) use find::{replace_picked, search, step_to};
 use menu_input::menu_input_dialog;
 pub use menu_input::{MenuInput, SIMPLIFY_DEFAULT, simplify_tolerance};
 pub mod branch_ui;
@@ -44,20 +49,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Where a report goes.
 const ISSUES: &str = "https://github.com/storytold/figcraft/issues";
-
-/// Find and replace's layer types: the `edit.findReplace` `type` and its label.
-const FIND_TYPES: [(&str, &str); 10] = [
-    ("", tr_noop("All types")),
-    ("text", tr_noop("Text")),
-    ("frame", tr_noop("Frame")),
-    ("group", tr_noop("Group")),
-    ("section", tr_noop("Section")),
-    ("component", tr_noop("Component")),
-    ("instance", tr_noop("Instance")),
-    ("image", tr_noop("Image")),
-    ("shape", tr_noop("Shape")),
-    ("vector", tr_noop("Vector")),
-];
 
 /// What the desktop app says when its window couldn't open with `error` (no frame was drawn: the
 /// language is the one [`i18n::set`] picked from the preferences). `backend_set`: `WGPU_BACKEND`
@@ -446,67 +437,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     #[cfg(not(target_arch = "wasm32"))]
     agent_settings(app, ctx);
     crate::shortcuts_panel::show(app, ctx);
-    if let Some((mut find, mut replace)) = app.ui.find.clone() {
-        let mut open = true;
-        let mut action = None;
-        egui::Window::new(tr("Find and replace"))
-            .id(egui::Id::unique("Find and replace"))
-            .open(&mut open)
-            .anchor(Align2::LEFT_TOP, vec2(260.0, 120.0))
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.set_width(280.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut find).hint_text(tr("Find")).desired_width(260.0));
-                crate::widgets::select_all_on_focus(ui, &r, &find);
-                let r = ui.add(egui::TextEdit::singleline(&mut replace).hint_text(tr("Replace with")).desired_width(260.0));
-                crate::widgets::select_all_on_focus(ui, &r, &replace);
-                ui.horizontal(|ui| {
-                    if crate::widgets::checkbox(ui, app.ui.find_all_pages, tr("All pages")) {
-                        app.ui.find_all_pages = !app.ui.find_all_pages;
-                    }
-                    if crate::widgets::checkbox(ui, app.ui.find_names, tr("Layer names")) {
-                        app.ui.find_names = !app.ui.find_names;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    let shown = tr(FIND_TYPES.iter().find(|(id, _)| *id == app.ui.find_type).map_or("All types", |(_, label)| label));
-                    let resp = crate::widgets::dropdown(ui, shown, 120.0, None);
-                    crate::a11y::combo(&resp, tr("Layer type"), shown, crate::a11y::menu_open(&resp));
-                    crate::right::menu_popup(&resp).show(|ui| {
-                        for (id, label) in FIND_TYPES {
-                            if crate::right::menu_check(ui, app.ui.find_type == id, tr(label), "") {
-                                app.ui.find_type = id;
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Find")).clicked() {
-                        action = Some(false);
-                    }
-                    if ui.button(tr("Replace all")).clicked() {
-                        action = Some(true);
-                    }
-                });
-            });
-        if let Some(rep) = action
-            && !find.is_empty()
-        {
-            let scope = if app.ui.find_all_pages { "all" } else { "page" };
-            // Find and Replace all search the same layers, so Replace all changes what Find shows.
-            let mut p = json!({"find": find, "layerNames": app.ui.find_names, "scope": scope, "type": app.ui.find_type});
-            if rep {
-                p["replace"] = json!(replace);
-            }
-            let r = app.run("edit.findReplace", p);
-            if let Some(v) = r {
-                let n = v["matches"].as_array().map(|a| a.len()).unwrap_or(0);
-                app.toast(trn("{n} matches", n, &[]));
-            }
-        }
-        app.ui.find = if open { Some((find, replace)) } else { None };
-    }
+    find_dialog(app, ctx);
     batch_rename_dialog(app, ctx);
     menu_input_dialog(app, ctx);
     crate::variables_panel::show(app, ctx);
@@ -712,13 +643,30 @@ mod find_window_tests {
         let t = create(&mut s, "text.create", json!({"text": "Card", "x": 0, "y": 0}));
         let f = create(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 50, "height": 50, "name": "Card"}));
         let mut u = Ui::new(s);
-        u.app.ui.find = Some(("card".into(), "Tile".into()));
-        u.app.ui.find_type = "frame";
+        u.app.ui.find = Some(super::FindUi { find: "card".into(), replace: "Tile".into(), kind: "frame", ..Default::default() });
         click(&mut u, "Find");
         assert_eq!(u.app.session.ds().unwrap().selection, vec![f], "Find shows the frame");
         click(&mut u, "Replace all");
         let doc = u.app.session.doc().unwrap();
         assert_eq!(doc.node(f).unwrap().name, "Tile", "Replace all renames what Find showed");
         assert_eq!(doc.node(t).unwrap().kind.text().unwrap().characters, "Card", "the filter keeps text layers out");
+    }
+
+    /// With All pages the list holds the matches of every page, and stepping to one goes to its page.
+    #[test]
+    fn all_pages_results_step_across_pages() {
+        let mut s = Session::new();
+        let a = create(&mut s, "text.create", json!({"text": "cat", "x": 0, "y": 0}));
+        s.execute("page.add", &json!({"name": "Two"})).unwrap();
+        let b = create(&mut s, "text.create", json!({"text": "a cat", "x": 0, "y": 0}));
+        let mut u = Ui::new(s);
+        let mut f = super::FindUi { find: "cat".into(), all_pages: true, ..Default::default() };
+        super::search(&mut u.app, &mut f, false);
+        assert_eq!(f.results.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a, b]);
+        for (k, i) in [a, b].into_iter().enumerate() {
+            super::step_to(&mut u.app, &mut f, k);
+            assert_eq!(u.app.session.ds().unwrap().selection, vec![i], "step {k} goes to its page and selects it");
+            assert_eq!(f.results.len(), 2, "the list outlives the page change");
+        }
     }
 }

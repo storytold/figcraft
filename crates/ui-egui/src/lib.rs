@@ -91,6 +91,8 @@ mod emoji_font_tests;
 #[cfg(test)]
 mod eraser_bar_tests;
 #[cfg(test)]
+mod find_results_tests;
+#[cfg(test)]
 mod image_double_click_tests;
 #[cfg(test)]
 mod ink_bar_pens_tests;
@@ -859,13 +861,8 @@ pub struct UiState {
     /// The Design panel's Export section shows its preview.
     pub export_thumb: bool,
     pub zoom_menu: bool,
-    pub find: Option<(String, String)>,
-    /// Find and replace searches every page, not only the current one.
-    pub find_all_pages: bool,
-    /// Find and replace's layer type (an `edit.findReplace` `type`); empty for all types.
-    pub find_type: &'static str,
-    /// Find and replace also matches (and Replace all renames) layer names, not only text.
-    pub find_names: bool,
+    /// The Find and replace window, while open.
+    pub find: Option<dialogs::FindUi>,
     /// The Rename layers dialog (several layers), while open.
     pub batch_rename: Option<dialogs::BatchRenameUi>,
     pub left_collapsed: bool,
@@ -1067,9 +1064,6 @@ impl Default for UiState {
             export_thumb: false,
             zoom_menu: false,
             find: None,
-            find_all_pages: false,
-            find_type: "",
-            find_names: true,
             batch_rename: None,
             left_collapsed: false,
             nav_bar_out: false,

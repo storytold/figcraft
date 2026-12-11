@@ -1232,3 +1232,42 @@ impl PrototypeSettings {
         Some(if self.landscape() { Device { width: d.height, height: d.width, ..d } } else { d })
     }
 }
+
+/// Layer names from below `root` down to `id`, joined (the smart-animate matching key).
+pub fn name_path(doc: &crate::Document, root: NodeId, id: NodeId) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cur = id;
+    for _ in 0..1024 {
+        if cur == root {
+            parts.reverse();
+            return Some(parts.join("\u{1f}"));
+        }
+        let n = doc.node(cur)?;
+        parts.push(n.name.as_str());
+        cur = n.parent?;
+    }
+    None
+}
+
+/// Smart-animate pairs `(from layer, to layer)`: same name path below the two roots; repeated
+/// paths pair up in layer order. The player's transition and Motion's keyframes from two states
+/// both pair layers this way.
+pub fn match_layers(from: &crate::Document, from_root: NodeId, to: &crate::Document, to_root: NodeId) -> Vec<(NodeId, NodeId)> {
+    use std::collections::{HashMap, VecDeque};
+    let mut pool: HashMap<String, VecDeque<NodeId>> = HashMap::new();
+    for id in from.subtree(from_root).into_iter().skip(1) {
+        if let Some(p) = name_path(from, from_root, id) {
+            pool.entry(p).or_default().push_back(id);
+        }
+    }
+    let mut out = Vec::new();
+    for id in to.subtree(to_root).into_iter().skip(1) {
+        if let Some(p) = name_path(to, to_root, id)
+            && let Some(q) = pool.get_mut(&p)
+            && let Some(f) = q.pop_front()
+        {
+            out.push((f, id));
+        }
+    }
+    out
+}

@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::catalog::{MENU, SEP};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::a11y;
@@ -48,6 +48,10 @@ pub const UI_COMMANDS: &[&str] = &[
     "edit.copyLink",
     "file.copyId",
 ];
+
+/// Engine commands that need parameters whose values [`invoke`] asks for in a dialog, so the
+/// Actions palette offers them though no menu lists them.
+pub const ASKED_IN_UI: &[&str] = &["motion.fromStates"];
 
 /// Dev Mode (the Inspect tab) refuses command `id` from the menus, shortcuts, clipboard, the
 /// Pages list, the layers panel, files dropped on the canvas and the Assets panel: it edits the
@@ -134,13 +138,13 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.saveVersion" => crate::versions::start_save(app),
         "branch.create" => crate::versions::start_branch(app),
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,
-        "file.exportFramesPdf" => export_page_file(app, id, "pdf"),
-        "file.exportPrototypeHtml" => export_page_file(app, id, "html"),
+        "file.exportFramesPdf" => export_page_file(app, id, "pdf", json!({})),
+        "file.exportPrototypeHtml" => export_page_file(app, id, "html", json!({})),
         "file.exportMarkdown" => {
             let sel = app.session.selection();
             let doc = app.session.doc().ok();
             if matches!((doc, &sel[..]), (Some(d), [i]) if figcraft_engine::markdown_doc::document_of(d, *i).is_some()) {
-                export_page_file(app, id, "md");
+                export_page_file(app, id, "md", json!({}));
             } else {
                 app.toast(tr("Select a document to export it as Markdown"));
             }
@@ -195,7 +199,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 copy_file_id(app, uid);
             }
         }
-        "edit.findReplace" => app.ui.find = Some((String::new(), String::new())),
+        "edit.findReplace" => app.ui.find = Some(Default::default()),
         // The Actions palette invokes commands without parameters. These values are edited in
         // Preferences; sending an empty object would either fail or silently reset a preference.
         "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" => {
@@ -211,6 +215,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
         "vector.simplify" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify(crate::dialogs::SIMPLIFY_DEFAULT)),
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
+        "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
         "object.batchRename" => {
             let ids = app.session.selection();
             if !ids.is_empty() {
@@ -277,14 +282,15 @@ pub fn invoke(app: &mut FigApp, id: &str) {
     }
 }
 
-/// Every visible top-level frame of the page in one file (`id` writes it, `ext` names it), through
-/// a save dialog or a browser download: a PDF page each, or the prototype as HTML; or the selected
-/// document's Markdown. The toast counts what was left out.
-fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
+/// Every visible top-level frame of the page in one file (`id` writes it with `params`, `ext` names
+/// it), through a save dialog or a browser download: a PDF page each, or the prototype as HTML; the
+/// selected document's Markdown, or the page's Motion timeline as JSON. The toast counts what was
+/// left out.
+pub(crate) fn export_page_file(app: &mut FigApp, id: &str, ext: &str, params: Value) {
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
     let file = format!("{name}.{ext}");
     if app.services.downloads() {
-        if let Some(mut r) = app.run(id, json!({}))
+        if let Some(mut r) = app.run(id, params)
             && app.download(&file, &r)
         {
             r["name"] = json!(file);
@@ -294,7 +300,9 @@ fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
     }
     let id = id.to_string();
     app.pick_save(tr("Export"), &file, &[ext], move |app, p| {
-        if let Some(r) = app.run(&id, json!({"path": p.to_string_lossy()})) {
+        let mut params = params;
+        params["path"] = json!(p.to_string_lossy());
+        if let Some(r) = app.run(&id, params) {
             crate::dialogs::fig_exported(app, &r);
         }
     });

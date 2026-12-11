@@ -108,6 +108,29 @@ fn diamond_pixmap(g: &Gradient, opacity: f32) -> Option<Arc<Pixmap>> {
     Some(Arc::new(p))
 }
 
+/// Paint `paints` (bottom to top, each in its blend mode) over all of `pix`, as a layer with a
+/// `w`×`h` box placed by `to_pixmap` (local units → pixels of `pix`) would paint them if its shape
+/// covered `pix`: what anything taking that box and those fills, such as text, shows at each pixel.
+/// False, leaving `pix` as it was, when `to_pixmap` can't be inverted.
+pub fn fill_over(pix: &mut Pixmap, paints: &[Paint], w: f64, h: f64, to_pixmap: figcraft_geom::Affine, doc: &Document) -> bool {
+    let ts = crate::draw::ts_transform(to_pixmap);
+    let Some(inv) = ts.invert() else { return false };
+    let (pw, ph) = (pix.width() as f32, pix.height() as f32);
+    let mut corners = [Point::from_xy(0.0, 0.0), Point::from_xy(pw, 0.0), Point::from_xy(pw, ph), Point::from_xy(0.0, ph)];
+    inv.map_points(&mut corners);
+    let (x0, y0) = corners.iter().fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)));
+    let (x1, y1) = corners.iter().fold((f32::MIN, f32::MIN), |(x, y), p| (x.max(p.x), y.max(p.y)));
+    let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) else { return false };
+    let scale = to_pixmap.determinant().abs().sqrt();
+    for p in paints {
+        if let Some(prepared) = prepare(p, w, h, scale, doc) {
+            let paint = tiny_skia::Paint { shader: prepared.shader(), blend_mode: ts_blend(p.blend), ..Default::default() };
+            pix.fill_rect(rect, &paint, ts, None);
+        }
+    }
+    true
+}
+
 /// Build the shader for `paint` on a `w`×`h` local box shown at `scale` device pixels per unit
 /// (the resolution pattern tiles are drawn at). Returns `None` when the paint draws nothing
 /// (invisible, fully transparent, missing image or pattern source).

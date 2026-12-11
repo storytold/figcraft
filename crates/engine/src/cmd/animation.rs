@@ -69,16 +69,136 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             motion_timeline
         ),
         spec!(
+            "motion.fromStates",
+            "Keyframes from two states",
+            "{from, to, time?, duration?, ease?} (two top-level frames: every layer of `from` whose name path matches a layer of `to`, as smart animate pairs them, gets keyframes on each property that differs, its own value at `time` (0) and its match's at `time + duration` (300 ms), the segment eased by `ease` (EaseOut); the page's timeline grows to fit; refused when such a track already has a key inside the span; returns the keys added, the layers keyed and the layers left without a match)",
+            true,
+            from_states
+        ),
+        spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format, path?, svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)}",
+            "{page?, node?, format, path?, svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (`format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: json: the page's timeline (or `node`'s) as a versioned JSON file for developers, every animated layer by id and name with its keyframe tracks (time, value, each segment's easing as bezier control points or a spring's mass, stiffness and damping) and its clips (from, to, delay, duration, repeat, yoyo, easing), each track and clip with `visible` (hidden ones are kept); a page with no track or clip is refused; written to `path`, else returned as `text` → {format, layers} | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)}",
             false,
             motion_export
         ),
     ]
 }
 
+mod json;
 mod smil;
+
+/// The properties [`from_states`] keys: what smart animate tweens, plus stroke and text.
+const STATE_PROPERTIES: [AnimProperty; 12] = [
+    AnimProperty::Position,
+    AnimProperty::Rotation,
+    AnimProperty::Width,
+    AnimProperty::Height,
+    AnimProperty::Opacity,
+    AnimProperty::CornerRadius,
+    AnimProperty::FontSize,
+    AnimProperty::LineHeight,
+    AnimProperty::LetterSpacing,
+    AnimProperty::FillColor,
+    AnimProperty::StrokeColor,
+    AnimProperty::StrokeWeight,
+];
+
+/// `to`'s value of `prop`, in the unit `from`'s track takes: a line height or letter spacing set in
+/// px on one layer and in % on the other still compares and keys as one length.
+fn state_value(from: &figcraft_doc::Node, to: &figcraft_doc::Node, prop: AnimProperty) -> Option<motion::AnimValue> {
+    if !matches!(prop, AnimProperty::LineHeight | AnimProperty::LetterSpacing) {
+        return motion::base_value(to, prop);
+    }
+    let mut probe = to.clone();
+    probe.motion = NodeMotion::default();
+    probe.motion.ensure_track(prop).unit = motion::text_unit(from, prop);
+    motion::text_base_value(&probe, prop, &LaidOutText).map(motion::AnimValue::Scalar)
+}
+
+fn from_states(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "motion.fromStates";
+    let from = req_id(CMD, p, "from")?;
+    let to = req_id(CMD, p, "to")?;
+    let time = num(p, "time").unwrap_or(0.0).max(0.0) as u32;
+    let duration = num(p, "duration").unwrap_or(300.0);
+    if duration.is_nan() || duration < 1.0 {
+        return Err(bad(CMD, "`duration` must be at least 1 ms"));
+    }
+    let end = time.saturating_add(duration as u32);
+    if end > motion::TimelineSettings::MAX_DURATION_MS {
+        return Err(bad(CMD, format!("the keys must end within {} ms", motion::TimelineSettings::MAX_DURATION_MS)));
+    }
+    let ease = parse::<Ease>(CMD, p, "ease")?.unwrap_or(Ease::EaseOut).sanitized();
+    let doc = s.doc()?;
+    for id in [from, to] {
+        doc.node(id).ok_or(EngineError::NoNode(id))?;
+        if doc.top_level_frame(id) != Some(id) {
+            return Err(bad(CMD, format!("{} is not a top-level frame", id.0)));
+        }
+    }
+    if from == to {
+        return Err(bad(CMD, "`from` and `to` must be two different frames"));
+    }
+    let page = doc.page_of(from).ok_or(EngineError::NoNode(from))?;
+    let pairs = figcraft_doc::proto::match_layers(doc, from, doc, to);
+    let matched: std::collections::HashSet<_> = pairs.iter().map(|(f, _)| *f).collect();
+    let unmatched: Vec<u64> = doc.subtree(from).into_iter().skip(1).filter(|id| !matched.contains(id)).map(|id| id.0).collect();
+    // Every key is worked out before anything is written.
+    let mut keys = Vec::new();
+    for (f, t) in &pairs {
+        let (Some(a), Some(b)) = (doc.node(*f), doc.node(*t)) else { continue };
+        for prop in STATE_PROPERTIES {
+            if motion::refusal(a, prop).is_some() {
+                continue;
+            }
+            let start = motion::keyframed_value_at(a, prop, time as f64).or_else(|| layout_value(a, prop));
+            let (Some(start), Some(mut stop)) = (start, state_value(a, b, prop)) else { continue };
+            // Rotation turns the short way round, as smart animate does.
+            if let (AnimProperty::Rotation, Some(x), Some(y)) = (prop, start.scalar(), stop.scalar()) {
+                stop = motion::AnimValue::Scalar(x + (y - x + 180.0).rem_euclid(360.0) - 180.0);
+            }
+            if start != stop && start.is_finite() && stop.is_finite() {
+                // A key already inside the span would split the new segment and its easing: refused,
+                // nothing written, rather than deleting the user's keys.
+                if let Some(k) = a.motion.track(prop).and_then(|t| t.keys.iter().find(|k| k.time_ms > time && k.time_ms < end)) {
+                    return Err(bad(
+                        CMD,
+                        format!("layer {} already has a {} key at {} ms, between {time} and {end} ms", f.0, prop.name(), k.time_ms),
+                    ));
+                }
+                keys.push((*f, prop, start, stop));
+            }
+        }
+    }
+    let mut settings = doc.timelines.get(&page).copied().unwrap_or_default();
+    let doc = s.doc_mut()?;
+    let mut layers = std::collections::BTreeSet::new();
+    for (id, prop, start, stop) in &keys {
+        let Some(n) = doc.node_mut(*id) else { continue };
+        let unit = motion::text_unit(n, *prop);
+        let track = n.motion.ensure_track(*prop);
+        track.unit = unit;
+        track.set_key(time, *start, Some(ease));
+        track.set_key(end, *stop, None);
+        layers.insert(*id);
+    }
+    for id in &layers {
+        if let Some(n) = doc.node_mut(*id) {
+            n.motion.normalize();
+        }
+    }
+    if end > settings.duration_ms {
+        settings.duration_ms = end;
+        doc.timelines.insert(page, settings.sanitized());
+        doc.mark_dirty([page]);
+    }
+    doc.mark_dirty(layers.iter().copied());
+    let keyed: Vec<u64> = layers.iter().map(|id| id.0).collect();
+    Ok(
+        json!({"added": keys.len() * 2, "layers": layers.len(), "keyedLayers": keyed, "unmatched": unmatched.len(), "unmatchedLayers": unmatched, "end": end}),
+    )
+}
 
 /// The property a name picks (`Opacity`, `Position`, `Stop 2 color`…), case-insensitively.
 fn prop_param(cmd: &str, p: &Value) -> Result<AnimProperty> {
@@ -447,11 +567,12 @@ fn motion_timeline(s: &mut Session, p: &Value) -> Result<Value> {
 fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "motion.export";
     let format = req_string(CMD, p, "format")?;
+    let as_json = format.trim().eq_ignore_ascii_case("json");
     if format.trim().eq_ignore_ascii_case("svg") {
         return smil::export(s, p);
     }
-    if !format.trim().eq_ignore_ascii_case("css") {
-        return Err(bad(CMD, format!("`format` must be css or svg, not `{format}`")));
+    if !as_json && !format.trim().eq_ignore_ascii_case("css") {
+        return Err(bad(CMD, format!("`format` must be css, json or svg, not `{format}`")));
     }
     let doc = s.doc()?;
     let node = opt_id(CMD, p, "node")?;
@@ -473,6 +594,21 @@ fn motion_export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(n) => vec![n],
         None => motion::animated_nodes(doc, page),
     };
+    if as_json {
+        let file = json::timeline(doc, page, node, &ids)?;
+        let layers = file["layers"].as_array().map_or(0, Vec::len);
+        let text = serde_json::to_string_pretty(&file).map_err(|e| EngineError::Other(e.to_string()))?;
+        let mut r = json!({"format": "json", "layers": layers});
+        match string(p, "path") {
+            Some(path) => {
+                super::file::write(&path, text.as_bytes())?;
+                r["path"] = json!(path);
+                r["bytes"] = json!(text.len());
+            }
+            None => r["text"] = json!(text),
+        }
+        return Ok(r);
+    }
     let out = crate::codegen::keyframes::motion_css(doc, page, &ids);
     if out.layers == 0 && out.warnings.is_empty() {
         let why = node.map_or_else(|| "nothing on this page has an animation".to_string(), |n| format!("layer {} has no animation", n.0));
@@ -734,6 +870,87 @@ mod tests {
         assert!((px(layer0) - auto_px).abs() < 1e-9 && (px(run0) - 20.0).abs() < 1e-9, "{layer0:?} {run0:?}");
         let (layer1, run1) = at(1000.0);
         assert!((px(layer1) - (auto_px + 5.0)).abs() < 1e-9 && (px(run1) - 25.0).abs() < 1e-9, "{layer1:?} {run1:?}");
+    }
+
+    /// Two frames holding a "Card" that moves, widens and fades, and an "Extra" only the first has.
+    fn two_states() -> (Session, figcraft_doc::NodeId, figcraft_doc::NodeId, figcraft_doc::NodeId, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+        let mut s = Session::new();
+        let mut make = |cmd: &str, p: serde_json::Value| figcraft_doc::NodeId(s.execute(cmd, &p).expect(cmd)["id"].as_u64().expect("id"));
+        let a = make("frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300}));
+        let b = make("frame.create", json!({"x": 500, "y": 0, "width": 400, "height": 300}));
+        let card = make(
+            "shape.rectangle",
+            json!({"parent": a, "x": 10, "y": 20, "width": 100, "height": 50, "props": {"name": "Card", "fills": ["#FF0000"]}}),
+        );
+        let target = make(
+            "shape.rectangle",
+            json!({"parent": b, "x": 560, "y": 20, "width": 180, "height": 50, "props": {"name": "Card", "fills": ["#FF0000"], "opacity": 0.4}}),
+        );
+        let extra = make("shape.rectangle", json!({"parent": a, "x": 10, "y": 200, "width": 20, "height": 20, "props": {"name": "Extra"}}));
+        (s, a, b, card, target, extra)
+    }
+
+    #[test]
+    fn two_states_key_only_what_differs_and_play_into_the_second() {
+        use figcraft_doc::anim::motion::{self, AnimProperty};
+        let (mut s, a, b, card, target, extra) = two_states();
+        let page = s.page().expect("a page");
+        let undo_depth = s.ds().expect("ds").history.undo.len();
+        let out = s.execute("motion.fromStates", &json!({"from": a.0, "to": b.0})).expect("keys");
+        assert_eq!(s.ds().expect("ds").history.undo.len(), undo_depth + 1, "one undo step");
+        assert_eq!(out["unmatched"], 1);
+        assert_eq!(out["unmatchedLayers"], json!([extra.0]));
+
+        let doc = s.doc().expect("doc");
+        let n = doc.node(card).expect("card");
+        let mut props: Vec<AnimProperty> = n.motion.tracks.iter().map(|t| t.property).collect();
+        props.sort();
+        assert_eq!(props, [AnimProperty::Position, AnimProperty::Width, AnimProperty::Opacity]);
+        for t in &n.motion.tracks {
+            assert_eq!(t.keys.iter().map(|k| k.time_ms).collect::<Vec<_>>(), [0, 300], "{:?}", t.property);
+            assert_eq!(t.keys[0].easing, motion::Ease::EaseOut);
+        }
+        assert!(doc.node(extra).expect("extra").motion.is_empty(), "an unmatched layer takes no keys");
+
+        // Played to the end, the card is the second frame's.
+        let end = motion::evaluate(doc, page, 300.0);
+        let (played, goal) = (end.node(card).expect("card"), doc.node(target).expect("target"));
+        assert_eq!((played.width, played.opacity), (goal.width, goal.opacity));
+        assert_eq!(motion::base_position(played), motion::base_position(goal), "at the same place in its frame");
+        let start = motion::evaluate(doc, page, 0.0);
+        assert_eq!(motion::base_position(start.node(card).expect("card")), motion::base_position(n), "no jump at the first key");
+
+        s.undo().expect("undo");
+        assert!(s.doc().expect("doc").node(card).expect("card").motion.is_empty(), "one undo takes every key back");
+    }
+
+    #[test]
+    fn two_states_grow_the_timeline_and_refuse_what_is_not_two_frames() {
+        let (mut s, a, b, card, ..) = two_states();
+        let page = s.page().expect("a page");
+        s.execute("motion.fromStates", &json!({"from": a.0, "to": b.0, "time": 1900, "duration": 600, "ease": "Linear"})).expect("keys");
+        assert_eq!(s.doc().expect("doc").timelines.get(&page).map(|t| t.duration_ms), Some(2500), "the timeline reaches the last key");
+        for bad in [json!({"from": a.0, "to": a.0}), json!({"from": card.0, "to": b.0}), json!({"from": a.0, "to": b.0, "duration": 0})] {
+            assert!(s.execute("motion.fromStates", &bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A key already inside the span would cut the generated segment short: the command refuses and
+    /// leaves every track as it was; outside the span, the user's keys stay beside the new ones.
+    #[test]
+    fn two_states_refuse_a_key_inside_the_span_and_keep_those_outside() {
+        let (mut s, a, b, card, ..) = two_states();
+        s.execute("motion.keyframe", &json!({"ids": [card.0], "property": "Opacity", "time": 150, "value": {"Scalar": 0.9}})).expect("key");
+        let before = s.doc().expect("doc").node(card).expect("card").motion.clone();
+        let err = s.execute("motion.fromStates", &json!({"from": a.0, "to": b.0})).expect_err("refused");
+        assert!(err.to_string().contains("150"), "{err}");
+        assert_eq!(s.doc().expect("doc").node(card).expect("card").motion, before, "nothing written");
+
+        let out = s.execute("motion.fromStates", &json!({"from": a.0, "to": b.0, "time": 500})).expect("after the key");
+        assert_eq!(out["keyedLayers"], json!([card.0]));
+        let n = s.doc().expect("doc").node(card).expect("card");
+        let opacity = n.motion.track(figcraft_doc::anim::motion::AnimProperty::Opacity).expect("opacity");
+        assert_eq!(opacity.keys.iter().map(|k| k.time_ms).collect::<Vec<_>>(), [150, 500, 800]);
     }
 
     /// A 100×50 rectangle at (10, 20) on a 1 s timeline, its id and the layer's node id.
@@ -1091,6 +1308,92 @@ mod tests {
         let r = s.execute("motion.export", &json!({"format": "css"})).expect("the warnings, not an error");
         assert_eq!((r["layers"].as_u64(), r["text"].as_str()), (Some(0), Some("")));
         assert!(r["warnings"].to_string().contains("Gradient start"), "{r}");
+    }
+
+    fn json_of(s: &mut Session, p: serde_json::Value) -> serde_json::Value {
+        let r = s.execute("motion.export", &p).expect("export");
+        assert_eq!(r["format"], "json");
+        serde_json::from_str(r["text"].as_str().expect("text")).expect("valid JSON")
+    }
+
+    #[test]
+    fn json_carries_every_keyframe_easing_and_clip_with_its_layer() {
+        let (mut s, id) = card();
+        s.execute("shape.rectangle", &json!({"x": 200, "y": 0, "width": 10, "height": 10})).expect("still layer");
+        key(&mut s, &id, "Opacity", 0, json!({"Scalar": 0.0}));
+        key(&mut s, &id, "Opacity", 400, json!({"Scalar": 1.0}));
+        ease(&mut s, &id, "Opacity", json!({"CustomBezier": [0.25, 0.1, 0.25, 1.0]}));
+        for (t, v) in [(0, 0.0), (300, 45.0), (600, 90.0)] {
+            key(&mut s, &id, "Rotation", t, json!({"Scalar": v}));
+        }
+        ease(&mut s, &id, "Rotation", json!({"CustomSpring": {"elasticity": 0.5, "mass": 2.0}}));
+        let cid = s.execute("motion.clip", &json!({"ids": [id], "kind": "Position", "time": 100})).expect("clip")["clips"][0]["id"].clone();
+        let node = figcraft_doc::NodeId(id.as_u64().expect("id"));
+        let mut c = s.doc().expect("doc").node(node).expect("layer").motion.clips[0].clone();
+        (c.repeat, c.yoyo) = (figcraft_doc::anim::motion::ClipRepeat::Times(3), true);
+        s.execute("motion.clipUpdate", &json!({"node": id, "id": cid, "clip": c})).expect("clip update");
+
+        let out = json_of(&mut s, json!({"format": "json"}));
+        assert_eq!(out["format"], "figcraft.motion");
+        assert!(out["version"].as_u64().is_some_and(|v| v >= 1));
+        assert_eq!(out["timeline"]["duration_ms"], 1000);
+        let layers = out["layers"].as_array().expect("layers");
+        assert_eq!(layers.len(), 1, "only the animated layer");
+        let l = &layers[0];
+        assert_eq!((&l["id"], l["name"].as_str()), (&id, Some("Card")));
+
+        let track = |name: &str| l["tracks"].as_array().and_then(|t| t.iter().find(|t| t["property"] == name)).cloned().expect(name);
+        let keys = track("Opacity")["keyframes"].as_array().cloned().expect("keys");
+        let times: Vec<_> = keys.iter().map(|k| (k["time_ms"].as_u64(), k["value"].as_f64())).collect();
+        assert_eq!(times, [(Some(0), Some(0.0)), (Some(400), Some(1.0))]);
+        assert_eq!(keys[0]["easing"]["type"], "bezier");
+        assert_eq!(keys[0]["easing"]["points"], json!([0.25, 0.1, 0.25, 1.0]));
+        assert!(keys[1].get("easing").is_none(), "the last key starts no segment");
+
+        let keys = track("Rotation")["keyframes"].as_array().cloned().expect("keys");
+        assert_eq!(keys.len(), 3);
+        let spring = &keys[0]["easing"];
+        assert_eq!((spring["type"].as_str(), spring["mass"].as_f64()), (Some("spring"), Some(2.0)));
+        assert!(spring["stiffness"].as_f64().is_some_and(|k| k > 0.0) && spring["damping"].as_f64().is_some_and(|c| c > 0.0));
+        assert_eq!(keys[1]["easing"]["type"], "bezier", "an unset segment is linear");
+
+        let clips = l["clips"].as_array().expect("clips");
+        assert_eq!(clips.len(), 1);
+        let c = &clips[0];
+        assert_eq!((&c["id"], c["kind"].as_str(), c["delay_ms"].as_u64()), (&cid, Some("Position"), Some(100)));
+        assert_eq!((c["repeat"].as_u64(), c["yoyo"].as_bool()), (Some(3), Some(true)));
+        assert!(c["duration_ms"].as_u64().is_some_and(|d| d > 0) && c["easing"]["type"].is_string());
+        assert_ne!(c["from"], c["to"], "a slide moves the layer");
+    }
+
+    #[test]
+    fn json_refuses_an_empty_timeline_keeps_hidden_tracks_and_clips_and_writes_to_a_path() {
+        let (mut s, id) = card();
+        let err = s.execute("motion.export", &json!({"format": "json"})).expect_err("nothing animates").to_string();
+        assert!(err.contains("nothing on this page has an animation"), "{err}");
+        key(&mut s, &id, "Opacity", 0, json!({"Scalar": 0.0}));
+        key(&mut s, &id, "Opacity", 400, json!({"Scalar": 1.0}));
+        s.execute("motion.track", &json!({"node": id, "property": "Opacity", "visible": false})).expect("hide");
+        let cid = s.execute("motion.clip", &json!({"ids": [id], "kind": "Scale"})).expect("clip")["clips"][0]["id"].clone();
+        let node = figcraft_doc::NodeId(id.as_u64().expect("id"));
+        let mut c = s.doc().expect("doc").node(node).expect("layer").motion.clips[0].clone();
+        c.visible = false;
+        s.execute("motion.clipUpdate", &json!({"node": id, "id": cid, "clip": c})).expect("hide clip");
+        let out = json_of(&mut s, json!({"format": "json"}));
+        let l = &out["layers"][0];
+        let track = &l["tracks"][0];
+        assert_eq!((&l["id"], track["property"].as_str(), track["visible"].as_bool()), (&id, Some("Opacity"), Some(false)));
+        assert_eq!(track["keyframes"].as_array().map(Vec::len), Some(2), "a hidden track keeps its keyframes");
+        assert_eq!((&l["clips"][0]["id"], l["clips"][0]["visible"].as_bool()), (&cid, Some(false)));
+
+        let dir = std::env::temp_dir().join(format!("figcraft-motion-json-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("motion.json");
+        let r = s.execute("motion.export", &json!({"format": "JSON", "path": path.to_string_lossy()})).expect("write");
+        assert!(r.get("text").is_none());
+        let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).expect("written")).expect("valid JSON");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(file["layers"][0]["id"], id);
     }
 
     #[test]

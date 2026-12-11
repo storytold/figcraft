@@ -532,6 +532,26 @@ whatever FigCraft's settings say, as above.
   (`{families: [{family, layers, source, shownIn}]}`); their text draws in a fallback font, the
   families `shownIn` names in the styles the text is set in (a close stand-in such as Inter for
   SF Pro, else the default face's; usually one).
+  `text.standIn {"family": "SF Pro", "use": ["Pretendard", "Inter"]}` draws a missing family in
+  the first installed family of `use` (best first), ahead of the built-in stand-ins and the default
+  face, for the rest of the session; it replaces what was set for that family, and auto-sizing text
+  in it fits the new face in every open document (`refitted` lists the active one's layers), and
+  in the states their undo and redo go back to (`{family, use, drawsWith, from, notInstalled,
+  refitted}`). A stand-in is a setting of the session, not an edit: it is no undo step, and undo
+  doesn't take it back (`text.clearStandIn` does). In a batch or script the text fits as soon as
+  the step succeeds, so later steps (an export) see it as it draws; a batch or script that fails
+  puts the stand-ins it set or cleared back with its documents. A live file you may only view
+  keeps the text boxes its session has. Only what
+  draws changes: the family stays in `text.missingFonts` and the Missing fonts window (`shownIn`
+  names the stand-in) and the layers keep its name. It is refused when `family` is installed, when
+  none of `use` is, for an empty or overlong name, or when `family` is among `use`.
+  `text.standIns` lists what is set (`{standIns: [{family, use, drawsWith, from: environment|command}],
+  notes}`: `drawsWith` is null when none of `use` is installed, so the built-in stand-in or the
+  default face draws, and `notes` says why entries of the environment variable were ignored, and
+  which of them name no installed family). The Missing fonts window follows a stand-in change.
+  `text.clearStandIn {family}` or `{all: true}` drops them again (`{cleared, refitted}`).
+  `FIGCRAFT_FONT_STAND_INS="SF Pro=Pretendard,Inter;Menlo=JetBrains Mono"` sets stand-ins when
+  fonts are first indexed ([cli.md](cli.md) has its format); `text.clearStandIn` clears those too.
   `font.replace {"from": {"family": "Helvetica Neue"}, "to": {"family": "Inter"}}` sets every text
   layer (instance layers included), styled range and text style in `from` in the installed family
   `to`, in one undo step (`edit.undo` takes it all back); auto-sizing text then fits the new font.
@@ -674,6 +694,63 @@ whatever FigCraft's settings say, as above.
   and a segment whose properties ease differently is sampled into linear stops. Gradient and
   stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
   0 and nothing is written. Without `path` the CSS comes back as `text`.
+- **Motion as JSON**: `motion.export {format: "json", page?, node?, path?}` writes the page's
+  timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the
+  app, File ▸ Export… lists it as Motion timeline as JSON when the page has an animation. It
+  returns `{format: "json", layers}` with the file as `text`, or `path` and `bytes` when written.
+  A page (or `node`) with no keyframe track or clip is refused,
+  saying so. The file, version 1:
+
+  ```json
+  {
+    "format": "figcraft.motion",
+    "version": 1,
+    "page": {"id": 1, "name": "Page 1"},
+    "timeline": {"duration_ms": 3000, "fps": 60, "loop": false},
+    "layers": [{
+      "id": 2, "name": "Card",
+      "tracks": [{
+        "property": "Opacity", "visible": true,
+        "keyframes": [
+          {"time_ms": 0, "value": 0, "easing": {"type": "bezier", "name": "Ease out", "points": [0, 0, 0.58, 1]}},
+          {"time_ms": 400, "value": 1}
+        ]
+      }],
+      "clips": [{
+        "id": 0, "kind": "Position", "mode": "in", "from": {"x": 0, "y": 100}, "to": {"x": 0, "y": 0},
+        "delay_ms": 100, "duration_ms": 500, "repeat": 1, "yoyo": false, "visible": true,
+        "easing": {"type": "spring", "name": "Bouncy", "mass": 1, "stiffness": 572.99585, "damping": 14.3624, "elasticity": 0.7}
+      }]
+    }]
+  }
+  ```
+
+  - `version` goes up only when a reader of an older version would misread the file; new keys
+    may appear without it. Layers come in layer order (parents before children), with
+    all their tracks and clips. Each track and clip has `visible`: a hidden one (its eye turned
+    off in the timeline) is kept with `false` and plays nothing.
+  - `property` is the timeline row's name, as the `motion.*` commands take it (`Position`,
+    `Corner radius`, `Stop 1 color`…). `Line height` and `Letter spacing` tracks add `unit`
+    (`px` or `%`).
+  - `value` is a number, `{x, y}` (position and size in px, scale as a factor, gradient handles in
+    the layer's unit box) or a colour `{r, g, b, a}` with components from 0 to 1. Rotation is in
+    degrees, counter-clockwise positive; opacity runs from 0 to 1.
+  - A keyframe's `easing` shapes the segment from it to the next keyframe, so the last keyframe
+    has none. `type` is `bezier` (`points` are the CSS `cubic-bezier()` control points
+    `[x1, y1, x2, y2]`; linear is `[0, 0, 1, 1]`), `spring` or `hold` (the value jumps at the next
+    keyframe). `name` is the preset's name, or Custom bezier or Custom spring.
+  - A spring's `mass`, `stiffness` and `damping` take the segment's length as the unit of time:
+    the value follows the spring's step response from 0 to 1 over the segment, settled to 0.1% at
+    its end (and nudged onto the next value there). For a segment of `d` seconds, a simulation
+    in seconds takes the same mass, `stiffness / d²` and `damping / d`. `elasticity` is the
+    single setting they come from.
+  - A clip plays from `from` to `to` over `duration_ms`, starting `delay_ms` into the timeline,
+    `repeat` times (a number, or `"infinite"` until the timeline ends); with `yoyo`, every
+    second cycle plays backwards. Its easing applies to each cycle, with a spring's time unit the
+    cycle. A clip changes the layer as it is, or as its tracks animate it: Position adds `{x, y}`
+    in px, Scale and Size multiply (a factor per axis), Rotation adds degrees and Opacity
+    multiplies the opacity (`from` and `to` are numbers for those two). `mode` (`in`, `out`,
+    `custom`) says how the clip was set up: in ends at the layer as it is, out starts there.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -1906,8 +1983,17 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
 - **Text on a path**: `text.onPath {text?, path?, start?, flip?}` (default: the selected text layer
   and the other selected layer) puts a text layer on a vector's or shape's path: the text takes the
   path layer's place, transform and box, and the path layer is removed (`edit.undo` brings it back).
-  The text also takes the path layer's effects when it has any, and its fills when one of them
-  shows, each with its style and variable bindings; otherwise the text keeps its own.
+  The text also takes the path layer's effects when it has any, and its fills when text in them
+  shows where it goes: the fills it draws (a fill at no opacity, or a gradient whose stops are all
+  clear, draws nothing), laid bottom to top over what the canvas draws behind the path layer at 32
+  places along the way the text runs from `start` (the other way with `flip`; centred or
+  right-aligned text from half or all of its width before it; only as far as the text reaches when
+  a font lays it out), each sampled a quarter and half a
+  font size above the path on the side the glyphs stand, come out at least
+  0.15 away from it in OKLab at each of four places within the first two font sizes and at nine in
+  ten of them all. A
+  gradient or image is judged by the colour it paints at each of those places, as it would on the
+  text, which takes the path layer's box; a fill in a blend mode other than normal never counts. The fills go with their style and variable bindings; otherwise the text keeps its own.
   The baseline follows the path from `start` (0..1 of its length); the text's horizontal alignment
   places it there (left starts, centre centres, right ends at it); `flip` runs it on the other side
   the other way. Glyphs past an open path's end are hidden; a closed path (ellipse, rectangle) wraps
@@ -1918,7 +2004,8 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   (PDF too: not selectable); underline and strikethrough aren't drawn on a path. With the tool
   `tool.textOnPath`, a `pointer` press within 6 screen pixels of a shape's or vector's first
   subpath puts a new, empty text layer on it, starting at the press, and starts typing: the text
-  also takes the path layer's constraints and effects, and its fills when one of them shows. Ending
+  also takes the path layer's constraints and effects, and its fills by the same rule (else the
+  usual text fill: black, or white where most of what is drawn behind the first glyphs is dark). Ending
   the edit with nothing typed puts the path layer back with no undo step. Locked layers and layers
   inside instances are skipped.
 - **Pattern fills**: `fill.pattern {source (layer id), ids?, index?, tile? (grid|horizontalHex|
