@@ -111,23 +111,39 @@ struct Scan {
     findings: Vec<Finding>,
     truncated: bool,
     whole_page: bool,
-    /// Every layer looked at, flattened, with the name it had at the Check: a Check
-    /// remembers these as the scope its Fix may touch.
-    views: Vec<(u64, String)>,
+    /// Every layer looked at, flattened, as (id, name at the Check, scope root id): a
+    /// Check remembers these as the scope its Fix may touch. The root is the selected
+    /// layer the entry was reached from, or, on a whole-page scan, its top-level layer.
+    views: Vec<(u64, String, u64)>,
     /// The document the scan ran in (see [`active_document`]), if it answered.
     document: Option<u64>,
-    /// A cheap signature of the page contents at scan time (see [`Fingerprint`]).
+    /// A signature of each scope root's contents at scan time (see [`Fingerprint`]).
     fingerprint: Fingerprint,
 }
 
-/// A cheap signature of the page at Check time — the page's layer total and the first
-/// layers' names — against a document replaced on disk under the same tab and document
-/// id. The strongest page signature the allowed commands can take (`node.find`'s total
-/// and `node.get` names); see [`fingerprint_matches`].
+/// How many of a root's first layers (depth-first) a root print samples.
+const SENTINELS_PER_ROOT: usize = 8;
+
+/// At most this many sentinel names are read from layers outside the checked scope;
+/// names of checked layers themselves are already known and never cost a read.
+const SENTINEL_READ_BUDGET: usize = 256;
+
+/// One scope root's signature: every descendant count under it and its first
+/// [`SENTINELS_PER_ROOT`] layers (id, and the name sampled for it when one was read).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RootPrint {
+    root: u64,
+    total: Option<u64>,
+    first: Vec<(u64, Option<String>)>,
+}
+
+/// A signature of the checked roots' contents at Check time — per root, its descendant
+/// total and first layers — against a document replaced on disk under the same tab and
+/// document id, and against roots moved or deleted since. Root-scoped (not page-scoped),
+/// so switching pages does not disturb it; see [`fingerprints_match`].
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Fingerprint {
-    total: Option<u64>,
-    sentinels: Vec<(u64, String)>,
+    roots: Vec<RootPrint>,
 }
 
 /// The layers one Check looked at, with the name each had then: the only layers a later
@@ -135,15 +151,16 @@ struct Fingerprint {
 /// so the expected name is what binds the scope to the document it was checked in.
 #[derive(Clone, Debug, PartialEq)]
 struct Scope {
-    views: Vec<(u64, String)>,
+    views: Vec<(u64, String, u64)>,
     whole_page: bool,
     truncated: bool,
     /// The document the Check ran in: a Fix in any other document renames nothing, even
     /// where ids and names happen to match (`None`: checked before a document id could
     /// be bound, bound to no document at all).
     document: Option<u64>,
-    /// The page signature at Check time: a Fix whose page no longer matches it (the
-    /// file was replaced on disk under the same tab and document id) renames nothing.
+    /// The roots' signature at Check time: a Fix whose roots no longer match it (the
+    /// file was replaced on disk under the same tab and document id, or a root moved
+    /// or was deleted) renames nothing.
     fingerprint: Fingerprint,
 }
 
@@ -227,30 +244,90 @@ fn scope_belongs(scope: &Scope, active: Option<u64>) -> bool {
     scope.document.is_some() && scope.document == active
 }
 
-/// The current page's layer total, if the host answers it (`node.find` at limit 0
-/// returns just the count): one half of the page signature.
-fn page_total() -> Option<u64> {
-    call("node.find", &json!({"limit": 0})).ok()?.get("total").and_then(Value::as_u64)
-}
-
 /// The name layer `id` carries now, or `None` when it no longer exists.
 fn layer_name(id: u64) -> Result<Option<String>> {
     let node = call("node.get", &json!({"id": id, "fields": ["name"]}))?;
     Ok(if node["id"].as_u64() == Some(id) { Some(node["name"].as_str().unwrap_or_default().to_string()) } else { None })
 }
 
-/// Whether the page measured now (`total`, sentinel names) is still the page `expected`
-/// was taken from: the same total, and every sentinel layer still carrying its checked
-/// name. Anything unmeasurable or different — the file replaced on disk under the same
-/// tab and document id, for instance — does not match.
-fn fingerprint_matches(expected: &Fingerprint, total: Option<u64>, sentinels: &[(u64, Option<String>)]) -> bool {
-    expected.total == total
-        && expected.sentinels.len() == sentinels.len()
-        && expected
-            .sentinels
-            .iter()
-            .zip(sentinels.iter())
-            .all(|((expected_id, expected_name), (id, name))| expected_id == id && name.as_deref() == Some(expected_name.as_str()))
+/// One root measured now: its descendant total and first [`SENTINELS_PER_ROOT`] layer
+/// ids, in depth-first order (`node.find` at that root answers both in one call, and
+/// refuses a root that is not in the document — a moved or deleted root measures as
+/// `None` here, never as another page's contents).
+fn measure_root(root: u64) -> Option<(u64, Vec<u64>)> {
+    let found = call("node.find", &json!({"root": root, "limit": SENTINELS_PER_ROOT})).ok()?;
+    let total = found["total"].as_u64()?;
+    let ids = found["ids"].as_array()?.iter().filter_map(Value::as_u64).collect();
+    Some((total, ids))
+}
+
+/// The first layers' names for `ids`: a name already known from the checked views is
+/// reused at capture time and read live at measure time; names of layers outside the
+/// scope are read live within `budget`, and left unsampled (`None`) past it. Sampling
+/// the same positions both times keeps the two sides comparable.
+fn sample_first(ids: &[u64], known: &HashMap<u64, &str>, live: bool, budget: &mut usize) -> Vec<(u64, Option<String>)> {
+    ids.iter()
+        .map(|&id| {
+            if live || !known.contains_key(&id) {
+                if known.contains_key(&id) {
+                    (id, layer_name(id).ok().flatten())
+                } else if *budget > 0 {
+                    *budget -= 1;
+                    (id, layer_name(id).ok().flatten())
+                } else {
+                    (id, None)
+                }
+            } else {
+                (id, known.get(&id).map(|name| name.to_string()))
+            }
+        })
+        .collect()
+}
+
+/// The distinct scope roots of `views`, in first-seen order.
+fn scope_roots(views: &[(u64, String, u64)]) -> Vec<u64> {
+    let mut seen = HashSet::new();
+    let mut roots = Vec::new();
+    for (_, _, root) in views {
+        if seen.insert(*root) {
+            roots.push(*root);
+        }
+    }
+    roots
+}
+
+/// The signature of `roots` now (or at capture, with `live` false: checked names are
+/// reused instead of re-read). A root that cannot be measured keeps no total, so a
+/// later successful measurement mismatches it — never the other way round. `None`
+/// overall when `strict` (a Fix measuring) and any root is gone.
+fn fingerprint_for_roots(roots: &[u64], known: &HashMap<u64, &str>, live: bool, strict: bool) -> Option<Fingerprint> {
+    let mut budget = SENTINEL_READ_BUDGET;
+    let mut prints = Vec::new();
+    for &root in roots {
+        match measure_root(root) {
+            Some((total, ids)) => prints.push(RootPrint { root, total: Some(total), first: sample_first(&ids, known, live, &mut budget) }),
+            None if strict => return None,
+            None => prints.push(RootPrint { root, total: None, first: Vec::new() }),
+        }
+    }
+    Some(Fingerprint { roots: prints })
+}
+
+/// Whether the roots measured now are still the roots `expected` was taken from, root
+/// by root: the same roots, descendant totals and first layers (ids, and the sampled
+/// names where one was taken). Root-scoped, so which page is showing never enters it.
+fn fingerprints_match(expected: &Fingerprint, now: &Fingerprint) -> bool {
+    expected.roots.len() == now.roots.len()
+        && expected.roots.iter().zip(now.roots.iter()).all(|(expected, now)| {
+            expected.root == now.root
+                && expected.total == now.total
+                && expected.first.len() == now.first.len()
+                && expected
+                    .first
+                    .iter()
+                    .zip(now.first.iter())
+                    .all(|((expected_id, expected_name), (id, name))| expected_id == id && (expected_name.is_none() || expected_name == name))
+        })
 }
 
 /// `name` as lower snake_case ASCII, with no trailing "copy" left by duplicating.
@@ -408,29 +485,62 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
     let document = active_document();
     let whole_page = force_page || selection.is_empty();
     let mut layers: Vec<(u64, String)> = Vec::new();
+    let mut entry_roots: Vec<u64> = Vec::new();
     let mut truncated = false;
-    let total: Option<u64>;
     if whole_page {
         // `node.find` with no root looks on the current page; other pages are out of reach.
         let found = call("node.find", &json!({"limit": MAX_LAYERS}))?;
         let ids: Vec<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-        total = found["total"].as_u64();
-        truncated = total.is_some_and(|total| total > ids.len() as u64);
+        truncated = found["total"].as_u64().is_some_and(|total| total > ids.len() as u64);
+        // Children ids as well as names, to rebuild each layer's top-level ancestor:
+        // a whole-page scope's roots are those top-level layers, not the page itself
+        // (its id is not one the allowed commands return).
+        let mut children_of: Vec<(u64, Vec<u64>)> = Vec::new();
         for id in ids {
             if layers.len() >= MAX_LAYERS {
                 truncated = true;
                 break;
             }
-            // Only the name is read: `node.find` already returned just the ids.
-            let node = call("node.get", &json!({"id": id, "fields": ["name"]}))?;
+            let node = call("node.get", &json!({"id": id, "fields": ["name", "children"]}))?;
+            let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+            children_of.push((id, kids));
             layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
         }
+        let mut parent: HashMap<u64, u64> = HashMap::new();
+        for (pid, kids) in &children_of {
+            for kid in kids {
+                parent.entry(*kid).or_insert(*pid);
+            }
+        }
+        let mut cache: HashMap<u64, u64> = HashMap::new();
+        entry_roots = layers
+            .iter()
+            .map(|(id, _)| {
+                let mut trail = Vec::new();
+                let mut cur = *id;
+                loop {
+                    if let Some(&root) = cache.get(&cur) {
+                        cur = root;
+                        break;
+                    }
+                    trail.push(cur);
+                    match parent.get(&cur) {
+                        Some(&p) => cur = p,
+                        None => break,
+                    }
+                }
+                for node in trail {
+                    cache.insert(node, cur);
+                }
+                cur
+            })
+            .collect();
     } else {
-        total = page_total();
-        // Depth first, in layer order: the stack takes the children reversed.
-        let mut stack: Vec<u64> = selection.iter().rev().copied().collect();
+        // Depth first, in layer order: the stack takes the children reversed, each
+        // carrying the selected layer it was reached from as its scope root.
+        let mut stack: Vec<(u64, u64)> = selection.iter().rev().map(|&id| (id, id)).collect();
         let mut seen: HashSet<u64> = HashSet::new();
-        while let Some(id) = stack.pop() {
+        while let Some((id, root)) = stack.pop() {
             if !seen.insert(id) {
                 continue;
             }
@@ -441,14 +551,16 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
             // Only the name and the children ids (to walk into) are read.
             let node = call("node.get", &json!({"id": id, "fields": ["name", "children"]}))?;
             if children && let Some(children) = node["children"].as_array() {
-                stack.extend(children.iter().rev().filter_map(|c| c["id"].as_u64()));
+                stack.extend(children.iter().rev().filter_map(|c| c["id"].as_u64()).map(|kid| (kid, root)));
             }
             layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
+            entry_roots.push(root);
         }
     }
     let checked = layers.len();
-    let views = layers.clone();
-    let fingerprint = Fingerprint { total, sentinels: views.iter().take(3).cloned().collect() };
+    let views: Vec<(u64, String, u64)> = layers.iter().zip(&entry_roots).map(|((id, name), root)| (*id, name.clone(), *root)).collect();
+    let known: HashMap<u64, &str> = views.iter().map(|(id, name, _)| (*id, name.as_str())).collect();
+    let fingerprint = fingerprint_for_roots(&scope_roots(&views), &known, false, false).unwrap_or_default();
     let findings =
         layers.into_iter().filter_map(|(id, name)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
     Ok(Scan { checked, findings, truncated, whole_page, views, document, fingerprint })
@@ -457,13 +569,13 @@ fn scan(selection: &[u64], children: bool, force_page: bool) -> Result<Scan> {
 /// The layers of `scope` still present in `current` under the name the Check saw, with
 /// the missing and changed-since-check counts: Fix renames only these, so a layer of
 /// another document reusing an id (its name differs) is never touched.
-fn partition_current(scope: &Scope, current: &[(u64, String)]) -> (Vec<(u64, String)>, usize, usize) {
+fn partition_current(scope: &Scope, current: &[(u64, String)]) -> (Vec<(u64, String, u64)>, usize, usize) {
     let current: HashMap<u64, &str> = current.iter().map(|(id, name)| (*id, name.as_str())).collect();
     let (mut kept, mut missing, mut changed) = (Vec::new(), 0, 0);
-    for (id, expected) in &scope.views {
+    for (id, expected, root) in &scope.views {
         match current.get(id) {
             None => missing += 1,
-            Some(&name) if name == expected.as_str() => kept.push((*id, name.to_string())),
+            Some(&name) if name == expected.as_str() => kept.push((*id, name.to_string(), *root)),
             Some(_) => changed += 1,
         }
     }
@@ -476,7 +588,7 @@ fn partition_current(scope: &Scope, current: &[(u64, String)]) -> (Vec<(u64, Str
 /// layers renamed or replaced since it come back changed, and both are skipped.
 fn scan_ids(scope: &Scope) -> Result<(Scan, usize, usize)> {
     let mut current: Vec<(u64, String)> = Vec::new();
-    for (id, _) in &scope.views {
+    for (id, _, _) in &scope.views {
         if let Some(name) = layer_name(*id)? {
             current.push((*id, name));
         }
@@ -485,7 +597,7 @@ fn scan_ids(scope: &Scope) -> Result<(Scan, usize, usize)> {
     let checked = layers.len();
     let views = layers.clone();
     let findings =
-        layers.into_iter().filter_map(|(id, name)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
+        layers.into_iter().filter_map(|(id, name, _)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested })).collect();
     Ok((
         Scan {
             checked,
@@ -608,7 +720,7 @@ fn findings_json(scan: &Scan) -> Value {
         "truncated": scan.truncated,
         "incompleteScan": scan.truncated,
         "document": scan.document,
-        "pageTotal": scan.fingerprint.total,
+        "fingerprintRoots": scan.fingerprint.roots.len(),
         "totalFindings": scan.findings.len(),
         "findingsOmitted": scan.findings.len() - shown,
         "findingsBytes": bytes,
@@ -628,7 +740,7 @@ fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value
     let mut budget = LogBudget::new();
     report(&scan, 0, 0, &mut budget);
     remember_scope(&scan);
-    budget.emit("theme-names: Fix applies to the last Check in this panel/session — use the panel's Fix button");
+    budget.emit("theme-names: standalone Check is a read-only report and sets no Fix scope — to fix, run Check in the panel and use Fix there, in that same panel/session");
     notify(&format!("{} — nothing renamed", summary(&scan)));
     Ok(findings_json(&scan))
 }
@@ -655,10 +767,12 @@ fn do_fix() -> Result<Value> {
             json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": false, "wrongDocument": true, "truncated": false, "incompleteScan": false}),
         );
     }
-    let sentinels_now: Vec<(u64, Option<String>)> = scope.fingerprint.sentinels.iter().map(|(id, _)| (*id, layer_name(*id).ok().flatten())).collect();
-    if !fingerprint_matches(&scope.fingerprint, page_total(), &sentinels_now) {
-        log("theme-names: Fix skipped — the document changed since the last Check — run Check again in this panel/session");
-        notify("The document changed since the last Check — run Check again here; nothing renamed");
+    let known: HashMap<u64, &str> = scope.views.iter().map(|(id, name, _)| (*id, name.as_str())).collect();
+    let roots_now = scope_roots(&scope.views);
+    let still_same = fingerprint_for_roots(&roots_now, &known, true, true);
+    if still_same.as_ref().is_none_or(|now| !fingerprints_match(&scope.fingerprint, now)) {
+        log("theme-names: Fix skipped — the checked roots changed since the last Check — run Check again in this panel/session");
+        notify("The checked roots changed since the last Check — run Check again here; nothing renamed");
         return Ok(
             json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": true, "staleFingerprint": true, "truncated": scope.truncated, "incompleteScan": scope.truncated}),
         );
@@ -728,7 +842,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
         "fix" => {
             let result = do_fix()?;
             let note = if result["staleFingerprint"].as_bool().unwrap_or(false) {
-                "Nothing renamed: the document changed since the last Check — run Check again in this panel/session.".to_string()
+                "Nothing renamed: the checked roots changed since the last Check — run Check again in this panel/session.".to_string()
             } else if result["needsCheck"].as_bool().unwrap_or(false) {
                 "Nothing renamed: run Check first in this panel/session — Fix applies to the last Check in this panel/session.".to_string()
             } else if result["wrongDocument"].as_bool().unwrap_or(false) {
@@ -780,13 +894,17 @@ entry!(run);
 #[cfg(test)]
 mod tests {
     use super::{
-        Finding, Fingerprint, LogBudget, Scan, Scope, analyze, escaped_len, finding_line, findings_json, fingerprint_matches, partition_current,
-        remember_scope, remembered_scope, reported_count, scope_belongs, short, slugify,
+        Finding, Fingerprint, LogBudget, RootPrint, Scan, Scope, analyze, escaped_len, finding_line, findings_json, fingerprint_for_roots,
+        fingerprints_match, partition_current, remember_scope, remembered_scope, reported_count, scope_belongs, short, slugify,
     };
 
-    /// An empty page signature, for scans whose fingerprint is not what the test is about.
-    fn fingerprint(total: Option<u64>, sentinels: Vec<(u64, String)>) -> Fingerprint {
-        Fingerprint { total, sentinels }
+    /// An empty roots signature, for scans whose fingerprint is not what the test is about.
+    fn fingerprint(roots: Vec<RootPrint>) -> Fingerprint {
+        Fingerprint { roots }
+    }
+
+    fn root_print(root: u64, total: Option<u64>, first: Vec<(u64, Option<String>)>) -> RootPrint {
+        RootPrint { root, total, first }
     }
 
     /// What `name` would be renamed to, if anything (the fix's suggestion).
@@ -917,9 +1035,9 @@ mod tests {
             findings: Vec::new(),
             truncated: true,
             whole_page: true,
-            views: vec![(7, "steps".into()), (9, "heart".into())],
+            views: vec![(7, "steps".into(), 7), (9, "heart".into(), 7)],
             document: Some(7),
-            fingerprint: fingerprint(Some(2), vec![(7, "steps".into()), (9, "heart".into())]),
+            fingerprint: fingerprint(vec![root_print(7, Some(2), vec![(7, Some("steps".into())), (9, Some("heart".into()))])]),
         };
         remember_scope(&scan);
         let Some(scope) = remembered_scope() else {
@@ -933,16 +1051,16 @@ mod tests {
     #[test]
     fn a_layer_whose_name_changed_since_the_check_is_skipped() {
         let scope = Scope {
-            views: vec![(1, "steps".into()), (2, "BG Dial".into()), (3, "heart".into())],
+            views: vec![(1, "steps".into(), 1), (2, "BG Dial".into(), 2), (3, "heart".into(), 3)],
             whole_page: false,
             truncated: false,
             document: Some(7),
-            fingerprint: fingerprint(None, Vec::new()),
+            fingerprint: fingerprint(Vec::new()),
         };
         // Id 1 unchanged, id 2 now carries another layer's name (another document?), id 3 gone.
         let current = vec![(1, "steps".into()), (2, "comp_weather".into())];
         let (kept, missing, changed) = partition_current(&scope, &current);
-        assert_eq!(kept, [(1, "steps".into())]);
+        assert_eq!(kept, [(1, "steps".into(), 1)]);
         assert_eq!(missing, 1);
         assert_eq!(changed, 1);
     }
@@ -954,9 +1072,9 @@ mod tests {
             findings: (0..300).map(|i| Finding { id: i, name: "x".into(), problem: "p".into(), suggested: None }).collect(),
             truncated: false,
             whole_page: true,
-            views: (0..300).map(|i| (i, "x".into())).collect(),
+            views: (0..300).map(|i| (i, "x".into(), i)).collect(),
             document: None,
-            fingerprint: fingerprint(None, Vec::new()),
+            fingerprint: fingerprint(Vec::new()),
         };
         let json = findings_json(&scan);
         assert_eq!(json["totalFindings"].as_u64(), Some(300));
@@ -972,9 +1090,9 @@ mod tests {
             findings: (0..5).map(|i| Finding { id: i, name: "x".repeat(100_000), problem: "p".into(), suggested: None }).collect(),
             truncated: false,
             whole_page: true,
-            views: (0..5).map(|i| (i, "x".into())).collect(),
+            views: (0..5).map(|i| (i, "x".into(), i)).collect(),
             document: None,
-            fingerprint: fingerprint(None, Vec::new()),
+            fingerprint: fingerprint(Vec::new()),
         };
         assert_eq!(reported_count(&scan), 2);
         let json = findings_json(&scan);
@@ -987,11 +1105,11 @@ mod tests {
     #[test]
     fn a_scope_from_another_document_blocks_fix() {
         let scope = Scope {
-            views: vec![(1, "steps".into())],
+            views: vec![(1, "steps".into(), 1)],
             whole_page: false,
             truncated: false,
             document: Some(7),
-            fingerprint: fingerprint(None, Vec::new()),
+            fingerprint: fingerprint(Vec::new()),
         };
         assert!(scope_belongs(&scope, Some(7)));
         assert!(!scope_belongs(&scope, Some(9)), "the same id and name in another document must not rename");
@@ -1012,9 +1130,9 @@ mod tests {
             findings: vec![Finding { id: 1, name: "\\".repeat(200_000), problem: "p".into(), suggested: None }],
             truncated: false,
             whole_page: true,
-            views: vec![(1, "x".into())],
+            views: vec![(1, "x".into(), 1)],
             document: None,
-            fingerprint: fingerprint(None, Vec::new()),
+            fingerprint: fingerprint(Vec::new()),
         };
         assert_eq!(reported_count(&scan), 0);
         let json = findings_json(&scan);
@@ -1024,17 +1142,34 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_fingerprint_blocks_fix() {
-        // The page as the Check saw it: 120 layers, the first two still called this.
-        let expected = fingerprint(Some(120), vec![(1, "steps".into()), (2, "heart".into())]);
-        let same = [(1, Some("steps".to_string())), (2, Some("heart".to_string()))];
-        assert!(fingerprint_matches(&expected, Some(120), &same));
-        // The file was replaced on disk under the same tab: count or a sentinel differs.
-        assert!(!fingerprint_matches(&expected, Some(121), &same), "the layer total changed");
-        assert!(!fingerprint_matches(&expected, None, &same), "the total could not be measured again");
-        let renamed = [(1, Some("comp_steps".to_string())), (2, Some("heart".to_string()))];
-        assert!(!fingerprint_matches(&expected, Some(120), &renamed), "a sentinel layer carries another name");
-        let gone = [(1, None), (2, Some("heart".to_string()))];
-        assert!(!fingerprint_matches(&expected, Some(120), &gone), "a sentinel layer is gone");
+    fn switching_pages_does_not_block_fix() {
+        // The fingerprint is measured under each scope root, never under the page now
+        // showing: another page (with whatever total it has) being current at Fix time
+        // does not enter the comparison, so the same root still matches.
+        let expected = fingerprint(vec![root_print(10, Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
+        let now_same_root = fingerprint(vec![root_print(10, Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
+        assert!(fingerprints_match(&expected, &now_same_root), "root 10 unchanged, whichever page is showing");
+    }
+
+    #[test]
+    fn a_changed_or_missing_root_blocks_fix() {
+        // Root 10 as the Check saw it: 120 descendants, first layers steps/heart.
+        let expected = fingerprint(vec![root_print(10, Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
+        // The file was replaced on disk under the same tab, root id and all: its
+        // descendant total or a first layer differs now.
+        let replaced_total = fingerprint(vec![root_print(10, Some(121), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
+        assert!(!fingerprints_match(&expected, &replaced_total), "the root's descendant total changed");
+        let replaced_first = fingerprint(vec![root_print(10, Some(120), vec![(1, Some("comp_steps".into())), (2, Some("heart".into()))])]);
+        assert!(!fingerprints_match(&expected, &replaced_first), "a first layer under the root carries another name");
+        let sentinel_gone = fingerprint(vec![root_print(10, Some(120), vec![(2, Some("heart".into()))])]);
+        assert!(!fingerprints_match(&expected, &sentinel_gone), "a first layer under the root is gone");
+        // A root that no longer exists cannot be measured at all (`node.find` refuses
+        // it), so the strict measurement answers `None` and Fix refuses: off-wasm every
+        // host call fails, which is exactly that path.
+        let scope =
+            Scope { views: vec![(1, "steps".into(), 10)], whole_page: false, truncated: false, document: Some(7), fingerprint: expected.clone() };
+        let known: std::collections::HashMap<u64, &str> = scope.views.iter().map(|(id, name, _)| (*id, name.as_str())).collect();
+        assert!(fingerprint_for_roots(&[10], &known, true, true).is_none(), "an unmeasurable root blocks Fix");
+        assert!(!fingerprints_match(&expected, &fingerprint(Vec::new())), "no roots measured, no match");
     }
 }
