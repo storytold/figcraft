@@ -30,6 +30,29 @@ fn find_ci(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
         .find(|&i| hay.get(i..i + needle.len()).is_some_and(|w| w.iter().zip(needle).all(|(a, b)| a == b || a.to_lowercase().eq(b.to_lowercase()))))
 }
 
+/// The layer types `edit.findReplace {type}` filters by.
+const FIND_TYPES: &[&str] = &["text", "frame", "group", "section", "component", "instance", "image", "shape", "vector"];
+
+/// Whether `n` is a layer of the find type `t`: components include component sets, an image is any
+/// layer with an image fill, shapes are rectangles, ellipses, polygons, stars and lines, and vectors
+/// include boolean groups.
+fn is_find_type(n: &Node, t: &str) -> bool {
+    match t {
+        "text" => matches!(n.kind, NodeKind::Text(_)),
+        "frame" => matches!(n.kind, NodeKind::Frame),
+        "group" => matches!(n.kind, NodeKind::Group),
+        "section" => matches!(n.kind, NodeKind::Section { .. }),
+        "component" => matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }),
+        "instance" => matches!(n.kind, NodeKind::Instance { .. }),
+        "image" => n.fills.iter().any(|f| matches!(f.kind, figcraft_color::PaintKind::Image(_))),
+        "shape" => {
+            matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Line)
+        }
+        "vector" => matches!(n.kind, NodeKind::Vector { .. } | NodeKind::BooleanOp { .. }),
+        _ => false,
+    }
+}
+
 pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     let find = req_string("edit.findReplace", p, "find")?;
     if find.is_empty() {
@@ -38,13 +61,26 @@ pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     // Line breaks stored as the editor stores them (CRLF, CR, U+2028 and U+2029 become LF).
     let replace = string(p, "replace").map(|r| crate::cmd::props::normalize_line_endings(&r));
     let names = boolean(p, "layerNames").unwrap_or(false);
-    let page = s.page()?;
+    let kind = string(p, "type").filter(|t| !t.is_empty() && t != "all");
+    if let Some(t) = &kind
+        && !FIND_TYPES.contains(&t.as_str())
+    {
+        return Err(bad("edit.findReplace", format!("unknown `type` {t:?}: one of {}", FIND_TYPES.join(", "))));
+    }
+    let pages = match string(p, "scope").as_deref() {
+        None | Some("page") => vec![s.page()?],
+        Some("all") => s.doc()?.pages.clone(),
+        Some(o) => return Err(bad("edit.findReplace", format!("unknown `scope` {o:?}: page or all"))),
+    };
     let doc = s.doc_mut()?;
     let mut hits = Vec::new();
     let needle: Vec<char> = find.chars().collect();
     let r_chars: Vec<char> = replace.as_deref().map(|r| r.chars().collect()).unwrap_or_default();
-    for i in doc.subtree(page) {
+    for i in pages.into_iter().flat_map(|page| doc.subtree(page)).collect::<Vec<_>>() {
         let Some(n) = doc.node(i) else { continue };
+        if kind.as_deref().is_some_and(|t| !is_find_type(n, t)) {
+            continue;
+        }
         let text: Option<Vec<char>> = match &n.kind {
             NodeKind::Text(t) => Some(t.characters.chars().collect()),
             _ => None,

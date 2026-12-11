@@ -45,6 +45,20 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Where a report goes.
 const ISSUES: &str = "https://github.com/storytold/figcraft/issues";
 
+/// Find and replace's layer types: the `edit.findReplace` `type` and its label.
+const FIND_TYPES: [(&str, &str); 10] = [
+    ("", tr_noop("All types")),
+    ("text", tr_noop("Text")),
+    ("frame", tr_noop("Frame")),
+    ("group", tr_noop("Group")),
+    ("section", tr_noop("Section")),
+    ("component", tr_noop("Component")),
+    ("instance", tr_noop("Instance")),
+    ("image", tr_noop("Image")),
+    ("shape", tr_noop("Shape")),
+    ("vector", tr_noop("Vector")),
+];
+
 /// What the desktop app says when its window couldn't open with `error` (no frame was drawn: the
 /// language is the one [`i18n::set`] picked from the preferences). `backend_set`: `WGPU_BACKEND`
 /// named the graphics API, so the hint is to unset it rather than to try another one. `tried`: the
@@ -447,6 +461,22 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 let r = ui.add(egui::TextEdit::singleline(&mut replace).hint_text(tr("Replace with")).desired_width(260.0));
                 crate::widgets::select_all_on_focus(ui, &r, &replace);
                 ui.horizontal(|ui| {
+                    if crate::widgets::checkbox(ui, app.ui.find_all_pages, tr("All pages")) {
+                        app.ui.find_all_pages = !app.ui.find_all_pages;
+                    }
+                    let shown = tr(FIND_TYPES.iter().find(|(id, _)| *id == app.ui.find_type).map_or("All types", |(_, label)| label));
+                    let resp = crate::widgets::dropdown(ui, shown, 120.0, None);
+                    crate::a11y::combo(&resp, tr("Layer type"), shown, crate::a11y::menu_open(&resp));
+                    crate::right::menu_popup(&resp).show(|ui| {
+                        for (id, label) in FIND_TYPES {
+                            if crate::right::menu_check(ui, app.ui.find_type == id, tr(label), "") {
+                                app.ui.find_type = id;
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
                     if ui.button(tr("Find")).clicked() {
                         action = Some(false);
                     }
@@ -458,11 +488,12 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         if let Some(rep) = action
             && !find.is_empty()
         {
-            let r = if rep {
-                app.run("edit.findReplace", json!({"find": find, "replace": replace, "layerNames": false}))
-            } else {
-                app.run("edit.findReplace", json!({"find": find, "layerNames": true}))
-            };
+            let scope = if app.ui.find_all_pages { "all" } else { "page" };
+            let mut p = json!({"find": find, "layerNames": !rep, "scope": scope, "type": app.ui.find_type});
+            if rep {
+                p["replace"] = json!(replace);
+            }
+            let r = app.run("edit.findReplace", p);
             if let Some(v) = r {
                 let n = v["matches"].as_array().map(|a| a.len()).unwrap_or(0);
                 app.toast(trn("{n} matches", n, &[]));
