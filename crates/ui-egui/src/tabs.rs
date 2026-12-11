@@ -14,8 +14,6 @@ use crate::theme::{Tokens, regular};
 use crate::{FigApp, TitleBar};
 
 pub const HEIGHT: f32 = 40.0;
-/// The shortest bar: its icons with a little room above and below.
-const MIN_HEIGHT: f32 = BAR_ICON + 4.0;
 
 /// The tab bar's height and the room its content leaves at the start for the window's own buttons.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,16 +40,17 @@ impl Default for Fit {
 /// The bar for the traffic lights AppKit drew (macOS inset windows): as tall as the band the lights
 /// are centred in and starting where they end, the Craft apps' convention. Without lights (full
 /// screen, other systems) the usual height and no inset. The lights are measured in the screen's
-/// points and the bar is laid out in egui's, which the interface size `zoom` scales. At a large
-/// interface size the band is shorter than the bar's icons in egui points: the bar keeps
-/// [`MIN_HEIGHT`] so nothing is cut off, and the lights sit above its centre line until craft-window
-/// can place them.
+/// points and the bar is laid out in egui's, which the interface size `zoom` scales: at a large
+/// interface size the band is fewer egui points than the bar's icons, which shrink to it
+/// ([`icon_in`]) as the native title bar's do.
 pub fn fit(lights: Option<craft_window::policy::MacInset>, zoom: f32) -> Fit {
-    lights.map_or_else(Fit::default, |l| Fit {
-        height: (2.0 * l.centre_from_top / zoom).max(MIN_HEIGHT),
-        inset: l.leading / zoom,
-        lights_right: l.lights_right,
-    })
+    lights.map_or_else(Fit::default, |l| Fit { height: 2.0 * l.centre_from_top / zoom, inset: l.leading / zoom, lights_right: l.lights_right })
+}
+
+/// The bar's icon in `r` (a tab, a button or the bar): [`BAR_ICON`], or less with a little room
+/// left in a bar shorter than that (the macOS lights' band at a large interface size).
+fn icon_in(r: Rect) -> Vec2 {
+    Vec2::splat(BAR_ICON.min(r.height() - 4.0).max(0.0))
 }
 
 /// Whether this window's bar sits beside macOS's own traffic lights.
@@ -399,7 +398,7 @@ fn strip_end(app: &mut FigApp, ui: &mut Ui, t: &Tokens, rect: Rect, x: f32, end_
     if nresp.hovered() {
         ui.painter().rect_filled(nr, CornerRadius::same(5), t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(nr.center(), Vec2::splat(BAR_ICON)), Icon::Plus, t.icon);
+    icons::paint(ui.painter(), Rect::from_center_size(nr.center(), icon_in(nr)), Icon::Plus, t.icon);
     if nresp.clicked() {
         pause_present(app);
         app.run("file.new", json!({}));
@@ -409,7 +408,7 @@ fn strip_end(app: &mut FigApp, ui: &mut Ui, t: &Tokens, rect: Rect, x: f32, end_
     // The bell before the theme toggle, on its left (its right when mirrored).
     let fx = |x: f32| crate::widgets::flip_x(rtl, rect, x);
     let bell_at = pos2(fx(fx(theme_r.center().x) - BELL_ROOM), theme_r.center().y);
-    let bell_r = crate::notices::bell(app, ui, t, bell_at, button, BAR_ICON);
+    let bell_r = crate::notices::bell(app, ui, t, bell_at, button, icon_in(nr).x);
     if app.ui.title_bar != TitleBar::Native {
         let (from, to) = if rtl { (bell_r.max.x, nr.min.x) } else { (nr.max.x, bell_r.min.x) };
         drag_free_space(ui, rect, from, to);
@@ -528,7 +527,7 @@ fn overflow_button(ui: &mut Ui, t: &Tokens, r: Rect, salt: &str, label: &'static
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(BAR_ICON)), Icon::Chevron, t.icon);
+    icons::paint(ui.painter(), Rect::from_center_size(r.center(), icon_in(r)), Icon::Chevron, t.icon);
     resp
 }
 
@@ -576,7 +575,7 @@ fn home_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens, x: f32, rect: Rect) -> f3
     } else if hresp.hovered() {
         ui.painter().rect_filled(hr, CornerRadius::ZERO, t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(hr.center(), Vec2::splat(BAR_ICON)), Icon::Home, t.icon);
+    icons::paint(ui.painter(), Rect::from_center_size(hr.center(), icon_in(hr)), Icon::Home, t.icon);
     if hresp.clicked() {
         pause_present(app);
         app.ui.home = true;
@@ -590,12 +589,7 @@ fn theme_toggle(app: &mut FigApp, ui: &mut Ui, t: &Tokens, theme_r: Rect) -> Rec
     if tresp.hovered() {
         ui.painter().rect_filled(theme_r, CornerRadius::same(5), t.hover);
     }
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(theme_r.center(), Vec2::splat(BAR_ICON)),
-        if app.ui.dark { Icon::Sun } else { Icon::Moon },
-        t.icon,
-    );
+    icons::paint(ui.painter(), Rect::from_center_size(theme_r.center(), icon_in(theme_r)), if app.ui.dark { Icon::Sun } else { Icon::Moon }, t.icon);
     if tresp.clicked() {
         let cmd = if app.ui.dark { "view.themeLight" } else { "view.themeDark" };
         app.run(cmd, json!({}));
@@ -774,7 +768,7 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     }
     icons::paint(
         &painter,
-        Rect::from_center_size(pos2(fx(paint_r.min.x + 17.0), paint_r.center().y), Vec2::splat(BAR_ICON)),
+        Rect::from_center_size(pos2(fx(paint_r.min.x + 17.0), paint_r.center().y), icon_in(paint_r)),
         if branch { Icon::Branch } else { icons::file_mark(kind) },
         crate::theme::ACCENT.linear_multiply(progress),
     );
@@ -789,7 +783,7 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
         t.text.linear_multiply(progress),
         (w - mark_w - if dirty { 72.0 } else { 60.0 }).max(0.0),
     );
-    let at = Rect::from_center_size(pos2(fx(paint_r.max.x - 42.0), paint_r.center().y), Vec2::splat(BAR_ICON));
+    let at = Rect::from_center_size(pos2(fx(paint_r.max.x - 42.0), paint_r.center().y), icon_in(paint_r));
     if lost {
         icons::paint(&painter, at, Icon::LiveDisconnected, t.danger.linear_multiply(progress));
     } else if let Some(shared) = live {
@@ -831,7 +825,7 @@ fn present_tab(ui: &mut Ui, t: &Tokens, tab: &PresentTab, r: Rect, active: bool,
     } else if hovered {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(fx(r.min.x + 19.0), r.center().y), Vec2::splat(BAR_ICON)), Icon::Play, t.icon);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(fx(r.min.x + 19.0), r.center().y), icon_in(r)), Icon::Play, t.icon);
     crate::bidi::paint_name_from(ui.painter(), pos2(fx(r.min.x + 34.0), r.center().y), rtl, &label, regular(12.0), t.text, r.width() - 62.0);
     if hovered || active {
         let cr = Rect::from_center_size(close_r.center(), Vec2::splat(20.0));
@@ -1173,15 +1167,13 @@ mod layout_tests {
             let fit = super::fit(Some(lights), 1.0);
             assert_eq!(fit.height / 2.0, centre, "the lights' centre is the bar's centre");
             assert!(fit.inset >= 70.0, "the content starts past the buttons");
-            // A smaller interface size keeps the lights on the centre line on screen.
-            let small = super::fit(Some(lights), 0.75);
-            assert!((small.height * 0.75 / 2.0 - centre).abs() < 1e-3, "at 0.75x the bar's centre on screen is the lights'");
             for zoom in crate::ui_scale::SIZES.map(|z| z as f32) {
                 let scaled = super::fit(Some(lights), zoom);
                 assert!((scaled.inset * zoom - fit.inset).abs() < 1e-3, "at {zoom}x the content starts past the buttons on screen");
-                // However large the interface, the bar's icons fit and the lights stay in its upper half.
-                assert!(scaled.height > super::BAR_ICON, "at {zoom}x the icons fit the bar");
-                assert!(scaled.height * zoom >= 2.0 * centre - 1e-3, "at {zoom}x the lights are not below the bar's centre");
+                // However large the interface, the lights stay on the bar's centre line and its icons fit in it.
+                assert!((scaled.height * zoom / 2.0 - centre).abs() < 1e-3, "at {zoom}x the bar's centre on screen is the lights'");
+                let bar = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, scaled.height));
+                assert!(super::icon_in(bar).y < scaled.height && super::icon_in(bar).y > 0.0, "at {zoom}x the icons fit the bar");
             }
         }
         // Lights at the right (a right-to-left system language) leave the start of an unmirrored
