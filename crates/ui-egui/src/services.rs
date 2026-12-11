@@ -10,6 +10,10 @@ pub trait Services {
     fn agent_config_path(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// Private desktop profile used for the optional paste-image connection and image cache.
+    fn design_image_dir(&self) -> Option<PathBuf> {
+        None
+    }
     fn pick_open(&mut self, _title: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
     }
@@ -68,6 +72,10 @@ pub trait Services {
         Box::pin(std::future::ready(None))
     }
     fn clipboard_set_text(&mut self, _s: &str) {}
+    /// A layer copy. A desktop may offer a named SVG file alongside the same inline markup.
+    fn clipboard_set_svg(&mut self, svg: &str, _name: &str) {
+        self.clipboard_set_text(svg);
+    }
     /// Give native services access to the window context for platform clipboard output.
     fn set_egui_context(&mut self, _ctx: &egui::Context) {}
     fn clipboard_get_text(&mut self) -> Option<String> {
@@ -78,6 +86,11 @@ pub trait Services {
     /// where a read waits on the app that copied, that app can be this one.
     fn clipboard_read_text(&mut self) -> TextFuture {
         Box::pin(std::future::ready(Ok(self.clipboard_get_text())))
+    }
+    /// A native SVG flavor. With a cut-off SVG, a longer matching plain-text flavor may also
+    /// supply the missing part. Called only for an external paste with missing or damaged markup.
+    fn clipboard_get_svg(&mut self, _prefix: Option<&str>) -> Option<String> {
+        None
     }
     fn clipboard_get_html(&mut self) -> Option<String> {
         None

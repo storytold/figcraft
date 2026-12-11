@@ -811,6 +811,18 @@ fn unsupported_paints_and_effects_are_reported() {
 }
 
 #[test]
+fn a_dynamic_stroke_is_reported() {
+    let mut doc = Document::new("Lossy");
+    let p = page(&doc);
+    let id = add(&mut doc, p, NodeKind::Rectangle, "Wobbly", 0.0, 0.0, 10.0, 10.0);
+    let n = doc.node_mut(id).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.dynamic = Some(Box::default());
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("Dynamic strokes")), "{warnings:?}");
+}
+
+#[test]
 fn a_fill_hidden_from_exports_is_reported() {
     let mut doc = Document::new("Lossy");
     let p = page(&doc);

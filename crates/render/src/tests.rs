@@ -343,6 +343,87 @@ fn side_strokes_follow_rounded_corners() {
     }
 }
 
+#[test]
+fn equal_side_weights_paint_what_the_one_weight_paints_where_the_stroke_overlaps_itself() {
+    use figcraft_geom::kurbo::{Point, Shape as _};
+    // Dots closer than their size overlap: filled by the wrong rule, the overlaps would be holes.
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 120.0, 60.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.weight = 6.0;
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.brush = Some(figcraft_doc::Brush { spacing: 0.3, ..figcraft_doc::Brush::new("dots") });
+    n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 10.0, wiggle: 2.0, smoothing: 0.5 }));
+    let path = figcraft_doc::geometry::shape_path(n).unwrap();
+    let painted = |n: &figcraft_doc::Node| {
+        let area = crate::draw::stroke_area(n, &path, true);
+        let even_odd = crate::draw::stroke_rule(n, true) == FillRule::EvenOdd;
+        let mut hits = Vec::new();
+        for i in -30..270 {
+            for j in -30..150 {
+                let at = Point::new(f64::from(i) / 2.0 + 0.25, f64::from(j) / 2.0 + 0.25);
+                let w = area.winding(at);
+                hits.push(if even_odd { w % 2 != 0 } else { w != 0 });
+            }
+        }
+        hits
+    };
+    let one = painted(n);
+    n.stroke.sides = Some([6.0; 4]);
+    let sides = painted(n);
+    let differ = one.iter().zip(&sides).filter(|(a, b)| a != b).count();
+    let inked = one.iter().filter(|h| **h).count();
+    assert!(one.len() == sides.len() && differ * 200 < inked, "{differ} of {inked} points differ");
+}
+
+#[test]
+fn side_strokes_wobble_with_a_dynamic_stroke_and_keep_their_weights() {
+    use figcraft_geom::kurbo::Shape as _;
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 120.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.sides = Some([4.0, 0.0, 4.0, 0.0]);
+    let path = figcraft_doc::geometry::shape_path(n).unwrap();
+    let plain = crate::draw::stroke_area(n, &path, true).bounding_box();
+    n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 10.0, wiggle: 3.0, smoothing: 0.5 }));
+    let area = crate::draw::stroke_area(n, &path, true);
+    let bb = area.bounding_box();
+    assert!(bb.y0 < plain.y0 - 0.5 || bb.y1 > plain.y1 + 0.5, "the top and bottom wobble: {bb:?} against {plain:?}");
+    // The left and right sides keep their weight of 0.
+    for x in [-1.0, 1.0, 119.0, 121.0] {
+        assert_eq!(area.winding(figcraft_geom::kurbo::Point::new(x, 30.0)), 0, "x {x}");
+    }
+}
+
+#[test]
+fn a_translucent_layers_wobbling_side_strokes_draw_past_their_weight() {
+    // A layer at half opacity draws in a layer of its own, as large as its strokes reach: a wide
+    // wobble, or a scatter brush's copies strayed far from a slight one.
+    let scatter = figcraft_doc::Brush { scatter: 3.0, ..figcraft_doc::Brush::new("dots") };
+    for (wiggle, brush) in [(10.0, None), (1.0, Some(scatter))] {
+        let mut d = figcraft_doc::Document::new("t");
+        let p = d.first_page().unwrap();
+        let r = d.create(p, NodeKind::Rectangle, "R", 40.0, 40.0, 120.0, 60.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.opacity = 0.5;
+        n.strokes = vec![Paint::solid(Color::BLACK)];
+        n.stroke.align = StrokeAlign::Center;
+        n.stroke.sides = Some([2.0, 0.0, 2.0, 0.0]);
+        n.stroke.brush = brush;
+        n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 5.0, wiggle, smoothing: 0.5 }));
+        let pix = render_view(&d, p, &view(200, 140), &Options::default()).unwrap();
+        let page = px(&pix, 2, 2);
+        // Further from the edges than half the weight, the wiggle and the edge's antialiasing.
+        let inked = |rows: std::ops::Range<u32>| rows.flat_map(|y| (40..160).map(move |x| (x, y))).filter(|(x, y)| px(&pix, *x, *y) != page).count();
+        assert!(inked(29..37) + inked(103..111) > 0, "wiggle {wiggle}: the strokes draw past their weight");
+    }
+}
+
 /// #1351: a stroke on one side of a rectangle or frame with rounded corners stays on that side, for
 /// every alignment, with no stroke on the other edges.
 #[test]
@@ -374,6 +455,27 @@ fn a_rounded_shape_strokes_only_the_side_asked_for() {
     }
 }
 
+/// #3572: a stroke set on one side paints when the overall stroke weight is 0.
+#[test]
+fn one_sided_stroke_paints_at_zero_weight() {
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.align = StrokeAlign::Inside;
+    n.stroke.weight = 0.0;
+    n.stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+    let pix = render_view(&d, p, &view(120, 80), &Options::default()).unwrap();
+    // The 1 px bar on the bottom edge paints; no other edge is stroked.
+    for x in 0..100 {
+        assert_eq!(px(&pix, x, 59), [0, 0, 0, 255], "x {x}");
+    }
+    for (x, y) in [(50, 0), (0, 30), (99, 30), (50, 58)] {
+        assert_eq!(px(&pix, x, y), [255, 255, 255, 255], "({x}, {y})");
+    }
+}
 #[test]
 fn mask_clips_siblings() {
     let mut d = figcraft_doc::Document::new("t");

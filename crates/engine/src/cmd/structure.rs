@@ -763,8 +763,13 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let closed = figcraft_doc::geometry::is_closed(&n);
         let Some((area, rule)) = (match &n.kind {
-            NodeKind::Text(_) => figcraft_render::node_outline(doc, &n)
-                .map(|(p, _)| (figcraft_render::draw::stroke_area(&n, &p, closed), figcraft_render::FillRule::Winding)),
+            // Stroked a style at a time in the layout's space and moved down after, as drawn.
+            NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(&n).map(|(areas, dy)| {
+                let mut all = BezPath::new();
+                areas.iter().for_each(|a| all.extend(a.elements().iter().copied()));
+                all.apply_affine(Affine::translate((0.0, dy)));
+                (std::sync::Arc::new(all), figcraft_render::FillRule::Winding)
+            }),
             _ => figcraft_render::stroke_fill(doc, &n),
         }) else {
             continue;

@@ -108,7 +108,7 @@ pub use batch::{BatchScope, BatchStep};
 pub use cmd::{CommandSpec, all_commands, find_command};
 pub use figcraft_collab;
 pub use figcraft_doc as doc;
-pub use figcraft_svg::looks_like_svg;
+pub use figcraft_svg::{looks_like_svg, svg_input_byte_limit};
 pub use tools::{PointerEvent, PointerKind, ToolId};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -440,6 +440,8 @@ mod duplicate_as_instances_tests;
 mod duplicate_map_tests;
 #[cfg(test)]
 mod duplicate_spacing_tests;
+#[cfg(test)]
+mod dynamic_stroke_tests;
 #[cfg(test)]
 mod effects_tests;
 #[cfg(test)]
@@ -902,6 +904,8 @@ mod variables_io_tests;
 mod variant_binding_import_tests;
 #[cfg(test)]
 mod variant_mode_switch_tests;
+#[cfg(test)]
+mod variant_multi_edit_tests;
 #[cfg(test)]
 mod variant_scale_tests;
 #[cfg(test)]

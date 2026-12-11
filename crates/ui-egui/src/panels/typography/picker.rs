@@ -356,6 +356,7 @@ fn picker(
                             ui.painter().text(pos2(rect.min.x + 8.0, rect.center().y), Align2::LEFT_CENTER, *label, semibold(10.5), t.text_secondary);
                         }
                         PickRow::Family(f) => {
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, f.as_str()));
                             let hovered = resp.hovered() || hi == Some(i);
                             if hovered {
                                 ui.painter().rect_filled(rect, CornerRadius::same(5), t.accent);

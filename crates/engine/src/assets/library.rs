@@ -26,6 +26,9 @@ use crate::components::{holds_content, inside_instance, path_map};
 use crate::params::id_of;
 use crate::{EngineError, Result};
 
+mod design_paste;
+pub(crate) use design_paste::{complete_retained_set, link_waiting_design_instances, retain_design_mains, retained_main};
+
 /// Largest library file read.
 pub const MAX_LIBRARY_FILE: u64 = 1024 * 1024 * 1024;
 /// Most library files a session remembers.
@@ -201,30 +204,35 @@ pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
 fn used_components(doc: &Document, root: NodeId) -> BTreeSet<NodeId> {
     let mut out = BTreeSet::new();
     for id in doc.subtree(root) {
-        let Some(n) = doc.node(id) else { continue };
-        match &n.kind {
-            NodeKind::Instance { component, props } => {
-                out.insert(*component);
-                for k in swap_props(doc, *component) {
-                    out.extend(props.get(&k).and_then(id_of));
-                }
-            }
-            NodeKind::Component { props, .. } => {
-                for d in props.values() {
-                    match d {
-                        PropDef::InstanceSwap { default, preferred } => {
-                            out.insert(*default);
-                            out.extend(preferred.iter().copied());
-                        }
-                        PropDef::Slot { preferred, .. } => out.extend(preferred.iter().copied()),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
+        if let Some(n) = doc.node(id) {
+            component_refs(doc, n, &mut out);
         }
     }
     out
+}
+
+fn component_refs(doc: &Document, n: &Node, out: &mut BTreeSet<NodeId>) {
+    match &n.kind {
+        NodeKind::Instance { component, props } => {
+            out.insert(*component);
+            for k in swap_props(doc, *component) {
+                out.extend(props.get(&k).and_then(id_of));
+            }
+        }
+        NodeKind::Component { props, .. } => {
+            for d in props.values() {
+                match d {
+                    PropDef::InstanceSwap { default, preferred } => {
+                        out.insert(*default);
+                        out.extend(preferred.iter().copied());
+                    }
+                    PropDef::Slot { preferred, .. } => out.extend(preferred.iter().copied()),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The instance swap properties of component `c`.
@@ -1033,6 +1041,22 @@ pub fn import_variables(
     out
 }
 
+fn remap_definition_props(props: &mut BTreeMap<String, PropDef>, map: &BTreeMap<NodeId, NodeId>) {
+    props.retain(|_, d| !matches!(d, PropDef::InstanceSwap { default, .. } if !map.contains_key(default)));
+    for d in props.values_mut() {
+        match d {
+            PropDef::InstanceSwap { default, preferred } => {
+                if let Some(l) = map.get(default) {
+                    *default = *l;
+                }
+                *preferred = preferred.iter().filter_map(|c| map.get(c).copied()).collect();
+            }
+            PropDef::Slot { preferred, .. } => *preferred = preferred.iter().filter_map(|c| map.get(c).copied()).collect(),
+            _ => {}
+        }
+    }
+}
+
 /// Point a layer copied from `src` at its new ids. [`Document::paste_nodes`] maps ids, children,
 /// parents, instance mains and prototype destinations; this maps the rest: mirrored layers,
 /// instance swap properties and (with `styles` and `vars`) style links, variable bindings and
@@ -1061,21 +1085,7 @@ fn localize(n: &mut Node, src: &Document, map: &BTreeMap<NodeId, NodeId>, styles
                 }
             }
         }
-        NodeKind::Component { props, .. } => {
-            props.retain(|_, d| !matches!(d, PropDef::InstanceSwap { default, .. } if !map.contains_key(default)));
-            for d in props.values_mut() {
-                match d {
-                    PropDef::InstanceSwap { default, preferred } => {
-                        if let Some(l) = map.get(default) {
-                            *default = *l;
-                        }
-                        *preferred = preferred.iter().filter_map(|c| map.get(c).copied()).collect();
-                    }
-                    PropDef::Slot { preferred, .. } => *preferred = preferred.iter().filter_map(|c| map.get(c).copied()).collect(),
-                    _ => {}
-                }
-            }
-        }
+        NodeKind::Component { props, .. } => remap_definition_props(props, map),
         _ => {}
     }
     if let Some(styles) = styles {

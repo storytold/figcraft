@@ -194,6 +194,17 @@ pub fn end(s: &mut Session) -> Result<()> {
             it.doc = doc;
         }
     }
+    // Editing variants together: the text goes to the matching layers of the other variants, in
+    // the same undo step (cancelling the edit puts the start back, theirs included).
+    let ds = s.ds_mut()?;
+    if ds.view.variant_multi_edit
+        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
+    {
+        let typed = ds.doc.clone();
+        let doc = ds.doc_mut();
+        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(te.id), ..Default::default() });
+        crate::normalize(doc, &typed);
+    }
     s.commit_interaction()?;
     let ds = s.ds_mut()?;
     if let Some(o) = owner {

@@ -45,6 +45,10 @@ pub struct ViewState {
     /// Minimized interface (Shift+Cmd/Ctrl+\): the navigation bar and both sidebars are collapsed
     /// and the toolbar stays; the right sidebar shows while something is selected.
     pub ui_minimized: bool,
+    /// Edit variants together: an edit to a layer inside a variant also goes to the layers with the
+    /// same name path in its set's other variants. A working mode, never saved.
+    #[serde(skip)]
+    pub variant_multi_edit: bool,
 }
 
 impl Default for ViewState {
@@ -76,6 +80,7 @@ impl Default for ViewState {
             snap_pixel: true,
             ui_hidden: false,
             ui_minimized: false,
+            variant_multi_edit: false,
         }
     }
 }

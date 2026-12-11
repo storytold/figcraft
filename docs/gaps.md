@@ -99,7 +99,9 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   journal. File ▸ Save as… to a `.fig` name writes an export copy and the document keeps its
   `.figcraft` path. Layers copied from another design app paste (`edit.pasteDesignLayers`, and
   Cmd/Ctrl+V when the clipboard's HTML holds a `.fig` canvas): read like a `.fig` file, with its
-  warnings, size-checked (256 MB) before decoding.
+  warnings, size-checked (256 MB) before decoding. On desktop, the paste can restore missing
+  fills from signed image links on the clipboard. A read-only token in Preferences → Clipboard
+  images also supports copies with expired or absent links. The paste reports unresolved fills.
 - **Fixed (2026-10-26, #1341):** generated FigJam sticky notes and shapes with text keep their
   background, text, typography, text paint and saved child bounds, including sticky author lines,
   as editable frame children. Synthetic fixtures cover generated records, missing bounds,

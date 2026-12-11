@@ -44,10 +44,12 @@ const TOGGLES: &[(&str, Slot, bool)] = &[
     ("view.snapGeometry", |v| &mut v.snap_geometry, true),
     ("view.snapObjects", |v| &mut v.snap_objects, true),
     ("view.snapPixel", |v| &mut v.snap_pixel, true),
+    // A working mode of the file's window, not a View menu item: it ends with the window.
+    ("component.multiEditVariants", |v| &mut v.variant_multi_edit, false),
 ];
 
 /// View toggle `id`: the file's view changes, and the preferences remember a kept one.
-fn toggle(s: &mut Session, p: &Value, id: &str) -> Result<Value> {
+pub(super) fn toggle(s: &mut Session, p: &Value, id: &str) -> Result<Value> {
     let Some(&(_, f, keep)) = TOGGLES.iter().find(|(k, ..)| *k == id) else { return Err(bad(id, "not a View toggle")) };
     let r = flag(s, p, f)?;
     if keep && let Some(on) = r.get("on").and_then(Value::as_bool) {
