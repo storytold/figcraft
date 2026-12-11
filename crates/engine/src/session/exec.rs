@@ -316,43 +316,48 @@ impl Session {
             _ if id == "node.set" => params.as_object(),
             _ => None,
         };
-        let bind = if matches!(id, "variable.bind" | "library.bindVariable") { params.get("field").and_then(Value::as_str) } else { None };
-        // A style applied; the library's is the copy the command brought in.
-        let sid = match id {
-            "style.apply" => params.get("style"),
-            "library.applyStyle" => result.get("style"),
+        // Arguments are read as the commands read them (`params::string`, `node.set`'s style values).
+        let field_param = if matches!(id, "variable.bind" | "library.bindVariable") { params::string(&params, "field") } else { None };
+        let bind = field_param.as_deref();
+        // A style applied (by id or name); the library's is the copy the command brought in.
+        let applied_style = match id {
+            "style.apply" => params::string(&params, "style"),
+            "library.applyStyle" => params::string(result, "style"),
             _ => None,
         }
-        .and_then(Value::as_str);
-        let field = sid.and_then(|s| ds.doc.style(s)).and_then(|st| match &st.kind {
-            figcraft_doc::StyleKind::Paint { .. } if params.get("target").and_then(Value::as_str) == Some("stroke") => Some("strokeStyle"),
-            figcraft_doc::StyleKind::Paint { .. } => Some("fillStyle"),
-            figcraft_doc::StyleKind::Effect { .. } => Some("effectStyle"),
-            figcraft_doc::StyleKind::Grid { .. } => Some("gridStyle"),
-            figcraft_doc::StyleKind::Text { .. } => Some("textStyle"),
-            _ => None,
+        .and_then(|s| ds.doc.style(&s))
+        .and_then(|st| {
+            let field = match &st.kind {
+                figcraft_doc::StyleKind::Paint { .. } if params::string(&params, "target").as_deref() == Some("stroke") => "strokeStyle",
+                figcraft_doc::StyleKind::Paint { .. } => "fillStyle",
+                figcraft_doc::StyleKind::Effect { .. } => "effectStyle",
+                figcraft_doc::StyleKind::Grid { .. } => "gridStyle",
+                figcraft_doc::StyleKind::Text { .. } => "textStyle",
+                _ => return None,
+            };
+            Some((field, st.id.clone()))
         });
-        let applied = field.is_some();
+        let applied = applied_style.is_some();
         // The style fields `node.set` links (or unlinks) in the property editor's order.
         const STYLE_FIELDS: [&str; 5] = ["fillStyle", "strokeStyle", "effectStyle", "gridStyle", "textStyle"];
-        let links: Vec<(&str, Option<&str>)> = match (field.zip(sid), props) {
-            (Some((f, s)), _) => vec![(f, Some(s))],
-            (None, Some(p)) => p
-                .iter()
-                .filter(|(k, v)| STYLE_FIELDS.contains(&k.as_str()) && (v.is_string() || v.is_null()))
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect(),
+        let owned: Vec<(&str, Option<String>)> = match (&applied_style, props) {
+            (Some((f, s)), _) => vec![(*f, Some(s.clone()))],
+            (None, Some(p)) => {
+                p.iter().filter(|(k, _)| STYLE_FIELDS.contains(&k.as_str())).map(|(k, v)| (k.as_str(), cmd::props::string_val(v))).collect()
+            }
             _ => Vec::new(),
         };
-        let targets = match field {
-            // A text style goes on the chars the command styled: only text layers it styled whole
-            // are its layers.
-            Some("textStyle") => crate::cmd::styles::text_targets(id, self, &params)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(i, range)| range.is_none() && ds.doc.node(*i).is_some_and(|n| n.kind.text().is_some()))
-                .map(|(i, _)| i)
-                .collect(),
+        let links: Vec<(&str, Option<&str>)> = owned.iter().map(|(f, s)| (*f, s.as_deref())).collect();
+        let targets = match applied_style.as_ref().map(|(f, _)| *f) {
+            // A text style goes on the chars the command styled. Styling chars is no edit of the
+            // layer: it stays in its variant, whatever it did to the layer's paragraphs.
+            Some("textStyle") => {
+                let targets = crate::cmd::styles::text_targets(id, self, &params).unwrap_or_default();
+                if targets.iter().any(|(_, range)| range.is_some()) {
+                    return Ok(());
+                }
+                targets.into_iter().map(|(i, _)| i).filter(|i| ds.doc.node(*i).is_some_and(|n| n.kind.text().is_some())).collect()
+            }
             _ if bind.is_some() || !links.is_empty() || props.is_some() => super::params::req_targets(id, self, &params).unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -365,7 +370,7 @@ impl Session {
         };
         // The library styles and variables the other variants take (or, unbinding, let go of)
         // count there too, as the command counts them.
-        let detach = id == "variable.bind" && params.get("variable").and_then(Value::as_str).is_none();
+        let detach = id == "variable.bind" && params::string(&params, "variable").is_none();
         if bind.is_some() || applied { library::counting_links(self, detach, mirror) } else { mirror(self) }
     }
 

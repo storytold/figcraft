@@ -633,14 +633,15 @@ fn a_librarys_style_and_variable_reach_the_other_variants() {
     let _ = std::fs::remove_file(path);
 }
 
-/// A session with a library added that publishes a blue paint style "Brand" and a colour variable
-/// "Accent", the library's file and its id.
+/// A session with a library added that publishes a blue paint style "Brand" and colour variables
+/// "Accent" and "42", the library's file and its id.
 fn with_library(name: &str) -> (Session, std::path::PathBuf, serde_json::Value) {
     let mut lib = Session::new();
     let r = idv(&ex(&mut lib, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40, "props": {"fill": "#0000ff"}})));
     ex(&mut lib, "style.create", json!({"type": "paint", "name": "Brand", "from": r.0}));
     let coll = ex(&mut lib, "variable.createCollection", json!({"name": "Tokens"}));
     ex(&mut lib, "variable.create", json!({"name": "Accent", "type": "color", "collection": coll["id"], "value": "#0D99FF"}));
+    ex(&mut lib, "variable.create", json!({"name": "42", "type": "color", "collection": coll["id"], "value": "#FF6600"}));
     ex(&mut lib, "library.publish", json!({}));
     let path = std::env::temp_dir().join(format!("figcraft-variant-multi-edit-{name}-{}.figcraft", std::process::id()));
     ex(&mut lib, "file.save", json!({"path": path.to_string_lossy()}));
@@ -899,10 +900,46 @@ fn text_typed_on_the_canvas_reaches_the_other_variants_in_one_step() {
     assert_eq!((text(&s, label_s).characters, text(&s, label_l).characters), ("S".to_string(), "L".to_string()));
 }
 
-/// A text style "Title" made from a text layer outside the set.
+/// A text style "Title" made from a text layer outside the set, with paragraph spacing.
 fn title_style(s: &mut Session) -> serde_json::Value {
-    let t = idv(&ex(s, "text.create", json!({"text": "Title", "x": 0, "y": 400, "props": {"fontSize": 32}})));
+    let t = idv(&ex(s, "text.create", json!({"text": "Title", "x": 0, "y": 400, "props": {"fontSize": 32, "paragraphSpacing": 12}})));
     ex(s, "style.create", json!({"type": "text", "name": "Title", "from": t.0}))["id"].clone()
+}
+
+/// What of a text's styling chars could take from a text style: the base style and its link, and
+/// the layer's paragraph spacing.
+fn text_styling(s: &Session, id: NodeId) -> (figcraft_doc::TextStyle, f64, Option<figcraft_doc::StyleId>) {
+    let t = text(s, id);
+    (t.style, t.paragraph_spacing, node(s, id).styles.text)
+}
+
+#[test]
+fn a_text_style_on_a_range_of_every_character_stays_in_its_variant() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    let style = title_style(&mut s);
+    let own = text_styling(&s, label_l);
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "style.apply", json!({"ids": [label_s], "style": style, "start": 0, "end": 1}));
+    assert_ne!(text(&s, label_s).paragraph_spacing, own.1, "the styled text took the style's spacing");
+    assert_eq!(text_styling(&s, label_l), own, "the other Label's styling stays its own");
+}
+
+#[test]
+fn a_text_style_on_every_selected_character_stays_in_its_variant_when_editing_ends() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    let style = title_style(&mut s);
+    let own = text_styling(&s, label_l);
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    crate::canvas::textedit::begin(&mut s, label_s, None, false).unwrap();
+    crate::canvas::textedit::select_word(&mut s, 0).unwrap();
+    ex(&mut s, "style.apply", json!({"style": style}));
+    crate::canvas::textedit::end(&mut s).unwrap();
+    assert_ne!(text(&s, label_s).paragraph_spacing, own.1, "the edited text took the style's spacing");
+    assert_eq!(text_styling(&s, label_l), own, "the other Label's styling stays its own");
 }
 
 #[test]
@@ -955,6 +992,39 @@ fn unbinding_a_library_variable_counts_each_variants_detachment() {
     ex(&mut s, "edit.undo", json!({}));
     assert_eq!(detached(&s), 0, "undo takes the detachments back");
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_variable_named_by_a_number_counts_as_bound_in_every_variant() {
+    let (mut s, path, id) = with_library("numbered");
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    ex(&mut s, "library.importVariable", json!({"library": id, "variable": "42"}));
+    let inserted = |s: &Session| s.doc().unwrap().libraries.asset_counts.iter().map(|c| c.inserted).sum::<u32>();
+    let detached = |s: &Session| s.doc().unwrap().libraries.asset_counts.iter().map(|c| c.detached).sum::<u32>();
+    let was = inserted(&s);
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "variable.bind", json!({"ids": [bg_s], "field": "fill", "variable": 42}));
+    assert_eq!(node(&s, bg_l).bound.get("fill"), node(&s, bg_s).bound.get("fill"), "the other Bg took the variable");
+    assert_eq!(inserted(&s) - was, 3, "the variable counts once per Bg, in each of the three variants");
+    assert_eq!(detached(&s), 0, "binding detaches nothing");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_style_named_by_a_number_as_a_property_replaces_the_counterparts_whole_paint() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (bg_s, bg_l) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"));
+    let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 10, "height": 10, "props": {"fill": "#0000ff"}})));
+    ex(&mut s, "style.create", json!({"type": "paint", "name": "7", "from": r.0}));
+    s.ds_mut().unwrap().doc_mut().node_mut(bg_l).unwrap().fills[0].opacity = 0.5;
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    ex(&mut s, "node.set", json!({"ids": [bg_s], "props": {"fillStyle": 7}}));
+    let (src, twin) = (node(&s, bg_s), node(&s, bg_l));
+    assert!(src.styles.fill.is_some());
+    assert_eq!(twin.styles.fill, src.styles.fill, "the other Bg is linked to the style");
+    assert_eq!(twin.fills, src.fills, "and shows its paint whole");
 }
 
 #[test]

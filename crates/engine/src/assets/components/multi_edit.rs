@@ -233,11 +233,16 @@ pub fn mirror_variant_edits(doc: &mut Document, before: &Document, edit: Variant
         binds.sort_by_key(|b| b.1.is_some());
         // What binding, unbinding or applying a style did to the paints each counterpart's own
         // operation does again to its own.
-        let changes = changes(&rebound(doc, old, new, bindings, links, edit.applied), new);
+        let mut changes = changes(&rebound(doc, old, new, bindings, links, edit.applied), new);
         // Geometry that follows from something else stays each layer's own: new characters lay a
         // text out anew, an edited path refits a vector's box, a parent's resize places its
         // children by their constraints (the counterpart's own resize places its children).
         let typed = old.kind.text().map(|t| &t.characters) != new.kind.text().map(|t| &t.characters);
+        // Of a text edit only the typed text goes over: what styling the selected chars did to
+        // the layer stays its own (commands made while editing went over as they ran).
+        if text.is_some() {
+            changes.retain(|c| typed && TEXT_CONTENT.contains(&c.key()));
+        }
         let reshaped = reshaped(old, new) || (paths && matches!(new.kind, NodeKind::Vector { .. }));
         let parent_resized =
             new.parent.and_then(|p| before.node(p).zip(doc.node(p))).is_some_and(|(a, b)| (a.width, a.height) != (b.width, b.height));

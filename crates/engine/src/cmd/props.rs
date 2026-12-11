@@ -1351,7 +1351,7 @@ pub fn override_group(k: &str) -> &'static str {
     }
 }
 
-fn string_val(v: &Value) -> Option<String> {
+pub(crate) fn string_val(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),

@@ -1342,7 +1342,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   style applied to whole layers (`style.apply`, `library.applyStyle`, or a style property such as
   `fillStyle` set with `node.set`, `null` unlinking) is applied to each matching layer, its paints
   and what it unbinds included; a text style goes only from the text layers that took it whole, not
-  from selected characters or from other layers in the selection. A library's style or variable
+  from other layers in the selection. Styling characters (a `start`/`end` range or the selected
+  characters, even all of them) stays in its variant, paragraph spacing and lists included, and of
+  text edited on the canvas only the typed text goes over. A library's style or variable
   counts once per layer that takes it, and a library variable unbound counts once per layer it
   leaves. A move or turn goes to each
   layer from where it is, along the parent's axes; a new size resizes each layer as the W and H
