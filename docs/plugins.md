@@ -844,7 +844,9 @@ again from each call back.
   remembers the checked scope with each layer's name for this panel/session only; the panel's
   Fix button (there is no standalone Fix command) applies to the last Check in this
   panel/session and renames only the suggested layers in that scope still carrying that name,
-  in one undo step.
+  in one undo step. At most 200 findings are logged and returned in detail (the rest are
+  counted as omitted, in the log and the result); Fix can still rename omitted ones — narrow
+  the scope and Check again to see the rest.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and
