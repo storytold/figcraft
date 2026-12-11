@@ -52,6 +52,33 @@ fn the_plus_beside_a_frame_adds_a_copy_and_pushes_the_neighbour() {
     assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps + 1);
 }
 
+/// Dev Mode edits nothing: no "+", and a click where it would be adds no frame.
+#[test]
+fn dev_mode_shows_no_plus() {
+    let (mut u, a, _) = two_frames();
+    let p = find(&mut u, Role::Button, "Add a copy beside")[0];
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.frame(vec![Event::PointerMoved(u.app.to_screen(200.0, 150.0))]);
+    assert!(find(&mut u, Role::Button, "Add a copy beside").is_empty());
+    let count = |u: &Ui| u.app.session.doc().unwrap().node(u.app.session.ds().unwrap().page).unwrap().children.len();
+    let n = count(&u);
+    u.button(p, true);
+    u.button(p, false);
+    u.frame(vec![]);
+    assert_eq!(count(&u), n, "nothing added");
+    assert_eq!(left(&u, a), 100.0);
+}
+
+/// Hiding the hovered frame takes its "+" away.
+#[test]
+fn a_hidden_frame_loses_its_plus() {
+    let (mut u, a, _) = two_frames();
+    assert!(!find(&mut u, Role::Button, "Add a copy beside").is_empty());
+    u.app.session.execute("node.set", &json!({"ids": [a], "props": {"visible": false}})).unwrap();
+    u.frame(vec![]);
+    assert!(find(&mut u, Role::Button, "Add a copy beside").is_empty());
+}
+
 #[test]
 fn with_alt_the_plus_adds_an_empty_frame() {
     let (mut u, a, _) = two_frames();

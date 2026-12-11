@@ -90,6 +90,41 @@ fn add_beside_refuses_other_layers() {
     assert!(s.execute("frame.addBeside", &json!({"ids": [a, r]})).is_err());
 }
 
+/// A hidden layer neither sets the spacing nor moves; a locked one in the way refuses the "+",
+/// changing nothing.
+#[test]
+fn add_beside_leaves_hidden_and_locked_layers_alone() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    let hidden = frame(&mut s, 220.0, 0.0);
+    s.execute("node.set", &json!({"ids": [hidden], "props": {"visible": false}})).unwrap();
+    let copy = id_of(&s.execute("frame.addBeside", &json!({"id": a})).unwrap()["id"]).unwrap();
+    assert_eq!(left(&s, copy), 300.0, "the hidden layer's 20 gap is not the spacing");
+    assert_eq!(left(&s, hidden), 220.0, "the hidden layer stays");
+    let locked = frame(&mut s, 1000.0, 0.0);
+    s.execute("node.set", &json!({"ids": [locked], "props": {"locked": true}})).unwrap();
+    let count = |s: &Session| s.doc().unwrap().node(s.ds().unwrap().page).unwrap().children.len();
+    let (n, at) = (count(&s), left(&s, copy));
+    assert!(s.execute("frame.addBeside", &json!({"id": a, "empty": true})).is_err());
+    assert_eq!((count(&s), left(&s, copy), left(&s, locked)), (n, at, 1000.0), "refused, nothing made or moved");
+}
+
+/// With Alt beside a turned frame, the empty frame fills the room its bounds made: it doesn't
+/// overlap the pushed neighbour.
+#[test]
+fn add_beside_empty_fits_the_room_beside_a_turned_frame() {
+    let mut s = Session::new();
+    let a = frame(&mut s, 0.0, 0.0);
+    s.execute("node.set", &json!({"ids": [a], "props": {"rotation": 90}})).unwrap();
+    let ba = s.doc().unwrap().world_bounds(a).unwrap();
+    let next = frame(&mut s, ba.x1 + 40.0, ba.y0);
+    let made = id_of(&s.execute("frame.addBeside", &json!({"id": a, "empty": true})).unwrap()["id"]).unwrap();
+    let (bm, bn) = (s.doc().unwrap().world_bounds(made).unwrap(), s.doc().unwrap().world_bounds(next).unwrap());
+    assert_eq!((bm.width(), bm.height()), (ba.width(), ba.height()), "its box is the turned frame's");
+    assert_eq!(bm.x0 - ba.x1, 40.0);
+    assert_eq!(bn.x0 - bm.x1, 40.0, "the neighbour sits the gap past it");
+}
+
 /// #1691: the iPhone 17 family is there, and a preset named like a prototype device has its size.
 #[test]
 fn presets_keep_the_sizes_of_the_prototype_devices() {

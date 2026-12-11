@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
 use crate::params::{boolean, f64_of, get, id, num, num_or, opt_id, req_targets, string};
-use crate::{Result, Session, bad, spec};
+use crate::{EngineError, Result, Session, bad, spec};
 
 pub const PLACED_IMAGE_MAX_SIDE: f64 = 4096.0;
 
@@ -148,18 +148,22 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
     let n = doc.get(id)?;
     let page = n.parent.filter(|q| doc.node(*q).is_some_and(Node::is_page));
     let (Some(page), NodeKind::Frame) = (page, &n.kind) else { return Err(bad(CMD, "takes a frame placed directly on the page")) };
-    let (w, h) = (n.width, n.height);
     let b = doc.world_bounds(id).ok_or_else(|| bad(CMD, "the frame has no bounds"))?;
-    // The other layers of its row: those that overlap it from top to bottom.
+    // The other visible layers of its row: those that overlap it from top to bottom. Hidden ones
+    // neither set the spacing nor move.
     let row: Vec<(NodeId, figcraft_geom::Rect)> = doc
         .get(page)?
         .children
         .iter()
-        .filter(|c| **c != id)
+        .filter(|c| **c != id && doc.node(**c).is_some_and(|n| n.visible))
         .filter_map(|c| Some((*c, doc.world_bounds(*c)?)))
         .filter(|(_, r)| r.y0 < b.y1 && r.y1 > b.y0)
         .collect();
     let right: Vec<NodeId> = row.iter().filter(|(_, r)| r.x0 >= b.x1).map(|(c, _)| *c).collect();
+    // A locked layer is never moved for another; pushing the rest past it would overlap it.
+    if right.iter().any(|c| doc.node(*c).is_some_and(|n| n.locked)) {
+        return Err(EngineError::Disabled(CMD.into(), "a locked layer to its right is in the way".into()));
+    }
     let gap = row
         .iter()
         .filter_map(|(_, r)| (r.x0 >= b.x1).then_some(r.x0 - b.x1))
@@ -174,8 +178,10 @@ fn add_beside(s: &mut Session, p: &Value) -> Result<Value> {
         super::arrange::move_world(doc, *c, step, 0.0)?;
     }
     // Run in this command, not through `execute`, so the push and the new frame are one undo step.
+    // The empty frame fills the box the push made room for (a turned frame's bounds, unturned).
     let made = if empty {
-        frame_create(s, &json!({"x": b.x0 + step, "y": b.y0, "width": w, "height": h, "parent": page, "index": index}))?["id"].clone()
+        frame_create(s, &json!({"x": b.x0 + step, "y": b.y0, "width": b.width(), "height": b.height(), "parent": page, "index": index}))?["id"]
+            .clone()
     } else {
         super::edit::duplicate(s, &json!({"ids": [id], "dx": step, "dy": 0}))?["ids"][0].clone()
     };

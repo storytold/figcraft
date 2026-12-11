@@ -21,7 +21,14 @@ fn shown_id() -> Id {
     Id::unique("frame_add")
 }
 
-/// The visible, unlocked frame placed on the page that is topmost under page point `at`.
+/// Whether `id` takes a "+": a visible, unlocked frame placed on the page shown.
+fn eligible(app: &FigApp, id: NodeId) -> bool {
+    app.session
+        .ds()
+        .is_ok_and(|ds| ds.doc.node(id).is_some_and(|n| n.parent == Some(ds.page) && n.visible && !n.locked && matches!(n.kind, NodeKind::Frame)))
+}
+
+/// The frame that takes a "+" and is the topmost visible layer of the page under page point `at`.
 fn frame_at(app: &FigApp, at: Pos2) -> Option<NodeId> {
     let ds = app.session.ds().ok()?;
     let q = app.to_page(at);
@@ -33,7 +40,7 @@ fn frame_at(app: &FigApp, at: Pos2) -> Option<NodeId> {
         .rev()
         .copied()
         .find(|c| ds.doc.node(*c).is_some_and(|n| n.visible) && ds.doc.world_bounds(*c).is_some_and(|b| b.contains(q)))?;
-    ds.doc.node(top).filter(|n| matches!(n.kind, NodeKind::Frame) && !n.locked).map(|_| top)
+    eligible(app, top).then_some(top)
 }
 
 /// The frame's box on the screen and the centre of its "+".
@@ -44,7 +51,9 @@ fn place(app: &FigApp, id: NodeId) -> Option<(Rect, Pos2)> {
 }
 
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    // Dev Mode edits nothing.
     let idle = !app.session.tool.busy()
+        && !app.session.tool.dev_mode
         && app.session.tool.tool == ToolId::Move
         && app.session.active_read_only().is_none()
         && !app.session.doc().is_ok_and(figcraft_engine::board::is_board)
@@ -54,7 +63,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // The frame last shown keeps its "+" while the pointer is on it, its "+" or the room between.
     let kept = was.filter(|w| {
         pointer.zip(place(app, *w)).is_some_and(|(p, (r, c))| r.union(Rect::from_center_size(c, vec2(2.0, 2.0) * RADIUS)).expand(2.0).contains(p))
-            && app.session.doc().is_ok_and(|d| d.contains(*w))
+            && eligible(app, *w)
     });
     let target = kept.or_else(|| pointer.and_then(|p| frame_at(app, p)));
     if target != was {
