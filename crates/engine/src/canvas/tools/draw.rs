@@ -219,6 +219,9 @@ impl Session {
                         }
                         crate::normalize(ds.doc_mut(), &before);
                     }
+                    // Layers let go in a component set become variants of it.
+                    let wrapped = crate::cmd::component::adopt_into_sets(self.ds_mut()?.doc_mut(), &moving)?;
+                    self.select_instead(&wrapped);
                     // Reordering or dragging layers out of an instance (outside its slots), or
                     // moving layers inside one, are edits only its main can make, and a slot takes
                     // only what its settings allow: the gesture is undone.
