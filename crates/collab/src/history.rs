@@ -301,14 +301,44 @@ impl Step {
         if self.layers().is_empty() && self.page_anchors().is_empty() { &[] } else { &self.origin }
     }
 
-    /// Whether the two steps changed nothing in common (no layer, no file-wide value) and neither
-    /// changed a parent the other's layers go under (a layer moved out of a frame that was
-    /// deleted next goes back only once the frame is back), so either can be undone or redone
-    /// without the other.
+    /// The main components of the instances the step creates, brings back or turns layers into:
+    /// a step that changed one of them can't be taken back without this one.
+    fn mains(&self) -> BTreeSet<NodeId> {
+        let main = |kind: &Json| match kind.read::<figcraft_doc::NodeKind>("kind") {
+            Ok(figcraft_doc::NodeKind::Instance { component, .. }) => Some(component),
+            _ => None,
+        };
+        let made = self.nodes.values().flat_map(|s| s.iter().flatten()).filter_map(|c| match c {
+            Change::Create { kind, .. } => main(kind),
+            _ => None,
+        });
+        let turned = self
+            .writes
+            .iter()
+            .filter(|(t, _)| matches!(t, Target::Node(_, Prop::Kind)))
+            .flat_map(|(_, sides)| sides.iter().flatten().filter_map(main));
+        made.chain(turned).collect()
+    }
+
+    /// Whether `self` can be undone or redone without `other`, a later step: they changed nothing
+    /// in common (no layer, no file-wide value); neither changed a parent the other's layers go
+    /// under (a layer moved out of a frame that was deleted next goes back only once the frame is
+    /// back) nor a main component the other's instances use; and `self` changed nothing in the
+    /// file beyond layers and pages' settings (a later layer may use a style, variable or image
+    /// it made), as for a file of your own.
     pub fn independent_of(&self, other: &Step) -> bool {
         let file = |s: &Step| s.writes.keys().filter(|t| !matches!(t, Target::Node(..))).cloned().collect::<BTreeSet<_>>();
+        let mine_file = file(self);
+        if mine_file.iter().any(|t| !matches!(t, Target::Entry(Entry::Timeline(_)))) {
+            return false;
+        }
         let (mine, theirs) = (self.layers(), other.layers());
-        mine.is_disjoint(&theirs) && self.parents().is_disjoint(&theirs) && other.parents().is_disjoint(&mine) && file(self).is_disjoint(&file(other))
+        mine.is_disjoint(&theirs)
+            && self.parents().is_disjoint(&theirs)
+            && other.parents().is_disjoint(&mine)
+            && self.mains().is_disjoint(&theirs)
+            && other.mains().is_disjoint(&mine)
+            && mine_file.is_disjoint(&file(other))
     }
 
     /// The batches since this step are unknown (a reconnect brought a snapshot): every target

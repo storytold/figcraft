@@ -34,6 +34,9 @@ pub struct Footprint {
     /// The pages whose own settings (motion timeline) it changed, ascending: those settings are
     /// the page's, not the file's.
     pub timelines: Vec<NodeId>,
+    /// The main components the instances among its nodes use, on either side, ascending: a step
+    /// that changed one of them can't be taken back without this one.
+    pub mains: Vec<NodeId>,
     /// The page shown when it was made: the step's page when none of the pages it changed is
     /// left (deleting a page from the pages list).
     pub made_on: NodeId,
@@ -52,7 +55,17 @@ impl Footprint {
         let mut pages: BTreeSet<NodeId> = nodes.iter().filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
         pages.extend(&timelines);
         let is_page = |id: &NodeId| after.node(*id).or_else(|| before.node(*id)).is_some_and(|n| n.is_page());
+        let mains: BTreeSet<NodeId> = nodes
+            .iter()
+            .flat_map(|id| [before.node(*id), after.node(*id)])
+            .flatten()
+            .filter_map(|n| match n.kind {
+                figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
+                _ => None,
+            })
+            .collect();
         Footprint {
+            mains: mains.into_iter().collect(),
             only_pages: nodes.iter().all(is_page),
             nodes,
             pages: pages.into_iter().collect(),
@@ -93,11 +106,12 @@ impl Footprint {
     }
 
     /// Whether this step can be taken back (or again) without `other`, a later one: they changed
-    /// no layer and no page's setting in common, not both the page list, and this one changed
-    /// nothing in the file beyond layers, images and pages' settings (a later layer may use a
-    /// style or variable it made).
+    /// no layer and no page's setting in common, not both the page list, neither changed a main
+    /// component the other's instances use, and this one changed nothing in the file beyond
+    /// layers, images and pages' settings (a later layer may use a style or variable it made).
     pub fn independent_of(&self, other: &Footprint) -> bool {
-        if self.file || self.timelines.iter().any(|p| other.timelines.contains(p)) {
+        let uses = |a: &Footprint, b: &Footprint| a.mains.iter().any(|m| b.nodes.binary_search(m).is_ok());
+        if self.file || self.timelines.iter().any(|p| other.timelines.contains(p)) || uses(self, other) || uses(other, self) {
             return false;
         }
         let (mut a, mut b) = (self.nodes.iter().peekable(), other.nodes.iter().peekable());

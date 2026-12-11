@@ -548,6 +548,74 @@ fn live_a_move_out_of_a_deleted_frame_waits_for_the_frame() {
     assert_eq!(room.server.document().node(a).unwrap().parent, Some(frame), "back in its frame for everyone");
 }
 
+/// Makes a main component on `one` and, on `two`, an instance of it: the instance's step uses
+/// the component's, so undo on `one` waits for the instance's undo on `two`. Returns the
+/// component and the instance.
+fn component_used_on_another_page(s: &mut Session, one: NodeId, two: NodeId) -> (NodeId, NodeId) {
+    select(s, one);
+    let r = rect(s, 0.0);
+    let main = id_of(&ex(s, "component.create", json!({"ids": [r]})));
+    select(s, two);
+    let inst = id_of(&ex(s, "instance.create", json!({"component": main, "x": 0, "y": 0})));
+    select(s, one);
+    (main, inst)
+}
+
+/// What undo on `page` answers when a later step on `after` has to go first.
+fn waits_for(s: &mut Session, after: NodeId) {
+    let r = ex(s, "edit.undo", json!({}));
+    assert_eq!((r["undone"].clone(), id_of(&r["elsewhere"]), r["elsewhere"]["after"].clone()), (json!(false), after, json!(true)));
+}
+
+#[test]
+fn a_component_used_on_another_page_waits_for_its_instance() {
+    let (mut s, one, two) = two_pages();
+    let (main, inst) = component_used_on_another_page(&mut s, one, two);
+    waits_for(&mut s, two);
+    assert!(has(&s, main) && has(&s, inst), "the instance keeps its main");
+    select(&mut s, two);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true);
+    select(&mut s, one);
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], true, "then the component");
+    assert!(!has(&s, main));
+}
+
+#[test]
+fn live_a_component_used_on_another_page_waits_for_its_instance() {
+    let (s, one, two) = two_pages();
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 19);
+    let (main, inst) = component_used_on_another_page(room.s(0), one, two);
+    room.settle();
+    waits_for(room.s(0), two);
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    assert!(doc.contains(main) && doc.contains(inst), "the instance keeps its main for everyone");
+}
+
+/// In a live session, a shared style goes back only after the later steps, as in a file of your
+/// own: a layer on another page that uses it keeps it.
+#[test]
+fn live_a_style_used_on_another_page_waits_for_that_page() {
+    let (mut s, one, two) = two_pages();
+    let on_one = rect(&mut s, 0.0);
+    select(&mut s, two);
+    let on_two = rect(&mut s, 0.0);
+    select(&mut s, one);
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 21);
+    let p = room.s(0);
+    select(p, one);
+    ex(p, "style.create", json!({"type": "paint", "name": "Brand", "from": on_one}));
+    select(p, two);
+    ex(p, "style.apply", json!({"ids": [on_two], "style": "Brand"}));
+    select(p, one);
+    room.settle();
+    waits_for(room.s(0), two);
+    room.settle();
+    room.check();
+    assert!(room.server.document().styles.iter().any(|st| st.name == "Brand"), "the style stays for everyone");
+}
+
 /// In a live session too, a page's timeline is undone on that page only.
 #[test]
 fn live_a_page_s_timeline_is_undone_only_on_that_page() {
