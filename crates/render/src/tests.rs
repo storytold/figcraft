@@ -344,6 +344,41 @@ fn side_strokes_follow_rounded_corners() {
 }
 
 #[test]
+fn equal_side_weights_paint_what_the_one_weight_paints_where_the_stroke_overlaps_itself() {
+    use figcraft_geom::kurbo::{Point, Shape as _};
+    // Dots closer than their size overlap: filled by the wrong rule, the overlaps would be holes.
+    let mut d = figcraft_doc::Document::new("t");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 120.0, 60.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.weight = 6.0;
+    n.stroke.align = StrokeAlign::Center;
+    n.stroke.brush = Some(figcraft_doc::Brush { spacing: 0.3, ..figcraft_doc::Brush::new("dots") });
+    n.stroke.dynamic = Some(Box::new(figcraft_doc::DynamicStroke { frequency: 10.0, wiggle: 2.0, smoothing: 0.5 }));
+    let path = figcraft_doc::geometry::shape_path(n).unwrap();
+    let painted = |n: &figcraft_doc::Node| {
+        let area = crate::draw::stroke_area(n, &path, true);
+        let even_odd = crate::draw::stroke_rule(n, true) == FillRule::EvenOdd;
+        let mut hits = Vec::new();
+        for i in -30..270 {
+            for j in -30..150 {
+                let at = Point::new(f64::from(i) / 2.0 + 0.25, f64::from(j) / 2.0 + 0.25);
+                let w = area.winding(at);
+                hits.push(if even_odd { w % 2 != 0 } else { w != 0 });
+            }
+        }
+        hits
+    };
+    let one = painted(n);
+    n.stroke.sides = Some([6.0; 4]);
+    let sides = painted(n);
+    let differ = one.iter().zip(&sides).filter(|(a, b)| a != b).count();
+    let inked = one.iter().filter(|h| **h).count();
+    assert!(one.len() == sides.len() && differ * 200 < inked, "{differ} of {inked} points differ");
+}
+
+#[test]
 fn side_strokes_wobble_with_a_dynamic_stroke_and_keep_their_weights() {
     use figcraft_geom::kurbo::Shape as _;
     let mut d = figcraft_doc::Document::new("t");

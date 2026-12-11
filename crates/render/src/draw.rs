@@ -360,7 +360,10 @@ pub(crate) fn ring(n: &Node, inset: f64) -> Option<BezPath> {
 fn cut_side_strokes(n: &Node, path: &BezPath, sides: [f64; 4]) -> BezPath {
     let band = |weight| figcraft_pathops::stroke_outline(path, &figcraft_doc::StrokeProps { weight, sides: None, ..n.stroke.clone() }, true);
     if sides.iter().all(|w| *w == sides[0]) {
-        return band(sides[0]);
+        // Side strokes fill even-odd: a centred band (non-zero, where a wobble or brush overlaps
+        // itself) is simplified first, as the cut sides below are by their boolean.
+        let b = band(sides[0]);
+        return if n.stroke.align == StrokeAlign::Center { figcraft_pathops::simplify(&b).unwrap_or(b) } else { b };
     }
     let (w, h) = (n.width, n.height);
     let mid = w.min(h) / 2.0;
@@ -383,6 +386,27 @@ fn cut_side_strokes(n: &Node, path: &BezPath, sides: [f64; 4]) -> BezPath {
         }
     }
     out
+}
+
+/// A text layout's glyph outlines grouped by style, in style order: each style's glyphs, then its
+/// decorations, in the layout's own space (as the canvas and PDF group them).
+pub fn text_style_paths(layout: &figcraft_text::TextLayout) -> std::collections::BTreeMap<usize, BezPath> {
+    let mut by_style: std::collections::BTreeMap<usize, BezPath> = std::collections::BTreeMap::new();
+    for g in &layout.glyphs {
+        by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
+    }
+    for d in &layout.decorations {
+        by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
+    }
+    by_style
+}
+
+/// The areas text layer `n`'s strokes paint, a style at a time in its layout's own space, with how
+/// far down the layer that space sits. Stroked there and moved after, a wobble or brush seeded
+/// along the glyphs draws as the canvas draws it.
+pub fn text_stroke_areas(n: &Node) -> Option<(Vec<Arc<BezPath>>, f64)> {
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    Some((text_style_paths(&layout).values().map(|g| stroke_area(n, g, true)).collect(), dy))
 }
 
 /// The stroke area of a node in local coordinates.

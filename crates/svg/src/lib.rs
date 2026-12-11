@@ -1370,30 +1370,15 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
     Ok(svg)
 }
 
-/// A layout's glyph outlines grouped by style, in style order: each style's glyphs, then its
-/// decorations, in the layout's own space (as the canvas and PDF group them).
-fn style_paths(layout: &figcraft_text::TextLayout) -> std::collections::BTreeMap<usize, BezPath> {
-    let mut by_style: std::collections::BTreeMap<usize, BezPath> = std::collections::BTreeMap::new();
-    for g in &layout.glyphs {
-        by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
-    }
-    for d in &layout.decorations {
-        by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
-    }
-    by_style
-}
-
 /// The areas `n`'s strokes paint, with what moves them (and their paints) into layer space. Text
 /// is stroked a style at a time in its layout's own space and moved down, outline and paint
-/// together, as the canvas and PDF stroke it, so a wobble or a brush seeded along the outlines
-/// draws the same; a boolean group strokes its `outline`.
+/// together (see [`figcraft_render::draw::text_stroke_areas`]); a boolean group strokes its
+/// `outline`.
 fn stroke_areas(n: &Node, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool) -> (Vec<std::sync::Arc<BezPath>>, Affine) {
     use figcraft_render::draw::stroke_area;
     match &n.kind {
-        NodeKind::Text(_) => figcraft_text::layout_node(n).map_or_else(
-            || (Vec::new(), Affine::IDENTITY),
-            |(layout, dy)| (style_paths(&layout).values().map(|g| stroke_area(n, g, closed)).collect(), Affine::translate((0.0, dy))),
-        ),
+        NodeKind::Text(_) => figcraft_render::draw::text_stroke_areas(n)
+            .map_or_else(|| (Vec::new(), Affine::IDENTITY), |(areas, dy)| (areas, Affine::translate((0.0, dy)))),
         NodeKind::BooleanOp { .. } => (outline.map(|(p, _)| stroke_area(n, p, closed)).into_iter().collect(), Affine::IDENTITY),
         _ => (figcraft_doc::geometry::stroke_geometry(n).map(|g| stroke_area(n, &g, closed)).into_iter().collect(), Affine::IDENTITY),
     }
@@ -1408,7 +1393,7 @@ fn text_run_paths(n: &Node) -> Option<Vec<(BezPath, Vec<Paint>)>> {
         return None;
     }
     Some(
-        style_paths(&layout)
+        figcraft_render::draw::text_style_paths(&layout)
             .into_iter()
             .map(|(k, mut path)| {
                 path.apply_affine(Affine::translate((0.0, dy)));
