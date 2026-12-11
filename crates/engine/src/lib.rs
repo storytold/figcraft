@@ -519,6 +519,8 @@ mod image_edit_tests;
 #[cfg(test)]
 mod image_hit_tests;
 #[cfg(test)]
+mod image_place_queue_tests;
+#[cfg(test)]
 mod image_readable_tests;
 #[cfg(test)]
 mod image_vectorize_tests;
