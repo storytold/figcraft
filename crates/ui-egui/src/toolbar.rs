@@ -5,11 +5,11 @@ use figcraft_engine::ToolId;
 use figcraft_engine::vectoredit::VTool;
 use serde_json::json;
 
-use crate::a11y::{self, Region, Tip};
+use crate::FigApp;
+use crate::a11y::{self, Nav, Region, Tip};
 use crate::i18n::{tr, tr_noop, trf};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular};
-use crate::{FigApp, UiState};
 
 /// Every mark in the toolbar row is painted in a box this size, so they share one optical size
 /// and one stroke width (#737, #738).
@@ -171,27 +171,57 @@ fn remembered(ui: &Ui, key: &str, default: ToolId) -> ToolId {
     ui.data(|d| d.get_temp::<u8>(egui::Id::unique(("tb_last", key)))).and_then(|i| ToolId::ALL.get(i as usize).copied()).unwrap_or(default)
 }
 
+/// The pill the toolbar shows.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// A file you can't edit now (view only, or on its way to a server), and why: moving around only.
+    ViewOnly(&'static str),
+    /// Vector edit mode swaps the tools for the edit tools, with the one in use.
+    Edit(VTool),
+    /// So does the shape builder, for its merge/remove modes.
+    Builder,
+    Main,
+}
+
+/// The pill the toolbar shows for the app as it is now.
+fn kind(app: &FigApp) -> Kind {
+    if let Some(why) = app.session.active_read_only() {
+        Kind::ViewOnly(why)
+    } else if let Some(tool) = app.session.ds().ok().and_then(|d| d.vector_edit.as_ref()).map(|v| v.tool) {
+        Kind::Edit(tool)
+    } else if app.session.tool.tool == ToolId::ShapeBuilder {
+        Kind::Builder
+    } else {
+        Kind::Main
+    }
+}
+
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let canvas = app.canvas.rect;
     app.ui.actions_rect = None;
-    // A file you can't edit now (view only, or on its way to a server): moving around only.
-    if let Some(why) = app.session.active_read_only() {
-        view_only_toolbar(app, ui, why);
-        return;
+    match kind(app) {
+        Kind::ViewOnly(why) => view_only_toolbar(app, ui, why),
+        Kind::Edit(tool) => edit_toolbar(app, ui, tool),
+        Kind::Builder => builder_toolbar(app, ui),
+        Kind::Main => {
+            let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
+            main_toolbar(app, ui, canvas, &t, board);
+        }
     }
-    // Vector edit mode swaps the tools for the edit tools.
-    if let Some(tool) = app.session.ds().ok().and_then(|d| d.vector_edit.as_ref()).map(|v| v.tool) {
-        edit_toolbar(app, ui, tool);
-        return;
+}
+
+/// How wide the pill [`show`] draws for the app as it is now asks to be, measured before it draws.
+fn width(app: &FigApp, ctx: &egui::Context) -> f32 {
+    match kind(app) {
+        Kind::ViewOnly(why) => {
+            let (tools, label, _) = view_only_parts(why);
+            view_only_width(tools.len(), badge_text(ctx, label).size().x)
+        }
+        Kind::Edit(_) => edit_width(),
+        Kind::Builder => builder_width(builder_hint(ctx, app).size().x),
+        Kind::Main => bar_width(app),
     }
-    // So does the shape builder, for its merge/remove modes.
-    if app.session.tool.tool == ToolId::ShapeBuilder {
-        builder_toolbar(app, ui);
-        return;
-    }
-    let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-    main_toolbar(app, ui, canvas, &t, board);
 }
 
 /// Whether the toolbar is in Draw mode: chosen in the mode switcher, and only while designing.
@@ -216,21 +246,16 @@ fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
 /// main toolbar's standing drawing tools shown (Draw mode), the top of the room they take above it.
 pub(crate) fn covered_top(app: &FigApp, canvas: Rect) -> f32 {
     let pill = pill_rect(canvas, canvas, 0.0);
-    // The main toolbar is shown unless the file is read only, or vector edit or the shape builder
-    // swaps it for their own pills (see `show`).
-    let main = app.session.active_read_only().is_none()
-        && app.session.ds().ok().is_none_or(|d| d.vector_edit.is_none())
-        && app.session.tool.tool != ToolId::ShapeBuilder;
+    let main = matches!(kind(app), Kind::Main);
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     if main && groups_for(app, board).iter().any(|g| g.stand) { stand_rect(pill).min.y } else { pill.min.y }
 }
 
-/// What the toolbar covers under the canvas at `canvas` in the `window`, over the canvas and the
-/// sidebars it reaches across: its pill up to [`covered_top`]. The pill is as wide as the one shown
-/// last asked for (the main toolbar's before any has drawn), so this works before the toolbar draws,
-/// for the canvas's place this frame.
-pub(crate) fn covered(app: &FigApp, canvas: Rect, window: Rect) -> Rect {
-    let pill = pill_rect(canvas, window, app.ui.toolbar_width.unwrap_or_else(|| bar_width(app)));
+/// What the toolbar covers under the canvas at `canvas` in the window `ctx` shows, over the canvas
+/// and the sidebars it reaches across: the pill it draws for the app as it is now, up to
+/// [`covered_top`]. Measured, so it works before the toolbar draws, for the canvas's place this frame.
+pub(crate) fn covered(app: &FigApp, ctx: &egui::Context, canvas: Rect) -> Rect {
+    let pill = pill_rect(canvas, ctx.content_rect(), width(app, ctx));
     pill.with_min_y(covered_top(app, canvas).min(pill.min.y))
 }
 
@@ -262,7 +287,7 @@ fn main_width(groups: &[Group], board: bool) -> f32 {
 fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: bool) {
     let groups = groups_for(app, board);
     let width = main_width(groups, board);
-    let rect = pill(ui, &mut app.ui, canvas, width, t);
+    let rect = pill(ui, &mut app.ui.nav, canvas, width, t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let scroll = pill_scroll(ui, rect, width, groups, row.rtl);
@@ -550,24 +575,44 @@ fn help_button(app: &mut FigApp, ui: &mut Ui, canvas: Rect, covered: Rect, t: &T
 /// The pill shown for a file you can't edit now: Move and Hand (and Comment with a comment link),
 /// and a badge saying why ("View only", "Can comment", or "Publishing…" until the file is on the
 /// server).
+/// A file you can't edit's pill, by `why`: its tools (Move and Hand, and Comment with a comment
+/// link), and its badge's words and mark.
+fn view_only_parts(why: &str) -> (&'static [(ToolId, Icon)], &'static str, Icon) {
+    const MOVING: [(ToolId, Icon); 3] = [(ToolId::Move, Icon::Move), (ToolId::Hand, Icon::Hand), (ToolId::Comment, Icon::Comment)];
+    match why {
+        figcraft_engine::live::PUBLISHING => (&MOVING[..2], tr("Publishing…"), Icon::Eye),
+        figcraft_engine::live::COMMENT_ONLY => (&MOVING[..], tr("Can comment"), Icon::Comment),
+        _ => (&MOVING[..2], tr("View only"), Icon::Eye),
+    }
+}
+
+/// A file you can't edit's badge words, `label`.
+fn badge_text(ctx: &egui::Context, label: &str) -> std::sync::Arc<egui::Galley> {
+    let t = Tokens::get(ctx);
+    ctx.fonts_mut(|f| f.layout_no_wrap(label.to_string(), crate::theme::semibold(11.5), t.text))
+}
+
+/// A file you can't edit's badge, around its words `words` wide.
+fn badge_width(words: f32) -> f32 {
+    12.0 + 14.0 + 6.0 + words + 12.0
+}
+
+/// A file you can't edit's pill: `tools` and the badge around its words `words` wide.
+fn view_only_width(tools: usize, words: f32) -> f32 {
+    PAD * 2.0 + tools as f32 * (TOOL_CELL + GAP) + DIVIDER + GAP + badge_width(words)
+}
+
 fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
     let t = Tokens::get(ui.ctx());
     // The editing tools are off: the tool falls back to moving around.
     if !figcraft_engine::live::tool_left(why, app.session.tool.tool) {
         app.run("tool.set", json!({"tool": "move"}));
     }
-    let comment = why == figcraft_engine::live::COMMENT_ONLY;
-    let moving = [(ToolId::Move, Icon::Move), (ToolId::Hand, Icon::Hand), (ToolId::Comment, Icon::Comment)];
-    let tools = if comment { &moving[..] } else { &moving[..2] };
-    let (label, badge_icon) = match why {
-        figcraft_engine::live::PUBLISHING => (tr("Publishing…"), Icon::Eye),
-        _ if comment => (tr("Can comment"), Icon::Comment),
-        _ => (tr("View only"), Icon::Eye),
-    };
-    let text = ui.painter().layout_no_wrap(label.to_string(), crate::theme::semibold(11.5), t.text);
-    let badge_w = 12.0 + 14.0 + 6.0 + text.size().x + 12.0;
-    let width = PAD * 2.0 + tools.len() as f32 * (TOOL_CELL + GAP) + DIVIDER + GAP + badge_w;
-    let rect = pill(ui, &mut app.ui, app.canvas.rect, width, &t);
+    let (tools, label, badge_icon) = view_only_parts(why);
+    let text = badge_text(ui.ctx(), label);
+    let badge_w = badge_width(text.size().x);
+    let width = view_only_width(tools.len(), text.size().x);
+    let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, width, &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -597,12 +642,16 @@ fn view_only_toolbar(app: &mut FigApp, ui: &mut Ui, why: &'static str) {
     return_button(app, ui, rect, &t);
 }
 
+/// The vector edit pill's width: the edit tools and Done.
+fn edit_width() -> f32 {
+    VTool::ALL.len() as f32 * (TOOL_CELL + GAP) + PAD * 2.0 + DIVIDER + GAP + DONE_W
+}
+
 /// The pill shown in vector edit mode: the edit tools and Done.
 fn edit_toolbar(app: &mut FigApp, ui: &mut Ui, current: VTool) {
     let t = Tokens::get(ui.ctx());
     let canvas = app.canvas.rect;
-    let width = VTool::ALL.len() as f32 * (TOOL_CELL + GAP) + PAD * 2.0 + DIVIDER + GAP + DONE_W;
-    let rect = pill(ui, &mut app.ui, canvas, width, &t);
+    let rect = pill(ui, &mut app.ui.nav, canvas, edit_width(), &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -640,22 +689,32 @@ fn edit_toolbar(app: &mut FigApp, ui: &mut Ui, current: VTool) {
     }
 }
 
-/// The pill shown while the shape builder is active: Merge and Remove modes, a hint and Done.
-fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let remove = app.session.tool.builder_remove;
+/// The shape builder pill's hint: what a click or drag does now.
+fn builder_hint(ctx: &egui::Context, app: &FigApp) -> std::sync::Arc<egui::Galley> {
+    let t = Tokens::get(ctx);
     let has_regions = figcraft_engine::shapebuilder::current(&app.session).is_some_and(|a| !a.regions.is_empty());
     let alt = pretty_shortcut("Alt");
     let hint = if !has_regions {
         tr("Select overlapping shapes").to_string()
-    } else if remove {
+    } else if app.session.tool.builder_remove {
         trf("Click or drag to remove · {alt} merges", &[("alt", &alt)])
     } else {
         trf("Click or drag to merge · {alt} removes", &[("alt", &alt)])
     };
-    let galley = ui.painter().layout_no_wrap(hint, regular(12.0), t.text_secondary);
-    let width = PAD * 2.0 + 2.0 * (TOOL_CELL + GAP) + 2.0 * (DIVIDER + GAP) + galley.size().x + GAP + DONE_W;
-    let rect = pill(ui, &mut app.ui, app.canvas.rect, width, &t);
+    ctx.fonts_mut(|f| f.layout_no_wrap(hint, regular(12.0), t.text_secondary))
+}
+
+/// The shape builder pill's width: Merge and Remove, a hint `hint` wide and Done.
+fn builder_width(hint: f32) -> f32 {
+    PAD * 2.0 + 2.0 * (TOOL_CELL + GAP) + 2.0 * (DIVIDER + GAP) + hint + GAP + DONE_W
+}
+
+/// The pill shown while the shape builder is active: Merge and Remove modes, a hint and Done.
+fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let remove = app.session.tool.builder_remove;
+    let galley = builder_hint(ui.ctx(), app);
+    let rect = pill(ui, &mut app.ui.nav, app.canvas.rect, builder_width(galley.size().x), &t);
     let row = Row::new(app, rect);
     let cy = rect.center().y;
     let mut x = rect.min.x + PAD;
@@ -703,14 +762,13 @@ const PILL_H: f32 = 48.0;
 
 /// The floating pill (shadow, panel, border) `width` wide at the bottom centre of the canvas: the
 /// toolbar region keyboard navigation moves through.
-fn pill(ui: &Ui, state: &mut UiState, canvas: Rect, width: f32, t: &Tokens) -> Rect {
+fn pill(ui: &Ui, nav: &mut Nav, canvas: Rect, width: f32, t: &Tokens) -> Rect {
     let rect = pill_rect(canvas, ui.ctx().content_rect(), width);
-    state.toolbar_width = Some(width);
     // The pill takes the press and the drag over it: its buttons sense clicks only, and egui gives
     // a drag the canvas under them would sense to the canvas, so the pen placed an anchor there.
     // Not focusable: the keyboard walks the buttons, not the pill.
     ui.interact(rect, ui.scope_id().with("pill"), Sense::CLICK | Sense::DRAG);
-    a11y::area(&mut state.nav, Region::Toolbar, rect);
+    a11y::area(nav, Region::Toolbar, rect);
     a11y::container_bounds(ui, rect);
     let painter = ui.painter();
     for (i, a) in [(6.0, 10u8), (3.0, 16), (1.0, 24)] {

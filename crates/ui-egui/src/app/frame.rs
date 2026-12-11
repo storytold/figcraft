@@ -247,7 +247,7 @@ impl FigApp {
         let (left, right) = (left.unwrap_or(0.0), right.unwrap_or(0.0));
         let (start, end) = if self.ui.mirrored { (right, left) } else { (left, right) };
         let canvas = egui::Rect::from_x_y_ranges(room.min.x + start..=room.max.x - end, room.y_range());
-        shown.then(|| crate::toolbar::covered(self, canvas, ctx.content_rect()))
+        shown.then(|| crate::toolbar::covered(self, ctx, canvas))
     }
 
     /// The rows of the panel edge at `x`: all of `rows`, or where the toolbar reaches across it, down

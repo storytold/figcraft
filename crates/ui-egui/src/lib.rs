@@ -723,9 +723,6 @@ pub struct UiState {
     pub context_menu_shown: bool,
     /// This frame's Actions toolbar button rect: presses on it toggle, never dismiss.
     pub actions_rect: Option<egui::Rect>,
-    /// The width the toolbar pill shown last asked for (the main toolbar's, or the one vector edit,
-    /// the shape builder or a file you can't edit swaps in); `None` until one has drawn.
-    pub toolbar_width: Option<f32>,
     /// The Variables editor, when open.
     pub variables: Option<variables_panel::Editor>,
     pub about: bool,
@@ -1011,7 +1008,6 @@ impl Default for UiState {
             variant_preview: Vec::new(),
             context_menu_shown: false,
             actions_rect: None,
-            toolbar_width: None,
             variables: None,
             about: false,
             about_tab: dialogs::AboutTab::About,

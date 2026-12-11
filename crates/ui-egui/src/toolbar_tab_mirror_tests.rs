@@ -15,15 +15,15 @@ use crate::layers_drag_tests::Ui;
 fn nodes(u: &mut Ui, role: Role) -> Vec<(String, Rect)> {
     u.ctx.enable_accesskit();
     u.frame(vec![]);
-    nodes_in(u.frame_output(vec![]), role)
+    nodes_in(&u.frame_output(vec![]), role)
 }
 
 /// Every AccessKit node of the frame that gave `out` with `role`: its label and bounds.
-fn nodes_in(out: egui::FullOutput, role: Role) -> Vec<(String, Rect)> {
-    let update = out.platform_output.accesskit_update.expect("an AccessKit update");
+fn nodes_in(out: &egui::FullOutput, role: Role) -> Vec<(String, Rect)> {
+    let update = out.platform_output.accesskit_update.as_ref().expect("an AccessKit update");
     update
         .nodes
-        .into_iter()
+        .iter()
         .filter(|(_, n)| n.role() == role)
         .filter_map(|(_, n)| {
             let b = n.bounds()?;
@@ -216,7 +216,7 @@ fn sidebar_under_the_toolbar(s: Session, open: impl FnOnce(&mut crate::FigApp)) 
 
 /// What the toolbar covers in the frame just drawn.
 fn covered(u: &Ui) -> Rect {
-    crate::toolbar::covered(&u.app, u.app.canvas.rect, u.ctx.content_rect())
+    crate::toolbar::covered(&u.app, &u.ctx, u.app.canvas.rect)
 }
 
 /// Version History scrolled to its end: the oldest version's More button is clear of the toolbar
@@ -251,56 +251,68 @@ fn the_oldest_versions_menu_opens_clear_of_the_toolbar() {
 
 /// A local model endpoint: it lists no models, and answers a chat request with an event stream it
 /// never sends anything on, so the turn runs until it is stopped. `requests` hears of each request.
-fn silent_endpoint() -> (String, std::sync::mpsc::Receiver<()>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a local port");
-    let addr = listener.local_addr().expect("its address");
-    let (heard, requests) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        // The streams answered stay open (until the test ends).
-        let mut open = Vec::new();
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let Ok(read) = stream.try_clone() else { continue };
-            let mut reader = BufReader::new(read);
-            let mut request = String::new();
-            let _ = reader.read_line(&mut request);
-            let mut length = 0usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+/// Dropped, it stops listening, closes the streams it holds open and ends its thread.
+struct SilentEndpoint {
+    url: String,
+    requests: std::sync::mpsc::Receiver<()>,
+    addr: std::net::SocketAddr,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SilentEndpoint {
+    fn start() -> Self {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a local port");
+        let addr = listener.local_addr().expect("its address");
+        let (heard, requests) = std::sync::mpsc::channel();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ending = done.clone();
+        let thread = std::thread::spawn(move || {
+            // The streams answered stay open until the endpoint is dropped.
+            let mut open = Vec::new();
+            for stream in listener.incoming() {
+                if ending.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                if let Some((k, v)) = line.split_once(':')
-                    && k.eq_ignore_ascii_case("content-length")
-                {
-                    length = v.trim().parse().unwrap_or(0);
+                let Ok(mut stream) = stream else { break };
+                let (request, _) = crate::chat_tests::read_request(&stream);
+                if request.starts_with("GET") {
+                    let models = r#"{"data": []}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{models}",
+                        models.len()
+                    );
+                } else {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+                    let _ = stream.flush();
+                    let _ = heard.send(());
+                    open.push(stream);
                 }
             }
-            let _ = reader.read_exact(&mut vec![0; length]);
-            if request.starts_with("GET") {
-                let models = r#"{"data": []}"#;
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{models}",
-                    models.len()
-                );
-            } else {
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
-                let _ = stream.flush();
-                let _ = heard.send(());
-                open.push(stream);
-            }
+        });
+        Self { url: format!("http://{addr}/v1"), requests, addr, done, thread: Some(thread) }
+    }
+}
+
+impl Drop for SilentEndpoint {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        // A connection of its own wakes the listener to see that it is done.
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
-    });
-    (format!("http://{addr}/v1"), requests)
+    }
 }
 
 /// The Agent sidebar's composer, pinned to its bottom, stays clear of the toolbar reaching over
 /// the sidebar: a click on Send starts a request, and one on Stop then ends the turn.
 #[test]
 fn the_agent_composers_send_and_stop_take_the_click_beside_the_toolbar() {
-    let (base, requests) = silent_endpoint();
+    let endpoint = SilentEndpoint::start();
+    let base = endpoint.url.clone();
     let (mut u, bar) = sidebar_under_the_toolbar(Session::new(), |app| {
         app.ui.left_tab = crate::LeftTab::Agent;
         let mut p = figcraft_agent::Provider::new("Local", figcraft_agent::ApiKind::OpenAiCompletions, &base);
@@ -315,7 +327,7 @@ fn the_agent_composers_send_and_stop_take_the_click_beside_the_toolbar() {
     u.button(send.center(), true);
     u.button(send.center(), false);
     u.frame(vec![]);
-    requests.recv_timeout(std::time::Duration::from_secs(10)).expect("the click on Send started a request");
+    endpoint.requests.recv_timeout(std::time::Duration::from_secs(10)).expect("the click on Send started a request");
     assert!(u.app.chat.running, "the turn runs");
     let stop = bounds(&mut u, Role::Button, "Stop");
     assert!(stop.max.y < bar.min.y, "Stop {stop:?} is above the toolbar {bar:?}");
@@ -343,8 +355,36 @@ fn a_shorter_window_keeps_the_sidebar_clear_of_the_toolbar_at_once() {
     let out = u.frame_output(vec![]);
     let bar = covered(&u);
     assert!(bar.max.y < before.min.y, "the toolbar {bar:?} moved up from {before:?}");
-    let send = nodes_in(out, Role::Button).into_iter().find(|(l, _)| l == "Send").map(|(_, r)| r).expect("Send on screen");
+    let send = nodes_in(&out, Role::Button).into_iter().find(|(l, _)| l == "Send").map(|(_, r)| r).expect("Send on screen");
     assert!(send.max.y < bar.min.y, "in the first frame, Send {send:?} is above the toolbar {bar:?}");
+}
+
+/// Leaving vector edit swaps its narrower pill for the main toolbar, which reaches over the
+/// sidebar: the first frame after, the sidebar already keeps clear of the main toolbar.
+#[test]
+fn leaving_vector_edit_keeps_the_sidebar_clear_of_the_wider_toolbar_at_once() {
+    let mut s = Session::new();
+    let shape = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [shape]})).unwrap();
+    let mut u = Ui::new(s);
+    u.screen = egui::vec2(960.0, 900.0);
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.app.run("vector.edit.begin", json!({"id": shape}));
+    u.ctx.enable_accesskit();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    // The pill drawn: the toolbar's node takes its bounds.
+    let pill = |out: &egui::FullOutput| nodes_in(out, Role::Toolbar).into_iter().find(|(l, _)| l == "Tools").map(|(_, r)| r).expect("the toolbar");
+    let canvas = u.app.canvas.rect;
+    let editing = pill(&u.frame_output(vec![]));
+    assert!(canvas.x_range().contains(editing.min.x), "the vector edit pill {editing:?} fits the canvas {canvas:?}");
+    u.app.run("vector.edit.end", json!({}));
+    let out = u.frame_output(vec![]);
+    let bar = pill(&out);
+    let send = nodes_in(&out, Role::Button).into_iter().find(|(l, _)| l == "Send").map(|(_, r)| r).expect("Send on screen");
+    assert!(bar.x_range().contains(send.center().x), "the main toolbar {bar:?} reaches Send's column {send:?}");
+    assert!(send.max.y < bar.min.y, "in the first frame, Send {send:?} is above the main toolbar {bar:?}");
 }
 
 /// The Move tool's middle x after a trackpad scroll of `delta` over it, on a canvas too narrow
