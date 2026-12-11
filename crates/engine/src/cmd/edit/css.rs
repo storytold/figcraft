@@ -350,6 +350,18 @@ fn apply_compositing(node: &mut Node, key: &str, value: &str, properties: &BTree
     true
 }
 
+// Shadows and blurs append effects to the node. Only the winning declaration of
+// each property contributes, in its original position relative to other effects.
+fn effective_declarations<'a>(block: &'a Block<'_>) -> impl Iterator<Item = &'a (String, &'a str)> {
+    let mut last = BTreeMap::new();
+    for (index, (key, _)) in block.props.iter().enumerate() {
+        if matches!(key.as_str(), "filter" | "backdrop-filter" | "text-shadow" | "box-shadow") {
+            last.insert(key, index);
+        }
+    }
+    block.props.iter().enumerate().filter_map(move |(index, prop)| last.get(&prop.0).is_none_or(|winning| *winning == index).then_some(prop))
+}
+
 fn apply_declarations(
     doc: &mut Document,
     block: &Block<'_>,
@@ -367,16 +379,7 @@ fn apply_declarations(
     let mut background_color = None;
     let mut images = Vec::new();
     node.visible = get("display") != Some("none") && get("visibility") != Some("hidden");
-    let mut last_effect = BTreeMap::new();
-    for (index, (key, _)) in block.props.iter().enumerate() {
-        if matches!(key.as_str(), "filter" | "backdrop-filter" | "text-shadow" | "box-shadow") {
-            last_effect.insert(key, index);
-        }
-    }
-    for (index, (key, v)) in block.props.iter().enumerate() {
-        if last_effect.get(key).is_some_and(|last| *last != index) {
-            continue;
-        }
+    for (key, v) in effective_declarations(block) {
         let k = key.as_str();
         let v = *v;
         if (typography::is_typography(k) && k != "text-shadow")
