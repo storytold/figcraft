@@ -129,6 +129,38 @@ fn copying_and_cutting_selected_text_use_clipboard_service() {
     assert_eq!(u.app.session.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters, "");
 }
 
+/// Cut with several text layers edited puts every layer's selection on the clipboard, one per
+/// line, and leaves a layer with only a caret as it was.
+#[test]
+fn cutting_in_several_text_layers_copies_each_selection_and_keeps_a_caret_only_layer() {
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Clipboard(Rc<RefCell<Vec<String>>>);
+    impl crate::Services for Clipboard {
+        fn clipboard_set_text(&mut self, text: &str) {
+            self.0.borrow_mut().push(text.to_string());
+        }
+    }
+
+    let mut s = Session::new();
+    let ids: Vec<NodeId> = ["Alpha", "Beta", "Gamma"]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| NodeId(s.execute("text.create", &json!({"text": t, "x": 20, "y": 20 + 60 * i})).unwrap()["id"].as_u64().unwrap()))
+        .collect();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let mut u = Ui::new(s);
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    u.app.services = Box::new(Clipboard(copied.clone()));
+    press(&mut u, Key::Enter);
+    // Gamma has only a caret.
+    let te = u.app.session.ds_mut().unwrap().text_edit.as_mut().expect("Enter edits all three");
+    te.others[1].anchor = te.others[1].caret;
+    u.frame_output(vec![Event::Cut]);
+    assert_eq!(&*copied.borrow(), &["Alpha\nBeta"]);
+    assert_eq!([text(&u, ids[0]), text(&u, ids[1]), text(&u, ids[2])], ["", "", "Gamma"]);
+}
+
 #[test]
 fn a_new_file_takes_the_page_colour_of_the_theme_and_keeps_it() {
     let mut s = Session::new();

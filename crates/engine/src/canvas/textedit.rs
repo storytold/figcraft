@@ -189,10 +189,14 @@ pub(crate) fn edited_at(s: &Session, p: figcraft_geom::Point, pad: f64) -> Optio
 }
 
 /// A click in layer `id`, one of those being edited, puts a caret in that layer alone: editing
-/// goes on there, in the same session and undo step, and the other layers stop taking keys.
+/// goes on there, in the same session and undo step, and the other layers stop taking keys; those
+/// left empty go, as when the edit ends.
 pub(crate) fn edit_only(s: &mut Session, id: NodeId) -> Result<()> {
+    let Some(te) = s.ds()?.text_edit.as_ref().filter(|te| !te.others.is_empty() && edited(te).any(|e| e == id)) else { return Ok(()) };
+    let left: Vec<NodeId> = edited(te).filter(|e| *e != id).collect();
+    remove_emptied(s, left)?;
     let ds = s.ds_mut()?;
-    let Some(te) = ds.text_edit.as_mut().filter(|te| !te.others.is_empty()) else { return Ok(()) };
+    let Some(te) = ds.text_edit.as_mut() else { return Ok(()) };
     if let Some(o) = te.others.iter().find(|o| o.id == id).cloned() {
         (te.id, te.caret, te.anchor) = (o.id, o.caret, o.anchor);
         te.preedit = None;
@@ -289,7 +293,7 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     // A board object's text (a sticky's note) stays when emptied; the object is selected again.
     let owner = s.doc().ok().and_then(|d| crate::board::owner_of_text(d, te.id));
-    let empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
+    let empty = owner.is_none() && s.doc().is_ok_and(|d| emptied(d, te.id));
     if empty {
         let doc = s.doc_mut()?;
         let _ = doc.remove(te.id);
@@ -309,20 +313,38 @@ pub fn end(s: &mut Session) -> Result<()> {
         }
     }
     // The layers edited with it go the same way when emptied.
-    for o in &te.others {
-        if text_of(s, o.id).is_ok_and(|t| t.characters.trim().is_empty()) {
-            let _ = s.doc_mut()?.remove(o.id);
-        }
-    }
-    let ds = s.ds_mut()?;
-    let doc = ds.doc.clone();
-    ds.selection.retain(|id| doc.node(*id).is_some());
+    remove_emptied(s, te.others.iter().map(|o| o.id))?;
     s.commit_interaction()?;
     let ds = s.ds_mut()?;
     if let Some(o) = owner {
         ds.selection = vec![o];
     }
     ds.revision += 1;
+    Ok(())
+}
+
+/// Whether text layer `id` was left empty and goes when its edit ends: a layer inside an instance,
+/// which can't be removed there, keeps its empty text as an override.
+fn emptied(doc: &Document, id: NodeId) -> bool {
+    let Some(n) = doc.node(id) else { return false };
+    n.kind.text().is_some_and(|t| t.characters.trim().is_empty()) && !n.parent.is_some_and(|p| crate::components::structure_locked(doc, p))
+}
+
+/// Remove the layers of `ids` left empty ([`emptied`]) and drop the removed ones from the selection.
+fn remove_emptied(s: &mut Session, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
+    let gone: Vec<NodeId> = {
+        let doc = s.doc()?;
+        ids.into_iter().filter(|id| emptied(doc, *id)).collect()
+    };
+    let ds = s.ds_mut()?;
+    if !gone.is_empty() {
+        let doc = ds.doc_mut();
+        for id in &gone {
+            let _ = doc.remove(*id);
+        }
+    }
+    let doc = ds.doc.clone();
+    ds.selection.retain(|id| doc.node(*id).is_some());
     Ok(())
 }
 

@@ -90,6 +90,9 @@ pub struct DocState {
     pub revision: u64,
     pub view: ViewState,
     pub interaction: Option<Interaction>,
+    /// The document and selection as the last committed gesture left them, while the command that
+    /// committed it runs: what the command changes after that is its own undo step.
+    pub(crate) committed: Option<(Arc<Document>, Vec<NodeId>)>,
     pub text_edit: Option<TextEdit>,
     /// Hovered node (canvas hover outline).
     pub hover: Option<NodeId>,
@@ -195,6 +198,7 @@ impl DocState {
             revision: 1,
             view: ViewState::default(),
             interaction: None,
+            committed: None,
             text_edit: None,
             hover: None,
             vector_edit: None,

@@ -117,6 +117,9 @@ impl Session {
         } else {
             ds.doc = it.doc;
         }
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            ds.committed = Some((ds.doc.clone(), ds.selection.clone()));
+        }
         Ok(())
     }
 

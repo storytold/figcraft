@@ -724,6 +724,88 @@ fn undo_after_or_during_several_layers_edit_takes_back_the_session_alone() {
     assert_eq!(s.ds().unwrap().history.undo.len(), depth, "the earlier steps stay");
 }
 
+/// With the undo history full, emptying the layers and ending with Escape is still one step.
+#[test]
+fn emptying_several_layers_with_a_full_history_is_one_step() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    let ds = s.ds_mut().unwrap();
+    ds.history.limit = ds.history.undo.len();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Delete"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
+/// A command that ends the edit and then changes the document keeps its own step: undo takes back
+/// the calculation, then the typing.
+#[test]
+fn a_command_that_ends_the_edit_and_edits_keeps_its_own_step() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["2+3", "4+4"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "*2"})).unwrap();
+    s.execute("text.edit.end", &json!({})).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "+1"})).unwrap();
+    s.execute("text.calculate", &json!({"ids": ids})).unwrap();
+    assert!(s.ds().unwrap().text_edit.is_none());
+    assert_eq!(data(&s, ids[0]).characters, "9");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "2+3*2+1", "the calculation alone is taken back");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "2+3*2");
+}
+
+/// Instance labels emptied together keep their place as empty text (an instance's layers can't be
+/// removed); ending through the command works and one undo brings the text back.
+#[test]
+fn emptied_instance_labels_stay_as_empty_text() {
+    let mut s = Session::new();
+    let id = |v: serde_json::Value| crate::params::id_of(&v["id"]).unwrap();
+    let frame = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap());
+    s.execute("text.create", &json!({"text": "Label", "parent": frame, "x": 0, "y": 0})).unwrap();
+    let comp = id(s.execute("component.create", &json!({"ids": [frame]})).unwrap());
+    let labels: Vec<NodeId> = (0..2)
+        .map(|i| {
+            let inst = id(s.execute("instance.create", &json!({"component": comp, "x": 300, "y": 150 * i})).unwrap());
+            let doc = s.doc().unwrap();
+            doc.subtree(inst).into_iter().find(|d| doc.node(*d).is_some_and(|n| n.kind.text().is_some())).unwrap()
+        })
+        .collect();
+    s.execute("text.edit.begin", &json!({"ids": labels})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Delete"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    for l in &labels {
+        assert_eq!(data(&s, *l).characters, "");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for l in &labels {
+        assert_eq!(data(&s, *l).characters, "Label");
+    }
+}
+
+/// Clicking into one of the edited layers removes the others left empty, as ending the edit does,
+/// within the same undo step.
+#[test]
+fn clicking_into_one_edited_layer_removes_the_others_left_empty() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["A", "Longer"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Backspace"})).unwrap();
+    edit_only(&mut s, ids[1]).unwrap();
+    assert!(s.doc().unwrap().node(ids[0]).is_none(), "the emptied layer went");
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "A");
+    assert_eq!(data(&s, ids[1]).characters, "Longer");
+}
+
 /// Cut copies every layer's selection, one per line, and deletes only selected characters: a
 /// layer with just a caret keeps its text.
 #[test]
