@@ -881,7 +881,8 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     let a = x_of(start as f64);
     let b = x_of(end as f64).max(a + 6.0);
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
-    ui.painter().rect_filled(r, CornerRadius::same(4), crate::theme::accent_tint(t, t.panel, 0.36));
+    let tint = crate::theme::accent_tint(t, t.panel, 0.36);
+    ui.painter().rect_filled(r, CornerRadius::same(4), tint);
     ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, crate::theme::accent_mark(t, t.panel)), egui::StrokeKind::Inside);
     // The grips: 4 pt in from each end, 2 wide, the 22 pt bar less 8 (14) tall, rounded.
     if b - a >= 20.0 {
@@ -891,7 +892,9 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     }
     let kind = row.label.split(" · ").next().unwrap_or(&row.label);
     let label = widgets::elide(ui, kind, (r.width() - 14.0).max(0.0));
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(9.0), t.accent_on);
+    // The label sits on the tint over the panel, not on the solid accent `accent_on` is made for.
+    let ink = crate::theme::text_ink(t.accent_on, crate::theme::over(tint, t.panel));
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(9.0), ink);
     // One hit test on the whole bar: the outer 8 pt of each end trims that end, the middle slides the
     // clip. A press records the clip as it was, and every frame recomputes it from that original plus
     // the pointer's total delta, so frames never accumulate drift and a middle drag never changes the

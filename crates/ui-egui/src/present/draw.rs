@@ -131,6 +131,8 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
         let mark = crate::theme::accent_over(&t, t.canvas);
         for (_, r) in hotspots(&l.disp, root, &place, clip) {
             painter.rect_filled(r, CornerRadius::same(4), mark.gamma_multiply(0.25 * a));
+            // A contrasting halo outside the line keeps it visible over any colour the design has.
+            painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(3.5, crate::theme::ink_on(mark).gamma_multiply(a)), StrokeKind::Outside);
             painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, mark.gamma_multiply(a)), StrokeKind::Outside);
         }
         ctx.request_repaint();

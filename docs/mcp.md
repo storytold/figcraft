@@ -1263,7 +1263,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   `orange`), `default`, or a hex colour (`#0D99FF`, `#08F`, with or without `#`); anything else is
   refused and the accent stays. The light and dark themes each derive readable shades of it.
   Collaborators' colours do not change. Kept in the preferences as `accent` (`#RRGGBB`; not saved
-  for the default). Omit `color` to read it. Returns `{color, preset}` (`preset` is null for a
+  for the default). Attached to an open window, this changes the desktop app's accent and it is
+  saved with its preferences; a `--headless` server changes only its own session, and the choice
+  is gone when that process exits. Omit `color` to read it. Returns `{color, preset}` (`preset` is null for a
   custom colour).
 - `pref.shortcut {id, keys?, reset?, replace?}`: a command's own keys (#2036), kept in the
   preferences: `keys` (`["Shift+Cmd+L"]`, the keymap's notation, Cmd being Ctrl on Windows and

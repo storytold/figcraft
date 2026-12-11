@@ -86,3 +86,18 @@ fn the_accent_is_picked_typed_refused_and_reset_in_preferences() {
     assert!(accent(&h).is_empty(), "the default is not saved");
     assert_eq!(crate::theme::Tokens::get(&h.ctx).accent, crate::theme::BRAND);
 }
+
+// A preset clicked while a hex colour is half typed: the edit ends in the same frame, and the
+// click, not the unfinished text, decides the accent.
+#[test]
+fn a_preset_clicked_while_the_hex_field_is_being_edited_wins() {
+    let (mut h, _) = Harness::new();
+    let shapes = preferences(&mut h);
+    h.click(text_center(&shapes, figcraft_engine::DEFAULT_ACCENT));
+    h.frame(vec![Event::Text("#123456".into())]);
+    let p = text_center(&shapes, "Purple");
+    let button = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.frame(vec![Event::PointerMoved(p), button(true), button(false)]);
+    h.frames(3);
+    assert_eq!(accent(&h), "#9747FF", "the clicked preset, not the half-typed hex");
+}

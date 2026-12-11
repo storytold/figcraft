@@ -675,7 +675,8 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                     ui.painter().rect_stroke(
                         r.expand(2.0),
                         CornerRadius::same(5),
-                        Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)),
+                        // The grid sits on the picker's menu surface, not the panel.
+                        Stroke::new(2.0, crate::theme::accent_over(&t, t.menu)),
                         egui::StrokeKind::Inside,
                     );
                     // A check badge in the corner, as the list checks the applied style: readable

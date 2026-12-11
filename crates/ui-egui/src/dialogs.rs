@@ -601,8 +601,10 @@ fn accent_color(app: &mut FigApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let name = tr("Accent color (hex)");
         ui.label(name);
-        if let Some(hex) = crate::widgets::text_field_named(ui, egui::Id::unique("pref_accent_color"), &current, 72.0, name) {
-            pick = Some(hex);
+        let typed = crate::widgets::text_field_named(ui, egui::Id::unique("pref_accent_color"), &current, 72.0, name);
+        // A preset clicked while the field had focus ends the edit in the same frame: the click wins.
+        if pick.is_none() {
+            pick = typed;
         }
     });
     if let Some(color) = pick {

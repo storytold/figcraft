@@ -120,15 +120,12 @@ fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context
     if let Some(id) = p.inspected.filter(|id| *id == root || l.disp.is_ancestor(root, *id))
         && let Some(b) = l.disp.world_bounds(id)
     {
-        painter.with_clip_rect(clip).rect_stroke(
-            place.rect(b),
-            CornerRadius::ZERO,
-            Stroke::new(1.5, {
-                let t = Tokens::get(ctx);
-                crate::theme::accent_over(&t, t.canvas)
-            }),
-            StrokeKind::Outside,
-        );
+        let t = Tokens::get(ctx);
+        let mark = crate::theme::accent_over(&t, t.canvas);
+        let (clipped, r) = (painter.with_clip_rect(clip), place.rect(b));
+        // A contrasting halo outside the line keeps it visible over any colour the prototype has.
+        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(3.5, crate::theme::ink_on(mark)), StrokeKind::Outside);
+        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, mark), StrokeKind::Outside);
     }
 }
 

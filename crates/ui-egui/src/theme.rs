@@ -173,6 +173,12 @@ pub fn ink_on(fill: Color32) -> Color32 {
     if ratio(white, fill) >= ratio(black, fill) { white } else { black }
 }
 
+/// Text ink on `bg` (opaque, as painted): `preferred` while it reads there at 4.5:1, else the
+/// better of white and black ([`ink_on`]).
+pub fn text_ink(preferred: Color32, bg: Color32) -> Color32 {
+    if ratio(preferred, bg) >= 4.5 { preferred } else { ink_on(bg) }
+}
+
 /// A progress bar's fill on its `track`: the accent's deeper shade (the darker green by default)
 /// while it shows there as well as that green does, else the shade [`accent_over`] picks.
 pub fn progress(t: &Tokens, track: Color32) -> Color32 {
@@ -1087,6 +1093,20 @@ mod tests {
                     let want = ratio(over(BRAND.gamma_multiply(k), t.panel), t.panel).min(TINT_STEP);
                     assert!(ratio(lit, t.panel) >= want, "accent {accent:?} at {k}: the tint {lit:?} on the panel");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_timeline_clip_label_reads_on_its_tinted_bar_with_every_preset() {
+        let presets = figcraft_engine::ACCENT_PRESETS.map(|(_, hex)| accent_color(hex));
+        for base in [Tokens::light(), Tokens::dark()] {
+            for accent in presets.into_iter().chain(EDGE_ACCENTS) {
+                let t = base.with_accent(accent);
+                // As motion::timeline paints a clip: its label on a 36 % tint over the panel.
+                let bg = over(accent_tint(&t, t.panel, 0.36), t.panel);
+                let ink = text_ink(t.accent_on, bg);
+                assert!(ratio(ink, bg) >= 4.5, "dark {} accent {accent:?}: {ink:?} on {bg:?}", t.dark);
             }
         }
     }
