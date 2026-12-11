@@ -534,15 +534,15 @@ fn scatter(out: &mut BezPath, unit: &BezPath, lines: &[Polyline], width: f64, br
     let b = brush.sanitized();
     let step = (b.spacing * width).max(total / MAX_COPIES as f64).max(1e-3);
     let mut i = 0u64;
-    let ordered: Vec<&Polyline> = if b.reversed { lines.iter().rev().collect() } else { lines.iter().collect() };
+    // Reversed: lines from the last, each read from its end, where the path's left is its other side.
+    let (sign, ordered): (f64, Vec<&Polyline>) = if b.reversed { (-1.0, lines.iter().rev().collect()) } else { (1.0, lines.iter().collect()) };
     for line in ordered {
         let len = line.length();
         let mut s = step / 2.0;
         while s < len {
-            let t = if b.reversed { 1.0 - s / len } else { s / len };
+            let t = 0.5 + sign * (s / len - 0.5);
             if let Some((p, n)) = line.at(t) {
-                // Read from the end, the path's left side is its other side.
-                let n = if b.reversed { -n } else { n };
+                let n = n * sign;
                 let r = |k| rand(b.seed, i, k) * 2.0 - 1.0;
                 let size = scale(t) * (1.0 + b.size_jitter * r(0)).max(0.05);
                 let dir = Vec2::new(n.y, -n.x);
