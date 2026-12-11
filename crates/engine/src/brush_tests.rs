@@ -185,6 +185,62 @@ fn the_pencil_picks_up_only_a_painted_stroke() {
     assert_eq!(pick(&mut s, 0.0, 50.0), (Some("FF0000".into()), *crate::board::INK_WEIGHTS.end()));
 }
 
+/// The pickup sees through what doesn't show or doesn't hide: a layer or stroke paint with no
+/// opacity, an opaque layer in a see-through frame, a translucent gradient; and takes nothing a
+/// rounded clipping frame or a mask leaves out.
+#[test]
+fn the_pencil_picks_up_through_what_is_see_through() {
+    let mut s = Session::new();
+    let create = |s: &mut Session, p: Value| id(s.execute("node.create", &p).unwrap());
+    let line = |s: &mut Session, at: Value, props: Value| {
+        let v = id(s.execute("vector.create", &at).unwrap());
+        s.execute("node.set", &json!({"id": v, "props": props})).unwrap();
+        v
+    };
+    let stroked = |paint: Value| json!({"strokes": [paint], "strokeWeight": 6, "strokeAlign": "center"});
+    // A red line under a line with no opacity, a line whose paint has none, a white rectangle in
+    // a half see-through frame and a translucent gradient.
+    let flat = json!({"path": "M0 0 L200 0", "x": 0, "y": 0});
+    line(&mut s, flat.clone(), stroked(json!("#FF0000")));
+    let mut hidden = stroked(json!("#0000FF"));
+    hidden.as_object_mut().unwrap().insert("opacity".into(), json!(0));
+    line(&mut s, flat.clone(), hidden);
+    line(&mut s, flat, stroked(json!({"type": "solid", "color": "#00FF00", "opacity": 0})));
+    let faint = create(&mut s, json!({"type": "frame", "x": 40, "y": -50, "width": 40, "height": 100, "props": {"fills": [], "opacity": 0.5}}));
+    create(
+        &mut s,
+        json!({"type": "rectangle", "parent": faint, "x": 0, "y": 0, "width": 40, "height": 100, "props": {"fills": ["#FFFFFF"], "strokes": []}}),
+    );
+    let gradient = json!({"type": "linearGradient", "stops": ["#FFFFFF", "#FFFFFF00"]});
+    create(&mut s, json!({"type": "rectangle", "x": 100, "y": -50, "width": 40, "height": 100, "props": {"fills": [gradient], "strokes": []}}));
+    // A round clipping frame holding a line from its corner.
+    let round = create(
+        &mut s,
+        json!({"type": "frame", "x": 0, "y": 300, "width": 100, "height": 100, "props": {"fills": [], "cornerRadius": 50, "clip": true}}),
+    );
+    line(&mut s, json!({"path": "M0 0 L20 20", "x": 0, "y": 0, "parent": round}), stroked(json!("#00FFFF")));
+    // A line masked by a filled square at its left end.
+    let mask =
+        create(&mut s, json!({"type": "rectangle", "x": 0, "y": 600, "width": 50, "height": 50, "props": {"fills": ["#000000"], "strokes": []}}));
+    let masked = line(&mut s, json!({"path": "M0 0 L200 0", "x": 0, "y": 620}), stroked(json!("#FF8000")));
+    s.execute("object.mask", &json!({"ids": [mask, masked]})).unwrap();
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let pick = |s: &mut Session, x: f64, y: f64| {
+        s.tool.pencil_ink = Default::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) }).unwrap();
+        }
+        s.tool.pencil_ink.color.map(|c| c.to_hex())
+    };
+    assert_eq!(pick(&mut s, 20.0, 0.0), Some("FF0000".into()), "under the lines with no opacity");
+    assert_eq!(pick(&mut s, 60.0, 0.0), Some("FF0000".into()), "under an opaque layer in a see-through frame");
+    assert_eq!(pick(&mut s, 120.0, 0.0), Some("FF0000".into()), "under a translucent gradient");
+    assert_eq!(pick(&mut s, 3.0, 303.0), None, "the corner the round frame clips away");
+    assert_eq!(pick(&mut s, 18.0, 318.0), Some("00FFFF".into()), "inside the round frame");
+    assert_eq!(pick(&mut s, 150.0, 620.0), None, "where the mask hides the line");
+    assert_eq!(pick(&mut s, 20.0, 620.0), Some("FF8000".into()), "where the mask shows it");
+}
+
 /// The pickup takes the stroke the canvas shows on top: only the sides a border paints, a boolean
 /// group's stroke around its result, not a stroke under an opaque layer, and a clipping frame's
 /// border over its child's.

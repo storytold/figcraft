@@ -3122,8 +3122,11 @@ through the outlines of its layers.
   gradients or images leaves the Pencil's colour as it is) and its brush (none for a plain stroke)
   become the Pencil's (`tool.ink` and `tool.pencilBrush` read them back). It takes the stroke the
   canvas shows on top where it is painted (only the sides a border has, a boolean group's around
-  its result, a frame's border over its layers): a click inside a filled shape away from its
-  border, or on a stroke an opaque layer covers, draws as usual. The desktop app reads pressure from pen input on Windows; in the
+  its result, a frame's border over its layers, nothing a mask or a clipping frame's outline leaves
+  out): a click inside a filled shape away from its border, or on a stroke an opaque layer covers,
+  draws as usual. Layers and stroke paints with no opacity are passed over; only an opaque solid
+  fill in a layer with no see-through layer around it covers what is below (a gradient or image
+  never does). The desktop app reads pressure from pen input on Windows; in the
   browser from stylus touch events that report a force; macOS and Linux tablets report none.
 
 ### Selection colors

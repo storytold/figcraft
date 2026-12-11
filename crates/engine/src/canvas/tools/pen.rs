@@ -392,9 +392,9 @@ impl Session {
             None => self.page()?,
         };
         let doc = self.doc()?;
-        let Some(n) = stroke_at(doc, root, ev.p(), ev.tol() * 2.0, 0).flatten().and_then(|id| doc.node(id)) else { return Ok(false) };
+        let Some(n) = stroke_at(doc, root, ev.p(), ev.tol() * 2.0, true, 0).flatten().and_then(|id| doc.node(id)) else { return Ok(false) };
         let weight = n.stroke.weight.clamp(*crate::board::INK_WEIGHTS.start(), *crate::board::INK_WEIGHTS.end());
-        let solid = n.strokes.iter().rev().filter(|p| p.visible).find_map(figcraft_color::Paint::solid_color);
+        let solid = n.strokes.iter().rev().filter(|p| p.visible).find_map(|p| p.solid_color().filter(|c| c.a > 0.0));
         let (color, brush) = (solid.or(self.tool.pencil_ink.color), n.stroke.brush.clone());
         self.tool.pencil_ink = super::Ink { color, weight };
         self.tool.pencil_brush = brush;
@@ -405,34 +405,50 @@ impl Session {
 /// What layer `id` (with what it holds) shows on top at page point `p`, in the order the renderer
 /// paints it (fills, then children, then the stroke, or the stroke under the children where the
 /// layer puts it there): `Some(Some(layer))` a stroke within `tol` of `p`, `Some(None)` an opaque
-/// fill that hides what is below, `None` nothing, so the layers below show.
-/// shortcut: masks and rounded clip corners are ignored; follow the renderer's if picks miss there.
-fn stroke_at(doc: &Document, id: NodeId, p: Point, tol: f64, depth: usize) -> Option<Option<NodeId>> {
-    let n = doc.node(id).filter(|n| n.visible && depth < 512)?;
+/// fill that hides what is below, `None` nothing, so the layers below show. `opaque`: no layer
+/// above `id` in the tree is see-through, so its opaque fills can hide what is below.
+/// Layers with no opacity, masks not shown, what a mask hides at `p` and what a clipping frame's
+/// outline leaves out draw nothing there.
+fn stroke_at(doc: &Document, id: NodeId, p: Point, tol: f64, opaque: bool, depth: usize) -> Option<Option<NodeId>> {
+    use figcraft_geom::kurbo::Shape as _;
+    let n = doc.node(id).filter(|n| n.visible && n.opacity > 0.0 && (!n.is_mask || n.show_mask) && depth < 512)?;
     let lp = doc.world_transform(id).inverse() * p;
+    let opaque = opaque && n.opacity >= 1.0;
     let stroke = || stroke_covers(doc, n, lp, tol).then_some(Some(id));
     let under = n.strokes_under_children();
-    let clipped = n.clip && n.kind.is_frame_like() && !n.local_rect().contains(lp);
+    let clipped = n.clip
+        && n.kind.is_frame_like()
+        && !figcraft_render::node_outline(doc, n).map_or_else(|| n.local_rect().contains(lp), |(o, rule)| covers(o.winding(lp), rule));
     let shows_children = !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.hides_contents() && !clipped;
-    let children = || shows_children.then(|| n.paint_order().rev().find_map(|c| stroke_at(doc, c, p, tol, depth + 1))).flatten();
+    let children = || {
+        let mut kids = n.paint_order().rev().filter(|c| !figcraft_doc::geometry::masked_out(doc, n, *c, p));
+        shows_children.then(|| kids.find_map(|c| stroke_at(doc, c, p, tol, opaque, depth + 1))).flatten()
+    };
     let over = if under { children().or_else(stroke) } else { stroke().or_else(children) };
-    over.or_else(|| hides_below(doc, n, lp).then_some(None))
+    over.or_else(|| (opaque && hides_below(doc, n, lp)).then_some(None))
 }
 
-/// Whether `n`'s visible stroke, as the renderer paints it (alignment, individual sides, dashes,
-/// width profile, brush, a boolean's result), is within `tol` of local point `lp`.
+/// Whether `n`'s stroke, as the renderer paints it (alignment, individual sides, dashes, width
+/// profile, brush, a boolean's result), shows within `tol` of local point `lp`: one of its paints
+/// has some opacity.
 fn stroke_covers(doc: &Document, n: &Node, lp: Point, tol: f64) -> bool {
     use figcraft_geom::kurbo::{ParamCurveNearest, Shape as _};
+    let shows = |s: &figcraft_color::Paint| s.visible && s.opacity > 0.0 && s.solid_color().is_none_or(|c| c.a > 0.0);
+    if !n.strokes.iter().any(shows) {
+        return false;
+    }
     let Some((area, rule)) = figcraft_render::stroke_fill(doc, n) else { return false };
     area.bounding_box().inflate(tol, tol).contains(lp)
         && (covers(area.winding(lp), rule) || area.segments().any(|s| s.nearest(lp, 0.01).distance_sq <= tol * tol))
 }
 
-/// Whether an opaque fill of `n` covers local point `lp`, hiding the layers below it.
+/// Whether an opaque fill of `n` covers local point `lp`, hiding the layers below it. Only a solid
+/// colour with no transparency, blended normally, counts: a gradient or image may let what is
+/// below show through, so it never hides a stroke from the pickup.
 fn hides_below(doc: &Document, n: &Node, lp: Point) -> bool {
     use figcraft_geom::kurbo::Shape as _;
-    let opaque = |f: &figcraft_color::Paint| f.visible && f.opacity >= 1.0 && f.solid_color().is_none_or(|c| c.a >= 1.0);
-    n.opacity >= 1.0 && n.fills.iter().any(opaque) && figcraft_render::node_outline(doc, n).is_some_and(|(path, rule)| covers(path.winding(lp), rule))
+    let opaque = |f: &figcraft_color::Paint| f.visible && f.blend == figcraft_color::BlendMode::Normal && f.solid_color().is_some_and(|c| c.a >= 1.0);
+    n.fills.iter().any(opaque) && figcraft_render::node_outline(doc, n).is_some_and(|(path, rule)| covers(path.winding(lp), rule))
 }
 
 /// Whether a point with `winding` is inside a path filled by `rule`.
