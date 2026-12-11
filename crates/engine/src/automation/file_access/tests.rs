@@ -255,16 +255,53 @@ fn writing_through_a_file_link_outside_the_root_to_a_target_inside_it() {
     });
 }
 
-#[cfg(windows)]
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn verbatim_unc_roots_are_opened_under_the_plain_unc_spelling() {
-    use super::ambient_root_path;
-    // cap-primitives mishandles the extended prefix on UNC roots when building
-    // paths for creation/rename/removal, so the handle is opened under the
-    // plain spelling; authorization keeps the canonical one.
-    assert_eq!(ambient_root_path(Path::new(r"\\?\UNC\server\share\out")), PathBuf::from(r"\\server\share\out"));
-    assert_eq!(ambient_root_path(Path::new(r"\\?\C:\work\out")), PathBuf::from(r"\\?\C:\work\out"));
-    assert_eq!(ambient_root_path(Path::new(r"\\server\share\out")), PathBuf::from(r"\\server\share\out"));
+fn unc_roots_are_detected_for_the_path_fallback() {
+    use super::is_unc_root;
+    // cap-std cannot operate under a UNC root (its final-path lookup always
+    // returns an extended path that cap-primitives then mishandles), so those
+    // roots keep the path-based operations; local roots use the handles.
+    assert!(is_unc_root(Path::new(r"\\?\UNC\server\share\out")));
+    assert!(is_unc_root(Path::new(r"\\server\share\out")));
+    assert!(!is_unc_root(Path::new(r"\\?\C:\work\out")));
+    assert!(!is_unc_root(Path::new(r"C:\work\out")));
+    assert!(!is_unc_root(Path::new("/work/out")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_root_removed_after_roots_new_is_refused() {
+    // Removed outright: the retained handle still describes the folder, but
+    // the pathname is gone, so creating the root itself must fail. (On
+    // Windows an open handle keeps the folder from being removed at all.)
+    let f = Fixture::new("root-gone");
+    std::fs::create_dir_all(f.0.join("empty")).unwrap();
+    let gone = f.p("empty");
+    let roots = Roots::new(&[], std::slice::from_ref(&gone)).unwrap();
+    std::fs::remove_dir(f.0.join("empty")).unwrap();
+    confined(Some(&Arc::new(roots)), || {
+        assert!(super::create_dir_all(&gone).is_err(), "the removed root must not report success");
+    });
+}
+
+#[test]
+fn a_root_relocated_after_roots_new_is_refused() {
+    // Relocated: a different folder now sits at the authorized pathname. It
+    // exists and canonicalizes to itself, but it is not the folder the
+    // retained handle was opened for (file identity).
+    let f = Fixture::new("root-moved");
+    std::fs::create_dir_all(f.0.join("moved")).unwrap();
+    let path = f.p("moved");
+    let roots = Roots::new(&[], std::slice::from_ref(&path)).unwrap();
+    if std::fs::rename(f.0.join("moved"), f.0.join("moved-away")).is_err() {
+        eprintln!("skipped: this system won't rename a folder with an open handle");
+        return;
+    }
+    std::fs::create_dir(f.0.join("moved")).unwrap();
+    confined(Some(&Arc::new(roots)), || {
+        assert!(super::create_dir_all(&path).is_err(), "a different folder at the pathname is not the authorized root");
+    });
 }
 
 #[cfg(windows)]

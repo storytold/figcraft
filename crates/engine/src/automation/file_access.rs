@@ -58,20 +58,20 @@ impl PartialEq for Roots {
 
 impl Eq for Roots {}
 
-/// The path a write root's handle is opened under. Authorization keeps the canonical
-/// (verbatim `\?\`) spelling, but cap-primitives builds wrong paths from a verbatim UNC
-/// root (`\\?\UNC\server\share\...`): directory creation, rename and removal strip the
-/// prefix and produce a path Windows rejects, leaving staging files behind on authorized
-/// network shares. Opening the handle under the plain UNC spelling (`\\server\share\...`)
-/// keeps every path cap-std builds from it valid; operations stay relative to the handle,
-/// and comparisons keep using the canonical spelling. Other paths are unchanged.
+/// Whether `p` is on another computer (a UNC path: verbatim `\\?\UNC\...` as
+/// canonicalization produces it, or plain `\\server\share\...`). cap-std cannot
+/// operate under such a root: winx retrieves the directory's final path with
+/// `GetFinalPathNameByHandleW`, which always returns an extended path, and
+/// cap-primitives then strips that prefix when building paths for directory
+/// creation, rename and removal — producing a path Windows rejects, so exports
+/// to authorized shares failed and left staging files behind. Opening the handle
+/// under a different spelling cannot help (the final path is extended either
+/// way), so UNC roots keep the previous path-based operations, which handle
+/// verbatim paths correctly; local roots use the retained handles.
 #[cfg(not(target_arch = "wasm32"))]
-fn ambient_root_path(p: &Path) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(rest) = p.to_string_lossy().strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    p.to_path_buf()
+fn is_unc_root(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\"))
 }
 
 impl Roots {
@@ -94,7 +94,7 @@ impl Roots {
         let write_dirs = write
             .iter()
             .map(|p| {
-                cap_std::fs::Dir::open_ambient_dir(ambient_root_path(p), cap_std::ambient_authority())
+                cap_std::fs::Dir::open_ambient_dir(p, cap_std::ambient_authority())
                     .map(Arc::new)
                     .map_err(|e| format!("--automation-write-root {}: {e}", p.display()))
             })
@@ -928,10 +928,12 @@ pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(roots) = current()
         && let Some(index) = write_root_index(&roots, &resolved)
+        && !is_unc_root(&roots.write[index])
     {
         return write_anchored(&roots.write[index], roots.write_dirs[index].as_ref(), &resolved, bytes).map_err(io(path));
     }
-    // Unconfined (or in the browser): no root to anchor at, parents by path as before.
+    // Unconfined, in the browser, or on another computer (see `is_unc_root`): no
+    // handle to anchor at, parents by path as before.
     if let Some(parent) = resolved.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1018,6 +1020,7 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(roots) = current()
         && let Some(index) = write_root_index(&roots, &resolved)
+        && !is_unc_root(&roots.write[index])
     {
         // Confined: create the folders through the handle that was opened for
         // the authorized root when the roots were made, so a component swapped
@@ -1044,10 +1047,23 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
             if std::fs::canonicalize(root).map_err(io(path))? != *root {
                 return Err(EngineError::Other(format!("automation path rejected: {} is no longer the authorized write root", shown(path))));
             }
+            // Identity, not just availability: a different folder created at
+            // the pathname after the root was moved must not pass as the root
+            // the retained handle was opened for.
+            let handle_file = dir.try_clone().map_err(io(path))?.into_std_file();
+            let handle_id = same_file::Handle::from_file(handle_file).map_err(io(path))?;
+            let path_id = same_file::Handle::from_path(root).map_err(io(path))?;
+            if handle_id != path_id {
+                return Err(EngineError::Other(format!(
+                    "automation path rejected: {} is a different folder than the authorized write root",
+                    shown(path)
+                )));
+            }
             return Ok(());
         }
         return dir.create_dir_all(rel).map_err(io(path));
     }
+    // Unconfined, in the browser, or a root on another computer (`is_unc_root`).
     std::fs::create_dir_all(&resolved).map_err(io(path))
 }
 
