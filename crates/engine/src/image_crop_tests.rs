@@ -381,6 +381,33 @@ fn crop_box_edits_the_auto_layout_wont_allow_are_refused() {
     assert_eq!((r["width"].as_f64().unwrap(), r["height"].as_f64().unwrap()), size(&s, layer), "1:1 fits and is taken");
 }
 
+/// Crop mode's box edits keep the limits any resize has: a layer in an instance keeps its place
+/// (both edits move its box), and a library copy can't be edited. Each is refused and nothing
+/// changes.
+#[test]
+fn crop_box_edits_respect_instances_and_library_copies() {
+    let mut s = Session::new();
+    let layer = image_layer(&mut s);
+    let frame = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 300}))["id"]).unwrap();
+    ex(&mut s, "node.reparent", json!({"ids": [layer], "parent": frame}));
+    let main = id_of(&ex(&mut s, "component.create", json!({"ids": [frame]}))["id"]).unwrap();
+    let instance = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 600, "y": 0}))["id"]).unwrap();
+    let copy = crate::components::tests::copy_of(&s, instance, layer);
+    // Another layer of the file stands for a library copy.
+    let remote = image_layer(&mut s);
+    let ds = s.ds_mut().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut ds.doc);
+    let store = doc.ensure_library_store();
+    doc.reparent(remote, store, None).unwrap();
+    for id in [copy, remote] {
+        for (cmd, p) in [("image.cropRatio", json!({"ids": [id], "ratio": "1:1"})), ("image.resizeToFit", json!({"ids": [id]}))] {
+            let doc = s.doc().unwrap().clone();
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} on {id:?} is refused");
+            assert_eq!(s.doc().unwrap(), &doc, "{cmd} on {id:?}: nothing changes");
+        }
+    }
+}
+
 /// Ratios too far out to draw a box for are refused, and nothing changes.
 #[test]
 fn extreme_crop_ratios_are_refused() {

@@ -4,7 +4,6 @@
 //! layer to the whole image (`image.resizeToFit`). Each change is one undo step.
 
 use egui::{Id, Rect, UiBuilder, pos2, vec2};
-use figcraft_doc::NodeId;
 use figcraft_engine::cmd::image::{CROP_ZOOM_MAX, crop_zoom_of};
 use serde_json::json;
 
@@ -25,30 +24,16 @@ const RATIO_W: f32 = 92.0;
 const SLIDER_W: f32 = 120.0;
 const HEIGHT: f32 = 40.0;
 
-/// The zoom slider's drag under way: the document and the layer it began on.
-fn drag_id() -> Id {
-    Id::unique("crop_zoom_drag")
-}
-
 /// The bar over the image in crop mode, while the file can be edited.
 pub(crate) fn show(app: &mut FigApp, ctx: &egui::Context) {
     let shown = crate::handles::crop_mode_image(app).filter(|_| app.session.active_read_only().is_none());
-    let uid = app.session.ds().map(|d| d.uid).ok();
-    // A slider drag whose crop mode ended under it (the selection changed, another file shows) is
-    // one undo step now, so later edits get steps of their own.
-    if let Some((owner, layer)) = ctx.data(|d| d.get_temp::<(u64, NodeId)>(drag_id()))
-        && (uid != Some(owner) || shown.is_none_or(|s| s.0 != layer))
-    {
-        let _ = figcraft_engine::cmd::image::end_crop_gesture(&mut app.session, owner);
-        ctx.data_mut(|d| d.remove::<(u64, NodeId)>(drag_id()));
-    }
     // A chosen ratio holds while the box has it: an undo that brings back another shape is Free.
     if let (Some((_, ratio)), Some((id, ..))) = (app.ui.crop_ratio, shown)
         && app.session.doc().ok().and_then(|d| d.node(id)).is_none_or(|n| ((n.width / n.height) / ratio - 1.0).abs() > 1e-6)
     {
         app.ui.crop_ratio = None;
     }
-    let (Some((id, rect, around)), Some((_, index)), Some(uid)) = (shown, app.ui.crop, uid) else { return };
+    let (Some((id, rect, around)), Some((_, index))) = (shown, app.ui.crop) else { return };
     let t = Tokens::get(ctx);
     let size = vec2(8.0 + RATIO_W + PART_END + SLIDER_W + PART_END + OPEN_W, HEIGHT);
     let at = place(around, size, app.canvas.rect);
@@ -88,19 +73,14 @@ pub(crate) fn show(app: &mut FigApp, ctx: &egui::Context) {
         if let Some((v, done)) = slid {
             // A double-click goes back to the image just covering the layer.
             let params = json!({"ids": [id], "index": index, "zoom": v.unwrap_or(1.0)});
-            let dragging = ui.data(|d| d.get_temp::<(u64, NodeId)>(drag_id())).is_some();
             if done {
+                app.end_text_preview(ctx);
                 app.run("image.cropZoom", params);
-                if dragging {
-                    let _ = figcraft_engine::cmd::image::end_crop_gesture(&mut app.session, uid);
-                    ui.data_mut(|d| d.remove::<(u64, NodeId)>(drag_id()));
-                }
             } else {
-                // A drag is one undo step.
-                if !dragging && app.session.begin_interaction("Zoom image in crop").is_ok() {
-                    ui.data_mut(|d| d.insert_temp(drag_id(), (uid, id)));
-                }
-                let _ = app.session.execute("image.cropZoom", &params);
+                // A drag shows the zoom without an undo step, and its release runs it as one. The
+                // preview ends before any other command and once nothing asks for it (crop mode
+                // ended, another fill or file), so no other edit joins it.
+                app.preview_text(ctx, "image.cropZoom", params);
             }
         }
         let x = divider(x + SLIDER_W);

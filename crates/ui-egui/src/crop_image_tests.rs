@@ -598,28 +598,73 @@ fn undoing_a_crop_ratio_goes_back_to_free() {
     assert!((w1 - (w0 - 20.0)).abs() < 1e-6 && (h1 - h0).abs() < 1e-6, "a free resize: {w1}×{h1}");
 }
 
-/// A slider drag whose crop mode ends under it (the selection changed) closes its undo step then:
-/// a later edit is a step of its own, not folded into the drag's.
+/// The image fills of `layer` as they stand.
+fn layer_fills(u: &Ui, layer: NodeId) -> Vec<figcraft_color::Paint> {
+    u.app.session.doc().unwrap().node(layer).unwrap().fills.clone()
+}
+
+/// The zoom slider's place on screen (its left end and middle), left of Resize to fit.
+fn zoom_slider(u: &mut Ui) -> Pos2 {
+    let fit = text_center(&flat(&u.frame_output(vec![]).shapes), "Resize to fit");
+    Pos2::new(fit.x - (crate::board_bar::OPEN_W - 8.0) / 2.0 - 116.0, fit.y)
+}
+
+/// A slider drag only shows its zoom until it is let go: an edit made while it is held, with or
+/// without a frame between, is an undo step of its own and the drag holds no gesture open; and
+/// the release is the drag's one step.
 #[test]
-fn a_zoom_drag_cut_short_by_leaving_crop_mode_ends_its_undo_step() {
-    let (mut u, layer, rect) = setup();
+fn an_edit_during_a_zoom_drag_is_a_step_of_its_own() {
+    let (mut u, layer, _) = setup();
     u.app.run("image.crop", json!({}));
     u.frame(vec![]);
-    let fit = text_center(&flat(&u.frame_output(vec![]).shapes), "Resize to fit");
-    let slider_end = fit.x - (crate::board_bar::OPEN_W - 8.0) / 2.0 - 16.0;
     let steps = |u: &Ui| u.app.session.ds().unwrap().history.undo.len();
-    let before = steps(&u);
-    u.drag_to(Pos2::new(slider_end - 100.0, fit.y), Pos2::new(slider_end - 40.0, fit.y));
-    assert!(u.app.session.ds().unwrap().interaction.is_some(), "the drag is under way");
-    u.app.run("select.set", json!({"ids": [rect]}));
-    u.frame(vec![]);
-    assert_eq!(u.app.ui.crop, None, "crop mode ended");
-    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the drag's step is closed");
-    assert_eq!(steps(&u), before + 1, "the zoom is one undo step");
+    let (before, fills) = (steps(&u), layer_fills(&u, layer));
+    let from = zoom_slider(&mut u);
+    u.drag_to(from, from + vec2(60.0, 0.0));
+    assert_ne!(layer_fills(&u, layer), fills, "the drag shows the zoom");
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "and holds no gesture open");
+    // No frame between: the edit runs on the document under the zoom shown.
     u.app.run("node.set", json!({"ids": [layer], "props": {"name": "Renamed"}}));
-    assert_eq!(steps(&u), before + 2, "a later edit is a step of its own");
-    u.button(Pos2::new(slider_end - 40.0, fit.y), false);
-    assert_eq!(steps(&u), before + 2, "letting go adds nothing");
+    assert_eq!(steps(&u), before + 1, "the edit is a step of its own");
+    assert_eq!(layer_fills(&u, layer), fills, "and holds no zoom");
+    u.frame(vec![egui::Event::PointerMoved(from + vec2(60.0, 0.0))]);
+    u.button(from + vec2(60.0, 0.0), false);
+    assert_ne!(layer_fills(&u, layer), fills, "the release zooms");
+    assert_eq!(steps(&u), before + 2, "as one step");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(layer_fills(&u, layer), fills, "undo takes the zoom back");
+    assert_eq!(u.app.session.doc().unwrap().node(layer).unwrap().name, "Renamed", "and leaves the rename");
+}
+
+/// A slider drag whose crop mode ends under it, or that moves to another fill of the layer, leaves
+/// nothing behind: the zoom it showed goes, with no undo step and no gesture open.
+#[test]
+fn a_zoom_drag_cut_short_leaves_no_zoom_or_step() {
+    for switch_fill in [false, true] {
+        let (mut u, layer, rect) = setup();
+        // Two image fills, both cropped: crop mode on the top one.
+        let f = layer_fills(&u, layer);
+        u.app.run("node.set", json!({"ids": [layer], "props": {"fills": [f[0].clone(), f[0].clone()]}}));
+        u.app.run("image.crop", json!({"ids": [layer], "index": 0}));
+        u.app.run("image.crop", json!({"ids": [layer], "index": 1}));
+        u.frame(vec![]);
+        let steps = |u: &Ui| u.app.session.ds().unwrap().history.undo.len();
+        let (before, fills) = (steps(&u), layer_fills(&u, layer));
+        let from = zoom_slider(&mut u);
+        u.drag_to(from, from + vec2(60.0, 0.0));
+        assert_ne!(layer_fills(&u, layer), fills, "the drag shows the zoom");
+        if switch_fill {
+            u.app.run("image.crop", json!({"ids": [layer], "index": 0}));
+            assert_eq!(u.app.ui.crop, Some((layer, 0)), "crop mode moved to the other fill");
+        } else {
+            u.app.run("select.set", json!({"ids": [rect]}));
+            u.frame(vec![]);
+            assert_eq!(u.app.ui.crop, None, "crop mode ended");
+        }
+        assert_eq!(layer_fills(&u, layer), fills, "switch {switch_fill}: the zoom shown is gone");
+        assert_eq!(steps(&u), before, "switch {switch_fill}: no undo step");
+        assert!(u.app.session.ds().unwrap().interaction.is_none(), "switch {switch_fill}: no gesture open");
+    }
 }
 
 #[test]
