@@ -134,7 +134,7 @@ fn an_axis_the_layers_share_shows_and_adds_to_their_constraint_when_the_other_di
 
 #[test]
 fn a_pinned_side_still_shows_when_the_accent_is_the_fields_colour() {
-    use crate::theme::{BRAND, Tokens, ratio};
+    use crate::theme::{Tokens, ratio};
     let (mut u, _) = child();
     for theme in ["view.themeLight", "view.themeDark"] {
         u.app.session.execute(theme, &json!({})).unwrap();
@@ -157,7 +157,7 @@ fn a_pinned_side_still_shows_when_the_accent_is_the_fields_colour() {
             .collect();
         assert!(!lit.is_empty(), "{theme}: the pinned side is drawn");
         for c in lit {
-            assert!(ratio(c, t.field) >= ratio(BRAND, t.field).min(3.0), "{theme}: the pinned side {c:?} on the field {:?}", t.field);
+            assert!(ratio(c, t.field) >= 3.0, "{theme}: the pinned side {c:?} on the field {:?}", t.field);
         }
     }
 }

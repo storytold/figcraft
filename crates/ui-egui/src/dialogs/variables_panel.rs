@@ -742,7 +742,7 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         }
         if view.editable() && pos.is_some_and(|p| shown(p) && slot.contains(p)) {
             let onto = g.map_or("", String::as_str);
-            drop_on_group(app, ui, view, coll, &members, (onto, r), st);
+            drop_on_group(app, ui, view, coll, &members, (onto, r, if on { t.hover } else { t.panel }), st);
         }
         let depth = g.map_or(0, |g| g.matches('/').count());
         let x = r.min.x + 20.0 + depth as f32 * 12.0;
@@ -815,14 +815,23 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
 }
 
 /// The pointer is over the sidebar row of group `onto` ("" = All variables, the top level) at
-/// `r`: while something it can take is dragged there, the row is outlined, and a release drops it.
-/// Variables from the table go into the group, first (see [`drop_plan`]); a group nests in it (see
-/// [`group_drop`]), and the table keeps showing the group it showed. Each drop is one undo step.
-fn drop_on_group(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, members: &[&Variable], (onto, r): (&str, Rect), st: &mut Editor) {
+/// `r`, painted `ground`: while something it can take is dragged there, the row is outlined, and a
+/// release drops it. Variables from the table go into the group, first (see [`drop_plan`]); a group
+/// nests in it (see [`group_drop`]), and the table keeps showing the group it showed. Each drop is
+/// one undo step.
+fn drop_on_group(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    view: &View,
+    coll: &Collection,
+    members: &[&Variable],
+    (onto, r, ground): (&str, Rect, egui::Color32),
+    st: &mut Editor,
+) {
     let released = ui.input(|i| i.pointer.primary_released());
     let outline = |ui: &Ui| {
         let t = Tokens::get(ui.ctx());
-        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, crate::theme::accent_mark(&t, t.panel)), StrokeKind::Inside);
+        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, crate::theme::accent_over(&t, ground)), StrokeKind::Inside);
     };
     if !st.drag.is_empty() {
         let first = members.iter().copied().find(|v| group_of(&v.name) == onto);
@@ -1442,10 +1451,16 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
     let sense = if can_drag(view, st) { Sense::click_and_drag() } else { Sense::click() };
     let (r, resp) = ui.allocate_exact_size(vec2(width, ROW_H), sense);
     let selected = editable && st.selected.contains(&v.id);
-    if selected {
-        ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
+    // The row's painted background, which its markers are drawn on.
+    let ground = if selected {
+        t.selected_row
     } else if resp.hovered() || (editable && st.details.as_deref() == Some(v.id.as_str())) {
-        ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
+        t.hover
+    } else {
+        t.panel
+    };
+    if ground != t.panel {
+        ui.painter().rect_filled(r, CornerRadius::ZERO, ground);
     }
     kind_glyph(ui, view.vars, v, coll, Rect::from_center_size(pos2(r.min.x + 24.0, r.center().y), vec2(14.0, 14.0)));
     let name_r = Rect::from_min_max(pos2(r.min.x + 40.0, r.min.y + 8.0), pos2(r.min.x + NAME_W - 8.0, r.max.y - 8.0));
@@ -1474,7 +1489,7 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
     for (i, m) in coll.modes.iter().enumerate() {
         let x = r.min.x + NAME_W + i as f32 * MODE_W;
         let cell = Rect::from_min_max(pos2(x + 4.0, r.center().y - 12.0), pos2(x + MODE_W - 8.0, r.center().y + 12.0));
-        value_cell(app, ui, view, v, coll, &m.id, cell);
+        value_cell(app, ui, view, v, coll, &m.id, (cell, ground));
     }
     if editable {
         // A drag (with the primary button) carries the selection when the row is part of a
@@ -1576,8 +1591,9 @@ fn set(app: &mut FigApp, v: &Variable, mode: &str, value: Value) {
 }
 
 /// One value cell: an editor for the value, or the aliased variable's chip; the variable button
-/// on the right makes it an alias. A library's values only show.
-fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &Collection, mode: &str, rect: Rect) {
+/// on the right makes it an alias. A library's values only show. `ground`: the row's painted
+/// background.
+fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &Collection, mode: &str, (rect, ground): (Rect, egui::Color32)) {
     let t = Tokens::get(ui.ctx());
     let Some(val) = v.values.get(mode) else { return };
     let editable = view.editable();
@@ -1590,7 +1606,7 @@ fn value_cell(app: &mut FigApp, ui: &mut Ui, view: &View, v: &Variable, coll: &C
     let hovered = editable && ui.rect_contains_pointer(rect.expand2(vec2(4.0, 6.0)));
     if overridden {
         let mark = Rect::from_min_size(pos2(rect.min.x - 4.0, rect.min.y + 3.0), vec2(2.0, rect.height() - 6.0));
-        ui.painter().rect_filled(mark, CornerRadius::same(1), crate::theme::accent_mark(&t, t.panel));
+        ui.painter().rect_filled(mark, CornerRadius::same(1), crate::theme::accent_over(&t, ground));
         ui.interact(mark.expand2(vec2(2.0, 0.0)), id.with("mark"), Sense::hover())
             .tip(tr("Overridden here (the collection it extends has another value)"));
         if hovered

@@ -45,6 +45,37 @@ fn a_selected_width_point_stands_apart_from_white_in_a_white_accent() {
     assert!(points.iter().any(|c| ratio(*c, Color32::WHITE) >= 1.5), "the selected width point is filled apart from white: {points:?}");
 }
 
+// A near-white accent on a black page fills a selected point close to white: its heavier outline
+// still tells it from the unselected handles beside it, with the pointer away.
+#[test]
+fn a_selected_width_point_has_a_heavier_outline_than_the_handles_beside_it() {
+    let mut s = Session::new();
+    let v = s.execute("vector.create", &json!({"points": [[0, 50], [100, 50]], "closed": false})).unwrap()["id"].as_u64().unwrap();
+    s.execute("node.set", &json!({"id": v, "props": {"strokes": ["#000000"], "strokeWeight": 10, "strokeAlign": "center"}})).unwrap();
+    s.execute("vector.edit.begin", &json!({"id": v})).unwrap();
+    s.execute("vector.edit.tool", &json!({"tool": "width"})).unwrap();
+    s.execute("vector.edit.widthPoint", &json!({"t": 0.5, "width": 20})).unwrap();
+    s.execute("page.setBackground", &json!({"color": "#000000"})).unwrap();
+    s.execute("view.themeDark", &json!({})).unwrap();
+    s.execute("pref.accentColor", &json!({"color": "#D0D0D0"})).unwrap();
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let outlines = |r: f32| -> Vec<f32> {
+        crate::live_tests::flat(&out.shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                Shape::Circle(c) if (c.radius - r).abs() < 0.01 && c.stroke.width > 0.0 => Some(c.stroke.width),
+                _ => None,
+            })
+            .collect()
+    };
+    let (point, handles) = (outlines(4.0), outlines(3.5));
+    assert!(!handles.is_empty(), "the width point's side handles are drawn");
+    let thinnest = handles.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!(point.iter().any(|w| *w > thinnest), "the selected point's outline {point:?} is heavier than the handles' {handles:?}");
+}
+
 #[test]
 fn a_progressive_blurs_filled_end_stands_apart_from_its_hollow_start_in_a_white_accent() {
     let mut s = Session::new();
@@ -115,4 +146,24 @@ fn a_hot_board_or_mind_map_handles_glyph_reads_on_a_white_accent() {
     assert!(ratio(ink, Color32::WHITE) >= 4.5, "the glyph {ink:?} reads on the white disc");
     // The mind map's fold control takes its ink by the same rule.
     assert_eq!(crate::theme::ink_on(Color32::WHITE), ink);
+}
+
+// A mid-grey page and an accent of the same grey: no fill both carries white and stands out from
+// the page, so the draft comment's bubble keeps its shape by an edge that does.
+#[test]
+fn the_draft_comment_bubble_shows_on_a_page_of_the_accents_own_grey() {
+    let grey = Color32::from_gray(0x50);
+    let ctx = egui::Context::default();
+    crate::theme::apply(&ctx, crate::theme::Tokens::dark().with_accent(grey));
+    crate::theme::set_canvas_page(&ctx, grey);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::canvas::comments::paint_draft(ui.painter(), egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(28.0, 28.0)));
+    });
+    out.textures_delta.clear();
+    let shapes = crate::live_tests::flat(&out.shapes);
+    let shows = shapes.iter().any(|s| match s {
+        Shape::Rect(r) => (r.fill.a() == 255 && ratio(r.fill, grey) >= 3.0) || (r.stroke.width > 0.0 && ratio(r.stroke.color, grey) >= 3.0),
+        _ => false,
+    });
+    assert!(shows, "the bubble's fill or edge stands out from the page: {shapes:?}");
 }

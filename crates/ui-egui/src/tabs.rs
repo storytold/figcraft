@@ -239,7 +239,8 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         {
             ui.painter().line_segment(
                 [pos2(fx(at), rect.min.y + 5.0), pos2(fx(at), rect.max.y - 5.0)],
-                Stroke::new(3.0, crate::theme::accent_over(&t, t.tab_bar)),
+                // Drawn across a tab's edge: it reads on the strip and on every fill a tab takes.
+                Stroke::new(3.0, crate::theme::accent_over_all(&t, &[t.tab_bar, t.tab_active, crate::theme::over(t.hover, t.tab_bar)])),
             );
         }
         let reorder = dropped.and_then(|(from, at)| tab_drop_position(&visible, from, at).map(|(to, _)| (from, to)));
@@ -686,16 +687,23 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     // Offsets from the tab's start edge, on screen.
     let fx = |x: f32| crate::widgets::flip_x(rtl, paint_r, x);
     let painter = ui.painter().with_clip_rect(r);
-    if active {
-        painter.rect_filled(paint_r, CornerRadius::ZERO, t.tab_active.linear_multiply(progress));
+    // The tab's fill, over the strip; its icon is drawn on that.
+    let fill = if active {
+        Some(t.tab_active)
     } else if hovered || close_hovered {
-        painter.rect_filled(paint_r, CornerRadius::ZERO, t.hover.linear_multiply(progress));
+        Some(t.hover)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(paint_r, CornerRadius::ZERO, fill.linear_multiply(progress));
     }
+    let ground = fill.map_or(t.tab_bar, |f| crate::theme::over(f, t.tab_bar));
     icons::paint(
         &painter,
         Rect::from_center_size(pos2(fx(paint_r.min.x + 17.0), paint_r.center().y), Vec2::splat(BAR_ICON)),
         if branch { Icon::Branch } else { icons::file_mark(kind) },
-        crate::theme::accent_over(t, if active { t.tab_active } else { t.tab_bar }).linear_multiply(progress),
+        crate::theme::accent_over(t, ground).linear_multiply(progress),
     );
     // The unsaved-changes dot follows the name on screen, whichever way the name reads: after its
     // right end, or mirrored before its left end.

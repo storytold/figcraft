@@ -142,6 +142,18 @@ pub fn accent_over(t: &Tokens, ground: Color32) -> Color32 {
     })
 }
 
+/// The accent for an outline or marker that crosses several `grounds` (a line drawn across the
+/// edge of two fills): the deeper shade, else the accent itself, whichever first reads at 3:1 on
+/// each; failing both, the deeper shade lightened or deepened until it does.
+pub fn accent_over_all(t: &Tokens, grounds: &[Color32]) -> Color32 {
+    let ok = |x: Color32| grounds.iter().all(|g| ratio(x, *g) >= MARK_CONTRAST);
+    [t.accent_strong, t.accent].into_iter().find(|x| ok(*x)).unwrap_or_else(|| {
+        let first = grounds.first().copied().unwrap_or(t.panel);
+        let away = if ratio(Color32::WHITE, first) >= ratio(Color32::BLACK, first) { Color32::WHITE } else { Color32::BLACK };
+        shade(t.accent_strong, away, ok)
+    })
+}
+
 /// The accent for a mark that alone shows a state (a selection ring, a current-item dot, a
 /// selected keyframe) on `ground`: the accent itself while it stands out there as well as the
 /// built-in green does (the green always does), else the shade [`accent_over`] picks, so an
@@ -552,7 +564,8 @@ fn visuals(t: Tokens) -> Visuals {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.field_hover_border);
     v.widgets.active.bg_fill = t.pressed;
     v.widgets.active.weak_bg_fill = t.pressed;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, t.accent_strong);
+    // A pressed or focused stock control's outline: on the panel and on the pressed fill alike.
+    v.widgets.active.bg_stroke = Stroke::new(1.0, accent_over_all(&t, &[t.panel, t.pressed]));
     v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: t.shadow };
     v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: t.shadow };
     // The caret sits in a focused field: the focus colour, which reads on the fields.
@@ -967,6 +980,26 @@ mod tests {
                 for bg in [t.panel, t.field] {
                     assert!(ratio(v.selection.stroke.color, over(v.selection.bg_fill, bg)) >= 3.0, "{what}: selected text");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn outlines_across_two_fills_read_on_both_whatever_the_accent() {
+        let presets = figcraft_engine::ACCENT_PRESETS.map(|(_, hex)| accent_color(hex));
+        for base in [Tokens::light(), Tokens::dark()] {
+            for accent in [BRAND].into_iter().chain(presets).chain(EDGE_ACCENTS) {
+                let t = base.with_accent(accent);
+                let what = format!("{} theme, accent {accent:?}", if t.dark { "dark" } else { "light" });
+                let v = visuals(t);
+                // A pressed or focused stock button's outline, on the panel and on its own fill.
+                for bg in [t.panel, t.pressed] {
+                    assert!(ratio(v.widgets.active.bg_stroke.color, bg) >= 3.0, "{what}: a focused control's outline on {bg:?}");
+                }
+                // A line across the edge of several fills (a tab being dropped) reads on each.
+                let fills = [t.tab_bar, t.tab_active, over(t.hover, t.tab_bar)];
+                let line = accent_over_all(&t, &fills);
+                assert!(fills.iter().all(|g| ratio(line, *g) >= 3.0), "{what}: a line across {fills:?}");
             }
         }
     }

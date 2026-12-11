@@ -206,3 +206,54 @@ fn the_animation_bar_shows_when_the_accent_is_the_panels_colour() {
         assert!(bars.iter().any(|r| r.stroke.width > 0.0 && ratio(r.stroke.color, t.panel) >= 3.0), "{theme}: its edge reads on the panel");
     }
 }
+
+// A light accent in the dark theme: the clip's label reads on its bar as painted, over the plain
+// panel and over the selection tint the row takes once the clip is selected.
+#[test]
+fn a_clip_label_reads_on_its_bar_before_and_after_the_clip_is_selected() {
+    use crate::theme::{Tokens, over, ratio};
+    let (mut u, layer) = setup();
+    u.app.session.execute("view.themeDark", &json!({})).unwrap();
+    u.app.session.execute("pref.accentColor", &json!({"color": "#FFFF33"})).unwrap();
+    u.frame(vec![]);
+    let r = bar(&u, layer, 2000);
+    // The label's contrast on the bar composited over the row's painted background (the panel
+    // when the row paints none), and whether the row paints one.
+    let label = |u: &mut Ui| {
+        let out = u.frame_output(vec![]);
+        let t = Tokens::get(&u.ctx);
+        let shapes = crate::live_tests::flat(&out.shapes);
+        let row_bg = shapes.iter().find_map(|s| match s {
+            egui::Shape::Rect(x) if x.rect.width() > 1000.0 && (x.rect.center().y - r.center().y).abs() < 2.0 && x.rect.height() < 30.0 => {
+                Some(x.fill)
+            }
+            _ => None,
+        });
+        let ground = row_bg.map_or(t.panel, |c| over(c, t.panel));
+        let fill = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(x) if (x.rect.center() - r.center()).length() < 2.0 && x.rect.height() > 20.0 && x.rect.width() < 1000.0 => {
+                    Some(x.fill)
+                }
+                _ => None,
+            })
+            .expect("the clip bar is drawn");
+        let ink = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(x) if r.contains(x.visual_bounding_rect().center()) => Some(x.fallback_color),
+                _ => None,
+            })
+            .expect("the clip's label is drawn on its bar");
+        (ratio(ink, over(fill, ground)), row_bg.is_some())
+    };
+    let (before, _) = label(&mut u);
+    assert!(before >= 4.5, "the label reads on the bar before the click: {before}");
+    u.button(r.center(), true);
+    u.button(r.center(), false);
+    u.frame(vec![]);
+    let (after, painted) = label(&mut u);
+    assert!(painted, "the selected clip's row paints the selection tint");
+    assert!(after >= 4.5, "the label reads on the bar over the selection tint: {after}");
+}

@@ -315,7 +315,6 @@ impl FigApp {
 
     /// A narrow window's two buttons for the side panels (touch-sized); the open one closes again.
     pub(super) fn mobile_buttons(&mut self, ctx: &egui::Context, at: egui::Pos2) {
-        use a11y::Tip as _;
         let t = theme::Tokens::get(ctx);
         egui::Area::new(egui::Id::unique("mobile_panel_buttons")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
             for (side, icon, name) in
@@ -323,11 +322,16 @@ impl FigApp {
             {
                 let open = self.ui.mobile_panel == Some(side);
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-                let resp = resp.tip(name);
-                let fill = if open { t.accent } else { t.panel };
-                // Open, an accent in the panel's own colour takes its edge in place of the border.
-                let edge = if open && t.accent_edge != egui::Color32::TRANSPARENT { t.accent_edge } else { t.border };
-                ui.painter().rect(r, 8.0, fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+                let resp = resp.on_hover_text(name);
+                a11y::toggle(&resp, name, open);
+                // Open: the accent fill and a heavier edge that reads on the panel, so the state shows
+                // even when the accent is the panel's own colour.
+                let (fill, edge) = if open {
+                    (t.accent, egui::Stroke::new(2.0, theme::accent_over(&t, t.panel)))
+                } else {
+                    (t.panel, egui::Stroke::new(1.0, t.border))
+                };
+                ui.painter().rect(r, 8.0, fill, edge, egui::StrokeKind::Inside);
                 icons::paint(ui.painter(), r.shrink(10.0), icon, if open { t.accent_on } else { t.icon });
                 if resp.clicked() {
                     if side == MobilePanel::Left && !open {

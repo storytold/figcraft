@@ -109,6 +109,9 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     action
 }
 
+/// How far the inspected layer's outline, halo included, reaches outside it.
+const INSPECT_HALO: f32 = 3.5;
+
 /// Inspecting: the layer under the pointer becomes the inspected one; it is outlined.
 fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, area: Rect) {
     let (root, place, clip) = l.active(p.current);
@@ -122,10 +125,14 @@ fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context
     {
         let t = Tokens::get(ctx);
         let mark = crate::theme::accent_over(&t, t.canvas);
-        let (clipped, r) = (painter.with_clip_rect(clip), place.rect(b));
-        // A contrasting halo outside the line keeps it visible over any colour the prototype has.
-        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(3.5, crate::theme::ink_on(mark)), StrokeKind::Outside);
-        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, mark), StrokeKind::Outside);
+        // A layer reaching the screen's edges is outlined inside them, where the outline still shows.
+        let r = place.rect(b).intersect(clip.shrink(INSPECT_HALO));
+        if r.is_positive() {
+            let clipped = painter.with_clip_rect(clip);
+            // A contrasting halo outside the line keeps it visible over any colour the prototype has.
+            clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(INSPECT_HALO, crate::theme::ink_on(mark)), StrokeKind::Outside);
+            clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, mark), StrokeKind::Outside);
+        }
     }
 }
 

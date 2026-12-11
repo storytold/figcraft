@@ -275,6 +275,28 @@ fn the_presenter_inspects_the_layer_under_the_pointer() {
     assert_eq!(u.app.inspect()["presentOptions"]["inspect"], json!(true));
 }
 
+/// The inspected screen frame fills the area its drawing is clipped to: its outline and the halo
+/// around it are drawn inside that area, not cut away at its edges.
+#[test]
+fn the_inspected_screen_keeps_its_outline_inside_the_screen() {
+    let (mut s, a, _, _) = setup();
+    // On a device, the presented frame draws only into its screen, which the frame fills across.
+    s.execute("proto.settings", &json!({"device": "iPhone 16"})).unwrap();
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.run("proto.presentOptions", json!({"inspect": true}));
+    u.frames(2, Vec::new);
+    let r = rect_of(&presenter(&u)["hotspots"][0]["rect"]);
+    u.frame(vec![egui::Event::PointerMoved(pos2(r.center().x, r.max.y + 30.0))]);
+    assert_eq!(presenter(&u)["inspected"], json!(a));
+    let out = u.frame_output(vec![]);
+    let shown = out.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Rect(x) => x.stroke.width == 1.5 && x.rect.width() > c.clip_rect.width() - 20.0 && c.clip_rect.contains_rect(x.rect.expand(3.5)),
+        _ => false,
+    });
+    assert!(shown, "the screen-filling layer's outline shows inside the screen");
+}
+
 #[test]
 fn deleting_a_prototype_interaction_removes_the_interaction_not_the_component() {
     let (s, _a, b, btn) = setup();

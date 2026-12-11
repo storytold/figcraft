@@ -382,8 +382,9 @@ fn form(ui: &mut Ui, f: &mut Form, submit: &str, indent: f32) -> Option<Action> 
     out
 }
 
-/// The timeline's line and dot for a row (`top`/`bottom`: the line continues above/below).
-fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: bool) {
+/// The timeline's line and dot for a row (`top`/`bottom`: the line continues above/below;
+/// `current`: the current version's row, with the background it is painted).
+fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: Option<egui::Color32>) {
     let t = Tokens::get(ui.ctx());
     let x = flip_x(rtl(ui), r, r.min.x + DOT_X);
     let p = ui.painter();
@@ -394,8 +395,8 @@ fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: bool
     if bottom {
         p.line_segment([pos2(x, dot_y), pos2(x, r.max.y)], line);
     }
-    if current {
-        p.circle_filled(pos2(x, dot_y), 4.0, crate::theme::accent_mark(&t, t.panel));
+    if let Some(ground) = current {
+        p.circle_filled(pos2(x, dot_y), 4.0, crate::theme::accent_mark(&t, ground));
     } else {
         p.circle(pos2(x, dot_y), 3.5, t.panel, line);
     }
@@ -405,12 +406,17 @@ fn timeline(ui: &Ui, r: Rect, dot_y: f32, top: bool, bottom: bool, current: bool
 fn current_row(ui: &mut Ui, more: bool, active: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-    if active {
-        ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
+    let ground = if active {
+        t.selected_row
     } else if resp.hovered() {
-        ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
+        t.hover
+    } else {
+        t.panel
+    };
+    if ground != t.panel {
+        ui.painter().rect_filled(r, CornerRadius::ZERO, ground);
     }
-    timeline(ui, r, r.center().y, false, more, true);
+    timeline(ui, r, r.center().y, false, more, Some(ground));
     let rtl = rtl(ui);
     ui.painter().text(pos2(flip_x(rtl, r, r.min.x + TEXT_X), r.center().y), start_align(rtl), tr("Current version"), semibold(11.0), t.text);
     !active && resp.on_hover_text(tr("Back to the current version")).clicked()
@@ -438,7 +444,7 @@ fn version_row(ui: &mut Ui, row: &Row, previous: Option<&str>, last: bool, previ
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }
     let name_y = r.min.y + 17.0;
-    timeline(ui, r, name_y, true, !last, false);
+    timeline(ui, r, name_y, true, !last, None);
     // Mirrored, the name, time and description run from the right and the menu is on the left.
     let rtl = rtl(ui);
     let clip = flip_rect(rtl, r, Rect::from_min_max(pos2(r.min.x + TEXT_X, r.min.y), pos2(r.min.x + TEXT_X + text_w, r.max.y)));
@@ -589,7 +595,7 @@ fn autosave_group(ui: &mut Ui, n: usize, open: bool, last: bool) -> bool {
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }
-    timeline(ui, r, r.center().y, true, !last, false);
+    timeline(ui, r, r.center().y, true, !last, None);
     let rtl = rtl(ui);
     let chevron = Rect::from_center_size(pos2(flip_x(rtl, r, r.min.x + TEXT_X + 6.0), r.center().y), vec2(12.0, 12.0));
     icons::paint(ui.painter(), chevron, widgets::disclosure_icon(open, rtl), t.icon_secondary);
@@ -606,7 +612,7 @@ fn inline_row(ui: &mut Ui, last: bool, add: impl FnOnce(&mut Ui) -> Option<Actio
     let a = add(ui);
     ui.add_space(8.0);
     let r = Rect::from_min_max(pos2(ui.min_rect().min.x, top), pos2(ui.min_rect().max.x, ui.cursor().min.y));
-    timeline(ui, r, top + 20.0, true, !last, false);
+    timeline(ui, r, top + 20.0, true, !last, None);
     a
 }
 

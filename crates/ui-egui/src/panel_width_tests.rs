@@ -372,6 +372,54 @@ fn a_narrow_window_shows_one_side_panel_at_a_time() {
     assert!(wide > 600.0 && wide < 1100.0, "a wide window shows both panels beside the canvas ({wide})");
 }
 
+/// The panel buttons of a phone-sized window say which panel is open, to a screen reader and on
+/// screen by more than colour: an accent in the dark panel's own colour fills the open one alike.
+#[test]
+fn the_open_panels_button_is_marked_open_whatever_the_accent() {
+    use crate::MobilePanel;
+    use egui::accesskit::{Role, Toggled};
+    let mut s = Session::new();
+    s.execute("view.themeDark", &json!({})).unwrap();
+    s.execute("pref.accentColor", &json!({"color": "#2C2C2C"})).unwrap();
+    let ctx = crate::framework::headless_context();
+    ctx.enable_accesskit();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    app.ui.mobile_panel = Some(MobilePanel::Left);
+    let mut out = None;
+    for k in 0..4 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390.0, 844.0))),
+            time: Some(f64::from(k) / 60.0),
+            ..Default::default()
+        };
+        app.before_input(&ctx);
+        let mut o = ctx.run_ui(input, |ui| app.ui(ui));
+        o.textures_delta.clear();
+        out = Some(o);
+    }
+    let out = out.expect("a frame ran");
+    let nodes: Vec<_> = out.platform_output.accesskit_update.expect("an AccessKit update").nodes.into_iter().map(|(_, n)| n).collect();
+    let state =
+        |label: &str| nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(label) && n.toggled().is_some()).and_then(|n| n.toggled());
+    assert_eq!(state("Layers"), Some(Toggled::True), "the open panel's button is pressed");
+    assert_eq!(state("Design"), Some(Toggled::False), "the other one is not");
+    // The two 40-point buttons: the open one's edge is heavier.
+    let edges: Vec<f32> = crate::live_tests::flat(&out.shapes)
+        .into_iter()
+        .filter_map(|s| match s {
+            egui::Shape::Rect(r) if (r.rect.width() - 40.0).abs() < 0.5 && (r.rect.height() - 40.0).abs() < 0.5 && r.stroke.width > 0.0 => {
+                Some(r.stroke.width)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(edges.len() >= 2, "both panel buttons are drawn: {edges:?}");
+    assert!(
+        edges.iter().copied().fold(0.0, f32::max) > edges.iter().copied().fold(f32::INFINITY, f32::min),
+        "the open one stands out by its edge: {edges:?}"
+    );
+}
+
 /// Five frames side by side at 46% zoom with the interface minimized and nothing selected.
 fn minimized_row() -> (Ui, Vec<figcraft_doc::NodeId>) {
     let mut s = Session::new();

@@ -403,6 +403,8 @@ struct RowGeom {
     track_right: f32,
     scale: f32,
     scroll: f32,
+    /// The row's painted background: the selection tint, else the panel.
+    ground: egui::Color32,
 }
 
 /// The body: the duration edge, the layer/property/clip rows, and the playhead.
@@ -571,7 +573,7 @@ fn draw_rows(
         if let Some(bg) = bg {
             ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
         }
-        let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll };
+        let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll, ground: bg.unwrap_or(t.panel) };
         match &row.data {
             RowData::Layer { span } => draw_layer_row(app, ui, row, &g, &f, span, &mut acts),
             RowData::Property { keys, visible } => draw_property_row(app, ui, row, &g, &f, keys, *visible, &mut acts),
@@ -874,16 +876,16 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
 
 fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowFrame, id: u32, start: u32, end: u32, acts: &mut Vec<Act>) {
     let RowFrame { shift, scale, scroll, t, .. } = *f;
-    let RowGeom { i, cy, name_x, track_x, .. } = *g;
+    let RowGeom { i, cy, name_x, track_x, ground, .. } = *g;
     let name = widgets::elide(ui, &row.label, (LEFT_W - NAME_X - 30.0).max(20.0));
     ui.painter().text(pos2(name_x, cy), Align2::LEFT_CENTER, name, regular(10.0), t.text_secondary);
     let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
     let a = x_of(start as f64);
     let b = x_of(end as f64).max(a + 6.0);
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
-    let tint = crate::theme::accent_tint(t, t.panel, 0.36);
+    let tint = crate::theme::accent_tint(t, ground, 0.36);
     ui.painter().rect_filled(r, CornerRadius::same(4), tint);
-    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, crate::theme::accent_mark(t, t.panel)), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, crate::theme::accent_mark(t, ground)), egui::StrokeKind::Inside);
     // The grips: 4 pt in from each end, 2 wide, the 22 pt bar less 8 (14) tall, rounded.
     if b - a >= 20.0 {
         for gx in [a + 4.0, b - 6.0] {
@@ -892,8 +894,8 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     }
     let kind = row.label.split(" · ").next().unwrap_or(&row.label);
     let label = widgets::elide(ui, kind, (r.width() - 14.0).max(0.0));
-    // The label sits on the tint over the panel, not on the solid accent `accent_on` is made for.
-    let ink = crate::theme::text_ink(t.accent_on, crate::theme::over(tint, t.panel));
+    // The label sits on the tint over the row, not on the solid accent `accent_on` is made for.
+    let ink = crate::theme::text_ink(t.accent_on, crate::theme::over(tint, ground));
     ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(9.0), ink);
     // One hit test on the whole bar: the outer 8 pt of each end trims that end, the middle slides the
     // clip. A press records the clip as it was, and every frame recomputes it from that original plus

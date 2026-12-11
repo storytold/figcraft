@@ -412,12 +412,22 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
         }
     }
     if let Some((x, y, _)) = &app.ui.comments.draft {
-        let r = pin_rect(app.to_screen(*x, *y));
-        let t = Tokens::get(painter.ctx());
-        // A white dot on a fill made to carry white and to stand out from the page.
-        painter.rect_filled(r, BUBBLE, crate::theme::accent_fill(&t, crate::theme::canvas_page(painter.ctx())));
-        painter.circle_filled(r.center(), 3.0, Color32::WHITE);
+        paint_draft(painter, pin_rect(app.to_screen(*x, *y)));
     }
+}
+
+/// The draft comment's bubble at `r`: a white dot on a fill made to carry white and to stand out
+/// from the page; on a page no such fill stands out from (a mid grey), an edge in black or white
+/// keeps the bubble's shape.
+pub(crate) fn paint_draft(painter: &egui::Painter, r: Rect) {
+    let t = Tokens::get(painter.ctx());
+    let page = crate::theme::canvas_page(painter.ctx());
+    let fill = crate::theme::accent_fill(&t, page);
+    painter.rect_filled(r, BUBBLE, fill);
+    if crate::theme::ratio(fill, page) < 3.0 {
+        painter.rect_stroke(r, BUBBLE, Stroke::new(1.5, crate::theme::ink_on(page)), StrokeKind::Outside);
+    }
+    painter.circle_filled(r.center(), 3.0, Color32::WHITE);
 }
 
 /// Open a thread, or close it when it's the open one.
