@@ -72,6 +72,49 @@ fn outgoing_strips_tokens_until_the_server_says_it_reads_them() {
     assert!(has_guid(changes), "tokens ride along after the announcement: {changes:?}");
 }
 
+/// Readiness belongs to the connection that earned it: after a disconnect, a new-session
+/// welcome from a server that never announced tokens (a rollback to a pre-token build at the
+/// same address) must not resurrect the old flag through the restart path — the next creation
+/// goes out stripped, with its sequence accounting intact.
+#[test]
+fn a_rollback_server_does_not_inherit_the_old_connections_readiness() {
+    let mut c = Client::join(hostile_welcome(0, 0)).unwrap();
+    c.receive(ServerMsg::Signal { client_id: c.id(), signal: crate::message::Signal::ready_for(crate::message::Signal::NODE_GUID) }, &NoRecompute)
+        .unwrap();
+    let carries_guid = |changes: &[Change]| {
+        changes.iter().any(|ch| match ch {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => true,
+            _ => false,
+        })
+    };
+    let mut d = c.document().clone();
+    let page = d.first_page().unwrap();
+    d.create(page, NodeKind::Rectangle, "Before", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let ClientMsg::Changes { changes, .. } = c.edit(&d).unwrap().unwrap() else { panic!("batch") };
+    assert!(carries_guid(&changes), "capable connection sends tokens: {changes:?}");
+
+    c.disconnect();
+    // A fresh server (new session) that never announces tokens welcomes this same client back.
+    let mut s2 = Server::new(base(), "tok", Limits::default());
+    let (_, out) = s2.join(hello()).unwrap();
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    c.receive(welcome, &NoRecompute).unwrap();
+
+    let mut d = c.document().clone();
+    let page = d.first_page().unwrap();
+    d.create(page, NodeKind::Rectangle, "After", 20.0, 0.0, 10.0, 10.0).unwrap();
+    let ClientMsg::Changes { base_seq, changes, .. } = c.edit(&d).unwrap().unwrap() else { panic!("batch") };
+    assert!(!carries_guid(&changes), "rolled-back server receives no token property: {changes:?}");
+    assert_eq!(base_seq, 0, "sequence accounting restarts from the new welcome");
+}
+
 #[test]
 fn hostile_sequence_numbers_do_not_overflow_the_client() {
     let mut c = Client::join(hostile_welcome(u64::MAX, u64::MAX)).unwrap();

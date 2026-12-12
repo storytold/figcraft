@@ -585,8 +585,14 @@ impl Client {
     }
 
     /// The connection dropped: keep editing; batches wait for [`reconnect`](Self::reconnect).
+    /// The server's token readiness belonged to that connection: it is forgotten here, so a
+    /// reconnect (even to a rolled-back build at the same address) starts strip-first until the
+    /// new connection says otherwise. A welcome that replaces this client *within* a live
+    /// connection (a session restart, [`restart`](Self::restart)) is not a disconnect and
+    /// keeps it.
     pub fn disconnect(&mut self) {
         self.online = false;
+        self.server_reads_guid = false;
     }
 
     /// The first message of a new connection after [`disconnect`](Self::disconnect): `hello`
