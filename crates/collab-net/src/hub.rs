@@ -16,6 +16,14 @@
 //! after the backend has made what changed durable ([`Backend::flush`], once per burst of
 //! messages), so a confirmed edit is never lost to a crash.
 //!
+//! A server whose operator keeps a team of people ([`Backend::open_team`]) also takes member
+//! connections (a member's key opens them: requests about the team), invitations' codes (joining
+//! the team) and hellos with a member's key, which the hub tags with the member: such a person is
+//! shown by their name in the team (a rename signal of theirs is dropped), changing or removing
+//! them in the team ends every connection of theirs ([`Handled::ended`]), a file that leaves the
+//! team list ends those in it ([`Handled::unlisted`], or [`Backend::wake`] when its sharing
+//! expired).
+//!
 //! Every connection is known by its client's address ([`ip_key`]; behind the configured reverse
 //! proxy, the one its `X-Forwarded-For` names): the transport caps connections per address and the
 //! backend may refuse addresses or limit what they do. A plain `GET /healthz` on the same port is
@@ -31,8 +39,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{
-    self, Access, Admin, AdminReply, ClientMsg, Hello, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL,
-    PluginReply, PluginReq, Presence, Resolve, ResolveTeam, ServerMsg, reads_hosting,
+    self, Access, Admin, AdminReply, ClientMsg, Hello, HostInfo, LibraryReply, LibraryReq, Manage, Membership, OpenHosting, OpenLibrary, OpenPlugins,
+    OpenTeam, PROTOCOL, PluginReply, PluginReq, Presence, Redeem, Resolve, ResolveTeam, ServerMsg, Signal, TeamInfo, reads_hosting,
 };
 use figcraft_collab::{Outgoing, Server};
 use figcraft_engine::live::{Event, MAX_NAME, PEOPLE, sanitize};
@@ -57,7 +65,7 @@ pub use conn::{SIGNAL_BURST, SIGNAL_RATE};
 use conn::{encode, reason, refuse, refused};
 pub use hosting::Hosting;
 pub(crate) use hosting::{Local, clean_name};
-pub use limits::{Admission, Block, ip_blocks, ip_key};
+pub use limits::{Admission, Block, Member, ip_blocks, ip_key};
 pub use queue::wide_block;
 #[cfg(test)]
 use queue::{BlockUse, Blocks};
@@ -69,20 +77,51 @@ const BURST: usize = 256;
 
 /// What a connection is for.
 enum Kind {
-    /// In `file`'s session as client `id`, through link `link`; `notices`: its client reads
-    /// [`ServerMsg::LibraryPublished`].
-    Joined { file: String, id: u32, link: Option<String>, notices: bool },
+    /// In `file`'s session as client `id`, through link `link` or as team member `member` (an id);
+    /// `notices`: its client reads [`ServerMsg::LibraryPublished`].
+    Joined { file: String, id: u32, link: Option<String>, member: Option<String>, notices: bool },
     /// Managing the server's files; `comments`: its client reads comment links; `expiry`: link
     /// expiry (`message::LINK_EXPIRY`).
     Managing { comments: bool, expiry: bool },
-    /// Using `file`'s team library through link `link` of `access` (revoking it disconnects).
-    Library { file: String, access: Access, link: Option<String> },
+    /// Using `file`'s team library through link `link` of `access`, or as team member `member` (an
+    /// id): revoking the link, or changing or removing the member, disconnects.
+    Library { file: String, access: Access, link: Option<String>, member: Option<String> },
     /// Using the plugin directory; `publisher`: with the server's key; `reads`: what its client
     /// reads of an entry (`message::PLUGIN_HOSTS`, `message::PLUGIN_TEAM_LIBRARIES`).
     Plugins { publisher: bool, reads: message::PluginReads },
     /// Publishing without the key, or managing the file `owns` with its owner token; `comments`:
     /// its client reads comment links; `expiry`: link expiry.
     Hosting { owns: Option<String>, comments: bool, expiry: bool },
+    /// Team member `member`'s (an id) requests about the team; `comments`: its client reads
+    /// comment links.
+    Team { member: String, comments: bool },
+}
+
+impl Kind {
+    /// The team member whose connection this is.
+    fn member(&self) -> Option<&str> {
+        match self {
+            Kind::Joined { member, .. } | Kind::Library { member, .. } => member.as_deref(),
+            Kind::Team { member, .. } => Some(member),
+            _ => None,
+        }
+    }
+}
+
+/// A request about the team's members and invitations (the server key may make them as the team's
+/// top admin: a managing connection hands them to [`Backend::team_request`]).
+pub fn about_members(req: &Admin) -> bool {
+    matches!(
+        req,
+        Admin::Members
+            | Admin::Invite { .. }
+            | Admin::Invites
+            | Admin::RevokeInvite { .. }
+            | Admin::SetMember { .. }
+            | Admin::RemoveMember { .. }
+            | Admin::RenameMember { .. }
+            | Admin::LinkDevice { .. }
+    )
 }
 
 /// A connection whose first message the hub is looking at.
@@ -146,6 +185,10 @@ pub const STOPPED: &str = "Sharing was stopped: the link you joined with no long
 /// nothing retries).
 pub const REMOVED: &str = "You were removed from this session. Your copy stays open";
 
+/// What a team member in a file (or using its library) with their key is told when the file leaves
+/// the team list: their key no longer opens it.
+pub const UNLISTED: &str = "This file left the team list, so your key no longer opens it. Your copy stays open";
+
 /// Why a removed person's address can't join the file again.
 const BARRED: &str = "you were removed from this session";
 
@@ -184,12 +227,21 @@ impl<B: Backend> Hub<B> {
                 },
                 None => Some(rx.recv().unwrap_or(HubIn::Stop)),
             };
-            // A burst: handle what's waiting, then make it durable and answer.
+            // A burst: handle what's waiting, then make it durable and answer. The backend's work
+            // that came due goes first: a member whose file left the team list meanwhile is gone
+            // before anything they sent is handled. (Its time is asked again here, as the clock
+            // the backend counts in may have moved while the hub waited; a time a message of this
+            // burst brings forward is checked after the burst.)
+            let mut wake = self.backend.wake_at();
             let mut next = first;
             let mut handled = 0;
             while let Some(m) = next.take() {
                 if matches!(m, HubIn::Stop) {
                     break 'run;
+                }
+                if wake.is_some_and(|t| t <= Instant::now()) {
+                    self.wake_backend();
+                    wake = self.backend.wake_at();
                 }
                 self.handle(m);
                 handled += 1;
@@ -199,7 +251,7 @@ impl<B: Backend> Hub<B> {
             }
             self.flush_due(Instant::now());
             if self.backend.wake_at().is_some_and(|t| t <= Instant::now()) {
-                self.backend.wake();
+                self.wake_backend();
             }
             self.send_out();
         }
@@ -236,6 +288,8 @@ impl<B: Backend> Hub<B> {
                     ClientMsg::OpenHosting(o) => self.open_hosting(conn, &o, c),
                     ClientMsg::Resolve(r) => self.resolve(&r, &c),
                     ClientMsg::ResolveTeam(r) => self.resolve_team(&r, &c),
+                    ClientMsg::OpenTeam(o) => self.open_team(conn, &o, c),
+                    ClientMsg::Redeem(r) => self.redeem(&r, &c),
                     _ => refuse(&c.out, "say hello first"),
                 }
             }
@@ -287,10 +341,20 @@ impl<B: Backend> Hub<B> {
                 let error = self.backend.report(&file, link.as_deref(), ip, reason).err();
                 self.answer(conn, &ServerMsg::Reported { error });
             }
+            // A member is shown by their name in the team: a rename of their own is dropped.
+            Some(Kind::Joined { member: Some(_), .. }) if matches!(&msg, ClientMsg::Signal(s) if s.kind == Signal::NAME) => {}
             Some(Kind::Joined { file, id, .. }) => {
                 let (file, id) = (file.clone(), *id);
                 self.client_message(&file, id, msg, Some(bytes));
             }
+            Some(Kind::Team { member, .. }) => match msg {
+                ClientMsg::Admin(req) => {
+                    let member = member.clone();
+                    self.team_request(conn, ip, Some(&member), req);
+                }
+                ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
+                _ => self.kick(&[conn], "only requests about the team are spoken on this connection"),
+            },
             Some(Kind::Hosting { owns, .. }) => match msg {
                 ClientMsg::Admin(Admin::RemovePeer { file, client }) => {
                     let reply = if owns.as_deref() == Some(file.as_str()) {
@@ -315,6 +379,8 @@ impl<B: Backend> Hub<B> {
                     let reply = self.removed_reply(&file, client);
                     self.answer(conn, &ServerMsg::Admin(Box::new(reply)));
                 }
+                // The operator, as the team's top admin.
+                ClientMsg::Admin(req) if about_members(&req) => self.team_request(conn, ip, None, req),
                 ClientMsg::Admin(req) => self.admin(conn, ip, req),
                 ClientMsg::Ping => self.answer(conn, &ServerMsg::Pong),
                 _ => self.kick(&[conn], "only requests to manage files are spoken on this connection"),
@@ -408,6 +474,10 @@ impl<B: Backend> Hub<B> {
         let packed = message::reads_packed(&hello.client_version);
         // The backend checked the secret: the sessions don't keep it.
         hello.token.clear();
+        // A team member is shown by their name in the team, whatever the hello says.
+        if let Some(m) = &admission.member {
+            hello.name = m.name.clone();
+        }
         let file = hello.file.clone();
         if !self.rooms.contains_key(&file) {
             match self.backend.open(&file) {
@@ -448,10 +518,9 @@ impl<B: Backend> Hub<B> {
                     shutdown(&c.sock);
                 }
                 let _ = c.admitted.try_send(());
-                self.conns.insert(
-                    conn,
-                    Conn { out: c.out, sock: c.sock, kind: Kind::Joined { file: file.clone(), id, link: admission.link, notices }, ip: c.ip },
-                );
+                let member = admission.member.map(|m| m.id);
+                let kind = Kind::Joined { file: file.clone(), id, link: admission.link, member, notices };
+                self.conns.insert(conn, Conn { out: c.out, sock: c.sock, kind, ip: c.ip });
                 self.queue(&file, more);
             }
             Err(ServerMsg::Refused { reason }) => {
@@ -549,11 +618,12 @@ impl<B: Backend> Hub<B> {
         if o.protocol != PROTOCOL {
             return refuse(&c.out, &unsupported(o.protocol));
         }
-        let (access, link) = match self.backend.admit(&o.file, &o.token) {
-            Ok(a) => (a.access.for_reader(message::reads_comments(&o.client_version)), a.link),
+        let (access, link, member) = match self.backend.admit(&o.file, &o.token) {
+            Ok(a) => (a.access.for_reader(message::reads_comments(&o.client_version)), a.link, a.member.map(|m| m.id)),
             Err(why) => return refuse(&c.out, &why),
         };
-        self.take_in(conn, c, Kind::Library { file: o.file, access, link }, &ServerMsg::Library(Box::new(LibraryReply::Ready { access })));
+        let kind = Kind::Library { file: o.file, access, link, member };
+        self.take_in(conn, c, kind, &ServerMsg::Library(Box::new(LibraryReply::Ready { access })));
     }
 
     /// A plugin directory connection: anyone may browse; a key, when given, must be the server's.
@@ -628,6 +698,52 @@ impl<B: Backend> Hub<B> {
         }
     }
 
+    /// A member connection: the key must be a team member's; then requests about the team.
+    fn open_team(&mut self, conn: u64, o: &OpenTeam, c: Pending) {
+        if o.protocol != PROTOCOL {
+            return refuse(&c.out, &unsupported(o.protocol));
+        }
+        match self.backend.open_team(c.ip, &o.key) {
+            Ok((member, team)) => {
+                let comments = message::reads_comments(&o.client_version);
+                self.take_in(conn, c, Kind::Team { member, comments }, &ServerMsg::TeamReady(Box::new(team)));
+            }
+            Err(why) => {
+                log::info!("event=team_refused ip={} reason={why:?}", c.ip);
+                refuse(&c.out, &why);
+            }
+        }
+    }
+
+    /// An invitation's code: the new member's key and their team, then the connection closes (it
+    /// was never taken in).
+    fn redeem(&mut self, r: &Redeem, c: &Pending) {
+        if r.protocol != PROTOCOL {
+            return refuse(&c.out, &unsupported(r.protocol));
+        }
+        match self.backend.redeem(c.ip, &r.code, &r.name) {
+            Ok(m) => {
+                if let Some(b) = encode(&ServerMsg::Joined(Box::new(m))) {
+                    let _ = c.out.tx.try_send(Out::Bytes(b, None));
+                }
+                let _ = c.out.tx.try_send(Out::Close(CloseCode::Normal, String::new()));
+            }
+            Err(why) => {
+                log::info!("event=invite_refused ip={} reason={why:?}", c.ip);
+                refuse(&c.out, &why);
+            }
+        }
+    }
+
+    /// A request about the team, by `member` (`None`: the operator, with the server key).
+    fn team_request(&mut self, conn: u64, ip: IpAddr, member: Option<&str>, req: Admin) {
+        let online: HashSet<&str> = self.conns.values().filter_map(|c| c.kind.member()).collect();
+        let rooms = &self.rooms;
+        let open = |file: &str| rooms.get(file).map(Room::info);
+        let handled = self.backend.team_request(ip, member, req, &open, &|id| online.contains(id));
+        self.handled(conn, handled);
+    }
+
     fn admin(&mut self, conn: u64, ip: IpAddr, req: Admin) {
         let rooms = &self.rooms;
         let open = |file: &str| rooms.get(file).map(Room::info);
@@ -640,6 +756,7 @@ impl<B: Backend> Hub<B> {
     fn handled(&mut self, conn: u64, handled: Handled) {
         let (comments, expiry) = match self.conns.get(&conn).map(|c| &c.kind) {
             Some(Kind::Managing { comments, expiry } | Kind::Hosting { comments, expiry, .. }) => (*comments, *expiry),
+            Some(Kind::Team { comments, .. }) => (*comments, false),
             _ => (false, false),
         };
         self.answer(conn, &ServerMsg::Admin(Box::new(handled.reply.for_reader(comments).with_expiry(expiry))));
@@ -681,6 +798,15 @@ impl<B: Backend> Hub<B> {
             let users: Vec<u64> = self.conns.iter().filter(|(_, c)| c.ip == ip).map(|(k, _)| *k).collect();
             self.kick(&users, "this server no longer accepts connections from your address");
         }
+        self.unlist(handled.unlisted);
+        // Members changed or removed: their sessions and member connections end, with the reason.
+        for (member, why) in handled.ended {
+            let theirs: Vec<u64> = self.conns.iter().filter(|(_, c)| c.kind.member() == Some(member.as_str())).map(|(k, _)| *k).collect();
+            if !theirs.is_empty() {
+                log::info!("event=member_ended member={member} connections={}", theirs.len());
+            }
+            self.kick(&theirs, &why);
+        }
     }
 
     /// Send one message to one connection now (managing connections' answers).
@@ -705,7 +831,31 @@ impl<B: Backend> Hub<B> {
         }
     }
 
+    /// The backend's time came: whoever is in a file that left the team list meanwhile with a
+    /// member's key is refused and closed.
+    fn wake_backend(&mut self) {
+        let unlisted = self.backend.wake();
+        self.unlist(unlisted);
+    }
+
     /// Refuse connections with `why` and drop them at once (nothing more they send counts).
+    /// Files that left the team list: the members in them by their keys are disconnected (who
+    /// joined with one of the file's links stays while the link does).
+    fn unlist(&mut self, files: Vec<String>) {
+        for file in files {
+            let theirs: Vec<u64> = self
+                .conns
+                .iter()
+                .filter(|(_, c)| match &c.kind {
+                    Kind::Joined { file: f, member: Some(_), .. } | Kind::Library { file: f, member: Some(_), .. } => *f == file,
+                    _ => false,
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            self.kick(&theirs, UNLISTED);
+        }
+    }
+
     fn kick(&mut self, conns: &[u64], why: &str) {
         for conn in conns {
             if let Some(c) = self.conns.get(conn)

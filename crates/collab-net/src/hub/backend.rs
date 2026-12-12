@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use super::limits::Admission;
-use super::{Access, Admin, AdminReply, ClientMsg, HostInfo, IpAddr, LibraryReply, LibraryReq, PluginReply, PluginReq, Server};
+use super::{Access, Admin, AdminReply, ClientMsg, HostInfo, IpAddr, LibraryReply, LibraryReq, Membership, PluginReply, PluginReq, Server, TeamInfo};
 
 /// An admin request's reply, and what the hub must do about connections it affects.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,11 +13,18 @@ pub struct Handled {
     pub removed: Option<String>,
     /// An address was blocked ([`ip_key`]): its connections are dropped.
     pub blocked: Option<IpAddr>,
+    /// Team members who were changed or removed: `(member id, why)`; each of their open
+    /// connections (in files, on their libraries and on member connections) is refused with the
+    /// reason and closed.
+    pub ended: Vec<(String, String)>,
+    /// Files that left the team list: whoever is in one, or uses its library, with a member's key
+    /// is refused ([`UNLISTED`](super::UNLISTED)) and closed.
+    pub unlisted: Vec<String>,
 }
 
 impl From<AdminReply> for Handled {
     fn from(reply: AdminReply) -> Self {
-        Self { reply, revoked: Vec::new(), removed: None, blocked: None }
+        Self { reply, revoked: Vec::new(), removed: None, blocked: None, ended: Vec::new(), unlisted: Vec::new() }
     }
 }
 
@@ -76,8 +83,13 @@ pub trait Backend: Send + 'static {
         None
     }
 
-    /// The time [`wake_at`](Self::wake_at) named came.
-    fn wake(&mut self) {}
+    /// The time [`wake_at`](Self::wake_at) named came. The files that left the team list on
+    /// their own meanwhile (the links that kept them on it expired): as with
+    /// [`Handled::unlisted`], whoever is in one, or uses its library, with a member's key is
+    /// refused and closed.
+    fn wake(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// The hub is stopping: save the open files.
     fn stop(&mut self, _open: Vec<(&str, &mut Server)>) {}
@@ -149,6 +161,33 @@ pub trait Backend: Send + 'static {
     /// (shown to them).
     fn resolve_team(&mut self, _ip: IpAddr, _file: &str) -> Result<String, String> {
         Err("this session is hosted by an app: it has no team list".into())
+    }
+
+    /// An invitation's code typed at `ip`, and the name its new member goes by: the membership
+    /// (with the member's key, shown this once), or why not (shown to them; wrong codes are
+    /// counted against the address).
+    fn redeem(&mut self, _ip: IpAddr, _code: &str, _name: &str) -> Result<Membership, String> {
+        Err("this session is hosted by an app: it has no team to join".into())
+    }
+
+    /// A member connection from `ip` with a member's `key`: the member's id and their team, or why
+    /// not (shown to them; never echo the key).
+    fn open_team(&mut self, _ip: IpAddr, _key: &str) -> Result<(String, TeamInfo), String> {
+        Err("this session is hosted by an app: it has no team".into())
+    }
+
+    /// A request about the team from `ip`: on the connection of `member` (an id), or with the
+    /// server key (`None`: the operator, who may do everything a team admin may). `open` tells
+    /// about a file that is open, `online` whether a member has a connection open now.
+    fn team_request(
+        &mut self,
+        _ip: IpAddr,
+        _member: Option<&str>,
+        _req: Admin,
+        _open: &dyn Fn(&str) -> Option<OpenFile>,
+        _online: &dyn Fn(&str) -> bool,
+    ) -> Handled {
+        AdminReply::Failed { reason: "this session is hosted by an app: it has no team".into() }.into()
     }
 
     /// What everyone is told when the hub stops.

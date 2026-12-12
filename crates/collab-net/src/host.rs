@@ -74,9 +74,9 @@ impl Backend for OneFile {
         let view = self.view.as_deref().is_some_and(|v| same_secret(token, v));
         let comment = self.comment.as_deref().is_some_and(|c| same_secret(token, c));
         match (edit, view, comment) {
-            (true, _, _) => Ok(Admission { access: Access::Edit, link: None }),
-            (false, true, _) => Ok(Admission { access: Access::View, link: None }),
-            (false, false, true) => Ok(Admission { access: Access::Comment, link: None }),
+            (true, _, _) => Ok(Admission { access: Access::Edit, link: None, member: None }),
+            (false, true, _) => Ok(Admission { access: Access::View, link: None, member: None }),
+            (false, false, true) => Ok(Admission { access: Access::Comment, link: None, member: None }),
             (false, false, false) => Err("wrong session token".into()),
         }
     }

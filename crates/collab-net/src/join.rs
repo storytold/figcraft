@@ -347,6 +347,8 @@ pub(crate) fn take(mut m: ServerMsg, cfg: &GuestConfig, inbox: &Inbox, seen: &mu
         | ServerMsg::Library(_)
         | ServerMsg::Plugins(_)
         | ServerMsg::Resolved { .. }
+        | ServerMsg::TeamReady(_)
+        | ServerMsg::Joined(_)
         | ServerMsg::Images { .. } => {}
     }
     Taken::Continue

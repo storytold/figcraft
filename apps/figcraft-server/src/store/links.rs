@@ -109,6 +109,7 @@ impl Store {
         }
         self.codes.entry(found_by).or_default().insert(file.to_string());
         self.forget_codes(file, before);
+        self.find_listing_expiry();
         log::info!("event=code file={file} link={id}");
         Ok(code)
     }
@@ -161,7 +162,8 @@ impl Store {
     }
 
     /// Remove a file and its links for good. `Err` when its folder couldn't be deleted (it is no
-    /// longer served either way).
+    /// longer served either way): its project and whether it is archived stay kept, as the folder
+    /// is read again at the next start.
     pub fn remove(&mut self, file: &str) -> Result<(), String> {
         // Closed first: an open log would keep the folder from being deleted on Windows.
         let entry = self.files.remove(file).ok_or("this file isn't on the server (it may have been removed)")?;
@@ -170,6 +172,8 @@ impl Store {
         let dir = self.dir(file);
         fs::remove_dir_all(&dir)
             .map_err(|e| format!("it is no longer served, but its folder {} couldn't be deleted ({e}); delete it by hand", dir.display()))?;
+        self.forget_project(file);
+        self.forget_team_file(file);
         log::info!("removed file {file}");
         Ok(())
     }

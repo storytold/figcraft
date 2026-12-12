@@ -242,7 +242,9 @@ pub struct Hello {
     pub protocol: u32,
     /// The file's session id (from the invite).
     pub file: String,
-    /// The session's secret (from the invite; empty when the session has none).
+    /// The session's secret (from the invite; empty when the session has none). On a server with
+    /// members, a member's key ([`Membership`]) opens any file on the team list with the member's
+    /// own access and name.
     pub token: String,
     /// The name shown on this person's cursor.
     pub name: String,
@@ -706,7 +708,9 @@ pub struct Manage {
 pub enum Admin {
     /// Keep a document as a new file: its name and its snapshot
     /// ([`Replica::snapshot`](crate::Replica::snapshot)). The reply has a new edit link and a new
-    /// view link for it.
+    /// view link for it. On a team member's connection ([`OpenTeam`], a member who may edit) the
+    /// file goes on the team list with no share links (members join it with their keys) and is
+    /// answered with [`AdminReply::Files`] holding it alone.
     Publish { name: String, snapshot: Vec<Change> },
     /// The files kept.
     Files,
@@ -754,6 +758,65 @@ pub enum Admin {
     /// served ([`AdminReply::Web`]), the page an embed code points at. Servers older than this
     /// request can't read it.
     Web,
+    // Team members, appended so the earlier postcard discriminants stay as they are. Each is
+    // answered on a member connection ([`OpenTeam`]) or a managing one (the server key, which may
+    // do everything a team admin may). Servers older than them can't read them.
+    /// The team's members: [`AdminReply::Members`]. Any member may ask.
+    Members,
+    /// A new invitation ([`AdminReply::Invited`], with its code, shown this once): joining with it
+    /// makes a member with `access`, an admin when `admin`. `max_uses`: how many people may join
+    /// with it (0: any number); `expires`: when it stops working (seconds since 1970, UTC; `None`:
+    /// never). Team admins only.
+    Invite { access: Access, admin: bool, label: String, max_uses: u32, expires: Option<u64> },
+    /// The invitations that still work, without their codes: [`AdminReply::Invites`]. Team admins
+    /// only.
+    Invites,
+    /// Stop an invitation working ([`AdminReply::Done`]). Team admins only.
+    RevokeInvite { id: String },
+    /// Change what a member may do ([`AdminReply::Done`]); their open connections end, and they
+    /// join again with the new access. Team admins only; the last admin can't stop being one
+    /// (except by the server key). An admin who stops being one takes back their invitations.
+    SetMember { id: String, access: Access, admin: bool },
+    /// Take a member out of the team ([`AdminReply::Done`]): their key stops working, their open
+    /// connections end and their invitations stop working. Team admins, or a member about themself
+    /// (leaving); the last admin can't (except by the server key).
+    RemoveMember { id: String },
+    /// A member's name, as everyone sees it ([`AdminReply::Done`]). Team admins, or a member about
+    /// themself.
+    RenameMember { id: String, name: String },
+    // A team's projects, appended likewise. Answered on a member connection ([`OpenTeam`]) or a
+    // managing one; servers older than them can't read them.
+    /// The team list with its projects: [`AdminReply::TeamProjects`]. Any member may ask.
+    TeamProjects,
+    /// A new project ([`AdminReply::Project`]). Members who may edit. Names are unique in the team,
+    /// ignoring case.
+    CreateProject { name: String },
+    /// A project's new name ([`AdminReply::Done`]). Members who may edit.
+    RenameProject { id: String, name: String },
+    /// Remove a project ([`AdminReply::Done`]); its files stay on the team list, in no project.
+    /// Team admins only.
+    RemoveProject { id: String },
+    /// Put a team file in a project, or in none (`None`) ([`AdminReply::Done`]). Members who may
+    /// edit.
+    MoveFile { file: String, project: Option<String> },
+    /// [`Publish`](Self::Publish) a new team file straight into a project (`None`: in none),
+    /// answered like a member's publish: [`AdminReply::Files`] with the new file. Members who may
+    /// edit.
+    PublishInto { name: String, snapshot: Vec<Change>, project: Option<String> },
+    // More devices for one member, appended likewise.
+    /// A link for using the team on one more device as the same member
+    /// ([`AdminReply::Invited`]): joining with its code gives that member one more key of their
+    /// own, keeps their name and access, and works once. `member`: whose (`None`: yourself). A
+    /// member, an admin too, asks only for their own; someone else's is for the server key alone
+    /// (a managing connection names the member). `expires`: when it stops working (seconds since
+    /// 1970, UTC; `None`: in 7 days; a member's own at most 30 days from now). A member has one
+    /// such link at most: a new one takes the place of the one made for them before, which stops
+    /// working; they don't count toward [`MAX_INVITES`]. A member has at most [`MAX_DEVICES`] keys.
+    /// Removing the member ends every device's key.
+    LinkDevice { member: Option<String>, expires: Option<u64> },
+    // Archived team files, appended likewise.
+    /// Archive a team file or bring it back ([`AdminReply::Done`]). Members who may edit.
+    SetArchived { file: String, archived: bool },
 }
 
 impl Admin {
@@ -777,6 +840,29 @@ pub struct TeamFile {
     pub file: FileInfo,
     /// What its team link lets people do.
     pub access: Access,
+}
+
+/// The most projects a team has.
+pub const MAX_PROJECTS: usize = 500;
+
+/// A project of a team: files grouped under a name ([`AdminReply::TeamProjects`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    /// Its id (stable when it is renamed).
+    pub id: String,
+    pub name: String,
+    /// When it was made (seconds since 1970, UTC).
+    pub created: u64,
+}
+
+/// A file of the team list and the project it is in ([`AdminReply::TeamProjects`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub team: TeamFile,
+    /// The id of its project (`None`: in no project).
+    pub project: Option<String>,
+    /// Archived: kept and still openable, but out of the way (apps list it apart).
+    pub archived: bool,
 }
 
 /// The most files one [`Admin::Owned`] asks about.
@@ -912,6 +998,7 @@ impl AdminReply {
             AdminReply::Links(links) => links.iter_mut().for_each(|l| l.access = l.access.for_reader(reads_comments)),
             AdminReply::Link(l) => l.link.access = l.link.access.for_reader(reads_comments),
             AdminReply::Team { files, .. } => files.iter_mut().for_each(|f| f.access = f.access.for_reader(reads_comments)),
+            AdminReply::TeamProjects { files, .. } => files.iter_mut().for_each(|f| f.team.access = f.team.access.for_reader(reads_comments)),
             _ => {}
         }
         self
@@ -950,6 +1037,8 @@ pub enum AdminReply {
         #[serde(with = "plain_link::new")]
         view: NewLink,
     },
+    /// The files kept ([`Admin::Files`]), or the one a team member just published
+    /// ([`Admin::Publish`] on a member connection).
     Files(Vec<FileInfo>),
     Links(#[serde(with = "plain_link::list")] Vec<LinkInfo>),
     Link(#[serde(with = "plain_link::new")] NewLink),
@@ -997,6 +1086,23 @@ pub enum AdminReply {
     Web {
         web: String,
     },
+    // Team members, appended likewise.
+    /// The answer to [`Admin::Members`]: every member, admins first, then by name.
+    Members(Vec<MemberInfo>),
+    /// The answer to [`Admin::Invite`]: the new invitation, with its code.
+    Invited(InviteInfo),
+    /// The answer to [`Admin::Invites`]: the invitations that still work, without their codes.
+    Invites(Vec<InviteInfo>),
+    // A team's projects, appended likewise.
+    /// The answer to [`Admin::TeamProjects`]: [`Team`](Self::Team)'s browser address and files,
+    /// each with its project, and the projects (by name).
+    TeamProjects {
+        web: String,
+        files: Vec<ProjectFile>,
+        projects: Vec<ProjectInfo>,
+    },
+    /// The answer to [`Admin::CreateProject`]: the new project.
+    Project(ProjectInfo),
 }
 
 /// A file with what its operator moderates by.
@@ -1026,6 +1132,148 @@ pub struct ReportInfo {
     pub link: String,
     pub ip: String,
     pub reason: String,
+}
+
+/// The most members a server's team has, and the most invitations that work at once (links to
+/// more devices apart: a member has one at most).
+pub const MAX_MEMBERS: usize = 1_000;
+pub const MAX_INVITES: usize = 200;
+
+/// The most devices one member uses the team on: keys of their own ([`Admin::LinkDevice`]).
+pub const MAX_DEVICES: usize = 10;
+
+/// Opens a team member's connection (instead of [`Hello`]) with the member's key, on a server whose
+/// operator turned on members (a team of people, each with a key of their own). Answered with
+/// [`ServerMsg::TeamReady`] or `Refused` (a key that isn't a member's, or a server without
+/// members). Requests are [`Admin`] messages, each answered with one [`AdminReply`]:
+/// [`Admin::Team`] (the team's files, with this member's access), [`Admin::Publish`] (a new team
+/// file, for a member who may edit: [`AdminReply::Files`]) and [`Admin::Rename`] of a team file,
+/// [`Admin::Members`], [`Admin::RenameMember`] and [`Admin::RemoveMember`] about themself, and for
+/// the team's admins [`Admin::Invite`], [`Admin::Invites`], [`Admin::RevokeInvite`],
+/// [`Admin::SetMember`], those about anyone and [`Admin::Remove`] of a team file; anything else is
+/// `Failed`. Any member may ask for [`Admin::LinkDevice`] about themself, and only about themself.
+/// Changing or removing a member ends their connections with `Refused` and the reason. A member
+/// joins a file of the team with a [`Hello`] whose token is their key. Servers older than this
+/// message can't read it and refuse the connection.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenTeam {
+    pub protocol: u32,
+    pub client_version: String,
+    /// The member's key (from [`Membership`]).
+    pub key: String,
+}
+
+impl std::fmt::Debug for OpenTeam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenTeam")
+            .field("protocol", &self.protocol)
+            .field("client_version", &self.client_version)
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Joins a server's team with an invitation's code (the first message on a connection, instead of
+/// [`Hello`]). Answered with [`ServerMsg::Joined`], then the connection closes; a wrong, used-up or
+/// expired code, too many wrong ones from an address, or a server without members is `Refused`. A
+/// code from [`Admin::LinkDevice`] gives its member one more key instead of making a member: the
+/// `name` is ignored (it may be empty), and `Joined` names that member; it is `Refused` when they
+/// left the team or have [`MAX_DEVICES`] keys already.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Redeem {
+    pub protocol: u32,
+    pub client_version: String,
+    /// The invitation's code (from its link).
+    pub code: String,
+    /// The name the new member goes by in the team (ignored for a link to one more device).
+    pub name: String,
+}
+
+impl std::fmt::Debug for Redeem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Redeem")
+            .field("protocol", &self.protocol)
+            .field("client_version", &self.client_version)
+            .field("code", &"<redacted>")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+/// A member of a server's team.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberInfo {
+    /// Its id (stable; the key is never shown again).
+    pub id: String,
+    /// The name everyone sees on their cursor and comments (the server's, not the hello's).
+    pub name: String,
+    /// What they may do with the team's files.
+    pub access: Access,
+    /// They may invite people and change or remove members.
+    pub admin: bool,
+    /// When they joined (seconds since 1970, UTC).
+    pub joined: u64,
+    /// In a file of the team, or on a member connection, now.
+    pub online: bool,
+}
+
+/// The team a member belongs to ([`ServerMsg::TeamReady`], [`Membership`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamInfo {
+    /// The team's name (the operator's `team_name`, or the server's address when unset).
+    pub name: String,
+    /// Where the server's browser build is served (empty when the operator didn't say).
+    pub web: String,
+    /// The member this connection or key is.
+    pub me: MemberInfo,
+}
+
+/// What joining with an invitation gave ([`ServerMsg::Joined`]): the member's key, shown this once
+/// (the server keeps only its hash), and the team.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Membership {
+    pub key: String,
+    pub team: TeamInfo,
+}
+
+impl std::fmt::Debug for Membership {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Membership").field("key", &"<redacted>").field("team", &self.team).finish()
+    }
+}
+
+/// An invitation to a server's team.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub id: String,
+    /// Its code: only in [`AdminReply::Invited`] (the server keeps only its hash); empty in lists.
+    pub code: String,
+    /// What the people who join with it may do, and whether they are admins.
+    pub access: Access,
+    pub admin: bool,
+    pub label: String,
+    /// How many joined with it, and how many may (0: any number).
+    pub uses: u32,
+    pub max_uses: u32,
+    /// When it stops working (seconds since 1970, UTC; `None`: never), and when it was made.
+    pub expires: Option<u64>,
+    pub created: u64,
+}
+
+impl std::fmt::Debug for InviteInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteInfo")
+            .field("id", &self.id)
+            .field("code", &if self.code.is_empty() { "" } else { "<redacted>" })
+            .field("access", &self.access)
+            .field("admin", &self.admin)
+            .field("label", &self.label)
+            .field("uses", &self.uses)
+            .field("max_uses", &self.max_uses)
+            .field("expires", &self.expires)
+            .field("created", &self.created)
+            .finish()
+    }
 }
 
 /// Opens a connection to a server's open hosting (instead of [`Hello`]): anyone may ask about the
@@ -1867,6 +2115,10 @@ pub enum ClientMsg {
     Images {
         keys: Vec<String>,
     },
+    /// Open a team member's connection with the member's key (instead of `Hello`).
+    OpenTeam(OpenTeam),
+    /// Join a server's team with an invitation's code (instead of `Hello`).
+    Redeem(Redeem),
 }
 
 /// Server → client.
@@ -1960,6 +2212,10 @@ pub enum ServerMsg {
         missing: Vec<String>,
         done: bool,
     },
+    /// The answer to [`OpenTeam`]: the member connection is open; the team and who you are in it.
+    TeamReady(Box<TeamInfo>),
+    /// The answer to [`Redeem`]: you are a member now; your key (kept by your app) and the team.
+    Joined(Box<Membership>),
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock

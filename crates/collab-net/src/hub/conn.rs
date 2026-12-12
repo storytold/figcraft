@@ -318,17 +318,19 @@ fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimit
                 | ClientMsg::OpenPlugins(_)
                 | ClientMsg::OpenHosting(_)
                 | ClientMsg::Resolve(_)
-                | ClientMsg::ResolveTeam(_)),
+                | ClientMsg::ResolveTeam(_)
+                | ClientMsg::OpenTeam(_)
+                | ClientMsg::Redeem(_)),
                 bytes,
             ))) => {
                 // Sessions and the operator may use the last connections; one-shot requests
                 // (hosting, libraries, browsing plugins) leave them free.
                 let session = matches!(first, ClientMsg::Hello(_) | ClientMsg::Manage(_));
                 // A publish uploads a whole file; a large one on a slow link takes the server a
-                // while to receive and answer. The manage/hosting connections that carry uploads
-                // wait the longer request-reply timeout, not the short request idle.
+                // while to receive and answer. The manage, hosting and member connections that
+                // carry uploads wait the longer request-reply timeout, not the short request idle.
                 let idle = match first {
-                    ClientMsg::Manage(_) | ClientMsg::OpenHosting(_) => limits.request_reply_timeout,
+                    ClientMsg::Manage(_) | ClientMsg::OpenHosting(_) | ClientMsg::OpenTeam(_) => limits.request_reply_timeout,
                     ClientMsg::Hello(_) => limits.idle_timeout,
                     _ => limits.request_idle,
                 };

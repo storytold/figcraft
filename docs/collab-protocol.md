@@ -291,6 +291,76 @@ so everything an older peer reads is unchanged. A server from before it can't re
 refuses the connection ("that message couldn't be read"): the app then shows the files it has
 recorded as they are, without their state on the server. An older app never sends it.
 
+**Team members** came later within version 2 the same way. On a server whose operator turned on
+`members`, a connection that opens with `Redeem {protocol, client_version, code, name}` joins the
+team with an invitation's code: it is answered `Joined {key, team}` (the member's key, shown once;
+the server keeps its SHA-256) and closed, or `Refused`. One that opens with
+`OpenTeam {protocol, client_version, key}` is a member's connection, answered
+`TeamReady {name, web, me}` or `Refused`; its `Admin` requests are answered as on a
+managing connection, by what the member may do: `team` (each file with the member's own access),
+`members`, `renameMember` and `removeMember` about themself; with edit access `publish` (the file
+goes on the list without share links, answered `files [file]`) and `rename` of a team file; for
+admins `invite` (`invited`, with the code shown once), `invites`, `revokeInvite`, `setMember`, the
+member requests about anyone and `remove` of a team file; anything else `Failed`. A managing
+connection (the server key) may make every member request. A `Hello` whose token is a member's key
+joins any file on the team list with the member's access, under the member's name (a `name` signal
+from them is dropped), and so does an `OpenLibrary` with it. `setMember` and `removeMember` end that
+member's connections (sessions, libraries, member connections) with `Refused` and the reason, and a
+file that leaves the team list (its links revoked or expired) ends the connections members opened
+into it with their keys. With members on, `ResolveTeam` and `Admin team` on an `OpenHosting`
+connection are refused, and publishing without the key goes through a member connection. All are new variants at
+the end of their enums (`MemberInfo`, `TeamInfo`, `InviteInfo` and `Membership` are new types), so
+everything an older peer reads is unchanged; a server from before them can't read `OpenTeam` or
+`Redeem` and refuses the connection ("that message couldn't be read"), and an older app never sends
+them.
+
+**Team projects** came later within version 2 the same way. On a member connection, `teamProjects`
+is answered `teamProjects {web, files, projects}`: the team list as `team` gives it, each file
+with the id of its project (or none), and the projects (`id`, `name`, `created`) by name. Members
+with edit access make a project (`createProject {name}`, answered `project` with the new one),
+rename one (`renameProject {id, name}`), put a file of the team list in one or in none
+(`moveFile {file, project}`) and publish a new team file straight into one
+(`publishInto {name, snapshot, project}`, answered `files [file]` as `publish` is: the file lands in
+the project, or nothing is kept); admins remove one (`removeProject {id}`), and its files stay on
+the list in no project. Names are trimmed, 1 to 64 characters and unique in the team, case aside; a
+team has at most `MAX_PROJECTS` (500). A managing connection may make every one of them. On a
+server without members they are answered `Failed` ("projects need team members (members = true)"),
+and on an `OpenHosting` connection of a server with members as `team` is there. All are new
+variants at the end of their enums (`ProjectInfo` and `ProjectFile` are new types), so everything
+an older peer reads is unchanged; a server from before them can't read the requests and refuses the
+connection ("that message couldn't be read"), and an older app never sends them.
+
+**More devices for one member** came later within version 2 the same way. On a member connection,
+`linkDevice {member, expires}` is answered `invited` with a link to one more device: an
+invitation for that member (`member`: their id; none for yourself; a member, an admin too, gets
+one only for themself, and someone else's is `Failed` "only the server's operator may make a
+device link for someone else"; a managing connection names one) which works once, until `expires`
+(none: 7 days on; a member's own at most 30 days on), with the member's access and the label
+"Another device for <name>". A member has one such link at most: a new one takes the place of the
+one made for them before, and they don't count toward `MAX_INVITES`. Its app link is the
+invitation's with `&device=1` after the code (`figcraft://team?server=…&invite=<code>&device=1`),
+wrapped in the browser link as usual. `Redeem` with its code gives that member one more key instead of making
+a member: the `name` is ignored and may be empty, and `Joined {key, team}` names that member as
+`me`. It is `Refused` when the member has left the team since ("that link was for someone who is
+no longer in the team") or already has `MAX_DEVICES` (10) keys. Every key opens the member's
+connections and files alike; removing or changing the member ends the connections of every key,
+and removing them takes the links to more devices of theirs out of `invites`. `linkDevice` is a new
+variant at the end of `Admin`, so everything an older peer reads is unchanged; a server from
+before it can't read the request and refuses the connection ("that message couldn't be read"), and
+an older app never sends it. No app joins with such a link yet, nor with any team invitation: the
+apps' side is #3495.
+
+**Archived team files** came later within version 2 the same way. On a member connection,
+`setArchived {file, archived}` archives a file of the team list or brings it back, answered
+`done`; it takes edit access. `teamProjects` gives each file `archived`. Archiving ends nothing,
+and an archived file still opens and stays on `team`. A managing connection may archive any file
+it keeps. On a server without members it is answered `Failed` ("archived files need team members
+(members = true)"), and on an `OpenHosting` connection of a server with members as `team` is
+there. `setArchived` is a new variant at the end of `Admin`: a server from before it can't read the
+request and refuses the connection ("that message couldn't be read"), and an older app never sends
+it. `archived` was added at the end of `ProjectFile`, so an app and a server from before it don't
+read each other's `teamProjects`.
+
 **The image cache** came later within version 2 the same way (#1313). A file that is mostly
 pictures is mostly image bytes, and every welcome used to carry all of them. A client that keeps the
 images it has seen by content hash (the browser build, in IndexedDB) says so with the word

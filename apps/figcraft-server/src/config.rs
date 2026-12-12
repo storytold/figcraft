@@ -84,6 +84,12 @@ pub struct Config {
     /// Where the browser build is served for this server (`https://figcraft.example.com/app/`): the
     /// team list's browser links point there. Empty: none.
     pub web_url: String,
+    /// The team list is for the team's members: people join with an invitation and get a key of
+    /// their own, with their own access, and only they see the list and open its files. Needs
+    /// `team_files`; refused with `open_publish`.
+    pub members: bool,
+    /// The team's name, as its members' apps show it. Empty: the server's address.
+    pub team_name: String,
 }
 
 impl Default for Config {
@@ -118,6 +124,8 @@ impl Default for Config {
             team_files: String::new(),
             team_publish: false,
             web_url: String::new(),
+            members: false,
+            team_name: String::new(),
         }
     }
 }
@@ -138,12 +146,13 @@ impl Config {
             ($($key:ident),+ $(,)?) => {{
                 // Every key and no `..`: a key left out of the list below doesn't compile here.
                 let Config { $($key),+ } = self;
-                $(
-                    let name = concat!("FIGCRAFT_SERVER_", stringify!($key)).to_ascii_uppercase();
+                let keys: Vec<(&str, &mut dyn EnvValue)> = vec![$((stringify!($key), $key)),+];
+                for (key, setting) in keys {
+                    let name = format!("FIGCRAFT_SERVER_{}", key.to_ascii_uppercase());
                     if let Some(value) = var(&name).filter(|v| !v.trim().is_empty()) {
-                        EnvValue::set($key, value.trim()).map_err(|what| format!("`{name}` must be {what}, not `{value}`"))?;
+                        setting.set(value.trim()).map_err(|what| format!("`{name}` must be {what}, not `{value}`"))?;
                     }
-                )+
+                }
             }};
         }
         from_env!(
@@ -176,6 +185,8 @@ impl Config {
             team_files,
             team_publish,
             web_url,
+            members,
+            team_name,
         );
         Ok(())
     }
@@ -212,6 +223,9 @@ impl Config {
                 self.file_mb(),
                 client_max - 1
             ));
+        }
+        if self.members && self.team_publish {
+            out.push("team_publish has no effect with members on: members publish to the team list from their apps, with their keys".into());
         }
         if self.people() < self.max_people {
             out.push(format!(
@@ -289,6 +303,12 @@ impl Config {
         if self.team_publish && (self.open_publish || self.team()? != Some(Access::Edit)) {
             return Err("`team_publish` needs `team_files = \"edit\"` and a server that isn't open to the public (`open_publish`)".into());
         }
+        if self.members && (self.open_publish || self.team()?.is_none()) {
+            return Err("`members` needs a team list (`team_files`, any access) and a server that isn't open to the public (`open_publish`)".into());
+        }
+        if self.team_name.trim().chars().count() > 64 || self.team_name.chars().any(char::is_control) {
+            return Err("`team_name` is at most 64 characters, on one line".into());
+        }
         if !self.idle_days.is_finite() || !(0.0..=3650.0).contains(&self.idle_days) {
             return Err("`idle_days` must be from 0 to 3650".into());
         }
@@ -359,6 +379,8 @@ impl Config {
                 team: self.team().ok().flatten(),
                 team_publish: self.team_publish,
                 web: self.web().unwrap_or_default(),
+                members: self.members,
+                team_name: self.team_name.trim().to_string(),
                 abuse: AbuseConfig {
                     open: self.open_publish,
                     connects_per_minute: self.connects_per_minute,

@@ -8,7 +8,14 @@ use super::{
 impl Store {
     /// Keep a document (its snapshot) as a new file with an edit link and a view link.
     pub fn publish(&mut self, name: &str, snapshot: &[Change]) -> Result<(FileInfo, NewLink, NewLink), String> {
-        self.keep(name, snapshot, None, false, &|_| Ok(())).map(|(info, edit, view, _)| (info, edit, view))
+        self.keep(name, snapshot, By::Operator, &|_| Ok(())).and_then(with_links).map(|(info, edit, view, _)| (info, edit, view))
+    }
+
+    /// Keep a document team member `member` (an id, or `operator` for the server key) published:
+    /// on the team list at once, never expiring, with no share links (members join it with their
+    /// keys) and the member kept as its owner in `meta.json`.
+    pub fn publish_member(&mut self, member: &str, name: &str, snapshot: &[Change]) -> Result<FileInfo, String> {
+        self.keep(name, snapshot, By::Member(member), &|_| Ok(())).map(|(info, ..)| info)
     }
 
     /// Keep a document published without the key by someone who reaches a server whose team list
@@ -18,7 +25,7 @@ impl Store {
         if !self.cfg.hosting.team_publish {
             return Err(KEY_ONLY.into());
         }
-        let (info, edit, view, owner) = self.keep(name, snapshot, None, true, &|_| Ok(()))?;
+        let (info, edit, view, owner) = self.keep(name, snapshot, By::Team, &|_| Ok(())).and_then(with_links)?;
         Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
@@ -82,21 +89,22 @@ impl Store {
             }
             Ok(())
         };
-        let (info, edit, view, owner) = self.keep(name, snapshot, Some(ip), false, &fits)?;
+        let (info, edit, view, owner) = self.keep(name, snapshot, By::Public(ip), &fits).and_then(with_links)?;
         Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
-    /// Keep a document as a new file: published without the key from `ip` (it gets an owner
-    /// token), else by the operator, or for the team list (`team`). `fits` checks its size against
-    /// the caps that apply.
-    fn keep(
-        &mut self,
-        name: &str,
-        snapshot: &[Change],
-        ip: Option<IpAddr>,
-        team: bool,
-        fits: &dyn Fn(u64) -> Result<(), String>,
-    ) -> Result<(FileInfo, NewLink, NewLink, Option<String>), String> {
+    /// Keep a document as a new file, published `by` someone: from an address without the key (it
+    /// gets an owner token), by the operator, for the team list (`team_publish`: an owner token
+    /// too) or by a team member (no links: the team joins with its keys). `fits` checks its size
+    /// against the caps that apply. The file, its edit and view link (none for a member's) and its
+    /// owner token.
+    fn keep(&mut self, name: &str, snapshot: &[Change], by: By, fits: &dyn Fn(u64) -> Result<(), String>) -> Result<Kept, String> {
+        let (ip, team, member) = match by {
+            By::Operator => (None, false, None),
+            By::Public(ip) => (Some(ip), false, None),
+            By::Team => (None, true, None),
+            By::Member(id) => (None, true, Some(id)),
+        };
         if self.files.len() >= self.cfg.max_files {
             return Err(format!("this server is full: it keeps at most {} files (try again later, or another server)", self.cfg.max_files));
         }
@@ -128,9 +136,11 @@ impl Store {
             }
         };
         let t = now();
-        let (edit, edit_token) = new_link(Access::Edit, "Published (edit)", t)?;
-        let (view, view_token) = new_link(Access::View, "Published (view)", t)?;
-        let owner = (ip.is_some() || team).then(token::secret).transpose()?;
+        let links = match member {
+            Some(_) => None,
+            None => Some((new_link(Access::Edit, "Published (edit)", t)?, new_link(Access::View, "Published (view)", t)?)),
+        };
+        let owner = (ip.is_some() || (team && member.is_none())).then(token::secret).transpose()?;
         let meta = Meta {
             name,
             created: t,
@@ -141,7 +151,9 @@ impl Store {
             ip: ip.map(|i| i.to_string()),
             opened: 0,
             team,
+            member: member.map(str::to_string),
         };
+        let kept: Vec<_> = links.iter().flat_map(|((edit, _), (view, _))| [edit.clone(), view.clone()]).collect();
         let dir = self.dir(&id);
         let written = fs::create_dir_all(&dir)
             .map_err(|e| e.to_string())
@@ -150,7 +162,7 @@ impl Store {
                 disk::write_atomic(&dir.join(SNAPSHOT), &bytes).map_err(|e| e.to_string())
             })
             .and_then(|()| disk::write_atomic(&dir.join(LOG), &disk::log_header(1)).map_err(|e| e.to_string()))
-            .and_then(|()| write_json(&dir.join(LINKS), &[edit.clone(), view.clone()]))
+            .and_then(|()| write_json(&dir.join(LINKS), &kept))
             // Last: a folder without its description is an upload cut short.
             .and_then(|()| write_json(&dir.join(META), &meta));
         if let Err(e) = written {
@@ -158,15 +170,19 @@ impl Store {
             return Err(format!("couldn't keep the file: {e}"));
         }
         let opened_written = meta.opened;
-        let (links, bytes_kept) = (vec![edit.clone(), view.clone()], (bytes.len() + LOG_HEADER) as u64);
-        let entry = Entry { meta, links, log: None, bytes: bytes_kept, forced: 0, parked: None, opened_written };
+        let bytes_kept = (bytes.len() + LOG_HEADER) as u64;
+        let entry = Entry { meta, links: kept, log: None, bytes: bytes_kept, forced: 0, parked: None, opened_written };
         self.files.insert(id.clone(), entry);
         let info = self.files.get(&id).map(|e| self.info(&id, e, None)).ok_or("the file vanished")?;
-        match ip {
-            Some(ip) => log::info!("event=published file={id} bytes={} ip={ip} by=public", bytes.len()),
-            None => log::info!("event=published file={id} bytes={} by={}", bytes.len(), if team { "team" } else { "key" }),
+        match (ip, member) {
+            (Some(ip), _) => log::info!("event=published file={id} bytes={} ip={ip} by=public", bytes.len()),
+            (None, Some(member)) => log::info!("event=published file={id} bytes={} by=member member={member}", bytes.len()),
+            (None, None) => log::info!("event=published file={id} bytes={} by={}", bytes.len(), if team { "team" } else { "key" }),
         }
-        Ok((info, NewLink { link: edit.info(&id), token: edit_token }, NewLink { link: view.info(&id), token: view_token }, owner))
+        let links = links.map(|((edit, edit_token), (view, view_token))| {
+            (NewLink { link: edit.info(&id), token: edit_token }, NewLink { link: view.info(&id), token: view_token })
+        });
+        Ok((info, links, owner))
     }
 
     /// The files kept, with what the operator moderates by.
@@ -359,16 +375,11 @@ impl Store {
         let h = &self.cfg.hosting;
         let expires = file.and_then(|f| self.files.get(f)).and_then(|e| self.expires(&e.meta));
         // A workspace (`team_publish`) takes files without the key too, and never expires them: an
-        // app then publishes and shares there as on a public server.
-        let idle_secs = if h.team_publish { 0 } else { h.idle_secs };
-        HostInfo {
-            open: h.open || h.team_publish,
-            operator: h.operator.clone(),
-            terms: h.terms.clone(),
-            idle_secs,
-            max_file_mb: h.max_file_mb,
-            expires,
-        }
+        // app then publishes and shares there as on a public server. A team with members publishes
+        // on its members' connections instead.
+        let workspace = h.team_publish && !h.members;
+        let idle_secs = if workspace { 0 } else { h.idle_secs };
+        HostInfo { open: h.open || workspace, operator: h.operator.clone(), terms: h.terms.clone(), idle_secs, max_file_mb: h.max_file_mb, expires }
     }
 
     /// Block or unblock an address (an IPv6 address: its /64); the address as kept.
@@ -422,4 +433,26 @@ impl Store {
         log::info!("event=report file={file} ip={ip}");
         Ok(())
     }
+}
+
+/// Who publishes a file ([`Store::keep`]).
+#[derive(Clone, Copy)]
+enum By<'a> {
+    /// With the server key.
+    Operator,
+    /// Without the key, from this address (an open server).
+    Public(IpAddr),
+    /// Without the key, to the team list (`team_publish`).
+    Team,
+    /// A team member, by id, on their member connection.
+    Member(&'a str),
+}
+
+/// A file just kept: it, its edit and view link (none for a member's) and its owner token.
+type Kept = (FileInfo, Option<(NewLink, NewLink)>, Option<String>);
+
+/// A file kept with share links: it, its edit and view link and its owner token.
+fn with_links((info, links, owner): Kept) -> Result<(FileInfo, NewLink, NewLink, Option<String>), String> {
+    let (edit, view) = links.ok_or("the file was kept without its links")?;
+    Ok((info, edit, view, owner))
 }
