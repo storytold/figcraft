@@ -67,7 +67,6 @@ fn make_group(
             }
         }
     }
-    // A badge can overhang its sticky. The outer grid needs the bounds of the whole group.
     doc.fit_to_children(group)?;
     Ok((group, doc.get(group)?.size()))
 }
@@ -121,7 +120,13 @@ pub(super) fn sort_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                     .count(),
             ),
         };
-        let rect = doc.world_bounds(id).ok_or_else(|| bad(CMD, "sticky has no bounds"))?;
+        // A cell takes the sticky with the badges overhanging it, so neighbours' badges don't overlap.
+        let rect = attachments
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| doc.world_bounds(*a))
+            .fold(doc.world_bounds(id).ok_or_else(|| bad(CMD, "sticky has no bounds"))?, |r, a| r.union(a));
         buckets.entry(key).or_default().push((id, rect));
     }
 

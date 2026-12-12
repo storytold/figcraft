@@ -92,3 +92,42 @@ fn board_sort_validates_targets_and_syncs_the_section() {
         assert_eq!(doc.get(note).unwrap().parent, Some(groups[0]));
     }
 }
+
+fn on(s: &crate::Session, stamp: figcraft_doc::NodeId) -> Option<figcraft_doc::NodeId> {
+    node(s, stamp).board.and_then(|b| b.stuck_on()).flatten()
+}
+
+#[test]
+fn board_sort_keeps_stamp_targets_and_room_for_overhanging_badges() {
+    let mut s = board();
+    let a = id(&s.execute("board.sticky", &json!({})).unwrap(), "id");
+    let b = id(&s.execute("board.sticky", &json!({"x": 400})).unwrap(), "id");
+    let right = id(&s.execute("board.stamp", &json!({"x": 195, "y": 100})).unwrap(), "id");
+    let left = id(&s.execute("board.stamp", &json!({"x": 405, "y": 100})).unwrap(), "id");
+    // Shrunk after it was stamped: its badge's centre now lies off it.
+    s.execute("node.set", &json!({"id": a, "props": {"width": 100, "height": 100}})).unwrap();
+    assert_eq!(on(&s, right), Some(a));
+    s.execute("board.sort", &json!({"by": "color", "ids": [a, b]})).unwrap();
+    assert_eq!((on(&s, right), on(&s, left)), (Some(a), Some(b)));
+    let doc = s.doc().unwrap();
+    let (r, l) = (doc.world_bounds(right).unwrap(), doc.world_bounds(left).unwrap());
+    assert!(r.x1 <= l.x0, "badges overlap: {r:?} {l:?}");
+}
+
+#[test]
+fn board_sort_leaves_sorted_stickies_stampable() {
+    let mut s = board();
+    let a = id(&s.execute("board.sticky", &json!({})).unwrap(), "id");
+    let b = id(&s.execute("board.sticky", &json!({"x": 400})).unwrap(), "id");
+    s.execute("board.sort", &json!({"by": "stamps", "ids": [a, b]})).unwrap();
+    let c = s.doc().unwrap().world_bounds(a).unwrap().center();
+    let stamp = id(&s.execute("board.stamp", &json!({"x": c.x, "y": c.y})).unwrap(), "id");
+    assert_eq!(on(&s, stamp), Some(a));
+    s.execute("node.set", &json!({"id": a, "props": {"x": 900}})).unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.world_bounds(a).unwrap().contains(doc.world_bounds(stamp).unwrap().center()));
+    s.execute("board.sort", &json!({"by": "stamps", "ids": [a, b]})).unwrap();
+    let doc = s.doc().unwrap();
+    let group = |id| doc.get(doc.get(id).unwrap().parent.unwrap()).unwrap().name.clone();
+    assert_eq!((group(a), group(b)), ("1 stamp".to_string(), "0 stamps".to_string()));
+}

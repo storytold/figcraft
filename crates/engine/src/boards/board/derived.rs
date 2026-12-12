@@ -270,7 +270,8 @@ fn moved_areas(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) ->
 
 /// After layout: a stamp moves with the object it sits on; one moved by itself (a drag, a nudge)
 /// sits on whatever is under its centre now; one whose object is gone, or on another page, sits on
-/// nothing and stays where it is.
+/// nothing and stays where it is. One already moved along with its object (sorting the object into
+/// a group moves both) keeps it, even when its centre lies off it.
 pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) {
     if !is_board(doc) || touched.is_empty() {
         return;
@@ -279,7 +280,9 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
     // Stickers stick by the same rules as stamps.
     let stamps: Vec<(NodeId, Option<NodeId>)> = doc.nodes().filter_map(|n| Some((n.id, n.board.as_ref()?.stuck_on()?))).collect();
     for (id, on) in stamps {
-        let moved_itself = touched.contains(&id) && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform);
+        let moved_itself = touched.contains(&id)
+            && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform)
+            && !on.and_then(|t| still_to_carry(doc, before, id, t)).is_some_and(|d| d.hypot() <= 1e-6);
         let gone = on.is_some_and(|t| !doc.contains(t) || doc.page_of(t) != doc.page_of(id));
         let now = if moved_itself {
             doc.world_bounds(id).and_then(|b| stamp_target_of(doc, id, b.center()))
@@ -305,13 +308,10 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
 fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     // One inside its object (dropped into it before objects stopped taking layers in) already
     // moves with it.
-    if before.node(on).is_none() || doc.is_ancestor(on, id) {
+    if doc.is_ancestor(on, id) {
         return;
     }
-    let (was, is) = (before.world_transform(on), doc.world_transform(on));
-    let Some(c) = doc.world_bounds(id).map(|b| b.center()) else { return };
-    let from = before.world_bounds(id).map_or(c, |b| b.center());
-    let d = is * (was.inverse() * from) - c;
+    let Some(d) = still_to_carry(doc, before, id, on) else { return };
     if !(d.x.is_finite() && d.y.is_finite()) || d.hypot() <= 1e-9 {
         return;
     }
@@ -319,6 +319,15 @@ fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     if let Some(n) = doc.node_mut(id) {
         n.transform = parent.inverse() * Affine::translate(d) * parent * n.transform;
     }
+}
+
+/// How far stamp `id`'s centre is from where object `on`'s move since `before` takes it.
+fn still_to_carry(doc: &Document, before: &Document, id: NodeId, on: NodeId) -> Option<figcraft_geom::Vec2> {
+    before.node(on)?;
+    let (was, is) = (before.world_transform(on), doc.world_transform(on));
+    let c = doc.world_bounds(id)?.center();
+    let from = before.world_bounds(id).map_or(c, |b| b.center());
+    Some(is * (was.inverse() * from) - c)
 }
 
 /// The ends of connector `id` (as `c`) whose layer is gone or on another page stay where they are

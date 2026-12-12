@@ -725,11 +725,14 @@ pub struct MarkPart {
 pub const STAMP_SIZE: f64 = 40.0;
 
 /// The object a stamp at `p` among `parent`'s layers sits on: the topmost child of `parent` whose
-/// box holds `p`, other than stamps, stickers, connectors and their labels, ink and `except`.
+/// box holds `p`, other than stamps, stickers, connectors and their labels, ink and `except`; in a
+/// section or group, the topmost layer in it there when there is one (a sorted sticky).
 /// Stickers sit on objects by the same rules.
 pub fn stamp_target(doc: &crate::Document, parent: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
-    let top = doc.node(parent)?.children.clone();
-    top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| stamp_takes(doc, *c) && doc.world_bounds(*c).is_some_and(|b| b.contains(p)))
+    let top = doc.node(parent)?.children.iter().rev().filter(|c| Some(**c) != except);
+    let on = *top.filter(|c| stamp_takes(doc, **c)).find(|c| doc.world_bounds(**c).is_some_and(|b| b.contains(p)))?;
+    let opens = doc.node(on).is_some_and(|n| n.board.is_none() && matches!(n.kind, crate::NodeKind::Section { .. } | crate::NodeKind::Group));
+    Some(opens.then(|| stamp_target(doc, on, p, except)).flatten().unwrap_or(on))
 }
 
 /// What stamp `stamp` sits on with its middle at `p`, wherever it is: in a sticky or shape, that
