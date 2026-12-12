@@ -88,6 +88,19 @@ pub enum Journal {
     BranchVersionRename { branch: String, id: String, name: String, description: String },
     /// A version was deleted from a shared branch's history.
     BranchVersionDelete { branch: String, id: String },
+    /// The tombstones a shared branch's creation diffs captured, journaled right after its
+    /// [`BranchCreate`](Journal::BranchCreate): the wire diffs in that entry are the canonical
+    /// net diffs, which cannot represent a layer the initial diffs created and deleted again,
+    /// so replaying them alone would lose the tombstone (and with it, another editor's right
+    /// to restore that id). Persisting the capture as metadata keeps the broadcast and
+    /// snapshot wire diffs canonical and untouched.
+    BranchCreateDeletedGuids {
+        id: String,
+        #[serde(default)]
+        base_deleted_guids: BTreeMap<NodeId, NodeGuid>,
+        #[serde(default)]
+        head_deleted_guids: BTreeMap<NodeId, NodeGuid>,
+    },
 }
 
 /// A shared branch's version history as saved with the session's state: each version's `diff`
@@ -373,18 +386,11 @@ impl Server {
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
             branch_versions: self.branches.iter().map(|b| BranchHistory { branch: b.id.clone(), versions: wire_versions(b) }).collect(),
-            branch_deleted_guids: self
-                .branches
-                .iter()
-                .filter(|b| !b.head_deleted_guids.is_empty())
-                .map(|b| (b.id.clone(), b.head_deleted_guids.clone()))
-                .collect(),
-            branch_base_deleted_guids: self
-                .branches
-                .iter()
-                .filter(|b| !b.base_deleted_guids.is_empty())
-                .map(|b| (b.id.clone(), b.base_deleted_guids.clone()))
-                .collect(),
+            // Every branch gets an entry, empty map included: presence is how a later restore
+            // tells a current snapshot (whose recorded tombstones are authoritative) from a
+            // legacy one that carries none and must infer from the wire diffs.
+            branch_deleted_guids: self.branches.iter().map(|b| (b.id.clone(), b.head_deleted_guids.clone())).collect(),
+            branch_base_deleted_guids: self.branches.iter().map(|b| (b.id.clone(), b.base_deleted_guids.clone())).collect(),
         })
     }
 
@@ -424,7 +430,14 @@ impl Server {
             }
         }
         for wb in state.branches.into_iter().take(MAX_SHARED_BRANCHES) {
-            if let Ok(b) = branch_from_wire(&server.state, wb) {
+            // A snapshot that recorded this branch's tombstones (every current one does, entry
+            // present even when empty) is their only source of truth: inferring them from the
+            // wire diffs would turn main's later changes relative to the branch base (a layer
+            // main gained after the branch was made shows up as a base deletion) into phantom
+            // tombstones the live branch never had. Inference is only for legacy snapshots
+            // carrying no recorded tombstones for the branch.
+            let infer_tombstones = !state.branch_deleted_guids.contains_key(&wb.id) && !state.branch_base_deleted_guids.contains_key(&wb.id);
+            if let Ok(b) = branch_from_wire(&server.state, wb, infer_tombstones) {
                 if b.client < u32::MAX {
                     server.next_client = server.next_client.max(b.client.saturating_add(1));
                 }
@@ -517,7 +530,7 @@ impl Server {
             }
             Journal::BranchCreate(wb) => {
                 if !self.branches.iter().any(|b| b.id == wb.id) && self.branches.len() < MAX_SHARED_BRANCHES {
-                    let b = branch_from_wire(&self.state, wb)?;
+                    let b = branch_from_wire(&self.state, wb, true)?;
                     if b.client < u32::MAX {
                         self.next_client = self.next_client.max(b.client.saturating_add(1));
                     }
@@ -554,6 +567,16 @@ impl Server {
                     b.prune_deleted();
                     b.rev = rev;
                     b.base_rev = rev;
+                }
+                Ok(())
+            }
+            Journal::BranchCreateDeletedGuids { id, base_deleted_guids, head_deleted_guids } => {
+                if let Some(b) = self.branches.iter_mut().find(|b| b.id == id) {
+                    b.deleted.extend(base_deleted_guids.keys().copied());
+                    b.deleted.extend(head_deleted_guids.keys().copied());
+                    b.base_deleted_guids.extend(base_deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.head_deleted_guids.extend(head_deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.prune_deleted();
                 }
                 Ok(())
             }
@@ -1029,8 +1052,12 @@ impl Server {
                 self.deleted_guids.remove(id);
             }
         }
-        self.deleted.extend(applied.deleted.iter().copied());
-        self.deleted_guids.extend(applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+        // Only deletions that stay deleted tombstone: a layer deleted and recreated in this
+        // batch is live in `next`, and counting it against the cap would evict a genuinely
+        // deleted layer's remembered id for another editor's undo. (Delete-create-delete
+        // ends absent, so its final capture — the recreated token — is kept.)
+        self.deleted.extend(applied.deleted.iter().filter(|id| !next.document().contains(**id)));
+        self.deleted_guids.extend(applied.deleted_guids.iter().filter(|(id, _)| !next.document().contains(**id)).map(|(id, g)| (*id, *g)));
         // Pruning walks the tombstone map: only pay it when this batch changed the deleted set
         // (a deletion, or a creation resurrecting a remembered id), never on ordinary edits.
         if !applied.deleted.is_empty() || changes.iter().any(|c| matches!(c, Change::Create { .. })) {
@@ -1468,8 +1495,17 @@ impl Server {
         let Some(wb) = self.wire_branch(&candidate) else {
             return self.branch_reject(from, &id, "branch couldn't be encoded");
         };
+        let journal_base_guids = candidate.base_deleted_guids.clone();
+        let journal_head_guids = candidate.head_deleted_guids.clone();
         self.branches.push(candidate);
         self.note(Journal::BranchCreate(wb.clone()));
+        if !journal_base_guids.is_empty() || !journal_head_guids.is_empty() {
+            self.note(Journal::BranchCreateDeletedGuids {
+                id: id.clone(),
+                base_deleted_guids: journal_base_guids,
+                head_deleted_guids: journal_head_guids,
+            });
+        }
         self.broadcast_branch(None, BranchEvent::Created { author: from, branch: wb })
     }
 
@@ -1506,16 +1542,8 @@ impl Server {
         let Ok(applied) = diff_restoring(&branch.head, next.document()) else {
             return self.branch_reject(from, id, "branch edit couldn't be diffed");
         };
-        if applied.changes.is_empty() {
-            // Still echo an empty no-op edit to the sender so pending queues drain cleanly.
-            return vec![Outgoing::To(
-                from,
-                ServerMsg::Branch(Box::new(BranchEvent::Edited { id: id.to_string(), author: from, rev: branch.rev, changes: Vec::new() })),
-            )];
-        }
         let mut candidate = branch.clone();
         candidate.head = next;
-        candidate.rev = branch.rev.saturating_add(1);
         candidate.deleted.extend(deleted);
         // The journal delta is the apply's own capture, before the candidate takes it: the
         // canonical diff below cannot represent every deletion this edit made.
@@ -1529,6 +1557,21 @@ impl Server {
                 candidate.removed.insert(entry);
             }
         }
+        // An edit whose document diff is empty can still commit: creating and deleting a
+        // layer in one batch leaves the head unchanged but a new tombstone behind, which
+        // another editor's restoration depends on. Only an edit that changes neither the
+        // document nor the tombstones is a no-op (echoed so pending queues drain cleanly,
+        // without a revision or journal entry).
+        let tombstones_changed = candidate.deleted != branch.deleted
+            || candidate.head_deleted_guids != branch.head_deleted_guids
+            || candidate.base_deleted_guids != branch.base_deleted_guids;
+        if applied.changes.is_empty() && !tombstones_changed {
+            return vec![Outgoing::To(
+                from,
+                ServerMsg::Branch(Box::new(BranchEvent::Edited { id: id.to_string(), author: from, rev: branch.rev, changes: Vec::new() })),
+            )];
+        }
+        candidate.rev = branch.rev.saturating_add(1);
         if !self.branches_fit_wire(Some(bi), &candidate) {
             return self.branch_reject(from, id, "shared branches would exceed the session's message size limit");
         }
@@ -1893,21 +1936,29 @@ fn clean_branch_name(name: &str) -> String {
     name.trim().chars().filter(|c| !c.is_control()).take(256).collect()
 }
 
-fn branch_from_wire(main: &Replica, wb: SharedBranch) -> Result<BranchData, Error> {
+fn branch_from_wire(main: &Replica, wb: SharedBranch, infer_tombstones: bool) -> Result<BranchData, Error> {
     let mut base = main.clone();
     let base_applied = base.apply(&wb.base_diff, Mode::Lenient)?;
     let mut head = base.clone();
     let head_applied = head.apply(&wb.head_diff, Mode::Lenient)?;
-    let mut deleted: BTreeSet<NodeId> = base_applied.deleted.iter().copied().collect();
-    deleted.extend(head_applied.deleted.iter().copied());
-    // The wire diffs are restoring-style (explicit tokens), so replay observes the same
-    // deletions it would live: capture their tokens the same way, each side in its own map.
-    let mut base_deleted_guids: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
-    base_deleted_guids.extend(base_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
-    base_deleted_guids.retain(|id, _| deleted.contains(id));
-    let mut head_deleted_guids: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
-    head_deleted_guids.extend(head_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
-    head_deleted_guids.retain(|id, _| deleted.contains(id));
+    // Inference is only for legacy snapshots (and journal replay, whose following delta entry
+    // overrides it): the wire diffs are restoring-style (explicit tokens), so replay observes
+    // the same deletions it would live, each side in its own map. Current snapshots record
+    // their tombstones separately, and those are authoritative — a base_diff deletion can be
+    // main having gained a layer after the branch was made, which the branch never deleted.
+    let (mut deleted, mut base_deleted_guids, mut head_deleted_guids) = if infer_tombstones {
+        let mut deleted: BTreeSet<NodeId> = base_applied.deleted.iter().copied().collect();
+        deleted.extend(head_applied.deleted.iter().copied());
+        let mut base_deleted_guids: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
+        base_deleted_guids.extend(base_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+        base_deleted_guids.retain(|id, _| deleted.contains(id));
+        let mut head_deleted_guids: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
+        head_deleted_guids.extend(head_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+        head_deleted_guids.retain(|id, _| deleted.contains(id));
+        (deleted, base_deleted_guids, head_deleted_guids)
+    } else {
+        (BTreeSet::new(), BTreeMap::new(), BTreeMap::new())
+    };
     let mut branch = BranchData {
         id: wb.id,
         name: wb.name,
