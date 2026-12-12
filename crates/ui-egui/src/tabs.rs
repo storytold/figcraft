@@ -184,7 +184,10 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         // The tabs picked to group together (Cmd/Ctrl+click, Shift+click for a run of them).
         let picks_id = ui.scope_id().with("tab_picks");
         let mut picks: Vec<u64> = ui.data(|d| d.get_temp(picks_id)).unwrap_or_default();
-        picks.retain(|u| shown.iter().any(|(_, s)| s == u));
+        // Only tabs on show can be picked: a folded group's tabs are left out of runs and drop out
+        // of the picks as it folds.
+        let pickable: Vec<(usize, u64)> = shown.iter().copied().filter(|(i, _)| slots.contains(&Slot::Tab(*i))).collect();
+        picks.retain(|u| pickable.iter().any(|(_, s)| s == u));
         // Tab group commands from the headers and the tabs' menus.
         let mut runs: Vec<(&str, serde_json::Value)> = Vec::new();
         // The headers and tabs in strip order, for the arrow keys; the headers' rects, for drops.
@@ -224,7 +227,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 None => {}
             }
             nav_ids.push(resp.id);
-            let targets = menu_targets(&picks, &shown, (i, d.uid));
+            let targets = menu_targets(&picks, &pickable, (i, d.uid));
             match tab_menu(ui, &resp, r, several, &GroupingMenu { targets, own: group.map(|g| g.id), views: &views }) {
                 Some(TabMenuChoice::NewWindow) => detach = Some((i, None)),
                 Some(TabMenuChoice::CopyId) => copy_id = Some(d.uid),
@@ -260,7 +263,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             if cresp.clicked() {
                 close = Some(i);
             }
-            if resp.clicked() && close.is_none() && !picked_by_click(app, ui, &mut picks, &shown, d.uid) {
+            if resp.clicked() && close.is_none() && !picked_by_click(app, ui, &mut picks, &pickable, d.uid) {
                 switch = Some(i);
             }
             if resp.middle_clicked() {
@@ -737,7 +740,9 @@ fn picked_by_click(app: &FigApp, ui: &Ui, picks: &mut Vec<u64>, shown: &[(usize,
 fn pick(picks: &mut Vec<u64>, order: &[u64], front: Option<u64>, uid: u64, run: bool) {
     let at = |u: Option<u64>| u.and_then(|u| order.iter().position(|o| *o == u));
     if run {
-        let (a, b) = (at(front).unwrap_or(0), at(Some(uid)).unwrap_or(0));
+        // From the tab in front, or the clicked one alone when the front tab isn't on show.
+        let b = at(Some(uid)).unwrap_or(0);
+        let a = at(front).unwrap_or(b);
         *picks = order[a.min(b)..=a.max(b)].to_vec();
     } else if let Some(k) = picks.iter().position(|p| *p == uid) {
         picks.remove(k);

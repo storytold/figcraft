@@ -227,8 +227,10 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "tabGroup.add";
     let id = group_id(s, CMD, p)?;
-    let tabs = tabs_of(s, CMD, p)?;
-    // The group stays where it is, and the tabs come after its own.
+    let mut tabs = tabs_of(s, CMD, p)?;
+    // The group stays where it is, and the tabs new to it come after its own (which stay put).
+    let own = s.tab_groups.get(id).map(|g| g.tabs.clone()).unwrap_or_default();
+    tabs.retain(|t| !own.contains(t));
     s.put_after_group(id, &tabs);
     s.tab_groups.add(id, &tabs);
     s.normalize_tab_groups();
@@ -266,6 +268,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     let id = group_id(s, "tabGroup.ungroup", p)?;
     s.tab_groups.list.retain(|g| g.id != id);
+    // Its files still reconnecting after a restart don't bring it back either.
+    s.restore.leave_group(id);
     list(s)
 }
 
@@ -414,6 +418,16 @@ mod tests {
         let g = s.execute("tabGroup.add", &json!({"group": id, "tabs": [0]})).unwrap();
         assert_eq!(names(&s), ["T1", "T2", "T3", "Untitled"]);
         assert_eq!(g["tabs"], json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn adding_a_groups_own_tab_with_a_new_one_leaves_its_own_in_place() {
+        let mut s = session(4);
+        let id = s.execute("tabGroup.create", &json!({"tabs": [1, 2]})).unwrap()["id"].as_u64().unwrap();
+        // Untitled is new to the group; T1 is already in it.
+        let g = s.execute("tabGroup.add", &json!({"group": id, "tabs": [0, 1]})).unwrap();
+        assert_eq!(names(&s), ["T1", "T2", "Untitled", "T3"]);
+        assert_eq!(g["tabs"], json!([0, 1, 2]));
     }
 
     #[test]

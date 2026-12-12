@@ -241,6 +241,97 @@ fn the_menu_of_tabs_that_did_not_fit_names_a_folded_group_and_unfolds_it() {
 }
 
 #[test]
+fn the_keyboard_reaches_a_group_far_down_the_menu_of_tabs_that_did_not_fit_and_unfolds_it() {
+    let mut u = Ui::new(Session::new());
+    u.size = egui::vec2(700.0, 600.0);
+    for k in 1..24 {
+        u.run("file.new", json!({"name": format!("File {k}")}));
+    }
+    u.run("file.new", json!({"name": "Hidden one"}));
+    u.run("tabGroup.create", json!({"tabs": [24], "name": "Review", "folded": true}));
+    u.run("doc.switch", json!({"index": 0}));
+    let more = controls(&mut u).into_iter().find(|c| c.label == "Open files").expect("tabs that did not fit");
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: more.node,
+        data: None,
+    })]);
+    key(&mut u, Key::Enter);
+    for _ in 0..40 {
+        if crate::a11y::focused_name(&u.ctx).starts_with("Review, tab group") {
+            break;
+        }
+        key(&mut u, Key::ArrowDown);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Review, tab group, folded", "the keyboard reaches the group's row");
+    u.frames(5, Vec::new);
+    let row = controls_anywhere(&mut u, "Review, tab group, folded");
+    // The menu is at most 400 points tall below its button: the row was scrolled into it.
+    assert!(row.y > more.at.y && row.y < more.at.y + 420.0, "the focused row is in view: {row:?}");
+    key(&mut u, Key::ArrowRight);
+    for _ in 0..5 {
+        if crate::a11y::focused_name(&u.ctx) == "Unfold group" {
+            break;
+        }
+        key(&mut u, Key::ArrowDown);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Unfold group");
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert!(!u.app.session.tab_groups.list[0].folded);
+}
+
+#[test]
+fn a_shift_click_run_across_a_folded_group_leaves_its_hidden_tabs_out() {
+    let mut u = Ui::new(Session::new());
+    for n in ["A", "Hidden one", "Hidden two", "B"] {
+        u.run("file.new", json!({"name": n}));
+    }
+    u.run("tabGroup.create", json!({"tabs": [2, 3], "name": "Review", "folded": true}));
+    let a = tab_at(&mut u, "A");
+    click(&mut u, a, PointerButton::Primary);
+    let b = tab_at(&mut u, "B");
+    u.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+    for pressed in [true, false] {
+        let press = Event::PointerButton { pos: b, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT };
+        u.frame(vec![Event::PointerMoved(b), press]);
+    }
+    u.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    click(&mut u, b, PointerButton::Secondary);
+    let new = controls_anywhere(&mut u, "Add tabs to new group");
+    click(&mut u, new, PointerButton::Primary);
+    let groups = &u.app.session.tab_groups.list;
+    assert_eq!(groups.len(), 2);
+    let names = |g: &figcraft_engine::tab_groups::TabGroup| {
+        let mut n: Vec<String> = g.tabs.iter().filter_map(|t| u.app.session.docs.iter().find(|d| d.uid == *t)).map(|d| d.doc.name.clone()).collect();
+        n.sort();
+        n
+    };
+    assert_eq!(names(&groups[0]), ["Hidden one", "Hidden two"], "the folded group keeps its tabs");
+    assert_eq!(names(&groups[1]), ["A", "B"]);
+}
+
+#[test]
+fn a_file_moved_to_a_new_window_by_its_path_leaves_its_group() {
+    let dir = std::env::temp_dir().join(format!("figcraft-tab-group-window-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("two.figcraft").to_string_lossy().into_owned();
+    let mut u = Ui::new(Session::new());
+    u.run("file.new", json!({"name": "Two"}));
+    u.run("file.saveAs", json!({"path": path}));
+    u.run("file.new", json!({"name": "Three"}));
+    u.run("tabGroup.create", json!({"tabs": [1, 2], "name": "Review"}));
+    u.ctx.set_embed_viewports(false);
+    u.frame(vec![]);
+    let two = u.app.session.docs[1].uid;
+    crate::control::handle(&mut u.app, &u.ctx, "window.new", &json!({"path": path})).unwrap();
+    assert!(u.app.session.docs.iter().any(|d| d.uid == two), "the open file moved, not a copy");
+    assert!(u.app.session.tab_groups.of(two).is_none(), "a group stays in its window");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_tab_moved_to_a_new_window_by_command_leaves_its_group() {
     let mut u = grouped();
     u.ctx.set_embed_viewports(false);

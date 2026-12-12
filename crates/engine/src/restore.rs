@@ -187,9 +187,19 @@ impl SavedWindow {
             tabs.push(tab);
         }
         let listed = v.get("groups").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        let groups: Vec<SavedGroup> = listed.iter().take(MAX_TABS).filter_map(SavedGroup::read).collect();
+        // A malformed group is skipped; tabs keep naming the groups they named (by their saved place).
+        let mut groups: Vec<SavedGroup> = Vec::new();
+        let places: Vec<Option<usize>> = listed
+            .iter()
+            .take(MAX_TABS)
+            .map(|g| {
+                let g = SavedGroup::read(g)?;
+                groups.push(g);
+                Some(groups.len() - 1)
+            })
+            .collect();
         for tab in &mut tabs {
-            tab.group = tab.group.filter(|g| *g < groups.len());
+            tab.group = tab.group.and_then(|g| places.get(g).copied().flatten());
         }
         Some(Self {
             rect: rect(v.get("rect")),
@@ -306,6 +316,15 @@ impl State {
     /// [`Session::restore_arrivals`]).
     pub fn unreachable_tabs(&self) -> impl Iterator<Item = &Unreachable> {
         self.unreachable.iter()
+    }
+
+    /// Tab group `id` was ungrouped: the online files on their way no longer go in it.
+    pub(crate) fn leave_group(&mut self, id: u64) {
+        for p in &mut self.pending {
+            if p.group.as_ref().is_some_and(|g| g.id == id) {
+                p.group = None;
+            }
+        }
     }
 
     /// Try again is joining a file that couldn't be reached.
