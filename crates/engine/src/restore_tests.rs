@@ -469,6 +469,41 @@ fn an_ungrouped_group_stays_gone_while_its_files_reconnect() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A batch that ungroups a group and then fails puts the group back for its files still
+/// reconnecting too: one arriving afterwards joins it.
+#[test]
+fn a_failed_batch_that_ungrouped_keeps_reconnecting_files_in_the_group() {
+    let (dir, paths) = files("groups-batch", &["A"]);
+    let online = SavedTab { server: Some(SERVER.into()), file: Some("f1".into()), group: Some(0), ..SavedTab::default() };
+    let tabs = vec![SavedTab { group: Some(0), ..tab(&paths[0]) }, online];
+    let groups = vec![SavedGroup { name: "Work".into(), color: "red".into(), folded: false }];
+    let mut s = run_with(SavedSession { windows: vec![SavedWindow { tabs, groups: groups.clone(), ..SavedWindow::default() }] });
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    let id = s.tab_groups.list[0].id;
+    let r = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "tabGroup.ungroup", "params": {"group": id}},
+            {"command": "node.set", "params": {"ids": [999_999], "props": {"name": "x"}}}
+        ]}),
+    );
+    assert!(r.is_err());
+    let open = s.docs.iter().map(|d| (d.uid, s.saved_tab(d).unwrap())).collect();
+    let (tabs, _, saved) = s.saved_window_tabs(open, None, |k| k == 0);
+    assert_eq!(saved, groups, "a session saved meanwhile keeps the group");
+    assert_eq!(tabs.iter().map(|t| t.group).collect::<Vec<_>>(), [Some(0), Some(0)]);
+    let joined = script.lock().unwrap().joined.clone();
+    arrive(&script, joined[0].0, "f1");
+    s.live_poll();
+    let arrived = s.restore_arrivals();
+    assert_eq!(arrived.len(), 1);
+    assert_eq!(s.tab_groups.of(arrived[0].uid).map(|g| g.id), Some(id), "the file arrives in its group");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A malformed saved group is skipped without shifting the groups after it onto other tabs.
 #[test]
 fn a_malformed_saved_group_leaves_the_others_on_their_tabs() {

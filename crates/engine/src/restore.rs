@@ -327,6 +327,21 @@ impl State {
         }
     }
 
+    /// The tab groups the online files on their way go in (by their join), for a batch to put back
+    /// when it fails ([`Self::put_back_groups`]).
+    pub(crate) fn pending_groups(&self) -> Vec<(u64, Option<crate::tab_groups::TabGroup>)> {
+        self.pending.iter().map(|p| (p.session, p.group.clone())).collect()
+    }
+
+    /// The groups of the online files still on their way as [`Self::pending_groups`] gave them.
+    pub(crate) fn put_back_groups(&mut self, groups: Vec<(u64, Option<crate::tab_groups::TabGroup>)>) {
+        for (session, group) in groups {
+            if let Some(p) = self.pending.iter_mut().find(|p| p.session == session) {
+                p.group = group;
+            }
+        }
+    }
+
     /// Try again is joining a file that couldn't be reached.
     pub fn retrying(&self) -> bool {
         self.unreachable.iter().any(|u| u.session.is_some())

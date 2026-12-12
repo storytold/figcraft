@@ -221,8 +221,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.docs.insert(to, doc);
                     s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
                 }
-                // `null` is meant: it takes the tab out of its group.
-                s.moved_tab(uid, group);
+                // `null` is meant: it takes the tab out of its group. A tab that stays where it is
+                // keeps its group unless one is named.
+                if from != to || group.is_some() {
+                    s.moved_tab(uid, group);
+                }
                 Ok(json!({"index": s.docs.iter().position(|d| d.uid == uid).unwrap_or(to)}))
             }
         ),

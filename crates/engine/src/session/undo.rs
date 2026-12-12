@@ -36,6 +36,8 @@ struct GroupCheckpoint {
     return_point: Option<cmd::component::ReturnPoint>,
     /// Tab groups go back with the tab order.
     tab_groups: crate::tab_groups::TabGroups,
+    /// And the groups online files still reconnecting go in (an ungroup clears theirs).
+    pending_groups: Vec<(u64, Option<crate::tab_groups::TabGroup>)>,
 }
 
 impl Session {
@@ -445,6 +447,7 @@ impl Session {
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
             tab_groups: self.tab_groups.clone(),
+            pending_groups: self.restore.pending_groups(),
         };
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
         for ds in &mut self.docs {
@@ -492,6 +495,7 @@ impl Session {
         self.closed_tabs = before.closed_tabs;
         self.return_point = before.return_point;
         self.tab_groups = before.tab_groups;
+        self.restore.put_back_groups(before.pending_groups);
         if restore_last_command {
             self.last_command = before.last_command;
         }

@@ -412,6 +412,17 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_moved_onto_its_own_place_keeps_its_group() {
+        let mut s = session(3);
+        let id = s.execute("tabGroup.create", &json!({"tabs": [1]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("file.moveTab", &json!({"from": 1, "to": 1})).unwrap();
+        assert_eq!(s.tab_groups.of(s.docs[1].uid).map(|g| g.id), Some(id));
+        // Named, the group still decides.
+        s.execute("file.moveTab", &json!({"from": 1, "to": 1, "group": null})).unwrap();
+        assert!(s.tab_groups.list.is_empty());
+    }
+
+    #[test]
     fn a_tab_added_from_before_a_group_goes_after_its_tabs() {
         let mut s = session(4);
         let id = s.execute("tabGroup.create", &json!({"tabs": [2, 3]})).unwrap()["id"].as_u64().unwrap();

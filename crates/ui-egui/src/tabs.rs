@@ -98,15 +98,17 @@ fn tab_layout(preferred: &[f32], available: f32, active: Option<usize>) -> TabLa
     TabLayout { first, widths, overflow }
 }
 
-/// Final document index and insertion marker for a tab dropped among the visible tabs.
-fn tab_drop_position(visible: &[(usize, Rect)], from: usize, pointer_x: f32) -> Option<(usize, f32)> {
-    let others: Vec<_> = visible.iter().copied().filter(|(index, _)| *index != from).collect();
-    let slot = others.partition_point(|(_, rect)| rect.center().x < pointer_x);
-    if let Some(&(index, rect)) = others.get(slot) {
-        Some((index - usize::from(from < index), rect.min.x))
+/// Final document index and insertion marker for a tab dropped among `places` in strip order: each
+/// the first and last document index it stands for and its rect (a file tab stands for itself, a
+/// folded group's header for its tabs).
+fn drop_position(places: &[(usize, usize, Rect)], from: usize, pointer_x: f32) -> Option<(usize, f32)> {
+    let others: Vec<_> = places.iter().copied().filter(|(first, last, _)| !(*first..=*last).contains(&from)).collect();
+    let slot = others.partition_point(|(_, _, rect)| rect.center().x < pointer_x);
+    if let Some(&(first, _, rect)) = others.get(slot) {
+        Some((first - usize::from(from < first), rect.min.x))
     } else {
-        let &(index, rect) = others.last()?;
-        Some((index + usize::from(from > index), rect.max.x))
+        let &(_, last, rect) = others.last()?;
+        Some((last + usize::from(from > last), rect.max.x))
     }
 }
 
@@ -159,12 +161,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let present_layout = tab_layout(&present_pref, present_room(room, &present_pref, !document_tabs.is_empty()), active_present);
         let present_used = present_layout.widths.iter().sum::<f32>() + if present_layout.overflow { OVERFLOW_WIDTH } else { 0.0 };
         let available = (room - present_used).max(0.0);
-        // The tab in front, or the header of the folded group that holds it.
-        let active_tab = slots.iter().position(|s| *s == Slot::Tab(app.session.active)).or_else(|| {
-            let k = views.iter().position(|v| v.front)?;
-            slots.iter().position(|s| *s == Slot::Group(k))
-        });
-        let layout = tab_layout(&preferred, available, active_tab);
+        let layout = tab_layout(&preferred, available, layout_anchor(ui, app.session.active, &slots, (&views, &shown)));
         let mut tab_rects = Vec::with_capacity(layout.widths.len());
         let mut tab_x = x;
         for &width in &layout.widths {
@@ -292,7 +289,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 "tab_overflow",
                 tr("Open files"),
             );
-            switch = doc_overflow_menu(app, &resp, (&slots, &views), &mut runs).or(switch);
+            switch = doc_overflow_menu(app, &resp, (&slots, &views, &t), &mut runs).or(switch);
             x += OVERFLOW_WIDTH;
         }
         // Presentations live in their own tabs. Switching back to the design keeps the player
@@ -578,6 +575,27 @@ fn strip_slots(groups: &TabGroups, shown: &[(usize, u64)], active: usize) -> (Ve
     (slots, views)
 }
 
+/// The place the strip keeps in view (`slots`, of the window's group `views` and tabs `shown`): a
+/// header or tab with the keyboard (it stays as a group folds or unfolds, and as the arrows move
+/// along), else the tab in front (document `active`), or the header of the folded group that holds
+/// it.
+fn layout_anchor(ui: &Ui, active: usize, slots: &[Slot], (views, shown): (&[GroupView], &[(usize, u64)])) -> Option<usize> {
+    let focused = ui.ctx().memory(|m| m.focused());
+    let slot_of = |k: usize| slots.iter().position(|s| *s == Slot::Group(k));
+    let tab_slot = |i: usize| slots.iter().position(|s| *s == Slot::Tab(i));
+    let header = views.iter().position(|v| focused == Some(header_id(ui, v.id))).and_then(slot_of);
+    let tab = || shown.iter().find(|(_, uid)| focused == Some(ui.scope_id().with(("tab", *uid)))).and_then(|(i, _)| tab_slot(*i));
+    header.or_else(tab).or_else(|| tab_slot(active)).or_else(|| {
+        let k = views.iter().position(|v| v.front)?;
+        slot_of(k)
+    })
+}
+
+/// The id of group `id`'s header in the strip `ui`.
+fn header_id(ui: &Ui, id: u64) -> egui::Id {
+    ui.scope_id().with(("tab_group", id))
+}
+
 /// How wide a group's header wants to be: its fold chevron, colour dot and name, and its count
 /// when folded.
 fn header_width(view: &GroupView) -> f32 {
@@ -609,7 +627,7 @@ fn color_name(name: &str) -> &'static str {
 fn group_header(ui: &mut Ui, t: &Tokens, view: &GroupView, r: Rect, rtl: bool) -> egui::Response {
     let label = view.label();
     let tip = if view.folded { tr("Unfold group") } else { tr("Fold group") };
-    let resp = ui.interact(r, ui.scope_id().with(("tab_group", view.id)), Sense::click()).tip(tip);
+    let resp = ui.interact(r, header_id(ui, view.id), Sense::click()).tip(tip);
     crate::a11y::disclosure(&resp, &trf("{name}, tab group", &[("name", &label)]), !view.folded);
     let painter = ui.painter().with_clip_rect(r);
     // A folded group holding the tab in front shows as the front tab does.
@@ -674,42 +692,50 @@ fn group_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, view: &GroupView, 
     let mut open = false;
     strip_menu(ui, resp, rect, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
         open = true;
-        let mut name = ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| view.name.clone());
-        let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text(tr("Group name")).char_limit(MAX_NAME).desired_width(180.0));
-        crate::a11y::text(&field, tr("Group name"), &name);
-        if field.changed() {
-            out = Some(("tabGroup.set", json!({"group": view.id, "name": name})));
-        }
-        ui.data_mut(|d| d.insert_temp(draft_id, name));
-        ui.separator();
-        crate::right::submenu(ui, tr("Colour"), |ui| {
-            for c in COLORS {
-                let on = view.color == c;
-                let swatch = group_color(t, c);
-                let label = color_name(c);
-                // The check mark says which colour it is, not the swatch alone.
-                let row = crate::right::menu_row(ui, &format!("{}{label}", if on { "✓ " } else { "    " }), "", 14.0, |p, r, _| {
-                    p.circle_filled(pos2(r.max.x - 15.0, r.center().y), 6.0, swatch);
-                });
-                crate::a11y::menu_item(&row, label, "", Some(on));
-                if row.clicked() {
-                    out = Some(("tabGroup.set", json!({"group": view.id, "color": c})));
-                    ui.close();
-                }
-            }
-        });
-        let fold = if view.folded { tr("Unfold group") } else { tr("Fold group") };
-        if crate::right::menu_item(ui, fold, "") {
-            out = Some(("tabGroup.set", json!({"group": view.id, "folded": !view.folded})));
-            ui.close();
-        }
-        if crate::right::menu_item(ui, tr("Ungroup"), "") {
-            out = Some(("tabGroup.ungroup", json!({"group": view.id})));
-            ui.close();
-        }
+        out = group_controls(ui, view, t, draft_id);
     });
     if !open {
         ui.data_mut(|d| d.remove::<String>(draft_id));
+    }
+    out
+}
+
+/// A group's controls in a menu: its name (as typed, kept under `draft_id` while the menu is
+/// open), its colour, fold or unfold, and ungroup. The command to run.
+fn group_controls(ui: &mut Ui, view: &GroupView, t: &Tokens, draft_id: egui::Id) -> Option<(&'static str, serde_json::Value)> {
+    let mut out = None;
+    let mut name = ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| view.name.clone());
+    let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text(tr("Group name")).char_limit(MAX_NAME).desired_width(180.0));
+    crate::a11y::text(&field, tr("Group name"), &name);
+    if field.changed() {
+        out = Some(("tabGroup.set", json!({"group": view.id, "name": name})));
+    }
+    ui.data_mut(|d| d.insert_temp(draft_id, name));
+    ui.separator();
+    crate::right::submenu(ui, tr("Colour"), |ui| {
+        for c in COLORS {
+            let on = view.color == c;
+            let swatch = group_color(t, c);
+            let label = color_name(c);
+            // The check mark says which colour it is, not the swatch alone.
+            let row = crate::right::menu_row(ui, &format!("{}{label}", if on { "✓ " } else { "    " }), "", 14.0, |p, r, _| {
+                p.circle_filled(pos2(r.max.x - 15.0, r.center().y), 6.0, swatch);
+            });
+            crate::a11y::menu_item(&row, label, "", Some(on));
+            if row.clicked() {
+                out = Some(("tabGroup.set", json!({"group": view.id, "color": c})));
+                ui.close();
+            }
+        }
+    });
+    let fold = if view.folded { tr("Unfold group") } else { tr("Fold group") };
+    if crate::right::menu_item(ui, fold, "") {
+        out = Some(("tabGroup.set", json!({"group": view.id, "folded": !view.folded})));
+        ui.close();
+    }
+    if crate::right::menu_item(ui, tr("Ungroup"), "") {
+        out = Some(("tabGroup.ungroup", json!({"group": view.id})));
+        ui.close();
     }
     out
 }
@@ -781,18 +807,29 @@ fn tab_drop(
 ) -> Option<(usize, usize, Option<u64>, Option<u64>)> {
     let fx = |x: f32| crate::widgets::flip_x(rtl, rect, x);
     let header_at = |x: f32| headers.iter().find(|(_, r)| (r.min.x..=r.max.x).contains(&x)).copied();
+    let docs = &app.session.docs;
+    // Where a tab can go: beside a file tab, or before or past all of a folded group's tabs.
+    let mut places: Vec<(usize, usize, Rect)> = visible.iter().map(|&(i, r)| (i, i, r)).collect();
+    for &(id, r) in headers {
+        let Some(g) = app.session.tab_groups.get(id).filter(|g| g.folded) else { continue };
+        let first = docs.iter().position(|d| g.tabs.contains(&d.uid));
+        let last = docs.iter().rposition(|d| g.tabs.contains(&d.uid));
+        if let (Some(first), Some(last)) = (first, last) {
+            places.push((first, last, r));
+        }
+    }
+    places.sort_by(|a, b| a.2.min.x.total_cmp(&b.2.min.x));
     if let Some((from, p)) = dragging
         && (rect.min.y - 12.0..=rect.max.y + 12.0).contains(&p.y)
     {
         if let Some((_, r)) = header_at(fx(p.x)) {
             let r = crate::widgets::flip_rect(rtl, rect, r).shrink(3.0);
             ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
-        } else if let Some((_, at)) = tab_drop_position(visible, from, fx(p.x)) {
+        } else if let Some((_, at)) = drop_position(&places, from, fx(p.x)) {
             ui.painter().line_segment([pos2(fx(at), rect.min.y + 5.0), pos2(fx(at), rect.max.y - 5.0)], Stroke::new(3.0, crate::theme::ACCENT));
         }
     }
     let (from, at) = dropped?;
-    let docs = &app.session.docs;
     let group_at = |i: usize| docs.get(i).and_then(|d| app.session.tab_groups.of(d.uid)).map(|g| g.id);
     let own = group_at(from);
     if let Some((g, _)) = header_at(at) {
@@ -801,7 +838,7 @@ fn tab_drop(
         return Some((from, to, Some(g), own));
     }
     // The only tab shown: it stays where it is, and may still leave its group.
-    let to = tab_drop_position(visible, from, at).map_or(from, |(to, _)| to);
+    let to = drop_position(&places, from, at).map_or(from, |(to, _)| to);
     // Outside a group's header and tabs (in empty strip space past them), a tab is in no group;
     // the only tab of its group dropped on itself stays in it.
     let within = |g: &u64| {
@@ -945,17 +982,22 @@ fn tab_gesture(ui: &Ui, resp: &egui::Response, rect: Rect, several: bool) -> Opt
 }
 
 /// The menu of document tabs that did not fit, in the strip's order (`slots`, with the window's
-/// group `views`): each group by its name and whether it is folded, with its fold and ungroup (the
+/// group `views`): each group by its name and whether it is folded, with its header's controls (the
 /// command goes to `runs`), and the tabs of the unfolded ones (a folded group's stay hidden). The
 /// tab picked.
 fn doc_overflow_menu(
     app: &FigApp,
     resp: &egui::Response,
-    (slots, views): (&[Slot], &[GroupView]),
+    (slots, views, t): (&[Slot], &[GroupView], &Tokens),
     runs: &mut Vec<(&'static str, serde_json::Value)>,
 ) -> Option<usize> {
     let mut pick = None;
-    crate::right::menu_popup(resp).show(|ui| {
+    let draft = |id: u64| resp.id.with(("name_draft", id));
+    let mut open = false;
+    // A click in a group's name field leaves it open; its rows close it.
+    let menu = crate::right::menu_popup(resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    menu.show(|ui| {
+        open = true;
         egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
             for slot in slots {
                 match *slot {
@@ -967,17 +1009,9 @@ fn doc_overflow_menu(
                         } else {
                             trf("{name}, tab group", &[("name", &label)])
                         };
-                        crate::right::submenu(ui, &label, |ui| {
-                            let fold = if v.folded { tr("Unfold group") } else { tr("Fold group") };
-                            if crate::right::menu_item(ui, fold, "") {
-                                runs.push(("tabGroup.set", json!({"group": v.id, "folded": !v.folded})));
-                                ui.close();
-                            }
-                            if crate::right::menu_item(ui, tr("Ungroup"), "") {
-                                runs.push(("tabGroup.ungroup", json!({"group": v.id})));
-                                ui.close();
-                            }
-                        });
+                        // The header's own controls: a group off the strip is named, coloured,
+                        // folded and ungrouped here as well.
+                        crate::right::submenu(ui, &label, |ui| runs.extend(group_controls(ui, v, t, draft(v.id))));
                     }
                     Slot::Tab(i) => {
                         let Some(d) = app.session.docs.get(i) else { continue };
@@ -992,6 +1026,9 @@ fn doc_overflow_menu(
             }
         });
     });
+    if !open {
+        resp.ctx.data_mut(|d| views.iter().for_each(|v| d.remove::<String>(draft(v.id))));
+    }
     pick
 }
 
@@ -1447,8 +1484,8 @@ pub fn resize_edges(ctx: &egui::Context) {
 #[cfg(test)]
 mod layout_tests {
     use super::{
-        MIN_TAB_WIDTH, OPEN_TIME, OVERFLOW_WIDTH, Slot, TabMotion, drop_group, grab_offset, open_progress, pick, present_room, strip_slots,
-        tab_drop_position, tab_layout,
+        MIN_TAB_WIDTH, OPEN_TIME, OVERFLOW_WIDTH, Slot, TabMotion, drop_group, drop_position, grab_offset, open_progress, pick, present_room,
+        strip_slots, tab_layout,
     };
     use egui::{Rect, pos2};
     use figcraft_engine::tab_groups::TabGroups;
@@ -1529,11 +1566,14 @@ mod layout_tests {
 
     #[test]
     fn drop_position_places_a_tab_between_its_neighbors() {
-        let visible = (0..4)
-            .map(|index| (index, Rect::from_min_max(pos2(index as f32 * 120.0, 0.0), pos2((index + 1) as f32 * 120.0, 40.0))))
-            .collect::<Vec<_>>();
-        assert_eq!(tab_drop_position(&visible, 0, 330.0).map(|(to, _)| to), Some(2));
-        assert_eq!(tab_drop_position(&visible, 3, 30.0).map(|(to, _)| to), Some(0));
+        let at = |k: usize| Rect::from_min_max(pos2(k as f32 * 120.0, 0.0), pos2((k + 1) as f32 * 120.0, 40.0));
+        let visible = (0..4).map(|index| (index, index, at(index))).collect::<Vec<_>>();
+        assert_eq!(drop_position(&visible, 0, 330.0).map(|(to, _)| to), Some(2));
+        assert_eq!(drop_position(&visible, 3, 30.0).map(|(to, _)| to), Some(0));
+        // Tabs 0 and 1, then a folded group's header standing for tabs 2 to 4, then tab 5.
+        let places = [(0, 0, at(0)), (1, 1, at(1)), (2, 4, at(2)), (5, 5, at(3))];
+        assert_eq!(drop_position(&places, 0, 380.0).map(|(to, _)| to), Some(4), "past all of the folded group's tabs");
+        assert_eq!(drop_position(&places, 5, 230.0).map(|(to, _)| to), Some(2), "before all of them");
     }
 
     /// A tab dragged off the strip holds its new window by that window's one tab: 60 in from its

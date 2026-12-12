@@ -235,6 +235,15 @@ fn the_menu_of_tabs_that_did_not_fit_names_a_folded_group_and_unfolds_it() {
     for _ in 0..30 {
         u.frame(vec![Event::PointerMoved(entry)]);
     }
+    // Named there while it stays folded, with the header's own field.
+    let field = controls_anywhere(&mut u, "Group name");
+    click(&mut u, field, PointerButton::Primary);
+    key(&mut u, Key::End);
+    for c in " two".chars() {
+        u.frame(vec![Event::Text(c.to_string())]);
+    }
+    let g = &u.app.session.tab_groups.list[0];
+    assert_eq!((g.name.as_str(), g.folded), ("Review two", true));
     let unfold = controls_anywhere(&mut u, "Unfold group");
     click(&mut u, unfold, PointerButton::Primary);
     assert!(!u.app.session.tab_groups.list[0].folded);
@@ -329,6 +338,58 @@ fn a_file_moved_to_a_new_window_by_its_path_leaves_its_group() {
     assert!(u.app.session.docs.iter().any(|d| d.uid == two), "the open file moved, not a copy");
     assert!(u.app.session.tab_groups.of(two).is_none(), "a group stays in its window");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn order(u: &Ui) -> Vec<String> {
+    u.app.session.docs.iter().map(|d| d.doc.name.clone()).collect()
+}
+
+#[test]
+fn a_tab_dropped_past_a_folded_group_goes_after_all_its_tabs() {
+    let mut u = Ui::new(Session::new());
+    for n in ["A", "Hidden one", "Hidden two"] {
+        u.run("file.new", json!({"name": n}));
+    }
+    u.run("tabGroup.create", json!({"tabs": [2, 3], "name": "Review", "folded": true}));
+    let h = header(&mut u);
+    let first = tab_at(&mut u, "Untitled");
+    // Past the header, in empty strip space: after the group, in no group.
+    drag(&mut u, first, h.at + egui::vec2(160.0, 0.0));
+    assert_eq!(order(&u), ["A", "Hidden one", "Hidden two", "Untitled"]);
+    let untitled = u.app.session.docs[3].uid;
+    assert!(u.app.session.tab_groups.of(untitled).is_none());
+    // And back before it, onto A's far half.
+    let back = tab_at(&mut u, "Untitled");
+    let a = tab_at(&mut u, "A");
+    drag(&mut u, back, a + egui::vec2(30.0, 0.0));
+    assert_eq!(order(&u), ["A", "Untitled", "Hidden one", "Hidden two"]);
+    assert!(u.app.session.tab_groups.list[0].folded, "the group stays folded");
+}
+
+#[test]
+fn unfolding_a_long_group_by_keyboard_keeps_its_header_in_view_with_the_keyboard() {
+    let mut u = Ui::new(Session::new());
+    u.size = egui::vec2(700.0, 600.0);
+    for k in 1..4 {
+        u.run("file.new", json!({"name": format!("File {k}")}));
+    }
+    for k in 1..=10 {
+        u.run("file.new", json!({"name": format!("Member {k}")}));
+    }
+    let members: Vec<usize> = (4..14).collect();
+    u.run("tabGroup.create", json!({"tabs": members, "name": "Review", "folded": true}));
+    // The file in front is the group's last: its header stands for it.
+    u.run("doc.switch", json!({"index": 13}));
+    let h = header(&mut u);
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: h.node, data: None })]);
+    key(&mut u, Key::Enter);
+    u.frames(3, Vec::new);
+    assert!(!u.app.session.tab_groups.list[0].folded, "unfolded");
+    assert_eq!(header(&mut u).expanded, Some(true), "its header is still on the strip");
+    assert!(crate::a11y::focused_name(&u.ctx).starts_with("Review, tab group"), "with the keyboard: {}", crate::a11y::focused_name(&u.ctx));
+    key(&mut u, Key::ArrowRight);
+    u.frame(vec![]);
+    assert!(crate::a11y::focused_name(&u.ctx).starts_with("Member 1,"), "on to its first tab: {}", crate::a11y::focused_name(&u.ctx));
 }
 
 #[test]
