@@ -498,6 +498,9 @@ impl FigApp {
         // The timer music follows a pause, stop or 0:00 that arrived while the window is hidden;
         // it asks to be woken when the soonest timer runs out.
         crate::timer_music::sync(self, ctx);
+        // A timer or an automation command can change the plugin console with no window drawing
+        // (the main one hidden): a console open in a window on screen shows it now.
+        self.wake_consoles(ctx);
         self.logic_ticked = true;
     }
 }

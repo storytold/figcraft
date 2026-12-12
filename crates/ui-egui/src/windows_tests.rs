@@ -292,6 +292,42 @@ fn a_plugin_logging_in_one_window_wakes_the_console_open_in_another() {
     }
 }
 
+#[test]
+fn a_command_run_while_the_main_window_is_hidden_wakes_the_console_open_in_another() {
+    use base64::Engine as _;
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let wasm = wat::parse_str(
+        r#"(module (import "figcraft" "log" (func $log (param i32 i32))) (memory (export "memory") 1)
+        (func (export "figcraft_run") (param i32) (result i32) (call $log (i32.const 0) (i32.const 0)) (i32.const 0)))"#,
+    )
+    .unwrap();
+    let manifest = json!({"id": "org.test.log", "name": "Logger", "main": "p.wasm"});
+    s.execute("plugin.import", &json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(wasm)})).unwrap();
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 0})).unwrap()["window"].as_u64().unwrap();
+    crate::windows::as_window(&mut app, w, crate::plugins_ui::open_console);
+    frame(&ctx, &mut app, false);
+    let other = crate::windows::viewport(w);
+    let woken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = woken.clone();
+    ctx.set_request_repaint_callback(move |info| log.lock().unwrap().push(info.viewport_id));
+    // Only the main window's logic runs while it is hidden: an automation command logs there, and
+    // the console on screen in the other window is asked to draw it.
+    let reply = request(&mut app, "engine.execute", json!({"window": 0, "command": "plugin.run", "params": {"id": "org.test.log"}}));
+    let mut input = RawInput::default();
+    input.viewports.insert(ViewportId::ROOT, ViewportInfo { minimized: Some(false), occluded: Some(true), ..Default::default() });
+    input.viewports.insert(other, ViewportInfo { minimized: Some(false), occluded: Some(false), ..Default::default() });
+    let _ = ctx.run_logic(&input, |ctx| app.background_tick(ctx));
+    assert!(reply.try_recv().is_ok(), "the command ran without a frame");
+    assert!(woken.lock().unwrap().contains(&other), "the console's window is asked to draw: {:?}", woken.lock().unwrap());
+}
+
 /// Asserts every direct UI frame clears the logic-tick marker so background work runs each
 /// frame.
 #[test]
