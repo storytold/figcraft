@@ -11,6 +11,8 @@ pub(crate) struct PendingMerge {
     pub(crate) before: Arc<Document>,
     /// The main file as the merge showed it.
     pub(crate) merged: Arc<Document>,
+    /// The design of the last download (`file.saveAs {data: true}`): what `file.markSaved` marks.
+    pub(crate) downloaded: Option<Arc<Document>>,
 }
 
 /// One undo step.
@@ -573,7 +575,7 @@ impl DocState {
         use figcraft_collab::merge::{self, Side};
         let Some(p) = &self.pending_merge else { return Ok(self.doc.clone()) };
         const WAIT: &str = "an edit changes what the merge waiting for the server changes: save once the server decides the merge";
-        let plan = merge::plan(&p.merged, &self.doc, &p.before).map_err(|_| WAIT.to_owned())?;
+        let plan = merge::plan(&p.merged, self.document_itself(), &p.before).map_err(|_| WAIT.to_owned())?;
         if !plan.conflicts.is_empty() {
             return Err(WAIT.to_owned());
         }

@@ -1381,8 +1381,8 @@ fn a_lost_session_refuses_shared_merges_and_reviews_until_it_rejoins() {
     assert_eq!(server.document().node(rect).unwrap().name, "Proposal");
 }
 
-/// A guest whose merge of a branch renaming the rectangle to "Proposal" waits for the server, on
-/// the main tab: (session, script, server, peer, branch id, frame, rectangle).
+/// A guest whose merge of a branch renaming the rectangle to "Proposal" and adding a page waits for
+/// the server, on the main tab: (session, script, server, peer, branch id, frame, rectangle).
 fn merge_waiting() -> (Session, Arc<Mutex<Script>>, figcraft_collab::Server, u32, Value, NodeId, NodeId) {
     let doc = base();
     let (frame, rect) = frame_and_rect(&doc);
@@ -1391,10 +1391,53 @@ fn merge_waiting() -> (Session, Arc<Mutex<Script>>, figcraft_collab::Server, u32
     let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
     exchange(&mut s, &script, &mut server, peer);
     ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
+    ok(&mut s, "page.add", json!({"name":"Proposed page"}));
     exchange(&mut s, &script, &mut server, peer);
     assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
     ok(&mut s, "doc.switch", json!({"index":main}));
     (s, script, server, peer, id, frame, rect)
+}
+
+/// The rectangle's name in the file at `path`, opened anew (and then deleted).
+fn saved_name(path: &std::path::Path, rect: NodeId) -> String {
+    reopen(path).doc().unwrap().node(rect).unwrap().name.clone()
+}
+
+#[test]
+fn leaving_during_a_version_preview_keeps_the_undecided_merge_out() {
+    let (mut s, _script, _server, _peer, _, _, rect) = merge_waiting();
+    assert!(!s.ds().unwrap().versions.is_empty(), "the file before the merge is in its history");
+    ok(&mut s, "version.preview", json!({"index":0}));
+    ok(&mut s, "collab.leave", json!({}));
+    s.live_poll();
+    ok(&mut s, "version.exitPreview", json!({}));
+    assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
+    let path = temp_file("left-in-preview");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert_ne!(saved_name(&path, rect), "Proposal");
+}
+
+#[test]
+fn a_failed_command_right_after_leaving_keeps_the_undecided_merge_out() {
+    let (mut s, _script, _server, _peer, _, _, rect) = merge_waiting();
+    ok(&mut s, "collab.leave", json!({}));
+    assert!(s.execute("branch.merge", &json!({"id":"missing"})).is_err());
+    assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
+    let path = temp_file("failed-after-leaving");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert_ne!(saved_name(&path, rect), "Proposal");
+}
+
+#[test]
+fn leaving_on_a_page_the_undecided_merge_added_opens_a_page_still_there() {
+    let (mut s, ..) = merge_waiting();
+    let last = s.ds().unwrap().doc.pages.len() - 1;
+    ok(&mut s, "page.select", json!({"index":last}));
+    ok(&mut s, "collab.leave", json!({}));
+    s.live_poll();
+    let ds = s.ds().unwrap();
+    assert!(ds.doc.pages.len() <= last, "the merge's page is gone");
+    assert!(ds.doc.pages.contains(&ds.page));
 }
 
 /// A file path of the system's temporary folder for test `name`.
@@ -1487,10 +1530,15 @@ fn leaving_before_the_merge_is_decided_lets_the_branch_merge_locally() {
 
 #[test]
 fn a_download_while_a_merge_waits_leaves_the_merge_unsaved() {
-    let (mut s, ..) = merge_waiting();
+    let (mut s, _script, _server, _peer, _, _, rect) = merge_waiting();
     ok(&mut s, "file.saveAs", json!({"data":true}));
     ok(&mut s, "file.markSaved", json!({}));
     assert!(s.ds().unwrap().is_dirty(), "the download doesn't hold the merge");
+    // Delivery acknowledged after an edit that needs the merge: still only what was downloaded.
+    ok(&mut s, "file.saveAs", json!({"data":true}));
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Final"}}));
+    ok(&mut s, "file.markSaved", json!({}));
+    assert!(s.ds().unwrap().is_dirty());
 }
 
 #[test]

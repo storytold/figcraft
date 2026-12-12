@@ -260,16 +260,20 @@ impl Session {
     /// Tab `i` left its session while the server still had its merge to decide.
     fn merge_left_undecided(&mut self, i: usize) {
         let ds = &mut self.docs[i];
+        // The merge is rolled back in the design itself: previews shown over it end first.
+        if let Some(base) = ds.text_preview.take() {
+            ds.doc = base;
+        }
+        ds.end_preview();
         let Some(p) = &ds.pending_merge else { return };
-        let name = ds.doc.name.clone();
+        let (uid, name) = (ds.uid, ds.doc.name.clone());
         let (doc, mine) = match ds.saved_design() {
             Ok(doc) => (doc, None),
             // An edit made since builds on the merge: the whole version opens beside it.
             Err(_) => (p.before.clone(), Some(ds.doc.clone())),
         };
-        ds.doc = doc;
-        ds.clean_selection();
-        ds.revision += 1;
+        // As a document from elsewhere: the page shown, the selection and edits stay where they can.
+        self.apply_remote(uid, doc);
         self.message = Some(format!("The session ended before the server decided the branch merge: {name} is back as it was without it"));
         if let Some(mine) = mine {
             let mut copy = crate::DocState::new((*mine).clone(), None);

@@ -242,8 +242,13 @@ fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Val
     let i = crate::branches::file_tab(s);
     let Some(path) = path else {
         // A download writes over no file.
-        let ds = s.docs.get(i).ok_or(EngineError::NoDocument)?;
-        let bytes = FileSnapshot::of(ds).encode()?;
+        let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
+        let snapshot = FileSnapshot::of(ds);
+        let bytes = snapshot.encode()?;
+        // Its delivery marks the design downloaded, not the tab's at that time (`file.markSaved`).
+        if let Some(p) = &mut ds.pending_merge {
+            p.downloaded = Some(snapshot.doc);
+        }
         // The download can still be refused: the caller marks the file saved once it was delivered.
         let name = format!("{}.figcraft", ds.doc.name);
         let out = json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
@@ -268,9 +273,10 @@ fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Res
     let bytes = snapshot.encode_at(Some(&path))?;
     write(&path, &bytes)?;
     let snapshot_doc = snapshot.doc.clone();
-    let merging = ds.pending_merge.is_some();
-    if merging {
-        // The tab keeps showing the undecided merge, which stays unsaved.
+    if let Some(p) = &mut ds.pending_merge {
+        // The tab keeps showing the undecided merge, which stays unsaved: the written design is
+        // what `mark_saved` marks.
+        p.downloaded = Some(snapshot.doc);
         Arc::make_mut(&mut ds.doc).name.clone_from(&snapshot_doc.name);
     } else {
         ds.doc = snapshot.doc;
@@ -278,9 +284,6 @@ fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Res
     ds.path = Some(path.clone());
     ds.note_on_disk();
     mark_saved(s, &json!({}))?;
-    if merging && let Some(ds) = s.docs.get_mut(i) {
-        ds.saved_doc = snapshot_doc.clone();
-    }
     remember(s, &path);
     Ok(with_font_warning(&snapshot_doc, json!({"path": path, "bytes": bytes.len()})))
 }
@@ -299,11 +302,14 @@ fn with_font_warning(doc: &Document, mut out: Value) -> Value {
 pub(super) fn mark_saved(s: &mut Session, _: &Value) -> Result<Value> {
     let i = crate::branches::file_tab(s);
     let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
-    // The delivered file left out a merge the server hasn't decided: the tab still shows it unsaved.
-    let delivered = ds.pending_merge.as_ref().and_then(|_| ds.saved_design().ok());
-    ds.mark_saved();
-    if let Some(doc) = delivered {
-        ds.saved_doc = doc;
+    // While a merge waits for the server, the delivered file is the download's own design, which
+    // left the merge out: the tab still shows it unsaved. Nothing downloaded since: nothing to mark.
+    if let Some(p) = &mut ds.pending_merge {
+        let Some(delivered) = p.downloaded.take() else { return Ok(json!({"saved": false})) };
+        ds.mark_saved();
+        ds.saved_doc = delivered;
+    } else {
+        ds.mark_saved();
     }
     ds.revision += 1;
     let uid = ds.uid;

@@ -184,6 +184,9 @@ pub struct ConflictRow {
 /// Put each branch tab's document into its branch, so saving the main file (and its unsaved
 /// state) covers the branch. Runs before every command.
 pub(crate) fn sync(s: &mut Session) {
+    // A merge a session since left never decided goes before anything acts on the file (every
+    // command syncs first, outside its rollback).
+    s.live_merges_decided();
     if !s.docs.iter().any(|d| d.branch_of.is_some()) {
         return;
     }
@@ -518,8 +521,6 @@ fn resolutions(cmd: &str, p: &Value) -> Result<BTreeMap<String, Side>> {
 /// the branch).
 fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     let cmd = if from == Side::Branch { "branch.merge" } else { "branch.updateFromMain" };
-    // A merge left undecided by a session since left isn't merged on top of.
-    s.live_merges_decided();
     let (mi, bi) = locate(s, cmd, string(p, "id").as_deref())?;
     let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
     let main_uid = m.uid;
@@ -621,7 +622,7 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         let before = m.doc.clone();
         show(m, doc);
         if guarded {
-            m.pending_merge = Some(crate::doc_state::PendingMerge { branch: id.clone(), before, merged: m.doc.clone() });
+            m.pending_merge = Some(crate::doc_state::PendingMerge { branch: id.clone(), before, merged: m.doc.clone(), downloaded: None });
         } else {
             let name = &m.branches[bi].name;
             crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
