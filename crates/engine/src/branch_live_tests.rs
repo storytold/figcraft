@@ -6,6 +6,8 @@
 //! styles, variables or comments merges under new ids in the merging person's own space. Plus a
 //! fuzz test with random real commands, on branches made in and outside the session.
 
+use std::sync::{Arc, Mutex};
+
 use figcraft_collab::sim::Rng;
 use figcraft_doc::ids::{COLLECTION_ID_PREFIX, STYLE_ID_PREFIX, VARIABLE_ID_PREFIX, id_number, id_space, space_of};
 use figcraft_doc::{Document, NodeId};
@@ -16,7 +18,7 @@ use crate::branch_tests::{base_with_lists, random_edit};
 use crate::collab_live_tests::{Room, frame_and_rect};
 use crate::collab_tests::base;
 use crate::live::{Access, COMMENT_ONLY, Event, Role, VIEW_ONLY};
-use crate::live_tests::{info, push, relay, serve_as, session};
+use crate::live_tests::{Script, info, push, relay, serve_as, session};
 
 fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
@@ -1279,15 +1281,12 @@ fn terminal_branch_session_failure_keeps_each_unacknowledged_review() {
     assert_eq!(drafts[1][1]["note"], "For Lee");
 }
 
-#[test]
-fn rejoining_after_a_lost_merge_keeps_later_edits_but_not_the_merge() {
-    use crate::live::Status;
-    use figcraft_collab::{BranchEvent, BranchStatus, Client, ClientMsg, Outgoing, ServerMsg};
+/// A guest of a server with branch reviews, joined with `doc`.
+fn reviewing_guest(doc: &Document) -> (Session, Arc<Mutex<Script>>, figcraft_collab::Server, u32) {
+    use figcraft_collab::{BranchEvent, ServerMsg};
     let (mut s, script) = session();
-    let doc = base();
-    let (frame, rect) = frame_and_rect(&doc);
     ok(&mut s, "collab.join", json!({"link":"figcraft://join?host=a:1&file=f&token=t"}));
-    let (mut server, peer, welcome) = serve_as(&doc, Access::Edit);
+    let (server, peer, welcome) = serve_as(doc, Access::Edit);
     push(
         &script,
         vec![
@@ -1298,66 +1297,127 @@ fn rejoining_after_a_lost_merge_keeps_later_edits_but_not_the_merge() {
         ],
     );
     s.live_poll();
+    (s, script, server, peer)
+}
+
+/// What the session sent reaches the server, and its answers come back.
+fn exchange(s: &mut Session, script: &Arc<Mutex<Script>>, server: &mut figcraft_collab::Server, peer: u32) {
+    s.live_sync();
+    push(script, relay(script, server, peer));
+    s.live_poll();
+}
+
+/// The session ended for good with whatever it still had to send lost.
+fn lose_session(s: &mut Session, script: &Arc<Mutex<Script>>, server: &mut figcraft_collab::Server, peer: u32) {
+    s.live_sync();
+    script.lock().unwrap().msgs.clear();
+    push(script, vec![Event::Status(crate::live::Status::Failed { reason: "gone".into() })]);
+    s.live_poll();
+    server.leave(peer);
+}
+
+/// `collab.reconnect`, and the server takes the session back: its new peer id.
+fn rejoin(s: &mut Session, script: &Arc<Mutex<Script>>, server: &mut figcraft_collab::Server) -> u32 {
+    use figcraft_collab::{Client, ClientMsg, Outgoing};
+    ok(s, "collab.reconnect", json!({}));
+    let ClientMsg::Hello(mut h) = Client::hello("f", "", "Me", "") else { panic!() };
+    h.resume = script.lock().unwrap().resumed;
+    let (peer, events) = server.join(h).unwrap();
+    let mut incoming = vec![Event::Welcome { info: info(Role::Guest, peer), peers: vec![] }];
+    incoming.extend(events.into_iter().filter_map(|o| match o {
+        Outgoing::To(to, m) if to == peer => Some(Event::Sync(m)),
+        _ => None,
+    }));
+    push(script, incoming);
+    s.live_poll();
+    exchange(s, script, server, peer);
+    peer
+}
+
+#[test]
+fn rejoining_after_a_lost_merge_keeps_later_edits_but_not_the_merge() {
+    let doc = base();
+    let (frame, rect) = frame_and_rect(&doc);
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
     let main = s.active;
     let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
-    push(&script, relay(&script, &mut server, peer));
-    s.live_poll();
+    exchange(&mut s, &script, &mut server, peer);
     ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
-    s.live_sync();
-    push(&script, relay(&script, &mut server, peer));
-    s.live_poll();
+    exchange(&mut s, &script, &mut server, peer);
     assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
     ok(&mut s, "doc.switch", json!({"index":main}));
     ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"After merge"}}));
     // Neither the merge nor the later edit reaches the server, and the session can't go on.
-    s.live_sync();
-    script.lock().unwrap().msgs.clear();
-    push(&script, vec![Event::Status(Status::Failed { reason: "gone".into() })]);
-    s.live_poll();
-    server.leave(peer);
-    ok(&mut s, "collab.reconnect", json!({}));
-    let ClientMsg::Hello(mut h) = Client::hello("f", "", "Me", "") else { panic!() };
-    h.resume = script.lock().unwrap().resumed;
-    let (resumed, events) = server.join(h).unwrap();
-    let mut incoming = vec![Event::Welcome { info: info(Role::Guest, resumed), peers: vec![] }];
-    incoming.extend(events.into_iter().filter_map(|o| match o {
-        Outgoing::To(to, m) if to == resumed => Some(Event::Sync(m)),
-        _ => None,
-    }));
-    push(&script, incoming);
-    s.live_poll();
-    push(&script, relay(&script, &mut server, resumed));
-    s.live_poll();
+    lose_session(&mut s, &script, &mut server, peer);
+    rejoin(&mut s, &script, &mut server);
     let doc = server.document();
     assert_eq!(doc.node(frame).unwrap().name, "After merge");
     assert_ne!(doc.node(rect).unwrap().name, "Proposal", "the undecided merge isn't replayed as an edit");
-    assert_eq!(server.state().unwrap().branches[0].status, BranchStatus::Active);
+    assert_eq!(server.state().unwrap().branches[0].status, figcraft_collab::BranchStatus::Active);
+}
+
+#[test]
+fn a_lost_session_refuses_shared_merges_and_reviews_until_it_rejoins() {
+    let doc = base();
+    let (_, rect) = frame_and_rect(&doc);
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    lose_session(&mut s, &script, &mut server, peer);
+    assert!(s.execute("branch.merge", &json!({"id":id})).is_err(), "the server decides shared merges");
+    assert!(s.execute("branch.requestReview", &json!({"id":id,"reviewer":"Pat","note":"Spacing"})).is_err());
+    assert!(ok(&mut s, "branch.list", json!({}))[0]["state"] == "active");
+    let peer = rejoin(&mut s, &script, &mut server);
+    assert_ne!(server.document().node(rect).unwrap().name, "Proposal");
+    assert_eq!(server.state().unwrap().branches[0].status, figcraft_collab::BranchStatus::Active);
+    assert!(ok(&mut s, "branch.review", json!({"id":id}))["reviewers"].as_object().is_none_or(Map::is_empty));
+    // Back in the session, the merge goes to the server.
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(server.document().node(rect).unwrap().name, "Proposal");
+}
+
+#[test]
+fn a_save_while_a_merge_waits_keeps_the_merge_out_of_the_file() {
+    let doc = base();
+    let (frame, rect) = frame_and_rect(&doc);
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"After merge"}}));
+    let path = std::env::temp_dir().join(format!("figcraft-pending-merge-{}.figcraft", std::process::id()));
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert_eq!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal", "the tab still shows the merge");
+    assert!(s.ds().unwrap().is_dirty(), "the merge isn't saved yet");
+    lose_session(&mut s, &script, &mut server, peer);
+    let mut reopened = Session::new();
+    ok(&mut reopened, "file.open", json!({"path":path}));
+    let _ = std::fs::remove_file(&path);
+    let saved = reopened.doc().unwrap();
+    assert_ne!(saved.node(rect).unwrap().name, "Proposal");
+    assert_eq!(saved.node(frame).unwrap().name, "After merge", "edits made since are saved");
+    assert_eq!(ok(&mut reopened, "branch.list", json!({}))[0]["state"], "active");
 }
 
 #[test]
 fn a_peers_review_decision_is_unsaved_work_in_a_local_file() {
     use figcraft_collab::{BranchEvent, ServerMsg};
     use figcraft_doc::branch_review::{BranchReview, Decision};
-    let (mut s, script) = session();
-    ok(&mut s, "collab.join", json!({"link":"figcraft://join?host=a:1&file=f&token=t"}));
-    let (mut server, peer, welcome) = serve_as(&base(), Access::Edit);
-    push(
-        &script,
-        vec![
-            Event::Welcome { info: info(Role::Guest, peer), peers: vec![] },
-            welcome,
-            Event::Sync(ServerMsg::Branch(Box::new(BranchEvent::ReviewsReady))),
-            Event::Sync(ServerMsg::Branches(vec![])),
-        ],
-    );
-    s.live_poll();
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
     let main = s.active;
     let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
-    push(&script, relay(&script, &mut server, peer));
-    s.live_poll();
+    exchange(&mut s, &script, &mut server, peer);
     ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":"Pat"}));
-    push(&script, relay(&script, &mut server, peer));
-    s.live_poll();
+    exchange(&mut s, &script, &mut server, peer);
     ok(&mut s, "doc.switch", json!({"index":main}));
     let path = std::env::temp_dir().join(format!("figcraft-peer-review-{}.figcraft", std::process::id()));
     ok(&mut s, "file.saveAs", json!({"path":path}));

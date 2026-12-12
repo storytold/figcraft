@@ -247,6 +247,8 @@ impl Live {
             published: self.published.take(),
             share: self.share.take(),
             stranded: Some(held),
+            // Which branches are shared: merges and reviews of them wait for the rejoin.
+            branch_replicas: std::mem::take(&mut self.branch_replicas),
             confirmed_at: self.confirmed_at,
             ..Live::default()
         };

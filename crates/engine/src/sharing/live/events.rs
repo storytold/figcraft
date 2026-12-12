@@ -187,6 +187,7 @@ impl Session {
             self.live_follow_apply(id);
             self.live_kept(id);
         }
+        self.live_merges_decided();
         self.online_recoveries();
         true
     }

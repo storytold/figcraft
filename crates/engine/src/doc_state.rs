@@ -3,6 +3,16 @@ use super::{
     Arc, BTreeMap, BTreeSet, Deserialize, Document, NodeId, Serialize, cmd, components, file_access, guides, library, rotation_origin, vectoredit,
 };
 
+/// A shared branch merge shown in its main file while the server decides it.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingMerge {
+    pub(crate) branch: String,
+    /// The main file just before the merge.
+    pub(crate) before: Arc<Document>,
+    /// The main file as the merge showed it.
+    pub(crate) merged: Arc<Document>,
+}
+
 /// One undo step.
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -238,6 +248,8 @@ pub struct DocState {
     pub branch_of: Option<(u64, String)>,
     /// The version history or the branches changed since the last save.
     pub(crate) versions_changed: bool,
+    /// A shared branch merge shown here that the session's server hasn't decided yet.
+    pub(crate) pending_merge: Option<PendingMerge>,
     /// A version shown in place of the document (read-only).
     pub preview: Option<VersionPreview>,
     /// The document under a live text preview (a hovered font family or style, text style or
@@ -336,6 +348,7 @@ impl DocState {
             branches: Vec::new(),
             branch_of: None,
             versions_changed: false,
+            pending_merge: None,
             preview: None,
             text_preview: None,
             focus: None,
@@ -551,6 +564,22 @@ impl DocState {
     pub fn unsaved(mut self) -> Self {
         self.saved_doc = Arc::new(Document::new(self.doc.name.clone()));
         self
+    }
+
+    /// The design a save writes: while a shared merge waits for the server, the file as it was
+    /// before it with only the edits made since on top (the merge isn't the file's until accepted).
+    pub(crate) fn saved_design(&self) -> Arc<Document> {
+        use figcraft_collab::merge::{self, Side};
+        let Some(p) = &self.pending_merge else { return self.doc.clone() };
+        let later =
+            merge::plan(&p.merged, &self.doc, &p.before).ok().and_then(|plan| plan.merge(&p.before, Side::Branch, &|_| Some(Side::Main)).ok());
+        later.map_or_else(
+            || p.before.clone(),
+            |(mut doc, touched)| {
+                doc.mark_dirty(touched);
+                Arc::new(doc)
+            },
+        )
     }
 
     pub fn mark_saved(&mut self) {

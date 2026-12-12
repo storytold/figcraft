@@ -227,6 +227,9 @@ If branch or main edits are awaiting acknowledgement, retry the merge after they
 state with `branch.list`. The review dialog keeps its
 conflict choices on refusal. Use `branch.reviewDrafts` to retrieve unsubmitted notes and
 `branch.dismissReviewDrafts` to clear them. Both commands accept the branch ID.
+After a live session is lost, merges and reviews of its shared branches are refused until
+`collab.reconnect` rejoins it. While the server decides a merge, saving the file writes it
+without the merge, keeping later edits; save again once the merge is accepted.
 
 ### `engine.commands {}`
 

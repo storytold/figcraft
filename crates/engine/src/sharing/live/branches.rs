@@ -238,6 +238,21 @@ impl Session {
         self.live.send(session_id, [ClientMsg::Branch(Box::new(req))]);
     }
 
+    /// A shown merge is the file's to save once its session's client no longer waits on it:
+    /// accepted, refused (and rolled back), or dropped by a rejoin that replaced the design.
+    pub(super) fn live_merges_decided(&mut self) {
+        for i in 0..self.docs.len() {
+            let ds = &self.docs[i];
+            let decided = ds
+                .pending_merge
+                .as_ref()
+                .is_some_and(|p| self.live.doc(ds.uid).and_then(|l| l.client.as_ref()).is_some_and(|c| !c.merging(&p.branch)));
+            if decided {
+                self.docs[i].pending_merge = None;
+            }
+        }
+    }
+
     pub fn branch_merge_pending(&self, uid: u64, id: &str) -> bool {
         self.live.doc(uid).and_then(|l| l.client.as_ref()).is_some_and(|c| c.merging(id))
     }

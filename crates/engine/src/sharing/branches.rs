@@ -616,8 +616,11 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         // The main file's history keeps it as it was before the merge, then the merge itself; the
         // branch keeps its own history.
         crate::cmd::file::keep_in_history(m);
+        let before = m.doc.clone();
         show(m, doc);
-        if !guarded {
+        if guarded {
+            m.pending_merge = Some(crate::doc_state::PendingMerge { branch: id.clone(), before, merged: m.doc.clone() });
+        } else {
             let name = &m.branches[bi].name;
             crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
             m.branches_mut()[bi].state = BranchState::Merged;

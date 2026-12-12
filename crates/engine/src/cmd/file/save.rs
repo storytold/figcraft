@@ -68,7 +68,7 @@ impl FileSnapshot {
             uid: ds.uid,
             path: ds.path.clone(),
             revision: ds.revision,
-            doc: ds.doc.clone(),
+            doc: ds.saved_design(),
             saved: ds.saved_doc.clone(),
             page: ds.page,
             versions: ds.versions.clone(),
@@ -258,10 +258,19 @@ fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Res
     let bytes = snapshot.encode_at(Some(&path))?;
     write(&path, &bytes)?;
     let snapshot_doc = snapshot.doc.clone();
-    ds.doc = snapshot.doc;
+    let merging = ds.pending_merge.is_some();
+    if merging {
+        // The tab keeps showing the undecided merge, which stays unsaved.
+        Arc::make_mut(&mut ds.doc).name.clone_from(&snapshot_doc.name);
+    } else {
+        ds.doc = snapshot.doc;
+    }
     ds.path = Some(path.clone());
     ds.note_on_disk();
     mark_saved(s, &json!({}))?;
+    if merging && let Some(ds) = s.docs.get_mut(i) {
+        ds.saved_doc = snapshot_doc.clone();
+    }
     remember(s, &path);
     Ok(with_font_warning(&snapshot_doc, json!({"path": path, "bytes": bytes.len()})))
 }
@@ -335,8 +344,9 @@ impl PreparedNativeSave {
     /// The snapshot of `ds` saved to `path` (whose checks passed), with the images it needs from
     /// the file it replaces pinned.
     fn of(ds: &mut DocState, path: String, overwrite: bool) -> Result<Self> {
-        let before = ds.doc.clone();
         let snapshot = named_snapshot(ds, &path);
+        // Not the tab's own document while a merge is undecided: the tab keeps showing it.
+        let before = if ds.pending_merge.is_none() { ds.doc.clone() } else { snapshot.doc.clone() };
         let live = figcraft_format::collect_live_images(&snapshot.doc, &snapshot.versions, &snapshot.branches);
         let extra_stores = ds.pin_lazy_images_before_replace(&path, &live)?;
         let own_file = ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path));
