@@ -84,7 +84,21 @@ the handoff bridge (read-only; it exports no PNGs itself):
    (`contentsOnly`), named as the manifest's `file` field says
    (`A100_001_<layer>.png`, sequence continuing across frames). If bulk import
    ever rejects the suffixed names, fall back to plain `A100_xxx.png` and work
-   from the manifest mapping.
+   from the manifest mapping. Include the root frame's background fill in the
+   exported images for both the active and AOD faces — the starter frames
+   carry it as the frame fill (`Dial/Background` on the active face, black on
+   the AOD twin), so export through a path that includes that fill (for
+   example by keeping a `bg_` ground layer as the rearmost layer of each
+   slice, or exporting the frame itself as the background slice) rather than
+   layer-only transparent crops, which lose the dial ground behind the
+   ticks and hands. The tight-cropped 1× RGBA requirement is unchanged.
+
+Containers and their children both appear in the manifest (the starter's
+`comp_stats` row is listed beside `comp_steps`/`comp_hr`/`comp_battery`).
+Export only one level per slice: for separate complication widgets, export
+the *child* entries and skip the container entry; use the container entry
+only when that whole group should ship as one combined PNG instead of its
+children — never both, or the same pixels ship twice.
 
 Placement notes (see the plugin README for the full schema): `localBounds` is
 the layer's local box, `tightBoundsEstimate` grows it by outside stroke and
