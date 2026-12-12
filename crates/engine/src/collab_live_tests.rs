@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::collab_tests::{base, random_command};
-use crate::live::{Event, Role, Status};
+use crate::live::{Event, Role, Signal, Status};
 use crate::live_tests::{Mock, Script, info};
 
 const LINK: &str = "figcraft://join?host=127.0.0.1:47900&file=f&token=t";
@@ -513,6 +513,42 @@ fn a_server_that_forgot_you_keeps_your_offline_edits() {
     room.settle();
     assert_eq!(room.server.document().node(r).unwrap().name, "Offline");
     assert_eq!(room.s(0).live().status, Status::Live);
+}
+
+/// Offline work merged on reconnect goes out through the fresh client: if this connection's
+/// readiness signal lands in the same poll as the welcome (after it, in batch order), the merge
+/// upload must still carry the layer's token — and the ack must not swap it for a derived one.
+#[test]
+fn offline_work_keeps_its_token_when_the_host_reads_tokens() {
+    let mut room = Room::new(base(), 1, 11);
+    room.disconnect(0);
+    let made = room.s(0).execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let made = NodeId(made["id"].as_u64().unwrap());
+    let optimistic = room.s(0).doc().unwrap().node(made).unwrap().guid;
+    assert!(!optimistic.is_zero());
+    room.event(0, Event::Status(Status::Failed { reason: "The host refused: this link isn't valid".into() }));
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed.expect("as who you were");
+    // Join again as the transport delivers it: welcome first, the server's signals after it in
+    // the same poll batch.
+    let ClientMsg::Hello(mut h) = Client::hello("f", "t", "Person", "") else { panic!("hello") };
+    h.resume = Some(resumed);
+    let (id, out) = room.server.join(h).unwrap();
+    room.people[0].id = id;
+    room.people[0].online = true;
+    let w = welcome_of(&out, id);
+    let mut events = vec![Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, Event::Sync(w)];
+    for o in &out {
+        if let Outgoing::To(_, ServerMsg::Signal { client_id, signal }) = o {
+            events.push(Event::Signal(*client_id, signal.clone()));
+        }
+    }
+    room.people[0].script.lock().unwrap().events.extend(events);
+    room.s(0).live_poll();
+    room.settle();
+    room.check();
+    assert_eq!(room.server.document().node(made).unwrap().guid, optimistic, "the merge upload carried the token");
+    assert_eq!(room.s(0).doc().unwrap().node(made).unwrap().guid, optimistic, "the ack did not change it");
 }
 
 #[test]

@@ -178,6 +178,20 @@ impl Session {
         if events.is_empty() && !sliced {
             return false;
         }
+        // A ready_for(nodeGuid) anywhere in this batch proves the server reads tokens on this
+        // connection: apply it before anything flushes (a welcome below may merge offline work
+        // and send it straight out), whatever order the batch lists the messages in. The signal
+        // itself is still handled in order below (it flags the current client too).
+        for (id, e) in &events {
+            if let Event::Signal(peer, sig) = e
+                && sig.kind == Signal::READY
+                && sig.text == Signal::NODE_GUID
+                && let Some(live) = self.live.sessions.get_mut(id)
+                && live.info.as_ref().is_none_or(|i| i.me == *peer)
+            {
+                live.server_reads_guid = true;
+            }
+        }
         for (id, e) in events {
             self.live_event(id, e);
         }
@@ -481,6 +495,13 @@ impl Session {
             Ok(c) => c,
             Err(e) => return self.live_fail(id, format!("Couldn't open the shared file: {e}")),
         };
+        // This connection already proved it reads layer tokens (a signal from this poll or an
+        // earlier one): hand that to the fresh client now, before anything it sends — including
+        // offline work merged below, whose first flush would otherwise strip the tokens and let
+        // the server derive different ones than the ones shown here.
+        if self.live.sessions.get(&id).is_some_and(|l| l.server_reads_guid) {
+            client.note_server_reads_guid();
+        }
         let mut merged = None;
         let Some(live) = self.live.sessions.get(&id) else { return };
         let existing = live.doc_uid.filter(|u| self.docs.iter().any(|d| d.uid == *u));
@@ -551,12 +572,6 @@ impl Session {
         live.doc_uid = Some(uid);
         live.tab = Some(uid);
         live.synced = synced;
-        // A signal that arrived before this welcome (same poll, earlier one) already proved the
-        // server reads tokens on this connection: the replacement client inherits that, so work
-        // recovered from offline goes out with tokens from the first flush.
-        if live.server_reads_guid {
-            client.note_server_reads_guid();
-        }
         live.client = Some(client);
         live.deferred.clear();
         live.stranded = None;
