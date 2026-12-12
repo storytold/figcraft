@@ -795,10 +795,17 @@ pub fn save_native_file<Held>(
 }
 
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see
-/// [`figcraft_format::write_file_atomic`]).
+/// [`figcraft_format::write_file_atomic`]). Missing parent folders are created first (inside
+/// the checked destination, so confinement still decides where they may appear): an export to
+/// `out/preview/frame.png` must not fail with a raw OS error just because `out/preview` is new.
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
-    write_atomic(&allow(path, Access::Write)?, bytes).map_err(io(path))
+    let dest = allow(path, Access::Write)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(io(path))?;
+    }
+    write_atomic(&dest, bytes).map_err(io(path))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

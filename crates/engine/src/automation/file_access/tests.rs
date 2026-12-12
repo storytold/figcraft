@@ -775,6 +775,26 @@ fn only_resolved_paths_count_as_the_apps_own_folder() {
     assert!(!super::within_app_folder(&install.join("in.txt"), &f.0.join("no-such-folder")));
 }
 
+/// Writing to a nested path whose folders don't exist yet creates them (the export case:
+/// `out/preview/frame.png` with neither folder present), confined to the write roots — a
+/// refused path creates nothing outside them.
+#[test]
+fn write_creates_missing_parent_folders() {
+    let f = Fixture::new("nested-write");
+    let p = f.p("root/out/preview/frame.png");
+    super::write(&p, b"png").unwrap();
+    assert_eq!(std::fs::read(&p).unwrap(), b"png", "the nested export landed");
+    let roots = Arc::new(f.rw());
+    confined(Some(&roots), || {
+        let inside = f.p("root/a/b/c.txt");
+        super::write(&inside, b"in").unwrap();
+        assert_eq!(std::fs::read(&inside).unwrap(), b"in");
+        let outside = f.p("outside/a/b.txt");
+        assert!(super::write(&outside, b"x").is_err(), "outside the write root is refused");
+        assert!(!f.0.join("outside/a").exists(), "the refusal created no folders outside the root");
+    });
+}
+
 #[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));
