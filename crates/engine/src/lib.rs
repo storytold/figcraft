@@ -31,6 +31,7 @@ pub mod proto_run;
 pub mod restore;
 mod selection;
 mod sharing;
+pub mod tab_groups;
 pub use assets::components;
 pub use assets::library;
 pub use assets::library_builtin;
@@ -192,6 +193,8 @@ pub struct Session {
     pub projects: projects::Projects,
     /// Session restore: the last run's session while it is on offer, online files on their way.
     pub restore: restore::State,
+    /// The tab bar's groups of tabs (`tabGroup.*`).
+    pub tab_groups: tab_groups::TabGroups,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
     /// Events recorded inside a group: (kind, document, path, data).

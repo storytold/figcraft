@@ -36,6 +36,7 @@ impl Session {
             background: background::Background::default(),
             projects: crate::projects::Projects::default(),
             restore: crate::restore::State::default(),
+            tab_groups: crate::tab_groups::TabGroups::default(),
             events: Arc::new(events::EventLog::default()),
             pending_events: Vec::new(),
             save_gates: Vec::new(),

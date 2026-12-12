@@ -202,20 +202,33 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             refresh
         ),
-        spec!("file.moveTab", "Move tab", "{from, to} (indices among open documents)", false, |s, p| {
-            let from = req_index("file.moveTab", p, "from")?;
-            let to = req_index("file.moveTab", p, "to")?;
-            if from >= s.docs.len() || to >= s.docs.len() {
-                return Err(bad("file.moveTab", "no such document"));
+        spec!(
+            "file.moveTab",
+            "Move tab",
+            "{from, to (indices among open documents), group? (a tab group's id: the tab joins it; null: it leaves its group; default: it joins the group of the tabs either side, or stays in its own beside one of its tabs)}  a group's tabs stay side by side → {index (where the tab is now)}",
+            false,
+            |s, p| {
+                let from = req_index("file.moveTab", p, "from")?;
+                let to = req_index("file.moveTab", p, "to")?;
+                if from >= s.docs.len() || to >= s.docs.len() {
+                    return Err(bad("file.moveTab", "no such document"));
+                }
+                let uid = s.docs[from].uid;
+                let group = s.move_tab_group(p.get("group"))?;
+                if from != to {
+                    let active_uid = s.docs.get(s.active).map(|d| d.uid);
+                    let doc = s.docs.remove(from);
+                    s.docs.insert(to, doc);
+                    s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
+                }
+                // `null` is meant: it takes the tab out of its group. A tab that stays where it is
+                // keeps its group unless one is named.
+                if from != to || group.is_some() {
+                    s.moved_tab(uid, group);
+                }
+                Ok(json!({"index": s.docs.iter().position(|d| d.uid == uid).unwrap_or(to)}))
             }
-            if from != to {
-                let active_uid = s.docs.get(s.active).map(|d| d.uid);
-                let doc = s.docs.remove(from);
-                s.docs.insert(to, doc);
-                s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
-            }
-            Ok(json!({"index": to}))
-        }),
+        ),
         spec!(
             "file.recover",
             "Recover file",
