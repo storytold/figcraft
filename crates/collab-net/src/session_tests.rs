@@ -250,3 +250,32 @@ fn cursor_chat_and_spotlight_between_apps() {
     pump(&mut host, &mut guest, "the spotlight ending", |_, g| g.live().spotlight.is_none());
     pump(&mut host, &mut late, "the spotlight ending for the late joiner", |_, l| l.live().spotlight.is_none() && l.live().follow.is_none());
 }
+
+#[test]
+fn a_guest_who_does_not_follow_spotlights_keeps_its_view() {
+    let (mut host, mut guest, hana, _) = host_and_join();
+    assert_eq!(guest.execute("pref.followSpotlight", &json!({"on": false})).unwrap()["on"], false);
+    pump(&mut host, &mut guest, "both told signals work", |h, g| h.live().signals && g.live().signals);
+    let second = host.execute("page.add", &json!({"name": "Two"})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+    pump(&mut host, &mut guest, "the new page at the guest", |_, g| g.doc().unwrap().pages.contains(&second));
+    let (page, view) = (guest.ds().unwrap().page, guest.ds().unwrap().view.clone());
+    host.execute("collab.spotlight", &json!({"on": true})).unwrap();
+    {
+        let ds = host.ds_mut().unwrap();
+        ds.page = second;
+        ds.view.cx = 777.0;
+    }
+    // The spotlight shows, and the host's new view has arrived, yet the guest stays where it was.
+    pump(&mut host, &mut guest, "the spotlight and the host's view at the guest", |_, g| {
+        g.live().spotlight == Some(hana) && g.live().presence.get(&hana).and_then(|p| p.viewport).is_some_and(|v| v.0 == second)
+    });
+    let ds = guest.ds().unwrap();
+    assert_eq!((guest.live().follow, ds.page), (None, page));
+    assert_eq!((ds.view.cx, ds.view.cy, ds.view.zoom), (view.cx, view.cy, view.zoom));
+    // Following by hand still takes it to the spotlight.
+    guest.execute("collab.follow", &json!({"client": hana})).unwrap();
+    pump(&mut host, &mut guest, "the guest following by hand", |_, g| {
+        let ds = g.ds().unwrap();
+        ds.page == second && (ds.view.cx - 777.0).abs() < 1e-6
+    });
+}

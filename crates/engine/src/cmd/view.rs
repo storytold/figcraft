@@ -87,6 +87,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.autoSave", |p| p.auto_save),
     ("pref.startOnHome", |p| p.start_on_home),
     ("pref.keepUnsaved", |p| p.keep_unsaved),
+    ("pref.followSpotlight", |p| p.follow_spotlight),
 ];
 
 /// Whether the View or Preferences menu's toggle `id` is on (the menus show a check mark); `None` for a command
@@ -637,6 +638,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("pref.autoSave", "Save files automatically", "{on?}", false, |s, p| pref(s, p, |x| &mut x.auto_save)),
         spec!("pref.startOnHome", "Start on the Home screen", "{on?}", false, |s, p| pref(s, p, |x| &mut x.start_on_home)),
         spec!("pref.keepUnsaved", "Keep unsaved files when quitting", "{on?}", false, |s, p| pref(s, p, |x| &mut x.keep_unsaved)),
+        spec!(
+            "pref.followSpotlight",
+            "Follow when someone spotlights",
+            "{on?}  on (the default), a spotlight someone starts in a live session takes your view and page along; off, they stay where they are and the spotlight's banner offers to follow → {on}",
+            false,
+            |s, p| pref(s, p, |x| &mut x.follow_spotlight)
+        ),
         spec!("pref.nudge", "Nudge amount", "{small?, big?}", false, |s, p| {
             s.prefs.nudge_small = num(p, "small").unwrap_or(s.prefs.nudge_small).clamp(0.01, 1000.0);
             s.prefs.nudge_big = num(p, "big").unwrap_or(s.prefs.nudge_big).clamp(0.01, 10000.0);

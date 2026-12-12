@@ -340,6 +340,11 @@ impl Session {
                 // Theirs takes over from yours or anyone else's.
                 live.spotlight = Some(peer);
                 live.spotlighting = false;
+                // `pref.followSpotlight` off: your view stays; the banner offers to follow.
+                if !self.prefs.follow_spotlight {
+                    self.message = Some(format!("{name} is spotlighting: Follow to see their view"));
+                    return;
+                }
                 live.follow = Some(peer);
                 live.followed = None;
                 // Their view takes over from an AI agent's in the same file.

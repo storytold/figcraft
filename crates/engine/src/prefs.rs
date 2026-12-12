@@ -89,6 +89,10 @@ pub struct Prefs {
     /// kept as recovery copies and open again, still unsaved, at the next start (off: quitting
     /// asks to save them).
     pub keep_unsaved: bool,
+    /// Someone starting a spotlight in a live session takes your view and page along
+    /// (`pref.followSpotlight`, on by default). Off: your view stays and the spotlight's banner
+    /// offers to follow.
+    pub follow_spotlight: bool,
     /// `figcraft://` invite links open this app (`collab.registerLinks`); `None`: on for installed
     /// builds, off for development builds.
     pub invite_links: Option<bool>,
@@ -286,6 +290,7 @@ impl Default for Prefs {
             auto_save: false,
             start_on_home: false,
             keep_unsaved: false,
+            follow_spotlight: true,
             invite_links: None,
             plugins: Vec::new(),
             plugin_settings: BTreeMap::new(),
