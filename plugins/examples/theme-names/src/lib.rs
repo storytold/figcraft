@@ -1670,6 +1670,85 @@ fn inside_component_main(id: u64, parents: &HashMap<u64, u64>, types: &HashMap<u
     false
 }
 
+/// Whether an engine type name denotes a component main (or a set of variants).
+fn is_component_type(ty: Option<&str>) -> bool {
+    matches!(ty, Some("COMPONENT" | "COMPONENT_SET"))
+}
+
+/// Fix-time ownership, freshly verified — the capture flag ([`inside_component_main`]
+/// at Check) is only the first defense, because two cases escape it: the layer
+/// *itself* is a top-level main (no strict ancestor carries the mark, yet renaming
+/// it propagates through instance rebuilds), and a frame checked as ordinary was
+/// converted into a component after the Check (the recorded flag is stale). So for
+/// every rename candidate, in order: the capture flag (cheap, already trusted),
+/// the layer's own current type (cached read — free), the recorded ancestry chain
+/// re-read at Fix (each ancestor read once through the shared cache, so a flipped
+/// ancestor type is seen), and finally a targeted descent on the current tree for
+/// chains the recorded views do not cover. Any component main found along the way
+/// owns the layer. Bounds: ancestry steps capped as elsewhere; the descent shares
+/// one budget/cache across the whole Fix run.
+fn fresh_component_owned(
+    engine: EngineCall,
+    cache: &mut NameCache,
+    descent: &mut DescentState,
+    view: &View,
+    parents_of: &HashMap<u64, Option<u64>>,
+) -> bool {
+    if view.10 {
+        return true;
+    }
+    let id = view.0;
+    if let Read::Found(_, ty, _, _) = cache.read(id)
+        && is_component_type(ty.as_deref())
+    {
+        return true;
+    }
+    let mut reached_page = false;
+    let mut cur = parents_of.get(&id).copied().flatten();
+    let mut steps = 0;
+    while let Some(parent) = cur {
+        if Some(parent) == view.5 {
+            reached_page = true;
+            break;
+        }
+        if let Read::Found(_, ty, _, _) = cache.read(parent)
+            && is_component_type(ty.as_deref())
+        {
+            return true;
+        }
+        cur = parents_of.get(&parent).copied().flatten();
+        steps += 1;
+        if steps > parents_of.len() + 4096 {
+            break;
+        }
+    }
+    if reached_page {
+        return false;
+    }
+    let (Some(page),) = (view.5,) else {
+        return false;
+    };
+    let Some((mut branch, _, _)) = resolve_parent_descent_with(engine, descent, page, id, &view.1) else {
+        return false;
+    };
+    let mut steps = 0;
+    loop {
+        if let Some(Some((_, ty, _))) = descent.branches.get(&branch)
+            && is_component_type(Some(ty.as_str()))
+        {
+            return true;
+        }
+        match descent.parents.get(&branch) {
+            Some(&next) => branch = next,
+            None => return false,
+        }
+        steps += 1;
+        if steps > descent.parents.len() + 4096 {
+            return false;
+        }
+    }
+}
+
 /// The retained fingerprint root a view's membership is checked against: its own
 /// recorded root when that root was kept, else the nearest retained ancestor above
 /// it in the recorded parent chain (a covered root — dropped from the fingerprint at
@@ -2144,18 +2223,25 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
             large_scope_advice(scope.whole_page)
         ));
     }
-    // Scope honesty for component mains: renaming a layer inside a main syncs to
-    // every instance of that component — on pages this Check never saw — so those
-    // renames are skipped and reported, never silently propagated. (Instance
-    // discovery within the page would not change the call: out-of-scope instances
-    // stay untouched either way.)
-    let in_component_main: HashSet<u64> = scan.views.iter().filter(|view| view.10).map(|view| view.0).collect();
+    // Scope honesty for component mains: renaming a layer inside a main — or a
+    // main itself — syncs to every instance of that component, on pages this
+    // Check never saw, so those renames are skipped and reported, never silently
+    // propagated. (Instance discovery within the page would not change the call:
+    // out-of-scope instances stay untouched either way.) Ownership is verified
+    // freshly per candidate (`fresh_component_owned`): the capture flag is only
+    // the first defense — a top-level main carries no strict ancestor to mark,
+    // and a frame converted into a component since the Check flips its type
+    // under the recorded flag.
+    let views_by_id: HashMap<u64, &View> = scan.views.iter().map(|view| (view.0, view)).collect();
+    let parents_of: HashMap<u64, Option<u64>> = scope.views.iter().map(|view| (view.0, view.6)).collect();
+    let mut descent = DescentState::new();
     let mut renamed = 0;
     let mut skipped_component_main = 0;
     let mut skipped_component_names: Vec<String> = Vec::new();
     for finding in &scan.findings {
         if let Some(suggested) = &finding.suggested {
-            if in_component_main.contains(&finding.id) {
+            let owned = views_by_id.get(&finding.id).is_some_and(|view| fresh_component_owned(engine, &mut cache, &mut descent, view, &parents_of));
+            if owned {
                 skipped_component_main += 1;
                 skipped_component_names.push(short(&finding.name));
                 continue;
@@ -3107,6 +3193,25 @@ mod tests {
                 parents.insert(70, 77);
                 nodes.insert(71, ("steps".to_string(), "RECTANGLE".to_string(), (505.0, 5.0, 10.0, 10.0)));
                 parents.insert(71, 70);
+            }
+            32 => {
+                // A top-level component main itself named `steps` (60): no strict
+                // ancestor marks it at capture — only its own type can.
+                nodes.insert(60, ("steps".to_string(), "COMPONENT".to_string(), (300.0, 0.0, 50.0, 50.0)));
+                parents.insert(60, 77);
+            }
+            33 => {
+                // Ordinary frame 10 holding `steps` (11) (capture half of the
+                // conversion fixture; mode 34 is its sequel).
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+            }
+            34 => {
+                // Same ids, names, geometry and order — frame 10 was converted into
+                // a component main after the Check (same id, COMPONENT type now).
+                nodes.insert(10, ("frame_main".to_string(), "COMPONENT".to_string(), (0.0, 0.0, 100.0, 100.0)));
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
             }
             8 => {
                 // The preceding sibling (11) was deleted: heart (12) is now first.
@@ -4434,6 +4539,72 @@ mod tests {
         assert_eq!(result["renamed"].as_u64(), Some(1), "only the ordinary layer renames");
         assert_eq!(result["componentMainSkipped"].as_u64(), Some(1), "the in-main rename is reported as skipped");
         assert_eq!(recorded_renames(), [11], "object.rename never reached the in-main layer");
+    }
+
+    #[test]
+    fn a_top_level_main_itself_is_not_renamed_at_fix() {
+        // Mode 32: the checked layer IS a component main named `steps`. No strict
+        // ancestor marks it at capture; the Fix-time fresh type read must catch it
+        // before object.rename can propagate the name through instance rebuilds.
+        let _guard = scope_lock();
+        fake_seed(32);
+        let Ok(scanned) = super::scan_with(fake_engine, &[60], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let main = scanned.views.iter().find(|v| v.0 == 60).expect("the main was checked");
+        assert!(!main.10, "capture cannot mark the main itself (no strict ancestor)");
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(0));
+        assert_eq!(result["componentMainSkipped"].as_u64(), Some(1), "the fresh own-type check skips the main itself");
+        assert!(recorded_renames().is_empty(), "object.rename never reached the main");
+    }
+
+    #[test]
+    fn a_frame_converted_after_the_check_blocks_its_child_at_fix() {
+        // Mode 33 captured frame 10 as an ordinary FRAME (child flag clear); mode
+        // 34 converts that same id into a COMPONENT afterwards. Files, bounds and
+        // sibling order still pass every recorded gate — only the fresh Fix-time
+        // ancestor type read can (and must) block the child's rename.
+        let _guard = scope_lock();
+        fake_seed(33);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10, 11], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let steps = scanned.views.iter().find(|v| v.0 == 11).expect("steps was checked");
+        assert!(!steps.10, "at capture the frame was ordinary, so no component mark");
+        fake_seed(34);
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(0), "the converted frame blocks its child's rename");
+        assert_eq!(result["componentMainSkipped"].as_u64(), Some(1));
+        assert!(recorded_renames().is_empty());
+    }
+
+    #[test]
+    fn an_instance_internal_layer_still_renames() {
+        // Mode 31 again, selecting the instance copy (71, inside INSTANCE 70)
+        // instead of the main's layer: an instance ancestor is not a main, the
+        // rename is a local override, and it proceeds — alongside the ordinary
+        // control layer.
+        let _guard = scope_lock();
+        fake_seed(31);
+        let Ok(scanned) = super::scan_with(fake_engine, &[71, 11], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let copy = scanned.views.iter().find(|v| v.0 == 71).expect("the instance copy was checked");
+        assert!(!copy.10, "an INSTANCE ancestor does not mark ownership");
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(2), "instance-internal and ordinary layers both rename");
+        assert_eq!(result["componentMainSkipped"].as_u64(), Some(0));
+        assert_eq!(recorded_renames(), [71, 11]);
     }
 
     #[test]
