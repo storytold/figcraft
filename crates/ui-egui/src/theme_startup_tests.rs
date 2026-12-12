@@ -144,14 +144,21 @@ fn by_automation(app: &mut FigApp, ctx: &Context, on: bool) {
     crate::control::handle(app, ctx, "engine.execute", &json!({"command": "pref.enhancedContrast", "params": {"on": on}})).unwrap();
 }
 
+/// Turn Enhanced contrast on or off inside a batch from automation (`command.batch`, MCP's batch tool).
+fn by_batch(app: &mut FigApp, ctx: &Context, on: bool) {
+    let batch = json!({"commands": [{"command": "pref.enhancedContrast", "params": {"on": on}}]});
+    crate::control::handle(app, ctx, "engine.execute", &json!({"command": "command.batch", "params": batch})).unwrap();
+}
+
 #[test]
 fn enhanced_contrast_restyles_both_themes_is_kept_and_announced() {
-    let ways: [fn(&mut FigApp, &Context, bool); 2] = [by_window, by_automation];
+    let ways: [fn(&mut FigApp, &Context, bool); 3] = [by_window, by_automation, by_batch];
     for (manual, set) in ["view.themeLight", "view.themeDark"].into_iter().flat_map(|m| ways.map(|w| (m, w))) {
         let saved = std::sync::Arc::default();
         let ctx = crate::framework::headless_context();
         ctx.enable_accesskit();
-        let mut app = FigApp::new(Session::empty(), Box::new(Saves(std::sync::Arc::clone(&saved))));
+        // A file open: a batch runs in one.
+        let mut app = FigApp::new(Session::new(), Box::new(Saves(std::sync::Arc::clone(&saved))));
         app.session.execute(manual, &json!({})).unwrap();
         frame(&ctx, &mut app, Some(Theme::Light));
         let before = Tokens::get(&ctx);
@@ -170,6 +177,45 @@ fn enhanced_contrast_restyles_both_themes_is_kept_and_announced() {
         assert_eq!(Tokens::get(&ctx), before, "{manual}: back to the plain theme");
         assert!(saved.lock().unwrap().as_ref().is_some_and(|p: &Prefs| !p.enhanced_contrast), "{manual}: off is kept too");
     }
+}
+
+/// With enhanced contrast, the right panel's Share button, filled with the accent, has an edge that
+/// stands 3:1 apart from the panel, at rest and under the pointer.
+#[test]
+fn enhanced_contrast_edges_the_share_button() {
+    let mut u = crate::layers_drag_tests::Ui::new(Session::new());
+    u.app.session.execute("view.themeLight", &json!({})).unwrap();
+    u.app.session.prefs.enhanced_contrast = true;
+    let share = |u: &mut crate::layers_drag_tests::Ui, events: Vec<egui::Event>| {
+        let shapes = crate::live_tests::flat(&u.frame_output(events).shapes);
+        let t = Tokens::get(&u.ctx);
+        let rects: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        // The accent-filled button in the right panel's top bar.
+        let button = rects
+            .iter()
+            .find(|r| (r.fill == t.accent || r.fill == t.accent_hover) && r.rect.min.x > u.screen.x - 240.0 && r.rect.width() >= 40.0)
+            .expect("the Share button")
+            .rect;
+        let edge = rects.iter().find(|r| r.rect == button && r.stroke.width > 0.0).map(|r| r.stroke.color);
+        (button, edge, t)
+    };
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let (button, edge, t) = share(&mut u, vec![]);
+    assert!(t.contrast);
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    let edge = edge.expect("the Share button is edged");
+    assert!(c(edge).contrast(c(t.panel)) >= 3.0, "its edge {edge:?} stands out from the panel");
+    u.frame(vec![egui::Event::PointerMoved(button.center())]);
+    let (_, hovered, _) = share(&mut u, vec![egui::Event::PointerMoved(button.center())]);
+    assert!(hovered.is_some_and(|e| c(e).contrast(c(t.panel)) >= 3.0), "edged under the pointer too");
 }
 
 /// Whether one of the next few frames (the toast's area sizes itself, unseen, on its first) gives

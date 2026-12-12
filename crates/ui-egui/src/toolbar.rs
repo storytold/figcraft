@@ -987,7 +987,8 @@ fn flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom: f32) {
             a11y::menu_item(&resp, tr(tid.label()), tid.shortcut(), Some(*tid == app.session.tool.tool));
             // The keyboard's item is highlighted like the hovered one.
             a11y::own_focus(&resp);
-            if resp.hovered() || resp.has_focus() {
+            let lit = resp.hovered() || resp.has_focus();
+            if lit {
                 ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
             }
             // The check, the mark and the name from the row's start, the shortcut at its end.
@@ -998,7 +999,7 @@ fn flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom: f32) {
             }
             icons::paint(ui.painter(), Rect::from_center_size(pos2(x(r.min.x + 32.0), r.center().y), vec2(16.0, 16.0)), *icon, t.menu_text);
             ui.painter().text(pos2(x(r.min.x + 48.0), r.center().y), start, tr(tid.label()), regular(12.0), t.menu_text);
-            ui.painter().text(pos2(x(r.max.x - 8.0), r.center().y), end, pretty_shortcut(tid.shortcut()), regular(12.0), t.menu_dim);
+            ui.painter().text(pos2(x(r.max.x - 8.0), r.center().y), end, pretty_shortcut(tid.shortcut()), regular(12.0), t.menu_dim_on(lit));
             if resp.clicked() {
                 chosen = Some(*tid);
             }

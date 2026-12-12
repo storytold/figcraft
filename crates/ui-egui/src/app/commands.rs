@@ -63,12 +63,14 @@ impl FigApp {
         }
     }
 
-    /// Say which way a setting that restyles the whole window went also when automation changed it
-    /// (`engine.execute`), so the person at the window, or their screen reader, learns why it looks
-    /// different. Other settings are noted only when changed from the window.
-    pub(crate) fn note_window_change(&mut self, id: &str, result: &Value) {
-        if id == "pref.enhancedContrast" {
-            self.note_toggle(id, result);
+    /// Say which way Enhanced contrast, which restyles the whole window, went when automation changed
+    /// it (`engine.execute`, also inside `command.batch`): `before` is the setting before the call.
+    /// The person at the window, or their screen reader, learns why it looks different. Other
+    /// settings are noted only when changed from the window.
+    pub(crate) fn note_window_change(&mut self, before: bool) {
+        let on = self.session.prefs.enhanced_contrast;
+        if on != before {
+            self.note_toggle("pref.enhancedContrast", &serde_json::json!({ "on": on }));
         }
     }
 

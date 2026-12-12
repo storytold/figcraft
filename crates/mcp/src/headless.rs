@@ -13,6 +13,9 @@ pub struct Headless {
     pub session: Session,
     /// Where the settings a headless session keeps between runs live ([`Headless::with_prefs_file`]).
     prefs_file: Option<std::path::PathBuf>,
+    /// Enhanced contrast as the file holds it as far as this session knows: only a change made in
+    /// this session is written, so a session started earlier never puts back its stale value.
+    kept_contrast: bool,
 }
 
 /// The file in the app's settings folder that keeps a headless session's settings between runs
@@ -57,37 +60,48 @@ impl Headless {
         if !session.live.available() {
             session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(|| {}))));
         }
-        Self { session, prefs_file: None }
+        Self { session, prefs_file: None, kept_contrast: false }
     }
 
     /// Keep the settings a headless session can change and keep (Enhanced contrast,
     /// `pref.enhancedContrast`) in `path`: read now, so a new session starts with what the last one
-    /// kept, and written each time a command keeps them. A missing or unreadable file leaves the
-    /// defaults.
+    /// kept, and written when a command in this session changed them. A missing or unreadable file
+    /// leaves the defaults.
     pub fn with_prefs_file(mut self, path: std::path::PathBuf) -> Self {
         let kept = std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
         if let Some(on) = kept.as_ref().and_then(|k| k.get("enhanced_contrast")).and_then(Value::as_bool) {
             self.session.prefs.enhanced_contrast = on;
         }
+        self.kept_contrast = self.session.prefs.enhanced_contrast;
         self.prefs_file = Some(path);
         self
     }
 
-    /// Write the kept settings when a command asked for them to be kept at once.
+    /// Write the kept settings when a command changed them in this session. Other commands that
+    /// keep preferences at once (`prefs_unsaved`) leave the file alone. Each write goes through a
+    /// temporary file of its own, so sessions saving at the same moment don't mix their writes.
     fn keep_prefs(&mut self) {
-        if !std::mem::take(&mut self.session.prefs_unsaved) {
+        self.session.prefs_unsaved = false;
+        let on = self.session.prefs.enhanced_contrast;
+        if on == self.kept_contrast {
             return;
         }
         let Some(path) = &self.prefs_file else { return };
-        let text = json!({"enhanced_contrast": self.session.prefs.enhanced_contrast}).to_string();
-        let tmp = path.with_extension("json.tmp");
+        let text = json!({"enhanced_contrast": on}).to_string();
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&tmp, text))
             .and_then(|()| std::fs::rename(&tmp, path));
-        if let Err(e) = written {
-            log::warn!("couldn't keep the headless settings in {}: {e}", path.display());
+        match written {
+            Ok(()) => self.kept_contrast = on,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                log::warn!("couldn't keep the headless settings in {}: {e}", path.display());
+            }
         }
     }
 
@@ -477,6 +491,24 @@ mod prefs_tests {
         assert!(!Headless::new().session.prefs.enhanced_contrast, "no file: the default");
         std::fs::write(&file, "not json").unwrap();
         assert!(!Headless::new().with_prefs_file(file).session.prefs.enhanced_contrast, "junk: the default");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two sessions open at once: one turns Enhanced contrast on, then the other keeps another
+    /// preference at once. The other's stale "off" isn't written over the first one's "on".
+    #[test]
+    fn another_sessions_preference_leaves_the_kept_contrast_alone() {
+        let dir = std::env::temp_dir().join(format!("figcraft-headless-prefs-two-{}", std::process::id()));
+        let file = dir.join(HEADLESS_PREFS_FILE);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut first = Headless::new().with_prefs_file(file.clone());
+        let mut second = Headless::new().with_prefs_file(file.clone());
+        first.call("engine.execute", json!({"command": "pref.enhancedContrast", "params": {"on": true}})).unwrap();
+        second.call("engine.execute", json!({"command": "view.autoHideNavBar", "params": {}})).unwrap();
+        assert!(!second.session.prefs_unsaved, "the other preference was taken care of");
+        assert!(Headless::new().with_prefs_file(file.clone()).session.prefs.enhanced_contrast, "the first session's on is kept");
+        let leftovers = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|e| e.path() != file).count();
+        assert_eq!(leftovers, 0, "no temporary files left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

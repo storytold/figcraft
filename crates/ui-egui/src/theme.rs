@@ -373,6 +373,12 @@ fn visuals(t: Tokens) -> Visuals {
     v.widgets.active.weak_bg_fill = t.pressed;
     // Enhanced contrast edges a pressed or edited control in the focus colour, 3:1 on the pressed fill.
     v.widgets.active.bg_stroke = Stroke::new(1.0, if t.contrast { t.focus } else { ACCENT });
+    // An open combo box or menu button too.
+    if t.contrast {
+        v.widgets.open.bg_fill = t.pressed;
+        v.widgets.open.weak_bg_fill = t.pressed;
+        v.widgets.open.bg_stroke = Stroke::new(1.0, t.focus);
+    }
     v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: t.shadow };
     v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: t.shadow };
     v.text_cursor.stroke = Stroke::new(1.0, ACCENT);
@@ -813,6 +819,58 @@ mod tests {
         (fill.fill, rects.iter().find(|r| r.rect == fill.rect && r.stroke.width > 0.0).map(|r| r.stroke.color))
     }
 
+    /// The edges painted around a checked checkbox and a selected radio with `t` applied and the
+    /// pointer at `pointer`: one entry per accent-filled box or dot, `None` when it has no edge.
+    fn checked_edges(t: Tokens, pointer: Option<egui::Pos2>) -> Vec<Option<Color32>> {
+        let ctx = crate::framework::headless_context();
+        apply_with(&ctx, t, true);
+        let draw = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                crate::widgets::checkbox(ui, true, "Enhanced contrast");
+                crate::widgets::radio(ui, true, "Light");
+            });
+            out.textures_delta.clear();
+            crate::live_tests::flat(&out.shapes)
+        };
+        draw(Vec::new());
+        let shapes = draw(pointer.map(|p| vec![egui::Event::PointerMoved(p)]).unwrap_or_default());
+        let mut edges = Vec::new();
+        for s in &shapes {
+            match s {
+                egui::Shape::Rect(r) if r.fill == t.accent => edges.push(shapes.iter().find_map(|e| match e {
+                    egui::Shape::Rect(e) if e.rect == r.rect && e.stroke.width > 0.0 => Some(e.stroke.color),
+                    _ => None,
+                })),
+                egui::Shape::Circle(c) if c.fill == t.accent => edges.push(shapes.iter().find_map(|e| match e {
+                    egui::Shape::Circle(e) if e.center == c.center && e.stroke.width > 0.0 => Some(e.stroke.color),
+                    _ => None,
+                })),
+                _ => {}
+            }
+        }
+        edges
+    }
+
+    #[test]
+    fn enhanced_contrast_edges_checked_boxes_and_selected_radios() {
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let theme = if t.dark { "dark" } else { "light" };
+            // At rest, and with the pointer on the checkbox.
+            for pointer in [None, Some(egui::pos2(7.0, 12.0))] {
+                let edges = checked_edges(t, pointer);
+                assert_eq!(edges.len(), 2, "{theme}: the checked box and the selected dot");
+                for edge in edges {
+                    let edge = edge.unwrap_or_else(|| panic!("{theme}: a checked control is edged"));
+                    let ratio = c(edge).contrast(c(t.panel));
+                    assert!(ratio >= 3.0, "{theme}: a checked control's edge {edge:?} on the panel is {ratio:.2}:1");
+                }
+            }
+        }
+        for t in [Tokens::light(), Tokens::dark()] {
+            assert!(checked_edges(t, None).iter().all(Option::is_none), "the plain themes keep their look");
+        }
+    }
+
     #[test]
     fn enhanced_contrast_edges_filled_and_pressed_controls_and_keeps_badges_and_menus_readable() {
         for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
@@ -832,7 +890,9 @@ mod tests {
             // egui's own controls (the Preferences number inputs) at rest, hovered and pressed or
             // edited, against their fill and the panel.
             let v = visuals(t);
-            for (what, w) in [("resting", v.widgets.inactive), ("hovered", v.widgets.hovered), ("pressed", v.widgets.active)] {
+            for (what, w) in
+                [("resting", v.widgets.inactive), ("hovered", v.widgets.hovered), ("pressed", v.widgets.active), ("open", v.widgets.open)]
+            {
                 for bg in [w.bg_fill, t.panel] {
                     at_least(w.bg_stroke.color, bg, 3.0, &format!("{what} control edge"));
                 }

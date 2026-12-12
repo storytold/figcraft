@@ -654,3 +654,74 @@ fn the_mask_button_is_a_toggle_pressed_while_it_releases_masks() {
     let nodes = tree(&mut u);
     assert_eq!(find(&nodes, Role::Button, "Use as mask").toggled(), Some(Toggled::False));
 }
+
+/// Every text drawn on a highlighted (hovered or keyboard) row of the frame that gave `out`, and the
+/// row's fill.
+fn texts_on_lit_rows(out: &egui::FullOutput, lit: egui::Color32) -> Vec<(String, egui::Color32)> {
+    let shapes = crate::live_tests::flat(&out.shapes);
+    let rows: Vec<egui::Rect> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Rect(r) if r.fill == lit => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) if rows.iter().any(|r| r.contains(t.visual_bounding_rect().center())) => {
+                Some((t.galley.text().to_string(), t.galley.job.sections.first().map_or(t.fallback_color, |s| s.format.color)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// With enhanced contrast, a tool flyout's row highlighted by the keyboard or under the pointer
+/// keeps its name and its shortcut readable (4.5:1) on the highlight.
+#[test]
+fn a_tool_flyouts_highlighted_row_keeps_its_shortcut_readable_with_enhanced_contrast() {
+    let (mut u, ..) = setup();
+    u.app.session.prefs.enhanced_contrast = true;
+    u.frame(vec![]);
+    f6(&mut u, true);
+    f6(&mut u, true);
+    for _ in 0..5 {
+        press(&mut u, Key::ArrowRight, Modifiers::NONE);
+    }
+    press(&mut u, Key::Enter, Modifiers::NONE);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(name(&u), "Rectangle", "the flyout's first tool has the keyboard");
+    // Past the flyout's fade-in.
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let t = crate::theme::Tokens::get(&u.ctx);
+    assert!(t.contrast);
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    let readable = |out: &egui::FullOutput, how: &str| {
+        let texts = texts_on_lit_rows(out, t.menu_hover);
+        assert!(texts.len() >= 2, "{how}: a highlighted row with its name and shortcut: {texts:?}");
+        for (text, color) in texts {
+            let ratio = c(color).contrast(c(t.menu_hover));
+            assert!(ratio >= 4.5, "{how}: {text:?} in {color:?} on the highlight is {ratio:.2}:1");
+        }
+    };
+    readable(&u.frame_output(vec![]), "keyboard");
+    // The pointer on another row: that one is highlighted.
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let line = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|up| up.nodes.iter().find(|(_, n)| n.label() == Some("Line")).and_then(|(_, n)| n.bounds()))
+        .expect("the Line row");
+    let at = pos2(((line.x0 + line.x1) / 2.0) as f32, ((line.y0 + line.y1) / 2.0) as f32);
+    for _ in 0..30 {
+        u.frame(vec![Event::PointerMoved(at)]);
+    }
+    readable(&u.frame_output(vec![Event::PointerMoved(at)]), "pointer");
+}

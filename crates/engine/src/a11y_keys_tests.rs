@@ -64,6 +64,9 @@ fn enhanced_contrast_is_a_preference_kept_at_once() {
     assert!(s.prefs.enhanced_contrast && s.prefs_unsaved, "turned on and kept at once");
     assert_eq!(crate::cmd::view::checked(&s, "pref.enhancedContrast"), Some(true), "its check mark follows it");
     assert_eq!(s.execute("pref.enhancedContrast", &json!({"on": false})).unwrap()["on"], false);
+    s.prefs_unsaved = false;
+    assert!(s.execute("pref.enhancedContrast", &json!({"on": "maybe"})).is_err(), "an unknown value is refused");
+    assert!(!s.prefs.enhanced_contrast && !s.prefs_unsaved, "refused: not toggled, nothing to keep");
     s.prefs.enhanced_contrast = true;
     let v = serde_json::to_value(&s.prefs).unwrap();
     assert_eq!(v["enhanced_contrast"], true);

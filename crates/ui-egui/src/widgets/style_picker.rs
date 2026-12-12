@@ -652,7 +652,12 @@ fn style_row(ui: &mut Ui, s: &Style, key: Key, slot: StyleSlot, applied: bool, e
     }
     // A style with variables bound inside it is marked (its users follow their own modes).
     if !s.bound.is_empty() {
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(x(edit_in - 10.0), r.center().y), vec2(11.0, 11.0)), Icon::Variable, t.menu_dim);
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(pos2(x(edit_in - 10.0), r.center().y), vec2(11.0, 11.0)),
+            Icon::Variable,
+            t.menu_dim_on(hovered),
+        );
     }
     if hovered && editable {
         if menu_icon(ui, edit_r, Icon::Adjust, tr("Edit style"), false).clicked() {

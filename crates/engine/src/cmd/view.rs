@@ -609,6 +609,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "{on?}  the Light and Dark themes (and System's choice of them) draw text, controls and dividers with stronger contrast; off by default; kept at once (the app, the browser and a headless figcraft-cli session each keep it) → {on}",
             false,
             |s, p| {
+                // Omitted, it toggles; anything but true or false is refused before it changes or keeps anything.
+                if p.get("on").is_some_and(|v| !v.is_null()) && boolean(p, "on").is_none() {
+                    return Err(bad("pref.enhancedContrast", "`on` is true or false"));
+                }
                 s.prefs_unsaved = true;
                 pref(s, p, |x| &mut x.enhanced_contrast)
             }
