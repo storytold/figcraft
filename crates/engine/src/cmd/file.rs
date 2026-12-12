@@ -114,14 +114,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.saveAs",
             "Save as",
-            "{path | data: true (no path: returns the file as base64 `data` with its `name`, for a download)} (no extension adds .figcraft); a .fig path writes an experimental export copy of the shown document with `warnings`, keeping the native path, unsaved changes and version preview",
+            "{path | data: true (no path: returns the file as base64 `data` with its `name` and a `download` id for file.markSaved, for a download)} (no extension adds .figcraft); a .fig path writes an experimental export copy of the shown document with `warnings`, keeping the native path, unsaved changes and version preview",
             false,
             save_as
         ),
         spec!(
             "file.markSaved",
             "Mark saved",
-            "{}  clears the unsaved changes of the active tab's file and its branch tabs: run it once the file from `file.saveAs {data: true}` was delivered (a refused download keeps them)",
+            "{download? (the id `file.saveAs {data: true}` returned; needed while several downloads wait)}  clears the unsaved changes of the active tab's file and its branch tabs as of that download: run it once its file was delivered (a refused download keeps them; edits since stay unsaved) → {saved}",
             false,
             mark_saved
         ),

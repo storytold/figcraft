@@ -1621,3 +1621,17 @@ fn a_peers_review_decision_is_unsaved_work_in_a_local_file() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(review["reviewers"]["Pat"]["note"], "Looks right");
 }
+
+#[test]
+fn undo_after_a_batch_that_left_and_edited_keeps_the_undecided_merge_out() {
+    let (mut s, _script, _server, _peer, _, frame, rect) = merge_waiting();
+    let edit = json!({"command": "node.set", "params": {"id": frame, "props": {"name": "Edited"}}});
+    ok(&mut s, "command.batch", json!({"commands": [{"command": "collab.leave"}, edit]}));
+    ok(&mut s, "edit.undo", json!({}));
+    let ds = s.ds().unwrap();
+    assert_ne!(ds.doc.node(rect).unwrap().name, "Proposal");
+    assert_eq!(ds.doc.node(frame).unwrap().name, "Edited", "the batch's edit stays");
+    let path = temp_file("batch-left-undone");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert_ne!(saved_name(&path, rect), "Proposal");
+}

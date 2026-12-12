@@ -64,7 +64,7 @@ impl FigApp {
         }
         match delivery {
             Delivery::Saved => {
-                self.run("file.markSaved", json!({}));
+                self.run("file.markSaved", json!({"download": r["download"]}));
                 dialogs::file_saved(self, &r);
             }
             Delivery::Pending => {

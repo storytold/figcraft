@@ -299,6 +299,12 @@ impl Session {
         };
         // As a document from elsewhere: the page shown, the selection and edits stay where they can.
         self.apply_remote(uid, doc);
+        // Every step there now starts from (or leads to) a design that holds the merge, including
+        // a batch's or group's step taken before this ran: undo or redo would bring it back.
+        if let Some(ds) = self.docs.get_mut(i) {
+            ds.history.undo.clear();
+            ds.history.redo.clear();
+        }
         self.message = Some(format!("The session ended before the server decided the branch merge: {name} is back as it was without it"));
         if let Some(mine) = mine {
             let mut copy = crate::DocState::new((*mine).clone(), None);

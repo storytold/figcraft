@@ -54,7 +54,6 @@ pub fn file_bytes_at(ds: &DocState, path: &str) -> Result<Vec<u8>> {
 pub struct FileSnapshot {
     uid: u64,
     path: Option<String>,
-    revision: u64,
     doc: Arc<Document>,
     /// The document as last saved when the snapshot was taken: another save since makes it stale.
     saved: Arc<Document>,
@@ -74,7 +73,6 @@ impl FileSnapshot {
         Self {
             uid: ds.uid,
             path: ds.path.clone(),
-            revision: ds.revision,
             doc,
             saved: ds.saved_doc.clone(),
             page: ds.page,
@@ -151,7 +149,12 @@ impl FileSnapshot {
     /// The tab this snapshot was taken of, unless it was closed, saved, reverted or given another
     /// path since.
     fn tab<'a>(&self, s: &'a mut Session) -> Option<&'a mut DocState> {
-        s.docs.iter_mut().find(|d| d.uid == self.uid && d.path == self.path && Arc::ptr_eq(&d.saved_doc, &self.saved))
+        s.docs.iter_mut().find(|d| self.is_of(d))
+    }
+
+    /// Taken of tab `d` as it still is: not closed, saved, reverted or given another path since.
+    fn is_of(&self, d: &DocState) -> bool {
+        d.uid == self.uid && d.path == self.path && Arc::ptr_eq(&d.saved_doc, &self.saved)
     }
 
     /// Mark the tab (and its branch tabs) saved as of this snapshot; false when [`tab`](Self::tab)
@@ -161,9 +164,12 @@ impl FileSnapshot {
     /// in the snapshot: [`branch_tabs_saved`] would lose those edits. Its `versions_changed` stays,
     /// as [`crate::branches::sync`] clears it once its versions are in the branch.
     fn saved_as_of(self, s: &mut Session) -> bool {
+        // The history or branches (a branch tab's too) may have changed since: then they still
+        // count as unsaved. Compared as they are, not by revision: commands that change neither
+        // advance it, and a branch tab's review or edit changes the main file's without it.
+        let branches = crate::branches::current(s, self.uid);
         let Some(ds) = self.tab(s) else { return false };
-        // The history or branches may have changed since: then they still count as unsaved.
-        if ds.revision == self.revision {
+        if same_versions(&ds.versions, &self.versions) && same_branches(&branches, &self.branches) {
             ds.versions_changed = false;
         }
         ds.saved_doc = self.doc;
@@ -177,6 +183,31 @@ impl FileSnapshot {
         true
     }
 }
+
+/// The two histories hold the same versions, named and described the same.
+fn same_versions(a: &[Version], b: &[Version]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| a.id == b.id && a.name == b.name && a.description == b.description && a.time == b.time && a.auto == b.auto)
+}
+
+/// The two lists hold the same branches, with the same documents, reviews and histories.
+fn same_branches(a: &[figcraft_format::Branch], b: &[figcraft_format::Branch]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.id == b.id
+                && a.name == b.name
+                && a.time == b.time
+                && a.client == b.client
+                && a.state == b.state
+                && a.reviewers == b.reviewers
+                && Arc::ptr_eq(&a.base, &b.base)
+                && Arc::ptr_eq(&a.head, &b.head)
+                && same_versions(&a.versions, &b.versions)
+        })
+}
+
+/// The downloads a tab keeps waiting for `file.markSaved`: older ones are dropped (and stay unsaved).
+const DOWNLOADS_KEPT: usize = 4;
 
 fn refuse_dropping_images(ds: &DocState, path: &str) -> Result<()> {
     match ds.images_lost_saving_to(path) {
@@ -247,10 +278,19 @@ fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Val
         let snapshot = FileSnapshot::of(ds);
         let bytes = snapshot.encode()?;
         // The download can still be refused: the caller marks the file saved once it was delivered,
-        // as it was then, not as the tab is by that time (`file.markSaved`).
-        ds.download = Some(snapshot);
+        // as it was then, not as the tab is by that time (`file.markSaved` with its id). Each
+        // download keeps its own snapshot, so acknowledging one never marks a later one's edits.
+        ds.next_download += 1;
+        let id = ds.next_download;
+        let mut downloads = std::mem::take(&mut ds.downloads);
+        downloads.retain(|(_, d)| d.is_of(ds));
+        if downloads.len() >= DOWNLOADS_KEPT {
+            downloads.drain(..=downloads.len() - DOWNLOADS_KEPT);
+        }
+        downloads.push((id, snapshot));
+        ds.downloads = downloads;
         let name = format!("{}.figcraft", ds.doc.name);
-        let out = json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
+        let out = json!({"name": name, "bytes": bytes.len(), "download": id, "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
         return Ok(with_font_warning(&ds.doc, out));
     };
     check_destination(s, i, &path, overwrite)?;
@@ -296,15 +336,29 @@ fn with_font_warning(doc: &Document, mut out: Value) -> Value {
 }
 
 /// The file of the active tab (with its branch tabs) now matches what was written or delivered.
-pub(super) fn mark_saved(s: &mut Session, _: &Value) -> Result<Value> {
+pub(super) fn mark_saved(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.markSaved";
+    let id = match p.get("download") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(cmd, "download: the id `file.saveAs {data: true}` returned"))?),
+    };
     let i = crate::branches::file_tab(s);
     let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
+    let at = match id {
+        // Unknown: acknowledged already, or dropped for later ones; nothing is marked.
+        Some(id) => match ds.downloads.iter().position(|(d, _)| *d == id) {
+            Some(at) => at,
+            None => return Ok(json!({"saved": false})),
+        },
+        None if ds.downloads.is_empty() => return Ok(json!({"saved": mark_tab_saved(s, i)?})),
+        None if ds.downloads.len() == 1 => 0,
+        None => return Err(bad(cmd, "download: several downloads wait to be delivered; name the one that was")),
+    };
     // A download is saved as it was taken: edits, server decisions and checkpoints since stay
-    // unsaved; nothing is when the tab was saved, reverted or given another path meanwhile.
-    if let Some(download) = ds.download.take() {
-        return Ok(json!({"saved": download.delivered(s)}));
-    }
-    Ok(json!({"saved": mark_tab_saved(s, i)?}))
+    // unsaved; nothing is when the tab was saved, reverted or given another path meanwhile. Older
+    // downloads go with it; later ones stay to be acknowledged.
+    let Some((_, download)) = ds.downloads.drain(..=at).next_back() else { return Ok(json!({"saved": false})) };
+    Ok(json!({"saved": download.delivered(s)}))
 }
 
 /// Tab `i`'s file as it is now was written. While a merge waits for the server that is only the

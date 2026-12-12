@@ -451,3 +451,34 @@ fn named_decisions_warn_before_merge_and_can_be_revised() {
     ok(&mut s, "branch.approve", json!({"note":"Ready"}));
     ok(&mut s, "branch.merge", json!({}));
 }
+
+#[test]
+fn a_delivered_download_saves_the_review_it_holds_and_not_one_made_since() {
+    let (mut s, id, _) = branched();
+    s.active = 0;
+    ok(&mut s, "branch.requestReview", json!({"id": id, "reviewer": "Sam"}));
+    let download = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": download}))["saved"], true);
+    assert!(!s.docs[0].is_dirty(), "the download held the review request");
+
+    let download = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    s.active = 1;
+    s.prefs.user_name = "Lee".into();
+    ok(&mut s, "branch.requestReview", json!({"reviewer": "Lee"}));
+    ok(&mut s, "file.markSaved", json!({"download": download}));
+    assert!(s.docs[0].is_dirty(), "the request made on the branch tab wasn't downloaded");
+}
+
+#[test]
+fn acknowledging_an_earlier_download_leaves_a_later_ones_edits_unsaved() {
+    let (mut s, _, r) = branched();
+    s.active = 0;
+    let first = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    ok(&mut s, "fill.set", json!({"ids": [r[0]], "color": "#00FF00"}));
+    let second = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    assert_ne!(first, second);
+    assert!(s.execute("file.markSaved", &json!({})).is_err(), "which download arrived is unclear");
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], true);
+    assert!(s.docs[0].is_dirty(), "the edit was only in the second download");
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], false, "acknowledged already");
+}

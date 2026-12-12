@@ -250,9 +250,11 @@ pub struct DocState {
     pub(crate) versions_changed: bool,
     /// A shared branch merge shown here that the session's server hasn't decided yet.
     pub(crate) pending_merge: Option<PendingMerge>,
-    /// The file of the last download (`file.saveAs {data: true}`): what `file.markSaved` marks
-    /// once the caller delivered it.
-    pub(crate) download: Option<cmd::file::FileSnapshot>,
+    /// The files of the latest downloads (`file.saveAs {data: true}`), oldest first, by the id
+    /// each returned: what `file.markSaved {download}` marks once the caller delivered it.
+    pub(crate) downloads: Vec<(u64, cmd::file::FileSnapshot)>,
+    /// The id of the tab's last download.
+    pub(crate) next_download: u64,
     /// A version shown in place of the document (read-only).
     pub preview: Option<VersionPreview>,
     /// The document under a live text preview (a hovered font family or style, text style or
@@ -352,7 +354,8 @@ impl DocState {
             branch_of: None,
             versions_changed: false,
             pending_merge: None,
-            download: None,
+            downloads: Vec::new(),
+            next_download: 0,
             preview: None,
             text_preview: None,
             focus: None,
