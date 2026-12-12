@@ -191,6 +191,7 @@ node_props! {
     ShowMask => show_mask,
     Markdown => markdown,
     DocsUrl => docs_url,
+    Guid => guid,
 }
 
 /// A document-level property. Lists of entries with ids (styles, comments, variable collections,

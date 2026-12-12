@@ -429,11 +429,18 @@ fn updating_an_offline_branch_leaves_its_saved_versions_designs_as_they_were() {
     room.settle();
     ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
     ok(room.s(0), "branch.open", json!({"id": id}));
-    assert_ne!(room.s(0).doc().unwrap().node(r), base().node(r), "the branch has main's colour");
+    // Independently built documents mint their own tokens; what is compared is the design.
+    let expected = base().node(r).cloned().unwrap();
+    let as_in_base = |n: &figcraft_doc::Node| {
+        let mut n = n.clone();
+        n.guid = expected.guid;
+        n
+    };
+    assert_ne!(Some(&as_in_base(room.s(0).doc().unwrap().node(r).unwrap())), Some(&expected), "the branch has main's colour");
     let versions = ok(room.s(0), "version.list", json!({}));
     let saved = versions.as_array().unwrap().iter().find(|v| v["name"] == "Before main changed").unwrap()["id"].clone();
     ok(room.s(0), "version.restore", json!({"id": saved}));
-    assert_eq!(room.s(0).doc().unwrap().node(r), base().node(r), "the version keeps the colour it was saved with");
+    assert_eq!(Some(&as_in_base(room.s(0).doc().unwrap().node(r).unwrap())), Some(&expected), "the version keeps the colour it was saved with");
 }
 
 #[test]

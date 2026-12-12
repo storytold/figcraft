@@ -1121,6 +1121,8 @@ impl Document {
             let Some(new_id) = map.get(&n.id) else { continue };
             let mut c = n.clone();
             c.id = *new_id;
+            // A copy is a new layer: it gets a new token, not the original's (see `NodeGuid`).
+            c.guid = NodeGuid::fresh();
             c.children = n.children.iter().filter_map(|k| map.get(k).copied()).collect();
             c.parent = if n.id == root { Some(parent) } else { n.parent.and_then(|p| map.get(&p).copied()) };
             for it in &mut c.interactions {
@@ -1546,6 +1548,8 @@ mod colors_tests;
 mod diff_tests;
 #[cfg(test)]
 mod effects_tests;
+#[cfg(test)]
+mod guid_tests;
 #[cfg(test)]
 mod guides_tests;
 #[cfg(test)]

@@ -11,8 +11,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, Shared, StrokeProps, StyleRefs, VariableId,
-    VectorNetwork, Vertex,
+    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeGuid, NodeKind, Region, Segment, Shared, StrokeProps, StyleRefs,
+    VariableId, VectorNetwork, Vertex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -118,6 +118,8 @@ delta_fields! {
         ShowMask(bool) => show_mask via eq_plain,
         Markdown(Option<Shared<String>>) => markdown via eq_plain,
         DocsUrl(Option<Shared<String>>) => docs_url via eq_plain,
+        // Appended last: older snapshots (and clients) keep their variant numbering.
+        Guid(NodeGuid) => guid via eq_plain,
     ]
 }
 
@@ -126,6 +128,7 @@ delta_fields! {
 fn every_node_field_visited(n: &Node) {
     let Node {
         id: _,
+        guid: _,
         name: _,
         kind: _,
         parent: _,

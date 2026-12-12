@@ -129,6 +129,8 @@ fn assert_same(a: &Document, b: &Document, what: &str) {
         let m = |i: NodeId| map.get(&i).copied().unwrap_or(i);
         let mut y = y.clone();
         y.id = m(y.id);
+        // Design equality, not identity: the other side's layers carry tokens of their own.
+        y.guid = x.guid;
         y.parent = y.parent.map(m);
         y.source = y.source.map(m);
         y.children = y.children.iter().map(|c| m(*c)).collect();

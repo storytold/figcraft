@@ -414,13 +414,14 @@ fn used_variables(doc: &Document, roots: &[NodeId]) -> (BTreeSet<VariableId>, BT
     (vars, colls)
 }
 
-/// Whether asset `root` is the same in two snapshots (its position on the page aside).
+/// Whether asset `root` is the same in two snapshots (its position on the page aside, and its
+/// generation token: a snapshot is another document, whose layers carry tokens of their own).
 fn same_asset(a: &Document, b: &Document, root: NodeId) -> bool {
     let (sa, sb) = (a.subtree(root), b.subtree(root));
     sa == sb
         && sa.iter().all(|i| match (a.node(*i), b.node(*i)) {
-            (Some(x), Some(y)) if *i == root => Node { transform: y.transform, parent: y.parent, ..x.clone() } == *y,
-            (Some(x), Some(y)) => x == y,
+            (Some(x), Some(y)) if *i == root => Node { transform: y.transform, parent: y.parent, guid: y.guid, ..x.clone() } == *y,
+            (Some(x), Some(y)) => Node { guid: y.guid, ..x.clone() } == *y,
             _ => false,
         })
 }
