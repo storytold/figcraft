@@ -1293,9 +1293,11 @@ one undo step and returns the ids it made:
   hasn't said what it takes. `total` counts the pages and `warnings` says how many were left out
   and why. In `file.import {files}` with a PDF among them, the pictures of all the files share
   that one budget,
-  and a list that leaves a PDF no room for a page is refused. A damaged or encrypted file (with
-  or without a password), and one with a page that can't be drawn whole (a picture that fails to
-  decode, or content it names but lacks), is refused with the reason; a file over 512 MB is refused
+  and a list that leaves a PDF no room for a page is refused. PDFs placed in one `command.batch`
+  share it the same way, as the batch's edits go out together. A damaged or encrypted file (with
+  or without a password), one whose page list names a page it lacks, and one with a page that
+  can't be drawn whole (a picture that fails to decode, or content it names but lacks), is
+  refused with the reason; a file over 512 MB is refused
   before it is read or decoded; a design file refuses it.
   `file.import` of a `.pdf` on a board, dropping one on a board and Place image do the same.
 - `board.table {rows?, columns?, cells?, x?, y?}` → `{id, rows, columns, cells}`: a table (default

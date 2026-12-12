@@ -241,6 +241,25 @@ fn place_all_shares_one_picture_budget_across_its_pdfs() {
 }
 
 #[test]
+fn pdfs_placed_in_one_batch_share_its_live_message() {
+    // A batch sends its edits together at its end: the second PDF gets what the first left.
+    let mut room = Room::new(board().doc().unwrap().clone(), 2, 35);
+    let step = |data: String| json!({"command": "board.placePdf", "params": {"data": data, "x": 0, "y": 0}});
+    let out = room.s(0).execute("command.batch", &json!({"commands": [step(heavy_pdf(1, 5)), step(heavy_pdf(3, 6))]})).unwrap();
+    assert_eq!((ids(&out[0]).len(), ids(&out[1]).len()), (1, 1), "{out}");
+    assert!(out[1]["warnings"][0].as_str().unwrap().contains("1 of 3"), "{out}");
+    let largest = room.largest_unsent();
+    assert!(largest > 0 && largest <= OPEN_SERVER_MESSAGE, "{largest} bytes against a public server's {OPEN_SERVER_MESSAGE}");
+    room.settle();
+    room.check();
+    // Two pages first leave too little for any page of the next: the whole batch is refused.
+    let before = room.s(0).doc().unwrap().clone();
+    let err = room.s(0).execute("command.batch", &json!({"commands": [step(heavy_pdf(2, 7)), step(heavy_pdf(1, 8))]})).unwrap_err().to_string();
+    assert!(err.contains("same edit"), "{err}");
+    assert!(*room.s(0).doc().unwrap() == before, "nothing placed");
+}
+
+#[test]
 fn the_picture_budget_follows_what_the_server_takes() {
     use crate::board_pdf::{MAX_PICTURE_BYTES, picture_budget};
     use figcraft_collab::message::HostInfo;

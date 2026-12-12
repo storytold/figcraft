@@ -399,8 +399,9 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
     // A live session sends the whole edit in one message: with a PDF in the list, the pictures
-    // all the files add share one budget, and the PDFs take what the files before them left.
-    let budget = crate::board_pdf::picture_budget(s);
+    // all the files add share one budget, and the PDFs take what the files before them left (and
+    // earlier commands of a batch, whose edits go out with these).
+    let (whole, budget) = (crate::board_pdf::picture_budget(s), crate::board_pdf::pictures_left(s));
     let name_of = |f: &Value| string(f, "path").or_else(|| string(f, "name")).unwrap_or_default();
     let has_pdf = files.iter().any(|f| ext(&name_of(f)) == "pdf");
     // The images there before: `added` is only asked with a PDF in the list.
@@ -409,7 +410,7 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
         Ok(s.doc()?.images.iter().filter(|(k, _)| !known.contains(*k)).map(|(_, d)| d.bytes().map_or(0, |b| b.len())).sum())
     };
     let too_much = || {
-        bad(CMD, format!("these files' pictures together pass the {} MB placed at once: place fewer at a time", crate::board_pdf::megabytes(budget)))
+        bad(CMD, format!("these files' pictures together pass the {} MB placed at once: place fewer at a time", crate::board_pdf::megabytes(whole)))
     };
     for f in files {
         let mut one = f.clone();
@@ -462,7 +463,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
     if let Some(name) = path.clone().or_else(|| string(p, "name")).filter(|n| ext(n) == "pdf") {
-        let budget = crate::board_pdf::picture_budget(s);
+        let budget = crate::board_pdf::pictures_left(s);
         return import_pdf(s, p, &name, budget);
     }
     let (bytes, name) = if let Some(path) = &path {

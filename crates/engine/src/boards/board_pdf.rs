@@ -50,7 +50,7 @@ fn place_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let name = string(p, "name")
         .or_else(|| string(p, "path"))
         .and_then(|n| std::path::Path::new(&n).file_stem().and_then(|s| s.to_str()).map(str::to_string));
-    let budget = picture_budget(s);
+    let budget = pictures_left(s);
     place(s, cmd, &bytes, name.as_deref().unwrap_or("PDF"), num(p, "x"), num(p, "y"), budget)
 }
 
@@ -71,6 +71,17 @@ pub(crate) fn picture_budget(s: &Session) -> usize {
         return MAX_PICTURE_BYTES;
     }
     (live.hosting.as_ref().map_or(OPEN_SERVER_MESSAGE, server_message) / 2).min(MAX_PICTURE_BYTES)
+}
+
+/// What of [`picture_budget`] the command running may still add: in a live session, edits made
+/// since its last message (earlier commands of a `command.batch`, whose edits go out together at
+/// its end) took the bytes of the pictures they added.
+pub(crate) fn pictures_left(s: &Session) -> usize {
+    let whole = picture_budget(s);
+    let live = s.live();
+    let (true, Some(synced), Ok(doc)) = (live.syncing(), live.synced(), s.doc()) else { return whole };
+    let unsent: usize = doc.images.iter().filter(|(k, _)| !synced.images.contains_key(*k)).map(|(_, d)| d.bytes().map_or(0, |b| b.len())).sum();
+    whole.saturating_sub(unsent)
 }
 
 /// `bytes` in megabytes for a person: "32", "8.5".
@@ -106,16 +117,18 @@ pub(crate) fn pdf_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
 
 /// Place the pages of PDF `bytes` for `cmd`, the first page's top-left at `x`, `y` (default: the
 /// row centred in the view); their layers are named after `name`, their pictures within `budget`
-/// bytes together (less than the edit's [`picture_budget`] when files placed with it took some).
+/// bytes together (less than the edit's [`picture_budget`] when what is placed with it in the same
+/// edit took some).
 pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Option<f64>, y: Option<f64>, budget: usize) -> Result<Value> {
     require(s, cmd)?;
     let whole = picture_budget(s);
     let got = figcraft_pdf::pages::page_pictures(bytes, MAX_PAGES, budget).map_err(|e| match e {
-        // Files placed with it took part of the budget: say so, not that the page is too large.
+        // What is placed with it in the same edit took part of the budget: say so, not that the
+        // page is too large.
         figcraft_pdf::pages::PagesError::PageTooLarge(_) if budget < whole => bad(
             cmd,
             format!(
-                "the files placed with this PDF leave too little of the {} MB placed at once for its pages: place fewer at a time",
+                "what is placed with this PDF in the same edit leaves too little of the {} MB placed at once for its pages: place fewer at a time",
                 megabytes(whole)
             ),
         ),

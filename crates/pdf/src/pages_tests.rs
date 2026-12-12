@@ -154,6 +154,22 @@ fn a_page_whose_content_is_missing_is_refused_and_a_blank_one_placed() {
     assert_eq!(middle(&page_pictures(&blank, 5, NO_BUDGET).unwrap().pages[0].png), [255, 255, 255, 255]);
 }
 
+#[test]
+fn a_page_tree_naming_a_missing_page_is_refused() {
+    let page = |parent: u32| format!("<</Type/Page/Parent {parent} 0 R/MediaBox[0 0 10 10]>>").into_bytes();
+    let tree = |kids: &str, count: u32| format!("<</Type/Pages/Kids[{kids}]/Count {count}>>").into_bytes();
+    let catalog = b"<</Type/Catalog/Pages 2 0 R>>".to_vec();
+    // A sound tree with a branch: both pages come in.
+    let nested = pdf_from(
+        &[catalog.clone(), tree("3 0 R", 2), [b"<</Type/Pages/Parent 2 0 R".as_slice(), b"/Kids[4 0 R 5 0 R]/Count 2>>"].concat(), page(3), page(3)],
+        "",
+    );
+    assert_eq!(page_pictures(&nested, 5, NO_BUDGET).unwrap().pages.len(), 2);
+    // `9 0 R` between the two pages names an object the file doesn't have.
+    let gap = pdf_from(&[catalog, tree("3 0 R 9 0 R 4 0 R", 3), page(2), page(2)], "");
+    assert_eq!(page_pictures(&gap, 5, NO_BUDGET).unwrap_err(), PagesError::Damaged);
+}
+
 /// RC4 of `data` under `key`.
 fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut s: Vec<u8> = (0..=255).collect();

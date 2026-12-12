@@ -57,6 +57,33 @@ fn contents_found(dict: &craft_pdf::syntax::object::Dict) -> bool {
     dict.get::<Array>(CONTENTS).is_some_and(|a| a.iter::<Stream>().count() == a.raw_iter().count())
 }
 
+/// Whether every `/Kids` entry of the page tree `xref` holds is there: the reader leaves out one
+/// it can't find, so the file would place fewer pages than it has with no word of it. Walks the
+/// tree from the catalog as the reader does, each object once (an entry named twice, or a loop,
+/// is the reader's to skip). A tree the catalog doesn't lead to is left to the reader.
+fn kids_found(xref: &craft_pdf::syntax::xref::XRef) -> bool {
+    use craft_pdf::syntax::object::{Array, Dict, MaybeRef, Name};
+    let Some(root) = xref.get::<Dict>(xref.root_id()).and_then(|c| c.get::<Dict>(b"Pages")) else { return true };
+    let mut seen = std::collections::HashSet::new();
+    seen.extend(root.obj_id());
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let Some(kids) = node.get::<Array>(b"Kids") else { continue };
+        for kid in kids.raw_iter() {
+            let dict = match kid {
+                MaybeRef::Ref(r) if !seen.insert(r.into()) => continue,
+                MaybeRef::Ref(r) => xref.get::<Dict>(r.into()),
+                MaybeRef::NotRef(o) => o.into_dict(),
+            };
+            let Some(dict) = dict else { return false };
+            if dict.get::<Name>(b"Type").as_deref() == Some(b"Pages".as_slice()) {
+                stack.push(dict);
+            }
+        }
+    }
+    true
+}
+
 /// The first pages of PDF `bytes` as pictures, in order: at most `max_pages` of them, and no more
 /// than fit in `max_bytes` of PNG together (a first page that alone doesn't fit is refused).
 pub fn page_pictures(bytes: &[u8], max_pages: usize, max_bytes: usize) -> Result<PdfPages, PagesError> {
@@ -74,6 +101,10 @@ pub fn page_pictures(bytes: &[u8], max_pages: usize, max_bytes: usize) -> Result
     let pages = file.pages();
     if pages.is_empty() {
         return Err(PagesError::NoPages);
+    }
+    // A page the tree names but the reader can't find would go missing without a reason.
+    if !kids_found(pages[0].xref()) {
+        return Err(PagesError::Damaged);
     }
     let cache = RenderCache::new();
     let (mut out, mut used) = (Vec::with_capacity(pages.len().min(max_pages)), 0usize);

@@ -2,20 +2,21 @@
 //! settings: its pages come in only as far as one message the server takes carries them, and the
 //! others in the session get every page's picture.
 
+use figcraft_engine::Session;
 use serde_json::json;
 
 use crate::config::Config;
 use crate::test_util::{TempDir, config, join, live, pump, session};
 
 /// A PDF of `n` pages 560 points square, each showing its own picture of noise (no compression
-/// shrinks it) at the pixels a page is drawn at: several MB of picture a page.
-fn noisy_pdf(n: usize) -> Vec<u8> {
+/// shrinks it, and `seed` picks it) at the pixels a page is drawn at: several MB of picture a page.
+fn noisy_pdf(n: usize, seed: u64) -> Vec<u8> {
     const SIDE: usize = 1120;
     let mut objects: Vec<Vec<u8>> = vec![
         b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
         format!("<</Type/Pages/Count {n}/Kids[{}]>>", (0..n).map(|i| format!("{} 0 R", 3 + i * 3)).collect::<Vec<_>>().join(" ")).into_bytes(),
     ];
-    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut x = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for i in 0..n {
         let (content, image) = (4 + i * 3, 5 + i * 3);
         objects.push(
@@ -54,16 +55,16 @@ fn noisy_pdf(n: usize) -> Vec<u8> {
     out
 }
 
-#[test]
-fn an_image_heavy_pdf_placed_on_a_public_server_reaches_everyone() {
-    let dir = TempDir::new("pdf-place");
+/// A board Ada published on a server open to the public, with its default settings, and Bo in
+/// its session.
+fn public_board(dir: &TempDir) -> (crate::Running, Session, Session) {
     let cfg = Config {
         open_publish: true,
         operator_contact: "abuse@example.com".into(),
         terms_url: "https://example.com/terms".into(),
         ..config(dir.path())
     };
-    let mut server = crate::start(&cfg).unwrap();
+    let server = crate::start(&cfg).unwrap();
     let mut a = session("Ada");
     a.execute("file.newBoard", &json!({})).unwrap();
     a.execute("collab.publish", &json!({"server": format!("ws://{}/", server.addr()), "name": "Scans"})).unwrap();
@@ -71,21 +72,50 @@ fn an_image_heavy_pdf_placed_on_a_public_server_reaches_everyone() {
     let link = a.live().published.clone().unwrap().edit;
     let mut b = join(&link, "Bo");
     pump(&mut [&mut a, &mut b], "Bo in", |s| live(s[1]));
+    (server, a, b)
+}
 
+/// Every picture of Ada's board reaches Bo, and both are still in the session.
+fn all_pictures_arrive(a: &mut Session, b: &mut Session) {
+    let pictures: Vec<String> = a.doc().unwrap().images.keys().cloned().collect();
+    pump(&mut [a, b], "the pages at Bo's", |s| {
+        let theirs = &s[1].doc().unwrap().images;
+        pictures.iter().all(|k| theirs.get(k).and_then(|d| d.bytes()).is_some())
+    });
+    assert!(live(a) && live(b), "{} {}", a.live_summary(), b.live_summary());
+}
+
+#[test]
+fn an_image_heavy_pdf_placed_on_a_public_server_reaches_everyone() {
+    let dir = TempDir::new("pdf-place");
+    let (mut server, mut a, mut b) = public_board(&dir);
     let path = dir.path().join("scans.pdf");
-    std::fs::write(&path, noisy_pdf(4)).unwrap();
+    std::fs::write(&path, noisy_pdf(4, 0)).unwrap();
     let out = a.execute("board.placePdf", &json!({"path": path.to_string_lossy()})).unwrap();
     let placed = out["ids"].as_array().unwrap().len();
     assert!(placed > 0 && placed < 4, "stopped at what the server takes: {out}");
     assert!(out["warnings"][0].as_str().unwrap().contains("MB"), "{out}");
+    assert_eq!(a.doc().unwrap().images.len(), placed);
+    all_pictures_arrive(&mut a, &mut b);
+    server.stop();
+}
 
-    // Every picture arrives, and the session that placed them is still in it.
-    let pictures: Vec<String> = a.doc().unwrap().images.keys().cloned().collect();
-    assert_eq!(pictures.len(), placed);
-    pump(&mut [&mut a, &mut b], "the pages at Bo's", |s| {
-        let theirs = &s[1].doc().unwrap().images;
-        pictures.iter().all(|k| theirs.get(k).and_then(|d| d.bytes()).is_some())
-    });
-    assert!(live(&a) && live(&b), "{} {}", a.live_summary(), b.live_summary());
+#[test]
+fn image_heavy_pdfs_placed_in_one_batch_on_a_public_server_reach_everyone() {
+    let dir = TempDir::new("pdf-batch");
+    let (mut server, mut a, mut b) = public_board(&dir);
+    // The batch's edits go out in one message: the second PDF gets what the first left.
+    let step = |n: usize, seed: u64| {
+        let path = dir.path().join(format!("scans-{seed}.pdf"));
+        std::fs::write(&path, noisy_pdf(n, seed)).unwrap();
+        json!({"command": "board.placePdf", "params": {"path": path.to_string_lossy(), "x": 0, "y": 0}})
+    };
+    let out = a.execute("command.batch", &json!({"commands": [step(1, 1), step(3, 2)]})).unwrap();
+    let placed: Vec<usize> = (0..2).map(|i| out[i]["ids"].as_array().unwrap().len()).collect();
+    // Alone, the second PDF would place two pages.
+    assert_eq!(placed, [1, 1], "stopped at what the server takes: {out}");
+    assert!(out[1]["warnings"][0].as_str().unwrap().contains("MB"), "{out}");
+    assert_eq!(a.doc().unwrap().images.len(), placed.iter().sum::<usize>());
+    all_pictures_arrive(&mut a, &mut b);
     server.stop();
 }

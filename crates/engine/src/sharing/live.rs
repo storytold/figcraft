@@ -285,6 +285,12 @@ impl Live {
         self.client.is_some()
     }
 
+    /// The document as the session last sent it: edits since then (a group of commands holds
+    /// them) go out together in the next message.
+    pub(crate) fn synced(&self) -> Option<&Arc<Document>> {
+        self.synced.as_ref()
+    }
+
     /// Where your changes stand on their way to the server; `None` when nothing of yours goes to
     /// one (no session, a session this app hosts, or one you only view).
     pub fn upload(&self) -> Option<Upload> {
