@@ -921,6 +921,20 @@ fn the_measurement_tool_starts_a_new_one_on_an_edge_already_measured() {
     let all = &doc.node(a).unwrap().measurements;
     assert_eq!(all[0], kept, "the kept one is unchanged");
     assert!(all.len() + doc.node(b).unwrap().measurements.len() > 1, "a new one is kept");
+    // The tool still chosen, a right-click on the new one's line opens its menu, not the canvas's,
+    // and leaves the selection as it was.
+    assert_eq!(u.app.session.tool.tool, figcraft_engine::ToolId::Measure);
+    let new = crate::dev_mode::saved_lines(&u.app)
+        .find(|(l, g)| g.label.is_some() && !matches!(l.what, crate::dev_mode::Picked::Measurement(from, 0, _) if from == a))
+        .map(|(_, g)| u.app.to_screen((g.x0 + g.x1) / 2.0, (g.y0 + g.y1) / 2.0))
+        .expect("the new one's line");
+    let selected = u.app.session.selection();
+    let right = |pressed| egui::Event::PointerButton { pos: new, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    u.frame(vec![egui::Event::PointerMoved(new), right(true)]);
+    u.frame(vec![right(false)]);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(crate::live_tests::has_text(&shapes, "Remove measurement"), "its menu is open");
+    assert_eq!(u.app.session.selection(), selected, "the selection is unchanged");
 }
 
 #[test]

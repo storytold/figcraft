@@ -641,11 +641,13 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
         }
         return true;
     }
-    // Only the Move tool takes them: every other tool (a shape, the pen, a new measurement, the
-    // hand) keeps its press, even over a callout or a kept measurement. A press lets go of the
-    // picked one all the same.
-    if app.session.tool.tool != figcraft_engine::ToolId::Move {
-        if pressed || secondary {
+    // Only the Move tool takes a press or the hover: every other tool (a shape, the pen, a new
+    // measurement, the hand) keeps its press, even over a callout or a kept measurement, and lets
+    // go of the picked one all the same. A right-click on one still opens its menu with any tool
+    // (its release kept from the canvas, whose own menu opens then).
+    let right = secondary || ctx.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
+    if app.session.tool.tool != figcraft_engine::ToolId::Move && (pressed || !right) {
+        if pressed {
             (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
         }
         return false;
