@@ -3,10 +3,15 @@
 //! reactions, @mentions, read state, copy link), the new-comment composer, the Comments panel shown
 //! in place of the Design panel while the Comment tool is active (search, filter, sort, keyboard
 //! navigation) and pins on a presented frame. Every change goes through a `comment.*` command.
+//! A new message can carry images and GIFs (picked, pasted or dropped on its composer); a thread
+//! shows them as thumbnails that open larger.
+
+use std::collections::BTreeMap;
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
-use figcraft_doc::{Comment, Message, NodeId, mention_ranges};
+use figcraft_color::{ColorProfile, ImageFilters};
+use figcraft_doc::{Attachment, Comment, ImageData, Message, NodeId, mention_ranges};
 use figcraft_engine::ToolId;
 use figcraft_engine::cmd::comment::{self as cc, Filter, Query, Sort};
 use serde_json::{Value, json};
@@ -50,6 +55,20 @@ pub struct CommentUi {
     scroll_to_open: bool,
     /// The thread whose row the pointer is over in the Comments panel (its area shows).
     pub(crate) panel_hover: Option<u64>,
+    /// Images going with the message being written (the draft's, or the open thread's reply).
+    pub pending: Vec<Pending>,
+    /// The attachment shown larger: its image key and name.
+    pub viewing: Option<(String, String)>,
+}
+
+/// An image or GIF waiting to go with the message being written, checked as it was attached
+/// ([`cc::attachment_image`]).
+#[derive(Clone)]
+pub struct Pending {
+    pub name: String,
+    key: String,
+    data: ImageData,
+    profile: ColorProfile,
 }
 
 impl Default for CommentUi {
@@ -67,6 +86,8 @@ impl Default for CommentUi {
             drag: None,
             scroll_to_open: false,
             panel_hover: None,
+            pending: Vec::new(),
+            viewing: None,
         }
     }
 }
@@ -81,6 +102,8 @@ impl CommentUi {
     pub fn show(&mut self, id: u64) {
         if self.open != Some(id) {
             self.reply.clear();
+            self.pending.clear();
+            self.viewing = None;
         }
         self.open = Some(id);
         self.draft = None;
@@ -94,6 +117,20 @@ impl CommentUi {
         self.draft = None;
         self.editing = None;
         self.mention = MentionPick::default();
+        self.pending.clear();
+        self.viewing = None;
+    }
+
+    /// Drop the draft (with the images attached to it), if there is one.
+    pub fn discard_draft(&mut self) {
+        if self.draft.take().is_some() {
+            self.pending.clear();
+        }
+    }
+
+    /// Which composer the attached images go with: the open thread's reply, or the draft at its point.
+    fn composing(&self) -> (Option<u64>, Option<(u64, u64)>) {
+        (self.open, self.draft.as_ref().map(|(x, y, _)| (x.to_bits(), y.to_bits())))
     }
 }
 
@@ -568,13 +605,39 @@ pub fn focus_reply(ctx: &egui::Context, thread: u64, at: usize) {
     ctx.memory_mut(|m| m.request_focus(reply_id(thread)));
 }
 
+/// What a composer was asked to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    Nothing,
+    Post,
+    /// Pick an image file to attach.
+    Attach,
+}
+
 /// A text field with a send button: Enter posts (Shift+Enter starts a new line); typing `@` offers
-/// the names in `people` (arrows choose, Enter or Tab or a click inserts, Escape dismisses).
-/// Returns true when the text is posted.
-fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String], me: &str, pick: &mut MentionPick) -> bool {
+/// the names in `people` (arrows choose, Enter or Tab or a click inserts, Escape dismisses). With
+/// `pending` (a new message), the images going with it show above the field, each with a button
+/// that takes it off, and an image button asks to attach another; such a message may post with
+/// images and no text.
+fn composer(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    hint: &str,
+    people: &[String],
+    me: &str,
+    pick: &mut MentionPick,
+    mut pending: Option<&mut Vec<Pending>>,
+) -> Ask {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let mut submit = false;
+    let mut attach = false;
+    if let Some(list) = pending.as_deref_mut().filter(|l| !l.is_empty()) {
+        pending_row(ui, &t, list);
+        ui.add_space(6.0);
+    }
+    let has_images = pending.as_deref().is_some_and(|l| !l.is_empty());
     // The picker's keys and Enter, before the text field sees them.
     if ui.memory(|m| m.has_focus(id)) {
         if pick.field == Some(id) && pick.active() {
@@ -607,7 +670,7 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
                 .font(regular(12.0))
                 .frame(egui::Frame::NONE)
                 .desired_rows(1)
-                .desired_width(ui.available_width() - 30.0)
+                .desired_width(ui.available_width() - if pending.is_some() { 58.0 } else { 30.0 })
                 .show(ui);
             let resp = out.response.response;
             if !resp.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
@@ -616,8 +679,11 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
             if resp.has_focus() {
                 cursor = out.cursor_range.map(|r| r.primary.index.0);
             }
+            if pending.is_some() {
+                attach = icons::button(ui, Icon::Image, 24.0, false, tr("Attach image or GIF")).clicked();
+            }
             let (br, bresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-            let ready = !text.trim().is_empty();
+            let ready = !text.trim().is_empty() || has_images;
             ui.painter().circle_filled(br.center(), 12.0, if ready { ACCENT } else { t.hover });
             let c = br.center();
             let col = if ready { Color32::WHITE } else { t.icon_secondary };
@@ -681,7 +747,312 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
             *pick = MentionPick::default();
         }
     }
-    submit && !text.trim().is_empty()
+    if submit && (!text.trim().is_empty() || has_images) {
+        Ask::Post
+    } else if attach {
+        Ask::Attach
+    } else {
+        Ask::Nothing
+    }
+}
+
+/// The side of an attachment's thumbnail in a thread, and in a composer.
+const THUMB: f32 = 72.0;
+const PENDING_THUMB: f32 = 44.0;
+
+/// Image `key`'s picture as a texture about `side` points on its longer side, made once per image
+/// and size (the renderer's own decode); `None` when it can't be drawn.
+fn picture(
+    ctx: &egui::Context,
+    key: &str,
+    data: Option<&ImageData>,
+    profile: ColorProfile,
+    side: f32,
+    frame: (usize, f64),
+) -> Option<egui::TextureHandle> {
+    type Textures = egui::cache::FramePublisher<Id, egui::TextureHandle>;
+    let px = (side * ctx.pixels_per_point()).ceil().max(1.0);
+    let id = Id::unique(("comment_attachment_picture", key, px as u32, profile, frame.0));
+    let kept = ctx.memory_mut(|m| m.caches.cache::<Textures>().get(&id).cloned());
+    let tex = match kept {
+        Some(texture) => texture,
+        None => {
+            let filters = ImageFilters::default();
+            let pm = if frame.0 == 0 {
+                figcraft_render::images::shown(key, data, &filters, profile, f64::from(px))?
+            } else {
+                figcraft_render::images::frame_at(key, data, &filters, profile, frame.1)?
+            };
+            ctx.load_texture("comment-attachment", crate::render_worker::screen_image(&pm, profile), egui::TextureOptions::LINEAR)
+        }
+    };
+    ctx.memory_mut(|m| m.caches.cache::<Textures>().set(id, tex.clone()));
+    Some(tex)
+}
+
+/// The part of a `w`×`h` picture a square thumbnail shows: its middle, cut to a square.
+pub(crate) fn square_uv(w: f32, h: f32) -> Rect {
+    let (w, h) = (w.max(1.0), h.max(1.0));
+    let (u, v) = if w > h { ((1.0 - h / w) / 2.0, 0.0) } else { (0.0, (1.0 - w / h) / 2.0) };
+    Rect::from_min_max(pos2(u, v), pos2(1.0 - u, 1.0 - v))
+}
+
+/// A square thumbnail of `side` at the next place in `ui`; a placeholder when the picture can't be
+/// drawn.
+fn thumbnail(ui: &mut Ui, t: &Tokens, tex: Option<&egui::TextureHandle>, side: f32, sense: Sense) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(side, side), sense);
+    let cr = CornerRadius::same(6);
+    match tex {
+        Some(tex) => {
+            let [w, h] = tex.size();
+            egui::Image::new((tex.id(), r.size())).uv(square_uv(w as f32, h as f32)).corner_radius(cr).paint_at(ui, r);
+        }
+        None => {
+            ui.painter().rect_filled(r, cr, t.field);
+            icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(20.0, 20.0)), Icon::Image, t.icon_secondary);
+        }
+    }
+    let stroke = if resp.has_focus() { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, t.border) };
+    ui.painter().rect_stroke(r, cr, stroke, StrokeKind::Inside);
+    resp
+}
+
+/// An attachment's name as people read it (a pasted image has none).
+fn shown_name(name: &str) -> &str {
+    if name.is_empty() { tr("Pasted image") } else { name }
+}
+
+/// The images going with a new message, each with a button that takes it off.
+fn pending_row(ui: &mut Ui, t: &Tokens, list: &mut Vec<Pending>) {
+    let ctx = ui.ctx().clone();
+    let mut remove = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (i, p) in list.iter().enumerate() {
+            let name = shown_name(&p.name);
+            let tex = picture(&ctx, &p.key, Some(&p.data), p.profile, PENDING_THUMB, (0, 0.0));
+            let resp = thumbnail(ui, t, tex.as_ref(), PENDING_THUMB, Sense::hover());
+            crate::a11y::image(&resp, &trf("Attached image {name}", &[("name", &name)]));
+            let xr = Rect::from_center_size(resp.rect.right_top() + vec2(-8.0, 8.0), vec2(14.0, 14.0));
+            resp.on_hover_text(name);
+            let label = trf("Remove image {name}", &[("name", &name)]);
+            let x = ui.interact(xr, ui.scope_id().with(("comment_pending_remove", i)), Sense::click());
+            ui.painter().circle_filled(xr.center(), 7.0, if x.hovered() { t.text } else { t.text_secondary });
+            icons::paint(ui.painter(), xr.shrink(3.0), Icon::Close, t.panel);
+            crate::a11y::named_button(&x, &label);
+            if x.on_hover_text(label).clicked() {
+                remove = Some(i);
+            }
+        }
+    });
+    if let Some(i) = remove {
+        list.remove(i);
+    }
+}
+
+/// A message's attachments as thumbnails; the one clicked, to open larger.
+fn attachment_row(ui: &mut Ui, cx: &ThreadCtx, m: &Message, indent: f32) -> Option<(String, String)> {
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    let mut open = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(indent);
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for a in &m.attachments {
+            let name = shown_name(&a.name);
+            let tex = picture(&ctx, &a.image, cx.images.get(&a.image), cx.profile, THUMB, (0, 0.0));
+            let resp = thumbnail(ui, &t, tex.as_ref(), THUMB, Sense::click());
+            crate::a11y::named_button(&resp, &trf("Open image {name}", &[("name", &name)]));
+            if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                open = Some((a.image.clone(), a.name.clone()));
+            }
+        }
+    });
+    open
+}
+
+/// The open attachment, larger, over the window (an animated GIF plays): its name and a close
+/// button above it. Escape, the button or a click outside closes it.
+fn viewer(app: &mut FigApp, ctx: &egui::Context) {
+    let Some((key, name)) = app.ui.comments.viewing.clone() else { return };
+    let Ok(doc) = app.session.doc() else { return };
+    let (data, profile) = (doc.images.get(&key).cloned(), doc.color_profile);
+    let t = Tokens::get(ctx);
+    let room = (ctx.content_rect().size() * 0.8 - vec2(0.0, 40.0)).max(vec2(1.0, 1.0));
+    let (w, h) = data.as_ref().map_or((320.0, 240.0), |d| (d.width.max(1) as f32, d.height.max(1) as f32));
+    let size = vec2(w, h) * (room.x / w).min(room.y / h);
+    let filters = ImageFilters::default();
+    // An animated GIF's frame for now, and when the next one is due.
+    let now = ctx.input(|i| i.time);
+    let (frame, next) = figcraft_render::images::animation(&key, data.as_ref(), &filters, profile).map_or((0, f64::INFINITY), |a| a.at(now));
+    let tex = picture(ctx, &key, data.as_ref(), profile, size.x.max(size.y), (frame, now));
+    if next.is_finite() {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(next.max(0.01)));
+    }
+    let name = shown_name(&name).to_string();
+    let mut close = false;
+    let modal = egui::Modal::new(Id::unique("comment_attachment_view")).frame(popover_frame(&t)).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&name).font(semibold(12.0)).color(t.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = icons::button(ui, Icon::Close, 24.0, false, tr("Close")).clicked();
+            });
+        });
+        ui.add_space(8.0);
+        let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
+        crate::a11y::image(&resp, &trf("Attached image {name}", &[("name", &name)]));
+        match &tex {
+            Some(tex) => {
+                ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                ui.painter().rect_filled(r, CornerRadius::same(6), t.field);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, tr("This image can't be shown"), regular(12.0), t.text_secondary);
+            }
+        }
+    });
+    if close || modal.should_close() {
+        app.ui.comments.viewing = None;
+    }
+}
+
+/// Check file `bytes` (named `name`; empty for a pasted image) as an attachment and add it to the
+/// message being written, or say why it can't go.
+fn attach(app: &mut FigApp, name: String, bytes: Vec<u8>) {
+    if app.ui.comments.pending.len() >= Attachment::MAX_PER_MESSAGE {
+        app.toast(trf("At most {count} images go with one message", &[("count", &Attachment::MAX_PER_MESSAGE)]));
+        return;
+    }
+    let profile = app.session.doc().map(|d| d.color_profile).unwrap_or_default();
+    match cc::attachment_image(shown_name(&name), bytes, profile) {
+        Ok((_, data)) if data.byte_len() + app.ui.comments.pending.iter().map(|p| p.data.byte_len()).sum::<u64>() > Attachment::MAX_BYTES => {
+            app.toast(trf("The images in one message may total at most {size} MB", &[("size", &(Attachment::MAX_BYTES >> 20))]));
+        }
+        Ok((key, data)) => app.ui.comments.pending.push(Pending { name, key, data, profile }),
+        Err(why) => app.toast(why),
+    }
+}
+
+/// Ask for an image file to attach to the message being written (still that message's when the
+/// pick comes back, or it is left out).
+fn pick_image(app: &mut FigApp) {
+    let composing = app.ui.comments.composing();
+    app.pick_file(tr("Attach image or GIF"), &crate::colorpicker::IMAGE_FILES, true, move |app, file| {
+        if app.ui.comments.composing() != composing {
+            return;
+        }
+        let name = match (file["name"].as_str(), file["path"].as_str()) {
+            (Some(n), _) => n.to_string(),
+            (None, Some(p)) => std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            _ => String::new(),
+        };
+        match cc::attachment_bytes(&file, shown_name(&name)) {
+            Ok(bytes) => attach(app, name, bytes),
+            Err(why) => app.toast(why),
+        }
+    });
+}
+
+/// Images pasted into the composer field `field`, or dropped on its popover `area`, go with the
+/// message being written.
+fn take_images(app: &mut FigApp, ctx: &egui::Context, field: Id, area: Rect) {
+    // A control-channel frame never reads the person's clipboard.
+    if ctx.memory(|m| m.has_focus(field))
+        && !app.control_synthetic
+        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)) || crate::menus::is_paste_key(e)))
+    {
+        if let Some(path) = app.services.clipboard_image_file() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match figcraft_engine::file_access::read_capped(&path, Attachment::MAX_BYTES) {
+                Ok(bytes) => attach(app, name, bytes),
+                Err(e) => app.toast(e.to_string()),
+            }
+        } else if let Some(bytes) = app.services.clipboard_get_png().or_else(|| crate::menus::encoded_clipboard_image(app)) {
+            attach(app, String::new(), bytes);
+        }
+    }
+    take_drop(app, ctx, area);
+}
+
+/// Claim image drops over the open composer before the canvas handles other files.
+pub(super) fn take_composer_drop(app: &mut FigApp, ctx: &egui::Context) {
+    if ctx.input(|i| i.raw.dropped_files.is_empty()) {
+        return;
+    }
+    let composer = if app.ui.comments.draft.is_some() {
+        "comment_draft"
+    } else if app.ui.comments.open.is_some() {
+        "comment_thread"
+    } else {
+        return;
+    };
+    if let Some(area) = ctx.memory(|m| m.area_rect(Id::unique(composer))) {
+        take_drop(app, ctx, area);
+    }
+}
+
+fn take_drop(app: &mut FigApp, ctx: &egui::Context, area: Rect) {
+    use crate::services::Picked;
+    let files = crate::open::take_dropped(ctx, area, &crate::colorpicker::IMAGE_FILES);
+    if files.is_empty() {
+        return;
+    }
+    if app.ui.comments.pending.len() + files.len() > Attachment::MAX_PER_MESSAGE {
+        app.toast(trf("At most {count} images go with one message", &[("count", &Attachment::MAX_PER_MESSAGE)]));
+        return;
+    }
+    let composing = app.ui.comments.composing();
+    app.start_pick(
+        move |_| {
+            Box::pin(async move {
+                let mut results = Vec::new();
+                let mut remaining = Attachment::MAX_BYTES;
+                for file in files {
+                    let path = file.path();
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    #[cfg(target_arch = "wasm32")]
+                    if file.web_file().is_some_and(|f| f.size() > remaining as f64) {
+                        results.push(Err(trf("The images in one message may total at most {size} MB", &[("size", &(Attachment::MAX_BYTES >> 20))])));
+                        continue;
+                    }
+                    let bytes = if path.is_absolute() {
+                        figcraft_engine::file_access::read_capped(path, remaining).map_err(|e| e.to_string())
+                    } else {
+                        crate::dropped_bytes(&file, &name).await
+                    };
+                    results.push(bytes.and_then(|bytes| {
+                        remaining = remaining.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                            trf("The images in one message may total at most {size} MB", &[("size", &(Attachment::MAX_BYTES >> 20))])
+                        })?;
+                        Ok((name, bytes))
+                    }));
+                }
+                Some(Picked::Several(results))
+            })
+        },
+        true,
+        move |app, picked| {
+            if app.ui.comments.composing() == composing
+                && let Picked::Several(files) = picked
+            {
+                for file in files {
+                    match file {
+                        Ok((name, bytes)) => attach(app, name, bytes),
+                        Err(why) => app.toast(why),
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// `{data, name}` for each image going with the message being written, as `comment.add` and
+/// `comment.reply` take them.
+fn pending_params(list: &[Pending]) -> Vec<Value> {
+    use base64::Engine as _;
+    list.iter()
+        .filter_map(|p| Some(json!({"data": base64::engine::general_purpose::STANDARD.encode(p.data.bytes()?.as_slice()), "name": p.name})))
+        .collect()
 }
 
 /// What the thread popover asked for.
@@ -692,6 +1063,9 @@ enum Act {
     CopyForAi,
     MarkUnread,
     Edit(usize, String),
+    /// Open an attachment larger: its image key and name.
+    View(String, String),
+    Attach,
 }
 
 /// `{id, reply?}` naming a message of a thread (index 0: the first message).
@@ -735,6 +1109,9 @@ struct ThreadCtx<'a> {
     c: &'a Comment,
     me: &'a str,
     people: &'a [String],
+    /// The images its messages attach, by key, and the colour space they show in.
+    images: &'a BTreeMap<String, ImageData>,
+    profile: ColorProfile,
 }
 
 /// One message: author, time, its buttons on hover (react; edit and delete when it's yours), the
@@ -816,7 +1193,7 @@ fn message(
                 ui.horizontal(|ui| {
                     ui.add_space(indent);
                     ui.vertical(|ui| {
-                        if composer(ui, Id::unique(("comment_edit", id, i)), text, tr("Edit comment"), cx.people, cx.me, pick) {
+                        if composer(ui, Id::unique(("comment_edit", id, i)), text, tr("Edit comment"), cx.people, cx.me, pick, None) == Ask::Post {
                             let mut p = message_params(id, i);
                             p["text"] = json!(text.trim());
                             *act = Some(Act::Run("comment.edit", p));
@@ -832,6 +1209,12 @@ fn message(
                     names.push(cx.me);
                     ui.add(egui::Label::new(rich_text(&m.text, &names, t.text, t.accent_text, ui.available_width())).wrap());
                 });
+            }
+        }
+        if !m.attachments.is_empty() {
+            ui.add_space(4.0);
+            if let Some((key, name)) = attachment_row(ui, cx, m, indent) {
+                *act = Some(Act::View(key, name));
             }
         }
         if !m.reactions.is_empty() {
@@ -916,7 +1299,8 @@ fn escape(app: &mut FigApp, ctx: &egui::Context) -> bool {
     if (cu.open.is_none() && cu.draft.is_none()) || cu.mention.active() || !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         return false;
     }
-    if cu.editing.take().is_some() {
+    // An attachment shown larger closes first.
+    if cu.viewing.take().is_some() || cu.editing.take().is_some() {
         return false;
     }
     cu.close();
@@ -935,16 +1319,26 @@ fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect,
     let people = app.session.doc().map(|d| d.comment_people()).unwrap_or_default();
     let me = me(app);
     let mut pick = std::mem::take(&mut app.ui.comments.mention);
-    let mut post = false;
-    egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(at, bounds)).show(ctx, |ui| {
+    let mut pending = std::mem::take(&mut app.ui.comments.pending);
+    let field = Id::unique("comment_draft_text");
+    let mut ask = Ask::Nothing;
+    let area = egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(at, bounds)).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
             ui.set_width(POPOVER_W - 24.0);
-            post = composer(ui, Id::unique("comment_draft_text"), &mut text, tr("Add a comment"), &people, &me, &mut pick);
+            ask = composer(ui, field, &mut text, tr("Add a comment"), &people, &me, &mut pick, Some(&mut pending));
         });
     });
     app.ui.comments.mention = pick;
-    if post {
+    app.ui.comments.pending = pending;
+    take_images(app, ctx, field, area.response.rect);
+    if ask == Ask::Attach {
+        pick_image(app);
+    }
+    if ask == Ask::Post {
         let mut params = json!({"x": x, "y": y, "text": text.trim(), "anchor": true});
+        if !app.ui.comments.pending.is_empty() {
+            params["attachments"] = json!(pending_params(&app.ui.comments.pending));
+        }
         if let (Some((page, frame)), Some(o)) = (target, params.as_object_mut()) {
             o.insert("page".into(), json!(page));
             o.insert("within".into(), json!(frame));
@@ -999,12 +1393,14 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     if c.is_unread(&me) && !previewing {
         app.run("comment.markRead", json!({"id": id}));
     }
+    let Ok(doc) = app.session.doc() else { return };
     let mut reply = std::mem::take(&mut app.ui.comments.reply);
     let mut editing = app.ui.comments.editing.take().filter(|e| e.0 == id && c.message(e.1).is_some());
     let mut pick = std::mem::take(&mut app.ui.comments.mention);
+    let mut pending = std::mem::take(&mut app.ui.comments.pending);
     let mut act: Option<Act> = None;
-    let cx = ThreadCtx { c: &c, me: &me, people: &people };
-    egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(popover_pos(anchor, bounds)).show(ctx, |ui| {
+    let cx = ThreadCtx { c: &c, me: &me, people: &people, images: &doc.images, profile: doc.color_profile };
+    let area = egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(popover_pos(anchor, bounds)).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
             ui.set_width(POPOVER_W - 24.0);
             // Header: resolve, more, close.
@@ -1049,16 +1445,28 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                     message(ui, &cx, i, m, &mut editing, &mut pick, &mut act);
                 }
             });
-            if composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick) {
-                act = Some(Act::Run("comment.reply", json!({"id": id, "text": reply.trim()})));
+            match composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick, Some(&mut pending)) {
+                Ask::Post => {
+                    let mut p = json!({"id": id, "text": reply.trim()});
+                    if !pending.is_empty() {
+                        p["attachments"] = json!(pending_params(&pending));
+                    }
+                    act = Some(Act::Run("comment.reply", p));
+                }
+                Ask::Attach => act = Some(Act::Attach),
+                Ask::Nothing => {}
             }
         });
     });
     app.ui.comments.reply = reply;
     app.ui.comments.editing = editing;
     app.ui.comments.mention = pick;
+    app.ui.comments.pending = pending;
+    take_images(app, ctx, reply_id(id), area.response.rect);
     match act {
         Some(Act::Close) => app.ui.comments.close(),
+        Some(Act::View(key, name)) => app.ui.comments.viewing = Some((key, name)),
+        Some(Act::Attach) => pick_image(app),
         Some(Act::Edit(i, text)) => {
             app.ui.comments.editing = Some((id, i, text));
             app.ui.comments.mention = MentionPick::default();
@@ -1080,7 +1488,10 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
             let thread_deleted = cmd == "comment.delete" && p.get("reply").is_none();
             if app.run(cmd, p).is_some() {
                 match cmd {
-                    "comment.reply" => app.ui.comments.reply.clear(),
+                    "comment.reply" => {
+                        app.ui.comments.reply.clear();
+                        app.ui.comments.pending.clear();
+                    }
                     "comment.edit" => {
                         app.ui.comments.editing = None;
                         app.ui.comments.mention = MentionPick::default();
@@ -1092,6 +1503,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
         }
         None => {}
     }
+    viewer(app, ctx);
 }
 
 // ---------------------------------------------------------------------------------------------

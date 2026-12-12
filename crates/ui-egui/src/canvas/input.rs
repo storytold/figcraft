@@ -120,6 +120,7 @@ pub(crate) fn swap_wheel(wheel: egui::Vec2, zoom: f32, shift: bool, speed: f32) 
 }
 
 fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui::Pos2>) {
+    super::comments::take_composer_drop(app, ctx);
     let dropped = ctx.input(|i| i.raw.dropped_files.clone());
     let mut refused = false;
     // The first image goes to the colour picker that shows an image; the rest to the canvas.

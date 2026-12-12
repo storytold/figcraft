@@ -352,6 +352,37 @@ impl Change {
         }
     }
 
+    /// Whether the batch `changes` only changes comment threads, what a comment link may send: the
+    /// threads ([`Self::is_comment`]) and the images their messages carry as attachments, each put
+    /// in the same batch as a thread that attaches it, content-addressed and no larger than an
+    /// attachment may be. Never an image removed or written under any other key.
+    pub(crate) fn only_comments(doc: &figcraft_doc::Document, changes: &[Change]) -> bool {
+        if !changes.iter().any(Change::is_image) {
+            return changes.iter().all(Change::is_comment);
+        }
+        let mut threads: Vec<figcraft_doc::Comment> = Vec::new();
+        for c in changes {
+            match c {
+                Change::Put { entry: Entry::Comment(_), value } => threads.extend(value.read::<figcraft_doc::Comment>("comment").ok()),
+                Change::SetDoc { prop: DocProp::Comments, value } => {
+                    threads.extend(value.read::<Vec<figcraft_doc::Comment>>("comments").unwrap_or_default())
+                }
+                _ => {}
+            }
+        }
+        let attached: std::collections::BTreeSet<&str> =
+            threads.iter().flat_map(figcraft_doc::Comment::messages).flat_map(|m| &m.attachments).map(|a| a.image.as_str()).collect();
+        changes.iter().all(|c| match c {
+            Change::Put { entry: Entry::Image(key), value } => {
+                figcraft_doc::ImageData::claims_content_hash(key)
+                    && attached.contains(key.as_str())
+                    && crate::docprops::image_within(key, value, figcraft_doc::Attachment::MAX_BYTES)
+                        .is_ok_and(|image| doc.images.get(key).is_none_or(|old| (old.width, old.height) == (image.width, image.height)))
+            }
+            c => c.is_comment(),
+        })
+    }
+
     /// Whether this writes the file's design review settings: a batch carrying one can't be read
     /// by a peer that doesn't announce [`crate::message::DESIGN_REVIEW`], so the server keeps it
     /// out of what it sends them ([`Reads::keep`]).

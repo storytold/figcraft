@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 
-use figcraft_doc::{Comment, Document, Message, Node, NodeId, NodeKind, geom, mentions};
+use figcraft_doc::{Attachment, Comment, Document, ImageData, Message, Node, NodeId, NodeKind, geom, mentions};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
@@ -322,6 +322,98 @@ fn text(cmd: &str, p: &Value) -> crate::Result<String> {
     Ok(t.trim().to_string())
 }
 
+/// A new message's text: as [`text`], but it may be left out or empty when images go with it.
+fn new_text(cmd: &str, p: &Value, attached: &[Attachment]) -> crate::Result<String> {
+    if attached.is_empty() {
+        return text(cmd, p);
+    }
+    match get(p, "text") {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(_) => Ok(req_string(cmd, p, "text")?.trim().to_string()),
+    }
+}
+
+/// The file `bytes` (named `which` in what it says) as a comment attachment keeps them: their
+/// content hash and the image, decoded once to prove it reads (the decode is the renderer's own,
+/// cached for `profile`, so drawing it next doesn't repeat it). Why not, for a file larger than
+/// [`Attachment::MAX_BYTES`] (kept, too: a camera raw file is kept developed), a video, or one
+/// that isn't an image FigCraft reads or is damaged. The composer checks a file with it as it is
+/// attached; `comment.add` and `comment.reply` check it again.
+pub fn attachment_image(which: &str, bytes: Vec<u8>, profile: figcraft_color::ColorProfile) -> Result<(String, ImageData), String> {
+    const MB: u64 = 1024 * 1024;
+    let too_big = |len: usize| {
+        let len = len as u64;
+        (len > Attachment::MAX_BYTES)
+            .then(|| format!("{which} is {} MB: an attachment may be at most {} MB", len.div_ceil(MB), Attachment::MAX_BYTES / MB))
+    };
+    if let Some(why) = too_big(bytes.len()) {
+        return Err(why);
+    }
+    if figcraft_format::video::size(&bytes).is_some() {
+        return Err(format!("{which} is a video: attach an image or a GIF"));
+    }
+    figcraft_render::images::validate_gif(&bytes).map_err(|e| format!("{which}: {e}"))?;
+    let (bytes, w, h) = figcraft_format::prepare_image(bytes).map_err(|e| format!("{which}: {e}"))?;
+    if let Some(why) = too_big(bytes.len()) {
+        return Err(why);
+    }
+    let hash = figcraft_format::image_hash(&bytes);
+    let data = ImageData::new(std::sync::Arc::new(bytes), w, h);
+    if figcraft_render::images::get(&hash, Some(&data), &figcraft_color::ImageFilters::default(), profile).is_none() {
+        return Err(format!("{which} can't be read: the file is damaged or too large"));
+    }
+    Ok((hash, data))
+}
+
+/// Read one attachment within its encoded file budget, whether picked locally or sent as base64.
+pub fn attachment_bytes(item: &Value, which: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    if let Some(data) = get(item, "data").and_then(Value::as_str) {
+        let encoded = data.split_once(',').map_or(data, |(_, body)| body).trim();
+        if encoded.len() as u64 > Attachment::MAX_BYTES.div_ceil(3) * 4 {
+            return Err(format!("{which}: an attachment may be at most {} MB", Attachment::MAX_BYTES >> 20));
+        }
+        return base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|e| format!("{which}: {e}"));
+    }
+    if let Some(path) = get(item, "path").and_then(Value::as_str) {
+        return crate::file_access::read_capped(path, Attachment::MAX_BYTES).map_err(|e| e.to_string());
+    }
+    Err(format!("{which}: pass image data (base64) or a path"))
+}
+
+/// The images and GIFs a new message carries (`attachments`: `[{data (base64) | path, name?}]`),
+/// added to the file's images; one that [`attachment_image`] refuses fails the command, saying why.
+fn attachments(cmd: &str, s: &mut Session, p: &Value) -> crate::Result<Vec<Attachment>> {
+    let list = match get(p, "attachments") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(bad(cmd, "`attachments` must be a list of {data | path, name?}")),
+    };
+    if list.len() > Attachment::MAX_PER_MESSAGE {
+        return Err(bad(cmd, format!("at most {} images go with one message", Attachment::MAX_PER_MESSAGE)));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    let mut total = 0;
+    for (i, item) in list.iter().enumerate() {
+        // Only a path's file name: the rest says where the file was on this computer.
+        let given = string(item, "name")
+            .or_else(|| string(item, "path").and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned())));
+        let name: String = given.unwrap_or_default().chars().filter(|c| !c.is_control()).take(Attachment::MAX_NAME).collect();
+        let name = name.trim().to_string();
+        let which = if name.is_empty() { format!("attachment {}", i + 1) } else { name.clone() };
+        let bytes = attachment_bytes(item, &which).map_err(|why| bad(cmd, why))?;
+        let (image, data) = attachment_image(&which, bytes, s.doc()?.color_profile).map_err(|why| bad(cmd, why))?;
+        total += data.byte_len();
+        if total > Attachment::MAX_BYTES {
+            return Err(bad(cmd, format!("{which}: the images in one message may total at most {} MB", Attachment::MAX_BYTES >> 20)));
+        }
+        let (width, height) = (data.width, data.height);
+        s.doc_mut()?.images.entry(image.clone()).or_insert(data);
+        out.push(Attachment { image, width, height, name });
+    }
+    Ok(out)
+}
+
 /// Refuse to change someone else's message.
 fn own(cmd: &str, m: &Message, who: &str, what: &str) -> crate::Result<()> {
     if m.author == who {
@@ -442,6 +534,7 @@ fn message_json(m: &Message, people: &[&str], user: &str, legacy_user: Option<&s
         "author": m.author, "agent": m.agent, "text": m.text, "created": m.created, "edited": m.edited,
         "reactions": m.reactions.iter().map(|r| json!({"emoji": r.emoji, "users": r.users})).collect::<Vec<_>>(),
         "mentions": named,
+        "attachments": m.attachments.iter().map(|a| json!({"image": a.image, "width": a.width, "height": a.height, "name": a.name})).collect::<Vec<_>>(),
     })
 }
 
@@ -734,13 +827,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "comment.add",
             "Add comment",
-            "{x, y, text, page?, author?, width?, height? (both: an area comment on the region of that size from x, y, its top-left corner, where the pin sits), anchor? (node id to pin to; true = innermost frame under the point, or under an area's middle), within? (with anchor true: search only inside this frame on the page, which is the anchor when no child holds the point)}",
+            "{x, y, text (may be left out when attachments go with it), attachments? ([{data (base64) | path, name?}]: images and GIFs, up to 10 images totaling at most 20 MB), page?, author?, width?, height? (both: an area comment on the region of that size from x, y, its top-left corner, where the pin sits), anchor? (node id to pin to; true = innermost frame under the point, or under an area's middle), within? (with anchor true: search only inside this frame on the page, which is the anchor when no child holds the point)}",
             true,
             |s, p| {
                 let x = req_num("comment.add", p, "x")?;
                 let y = req_num("comment.add", p, "y")?;
-                let text = text("comment.add", p)?;
                 let area = area_param("comment.add", p)?;
+                let attached = attachments("comment.add", s, p)?;
+                let text = new_text("comment.add", p, &attached)?;
                 let who = author(s, p);
                 let page = id(p, "page").unwrap_or(s.page()?);
                 let doc = s.doc()?;
@@ -758,7 +852,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     y: ly,
                     anchor,
                     area: None,
-                    first: new_message(s, who.clone(), text),
+                    first: Message { attachments: attached, ..new_message(s, who.clone(), text) },
                     resolved: false,
                     replies: Vec::new(),
                     read_by: None,
@@ -775,34 +869,49 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"id": id, "link": link(id)}))
             }
         ),
-        spec!("comment.reply", "Reply to comment", "{id | link, text, author?}", true, |s, p| {
-            let id = req_comment("comment.reply", s, p)?;
-            let who = author(s, p);
-            let r = new_message(s, who.clone(), text("comment.reply", p)?);
-            let c = s.doc_mut()?.comment_mut(id).ok_or_else(|| bad("comment.reply", "no comment"))?;
-            c.replies.push(r);
-            c.resolved = false;
-            c.touched_by(&who);
-            Ok(json!({"reply": c.replies.len() - 1}))
-        }),
-        spec!("comment.edit", "Edit comment", "{id | link, text, reply? (index; omit for the first message), author?}", true, |s, p| {
-            let id = req_comment("comment.edit", s, p)?;
-            let t = text("comment.edit", p)?;
-            let who = author(s, p);
-            let (i, same) = {
-                let c = s.doc()?.comment(id).ok_or_else(|| bad("comment.edit", "no comment"))?;
-                let i = message_index("comment.edit", c, p)?;
-                let m = c.message(i).ok_or_else(|| bad("comment.edit", "no message"))?;
-                own("comment.edit", m, &who, "edit this message")?;
-                (i, m.text == t)
-            };
-            // The same text is no edit (and no undo step).
-            if !same && let Some(m) = s.doc_mut()?.comment_mut(id).and_then(|c| c.message_mut(i)) {
-                m.text = t;
-                m.edited = now_secs().max(1);
+        spec!(
+            "comment.reply",
+            "Reply to comment",
+            "{id | link, text (may be left out when attachments go with it), attachments? (as comment.add), author?}",
+            true,
+            |s, p| {
+                let id = req_comment("comment.reply", s, p)?;
+                let who = author(s, p);
+                let attached = attachments("comment.reply", s, p)?;
+                let text = new_text("comment.reply", p, &attached)?;
+                let r = Message { attachments: attached, ..new_message(s, who.clone(), text) };
+                let c = s.doc_mut()?.comment_mut(id).ok_or_else(|| bad("comment.reply", "no comment"))?;
+                c.replies.push(r);
+                c.resolved = false;
+                c.touched_by(&who);
+                Ok(json!({"reply": c.replies.len() - 1}))
             }
-            ok()
-        }),
+        ),
+        spec!(
+            "comment.edit",
+            "Edit comment",
+            "{id | link, text (may be empty on a message with attachments), reply? (index; omit for the first message), author?}",
+            true,
+            |s, p| {
+                let id = req_comment("comment.edit", s, p)?;
+                let who = author(s, p);
+                let (i, same, t) = {
+                    let c = s.doc()?.comment(id).ok_or_else(|| bad("comment.edit", "no comment"))?;
+                    let i = message_index("comment.edit", c, p)?;
+                    let m = c.message(i).ok_or_else(|| bad("comment.edit", "no message"))?;
+                    own("comment.edit", m, &who, "edit this message")?;
+                    let t =
+                        if m.attachments.is_empty() { text("comment.edit", p)? } else { req_string("comment.edit", p, "text")?.trim().to_string() };
+                    (i, m.text == t, t)
+                };
+                // The same text is no edit (and no undo step).
+                if !same && let Some(m) = s.doc_mut()?.comment_mut(id).and_then(|c| c.message_mut(i)) {
+                    m.text = t;
+                    m.edited = now_secs().max(1);
+                }
+                ok()
+            }
+        ),
         spec!(
             "comment.react",
             "React to comment",

@@ -2845,7 +2845,7 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     // A control-channel frame never reads the person's clipboard.
     if app.chat.composer_focused
         && !app.control_synthetic
-        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)) || is_paste_key(e)))
+        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)) || crate::menus::is_paste_key(e)))
     {
         // Pasting into the composer attaches an image on the clipboard; text pastes as text.
         paste_image(app, ctx, true);
@@ -3179,10 +3179,6 @@ fn refresh_selection(app: &mut FigApp) {
             .collect(),
         Err(_) => Vec::new(),
     };
-}
-
-fn is_paste_key(e: &egui::Event) -> bool {
-    matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift)
 }
 
 /// Attach the clipboard's image. `quiet`: a paste of text is no error.
@@ -3561,19 +3557,7 @@ fn attach_render(app: &mut FigApp, ctx: &egui::Context) {
 
 /// Images dropped on the Agent panel are attached instead of placed on the canvas.
 fn take_dropped_images(app: &mut FigApp, ctx: &egui::Context, panel: egui::Rect) {
-    let over = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos())).is_some_and(|p| panel.contains(p));
-    if !over || ctx.input(|i| i.raw.dropped_files.is_empty()) {
-        return;
-    }
-    let image_ext = |p: &Path| {
-        p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
-    };
-    let dropped = ctx.input_mut(|i| {
-        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.raw.dropped_files).into_iter().partition(|f| image_ext(f.path()));
-        i.raw.dropped_files = rest;
-        mine
-    });
-    for f in dropped {
+    for f in crate::open::take_dropped(ctx, panel, &["png", "jpg", "jpeg", "webp", "gif"]) {
         let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("Dropped image").to_string());
         match f.bytes() {
             Ok(b) => app.chat.attach_png(ctx, name, &b),

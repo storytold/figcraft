@@ -139,6 +139,51 @@ fn a_commenter_changes_comment_threads_and_nothing_else() {
 }
 
 #[test]
+fn a_commenter_sends_the_images_its_messages_attach_and_no_others() {
+    use std::sync::Arc;
+
+    use figcraft_doc::{Attachment, ImageData};
+
+    let mut s = Server::new(base(), "", Limits::default());
+    let mut editor = join_as(&mut s, Access::Edit, &message::client_version());
+    let mut cy = join_as(&mut s, Access::Comment, &message::client_version());
+    let image = |n: u8| {
+        let bytes = vec![n; 64];
+        (crate::image_tests::sha256_hex(&bytes), ImageData::new(Arc::new(bytes), 4, 4))
+    };
+    let (key, data) = image(1);
+    let out = send(
+        &mut s,
+        &mut cy,
+        |d| {
+            let mut c = comment(d.new_comment_id(), d, "Like this?");
+            c.first.attachments.push(Attachment { image: key.clone(), width: 4, height: 4, name: "idea.png".into() });
+            d.comments.push(c);
+            d.images.insert(key.clone(), data.clone());
+        },
+        &mut [&mut editor],
+    );
+    assert!(accepted(&out), "{out:?}");
+    assert!(editor.document().images.contains_key(&key), "the attachment reaches the others");
+    assert_eq!(editor.document().comments[0].first.attachments[0].image, key);
+    // An image no message attaches, or the removal of one, is no comment change.
+    let (loose, loose_data) = image(2);
+    assert!(refused(&send(&mut s, &mut cy, |d| drop(d.images.insert(loose.clone(), loose_data.clone())), &mut [])));
+    assert!(refused(&send(&mut s, &mut cy, |d| drop(d.images.remove(&key)), &mut [])));
+    assert!(refused(&send(
+        &mut s,
+        &mut cy,
+        |d| {
+            d.comments[0].first.text.push('!');
+            d.images.get_mut(&key).unwrap().width += 1;
+        },
+        &mut []
+    )));
+    assert_eq!(s.document().images[&key].width, data.width);
+    assert!(s.document().images.contains_key(&key) && !s.document().images.contains_key(&loose));
+}
+
+#[test]
 fn a_client_that_cant_read_comment_links_joins_with_one_as_a_viewer() {
     let mut s = Server::new(base(), "", Limits::default());
     let mut old = join_as(&mut s, Access::Comment, "0.12.1 signals hosting");

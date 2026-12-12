@@ -216,7 +216,7 @@ fn document_level_data_round_trips() {
         anchor: None,
         // An area comment reaches the others with its region.
         area: Some([30.0, 0.0, 0.0, 40.0]),
-        first: Message { author: "Ada".into(), text: "Hi".into(), created: 1, edited: 0, reactions: vec![], agent: false },
+        first: Message::new("Ada", "Hi", 1),
         resolved: false,
         // An AI agent's reply reaches the others with its name and marker.
         replies: vec![Message { agent: true, ..Message::new("Claude (agent)", "Done", 2) }],

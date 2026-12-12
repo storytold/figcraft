@@ -939,3 +939,124 @@ fn copy_for_ai_skips_resolved_threads_in_the_panel_list() {
     assert!(!text.contains("Old resolved"), "{text}");
     assert!(text.contains("comment.reply") && text.contains("comment.resolve"), "{text}");
 }
+
+/// A small PNG.
+fn png() -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(12, 8, image::Rgba([40, 120, 200, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// Bounds of the accessible control with `role` and `label`.
+fn control(u: &mut Ui, role: egui::accesskit::Role, label: &str) -> Option<egui::Rect> {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes.iter().map(|(_, n)| n).find(|n| n.role() == role && n.label() == Some(label))?.bounds()?;
+    Some(egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+}
+
+/// Drop `files` (name, bytes) with the pointer at `at`.
+fn drop_files(u: &mut Ui, at: Pos2, files: &[(&str, Vec<u8>)]) {
+    use crate::devmode_tail_tests::DroppedBytes;
+    let dropped = files.iter().map(|(n, b)| Arc::new(DroppedBytes(std::path::PathBuf::from(n), b.clone())) as egui::DroppedFileHandle).collect();
+    u.time += 1.0 / 60.0;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, u.size)),
+        time: Some(u.time),
+        events: vec![Event::PointerMoved(at)],
+        dropped_files: dropped,
+        ..Default::default()
+    };
+    let app = &mut u.app;
+    app.before_input(&u.ctx);
+    let _ = u.ctx.run_ui(input, |ui| app.ui(ui));
+    u.frame(vec![]);
+}
+
+#[test]
+fn an_image_dropped_on_the_composer_goes_with_the_comment_and_a_damaged_one_is_refused() {
+    let mut u = Ui::new(Session::new());
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.run("tool.set", json!({"tool": "comment"}));
+    start_draft(&mut u.app, 100.0, 80.0);
+    u.frame(vec![]);
+    let composer = u.ctx.memory(|m| m.area_rect(egui::Id::unique("comment_draft"))).expect("the draft's composer");
+    let good = png();
+    let nodes = u.app.session.doc().unwrap().nodes().count();
+    drop_files(&mut u, composer.center(), &[("idea.png", good.clone()), ("broken.png", good[..good.len() - 12].to_vec())]);
+    assert_eq!(u.app.session.doc().unwrap().nodes().count(), nodes, "the drop belongs to the comment composer");
+    assert_eq!(comments(&u)["pending"], json!(["idea.png"]), "the damaged file is left out");
+    // Images alone post.
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let c = u.app.session.doc().unwrap().comments.last().expect("posted").clone();
+    assert_eq!(c.first.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["idea.png"]);
+    assert_eq!((comments(&u)["open"].as_u64(), comments(&u)["pending"].clone()), (Some(c.id), json!([])));
+}
+
+#[test]
+fn picking_an_image_adds_it_to_the_draft() {
+    struct Files;
+    impl Services for Files {
+        fn pick_open_contents(&mut self, _: &str, _: &[&str]) -> Option<crate::services::ContentsFuture> {
+            Some(Box::pin(std::future::ready(Some(Ok(("picked.png".into(), png()))))))
+        }
+    }
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(Files);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.run("tool.set", json!({"tool": "comment"}));
+    start_draft(&mut u.app, 100.0, 80.0);
+    let button = control(&mut u, egui::accesskit::Role::Button, "Attach image or GIF").expect("composer attachment button");
+    click(&mut u, button.center());
+    u.frame(vec![]);
+    assert_eq!(comments(&u)["pending"], json!(["picked.png"]));
+}
+
+#[test]
+fn pasting_clipboard_pixels_attaches_them_to_a_reply() {
+    struct Clipboard;
+    impl Services for Clipboard {
+        fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+            Some((1, 1, vec![40, 120, 200, 255]))
+        }
+    }
+    let mut s = Session::new();
+    let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Clipboard);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.ui.comments.show(id);
+    u.frames(2, Vec::new);
+    u.frame(vec![Event::Paste(String::new())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let c = u.app.session.doc().unwrap().comment(id).unwrap();
+    assert_eq!(c.replies.len(), 1);
+    assert_eq!(c.replies[0].attachments.len(), 1);
+}
+
+#[test]
+fn a_threads_image_opens_larger_and_escape_closes_it_before_the_thread() {
+    use base64::Engine as _;
+    let mut s = Session::new();
+    let data = base64::engine::general_purpose::STANDARD.encode(png());
+    let attachments = json!([{"data": data, "name": "idea.png"}]);
+    let c = s.execute("comment.add", &json!({"x": 100, "y": 100, "text": "Like this?", "author": "Sam", "attachments": attachments})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let image = s.doc().unwrap().comment(c).unwrap().first.attachments[0].image.clone();
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    click_pin(&mut u, 100.0, 100.0);
+    assert_eq!(comments(&u)["open"], c);
+    let thumb = control(&mut u, egui::accesskit::Role::Button, "Open image idea.png").expect("the thumbnail shows in the thread");
+    click(&mut u, thumb.center());
+    assert_eq!(comments(&u)["viewing"], image);
+    let viewer = control(&mut u, egui::accesskit::Role::Image, "Attached image idea.png").expect("the image is accessible in the viewer");
+    assert!(viewer.width() > thumb.width() && viewer.height() > thumb.height());
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!((comments(&u)["viewing"].clone(), comments(&u)["open"].as_u64()), (Value::Null, Some(c)));
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!(comments(&u)["open"], Value::Null);
+}

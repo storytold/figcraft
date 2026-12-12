@@ -704,7 +704,7 @@ impl Server {
                 let mut denied = true;
                 let result = match self.limited.get(&from) {
                     Some(Access::View) => Err(Error::Invalid(VIEW_ONLY.into())),
-                    Some(Access::Comment) if !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
+                    Some(Access::Comment) if !Change::only_comments(self.document(), &changes) => Err(Error::Invalid(COMMENT_ONLY.into())),
                     _ => {
                         denied = false;
                         self.accept(from, base_seq, &changes)

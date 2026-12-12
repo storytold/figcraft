@@ -21,6 +21,30 @@ pub struct Reaction {
     pub users: Vec<String>,
 }
 
+/// An image or GIF attached to a message. Its encoded bytes are one of the file's images
+/// ([`Document::images`]), under their content hash, so they save, reopen and sync like a
+/// layer's image.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// The image's key in [`Document::images`].
+    pub image: String,
+    /// Pixel size.
+    pub width: u32,
+    pub height: u32,
+    /// The file name it was attached under (empty: none, such as a pasted image).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+impl Attachment {
+    /// Maximum combined size of the encoded images on one message.
+    pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
+    /// The most attachments one message carries.
+    pub const MAX_PER_MESSAGE: usize = 10;
+    /// The longest file name kept (characters).
+    pub const MAX_NAME: usize = 120;
+}
+
 /// One message in a comment thread (the first one, or a reply).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -37,6 +61,9 @@ pub struct Message {
     /// Written by an AI agent (a command run for an MCP client), not by a person in the app.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent: bool,
+    /// Images and GIFs attached to it, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 /// A reply in a comment thread.
@@ -48,7 +75,7 @@ fn is_zero(v: &u64) -> bool {
 
 impl Message {
     pub fn new(author: impl Into<String>, text: impl Into<String>, created: u64) -> Self {
-        Self { author: author.into(), text: text.into(), created, edited: 0, reactions: Vec::new(), agent: false }
+        Self { author: author.into(), text: text.into(), created, edited: 0, reactions: Vec::new(), agent: false, attachments: Vec::new() }
     }
 
     /// `user` left the `emoji` reaction.

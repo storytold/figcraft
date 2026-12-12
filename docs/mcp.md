@@ -2359,6 +2359,12 @@ first one, or `reply`: an index into its replies; deleting the first message del
 `comment.react {id, emoji, reply?, on?}` (toggles your reaction), `comment.resolve {id, resolved?}`,
 `comment.move {id, x, y, anchor?}` (pins it to the frame under the new point unless `anchor: false`;
 an area comment's rectangle moves along with its pin, unchanged on the page).
+`comment.add` and `comment.reply` also take `attachments: [{data (base64) | path, name?}]`: images
+and GIFs that go with the message, up to 10 images totaling at most 20 MB, kept in the file as its images
+(they save, reopen and sync to a live session, a comment link's guests included); `text` may then be
+left out. A file that is too large, a video, or one that isn't an image FigCraft reads or is
+damaged refuses the command, naming the file and saying why, and nothing is added. Only a `path`'s
+file name is kept as the attachment's name.
 An agent comments under its own name, never the user's: every command an MCP client runs acts as
 that client's name from `initialize` (`clientInfo.title`, else `clientInfo.name`) with " (agent)"
 after it, e.g. "Claude (agent)", or "AI agent" when the client gave none. Its messages, reactions
@@ -2382,7 +2388,9 @@ unread (not an undo step). `comment.list {page? | "all", filter? (all|open|resol
 sort? (date|page), query?, frame?, mentions?}` returns the threads with their position, `area`
 (an area comment's `{width, height, corners}`: its side lengths and its four corners from the pin's,
 page units; null for a comment on a point), `frame`/`frameName`,
-`pageName`, `unread`, `link` and replies (with `edited` times and `reactions`). Each message, the
+`pageName`, `unread`, `link` and replies (with `edited` times and `reactions`); each message's
+`attachments` are `{image, width, height, name}` (`image`: its key among the file's images, its
+content hash). Each message, the
 first and every reply, has `mentions`: the names it @mentions by the rule the app highlights them
 with, `{name, known, you}` each. `known` means the file's people (`comment.people`, or you) have
 the name, spelt as they spell it; `you` means it names you (or `author`). `@Name` counts at the

@@ -296,10 +296,11 @@ impl Client {
         Ok(self.flush(&NoRecompute).pop())
     }
 
-    /// Whether `doc` differs from what this client shows only in comment threads (what a comment
-    /// link may send; nothing differing counts too).
+    /// Whether `doc` differs from what this client shows only in comment threads and the images
+    /// they attach (what a comment link may send, [`Change::only_comments`]; nothing differing
+    /// counts too).
     pub fn changes_only_comments(&self, doc: &Document) -> bool {
-        diff(self.view(), doc).is_ok_and(|d| d.changes.iter().all(Change::is_comment))
+        diff(self.view(), doc).is_ok_and(|d| Change::only_comments(self.document(), &d.changes))
     }
 
     /// Undo the user's last step that still changes something: write back the values it replaced

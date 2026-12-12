@@ -64,3 +64,18 @@ pub(crate) fn drop_overlay(ctx: &egui::Context, rect: egui::Rect, label: &str) {
     // Hovering sends no pointer events on every platform: keep the overlay current.
     ctx.request_repaint();
 }
+
+/// The files with one of `exts` (any case) dropped while the pointer is over `area`, taken from the
+/// frame's input so nothing else places them; the rest stay for others.
+pub(crate) fn take_dropped(ctx: &egui::Context, area: egui::Rect, exts: &[&str]) -> Vec<egui::DroppedFileHandle> {
+    let over = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos())).is_some_and(|p| area.contains(p));
+    if !over || ctx.input(|i| i.raw.dropped_files.is_empty()) {
+        return Vec::new();
+    }
+    let wanted = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e)));
+    ctx.input_mut(|i| {
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.raw.dropped_files).into_iter().partition(|f| wanted(f.path()));
+        i.raw.dropped_files = rest;
+        mine
+    })
+}

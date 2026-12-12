@@ -77,6 +77,8 @@ impl FigApp {
                 "search": self.ui.comments.search,
                 "editing": self.ui.comments.editing.as_ref().map(|e| [e.0, e.1 as u64]),
                 "mentions": self.ui.comments.mention.names(),
+                "pending": self.ui.comments.pending.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                "viewing": self.ui.comments.viewing.as_ref().map(|(key, _)| key),
             },
             "frameMs": self.ui.frame_ms,
             "renderMs": self.ui.render_ms,

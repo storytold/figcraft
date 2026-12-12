@@ -468,8 +468,10 @@ the annotations the canvas shows). `versionCompare` (`{from?, to?}`, version ids
 `frameTimes` and `repaintCauses` over). `notices` (true opens the tab bar's notifications list,
 refused in a view-only window, which has no tab bar; false closes it and marks every message read,
 `"clear"` empties it). Returns `ui.inspect` (which reports `stylePicker`,
-`stylePickerView`, `comments`: `open`, `draft`, `filter`, `sort`, `search`, `editing` and the
-`mentions` the picker offers, `devCompare` (`{id, mode, split, version}` or `null`), `devFocus` (the frame the
+`stylePickerView`, `comments`: `open`, `draft`, `filter`, `sort`, `search`, `editing`, the
+`mentions` the picker offers, `pending` (the names of the images going with the message being
+written; a pasted one's is empty) and `viewing` (the image key of the attachment shown larger, or
+`null`), `devCompare` (`{id, mode, split, version}` or `null`), `devFocus` (the frame the
 focus view shows, or `null`), `annotationFilter` and `notices`: `{open, unread, items}`, the
 session's messages newest first, each `{text, at, read}` with `at` in Unix seconds).
 

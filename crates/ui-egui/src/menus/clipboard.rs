@@ -393,7 +393,7 @@ fn with_pixel_size(png: Vec<u8>) -> Option<(Vec<u8>, (u32, u32))> {
     Some((png, (w, h)))
 }
 
-fn encoded_clipboard_image(app: &mut FigApp) -> Option<Vec<u8>> {
+pub(crate) fn encoded_clipboard_image(app: &mut FigApp) -> Option<Vec<u8>> {
     let (w, h, rgba) = app.services.clipboard_get_image()?;
     let img = image::RgbaImage::from_raw(w, h, rgba)?;
     let mut out = std::io::Cursor::new(Vec::new());
@@ -406,4 +406,8 @@ fn encoded_clipboard_image(app: &mut FigApp) -> Option<Vec<u8>> {
 pub(super) fn text_layers_text(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId]) -> Option<String> {
     let texts: Option<Vec<&str>> = ids.iter().map(|i| doc.node(*i).and_then(|n| n.kind.text()).map(|t| t.characters.as_str())).collect();
     texts.map(|t| t.join("\n")).filter(|t| !t.is_empty())
+}
+
+pub(crate) fn is_paste_key(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift)
 }

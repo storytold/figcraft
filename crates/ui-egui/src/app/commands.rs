@@ -24,7 +24,7 @@ impl FigApp {
     /// Dismiss the composer after a successful switch away from the Comment tool.
     pub(crate) fn clear_comment_draft_after_tool_set(&mut self, id: &str, succeeded: bool) {
         if id == "tool.set" && succeeded && self.session.tool.tool != figcraft_engine::tools::ToolId::Comment {
-            self.ui.comments.draft = None;
+            self.ui.comments.discard_draft();
         }
     }
 

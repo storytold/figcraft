@@ -19,8 +19,8 @@ mod select_layer;
 mod tree;
 
 pub use clipboard::paste;
-pub(crate) use clipboard::paste_event;
 use clipboard::text_layers_text;
+pub(crate) use clipboard::{encoded_clipboard_image, is_paste_key, paste_event};
 pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
 #[cfg(test)]

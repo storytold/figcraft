@@ -421,9 +421,9 @@ pub fn node_images(n: &Node, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Image hashes a document uses (its nodes and its paint styles).
+/// Image hashes a document uses (its nodes, its paint styles and its comments' attachments).
 pub fn used_images(doc: &Document) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+    let mut out: BTreeSet<String> = doc.comments.iter().flat_map(|c| c.messages()).flat_map(|m| &m.attachments).map(|a| a.image.clone()).collect();
     for n in doc.nodes() {
         node_images(n, &mut out);
     }

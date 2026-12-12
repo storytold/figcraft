@@ -40,6 +40,7 @@ fn command_carries_import_bytes(id: &str, params: &Value) -> bool {
             params["files"].as_array().is_some_and(|files| files.iter().any(|f| params::get(f, "data").is_some()))
         }
         "file.import" | "image.replace" | "inspect.compare" => params::get(params, "data").is_some(),
+        "comment.add" | "comment.reply" => params::get(params, "attachments").is_some(),
         "command.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|commands| {
             commands.iter().any(|c| {
                 c.get("command").and_then(Value::as_str).zip(c.get("params")).is_some_and(|(id, params)| command_carries_import_bytes(id, params))
