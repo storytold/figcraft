@@ -502,7 +502,11 @@ fn a_host_without_high_fives_gets_no_wave() {
 fn tokens_ride_only_after_the_hosts_node_guid_ready() {
     let (mut s, script) = session();
     s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
-    let (_server, me, welcome) = serve(s.doc().unwrap());
+    let (_server, me, mut welcome) = serve(s.doc().unwrap());
+    // As a welcome from a server of before the capability field: no token readiness in it.
+    if let Event::Sync(ServerMsg::Welcome { guid_capable, .. }) = &mut welcome {
+        *guid_capable = false;
+    }
     push(&script, vec![Event::Welcome { info: info(Role::Guest, me), peers: vec![] }, welcome, Event::Signal(me, Signal::ready())]);
     s.live_poll();
     let page = s.doc().unwrap().first_page().unwrap();
