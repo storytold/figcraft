@@ -1711,7 +1711,10 @@ enum Ownership {
 /// rename. The same goes for types: the candidate's own type and every verified
 /// ancestor's type must be readable at Fix — a failed/missing type read (e.g. a
 /// converted frame whose name/type reply exceeds host limits while its id-only
-/// children read still succeeds) is `Unverified`, never "not a main". Bounds:
+/// children read still succeeds) is `Unverified`, never "not a main". The one
+/// exception is the page link: a page is by definition not a component main, so
+/// the id-only children proof closes the chain there without a full layer read
+/// of the page (whose reply would drag in every child's details). Bounds:
 /// ancestry steps capped as elsewhere; the descent shares one
 /// budget/cache across the whole Fix run, and exact-children reads are cached per
 /// distinct parent.
@@ -1747,12 +1750,15 @@ fn fresh_component_ownership(
             // Holding proves the whole recorded chain live up to the page; a
             // broken/unreadable page link falls through to the live descent.
             if matches!(parent_kids(engine, &mut cache.kids, parent), Some((_, index)) if index.contains_key(&child)) {
-                // Link proven — the page's own type must also be readable before
-                // this chain counts as verified NotOwned.
-                return match cache.read(parent) {
-                    Read::Found(_, Some(_), _, _) => Ownership::NotOwned,
-                    _ => Ownership::Unverified,
-                };
+                // Link proven by the id-only list — the chain closes here. The
+                // page's own type is deliberately *not* read through the layer
+                // cache: that full read serializes every immediate child's
+                // details too, so on a wide page unrelated layers can push it
+                // over the host limit and fail a verification the id-only list
+                // already proved. A page is by definition not a component main,
+                // so the id-only proof is sufficient at this one link; every
+                // other ancestor keeps the readable-type requirement above.
+                return Ownership::NotOwned;
             }
             break;
         }
@@ -1788,17 +1794,22 @@ fn fresh_component_ownership(
     let mut steps = 0;
     loop {
         // Every branch on the live path must carry a readable type: a missing one
-        // is Unverified, even at the page level.
+        // is Unverified — except the page branch itself, which closes the chain
+        // by definition (a page is never a component main; see the recorded-chain
+        // page link above).
         match descent.branches.get(&branch) {
-            Some(Some((_, ty, _))) if !ty.is_empty() => {
+            Some(Some((_, ty, _))) => {
                 if is_component_type(Some(ty.as_str())) {
                     return Ownership::Owned;
                 }
+                if branch == page {
+                    return Ownership::NotOwned;
+                }
+                if ty.is_empty() {
+                    return Ownership::Unverified;
+                }
             }
             _ => return Ownership::Unverified,
-        }
-        if branch == page {
-            return Ownership::NotOwned;
         }
         match descent.parents.get(&branch) {
             Some(&next) => branch = next,
@@ -3131,6 +3142,18 @@ mod tests {
         }
     }
 
+    /// Whether a full layer-cache read of the page itself (fields incl.
+    /// `absoluteBounds`) fails — the wide page whose full reply exceeds host
+    /// limits while its id-only children list still answers (mode 39).
+    static FAKE_PAGE_TYPE_FAIL: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    fn set_page_type_fail(fails: bool) {
+        match FAKE_PAGE_TYPE_FAIL.lock() {
+            Ok(mut guard) => *guard = fails,
+            Err(poisoned) => *poisoned.into_inner() = fails,
+        }
+    }
+
     /// How many id-only children reads of layer 10 the fake host served (the
     /// shared-kids-cache meter: one per Fix callback per parent).
     static FAKE_KIDS10_READS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
@@ -3364,6 +3387,17 @@ mod tests {
                 nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
                 parents.insert(12, 10);
             }
+            39 => {
+                // Wide page: 300 top-level fillers beside frame 10 (the page's
+                // full layer reply fails — see FAKE_PAGE_TYPE_FAIL — while its
+                // id-only children list still answers).
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+                for id in 1000..1300u64 {
+                    nodes.insert(id, (format!("filler_{id}"), "RECTANGLE".to_string(), (600.0, 500.0, 10.0, 10.0)));
+                    parents.insert(id, 77);
+                }
+            }
             8 => {
                 // The preceding sibling (11) was deleted: heart (12) is now first.
                 nodes.remove(&11);
@@ -3503,6 +3537,7 @@ mod tests {
         reset_page_reads();
         reset_kids10_reads();
         set_type_fail_10(mode == 38);
+        set_page_type_fail(mode == 39);
         // Test isolation lives here, centrally: every seed forgets the learned
         // guid capability, so a leaked flag (e.g. after a panicking test) can never
         // poison the next test's first read. Production never clears it.
@@ -3621,6 +3656,13 @@ mod tests {
                 };
                 if type_fail_10 && id == 10 && fields.iter().any(|f| f == "absoluteBounds") {
                     return Err("type reply too large".into());
+                }
+                let page_type_fail = match FAKE_PAGE_TYPE_FAIL.lock() {
+                    Ok(guard) => *guard,
+                    Err(poisoned) => *poisoned.into_inner(),
+                };
+                if page_type_fail && id == 77 && fields.iter().any(|f| f == "absoluteBounds") {
+                    return Err("page reply too large".into());
                 }
                 let found = match FAKE_NODES.lock() {
                     Ok(guard) => guard.get(&id).cloned(),
@@ -4859,6 +4901,26 @@ mod tests {
         };
         assert_eq!(result["renamed"].as_u64(), Some(1), "the ordinary layer still renames");
         assert_eq!(kids10_read_count(), 1, "one id-only fetch of the parent's children for the whole Fix");
+    }
+
+    #[test]
+    fn a_wide_page_still_verifies_its_link_by_the_id_only_list() {
+        // Mode 39: the page's full layer reply fails (wide page), its id-only
+        // children list does not. The recorded chain closes at the page on the
+        // id-only proof alone — a page is never a main — so the ordinary layer
+        // renames instead of being skipped as unverified.
+        let _guard = scope_lock();
+        fake_seed(39);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10, 11], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(1), "the ordinary layer renames on the wide page");
+        assert_eq!(result["ownershipUnverified"].as_u64(), Some(0), "the page link needed no full page read");
+        assert_eq!(recorded_renames(), [11]);
     }
 
     #[test]
