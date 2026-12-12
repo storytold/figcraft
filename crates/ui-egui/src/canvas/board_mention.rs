@@ -3,6 +3,9 @@
 //! does); the arrows choose, Enter or Tab or a click puts the mention in (`board.mention`), Escape
 //! dismisses it for that `@`.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use egui::{Context, Id, Key, Modifiers, Sense, vec2};
 use figcraft_doc::NodeId;
 use serde_json::json;
@@ -25,6 +28,36 @@ struct People {
     you: String,
 }
 
+/// The names each text layer of the board mentions, with the layer as they were read from it: a
+/// layer is read again only when it changed (another layer than the one typed in, when someone else
+/// or a command edits the board), so typing after an `@` reads no other layer's text.
+#[derive(Clone, Debug, Default)]
+struct Mentioned(HashMap<NodeId, (Arc<figcraft_doc::Node>, Vec<String>)>);
+
+impl Mentioned {
+    /// Catch up with `doc`. True when the names mentioned on it changed.
+    fn refresh(&mut self, doc: &figcraft_doc::Document) -> bool {
+        let mut changed = false;
+        let mut seen = HashSet::new();
+        for n in doc.nodes() {
+            let (Some(t), Some(arc)) = (n.kind.text(), doc.node_arc(n.id)) else { continue };
+            seen.insert(n.id);
+            if self.0.get(&n.id).is_some_and(|(a, _)| Arc::ptr_eq(a, arc)) {
+                continue;
+            }
+            let names: Vec<String> = t.mentions().into_iter().map(|(_, name)| name.to_string()).collect();
+            let old = self.0.insert(n.id, (arc.clone(), names.clone()));
+            changed |= old.map(|(_, o)| o).unwrap_or_default() != names;
+        }
+        self.0.retain(|id, (_, names)| {
+            let keep = seen.contains(id);
+            changed |= !keep && !names.is_empty();
+            keep
+        });
+        changed
+    }
+}
+
 /// Where an `@` is typed: the document (uid), the editing session, the text layer and the `@`'s
 /// char index.
 type At = (u64, u64, NodeId, usize);
@@ -40,6 +73,7 @@ pub struct BoardMentionPick {
     /// may leave it and come back).
     dismissed: Option<At>,
     people: Option<People>,
+    mentioned: Mentioned,
 }
 
 impl BoardMentionPick {
@@ -99,7 +133,11 @@ fn update(app: &mut FigApp) {
         Some((at, q)) => {
             let key = (*at, roster(app));
             let comments = app.session.doc().map(|d| &d.comments).ok();
-            let fresh = app.ui.board_mention.people.as_ref().is_some_and(|p| p.key == key && Some(&p.comments) == comments);
+            // The names mentioned on the board are caught up with on every edit, but only the layers
+            // that changed are read again.
+            let pick = &mut app.ui.board_mention;
+            let mentions_changed = app.session.doc().map(|d| pick.mentioned.refresh(d)).unwrap_or(false);
+            let fresh = !mentions_changed && pick.people.as_ref().is_some_and(|p| p.key == key && Some(&p.comments) == comments);
             if !fresh && let Ok((names, you)) = figcraft_engine::board::mention_people(&app.session) {
                 let comments = comments.cloned().unwrap_or_default();
                 app.ui.board_mention.people = Some(People { key, comments, names, you });

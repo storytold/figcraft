@@ -235,6 +235,36 @@ fn italic_set_on_part_of_a_mention_stays_when_it_is_edited_away() {
 }
 
 #[test]
+fn a_layer_fill_set_after_a_mention_stays_when_it_is_edited_away() {
+    let mut s = board();
+    let (note, t) = sticky(&mut s, "");
+    s.execute("board.mention", &json!({"id": note, "name": "Ada"})).unwrap();
+    let red = Some(vec![figcraft_color::Paint::solid(figcraft_color::Color::from_rgb8_const(255, 0, 0))]);
+    s.doc_mut().unwrap().get_mut(t).unwrap().kind.text_mut().unwrap().restyle(1, 3, |st| st.fills = red.clone());
+    s.execute("fill.add", &json!({"ids": [t], "color": "#00FF00", "replace": true})).unwrap();
+    textedit::begin(&mut s, t, Some(3), false).unwrap();
+    textedit::key(&mut s, "Backspace", false, false, false).unwrap();
+    let td = text(&s, t);
+    assert_eq!((td.characters.as_str(), td.mentions().len()), ("@Aa", 0));
+    assert_ne!(td.style_at(1).fills, red, "the red the layer fill replaced doesn't come back");
+}
+
+#[test]
+fn a_linked_text_style_changed_under_a_mention_shows_when_it_is_edited_away() {
+    let mut td = TextData::new("@Ada and");
+    let old = td.style.as_text_style();
+    td.restyle(0, 8, |st| st.style_id = Some("S".into()));
+    td.mark_mention(0, 4, "Ada", |st| st.set_font_style("Bold"));
+    let mut new = old.clone();
+    new.set_font_style("Italic");
+    td.update_text_style("S", Some(&old), &new);
+    assert!(td.style_at(6).italic(), "the text beside it follows the style");
+    td.replace_range(2, 3, "x");
+    assert_eq!(td.mentions().len(), 0);
+    assert!(td.style_at(1).italic(), "the edited-away mention follows the style too");
+}
+
+#[test]
 fn the_mention_command_right_after_a_mention_leaves_it_and_adds_another() {
     let mut s = board();
     let (_, t) = sticky(&mut s, "");

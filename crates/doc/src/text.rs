@@ -409,6 +409,26 @@ impl TextStyle {
             (self.fills, self.font_style, self.variations) = (m.fills, m.font_style, m.variations);
         }
     }
+
+    /// Apply `f` to these chars and, when they are a mention, to what its look covers too, so they
+    /// keep the change when they stop being a mention ([`TextStyle::unmention`]).
+    pub fn edit_with_mention(&mut self, f: impl Fn(&mut TextStyle)) {
+        let under = self.mention.as_deref().map(|m| {
+            let mut u = TextStyle {
+                fills: m.fills.clone(),
+                font_style: m.font_style.clone(),
+                variations: m.variations.clone(),
+                mention: None,
+                ..self.clone()
+            };
+            f(&mut u);
+            u
+        });
+        f(self);
+        if let (Some(u), Some(m)) = (under, self.mention.as_deref_mut()) {
+            (m.fills, m.font_style, m.variations) = (u.fills, u.font_style, u.variations);
+        }
+    }
 }
 
 /// What a text style sets at the paragraph and layer level, beside its character style
@@ -957,25 +977,7 @@ impl TextData {
     /// Apply `f` to the style of chars `start..end` (all text when the range is the whole text or
     /// empty text), splitting runs as needed and merging equal neighbours.
     pub fn restyle(&mut self, start: usize, end: usize, f: impl Fn(&mut TextStyle)) {
-        // Formatting reaches what a mention's look covers too, so its chars keep it when it stops
-        // being a mention ([`TextStyle::unmention`]).
-        let f = |s: &mut TextStyle| {
-            let under = s.mention.as_deref().map(|m| {
-                let mut u = TextStyle {
-                    fills: m.fills.clone(),
-                    font_style: m.font_style.clone(),
-                    variations: m.variations.clone(),
-                    mention: None,
-                    ..s.clone()
-                };
-                f(&mut u);
-                u
-            });
-            f(s);
-            if let (Some(u), Some(m)) = (under, s.mention.as_deref_mut()) {
-                (m.fills, m.font_style, m.variations) = (u.fills, u.font_style, u.variations);
-            }
-        };
+        let f = |s: &mut TextStyle| s.edit_with_mention(&f);
         let n = self.char_count();
         let (start, end) = (start.min(n), end.min(n));
         if n == 0 || (start == 0 && end >= n) {
@@ -1409,10 +1411,10 @@ impl TextData {
     pub fn update_text_style(&mut self, id: &str, old: Option<&TextStyle>, def: &TextStyle) {
         self.each_style(|s| {
             if s.style_id.as_deref() == Some(id) {
-                match old {
+                s.edit_with_mention(|s| match old {
                     Some(old) => s.follow_text_style(old, def),
                     None => s.take_text_style(def, id),
-                }
+                });
             }
         });
     }

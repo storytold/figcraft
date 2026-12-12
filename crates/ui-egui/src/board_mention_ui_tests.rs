@@ -92,6 +92,24 @@ fn enter_right_after_a_mention_types_a_new_line() {
 }
 
 #[test]
+fn a_mention_made_elsewhere_on_the_board_while_the_picker_is_open_is_offered() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let other = NodeId(s.execute("board.sticky", &json!({"x": 400, "y": 0, "text": "@Gus"})).unwrap()["text"].as_u64().unwrap());
+    let t = NodeId(s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": ""})).unwrap()["text"].as_u64().unwrap());
+    figcraft_engine::textedit::begin(&mut s, t, Some(0), false).unwrap();
+    let mut u = Ui::new(s);
+    u.frame(vec![Event::Text("@g".into())]);
+    u.frame(vec![]);
+    assert!(u.app.ui.board_mention.names().is_empty(), "nobody is mentioned yet");
+    // Someone else makes the other sticky's text a mention.
+    let doc = u.app.session.doc_mut().unwrap();
+    doc.get_mut(other).unwrap().kind.text_mut().unwrap().mark_mention(0, 4, "Gus", |_| {});
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.board_mention.names(), ["Gus"]);
+}
+
+#[test]
 fn a_peer_renamed_while_the_picker_is_open_is_offered_by_the_new_name() {
     let (mut h, _) = crate::live_tests::Harness::new();
     h.app.session.execute("file.newBoard", &json!({})).unwrap();
