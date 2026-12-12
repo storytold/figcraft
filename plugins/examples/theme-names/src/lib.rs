@@ -403,11 +403,15 @@ fn engine_call(command: &str, params: &Value) -> Result<Value> {
 struct NameCache {
     engine: EngineCall,
     layers: HashMap<u64, Read>,
+    /// Exact children lists by parent (`parent_kids`), shared between the
+    /// `scan_ids` membership/sibling pass and the Fix-time ownership pass: one
+    /// fetch per distinct parent per Fix callback, never two.
+    kids: HashMap<u64, Option<KidsIndex>>,
 }
 
 impl NameCache {
     fn new(engine: EngineCall) -> Self {
-        NameCache { engine, layers: HashMap::new() }
+        NameCache { engine, layers: HashMap::new(), kids: HashMap::new() }
     }
 
     /// What layer `id` carries now, served from the cache after the first read.
@@ -1704,13 +1708,16 @@ enum Ownership {
 /// links are all live reads. Only a chain verified live end-to-end (recorded
 /// links all holding up to the page, or a descent reaching the page) proves
 /// `NotOwned`; anything undecidable is `Unverified` and the caller skips the
-/// rename. Bounds: ancestry steps capped as elsewhere; the descent shares one
+/// rename. The same goes for types: the candidate's own type and every verified
+/// ancestor's type must be readable at Fix — a failed/missing type read (e.g. a
+/// converted frame whose name/type reply exceeds host limits while its id-only
+/// children read still succeeds) is `Unverified`, never "not a main". Bounds:
+/// ancestry steps capped as elsewhere; the descent shares one
 /// budget/cache across the whole Fix run, and exact-children reads are cached per
 /// distinct parent.
 fn fresh_component_ownership(
     engine: EngineCall,
     cache: &mut NameCache,
-    kids_cache: &mut HashMap<u64, Option<KidsIndex>>,
     descent: &mut DescentState,
     view: &View,
     parents_of: &HashMap<u64, Option<u64>>,
@@ -1719,10 +1726,16 @@ fn fresh_component_ownership(
         return Ownership::Owned;
     }
     let id = view.0;
-    if let Read::Found(_, ty, _, _) = cache.read(id)
-        && is_component_type(ty.as_deref())
-    {
-        return Ownership::Owned;
+    // The candidate's own type must be readable: an unreadable/missing type is
+    // Unverified, never silently "not a main" (a converted main's name/type reply
+    // can exceed host limits while its id-only children read still succeeds).
+    match cache.read(id) {
+        Read::Found(_, ty, _, _) => match ty.as_deref() {
+            Some(ty) if is_component_type(Some(ty)) => return Ownership::Owned,
+            Some(_) => {}
+            None => return Ownership::Unverified,
+        },
+        _ => return Ownership::Unverified,
     }
     // Recorded chain, link by link, verified live.
     let mut child = id;
@@ -1733,20 +1746,30 @@ fn fresh_component_ownership(
             // The page link itself: the page's current children must hold `child`.
             // Holding proves the whole recorded chain live up to the page; a
             // broken/unreadable page link falls through to the live descent.
-            if matches!(parent_kids(engine, kids_cache, parent), Some((_, index)) if index.contains_key(&child)) {
-                return Ownership::NotOwned;
+            if matches!(parent_kids(engine, &mut cache.kids, parent), Some((_, index)) if index.contains_key(&child)) {
+                // Link proven — the page's own type must also be readable before
+                // this chain counts as verified NotOwned.
+                return match cache.read(parent) {
+                    Read::Found(_, Some(_), _, _) => Ownership::NotOwned,
+                    _ => Ownership::Unverified,
+                };
             }
             break;
         }
-        match parent_kids(engine, kids_cache, parent) {
+        match parent_kids(engine, &mut cache.kids, parent) {
             Some((_, index)) if index.contains_key(&child) => {}
             // Broken or unreadable recorded link: only a live descent can decide.
             _ => break,
         }
-        if let Read::Found(_, ty, _, _) = cache.read(parent)
-            && is_component_type(ty.as_deref())
-        {
-            return Ownership::Owned;
+        // Link proven, but a proven link with an unreadable type proves nothing
+        // about ownership — fail closed instead of walking on as "not a main".
+        match cache.read(parent) {
+            Read::Found(_, ty, _, _) => match ty.as_deref() {
+                Some(ty) if is_component_type(Some(ty)) => return Ownership::Owned,
+                Some(_) => {}
+                None => return Ownership::Unverified,
+            },
+            _ => return Ownership::Unverified,
         }
         child = parent;
         cur = parents_of.get(&parent).copied().flatten();
@@ -1764,10 +1787,15 @@ fn fresh_component_ownership(
     };
     let mut steps = 0;
     loop {
-        if let Some(Some((_, ty, _))) = descent.branches.get(&branch)
-            && is_component_type(Some(ty.as_str()))
-        {
-            return Ownership::Owned;
+        // Every branch on the live path must carry a readable type: a missing one
+        // is Unverified, even at the page level.
+        match descent.branches.get(&branch) {
+            Some(Some((_, ty, _))) if !ty.is_empty() => {
+                if is_component_type(Some(ty.as_str())) {
+                    return Ownership::Owned;
+                }
+            }
+            _ => return Ownership::Unverified,
         }
         if branch == page {
             return Ownership::NotOwned;
@@ -1879,7 +1907,6 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
     let parents_of: HashMap<u64, Option<u64>> = scope.views.iter().map(|v| (v.0, v.6)).collect();
     let mut targeted: TargetedCache = TargetedCache::new();
     let mut page_sets: HashMap<u64, Membership> = HashMap::new();
-    let mut kids_cache: HashMap<u64, Option<KidsIndex>> = HashMap::new();
     let mut layers: Vec<View> = Vec::new();
     let (mut stale_entries, mut unknown_entries) = (0, 0);
     let mut page_groups: Vec<(Option<u64>, Vec<View>)> = Vec::new();
@@ -1916,7 +1943,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
                     // check below, one read per distinct parent): membership is id
                     // presence in it. Only when that read failed does the targeted name
                     // query answer — and past its cap it answers Unknown, never a guess.
-                    parent_verdict = match parent_kids(cache.engine, &mut kids_cache, *parent) {
+                    parent_verdict = match parent_kids(cache.engine, &mut cache.kids, *parent) {
                         Some((_, index)) => {
                             exact_parent_list = true;
                             if index.contains_key(id) { MemberState::Member } else { MemberState::NotMember }
@@ -1964,7 +1991,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
                     && let Some(expected_sib) = entry.7
                     && let Some(parent) = parent
                 {
-                    match sibling_order(cache.engine, &mut kids_cache, *parent, *id, expected_sib) {
+                    match sibling_order(cache.engine, &mut cache.kids, *parent, *id, expected_sib) {
                         Some(true) => {}
                         Some(false) => verdict = MemberState::NotMember,
                         None => verdict = MemberState::Unknown,
@@ -2269,7 +2296,6 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
     let views_by_id: HashMap<u64, &View> = scan.views.iter().map(|view| (view.0, view)).collect();
     let parents_of: HashMap<u64, Option<u64>> = scope.views.iter().map(|view| (view.0, view.6)).collect();
     let mut descent = DescentState::new();
-    let mut kids_cache: HashMap<u64, Option<KidsIndex>> = HashMap::new();
     let mut renamed = 0;
     let mut skipped_component_main = 0;
     let mut skipped_component_names: Vec<String> = Vec::new();
@@ -2277,9 +2303,9 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
     let mut unverified_names: Vec<String> = Vec::new();
     for finding in &scan.findings {
         if let Some(suggested) = &finding.suggested {
-            let ownership = views_by_id.get(&finding.id).map_or(Ownership::Unverified, |view| {
-                fresh_component_ownership(engine, &mut cache, &mut kids_cache, &mut descent, view, &parents_of)
-            });
+            let ownership = views_by_id
+                .get(&finding.id)
+                .map_or(Ownership::Unverified, |view| fresh_component_ownership(engine, &mut cache, &mut descent, view, &parents_of));
             match ownership {
                 Ownership::Owned => {
                     skipped_component_main += 1;
@@ -3092,6 +3118,37 @@ mod tests {
         }
     }
 
+    /// Whether a type-bearing read (fields incl. `absoluteBounds`, the
+    /// `read_layer` shape) of layer 10 fails — the converted frame whose
+    /// name/type/bounds reply exceeds host limits while its id-only children
+    /// read still succeeds (mode 38).
+    static FAKE_TYPE_FAIL_10: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    fn set_type_fail_10(fails: bool) {
+        match FAKE_TYPE_FAIL_10.lock() {
+            Ok(mut guard) => *guard = fails,
+            Err(poisoned) => *poisoned.into_inner() = fails,
+        }
+    }
+
+    /// How many id-only children reads of layer 10 the fake host served (the
+    /// shared-kids-cache meter: one per Fix callback per parent).
+    static FAKE_KIDS10_READS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+    fn reset_kids10_reads() {
+        match FAKE_KIDS10_READS.lock() {
+            Ok(mut guard) => *guard = 0,
+            Err(poisoned) => *poisoned.into_inner() = 0,
+        }
+    }
+
+    fn kids10_read_count() -> usize {
+        match FAKE_KIDS10_READS.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
     fn set_fake_kids_shape(shape: u8) {
         match FAKE_KIDS_SHAPE.lock() {
             Ok(mut guard) => *guard = shape,
@@ -3299,6 +3356,14 @@ mod tests {
                 nodes.insert(91000, ("steps".to_string(), "RECTANGLE".to_string(), (5.0, 5.0, 10.0, 10.0)));
                 parents.insert(91000, 10);
             }
+            38 => {
+                // Mode 34 (frame 10 converted to COMPONENT) plus the type-read
+                // failure for layer 10 (see FAKE_TYPE_FAIL_10): its id-only
+                // children read still answers, its name/type/bounds read does not.
+                nodes.insert(10, ("frame_main".to_string(), "COMPONENT".to_string(), (0.0, 0.0, 100.0, 100.0)));
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+            }
             8 => {
                 // The preceding sibling (11) was deleted: heart (12) is now first.
                 nodes.remove(&11);
@@ -3436,6 +3501,8 @@ mod tests {
         set_guid_legacy(false);
         reset_guid_requests();
         reset_page_reads();
+        reset_kids10_reads();
+        set_type_fail_10(mode == 38);
         // Test isolation lives here, centrally: every seed forgets the learned
         // guid capability, so a leaked flag (e.g. after a panicking test) can never
         // poison the next test's first read. Production never clears it.
@@ -3529,6 +3596,12 @@ mod tests {
                         Err(poisoned) => *poisoned.into_inner() += 1,
                     }
                 }
+                if kids_only && id == 10 {
+                    match FAKE_KIDS10_READS.lock() {
+                        Ok(mut guard) => *guard += 1,
+                        Err(poisoned) => *poisoned.into_inner() += 1,
+                    }
+                }
                 // Field validation like the real engine (before the lookup): the
                 // valid-keys list carries `guid` only in guid-capable mode, so a
                 // rejection of any other field mentions guid there — exactly the
@@ -3541,6 +3614,13 @@ mod tests {
                     if guid_legacy { "id, name, type, children, absoluteBounds" } else { "id, name, type, children, absoluteBounds, guid" };
                 if let Some(unknown) = fields.iter().find(|f| !valid_keys.split(", ").any(|k| k == f.as_str())) {
                     return Err(format!("unknown field `{unknown}`; valid keys: {valid_keys}"));
+                }
+                let type_fail_10 = match FAKE_TYPE_FAIL_10.lock() {
+                    Ok(guard) => *guard,
+                    Err(poisoned) => *poisoned.into_inner(),
+                };
+                if type_fail_10 && id == 10 && fields.iter().any(|f| f == "absoluteBounds") {
+                    return Err("type reply too large".into());
                 }
                 let found = match FAKE_NODES.lock() {
                     Ok(guard) => guard.get(&id).cloned(),
@@ -4739,6 +4819,46 @@ mod tests {
         assert_eq!(result["ownershipUnverified"].as_u64(), Some(1), "reported as unverified, separately from proven mains");
         assert_eq!(result["componentMainSkipped"].as_u64(), Some(0));
         assert!(recorded_renames().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_ancestor_type_is_unverified_not_not_owned() {
+        // Mode 33 captured the frame ordinary; mode 38 converts it (16→COMPONENT,
+        // same id/links) but its type-bearing read fails while the id-only children
+        // read still proves the link. An unreadable ancestor type must not read as
+        // "not a main": the child is unverified and never renamed.
+        let _guard = scope_lock();
+        fake_seed(33);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10, 11], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        fake_seed(38);
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(0), "an unreadable ancestor type blocks the rename");
+        assert_eq!(result["ownershipUnverified"].as_u64(), Some(1));
+        assert_eq!(result["componentMainSkipped"].as_u64(), Some(0), "ownership was not proven either way");
+        assert!(recorded_renames().is_empty());
+    }
+
+    #[test]
+    fn fix_reads_each_parent_child_list_once() {
+        // Ordinary frame+child, nothing converted: scan_ids fetches frame 10's
+        // children once for membership/sibling order, and the ownership pass
+        // reuses that same cached list instead of fetching it again.
+        let _guard = scope_lock();
+        fake_seed(33);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10, 11], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(1), "the ordinary layer still renames");
+        assert_eq!(kids10_read_count(), 1, "one id-only fetch of the parent's children for the whole Fix");
     }
 
     #[test]
