@@ -193,10 +193,9 @@ fn tab_groups_come_back_after_a_restart() {
         s.execute("file.open", &json!({"path": p})).unwrap();
     }
     s.execute("tabGroup.create", &json!({"tabs": [1, 3], "name": "Review", "color": "purple", "folded": true})).unwrap();
-    let mut open: Vec<(u64, SavedTab)> = s.docs.iter().filter_map(|d| Some((d.uid, s.saved_tab(d)?))).collect();
-    let groups = s.saved_groups(&mut open);
+    let open: Vec<(u64, SavedTab)> = s.docs.iter().filter_map(|d| Some((d.uid, s.saved_tab(d)?))).collect();
+    let (mut tabs, _, groups) = s.saved_window_tabs(open, None, |k| k == 0);
     assert_eq!(groups, [SavedGroup { name: "Review".into(), color: "purple".into(), folded: true }]);
-    let mut tabs: Vec<SavedTab> = open.into_iter().map(|(_, t)| t).collect();
     assert_eq!(tabs.iter().map(|t| t.group).collect::<Vec<_>>(), [None, Some(0), Some(0), None]);
     tabs[0].group = Some(7);
     let gone = SavedGroup { name: "Gone".into(), ..groups[0].clone() };
@@ -419,6 +418,30 @@ fn online_files_are_joined_again_and_take_their_place_when_they_arrive() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A session saved while grouped online files are still on their way keeps them in their groups,
+/// even a group none of whose tabs is open yet.
+#[test]
+fn online_files_on_their_way_keep_their_tab_groups_in_a_session_saved_meanwhile() {
+    let (dir, paths) = files("groups-online", &["A", "B"]);
+    let online =
+        |file: &str, group: usize| SavedTab { server: Some(SERVER.into()), file: Some(file.into()), group: Some(group), ..SavedTab::default() };
+    let groups = vec![
+        SavedGroup { name: "Mixed".into(), color: "red".into(), folded: false },
+        SavedGroup { name: "Online".into(), color: "blue".into(), folded: true },
+    ];
+    let tabs = vec![SavedTab { group: Some(0), ..tab(&paths[0]) }, online("f1", 0), online("f2", 1), online("f3", 1), tab(&paths[1])];
+    let mut s = run_with(SavedSession { windows: vec![SavedWindow { tabs, groups: groups.clone(), ..SavedWindow::default() }] });
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1"), record("f2"), record("f3")]})).unwrap().online_files;
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(Script::default())))));
+    s.execute("session.restore", &json!({})).unwrap();
+    assert_eq!(s.restore.joining().count(), 3, "still on their way");
+    let open = s.docs.iter().map(|d| (d.uid, s.saved_tab(d).unwrap())).collect();
+    let (tabs, _, saved) = s.saved_window_tabs(open, None, |k| k == 0);
+    assert_eq!(saved, groups);
+    assert_eq!(tabs.iter().map(|t| t.group).collect::<Vec<_>>(), [Some(0), Some(0), Some(1), Some(1), None]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// What `s` would save of its tabs: each one's file name, or its online file's id.
 fn saved(s: &Session) -> Vec<String> {
     s.docs
@@ -508,6 +531,34 @@ fn try_again_joins_an_unreachable_online_tab_once_the_server_is_up() {
     assert!(s.restore.unreachable(tab).is_none() && s.restore.unreachable(uid).is_none());
     assert_eq!(saved(&s), ["A.figcraft", "f1", "B.figcraft"]);
     assert!(s.execute("session.retry", &json!({"index": 1})).is_err(), "only a tab that couldn't be reached tries again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_grouped_online_tab_try_again_joins_stays_in_its_group() {
+    let (dir, paths) = files("refused-group", &["A", "B"]);
+    let tabs = vec![tab(&paths[0]), SavedTab { group: Some(0), ..f1_between() }, SavedTab { group: Some(0), ..tab(&paths[1]) }];
+    let groups = vec![SavedGroup { name: "Work".into(), color: "green".into(), folded: false }];
+    let mut s = run_with(SavedSession { windows: vec![SavedWindow { tabs, groups, front: 1, ..SavedWindow::default() }] });
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    refuse(&script);
+    s.live_poll();
+    s.restore_arrivals();
+    let tab = s.docs[1].uid;
+    let group = s.tab_groups.of(tab).map(|g| g.id);
+    assert!(group.is_some(), "the tab of the file that couldn't be reached is in its group");
+    s.execute("session.retry", &json!({"index": 1})).unwrap();
+    let joined = script.lock().unwrap().joined.clone();
+    arrive(&script, joined[1].0, "f1");
+    s.live_poll();
+    s.restore_arrivals();
+    let uid = s.docs[1].uid;
+    assert_ne!(uid, tab);
+    assert_eq!(s.tab_groups.of(uid).map(|g| g.id), group, "the file takes its tab's place in the group");
+    assert_eq!(s.tab_groups.get(group.unwrap()).map(|g| g.tabs.len()), Some(2));
     let _ = std::fs::remove_dir_all(dir);
 }
 

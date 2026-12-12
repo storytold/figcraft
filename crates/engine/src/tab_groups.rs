@@ -66,6 +66,18 @@ impl TabGroups {
         }
     }
 
+    /// Document `new` takes the place of `old` in its group (a document that replaces another in
+    /// the same tab).
+    pub fn replace(&mut self, old: u64, new: u64) {
+        if old == new || self.of(old).is_none() {
+            return;
+        }
+        self.remove(&[new]);
+        for t in self.list.iter_mut().flat_map(|g| g.tabs.iter_mut()).filter(|t| **t == old) {
+            *t = new;
+        }
+    }
+
     /// Take `tabs` out of their groups.
     pub fn remove(&mut self, tabs: &[u64]) {
         for g in &mut self.list {
@@ -152,11 +164,9 @@ impl Session {
     /// Tab `uid` was moved: with `group` given (a group's id, or `null`) it joins that group or
     /// leaves its own; else it joins the group the tabs either side of it share, or stays in its
     /// own when it is still beside one of its tabs.
-    pub(crate) fn moved_tab(&mut self, uid: u64, group: Option<&Value>) -> Result<()> {
-        const CMD: &str = "file.moveTab";
+    pub(crate) fn moved_tab(&mut self, uid: u64, group: Option<Option<u64>>) {
         let to = match group {
-            Some(Value::Null) => None,
-            Some(v) => Some(v.as_u64().and_then(|id| self.tab_groups.get(id)).map(|g| g.id).ok_or_else(|| bad(CMD, "no such tab group"))?),
+            Some(to) => to,
             None => {
                 let at = self.docs.iter().position(|d| d.uid == uid).unwrap_or(0);
                 let side = |i: Option<usize>| i.and_then(|i| self.docs.get(i)).and_then(|d| self.tab_groups.of(d.uid)).map(|g| g.id);
@@ -170,7 +180,37 @@ impl Session {
             None => self.tab_groups.remove(&[uid]),
         }
         self.normalize_tab_groups();
-        Ok(())
+    }
+
+    /// `file.moveTab`'s `group`, checked before the tab moves: `None` when it isn't given (the
+    /// tab's neighbours decide), `Some(None)` for `null` (out of its group), else the group's id.
+    pub(crate) fn move_tab_group(&self, group: Option<&Value>) -> Result<Option<Option<u64>>> {
+        match group {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(None)),
+            Some(v) => {
+                let id = v.as_u64().and_then(|id| self.tab_groups.get(id)).map(|g| g.id);
+                id.map(|id| Some(Some(id))).ok_or_else(|| bad("file.moveTab", "no such tab group"))
+            }
+        }
+    }
+
+    /// Move the open documents `uids` to just after the last of group `id`'s other tabs, in the
+    /// order given (none when it has no others). The tab in front stays in front.
+    fn put_after_group(&mut self, id: u64, uids: &[u64]) {
+        let Some(g) = self.tab_groups.get(id) else { return };
+        let Some(last) = self.docs.iter().rposition(|d| g.tabs.contains(&d.uid) && !uids.contains(&d.uid)) else { return };
+        let after = self.docs[last].uid;
+        let active = self.docs.get(self.active).map(|d| d.uid);
+        let mut moving: Vec<_> = Vec::with_capacity(uids.len());
+        for uid in uids {
+            if let Some(i) = self.docs.iter().position(|d| d.uid == *uid) {
+                moving.push(self.docs.remove(i));
+            }
+        }
+        let at = self.docs.iter().position(|d| d.uid == after).map_or(self.docs.len(), |i| i + 1);
+        self.docs.splice(at..at, moving);
+        self.active = active.and_then(|a| self.docs.iter().position(|d| d.uid == a)).unwrap_or(0);
     }
 }
 
@@ -188,6 +228,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "tabGroup.add";
     let id = group_id(s, CMD, p)?;
     let tabs = tabs_of(s, CMD, p)?;
+    // The group stays where it is, and the tabs come after its own.
+    s.put_after_group(id, &tabs);
     s.tab_groups.add(id, &tabs);
     s.normalize_tab_groups();
     Ok(s.tab_groups.get(id).map(|g| group_json(s, g)).unwrap_or(Value::Null))
@@ -348,10 +390,62 @@ mod tests {
         assert_eq!(s.tab_groups.of(first).map(|g| g.id), Some(id));
         s.execute("file.moveTab", &json!({"from": 0, "to": 4, "group": null})).unwrap();
         assert!(s.tab_groups.of(last).is_none());
-        assert!(s.execute("file.moveTab", &json!({"from": 0, "to": 1, "group": 999})).is_err());
         let groups = s.execute("tabGroup.list", &json!({})).unwrap();
         let tabs: Vec<u64> = groups["groups"][0]["tabs"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).collect();
         assert!(tabs.windows(2).all(|w| w[1] == w[0] + 1), "a group's tabs stay side by side: {tabs:?}");
+    }
+
+    #[test]
+    fn a_move_into_a_group_that_isnt_there_changes_nothing() {
+        let mut s = session(4);
+        let id = s.execute("tabGroup.create", &json!({"tabs": [1, 2]})).unwrap()["id"].as_u64().unwrap();
+        let before = names(&s);
+        assert!(s.execute("file.moveTab", &json!({"from": 1, "to": 3, "group": id + 1})).is_err());
+        assert_eq!(names(&s), before, "the order stays");
+        let tabs: Vec<u64> =
+            s.execute("tabGroup.list", &json!({})).unwrap()["groups"][0]["tabs"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).collect();
+        assert_eq!(tabs, [1, 2], "and the group keeps its tabs");
+    }
+
+    #[test]
+    fn a_tab_added_from_before_a_group_goes_after_its_tabs() {
+        let mut s = session(4);
+        let id = s.execute("tabGroup.create", &json!({"tabs": [2, 3]})).unwrap()["id"].as_u64().unwrap();
+        let g = s.execute("tabGroup.add", &json!({"group": id, "tabs": [0]})).unwrap();
+        assert_eq!(names(&s), ["T1", "T2", "T3", "Untitled"]);
+        assert_eq!(g["tabs"], json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn a_failed_batch_takes_back_the_groups_it_made() {
+        let mut s = session(3);
+        let before = names(&s);
+        let r = s.execute(
+            "command.batch",
+            &json!({"commands": [
+                {"command": "tabGroup.create", "params": {"tabs": [0, 2]}},
+                {"command": "node.set", "params": {"ids": [999_999], "props": {"name": "x"}}}
+            ]}),
+        );
+        assert!(r.is_err());
+        assert_eq!(names(&s), before);
+        assert_eq!(s.execute("tabGroup.list", &json!({})).unwrap()["groups"], json!([]));
+    }
+
+    #[test]
+    fn a_reverted_file_stays_in_its_group() {
+        let dir = std::env::temp_dir().join(format!("figcraft-tab-group-revert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = session(3);
+        s.execute("doc.switch", &json!({"index": 1})).unwrap();
+        s.execute("file.saveAs", &json!({"path": dir.join("a.figcraft").to_string_lossy()})).unwrap();
+        let id = s.execute("tabGroup.create", &json!({"tabs": [1, 2]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("doc.switch", &json!({"index": 1})).unwrap();
+        s.execute("page.add", &json!({"name": "Unsaved"})).unwrap();
+        s.execute("file.revert", &json!({})).unwrap();
+        assert_eq!(s.tab_groups.of(s.docs[1].uid).map(|g| g.id), Some(id));
+        assert_eq!(s.tab_groups.get(id).map(|g| g.tabs.len()), Some(2));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

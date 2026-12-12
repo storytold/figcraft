@@ -367,13 +367,11 @@ fn panels(ui: &mut UiState, saved: &SavedWindow) {
 pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
     let wins = &app.windows;
     let window = |id: u64, geo: &Geometry, ui: &UiState, active: Option<u64>| {
-        let mut open: Vec<(u64, SavedTab)> =
+        let open: Vec<(u64, SavedTab)> =
             app.session.docs.iter().filter(|d| wins.of(d.uid) == id).filter_map(|d| Some((d.uid, app.session.saved_tab(d)?))).collect();
-        let groups = app.session.saved_groups(&mut open);
-        let front = open.iter().find(|(uid, _)| Some(*uid) == active).map(|(_, tab)| tab.clone());
         // Online files still on their way back stay tabs of their windows, in their places (of the
-        // main window, when theirs is gone).
-        let (mut tabs, waiting_front) = app.session.restore.with_joining(open, |k| wins.restored(k) == id);
+        // main window, when theirs is gone), and in their groups.
+        let (mut tabs, front, groups) = app.session.saved_window_tabs(open, active, |k| wins.restored(k) == id);
         tabs.truncate(figcraft_engine::restore::MAX_TABS);
         SavedWindow {
             rect: geo.rect(),
@@ -381,7 +379,7 @@ pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
             fullscreen: geo.left_fullscreen(),
             monitor: geo.monitor(&app.monitors, &app.restore.screens),
             scale: geo.scale.filter(|_| geo.rect().is_some()),
-            front: waiting_front.or_else(|| tabs.iter().position(|t| Some(t) == front.as_ref())).filter(|i| *i < tabs.len()).unwrap_or(0),
+            front: front.filter(|i| *i < tabs.len()).unwrap_or(0),
             tabs,
             left_tab: left_id(ui.left_tab).into(),
             right_tab: right_id(ui.right_tab).into(),

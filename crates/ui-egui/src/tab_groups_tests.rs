@@ -153,3 +153,100 @@ fn controls_anywhere(u: &mut Ui, label: &str) -> Pos2 {
         .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
         .unwrap_or_else(|| panic!("no {label:?}"))
 }
+
+/// Press on `from`, move to `to` in steps, let go there.
+fn drag(u: &mut Ui, from: Pos2, to: Pos2) {
+    u.frame(vec![
+        Event::PointerMoved(from),
+        Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+    ]);
+    for k in 1..=10 {
+        u.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 10.0))]);
+    }
+    u.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+    u.frame(vec![]);
+}
+
+fn tab_at(u: &mut Ui, name: &str) -> Pos2 {
+    controls(u).into_iter().find(|c| c.role == Role::Tab && c.label.starts_with(name)).map(|c| c.at).unwrap_or_else(|| panic!("no tab {name:?}"))
+}
+
+#[test]
+fn a_group_name_is_typed_a_key_at_a_time_with_spaces_between_words() {
+    let mut u = grouped();
+    let h = header(&mut u);
+    click(&mut u, h.at, PointerButton::Secondary);
+    let field = controls_anywhere(&mut u, "Group name");
+    // A click in the field leaves the menu open, with the keyboard in the field.
+    click(&mut u, field, PointerButton::Primary);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Group name");
+    // Clear the name, then type the new one key by key, each in a frame of its own.
+    for _ in 0.."Review".len() {
+        key(&mut u, Key::Backspace);
+    }
+    for c in "Design Review".chars() {
+        u.frame(vec![Event::Text(c.to_string())]);
+    }
+    u.frame(vec![]);
+    assert_eq!(u.app.session.tab_groups.list[0].name, "Design Review");
+}
+
+#[test]
+fn a_tab_dropped_past_its_group_in_empty_strip_space_leaves_it() {
+    // Every tab shown is in the group.
+    let mut u = Ui::new(Session::new());
+    u.run("file.new", json!({"name": "Two"}));
+    u.run("tabGroup.create", json!({"tabs": [0, 1], "name": "Review"}));
+    let first = tab_at(&mut u, "Untitled");
+    let last = tab_at(&mut u, "Two");
+    drag(&mut u, first, last + egui::vec2(400.0, 0.0));
+    let g = &u.app.session.tab_groups.list[0];
+    let untitled = u.app.session.docs.iter().find(|d| d.doc.name == "Untitled").unwrap().uid;
+    assert!(!g.tabs.contains(&untitled), "out of the group");
+    assert_eq!(g.tabs.len(), 1);
+    assert_eq!(u.app.session.docs.last().map(|d| d.doc.name.as_str()), Some("Untitled"), "after it");
+
+    // The only tab, alone in its group.
+    let mut u = Ui::new(Session::new());
+    u.run("tabGroup.create", json!({"tabs": [0], "name": "Review"}));
+    let only = tab_at(&mut u, "Untitled");
+    drag(&mut u, only, only + egui::vec2(400.0, 0.0));
+    assert!(u.app.session.tab_groups.list.is_empty(), "the group is gone with its tab out of it");
+    assert_eq!(u.app.session.docs.len(), 1);
+}
+
+#[test]
+fn the_menu_of_tabs_that_did_not_fit_names_a_folded_group_and_unfolds_it() {
+    let mut u = Ui::new(Session::new());
+    u.size = egui::vec2(700.0, 600.0);
+    for k in 1..12 {
+        u.run("file.new", json!({"name": format!("File {k}")}));
+    }
+    u.run("file.new", json!({"name": "Hidden one"}));
+    u.run("file.new", json!({"name": "Hidden two"}));
+    u.run("tabGroup.create", json!({"tabs": [12, 13], "name": "Review", "folded": true}));
+    u.run("doc.switch", json!({"index": 0}));
+    let more = controls(&mut u).into_iter().find(|c| c.label == "Open files").expect("tabs that did not fit");
+    assert!(!controls(&mut u).iter().any(|c| c.label.starts_with("Review")), "the group's header did not fit");
+    click(&mut u, more.at, PointerButton::Primary);
+    let entry = controls_anywhere(&mut u, "Review, tab group, folded");
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    assert!(!update.nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.contains("Hidden"))), "a folded group's tabs stay hidden");
+    for _ in 0..30 {
+        u.frame(vec![Event::PointerMoved(entry)]);
+    }
+    let unfold = controls_anywhere(&mut u, "Unfold group");
+    click(&mut u, unfold, PointerButton::Primary);
+    assert!(!u.app.session.tab_groups.list[0].folded);
+}
+
+#[test]
+fn a_tab_moved_to_a_new_window_by_command_leaves_its_group() {
+    let mut u = grouped();
+    u.ctx.set_embed_viewports(false);
+    u.frame(vec![]);
+    let two = u.app.session.docs[1].uid;
+    crate::control::handle(&mut u.app, &u.ctx, "window.new", &json!({"index": 1})).unwrap();
+    assert!(u.app.session.tab_groups.of(two).is_none(), "a group stays in its window");
+    assert_eq!(u.app.session.tab_groups.list[0].tabs.len(), 1);
+}

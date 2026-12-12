@@ -325,18 +325,35 @@ impl State {
     /// last. With it, which of them is to be in front: one on its way that was (it comes to the
     /// front when it arrives).
     pub fn with_joining(&self, open: Vec<(u64, SavedTab)>, here: impl Fn(usize) -> bool) -> (Vec<SavedTab>, Option<usize>) {
+        let (tabs, front) = self.interleave(open, here);
+        (tabs.into_iter().map(|(_, tab)| tab).collect(), front)
+    }
+
+    /// [`Self::with_joining`], each tab with where it comes from.
+    fn interleave(&self, open: Vec<(u64, SavedTab)>, here: impl Fn(usize) -> bool) -> (Vec<(Source, SavedTab)>, Option<usize>) {
         let mine: Vec<&Pending> = self.pending.iter().filter(|p| here(p.window)).collect();
-        let waiting = |after: Option<u64>| mine.iter().filter(move |p| p.after == after).map(|p| p.tab.clone());
+        let waiting = |after: Option<u64>| {
+            mine.iter().filter(move |p| p.after == after).map(|p| (Source::Joining(p.group.as_ref().map(|g| g.id)), p.tab.clone()))
+        };
         let placed: Vec<u64> = open.iter().map(|(uid, _)| *uid).collect();
-        let mut tabs: Vec<SavedTab> = waiting(None).collect();
+        let mut tabs: Vec<(Source, SavedTab)> = waiting(None).collect();
         for (uid, tab) in open {
-            tabs.push(tab);
+            tabs.push((Source::Open(uid), tab));
             tabs.extend(waiting(Some(uid)));
         }
-        tabs.extend(mine.iter().filter(|p| p.after.is_some_and(|a| !placed.contains(&a))).map(|p| p.tab.clone()));
-        let front = mine.iter().find(|p| p.front).and_then(|p| tabs.iter().position(|t| *t == p.tab));
+        let lost = mine.iter().filter(|p| p.after.is_some_and(|a| !placed.contains(&a)));
+        tabs.extend(lost.map(|p| (Source::Joining(p.group.as_ref().map(|g| g.id)), p.tab.clone())));
+        let front = mine.iter().find(|p| p.front).and_then(|p| tabs.iter().position(|(s, t)| matches!(s, Source::Joining(_)) && *t == p.tab));
         (tabs, front)
     }
+}
+
+/// Where a tab of a saved window comes from: an open document, or an online file on its way back
+/// (with the id of the tab group it goes in).
+#[derive(Clone, Copy)]
+enum Source {
+    Open(u64),
+    Joining(Option<u64>),
 }
 
 /// Show `tab`'s page and view in its document.
@@ -372,21 +389,40 @@ impl Session {
         Some(SavedTab { path: d.path.clone(), branch: None, server, file, page, view, group: None })
     }
 
-    /// The tab groups of a window's open tabs (`open`, in order), in the order they come; each tab
-    /// gets the place of its group there.
-    pub fn saved_groups(&self, open: &mut [(u64, SavedTab)]) -> Vec<SavedGroup> {
-        let mut ids: Vec<u64> = Vec::new();
-        let mut groups = Vec::new();
-        for (uid, tab) in open {
-            tab.group = self.tab_groups.of(*uid).map(|g| {
-                ids.iter().position(|id| *id == g.id).unwrap_or_else(|| {
-                    ids.push(g.id);
-                    groups.push(SavedGroup { name: g.name.clone(), color: g.color.into(), folded: g.folded });
-                    groups.len() - 1
+    /// A window's tabs for a saved session ([`State::with_joining`]: its open tabs `open` and the
+    /// online files on their way to it), which of them is in front (`active`, or one on its way that
+    /// was) and its tab groups in the order they come, each tab naming the place of its group
+    /// there. A file on its way keeps the group it goes in, even one none of the open tabs is in.
+    pub fn saved_window_tabs(
+        &self,
+        open: Vec<(u64, SavedTab)>,
+        active: Option<u64>,
+        here: impl Fn(usize) -> bool,
+    ) -> (Vec<SavedTab>, Option<usize>, Vec<SavedGroup>) {
+        let (tabs, waiting_front) = self.restore.interleave(open, here);
+        let front = waiting_front.or_else(|| tabs.iter().position(|(s, _)| matches!(s, Source::Open(uid) if Some(*uid) == active)));
+        // A group's own state, or as it was saved when it is only on its way (none of it is open).
+        let group = |id: u64| {
+            let on_way = || self.restore.pending.iter().filter_map(|p| p.group.as_ref()).find(|g| g.id == id);
+            self.tab_groups.get(id).or_else(on_way).map(|g| SavedGroup { name: g.name.clone(), color: g.color.into(), folded: g.folded })
+        };
+        let (mut ids, mut groups): (Vec<u64>, Vec<SavedGroup>) = (Vec::new(), Vec::new());
+        let mut out = Vec::with_capacity(tabs.len());
+        for (source, mut tab) in tabs {
+            let id = match source {
+                Source::Open(uid) => self.tab_groups.of(uid).map(|g| g.id),
+                Source::Joining(id) => id,
+            };
+            tab.group = id.and_then(|id| {
+                ids.iter().position(|i| *i == id).or_else(|| {
+                    groups.push(group(id)?);
+                    ids.push(id);
+                    Some(groups.len() - 1)
                 })
             });
+            out.push(tab);
         }
-        groups
+        (out, front, groups)
     }
 
     /// Move open document `uid` to just after document `after` (`None`: before every other).
@@ -412,6 +448,8 @@ impl Session {
             Some(at) => self.docs[at] = d,
             None => self.docs.insert(from, d),
         }
+        // It keeps the tab's group too.
+        self.tab_groups.replace(was, uid);
         let last = self.docs.len().saturating_sub(1);
         self.active = active.and_then(|a| self.docs.iter().position(|d| d.uid == a)).unwrap_or(self.active.min(last));
     }

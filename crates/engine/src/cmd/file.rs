@@ -214,6 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("file.moveTab", "no such document"));
                 }
                 let uid = s.docs[from].uid;
+                let group = s.move_tab_group(p.get("group"))?;
                 if from != to {
                     let active_uid = s.docs.get(s.active).map(|d| d.uid);
                     let doc = s.docs.remove(from);
@@ -221,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
                 }
                 // `null` is meant: it takes the tab out of its group.
-                s.moved_tab(uid, p.get("group"))?;
+                s.moved_tab(uid, group);
                 Ok(json!({"index": s.docs.iter().position(|d| d.uid == uid).unwrap_or(to)}))
             }
         ),

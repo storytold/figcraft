@@ -343,6 +343,10 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
     if let Some(why) = one {
         return Err(why.into());
     }
+    // A tab group is a window's: an open file moved to a new window leaves its group behind.
+    if let Some(i) = index.filter(|_| app.session.tab_groups.of(uid).is_some()) {
+        app.run("tabGroup.remove", json!({"tabs": [i]}));
+    }
     let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
     // A new window opens like the one it comes from: the same tabs, panel widths and pages list
     // height.

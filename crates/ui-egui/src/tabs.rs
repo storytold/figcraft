@@ -289,7 +289,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 "tab_overflow",
                 tr("Open files"),
             );
-            switch = doc_overflow_menu(app, &resp, &document_tabs).or(switch);
+            switch = doc_overflow_menu(app, &resp, (&slots, &views), &mut runs).or(switch);
             x += OVERFLOW_WIDTH;
         }
         // Presentations live in their own tabs. Switching back to the design keeps the player
@@ -464,8 +464,9 @@ struct GroupingMenu<'a> {
 
 /// The menu of a control of the strip, `resp` (at `rect`): a secondary click opens it, and so do
 /// Shift+F10 and the Menu key with the control focused, below it; closed after the keyboard
-/// opened it, the control takes the keyboard back.
-fn strip_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, content: impl FnOnce(&mut Ui)) {
+/// opened it, the control takes the keyboard back. `close`: how it closes (a menu with a field
+/// stays open on a click inside it, and its rows close it).
+fn strip_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, close: egui::PopupCloseBehavior, content: impl FnOnce(&mut Ui)) {
     let by_keys = resp.id.with("menu_keys");
     let pressed = resp.has_focus().then(|| crate::a11y::binding_pressed(ui.ctx(), &["view.contextMenu"])).flatten();
     if let Some((_, key, m)) = pressed {
@@ -477,7 +478,7 @@ fn strip_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, content: impl FnOn
     }
     // The tab strip's own menu takes the theme like its overflow menus (the in-app menus stay
     // dark, #843): its rows read on the white popup of the light theme.
-    let mut menu = crate::right::context_popup(resp);
+    let mut menu = crate::right::context_popup(resp).close_behavior(close);
     if ui.data(|data| data.get_temp::<bool>(by_keys)).is_some() {
         menu = menu.open_below(pressed.is_some(), rect);
     }
@@ -491,7 +492,7 @@ fn strip_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, content: impl FnOn
 /// windows of their own.
 fn tab_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, several: bool, grouping: &GroupingMenu) -> Option<TabMenuChoice> {
     let mut choice = None;
-    strip_menu(ui, resp, rect, |ui| {
+    strip_menu(ui, resp, rect, egui::PopupCloseBehavior::CloseOnClick, |ui| {
         let mut item = |ui: &mut Ui, label: &str, pick: TabMenuChoice| {
             if crate::right::menu_item(ui, label, "") {
                 choice = Some(pick);
@@ -664,13 +665,19 @@ fn name_tab(resp: &egui::Response, label: String, active: bool, group: Option<&G
 /// or unfold, and ungroup. The command to run.
 fn group_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, view: &GroupView, t: &Tokens) -> Option<(&'static str, serde_json::Value)> {
     let mut out = None;
-    strip_menu(ui, resp, rect, |ui| {
-        let mut name = view.name.clone();
+    // The name as typed, kept while the menu is open: the group's own name is trimmed, and a space
+    // typed between two words must still be there for the next one.
+    let draft_id = resp.id.with("name_draft");
+    let mut open = false;
+    strip_menu(ui, resp, rect, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+        open = true;
+        let mut name = ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| view.name.clone());
         let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text(tr("Group name")).char_limit(MAX_NAME).desired_width(180.0));
         crate::a11y::text(&field, tr("Group name"), &name);
         if field.changed() {
             out = Some(("tabGroup.set", json!({"group": view.id, "name": name})));
         }
+        ui.data_mut(|d| d.insert_temp(draft_id, name));
         ui.separator();
         crate::right::submenu(ui, tr("Colour"), |ui| {
             for c in COLORS {
@@ -698,6 +705,9 @@ fn group_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, view: &GroupView, 
             ui.close();
         }
     });
+    if !open {
+        ui.data_mut(|d| d.remove::<String>(draft_id));
+    }
     out
 }
 
@@ -785,8 +795,17 @@ fn tab_drop(
         let to = if from < last { last } else { (last + 1).min(docs.len() - 1) };
         return Some((from, to, Some(g), own));
     }
-    let (to, _) = tab_drop_position(visible, from, at)?;
-    Some((from, to, drop_group(visible, from, at, group_at), own))
+    // The only tab shown: it stays where it is, and may still leave its group.
+    let to = tab_drop_position(visible, from, at).map_or(from, |(to, _)| to);
+    // Outside a group's header and tabs (in empty strip space past them), a tab is in no group;
+    // the only tab of its group dropped on itself stays in it.
+    let within = |g: &u64| {
+        let header = headers.iter().find(|(id, _)| id == g).map(|(_, r)| *r);
+        let span = visible.iter().filter(|(i, _)| group_at(*i) == Some(*g)).map(|(_, r)| *r).fold(header, |a, r| Some(a.map_or(r, |a| a.union(r))));
+        span.is_some_and(|s| (s.min.x..=s.max.x).contains(&at))
+    };
+    let group = drop_group(visible, from, at, group_at).or(own).filter(within);
+    Some((from, to, group, own))
 }
 
 /// Left and Right move the keyboard along the strip's headers and tabs (`ids`, from its start;
@@ -920,23 +939,55 @@ fn tab_gesture(ui: &Ui, resp: &egui::Response, rect: Rect, several: bool) -> Opt
     }
 }
 
-/// The menu of document tabs that did not fit: the one picked.
-fn doc_overflow_menu(app: &FigApp, resp: &egui::Response, document_tabs: &[usize]) -> Option<usize> {
-    let mut switch = None;
+/// The menu of document tabs that did not fit, in the strip's order (`slots`, with the window's
+/// group `views`): each group by its name and whether it is folded, with its fold and ungroup (the
+/// command goes to `runs`), and the tabs of the unfolded ones (a folded group's stay hidden). The
+/// tab picked.
+fn doc_overflow_menu(
+    app: &FigApp,
+    resp: &egui::Response,
+    (slots, views): (&[Slot], &[GroupView]),
+    runs: &mut Vec<(&'static str, serde_json::Value)>,
+) -> Option<usize> {
+    let mut pick = None;
     crate::right::menu_popup(resp).show(|ui| {
         egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-            for &i in document_tabs {
-                let Some(d) = app.session.docs.get(i) else { continue };
-                let on = i == app.session.active && !app.ui.home && app.ui.present.is_none();
-                let label = if d.is_dirty() { format!("{} •", d.doc.name) } else { d.doc.name.clone() };
-                if crate::right::menu_check(ui, on, &label, "") {
-                    switch = Some(i);
-                    ui.close();
+            for slot in slots {
+                match *slot {
+                    Slot::Group(k) => {
+                        let Some(v) = views.get(k) else { continue };
+                        let label = v.label();
+                        let label = if v.folded {
+                            trf("{name}, tab group, folded", &[("name", &label)])
+                        } else {
+                            trf("{name}, tab group", &[("name", &label)])
+                        };
+                        crate::right::submenu(ui, &label, |ui| {
+                            let fold = if v.folded { tr("Unfold group") } else { tr("Fold group") };
+                            if crate::right::menu_item(ui, fold, "") {
+                                runs.push(("tabGroup.set", json!({"group": v.id, "folded": !v.folded})));
+                                ui.close();
+                            }
+                            if crate::right::menu_item(ui, tr("Ungroup"), "") {
+                                runs.push(("tabGroup.ungroup", json!({"group": v.id})));
+                                ui.close();
+                            }
+                        });
+                    }
+                    Slot::Tab(i) => {
+                        let Some(d) = app.session.docs.get(i) else { continue };
+                        let on = i == app.session.active && !app.ui.home && app.ui.present.is_none();
+                        let label = if d.is_dirty() { format!("{} •", d.doc.name) } else { d.doc.name.clone() };
+                        if crate::right::menu_check(ui, on, &label, "") {
+                            pick = Some(i);
+                            ui.close();
+                        }
+                    }
                 }
             }
         });
     });
-    switch
+    pick
 }
 
 /// The menu of presentation tabs that did not fit: the one picked (not the one already shown).
@@ -960,12 +1011,7 @@ fn present_overflow_menu(app: &FigApp, resp: &egui::Response, present_on: Option
 
 /// Moves tab `i` to a window of its own; `at` is where the pointer let go, in the tab bar, and
 /// `tabs_from_start` how far the first file tab is from the strip's start edge.
-fn detach_tab(app: &mut FigApp, ui: &Ui, mut i: usize, at: Option<egui::Pos2>, tabs_from_start: f32) {
-    // A group is a window's: the tab leaves its group behind (which may move it along the order).
-    if let Some(uid) = app.session.docs.get(i).map(|d| d.uid).filter(|u| app.session.tab_groups.of(*u).is_some()) {
-        app.run("tabGroup.remove", json!({"tabs": [i]}));
-        i = app.session.docs.iter().position(|d| d.uid == uid).unwrap_or(i);
-    }
+fn detach_tab(app: &mut FigApp, ui: &Ui, i: usize, at: Option<egui::Pos2>, tabs_from_start: f32) {
     // Where the pointer let go, on the screen, with the new window's tab under it.
     let rtl = app.ui.mirrored;
     let window = ui.input(|inp| inp.viewport().inner_rect.map(|inner| (inner, inp.viewport().outer_rect)));

@@ -34,6 +34,8 @@ struct GroupCheckpoint {
     closed_tabs: Vec<String>,
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
     return_point: Option<cmd::component::ReturnPoint>,
+    /// Tab groups go back with the tab order.
+    tab_groups: crate::tab_groups::TabGroups,
 }
 
 impl Session {
@@ -442,6 +444,7 @@ impl Session {
             widget_timers: self.plugins.timers.clone(),
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
+            tab_groups: self.tab_groups.clone(),
         };
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
         for ds in &mut self.docs {
@@ -488,6 +491,7 @@ impl Session {
         self.document_selection_revision = before.document_selection_revision;
         self.closed_tabs = before.closed_tabs;
         self.return_point = before.return_point;
+        self.tab_groups = before.tab_groups;
         if restore_last_command {
             self.last_command = before.last_command;
         }
