@@ -182,6 +182,121 @@ pub(crate) fn fit_set(doc: &mut Document, set: NodeId) {
     }
 }
 
+/// Make variants of the layers among `ids` that have arrived in a component set (#3483): a plain
+/// layer there shows as an option of the set's property, and choosing it does nothing. A frame or
+/// group turns into the component itself; any other layer is put in a component of its size and
+/// name. `moved` has each layer with the parent it had before (none: a new layer); only the ones
+/// that now sit in another parent arrive, moving within a set changes nothing. Returns each layer
+/// so wrapped with its component.
+pub(crate) fn adopt_into_sets(doc: &mut Document, moved: &[(NodeId, Option<NodeId>)]) -> Result<Vec<(NodeId, NodeId)>> {
+    let mut wrapped = Vec::new();
+    let mut sets = BTreeSet::new();
+    for &(id, was) in moved {
+        let Some(n) = doc.node(id) else { continue };
+        if n.parent == was {
+            continue;
+        }
+        let Some(set) = n.parent.filter(|p| doc.node(*p).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. }))) else { continue };
+        if doc.is_remote(set) || inside_instance(doc, set) {
+            continue;
+        }
+        let variant = match n.kind {
+            NodeKind::ComponentSet { .. } | NodeKind::Section { .. } => continue,
+            NodeKind::Component { .. } => id,
+            NodeKind::Frame | NodeKind::Group => {
+                let n = doc.get_mut(id)?;
+                if matches!(n.kind, NodeKind::Group) {
+                    n.fills.clear();
+                    n.clip = false;
+                    n.blend = figcraft_color::BlendMode::PassThrough;
+                }
+                n.kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+                // A new component is not the main it was made from.
+                n.drop_figma_identity();
+                id
+            }
+            _ => {
+                let component = wrap_in_component(doc, id, set)?;
+                wrapped.push((id, component));
+                component
+            }
+        };
+        let name = new_variant_name(doc, set, variant)?;
+        doc.get_mut(variant)?.name = name;
+        sets.insert(set);
+    }
+    // A set's component properties belong to all its variants, the new ones too.
+    for set in sets {
+        let variants: Vec<NodeId> =
+            doc.get(set)?.children.iter().copied().filter(|c| doc.node(*c).is_some_and(|c| matches!(c.kind, NodeKind::Component { .. }))).collect();
+        super::props::share_props(doc, &variants)?;
+    }
+    Ok(wrapped)
+}
+
+/// A component in `set` holding layer `id` alone, where it was, with its name and its place in the
+/// set's layout.
+fn wrap_in_component(doc: &mut Document, id: NodeId, set: NodeId) -> Result<NodeId> {
+    // The layer's box in the set's own space, so a turned set doesn't widen the wrapper.
+    let to_set = doc.world_transform(set).inverse() * doc.world_transform(id);
+    let local = figcraft_geom::transform_rect_bbox(to_set, doc.get(id)?.local_rect());
+    let index = doc.index_in_parent(id);
+    let name = doc.get(id)?.name.clone();
+    let component = doc.alloc_id();
+    let kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    let mut n = Node::new(component, kind, name, local.width().max(1.0), local.height().max(1.0));
+    n.transform = figcraft_geom::Affine::translate((local.x0, local.y0));
+    n.fills.clear();
+    n.clip = false;
+    let layout = std::mem::take(&mut doc.get_mut(id)?.child_layout);
+    n.child_layout = layout.clone();
+    doc.insert(n, set, index)?;
+    doc.reparent(id, component, None)?;
+    // A layer that filled its auto layout parent keeps filling the component the layout sizes.
+    let inner = doc.get_mut(id)?;
+    if layout.sizing_h == figcraft_doc::Sizing::Fill {
+        inner.constraints.horizontal = figcraft_doc::HConstraint::LeftRight;
+    }
+    if layout.sizing_v == figcraft_doc::Sizing::Fill {
+        inner.constraints.vertical = figcraft_doc::VConstraint::TopBottom;
+    }
+    Ok(component)
+}
+
+/// The name of variant `id`, new to `set`: its own when already `Property=value` and no variant
+/// has those values, else the layer's name as the value of the set's first property, the other
+/// properties as the first variant has them, told apart with a number when that variant exists.
+fn new_variant_name(doc: &Document, set: NodeId, id: NodeId) -> Result<String> {
+    let name = doc.get(id)?.name.clone();
+    let own = variant_props(&name);
+    let others: Vec<&Node> = doc.get(set)?.children.iter().filter(|c| **c != id).filter_map(|c| doc.node(*c)).collect();
+    let existing: BTreeSet<BTreeMap<String, String>> =
+        others.iter().filter(|n| matches!(n.kind, NodeKind::Component { .. })).map(|n| variant_props(&n.name)).collect();
+    if !own.is_empty() && !existing.contains(&own) {
+        return Ok(name);
+    }
+    let first = others.iter().find(|n| matches!(n.kind, NodeKind::Component { .. }) && !variant_props(&n.name).is_empty());
+    let keys = |name: &str| -> Vec<String> { name.split(',').filter_map(|kv| kv.split_once('=').map(|(k, _)| k.trim().to_string())).collect() };
+    let order: Vec<String> = if own.is_empty() { first.map(|n| keys(&n.name)).unwrap_or_default() } else { keys(&name) };
+    let property = order.first().cloned().unwrap_or_else(|| "Property 1".into());
+    // Its own values when they are taken: only the first property's value is told apart.
+    let (mut pairs, value) = if own.is_empty() {
+        let value = name.replace([',', '='], " ").trim().to_string();
+        let value = if value.is_empty() { "Variant".to_string() } else { value };
+        (first.map(|n| variant_props(&n.name)).unwrap_or_default(), value)
+    } else {
+        let value = own.get(&property).cloned().unwrap_or_default();
+        (own, value)
+    };
+    pairs.insert(property.clone(), value.clone());
+    let mut k = 2;
+    while existing.contains(&pairs) && k <= 10_000 {
+        pairs.insert(property.clone(), format!("{value} {k}"));
+        k += 1;
+    }
+    Ok(variant_name(&pairs, &order))
+}
+
 pub(super) fn add_variant(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.addVariant";
     let t = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a component set or component"))?;

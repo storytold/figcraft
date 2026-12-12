@@ -72,7 +72,8 @@ use rebase::RebaseSources;
 pub use rebase::{MainPaths, rebase_instance, rebase_instance_with};
 pub use sync::keep_text_overrides;
 pub use variants::{
-    default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props, variants_with,
+    default_variant, exposed_copies, find_variant, find_variant_changing, mirror_issues, variant_conflicts, variant_name, variant_options,
+    variant_props, variants_with,
 };
 
 /// Nesting limit for instances inside instances.

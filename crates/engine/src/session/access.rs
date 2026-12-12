@@ -105,6 +105,15 @@ impl Session {
         }
     }
 
+    /// Select the second of each pair where the first was selected (a layer that was wrapped).
+    pub(crate) fn select_instead(&mut self, pairs: &[(NodeId, NodeId)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let ids = self.selection().into_iter().map(|id| pairs.iter().find(|(old, _)| *old == id).map_or(id, |(_, new)| *new)).collect();
+        self.set_selection(ids);
+    }
+
     pub fn page(&self) -> Result<NodeId> {
         Ok(self.ds()?.page)
     }
