@@ -50,6 +50,8 @@ pub struct Runtime {
     pub last: Option<(String, String, Value)>,
     /// The open plugin panels, one per plugin, in the order they opened.
     pub panels: Vec<OpenPanel>,
+    /// Editor state at the start of an automatic callback, kept through outer command validation.
+    delivering: Option<PanelContext>,
     /// Where plugins installed from a directory are kept (the app sets a folder of the user's;
     /// without one, such plugins last for the session only).
     pub install_dir: Option<std::path::PathBuf>,
@@ -95,6 +97,8 @@ pub struct OpenPanel {
     pub values: Map<String, Value>,
     instance: Instance,
     observed: Option<PanelContext>,
+    /// The panel has changed editor state from an automatic callback.
+    edited_on_change: bool,
     /// API 5: the widget whose callback opened the panel; its callbacks can redraw it.
     pub widget: Option<figcraft_doc::NodeId>,
 }
@@ -114,6 +118,10 @@ impl PanelContext {
         Self { file: ds.uid, page: ds.page, selection: ds.selection.clone(), doc: Arc::downgrade(&ds.doc) }
     }
 
+    fn same_as(&self, other: &Self) -> bool {
+        self.file == other.file && self.page == other.page && self.doc.ptr_eq(&other.doc) && self.selection == other.selection
+    }
+
     fn changes(&self, ds: &crate::DocState) -> impl Iterator<Item = &'static str> {
         let switched = self.file != ds.uid;
         [
@@ -126,10 +134,14 @@ impl PanelContext {
     }
 }
 
+pub(crate) fn defer_panel_events(ds: &crate::DocState) -> bool {
+    ds.interaction.is_some() || ds.preview.is_some() || ds.text_preview.is_some()
+}
+
 /// Panels with editor changes waiting. A gesture's intermediate states settle together.
 pub fn pending_panel_events(s: &Session) -> Vec<String> {
     let Ok(ds) = s.ds() else { return Vec::new() };
-    if ds.interaction.is_some() || ds.preview.is_some() || ds.text_preview.is_some() {
+    if defer_panel_events(ds) {
         return Vec::new();
     }
     s.plugins.panels.iter().filter(|p| p.changes(ds).next().is_some()).map(|p| p.manifest.id.clone()).collect()
@@ -149,7 +161,18 @@ pub(crate) fn open_panel(
     let values = panel.values(&Map::new());
     close_panel(s, &m.id);
     let observed = s.ds().ok().filter(|_| m.api >= 15).map(PanelContext::new);
-    s.plugins.panels.push(OpenPanel { manifest: m.clone(), command: command.into(), params, label, panel, values, instance, observed, widget });
+    s.plugins.panels.push(OpenPanel {
+        manifest: m.clone(),
+        command: command.into(),
+        params,
+        label,
+        panel,
+        values,
+        instance,
+        observed,
+        edited_on_change: false,
+        widget,
+    });
 }
 
 impl OpenPanel {
@@ -987,9 +1010,10 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let ds = s.ds()?;
         let changes: Vec<_> = open.changes(ds).collect();
-        if changes.is_empty() || ds.interaction.is_some() {
+        if changes.is_empty() {
             return Ok(Value::Null);
         }
+        s.plugins.delivering = Some(PanelContext::new(ds));
         let open = s.plugins.panels.remove(at);
         return panel_callback(s, at, open, json!({"changes": changes}));
     }
@@ -1024,10 +1048,6 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
         Err((e, usable)) => {
             // A plugin that returned an error keeps its panel; one that crashed loses it.
             if usable {
-                // Consume a failed notification too, so an idle panel does not retry it each frame.
-                if event.get("changes").is_some() {
-                    open.observed = s.ds().ok().map(PanelContext::new);
-                }
                 keep(s, at, open);
             }
             return Err(e);
@@ -1045,11 +1065,30 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
     Ok(report(s, &id, &command, out))
 }
 
-/// Include the callback's own edits after the outer command has normalized them.
+/// Consume the attempt after normalization or rollback. A handler that edits must not wake
+/// another editing handler that already caught up. Panels still owed an event keep it.
 pub(crate) fn settle_panel_event(s: &mut Session, id: &str) {
+    let Some(before) = s.plugins.delivering.take() else { return };
     let Some(ds) = s.docs.get(s.active) else { return };
-    if let Some(panel) = s.plugins.panels.iter_mut().find(|p| p.manifest.id == id) {
-        panel.observed = Some(PanelContext::new(ds));
+    let edited = before.changes(ds).next().is_some();
+    for panel in &mut s.plugins.panels {
+        if panel.manifest.id == id {
+            panel.edited_on_change |= edited;
+            panel.observed = Some(PanelContext::new(ds));
+        } else if edited && panel.edited_on_change && panel.observed.as_ref().is_some_and(|seen| seen.same_as(&before)) {
+            panel.observed = Some(PanelContext::new(ds));
+        }
+    }
+}
+
+/// Keep automatic edits from replaying when history moves. Observers that only read still
+/// receive the restored selection, page and document.
+pub(crate) fn settle_panel_history(s: &mut Session) {
+    let Some(ds) = s.docs.get(s.active) else { return };
+    for panel in &mut s.plugins.panels {
+        if panel.edited_on_change && panel.changes(ds).next().is_some() {
+            panel.observed = Some(PanelContext::new(ds));
+        }
     }
 }
 

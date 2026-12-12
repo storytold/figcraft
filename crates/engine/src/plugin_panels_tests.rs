@@ -150,6 +150,94 @@ fn editor_changes_coalesce_per_panel_and_require_api_15() {
     assert!(crate::plugins::pending_panel_events(&s).is_empty());
 }
 
+fn watch(s: &mut Session, id: &str, writes: bool) {
+    let mut m = manifest(id, if writes { "write" } else { "read" }, &[]);
+    m["api"] = json!(15);
+    let mut w = Wat::default();
+    let show = w.show(&panel("Watching"));
+    let edit = if writes { w.call("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})) } else { String::new() };
+    install(s, m, &w.build(&[show, edit.clone(), edit.clone(), edit]));
+    ex(s, "plugin.run", json!({"id": id}));
+}
+
+#[test]
+fn writing_panels_settle_and_history_keeps_observers_informed() {
+    let mut s = Session::new();
+    for (id, writes) in [("first", true), ("observer", false), ("second", true)] {
+        watch(&mut s, id, writes);
+    }
+    rect(&mut s, 15.0);
+    let notify = |s: &mut Session, id: &str| ex(s, "plugin.event", json!({"id": id, "changes": true}));
+    for id in crate::plugins::pending_panel_events(&s) {
+        notify(&mut s, &id);
+    }
+    assert_eq!(layer_count(&s), 3);
+    assert_eq!(crate::plugins::pending_panel_events(&s), ["observer"]);
+    notify(&mut s, "observer");
+    assert!(crate::plugins::pending_panel_events(&s).is_empty());
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(crate::plugins::pending_panel_events(&s), ["observer"]);
+    assert!(notify(&mut s, "second").is_null());
+    notify(&mut s, "observer");
+    assert_eq!(layer_count(&s), 2);
+    assert!(s.redo().unwrap());
+    assert_eq!(layer_count(&s), 3);
+    assert_eq!(crate::plugins::pending_panel_events(&s), ["observer"]);
+    rect(&mut s, 30.0);
+    assert_eq!(crate::plugins::pending_panel_events(&s), ["first", "observer", "second"]);
+}
+
+#[test]
+fn explicit_notifications_leave_previews_open() {
+    let mut s = Session::new();
+    watch(&mut s, "observer", false);
+    rect(&mut s, 1.0);
+    let notify = json!({"id": "observer", "changes": true});
+    let ds = s.ds_mut().unwrap();
+    ds.text_preview = Some(ds.doc.clone());
+    assert!(ex(&mut s, "plugin.event", notify.clone()).is_null());
+    let ds = s.ds_mut().unwrap();
+    assert!(ds.text_preview.take().is_some());
+    ds.start_preview("v", "Earlier", 0, ds.doc.clone());
+    assert!(ex(&mut s, "plugin.event", notify.clone()).is_null());
+    assert!(s.ds_mut().unwrap().end_preview());
+    assert!(!ex(&mut s, "plugin.event", notify).is_null());
+}
+
+#[test]
+fn a_rejected_widget_redraw_consumes_the_notification() {
+    use crate::live::{Access, Event, Role, VIEW_ONLY};
+    use crate::live_tests::{info, push, serve_as, session};
+    use crate::widgets_tests::W;
+
+    let (mut s, script) = session();
+    let mut w = W::default();
+    let clicked = w.has(r#""target":"open""#);
+    let show = w.show(&panel("Watching"));
+    let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
+    let wasm = w.build(&format!("(if {clicked} (then {show} (return (i32.const 0)))) {render}"));
+    let mut m = manifest("dial", "read", &[]);
+    m["api"] = json!(15);
+    m["widget"] = json!(true);
+    install(&mut s, m, &wasm);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    let (_server, id, welcome) = serve_as(s.doc().unwrap(), Access::View);
+    ex(&mut s, "collab.join", json!({"link": "figcraft://join?host=a:1&file=f&token=t"}));
+    let mut me = info(Role::Guest, id);
+    me.access = Access::View;
+    push(&script, vec![Event::Welcome { info: me, peers: vec![] }, welcome]);
+    s.live_poll();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    ex(&mut s, "select.set", json!({"ids": [widget]}));
+    let notify = json!({"id": "dial", "changes": true});
+    // A batch holds live sync until its commands have been validated. The widget redraw
+    // succeeds inside the callback, then plugin.event rejects the edit to the shared document.
+    let err = s.grouped("Panel event", |s| s.execute("plugin.event", &notify)).unwrap_err();
+    assert!(matches!(err, EngineError::Disabled(ref cmd, ref reason) if cmd == "plugin.event" && reason == VIEW_ONLY), "{err}");
+    assert!(crate::plugins::pending_panel_events(&s).is_empty());
+    assert!(ex(&mut s, "plugin.event", notify).is_null());
+}
+
 #[test]
 fn a_panel_round_trip_keeps_state_and_edits_are_one_undo_step_per_callback() {
     let mut s = Session::new();

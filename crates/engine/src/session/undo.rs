@@ -151,12 +151,20 @@ impl Session {
 
     /// Undo the file's last step, on whichever page it was made (and go there).
     pub fn undo(&mut self) -> Result<bool> {
-        self.travel(true, false)
+        self.travel_file(true)
     }
 
     /// Redo the file's next step, on whichever page it was made (and go there).
     pub fn redo(&mut self) -> Result<bool> {
-        self.travel(false, false)
+        self.travel_file(false)
+    }
+
+    fn travel_file(&mut self, back: bool) -> Result<bool> {
+        let changed = self.travel(back, false)?;
+        if changed {
+            crate::plugins::settle_panel_history(self);
+        }
+        Ok(changed)
     }
 
     /// Undo; with `page_only` the newest step of the page shown, staying on that page (#3421).

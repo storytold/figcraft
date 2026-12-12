@@ -6,7 +6,7 @@ fn run(input: Input) -> Result<Value> {
     let label = match input.selection.as_slice() {
         [] => "Nothing selected".to_string(),
         [id] => {
-            let layer = call("node.get", &json!({"id": id}))?;
+            let layer = call("node.get", &json!({"id": id, "fields": ["name"]}))?;
             layer["name"].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(1000).collect()
         }
         ids => format!("{} layers selected", ids.len()),
