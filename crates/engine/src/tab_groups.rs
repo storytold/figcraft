@@ -262,6 +262,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         g.folded = !g.folded;
     }
     let g = g.clone();
+    // Its files still reconnecting keep it as it is now.
+    s.restore.group_changed(&g);
     Ok(group_json(s, &g))
 }
 

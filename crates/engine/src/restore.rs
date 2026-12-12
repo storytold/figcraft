@@ -327,6 +327,16 @@ impl State {
         }
     }
 
+    /// Tab group `g` was named, coloured or folded: the online files on their way that go in it
+    /// make it again (when it is gone by then) and save it as it is now.
+    pub(crate) fn group_changed(&mut self, g: &crate::tab_groups::TabGroup) {
+        for saved in self.pending.iter_mut().filter_map(|p| p.group.as_mut()).filter(|s| s.id == g.id) {
+            saved.name = g.name.clone();
+            saved.color = g.color;
+            saved.folded = g.folded;
+        }
+    }
+
     /// The tab groups the online files on their way go in (by their join), for a batch to put back
     /// when it fails ([`Self::put_back_groups`]).
     pub(crate) fn pending_groups(&self) -> Vec<(u64, Option<crate::tab_groups::TabGroup>)> {
@@ -563,8 +573,9 @@ impl Session {
                     id
                 };
                 self.tab_groups.add(id, &[uid]);
-                self.normalize_tab_groups();
             }
+            // In its group, or out of one its neighbours went into meanwhile: groups stay whole.
+            self.normalize_tab_groups();
             out.push(Arrival { uid, window: p.window, front: p.front, replaces: None });
         }
         out

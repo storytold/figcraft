@@ -504,6 +504,60 @@ fn a_failed_batch_that_ungrouped_keeps_reconnecting_files_in_the_group() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An ungrouped file arriving after a tab that was grouped with the next one meanwhile doesn't
+/// split that group.
+#[test]
+fn an_ungrouped_file_arriving_inside_a_new_group_leaves_it_whole() {
+    let (dir, paths) = files("groups-split", &["A", "B"]);
+    let online = SavedTab { server: Some(SERVER.into()), file: Some("f1".into()), ..SavedTab::default() };
+    let mut s = run_with(SavedSession { windows: vec![window(vec![tab(&paths[0]), online, tab(&paths[1])], 0)] });
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    let id = s.execute("tabGroup.create", &json!({"tabs": [0, 1]})).unwrap()["id"].as_u64().unwrap();
+    let joined = script.lock().unwrap().joined.clone();
+    arrive(&script, joined[0].0, "f1");
+    s.live_poll();
+    let arrived = s.restore_arrivals();
+    assert_eq!(arrived.len(), 1);
+    assert!(s.tab_groups.of(arrived[0].uid).is_none(), "it stays ungrouped");
+    let places: Vec<usize> = s.docs.iter().enumerate().filter(|(_, d)| s.tab_groups.of(d.uid).is_some_and(|g| g.id == id)).map(|(i, _)| i).collect();
+    assert_eq!(places.len(), 2);
+    assert_eq!(places[1], places[0] + 1, "the group's tabs stay side by side: {:?}", names(&s));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A group renamed while one of its files reconnects keeps the new name: in a session saved
+/// meanwhile, and when that file makes it again after its open tabs closed.
+#[test]
+fn a_group_renamed_while_its_files_reconnect_comes_back_renamed() {
+    let (dir, paths) = files("groups-renamed", &["A"]);
+    let online = SavedTab { server: Some(SERVER.into()), file: Some("f1".into()), group: Some(0), ..SavedTab::default() };
+    let tabs = vec![SavedTab { group: Some(0), ..tab(&paths[0]) }, online];
+    let groups = vec![SavedGroup { name: "Work".into(), color: "red".into(), folded: false }];
+    let mut s = run_with(SavedSession { windows: vec![SavedWindow { tabs, groups, ..SavedWindow::default() }] });
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    let id = s.tab_groups.list[0].id;
+    s.execute("tabGroup.set", &json!({"group": id, "name": "Renamed", "color": "green", "folded": true})).unwrap();
+    let a = s.docs.iter().position(|d| d.path.is_some()).unwrap();
+    s.execute("file.close", &json!({"index": a, "force": true})).unwrap();
+    let renamed = SavedGroup { name: "Renamed".into(), color: "green".into(), folded: true };
+    let open = s.docs.iter().filter_map(|d| Some((d.uid, s.saved_tab(d)?))).collect();
+    let (_, _, saved) = s.saved_window_tabs(open, None, |k| k == 0);
+    assert_eq!(saved, [renamed], "a session saved meanwhile");
+    let joined = script.lock().unwrap().joined.clone();
+    arrive(&script, joined[0].0, "f1");
+    s.live_poll();
+    let arrived = s.restore_arrivals();
+    let g = s.tab_groups.of(arrived[0].uid).expect("the file makes its group again");
+    assert_eq!((g.name.as_str(), g.color, g.folded), ("Renamed", "green", true));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A malformed saved group is skipped without shifting the groups after it onto other tabs.
 #[test]
 fn a_malformed_saved_group_leaves_the_others_on_their_tabs() {

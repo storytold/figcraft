@@ -393,6 +393,31 @@ fn unfolding_a_long_group_by_keyboard_keeps_its_header_in_view_with_the_keyboard
 }
 
 #[test]
+fn switching_to_a_file_off_the_strip_shows_it_while_a_header_has_the_keyboard() {
+    let mut u = Ui::new(Session::new());
+    u.size = egui::vec2(700.0, 600.0);
+    u.run("file.new", json!({"name": "Grouped one"}));
+    u.run("file.new", json!({"name": "Grouped two"}));
+    u.run("tabGroup.create", json!({"tabs": [1, 2], "name": "Review", "folded": true}));
+    for k in 3..=20 {
+        u.run("file.new", json!({"name": format!("File {k}")}));
+    }
+    u.run("doc.switch", json!({"index": 0}));
+    let h = header(&mut u);
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: h.node, data: None })]);
+    u.frame(vec![]);
+    assert!(crate::a11y::focused_name(&u.ctx).starts_with("Review, tab group"));
+    assert!(!tabs(&mut u).iter().any(|t| t == "File 20"), "the last file is off the strip");
+    // The previous-file command from the first file, as the app runs it: round to the last one.
+    u.app.run("doc.previousTab", json!({}));
+    assert_eq!(u.app.session.active, 20, "the last file is in front");
+    // The strip shows it at once, though the header had the keyboard as the file changed.
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let shown: Vec<String> = update.nodes.iter().filter(|(_, n)| n.role() == Role::Tab).filter_map(|(_, n)| n.label().map(str::to_string)).collect();
+    assert!(shown.iter().any(|t| t == "File 20"), "the strip shows the file in front: {shown:?}");
+}
+
+#[test]
 fn a_tab_moved_to_a_new_window_by_command_leaves_its_group() {
     let mut u = grouped();
     u.ctx.set_embed_viewports(false);

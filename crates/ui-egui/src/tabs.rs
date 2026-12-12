@@ -576,11 +576,18 @@ fn strip_slots(groups: &TabGroups, shown: &[(usize, u64)], active: usize) -> (Ve
 }
 
 /// The place the strip keeps in view (`slots`, of the window's group `views` and tabs `shown`): a
-/// header or tab with the keyboard (it stays as a group folds or unfolds, and as the arrows move
-/// along), else the tab in front (document `active`), or the header of the folded group that holds
-/// it.
+/// header or tab with the keyboard, when the keyboard moved since the file in front last changed
+/// (it stays as a group folds or unfolds, and as the arrows move along); else the tab in front
+/// (document `active`), or the header of the folded group that holds it.
 fn layout_anchor(ui: &Ui, active: usize, slots: &[Slot], (views, shown): (&[GroupView], &[(usize, u64)])) -> Option<usize> {
     let focused = ui.ctx().memory(|m| m.focused());
+    let front = shown.iter().find(|(i, _)| *i == active).map(|(_, uid)| *uid);
+    // (the file in front, the control with the keyboard, whether the strip follows the keyboard)
+    let key = ui.scope_id().with("strip_anchor");
+    let (was_front, was_focused, follow) = ui.data(|d| d.get_temp::<(Option<u64>, Option<egui::Id>, bool)>(key)).unwrap_or_default();
+    let follow = if front != was_front { false } else { follow || focused != was_focused };
+    ui.data_mut(|d| d.insert_temp(key, (front, focused, follow)));
+    let focused = focused.filter(|_| follow);
     let slot_of = |k: usize| slots.iter().position(|s| *s == Slot::Group(k));
     let tab_slot = |i: usize| slots.iter().position(|s| *s == Slot::Tab(i));
     let header = views.iter().position(|v| focused == Some(header_id(ui, v.id))).and_then(slot_of);
