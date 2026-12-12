@@ -549,3 +549,51 @@ fn every_leftover_temporary_file_is_removed_at_startup() {
         assert!(!path.exists(), "leftover not cleaned at startup: {}", path.display());
     }
 }
+
+#[test]
+fn interrupted_compaction_keeps_the_latest_branch_review() {
+    use figcraft_collab::BranchReq;
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let dir = TempDir::new("branch-review-compaction");
+    let config = StoreConfig { compact_after: 1000, ..cfg(dir.path()) };
+    let id = {
+        let mut store = Store::open(dir.path(), config.clone()).unwrap();
+        let (id, _, _) = publish(&mut store, "Review");
+        let mut server = store.open(&id).unwrap();
+        let ada = join(&mut server, Access::Edit).id();
+        server.receive(
+            ada,
+            ClientMsg::Branch(Box::new(BranchReq::Create {
+                id: "b".into(),
+                name: "Draft".into(),
+                time: 1,
+                base_seq: 0,
+                base_diff: vec![],
+                head_diff: vec![],
+            })),
+        );
+        let decide = |decision, note: &str| {
+            ClientMsg::Branch(Box::new(BranchReq::Review {
+                id: "b".into(),
+                reviewer: "Ada".into(),
+                review: BranchReview { decision, note: note.into() },
+            }))
+        };
+        server.receive(ada, decide(Decision::Requested, ""));
+        server.receive(ada, decide(Decision::Approved, "Ready"));
+        store.changed(&id, &mut server);
+        store.flush();
+        let log = dir.path().join(FILES).join(&id).join(LOG);
+        let old = fs::read(&log).unwrap();
+        server.receive(ada, decide(Decision::ChangesRequested, "Check spacing"));
+        store.changed(&id, &mut server);
+        assert!(store.idle(&id, &mut server));
+        drop(store);
+        // The snapshot replacement landed, but the journal replacement did not.
+        fs::write(log, old).unwrap();
+        id
+    };
+    let mut store = Store::open(dir.path(), config).unwrap();
+    let recovered = store.open(&id).unwrap().state().unwrap();
+    assert_eq!(recovered.reviews["b"]["Ada"], BranchReview { decision: Decision::ChangesRequested, note: "Check spacing".into() });
+}

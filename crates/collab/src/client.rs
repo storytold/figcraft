@@ -64,6 +64,7 @@ pub struct Client {
     next_step: u64,
     history_limit: usize,
     notices: Vec<Notice>,
+    merged: Vec<(String, Document)>,
     /// What the server lets this client do (a viewer's edits are refused).
     access: Access,
 }
@@ -176,6 +177,7 @@ impl Client {
             next_step: 1,
             history_limit: HISTORY_LIMIT,
             notices: Vec::new(),
+            merged: Vec::new(),
             access,
         })
     }
@@ -245,6 +247,15 @@ impl Client {
         std::mem::take(&mut self.notices)
     }
 
+    /// Merge checkpoints in server order, before later optimistic edits.
+    pub fn take_merges(&mut self) -> Vec<(String, Document)> {
+        std::mem::take(&mut self.merged)
+    }
+
+    pub fn merging(&self, id: &str) -> bool {
+        self.pending.iter().any(|p| p.merge.as_ref().is_some_and(|(branch, _)| branch == id))
+    }
+
     /// The most undo steps kept (at least one).
     pub fn set_history_limit(&mut self, limit: usize) {
         self.history_limit = limit.max(1);
@@ -276,6 +287,9 @@ impl Client {
 
     /// Queue a merge with the decision the user made about outstanding reviews.
     pub fn merge_branch(&mut self, doc: &Document, id: &str, confirmed: bool) -> Result<Option<ClientMsg>, Error> {
+        if self.merging(id) {
+            return Err(Error::Invalid("waiting for the server to confirm the merge".into()));
+        }
         self.edit_batch(doc, Some("Merge branch"), Some((id.to_owned(), confirmed)))
     }
 
@@ -667,6 +681,9 @@ impl Client {
         let before = self.confirmed.clone();
         let applied = self.confirmed.apply(&acc.changes, Mode::Strict)?;
         self.seq = acc.seq;
+        if let Some((id, _)) = mine.merge {
+            self.merged.push((id, self.confirmed.document().clone()));
+        }
         if mine.kind != BatchKind::FollowUp
             && let Some(s) = mine.step.and_then(|id| find_step(&mut self.undo, &mut self.redo, id))
         {
@@ -768,6 +785,20 @@ impl Client {
 
     fn rejoin_with_confirmed(&mut self, confirmed: Replica, seq: u64, last_batch: u64, processed: &Processed) -> Result<(), Error> {
         let offline = || "it no longer applied when the connection came back".to_string();
+        // An accepted merge was based on this confirmed state plus this client's accepted
+        // batches. The server refuses it if a foreign main edit intervened. Rebuild just that
+        // prefix when catch-up has compacted away the individual confirmations.
+        if let Some(last_merge) =
+            self.pending.iter().rev().find(|p| p.merge.is_some() && p.batch_id <= last_batch && !processed.refused.contains(&p.batch_id))
+        {
+            let mut checkpoint = self.confirmed.clone();
+            for p in self.pending.iter().take_while(|p| p.batch_id <= last_merge.batch_id).filter(|p| !processed.refused.contains(&p.batch_id)) {
+                checkpoint.apply(&p.changes, Mode::Lenient)?;
+                if let Some((id, _)) = &p.merge {
+                    self.merged.push((id.clone(), checkpoint.document().clone()));
+                }
+            }
+        }
         self.confirmed = confirmed;
         self.seq = seq;
         // What the server accepted meanwhile is in the snapshot. Which of the batches since

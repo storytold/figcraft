@@ -61,6 +61,29 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             |s, p| serde_json::to_value(review(s, string(p, "id").as_deref())?).map_err(|e| EngineError::Other(e.to_string()))
         ),
+        spec!(
+            "branch.reviewDrafts",
+            "Unsubmitted branch reviews",
+            "{id?}  read this editor's unsubmitted reviewer names, decisions and notes",
+            false,
+            |s, p| {
+                let (mi, bi) = locate(s, "branch.reviewDrafts", string(p, "id").as_deref())?;
+                let main = &s.docs[mi];
+                Ok(json!(s.branch_review_drafts(main.uid, &main.branches[bi].id)))
+            }
+        ),
+        spec!(
+            "branch.dismissReviewDrafts",
+            "Dismiss unsubmitted branch reviews",
+            "{id?}  dismiss this editor's unsubmitted reviews for the branch",
+            false,
+            |s, p| {
+                let (mi, bi) = locate(s, "branch.dismissReviewDrafts", string(p, "id").as_deref())?;
+                let main = &s.docs[mi];
+                s.dismiss_review_drafts(main.uid, main.branches[bi].id.clone());
+                Ok(json!({}))
+            }
+        ),
         spec!("branch.requestReview", "Request branch review", "{id?, reviewer, note?}  ask a display name to review the branch", false, |s, p| {
             set_review(s, p, "branch.requestReview", Decision::Requested)
         }),
@@ -86,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "branch.merge",
             "Merge branch",
-            "{id?, confirmChangesRequested?, resolutions? ({<conflict key>: \"branch\" | \"main\"})}  merge the branch into the main file as one undo step (in a live session one edit everyone gets; refused on a view link), then archive it and show the main file; refused while a conflict has no resolution → {merged, changes, conflicts, index}",
+            "{id?, confirmChangesRequested?, resolutions? ({<conflict key>: \"branch\" | \"main\"})}  merge the branch into the main file as one undo step (in a live session one edit everyone gets; refused on a view link), then archive it and show the main file; refused while a conflict has no resolution → {merged, pending?, changes, conflicts, index}",
             false,
             |s, p| combine(s, p, Side::Branch)
         ),
@@ -617,7 +640,7 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
             b.head = Arc::new(kept);
         }
         s.active = s.docs.iter().position(|d| d.uid == main_uid).unwrap_or(s.active);
-        out["merged"] = json!(true);
+        out["merged"] = json!(!guarded);
         if guarded {
             out["pending"] = json!(true);
         }

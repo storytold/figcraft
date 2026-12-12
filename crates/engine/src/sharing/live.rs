@@ -160,6 +160,7 @@ pub struct Live {
     pub(super) reviewed_merges: bool,
     /// Synced replicas of each shared branch on this client.
     branch_replicas: BTreeMap<String, branches::SyncedBranch>,
+    pending_reviews: BTreeMap<String, std::collections::VecDeque<branches::PendingReview>>,
     /// The server syncs shared branches' version histories (it said so after the welcome).
     pub shared_versions: bool,
     /// What this client knows of each shared branch's history on the server.
@@ -345,6 +346,7 @@ impl Live {
 pub struct Lives {
     link: Option<Box<dyn LiveLink>>,
     sessions: BTreeMap<SessionId, Live>,
+    review_drafts: BTreeMap<(u64, String), Vec<(String, figcraft_doc::branch_review::BranchReview)>>,
     /// The last session id handed out.
     last: SessionId,
     /// A pass over the server's waiting batches ran out of time with some left

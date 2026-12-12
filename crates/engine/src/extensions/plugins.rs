@@ -222,6 +222,7 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
         && matches!(
             command,
             "branch.requestReview"
+                | "branch.dismissReviewDrafts"
                 | "branch.approve"
                 | "branch.requestChanges"
                 | "branch.create"
@@ -1161,6 +1162,7 @@ mod refusal_tests {
             "branch.merge",
             "branch.create",
             "branch.requestReview",
+            "branch.dismissReviewDrafts",
             "branch.approve",
             "branch.requestChanges",
         ] {

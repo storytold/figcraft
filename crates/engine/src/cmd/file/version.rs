@@ -38,6 +38,10 @@ const AUTOSAVE: &str = "Autosave";
 /// autosave makes room when the autosaves or the history are full; versions the user named are
 /// never dropped, so a history full of them takes nothing (None).
 pub(crate) fn add_version(ds: &mut DocState, name: &str, description: &str, auto: bool) -> Option<Value> {
+    add_version_of(ds, ds.doc.clone(), name, description, auto)
+}
+
+pub(crate) fn add_version_of(ds: &mut DocState, doc: Arc<Document>, name: &str, description: &str, auto: bool) -> Option<Value> {
     let autos = ds.versions.iter().filter(|v| v.auto).count();
     if ((auto && autos >= MAX_AUTOSAVES) || ds.versions.len() >= figcraft_format::MAX_VERSIONS)
         && let Some(oldest) = ds.versions.iter().position(|v| v.auto)
@@ -47,11 +51,11 @@ pub(crate) fn add_version(ds: &mut DocState, name: &str, description: &str, auto
     if ds.versions.len() >= figcraft_format::MAX_VERSIONS {
         return None;
     }
-    let mut v = snapshot_version(ds, name, description);
+    let mut v = snapshot_version(ds, doc.clone(), name, description);
     v.auto = auto;
     let out = version_json(ds.versions.len(), &v);
     ds.versions_mut().push(v);
-    ds.mark_checkpoint();
+    ds.mark_checkpoint_of(doc);
     Some(out)
 }
 
@@ -64,9 +68,8 @@ pub(crate) fn keep_in_history(ds: &mut DocState) {
 }
 
 /// A version of `ds`'s document as it is now, opening on the page shown.
-fn snapshot_version(ds: &DocState, name: &str, description: &str) -> Version {
-    let mut snap = ds.doc.clone();
-    if snap.current_page != Some(ds.page) {
+fn snapshot_version(ds: &DocState, mut snap: Arc<Document>, name: &str, description: &str) -> Version {
+    if snap.current_page != Some(ds.page) && snap.pages.contains(&ds.page) {
         Arc::make_mut(&mut snap).current_page = Some(ds.page);
     }
     // On a branch tab the id ends in the tab's client id: people saving versions of a shared branch

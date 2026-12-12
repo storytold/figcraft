@@ -727,7 +727,7 @@ fn a_shared_branch_syncs_and_another_peer_can_review_and_merge_it() {
     room.settle();
     // Person 1 reviews and merges Person 0's branch into main.
     assert_eq!(conflict_keys(room.s(1), &id), Vec::<String>::new());
-    assert_eq!(ok(room.s(1), "branch.merge", json!({"id": id}))["merged"], true);
+    assert_eq!(ok(room.s(1), "branch.merge", json!({"id": id}))["pending"], true);
     room.settle();
     // Switch Person 0 back to main so room.check() compares main tabs.
     ok(room.s(0), "doc.switch", json!({"index": main0}));
@@ -780,7 +780,7 @@ fn remote_merge_closes_peers_open_branch_tab_and_switches_to_main() {
     assert_eq!(room.s(1).docs.len(), tabs_before + 1);
     assert_ne!(room.s(1).active, main1);
     // Person 0 merges the branch into main.
-    assert_eq!(ok(room.s(0), "branch.merge", json!({"id": id}))["merged"], true);
+    assert_eq!(ok(room.s(0), "branch.merge", json!({"id": id}))["pending"], true);
     room.settle();
     // Person 1's open branch tab closed and switched back to main with the merged change.
     assert_eq!(room.s(1).docs.len(), tabs_before);
@@ -826,7 +826,7 @@ fn rejected_merge_batch_leaves_shared_branch_active() {
     let added = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 50, "y": 50, "width": 40, "height": 40}))["id"].as_u64().unwrap());
     room.settle();
     // Merging all three edits into main in one batch exceeds max_changes = 2, so the server rejects it.
-    assert_eq!(ok(room.s(0), "branch.merge", json!({"id": id}))["merged"], true);
+    assert_eq!(ok(room.s(0), "branch.merge", json!({"id": id}))["pending"], true);
     room.settle();
     // Because the main merge batch was rejected, main does NOT have `added`, and BOTH peers still
     // see the branch as active (not prematurely marked merged).
@@ -1123,4 +1123,62 @@ fn reviewer_decisions_reach_the_branch_owner() {
     room.settle();
     assert_eq!(room.server.document().node(frame).unwrap().name, "Reviewed design");
     assert_eq!(ok(room.s(1), "branch.list", json!({}))[0]["state"], "merged");
+}
+
+#[test]
+fn branch_review_drafts_survive_archive_in_flight_and_on_reconnect() {
+    for reconnect in [false, true] {
+        let mut room = Room::new(base(), 2, 43);
+        room.settle();
+        let id = ok(room.s(0), "branch.create", json!({"name":"Draft"}))["id"].clone();
+        room.settle();
+        for name in ["Lee", "Kim"] {
+            ok(room.s(1), "branch.requestReview", json!({"id":id,"reviewer":name,"note":format!("Note for {name}")}));
+        }
+        if reconnect {
+            room.disconnect(1);
+        }
+        ok(room.s(0), "branch.archive", json!({"id":id}));
+        room.send_up(0);
+        room.settle();
+        if reconnect {
+            room.reconnect(1);
+            room.settle();
+        }
+        let drafts = ok(room.s(1), "branch.reviewDrafts", json!({"id":id}));
+        assert_eq!(drafts.as_array().unwrap().len(), 2);
+        assert_eq!(drafts[0][1]["note"], "Note for Lee");
+        assert_eq!(drafts[1][1]["note"], "Note for Kim");
+        ok(room.s(1), "branch.dismissReviewDrafts", json!({"id":id}));
+        assert_eq!(ok(room.s(1), "branch.reviewDrafts", json!({"id":id})), json!([]));
+    }
+}
+
+#[test]
+fn branch_merge_checkpoint_keeps_only_the_accepted_design() {
+    for (reconnect, max_log_batches) in [(false, 100), (true, 100), (true, 0)] {
+        let limits = figcraft_collab::Limits { max_changes: 1, max_log_batches, ..Default::default() };
+        let mut room = Room::new_with_limits(base(), 2, 55, limits);
+        room.settle();
+        let (_, r) = frame_and_rect(room.server.document());
+        let id = ok(room.s(0), "branch.create", json!({"name":"Check"}))["id"].clone();
+        room.settle();
+        ok(room.s(0), "node.set", json!({"id":r,"props":{"name":"Landed"}}));
+        room.settle();
+        let result = ok(room.s(0), "branch.merge", json!({"id":id}));
+        assert_eq!(result["merged"], false);
+        assert_eq!(result["pending"], true);
+        ok(room.s(0), "node.set", json!({"id":r,"props":{"name":"Refused","opacity":0.5}}));
+        room.send_up(0);
+        if reconnect {
+            room.disconnect(0);
+            room.reconnect(0);
+        }
+        room.settle();
+        let versions = &room.s(0).ds().unwrap().versions;
+        let saved: Vec<_> = versions.iter().filter(|v| v.name == "Merged “Check”").collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].document().unwrap().node(r).unwrap().name, "Landed");
+        assert_eq!(room.server.document().node(r).unwrap().name, "Landed");
+    }
 }

@@ -111,6 +111,12 @@ pub enum Journal {
         rev: u64,
         batch: Accepted,
     },
+    Reviewed {
+        id: String,
+        rev: u64,
+        reviewer: String,
+        review: BranchReview,
+    },
 }
 
 /// A shared branch's version history as saved with the session's state: each version's `diff`
@@ -207,7 +213,8 @@ pub struct Server {
     signals: BTreeSet<u32>,
     /// The connected clients that read shared branches.
     branches_capable: BTreeSet<u32>,
-    review_capable: BTreeSet<u32>,
+    /// Legacy editors admitted without shared branches may safely resume that connection.
+    main_only: BTreeSet<u32>,
     reviews: BTreeMap<String, Reviewers>,
     /// Shared branches kept by this session, oldest first.
     branches: Vec<BranchData>,
@@ -330,7 +337,7 @@ impl Server {
             journal: None,
             signals: BTreeSet::new(),
             branches_capable: BTreeSet::new(),
-            review_capable: Default::default(),
+            main_only: Default::default(),
             reviews: Default::default(),
             guest_numbers: Default::default(),
             branches: Vec::new(),
@@ -517,6 +524,13 @@ impl Server {
                 }
                 Ok(())
             }
+            Journal::Reviewed { id, rev, reviewer, review } => {
+                if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && b.rev < rev) {
+                    b.rev = rev;
+                    self.reviews.entry(id).or_default().insert(reviewer, review);
+                }
+                Ok(())
+            }
             Journal::BranchReview { id, reviewer, review } => {
                 self.reviews.entry(id).or_default().insert(reviewer, review);
                 Ok(())
@@ -558,6 +572,7 @@ impl Server {
         {
             self.issued.remove(&old);
             self.secrets.remove(&old);
+            self.main_only.remove(&old);
             self.guest_numbers.remove(&old);
         }
     }
@@ -610,6 +625,19 @@ impl Server {
             return Err(refuse("wrong session token"));
         }
         let resume = hello.resume.filter(|r| r.session == self.session && self.issued.contains_key(&r.client_id) && self.may_resume(r));
+        let reads_shared = reads_branches(&hello.client_version);
+        let branches = reads_shared && hello.client_version.split_whitespace().any(|w| w == crate::message::BRANCH_REVIEWS);
+        let legacy = reads_shared && !branches;
+        // A previous server could have given this client a shared branch. Its queue could
+        // contain the main half of a split merge, indistinguishable from a normal edit.
+        if legacy
+            && access == Access::Edit
+            && hello.resume.is_some()
+            && resume.is_none_or(|r| !self.main_only.contains(&r.client_id))
+            && !self.branches.is_empty()
+        {
+            return Err(refuse("open a fresh main-only session or upgrade to resume shared branches"));
+        }
         if self.peers.len() >= self.limits.max_peers && resume.is_none_or(|r| !self.peers.contains_key(&r.client_id)) {
             return Err(refuse("the session is full"));
         }
@@ -664,7 +692,11 @@ impl Server {
         self.presence.remove(&id);
         let signals = reads_signals(&hello.client_version);
         let hello_version = hello.client_version.clone();
-        let branches = reads_branches(&hello.client_version);
+        if legacy && (hello.resume.is_none() || self.branches.is_empty() || self.main_only.contains(&id)) {
+            self.main_only.insert(id);
+        } else {
+            self.main_only.remove(&id);
+        }
         let branch_versions = branches && reads_branch_versions(&hello.client_version);
         let name = if hello.name.is_empty() {
             let number = if let Some(number) = self.guest_numbers.get(&id) {
@@ -707,20 +739,14 @@ impl Server {
         }
         if branches {
             self.branches_capable.insert(id);
-            if hello_version.split_whitespace().any(|w| w == crate::message::BRANCH_REVIEWS) {
-                outs.push(Outgoing::To(id, ServerMsg::Branch(Box::new(BranchEvent::ReviewsReady))));
-            }
+            outs.push(Outgoing::To(id, ServerMsg::Branch(Box::new(BranchEvent::ReviewsReady))));
             outs.push(Outgoing::To(id, readable(ServerMsg::Branches(self.wire_branches_within_limit()), reads)));
-        } else {
-            self.branches_capable.remove(&id);
-        }
-        if branches && hello_version.split_whitespace().any(|w| w == crate::message::BRANCH_REVIEWS) {
-            self.review_capable.insert(id);
+
             for b in &self.branches {
                 outs.push(Outgoing::To(id, self.review_snapshot(&b.id)));
             }
         } else {
-            self.review_capable.remove(&id);
+            self.branches_capable.remove(&id);
         }
         if branch_versions {
             self.branch_versions_capable.insert(id);
@@ -757,7 +783,6 @@ impl Server {
         self.limited.remove(&id);
         self.signals.remove(&id);
         self.high_five_capable.remove(&id);
-        self.review_capable.remove(&id);
         self.branches_capable.remove(&id);
         self.branch_versions_capable.remove(&id);
         self.reads.remove(&id);
@@ -922,20 +947,18 @@ impl Server {
         }
         let target = merge.as_ref().and_then(|(id, _)| self.branches.iter().position(|b| b.id == *id && b.status == BranchStatus::Active));
         let review_error = if let Some((id, confirmed)) = &merge {
-            if !self.review_capable.contains(&from) || target.is_none() {
+            if !self.branches_capable.contains(&from) || target.is_none() {
                 Some("the shared branch is no longer available for merge")
             } else if !confirmed && self.changes_requested(id) {
                 Some("changes have been requested. Confirm to merge anyway")
+            } else if base_seq < self.seq
+                && (self.log.front().is_none_or(|a| a.seq > base_seq.saturating_add(1))
+                    || self.log.iter().rev().take_while(|a| a.seq > base_seq).any(|a| a.author != from))
+            {
+                Some("main has changed. Review the updated merge before submitting it again")
             } else {
                 None
             }
-        } else if !self.limited.contains_key(&from)
-            && self.branches_capable.contains(&from)
-            && !self.review_capable.contains(&from)
-            && self.branches.iter().any(|b| b.status == BranchStatus::Active && self.changes_requested(&b.id))
-        {
-            // Older branch clients send their merge as an ordinary main edit before SetState.
-            Some("update your client to edit main while branch changes are requested")
         } else {
             None
         };
@@ -1300,11 +1323,11 @@ impl Server {
     }
 
     fn branch_request(&mut self, from: u32, req: BranchReq) -> Vec<Outgoing> {
+        if !self.branches_capable.contains(&from) {
+            return Vec::new();
+        }
         if let Some(access) = self.limited.get(&from) {
             let why = if *access == Access::View { VIEW_ONLY } else { COMMENT_ONLY };
-            if !self.branches_capable.contains(&from) {
-                return Vec::new();
-            }
             return vec![Outgoing::To(from, ServerMsg::Branch(Box::new(req.rejected(why.to_owned()))))];
         }
         match req {
@@ -1323,19 +1346,19 @@ impl Server {
     }
 
     fn broadcast_reviews(&self, id: &str) -> Vec<Outgoing> {
-        self.review_capable.iter().map(|peer| Outgoing::To(*peer, self.review_snapshot(id))).collect()
+        self.branches_capable.iter().map(|peer| Outgoing::To(*peer, self.review_snapshot(id))).collect()
     }
 
     fn branch_review(&mut self, from: u32, id: String, reviewer: String, review: BranchReview) -> Vec<Outgoing> {
-        if !self.review_capable.contains(&from) {
+        if !self.branches_capable.contains(&from) {
             return Vec::new();
         }
         let reject = |reason: &str| {
             vec![Outgoing::To(from, ServerMsg::Branch(Box::new(BranchEvent::ReviewRejected { id: id.clone(), reason: reason.to_owned() })))]
         };
-        if !self.branches.iter().any(|b| b.id == id && b.status == BranchStatus::Active) {
+        let Some(branch) = self.branches.iter_mut().find(|b| b.id == id && b.status == BranchStatus::Active) else {
             return reject("reviews require an active shared branch");
-        }
+        };
         if review.decision != Decision::Requested && self.peers.get(&from).is_none_or(|p| p.name != reviewer) {
             return reject("respond using your own display name");
         }
@@ -1349,9 +1372,11 @@ impl Server {
             return reject("these reviews exceed the session message limit");
         }
         self.reviews.entry(id.clone()).or_default().insert(reviewer.clone(), review.clone());
-        self.note(Journal::BranchReview { id: id.clone(), reviewer: reviewer.clone(), review: review.clone() });
+        branch.rev = branch.rev.saturating_add(1);
+        let rev = branch.rev;
+        self.note(Journal::Reviewed { id: id.clone(), rev, reviewer: reviewer.clone(), review: review.clone() });
         let event = ServerMsg::Branch(Box::new(BranchEvent::Reviewed { id, author: from, reviewer, review }));
-        self.review_capable.iter().map(|peer| Outgoing::To(*peer, event.clone())).collect()
+        self.branches_capable.iter().map(|peer| Outgoing::To(*peer, event.clone())).collect()
     }
 
     fn branch_node_ids_ok(&self, from: u32, changes: &[Change], existing: &[&Document], deleted: Option<&BTreeSet<NodeId>>) -> bool {
@@ -1610,8 +1635,8 @@ impl Server {
     }
 
     fn branch_set_state(&mut self, from: u32, id: &str, status: BranchStatus) -> Vec<Outgoing> {
-        if status == BranchStatus::Merged && self.changes_requested(id) {
-            return self.branch_reject(from, id, "changes have been requested. Confirm to merge anyway");
+        if status == BranchStatus::Merged {
+            return self.branch_reject(from, id, "submit the merge together with its document batch");
         }
         if status == BranchStatus::Active {
             return self.branch_reject(from, id, "can't reopen a merged or archived branch");
@@ -1700,6 +1725,9 @@ impl Server {
     }
 
     fn branch_version_request(&mut self, from: u32, req: BranchVersionReq) -> Vec<Outgoing> {
+        if !self.branch_versions_capable.contains(&from) {
+            return Vec::new();
+        }
         let (branch, id) = (req.branch().to_string(), req.version().to_string());
         if let Some(access) = self.limited.get(&from) {
             let why = if *access == Access::View { VIEW_ONLY } else { COMMENT_ONLY };

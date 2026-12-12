@@ -407,7 +407,7 @@ fn branch_messages_leave_plugin_data_out_for_older_peers() {
 #[test]
 fn review_responses_belong_to_the_invited_editor() {
     use figcraft_doc::branch_review::{BranchReview, Decision};
-    let (doc, ..) = doc();
+    let (doc, _, frame, _) = doc();
     let mut server = Server::new(doc, "tok", Limits::default());
     let owner = join_editor(&mut server, "Owner");
     let lee = join_editor(&mut server, "Lee");
@@ -424,10 +424,25 @@ fn review_responses_belong_to_the_invited_editor() {
     let mut old_hello = hello("Older editor");
     old_hello.client_version =
         old_hello.client_version.split_whitespace().filter(|w| *w != crate::message::BRANCH_REVIEWS).collect::<Vec<_>>().join(" ");
-    let (old, _) = join_as(&mut server, old_hello, Access::Edit);
+    let (old, welcome) = join_as(&mut server, old_hello, Access::Edit);
+    assert!(!welcome.iter().any(|o| matches!(o, Outgoing::To(_, ServerMsg::Branches(_)))));
+    let split_merge = ClientMsg::Branch(Box::new(BranchReq::SetState { id: "b".into(), status: BranchStatus::Merged }));
+    let edit_main = |seq, batch, name: &str| ClientMsg::Changes {
+        base_seq: seq,
+        batch_id: batch,
+        changes: vec![Change::Set { id: frame, prop: Prop::Name, value: Json::of(name).unwrap() }],
+    };
+    server.receive(old, edit_main(server.seq(), 1, "Before decision"));
+    assert_eq!(server.document().node(frame).unwrap().name, "Before decision");
     server.receive(lee, request(Decision::ChangesRequested));
-    let untagged = ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![] };
-    assert!(matches!(&server.receive(old, untagged.clone())[..], [Outgoing::To(_, ServerMsg::Reject { .. })]));
+    assert!(server.receive(old, split_merge.clone()).is_empty());
+    let untagged = edit_main(server.seq(), 2, "After decision");
+    let before = server.seq();
+    server.receive(old, untagged.clone());
+    assert_eq!(server.seq(), before + 1);
+    assert_eq!(server.document().node(frame).unwrap().name, "After decision");
+    assert!(server.receive(old, split_merge).is_empty());
+    assert_eq!(server.state().unwrap().branches[0].status, BranchStatus::Active);
     let seq = server.seq();
     server.receive(owner, untagged);
     assert_eq!(server.seq(), seq + 1, "current editors can still edit main");
@@ -446,11 +461,30 @@ fn review_responses_belong_to_the_invited_editor() {
     assert_eq!(restored.state().unwrap().reviews["b"]["Lee"].decision, Decision::Approved);
 
     // Main and branch state also recover together when the server has only its journal.
-    server.receive(owner, ClientMsg::Merge { id: "b".into(), confirmed: false, base_seq: server.seq(), batch_id: 2, changes: vec![] });
+    server.receive(owner, ClientMsg::Merge { id: "b".into(), confirmed: false, base_seq: server.seq(), batch_id: 3, changes: vec![] });
     let entries = server.take_journal();
     assert!(matches!(&entries[..], [Journal::BranchMerge { .. }]));
     for entry in entries {
         restored.replay(entry).unwrap();
     }
     assert_eq!(restored.state().unwrap(), server.state().unwrap());
+}
+
+#[test]
+fn legacy_resume_requires_a_known_main_only_connection() {
+    let (doc, ..) = doc();
+    let mut server = Server::new(doc, "tok", Limits::default());
+    let owner = join_editor(&mut server, "Owner");
+    server.receive(owner, create_req("b", "Draft", 0, vec![], vec![]));
+    let mut legacy = Hello { client_version: "0.19 branches".into(), ..hello("Guest") };
+    let (id, welcome) = server.join(legacy.clone()).unwrap();
+    let Some(Outgoing::To(_, w)) = welcome.into_iter().next() else { panic!("no welcome") };
+    legacy.resume = Some(Client::join(w).unwrap().resume());
+    server.leave(id);
+    assert_eq!(server.join(legacy.clone()).unwrap().0, id);
+    // After an upgrade, a previously issued ID might have queued a split merge.
+    let mut restarted = Server::restore(server.state().unwrap(), "tok", Limits::default()).unwrap();
+    assert!(matches!(restarted.join(legacy.clone()), Err(ServerMsg::Refused { .. })));
+    legacy.resume = None;
+    assert!(restarted.join(legacy).is_ok());
 }

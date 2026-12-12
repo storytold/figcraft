@@ -490,7 +490,11 @@ impl DocState {
 
     /// Note that a version of the current document was just saved (or restored).
     pub(crate) fn mark_checkpoint(&mut self) {
-        self.checkpoint = Some(self.doc.clone());
+        self.mark_checkpoint_of(self.doc.clone());
+    }
+
+    pub(crate) fn mark_checkpoint_of(&mut self, doc: Arc<Document>) {
+        self.checkpoint = Some(doc);
     }
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).

@@ -221,7 +221,10 @@ Use `branch.requestReview {"reviewer":"Lee"}` to invite Lee. As Lee, use
 `branch.requestChanges {"note":"Check spacing"}` or `branch.approve {"note":"Ready"}`.
 Each command accepts a branch `id` or uses the current branch tab. Read decisions with
 `branch.review`. While anyone requests changes, choose **Merge anyway** or pass
-`"confirmChangesRequested": true` to `branch.merge`. Merge conflicts still require resolutions.
+`"confirmChangesRequested": true` to `branch.merge`. Merge conflicts still require resolutions. Shared merges return `pending: true, merged: false`
+until the server decides. Read the final state with `branch.list`. The review dialog keeps its
+conflict choices on refusal. Use `branch.reviewDrafts` to retrieve unsubmitted notes and
+`branch.dismissReviewDrafts` to clear them. Both commands accept the branch ID.
 
 ### `engine.commands {}`
 

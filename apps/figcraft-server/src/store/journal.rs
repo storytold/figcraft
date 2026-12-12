@@ -100,6 +100,10 @@ impl Store {
                 let before = server.seq();
                 let mut stopped = None;
                 for entry in log.entries {
+                    // Unversioned decisions in a pre-compaction log cannot supersede its snapshot.
+                    if matches!(entry, figcraft_collab::Journal::BranchReview { .. }) {
+                        continue;
+                    }
                     if let Err(e) = server.replay(entry) {
                         stopped = Some(e);
                         break;

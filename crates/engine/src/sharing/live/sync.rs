@@ -292,6 +292,16 @@ impl Session {
                     return;
                 }
             }
+            for (branch, doc) in client.take_merges() {
+                let doc = super::events::with_own_library(&self.docs, uid, doc);
+                if let Some(m) = self.docs.iter_mut().find(|m| m.uid == uid)
+                    && let Some(b) = m.branches_mut().iter_mut().find(|b| b.id == branch)
+                {
+                    b.state = figcraft_format::BranchState::Merged;
+                    let name = format!("Merged “{}”", b.name);
+                    crate::cmd::file::add_version_of(m, doc, &name, "", false);
+                }
+            }
             if let Some((branch_id, accepted)) = merge_outcome {
                 self.live_branch_merge_finished(uid, &branch_id, accepted);
             }

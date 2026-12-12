@@ -34,6 +34,7 @@ pub struct ReviewView {
     hovered: Option<NodeId>,
     reviewer: String,
     note: String,
+    awaiting_merge: bool,
     submitted: Option<(String, BranchReview)>,
     cache: Option<Cached>,
 }
@@ -50,6 +51,7 @@ impl ReviewView {
             hovered: None,
             reviewer: String::new(),
             note: String::new(),
+            awaiting_merge: false,
             submitted: None,
             cache: None,
         }
@@ -113,6 +115,7 @@ enum Action {
     Show(NodeId),
     Pick(String, Side),
     Review(Decision),
+    DismissDrafts,
     Update,
     Merge,
     Close,
@@ -143,6 +146,11 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let Some(mut view) = app.ui.branch_review.take() else { return };
     let Some(mi) = app.session.docs.iter().position(|d| d.uid == view.main) else { return };
     let Some(bi) = app.session.docs.get(mi).and_then(|m| m.branches.iter().position(|b| b.id == view.id)) else { return };
+    let merging = app.session.branch_merge_pending(view.main, &view.id);
+    if view.awaiting_merge && app.session.docs[mi].branches[bi].state == BranchState::Merged {
+        return;
+    }
+    view.awaiting_merge &= merging;
     let Some((base, head, main)) = branches::documents(&app.session, mi, bi) else { return };
     let fresh = |c: &Cached| [&base, &head, &main].iter().zip(&c.docs).all(|(a, b)| Arc::ptr_eq(a, b));
     if !view.cache.as_ref().is_some_and(fresh) {
@@ -150,7 +158,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             Ok((r, h, m)) => (Ok(r), Some((h, m))),
             Err(e) => (Err(e.to_string()), None),
         };
-        view.picks.retain(|k, _| review.as_ref().is_ok_and(|r| r.conflicts.iter().any(|c| c.key == *k)));
+        if !view.awaiting_merge {
+            view.picks.retain(|k, _| review.as_ref().is_ok_and(|r| r.conflicts.iter().any(|c| c.key == *k)));
+        }
         view.cache = Some(Cached { docs: [base, head, main], shown, review, shots: None });
     }
     let Some(cache) = view.cache.as_mut() else { return };
@@ -164,6 +174,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             cache.shots = frame.map(|f| (f, shot(ctx, main, f, &r.main, &conflicts), shot(ctx, head, f, &r.branch, &conflicts)));
         }
     }
+    let drafts = app.session.branch_review_drafts(view.main, &view.id);
     let branch = &app.session.docs[mi].branches[bi];
     let reviewers = &branch.reviewers;
     let pending = app.session.branch_reviews_pending(view.main, &view.id);
@@ -217,6 +228,16 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 ui.allocate_ui_with_layout(vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| match &cache.review {
                     Ok(r) => {
                         if let Some(a) = list(ui, &t, r, &view.picks, view.selected, &mut view.hovered, |ui| {
+                            if !drafts.is_empty() {
+                                ui.label(tr("Unsubmitted reviews"));
+                                for (name, review) in drafts {
+                                    ui.label(name);
+                                    ui.label(&review.note);
+                                }
+                                if ui.button(tr("Dismiss unsubmitted reviews")).clicked() {
+                                    return Some(Action::DismissDrafts);
+                                }
+                            }
                             ui.add_enabled_ui(!pending, |ui| review_controls(ui, reviewers, &me, writable, &mut view.reviewer, &mut view.note)).inner
                         }) {
                             action = Some(a);
@@ -226,7 +247,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 });
             });
             if let Ok(r) = &cache.review
-                && let Some(a) = footer(ui, &t, r, &view.picks, warning)
+                && let Some(a) = footer(ui, &t, r, &view.picks, branch.state, warning, merging)
             {
                 action = Some(a);
             }
@@ -253,6 +274,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 view.submitted = Some((name.to_owned(), BranchReview { decision, note: view.note.clone() }));
             }
         }
+        Some(Action::DismissDrafts) => {
+            app.run("branch.dismissReviewDrafts", json!({"id":view.id}));
+        }
         Some(Action::Update) => {
             if app.run("branch.updateFromMain", json!({"id": view.id, "resolutions": resolutions()})).is_some() {
                 app.toast(tr("Branch updated from main"));
@@ -262,7 +286,8 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         Some(Action::Merge) => {
             if let Some(result) = app.run("branch.merge", json!({"id": view.id, "resolutions": resolutions(), "confirmChangesRequested": warning})) {
                 app.toast(if result["pending"] == true { tr("Merge submitted") } else { tr("Branch merged") });
-                open = false;
+                view.awaiting_merge = result["pending"] == true;
+                open = view.awaiting_merge;
             }
         }
         Some(Action::Close) => open = false,
@@ -407,13 +432,14 @@ fn review_controls(ui: &mut Ui, rows: &Reviewers, me: &str, editable: bool, revi
     action
 }
 
-fn footer(ui: &mut Ui, t: &Tokens, r: &Review, picks: &BTreeMap<String, Side>, warning: bool) -> Option<Action> {
+fn footer(ui: &mut Ui, t: &Tokens, r: &Review, picks: &BTreeMap<String, Side>, state: BranchState, warning: bool, merging: bool) -> Option<Action> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H + 1.0), Sense::hover());
     ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), 1.0)), CornerRadius::ZERO, t.border);
     let left = r.conflicts.iter().filter(|c| !picks.contains_key(&c.key)).count();
-    let active = r.state == BranchState::Active;
+    let active = state == BranchState::Active;
     let status = match (active, left) {
         (false, _) => tr("This branch was merged or archived.").to_string(),
+        (true, _) if merging => tr("Waiting for merge confirmation").to_string(),
         (true, 0) if warning => tr("Changes requested").to_string(),
         (true, 0) if r.conflicts.is_empty() => tr("No conflicts.").to_string(),
         (true, 0) => tr("Every conflict has a choice.").to_string(),
@@ -430,7 +456,7 @@ fn footer(ui: &mut Ui, t: &Tokens, r: &Review, picks: &BTreeMap<String, Side>, w
     let inner = Rect::from_min_max(pos2(rect.min.x + 16.0, rect.min.y + 1.0), pos2(rect.max.x - 16.0, rect.max.y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        let ready = active && left == 0;
+        let ready = active && !merging && left == 0;
         if widgets::button(ui, if warning { tr("Merge anyway") } else { tr("Merge into main") }, true, ready)
             .on_hover_text(tr("Merge the branch into the main file (one undo step) and archive it"))
             .clicked()

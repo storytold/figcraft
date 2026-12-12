@@ -126,8 +126,10 @@ fit FigCraft's architecture:
   clients compare pending submissions with the server's snapshot before resending.
   A shared merge carries the branch ID, document batch and explicit confirmation together.
   The server checks current decisions before applying the batch and closing the branch.
-  Older branch clients send merges as ordinary edits. While changes are requested on an active
-  branch, these clients must upgrade to write to main.
+  Clients that cannot submit an atomic merge join the main document only. They can edit main
+  throughout a review. The server withholds shared branches and ignores their branch requests.
+  A legacy editor whose previous main-only connection cannot be verified must join fresh.
+  A merge based on main before another editor’s changes must be reviewed again.
 - **A shared branch's version history** (versions saved by hand or autosaved on its tab, and its
   own entries for its creation and updates from main) syncs too when the client also announces
   `branch-versions` (and its server answers): after `ServerMsg::Branches` the server sends
