@@ -15,12 +15,23 @@ defaults (466px dial: ticks r204, batons r178) don't fit. `skip15` leaves `mtick
 Placement is exact by construction: each rectangle is created at
 `TL = orbit centre - (w/2, h/2)` with `props.rotation` set, and the engine rotates
 about the rectangle's centre, so the stored centre
-(`transform · (w/2, h/2)`) is the orbit point — the same centre
-`tools/probe_rotation.py` measures. Validate a generated dial with:
+(`transform · (w/2, h/2)`) is the orbit point.
+
+## Validating a generated dial
+
+The centre formula is pinned by the crate's own tests (fake-host recordings of every
+creation call, centres checked against the orbit formula):
 
 ```
-python tools/probe_rotation.py <file>.figcraft <FRAME> --tick-r <r> --baton-r <r> [--baton12-offset <px>]
+cargo test --manifest-path plugins/Cargo.toml -p tick-ring
 ```
+
+To check a real dial by hand, use `node.get` on a few ticks: a rotated rectangle's
+centre is the centre of its `absoluteBounds` (the bounds of the rotated box), and it
+must sit on the orbit — for a frame at (x, y) of size W×H with the defaults,
+`mtick_0`'s bounds centre is `(x + W/2, y + H/2 - tickRadius)`, `mtick_15`'s (when
+not skipped) is `(x + W/2 + tickRadius, y + H/2)`, and `idx_3`'s is
+`(x + W/2 + batonRadius, y + H/2)`.
 
 ## Limits of this first version
 
@@ -31,4 +42,4 @@ python tools/probe_rotation.py <file>.figcraft <FRAME> --tick-r <r> --baton-r <r
 - Re-running the command adds a second ring (it does not clear or replace an
   existing one); delete the old `mtick_*`/`idx_*` layers first if regenerating.
 - Colours/fills are left at the rectangle defaults; name prefixes are fixed
-  (`mtick_`/`idx_`) so the probe and downstream tooling find them.
+  (`mtick_`/`idx_`) so downstream tooling finds them by name.

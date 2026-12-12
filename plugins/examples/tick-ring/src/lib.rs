@@ -5,8 +5,9 @@
 //! Placement uses the host's centre-anchored rotation: a rectangle is created at
 //! `TL = centre - (w/2, h/2)` with `props.rotation` set, and the engine rotates it about
 //! its centre (`set_rotation_about_center`), so the stored centre
-//! (`transform . (w/2, h/2)`, the value `tools/probe_rotation.py` measures) is exactly the
-//! orbit point. See `research/tick-ring-spike.md` for the source-level evidence.
+//! (`transform . (w/2, h/2)`) is exactly the orbit point. Each tick is its own
+//! `shape.rectangle` call (the host denies `command.batch` to plugins); the host wraps
+//! the whole run in one undo step, so the ring still lands — or rolls back — as one.
 
 use figcraft_plugin_sdk::{Input, Result, Value, call, entry, json, notify};
 
@@ -96,8 +97,8 @@ struct Spec {
 }
 
 /// Orbit point at clockwise angle `theta` degrees from 12 o'clock (screen y-down):
-/// `(cx + r·sinθ, cy - r·cosθ)` plus a tangential shift — `tools/probe_rotation.py`'s
-/// target formula.
+/// `(cx + r·sinθ, cy - r·cosθ)` plus a tangential shift — the dial's target formula:
+/// clockwise from 12 o'clock, screen y down.
 fn orbit(cx: f64, cy: f64, r: f64, theta_deg: f64, tangential: f64) -> (f64, f64) {
     let t = theta_deg.to_radians();
     (cx + r * t.sin() + tangential * t.cos(), cy - r * t.cos() + tangential * t.sin())
@@ -142,29 +143,22 @@ fn specs(cx: f64, cy: f64, o: &Opts) -> Vec<Spec> {
     out
 }
 
-/// The single host call, as a `command.batch` of rectangle creations. Each step creates
-/// at TL = centre - (w/2, h/2) with the rotation in `props`, so the about-centre rotation
-/// leaves the centre on the orbit point.
-fn batch_params(specs: &[Spec], parent: Option<u64>) -> Value {
-    let commands: Vec<Value> = specs
-        .iter()
-        .map(|s| {
-            let mut params = json!({
-                "x": s.cx - s.w / 2.0,
-                "y": s.cy - s.h / 2.0,
-                "width": s.w,
-                "height": s.h,
-                "name": s.name,
-                "select": false,
-                "props": {"rotation": s.rotation},
-            });
-            if let Some(p) = parent {
-                params["parent"] = json!(p);
-            }
-            json!({"command": "shape.rectangle", "params": params})
-        })
-        .collect();
-    json!({"label": "Tick ring", "commands": commands})
+/// One tick's `shape.rectangle` params: created at TL = centre - (w/2, h/2) with the
+/// rotation in `props`, so the about-centre rotation leaves the centre on the orbit point.
+fn create_params(s: &Spec, parent: Option<u64>) -> Value {
+    let mut params = json!({
+        "x": s.cx - s.w / 2.0,
+        "y": s.cy - s.h / 2.0,
+        "width": s.w,
+        "height": s.h,
+        "name": s.name,
+        "select": false,
+        "props": {"rotation": s.rotation},
+    });
+    if let Some(p) = parent {
+        params["parent"] = json!(p);
+    }
+    params
 }
 
 /// Where the ring goes for the selected node `node` (a `node.get` result): a frame (or
@@ -172,33 +166,37 @@ fn batch_params(specs: &[Spec], parent: Option<u64>) -> Value {
 /// centres the ring on it, created on the page at its absolute centre. Limitation: a
 /// non-frame selection's ticks land on the page, not inside the selection's parent frame
 /// (`node.get` exposes no parent id).
-fn placement(node: &Value) -> (f64, f64, Option<u64>) {
-    let w = node["width"].as_f64().unwrap_or(0.0);
-    let h = node["height"].as_f64().unwrap_or(0.0);
+fn placement(node: &Value) -> Option<(f64, f64, Option<u64>)> {
+    let w = node["width"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+    let h = node["height"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+    // `node.get` reports the engine's uppercase type names (`NodeKind::type_name`).
     let ty = node["type"].as_str().unwrap_or_default();
-    if matches!(ty, "frame" | "section") {
-        (w / 2.0, h / 2.0, node["id"].as_u64())
+    if matches!(ty, "FRAME" | "SECTION" | "COMPONENT") {
+        Some((w? / 2.0, h? / 2.0, node["id"].as_u64()))
     } else if let Some(b) = node.get("absoluteBounds") {
-        let bx = b["x"].as_f64().unwrap_or(0.0);
-        let by = b["y"].as_f64().unwrap_or(0.0);
-        let bw = b["width"].as_f64().unwrap_or(w);
-        let bh = b["height"].as_f64().unwrap_or(h);
-        (bx + bw / 2.0, by + bh / 2.0, None)
+        let bx = b["x"].as_f64().filter(|v| v.is_finite())?;
+        let by = b["y"].as_f64().filter(|v| v.is_finite())?;
+        let bw = b["width"].as_f64().filter(|v| v.is_finite()).unwrap_or_else(|| w.unwrap_or(0.0));
+        let bh = b["height"].as_f64().filter(|v| v.is_finite()).unwrap_or_else(|| h.unwrap_or(0.0));
+        Some((bx + bw / 2.0, by + bh / 2.0, None))
     } else {
-        (0.0, 0.0, None)
+        None
     }
 }
 
 /// The whole run against any host callable (the SDK `call` in production, a recording
-/// fake in tests): one `command.batch` call creates the ring.
+/// fake in tests): one `shape.rectangle` call per tick. The host denies `command.batch`
+/// to plugins and wraps the whole run in one undo step with rollback on failure, so a
+/// plain loop keeps the all-or-nothing guarantee.
 fn execute<F: FnMut(&str, &Value) -> Result<Value>>(host: &mut F, node: &Value, o: &Opts) -> Result<Value> {
-    let (cx, cy, parent) = placement(node);
-    if cx == 0.0 && cy == 0.0 {
+    let Some((cx, cy, parent)) = placement(node) else {
         return Err("select a frame (or a layer with bounds) first".into());
-    }
+    };
     let made = specs(cx, cy, o);
     let n = made.len();
-    host("command.batch", &batch_params(&made, parent))?;
+    for s in &made {
+        host("shape.rectangle", &create_params(s, parent))?;
+    }
     Ok(json!({"created": n}))
 }
 
@@ -220,13 +218,18 @@ mod tests {
     use super::*;
     use figcraft_plugin_sdk::json;
 
-    /// Fake host: records every call, answers the batch with dummy ids.
+    /// Fake host modelling the real one's refusals (`DENIED` in the engine): `command.batch`
+    /// is denied to plugins outright, so any regression to batching fails here first.
+    /// Records every (allowed) call and answers creations with a dummy result.
     fn fake_execute(node: &Value, o: &Opts) -> (Vec<(String, Value)>, Value) {
         let mut calls: Vec<(String, Value)> = Vec::new();
         let out = execute(
             &mut |cmd: &str, params: &Value| {
+                if cmd == "command.batch" {
+                    return Err("`command.batch` isn't available to plugins".into());
+                }
                 calls.push((cmd.to_string(), params.clone()));
-                Ok(json!([{"id": 1}]))
+                Ok(json!({"id": 1}))
             },
             node,
             o,
@@ -236,26 +239,25 @@ mod tests {
     }
 
     fn frame_node() -> Value {
-        json!({"id": 9, "type": "frame", "x": 40, "y": 30, "width": 466, "height": 466})
+        // The host's real `node.get` shape: uppercase engine type names.
+        json!({"id": 9, "type": "FRAME", "x": 40, "y": 30, "width": 466, "height": 466})
     }
 
-    fn batch_steps(calls: &[(String, Value)]) -> Vec<Value> {
-        calls.first().and_then(|c| c.1["commands"].as_array()).cloned().unwrap_or_default()
+    fn created_params(calls: &[(String, Value)]) -> Vec<Value> {
+        calls.iter().map(|c| c.1.clone()).collect()
     }
 
     #[test]
-    fn one_batch_call_carries_every_creation_with_its_rotation() {
+    fn every_creation_carries_its_rotation_and_batch_is_refused_by_the_fake_host() {
         let (calls, out) = fake_execute(&frame_node(), &Opts::default());
         assert_eq!(out["created"].as_u64(), Some(73), "60 ticks + 11 batons + the idx_12 pair");
-        assert_eq!(calls.len(), 1, "exactly one host call");
-        assert_eq!(calls.first().map(|c| c.0.as_str()), Some("command.batch"));
-        let steps = batch_steps(&calls);
-        assert_eq!(steps.len(), 73);
-        assert!(steps.iter().all(|s| s["command"] == "shape.rectangle"));
-        assert!(steps.iter().all(|s| s["params"]["parent"].as_u64() == Some(9)), "ticks are children of the frame");
-        assert!(steps.iter().all(|s| s["params"]["props"]["rotation"].as_f64().is_some()), "rotation set in props");
-        assert!(steps.iter().all(|s| s["params"]["select"] == false));
-        let names: Vec<String> = steps.iter().map(|s| s["params"]["name"].as_str().unwrap_or_default().to_string()).collect();
+        assert_eq!(calls.len(), 73, "one shape.rectangle call per tick");
+        assert!(calls.iter().all(|c| c.0 == "shape.rectangle"), "no batch call: the fake host would have refused it");
+        let steps = created_params(&calls);
+        assert!(steps.iter().all(|s| s["parent"].as_u64() == Some(9)), "ticks are children of the frame");
+        assert!(steps.iter().all(|s| s["props"]["rotation"].as_f64().is_some()), "rotation set in props");
+        assert!(steps.iter().all(|s| s["select"] == false));
+        let names: Vec<String> = steps.iter().map(|s| s["name"].as_str().unwrap_or_default().to_string()).collect();
         assert_eq!(names.first().map(String::as_str), Some("mtick_0"));
         assert_eq!(names.get(59).map(String::as_str), Some("mtick_59"));
         assert_eq!(names.get(60).map(String::as_str), Some("idx_1"));
@@ -265,26 +267,27 @@ mod tests {
     }
 
     #[test]
-    fn centres_land_on_the_probe_orbit() {
-        // Probe rule (tools/probe_rotation.py): centre = transform . (w/2, h/2), i.e. in
+    fn centres_land_on_the_orbit() {
+        // Centre rule: centre = transform . (w/2, h/2), i.e. in
         // TL form: TL + R_A(-rotation) . (w/2, h/2) with kurbo coeffs. The host rotates
         // about the centre, so the stored centre equals the creation centre
-        // (TL + (w/2, h/2)) — assert that against the probe's target orbit point.
+        // (TL + (w/2, h/2)) — assert that against the target orbit point.
         let o = Opts { tick_major_r: 203.0, baton12_offset: 6.5, ..Opts::default() };
         let made = specs(233.0, 233.0, &o);
         for s in &made {
             let (tx, ty, theta) = target_of(s, &o);
             assert!((s.cx - tx).abs() < 1e-9 && (s.cy - ty).abs() < 1e-9, "{} at ({}, {}), target ({}, {})", s.name, s.cx, s.cy, tx, ty);
             assert_eq!(s.rotation, rotation_for(theta), "{} rotation", s.name);
-            // Post-rotation translation T = C - R_A(-rotation)·(w/2,h/2); probe centre
-            // T + R(w/2,h/2) with kurbo coeffs [cos a, sin a, -sin a, cos a], a = -rotation.
+            // Post-rotation translation T = C - R_A(-rotation)·(w/2,h/2); the centre read
+            // back from the stored transform is T + R(w/2,h/2) with kurbo coeffs
+            // [cos a, sin a, -sin a, cos a], a = -rotation.
             let a = (-s.rotation).to_radians();
             let (sin, cos) = a.sin_cos();
             let rx = cos * (s.w / 2.0) - sin * (s.h / 2.0);
             let ry = sin * (s.w / 2.0) + cos * (s.h / 2.0);
             let (px, py) = (s.cx - rx, s.cy - ry);
-            assert!((px + rx - tx).abs() < 1e-9 && (py + ry - ty).abs() < 1e-9, "{} probe-form centre", s.name);
-            // The creation TL the batch sends centres identically (centre-anchored rotation).
+            assert!((px + rx - tx).abs() < 1e-9 && (py + ry - ty).abs() < 1e-9, "{} transform-form centre", s.name);
+            // The creation TL sent per tick centres identically (centre-anchored rotation).
             assert!(((s.cx - s.w / 2.0) + s.w / 2.0 - tx).abs() < 1e-9);
         }
         // Spot numeric example: idx_3 (theta=90, r=178) centre (411, 233) on a 466 frame.
@@ -299,7 +302,7 @@ mod tests {
         assert!(m0.is_some_and(|s| (s.cy - (233.0 - 203.0)).abs() < 1e-9 && s.h == o.major_tick_h));
     }
 
-    /// The probe's target point for a spec under `o` on a 466 frame centred (233, 233).
+    /// The target orbit point for a spec under `o` on a 466 frame centred (233, 233).
     fn target_of(s: &Spec, o: &Opts) -> (f64, f64, f64) {
         if let Some(i) = s.name.strip_prefix("mtick_").and_then(|v| v.parse::<u32>().ok()) {
             let r = if i % 5 == 0 { o.tick_major_r } else { o.tick_r };
@@ -322,7 +325,7 @@ mod tests {
     fn skip15_leaves_the_three_oclock_tick_out() {
         let (calls, out) = fake_execute(&frame_node(), &Opts { skip15: true, ..Opts::default() });
         assert_eq!(out["created"].as_u64(), Some(72));
-        let names: Vec<String> = batch_steps(&calls).iter().map(|s| s["params"]["name"].as_str().unwrap_or_default().to_string()).collect();
+        let names: Vec<String> = created_params(&calls).iter().map(|s| s["name"].as_str().unwrap_or_default().to_string()).collect();
         assert!(!names.iter().any(|n| n == "mtick_15"));
         assert!(names.iter().any(|n| n == "mtick_14") && names.iter().any(|n| n == "mtick_16"));
     }
@@ -330,14 +333,31 @@ mod tests {
     #[test]
     fn a_plain_selection_centres_on_the_page() {
         let node =
-            json!({"id": 5, "type": "rectangle", "width": 466, "height": 466, "absoluteBounds": {"x": 100, "y": 50, "width": 466, "height": 466}});
+            json!({"id": 5, "type": "RECTANGLE", "width": 466, "height": 466, "absoluteBounds": {"x": 100, "y": 50, "width": 466, "height": 466}});
         let (calls, out) = fake_execute(&node, &Opts::default());
         assert_eq!(out["created"].as_u64(), Some(73));
-        let steps = batch_steps(&calls);
+        let steps = created_params(&calls);
         // No parent: created on the page at absolute coordinates around (333, 283).
-        assert!(steps.iter().all(|s| s["params"].get("parent").is_none()));
-        let first = &steps[0]["params"];
+        assert!(steps.iter().all(|s| s.get("parent").is_none()));
+        let first = &steps[0];
         let (cx, cy) = (first["x"].as_f64().unwrap_or(0.0) + 1.5, first["y"].as_f64().unwrap_or(0.0) + 9.0);
         assert!((cx - 333.0).abs() < 1e-9 && (cy - (283.0 - 204.0)).abs() < 1e-9, "mtick_0 above the absolute centre: ({cx}, {cy})");
+    }
+
+    #[test]
+    fn a_selection_centred_on_the_origin_is_accepted() {
+        // (0, 0) is a perfectly good centre (bounds straddling the origin): absence of
+        // bounds, not the coordinates, is what placement rejects.
+        let node =
+            json!({"id": 5, "type": "RECTANGLE", "width": 466, "height": 466, "absoluteBounds": {"x": -233, "y": -233, "width": 466, "height": 466}});
+        let (calls, out) = fake_execute(&node, &Opts::default());
+        assert_eq!(out["created"].as_u64(), Some(73), "a (0, 0)-centred selection rings normally");
+        let first = &created_params(&calls)[0];
+        let (cx, cy) = (first["x"].as_f64().unwrap_or(0.0) + 1.5, first["y"].as_f64().unwrap_or(0.0) + 9.0);
+        assert!((cx - 0.0).abs() < 1e-9 && (cy - (0.0 - 204.0)).abs() < 1e-9, "mtick_0 above the origin: ({cx}, {cy})");
+        // And a node with no usable bounds at all is still refused.
+        let bare = json!({"id": 6, "type": "RECTANGLE"});
+        let (_, out) = fake_execute(&bare, &Opts::default());
+        assert_eq!(out, Value::Null, "missing bounds are rejected");
     }
 }

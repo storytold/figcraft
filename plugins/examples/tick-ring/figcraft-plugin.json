@@ -7,7 +7,7 @@
   "api": 2,
   "permissions": {
     "access": "write",
-    "commands": ["node.get", "command.batch", "shape.rectangle"]
+    "commands": ["node.get", "shape.rectangle"]
   },
   "commands": [
     {
