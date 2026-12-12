@@ -1,0 +1,200 @@
+//! Boards: a Mermaid flowchart becomes shapes with text joined by connectors (`board.mermaid`).
+
+use std::collections::HashMap;
+
+use figcraft_doc::{BoardItem, BoardShape, NodeId, NodeKind};
+use serde_json::{Value, json};
+
+use crate::board_mermaid::{Direction, Line, parse};
+use crate::board_tests::{board, connector, node};
+use crate::{EngineError, Session};
+
+fn nodes(v: &Value) -> HashMap<String, NodeId> {
+    v["nodes"].as_object().unwrap().iter().map(|(k, id)| (k.clone(), NodeId(id.as_u64().unwrap()))).collect()
+}
+
+fn shape(s: &Session, id: NodeId) -> BoardShape {
+    match node(s, id).board {
+        Some(BoardItem::Shape { shape, .. }) => shape,
+        other => panic!("not a shape: {other:?}"),
+    }
+}
+
+fn centre(s: &Session, id: NodeId) -> figcraft_geom::Point {
+    s.doc().unwrap().world_bounds(id).unwrap().center()
+}
+
+fn label(s: &Session, c: NodeId) -> String {
+    let doc = s.doc().unwrap();
+    let l = crate::board::label_of(doc, c).expect("a label");
+    // The label, or the text layer in it.
+    std::iter::once(l)
+        .chain(doc.node(l).unwrap().children.iter().copied())
+        .find_map(|id| match &doc.node(id).unwrap().kind {
+            NodeKind::Text(t) => Some(t.characters.clone()),
+            _ => None,
+        })
+        .expect("label text")
+}
+
+const CHART: &str = "flowchart TD
+    %% a comment
+    A([Start]) --> B[Do the work]
+    B --> C{Did it work?}
+    C -->|Yes| D((Done))
+    C -- No --> E[Try again]
+    E -.-> B
+";
+
+#[test]
+fn a_flowchart_becomes_connected_shapes_that_follow_when_moved_in_one_undo_step() {
+    let mut s = board();
+    let before = s.doc().unwrap().nodes().count();
+    let r = s.execute("board.mermaid", &json!({"source": CHART, "x": 0, "y": 0})).unwrap();
+    let n = nodes(&r);
+    assert_eq!(n.len(), 5);
+    assert_eq!(shape(&s, n["A"]), BoardShape::RoundedRectangle);
+    assert_eq!(shape(&s, n["C"]), BoardShape::Diamond);
+    assert_eq!(shape(&s, n["D"]), BoardShape::Ellipse);
+    let cs: Vec<NodeId> = r["connectors"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+    assert_eq!(cs.len(), 5);
+    // Each joins the shapes its link names; the labels are on theirs.
+    let joins = |s: &Session, c: NodeId| (connector(s, c).from.node(), connector(s, c).to.node());
+    assert_eq!(joins(&s, cs[2]), (Some(n["C"]), Some(n["D"])));
+    assert_eq!(label(&s, cs[2]), "Yes");
+    assert_eq!(label(&s, cs[3]), "No");
+    assert!(!node(&s, cs[4]).stroke.dashes.is_empty(), "the dotted link is dashed");
+    assert!(node(&s, cs[0]).stroke.dashes.is_empty());
+    // Top to bottom: each step below the one it follows; the loop back doesn't push B down.
+    assert!(centre(&s, n["B"]).y > centre(&s, n["A"]).y && centre(&s, n["C"]).y > centre(&s, n["B"]).y);
+    assert!(centre(&s, n["D"]).y > centre(&s, n["C"]).y && centre(&s, n["E"]).y > centre(&s, n["C"]).y);
+    // D and E share a rank side by side, not on top of each other.
+    let (d, e) = (s.doc().unwrap().world_bounds(n["D"]).unwrap(), s.doc().unwrap().world_bounds(n["E"]).unwrap());
+    assert!(d.intersect(e).area() <= 0.0, "{d:?} {e:?}");
+    // Moving a shape takes its connectors along.
+    let was = s.doc().unwrap().world_bounds(cs[2]).unwrap();
+    s.execute("transform.move", &json!({"ids": [n["D"]], "dx": 300, "dy": 200})).unwrap();
+    let now = s.doc().unwrap().world_bounds(cs[2]).unwrap();
+    assert!(now.max_y() > was.max_y() + 100.0, "{was:?} → {now:?}");
+    assert_eq!(joins(&s, cs[2]), (Some(n["C"]), Some(n["D"])));
+    // One undo for the move, one for the whole diagram.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().nodes().count(), before);
+}
+
+#[test]
+fn the_direction_lays_it_out() {
+    for (dir, after) in [("LR", (|a: f64, b: f64| b > a) as fn(f64, f64) -> bool), ("RL", |a, b| b < a), ("TB", |a, b| b > a), ("BT", |a, b| b < a)] {
+        let mut s = board();
+        let r = s.execute("board.mermaid", &json!({"source": format!("graph {dir}\nA --> B"), "x": 0, "y": 0})).unwrap();
+        let n = nodes(&r);
+        let (a, b) = (centre(&s, n["A"]), centre(&s, n["B"]));
+        let across = dir.contains('L');
+        let (along_a, along_b) = if across { (a.x, b.x) } else { (a.y, b.y) };
+        assert!(after(along_a, along_b), "{dir}: {a:?} {b:?}");
+        assert!(if across { a.y == b.y } else { a.x == b.x }, "{dir}: in line");
+    }
+}
+
+#[test]
+fn links_shapes_and_chains_are_read() {
+    let f = parse("graph LR; A & B --> C --- D[(Store)] ==> E{{Hex}}\nF[/In/] <--> G[\\Out\\]\nH[[Sub]] --o I[\"a ] b<br>c\"]\nJ -- text --- K\nL -. maybe .-> M").unwrap();
+    assert_eq!(f.direction, Direction::Right);
+    let by = |id: &str| f.nodes.iter().position(|n| n.id == id).unwrap();
+    let edge = |a: &str, b: &str| f.edges.iter().find(|e| e.from == by(a) && e.to == by(b)).unwrap_or_else(|| panic!("{a}→{b}"));
+    assert_eq!((edge("A", "C").end, edge("B", "C").end), ("triangleArrow", "triangleArrow"));
+    assert_eq!(edge("C", "D").end, "none");
+    assert_eq!(edge("D", "E").line, Line::Thick);
+    assert_eq!((edge("F", "G").start, edge("F", "G").end), ("triangleArrow", "triangleArrow"));
+    assert_eq!(edge("H", "I").end, "circleFilled");
+    assert_eq!((edge("J", "K").label.as_deref(), edge("J", "K").end), (Some("text"), "none"));
+    assert_eq!((edge("L", "M").label.as_deref(), edge("L", "M").line), (Some("maybe"), Line::Dotted));
+    let shape = |id: &str| f.nodes[by(id)].shape;
+    assert_eq!(
+        [shape("D"), shape("E"), shape("F"), shape("G"), shape("H"), shape("C")],
+        [
+            BoardShape::Database,
+            BoardShape::Hexagon,
+            BoardShape::ParallelogramRight,
+            BoardShape::ParallelogramLeft,
+            BoardShape::PredefinedProcess,
+            BoardShape::Rectangle
+        ]
+    );
+    assert_eq!(f.nodes[by("I")].text, "a ] b\nc", "quoted text keeps its brackets; <br> breaks the line");
+    assert_eq!(f.nodes[by("C")].text, "C", "a bare node shows its id");
+}
+
+#[test]
+fn what_a_board_cant_draw_is_refused_with_the_reason_and_nothing_placed() {
+    let mut s = board();
+    let before = s.doc().unwrap().nodes().count();
+    for (source, reason) in [
+        ("sequenceDiagram\nA->>B: hi", "only flowcharts"),
+        ("", "empty"),
+        ("flowchart XY\nA-->B", "direction"),
+        ("flowchart TD\nsubgraph one\nA-->B\nend", "subgraphs"),
+        ("graph TD\nA-->B\nclassDef red fill:#f00", "classes"),
+        ("graph TD\nA:::red --> B", "classes"),
+        ("graph TD\nA --x B", "crossed"),
+        ("graph TD\nA --> A", "itself"),
+        ("graph TD\nA[open --> B", "isn't closed"),
+        ("graph TD\nA -- never closed B", "isn't closed"),
+        ("graph TD\nA --> ", "expected a node id"),
+        ("graph TD\nA>flag] --> B", "flag"),
+        ("graph TD\nA --> B )", "unexpected"),
+    ] {
+        let e = s.execute("board.mermaid", &json!({"source": source})).unwrap_err().to_string();
+        assert!(e.contains(reason), "{source:?}: {e}");
+    }
+    assert!(s.execute("board.mermaid", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().nodes().count(), before, "nothing placed");
+    let mut d = Session::new();
+    d.execute("file.new", &json!({})).unwrap();
+    assert!(matches!(d.execute("board.mermaid", &json!({"source": "graph TD\nA-->B"})), Err(EngineError::Disabled(..))), "boards only");
+}
+
+#[test]
+fn hostile_sources_never_panic() {
+    let mut sources: Vec<String> = Vec::new();
+    // Every cut of a real diagram, and of one with every kind of shape and link.
+    let rich = "---\ntitle: x\n---\ngraph RL;A(((a)))-.->B([b])==text==>C[(c)]<-->D{d}\nD-->|\"q\"|E[\\e/] & F[/f\\]";
+    for full in [CHART, rich] {
+        sources.extend(full.char_indices().map(|(i, _)| full[..i].to_string()));
+    }
+    sources.extend(
+        [
+            "graph",
+            "graph TD\n-->",
+            "graph TD\n<",
+            "graph TD\nA-.",
+            "graph TD\nA--",
+            "graph TD\nA==",
+            "graph TD\nA[\"",
+            "graph TD\nA|",
+            "graph TD\né((ü)) --> 漢[字]",
+            "---",
+        ]
+        .map(String::from),
+    );
+    sources.push(format!("graph TD\n{}", (0..600).map(|i| format!("n{i}")).collect::<Vec<_>>().join("\n")));
+    sources.push(format!("graph TD\n{} --> {}", ["a"; 40].join(" & "), ["b"; 40].join(" & ")));
+    sources.push(format!(
+        "graph TD\n{}",
+        (0..40).map(|i| format!("a{i}")).collect::<Vec<_>>().join(" & ")
+            + " --> "
+            + &(0..40).map(|i| format!("b{i}")).collect::<Vec<_>>().join(" & ")
+    ));
+    for src in &sources {
+        let _ = parse(src);
+    }
+    // Too many nodes or links is a reason, not a slow board.
+    assert!(parse(sources.iter().rev().nth(2).unwrap()).unwrap_err().contains("nodes"));
+    assert!(parse(sources.last().unwrap()).unwrap_err().contains("links"));
+    // And a few through the command: they place something or refuse, but leave the board whole.
+    let mut s = board();
+    for src in sources.iter().step_by(17) {
+        let _ = s.execute("board.mermaid", &json!({"source": src}));
+    }
+}

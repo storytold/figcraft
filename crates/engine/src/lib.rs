@@ -47,6 +47,7 @@ pub use automation::inspect;
 pub use automation::params;
 pub use boards::board;
 pub use boards::board_grid;
+pub use boards::board_mermaid;
 pub use boards::board_table;
 pub use boards::board_templates;
 pub use boards::timer_music;
@@ -289,6 +290,8 @@ mod board_ink_lasso_tests;
 mod board_ink_pens_tests;
 #[cfg(test)]
 mod board_link_tests;
+#[cfg(test)]
+mod board_mermaid_tests;
 #[cfg(test)]
 mod board_mindmap_down_tests;
 #[cfg(test)]

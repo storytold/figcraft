@@ -1,0 +1,558 @@
+//! Mermaid flowcharts on a board: `board.mermaid` reads a flowchart written in Mermaid's text
+//! syntax (its direction, nodes with their shapes and text, and links with their labels, arrowheads
+//! and line styles) and places it as native shapes with text joined by connectors, laid out in
+//! rows or columns along the diagram's direction, in one undo step. Everything it makes edits like
+//! anything else on the board. Other diagram kinds and syntax it can't draw are refused with the
+//! reason, never drawn in part.
+
+use std::collections::HashMap;
+
+use figcraft_doc::BoardShape;
+use serde_json::{Map, Value, json};
+
+use crate::board::require;
+use crate::board_templates::{build, top_left};
+use crate::cmd::CommandSpec;
+use crate::params::string;
+use crate::{Result, Session, bad, spec};
+
+/// The longest source read, in bytes.
+const MAX_SOURCE: usize = 200_000;
+/// The most nodes and links a diagram may have.
+const MAX_NODES: usize = 500;
+const MAX_EDGES: usize = 1000;
+/// Space between ranks (along the direction) and between neighbours in a rank.
+const RANK_GAP: f64 = 100.0;
+const CROSS_GAP: f64 = 60.0;
+/// A dotted link's dashes and gaps, and a thick link's weight, as the connector bar sets them.
+const DASHES: [f64; 2] = [8.0, 6.0];
+const THICK: f64 = 4.0;
+
+/// Which way a flowchart flows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Down,
+    Up,
+    Right,
+    Left,
+}
+
+impl Direction {
+    fn id(self) -> &'static str {
+        match self {
+            Direction::Down => "down",
+            Direction::Up => "up",
+            Direction::Right => "right",
+            Direction::Left => "left",
+        }
+    }
+
+    /// Whether ranks follow each other across the page (left to right or back).
+    fn across(self) -> bool {
+        matches!(self, Direction::Right | Direction::Left)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    /// Its id in the diagram.
+    pub id: String,
+    pub text: String,
+    pub shape: BoardShape,
+}
+
+/// How a link's line is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Line {
+    #[default]
+    Solid,
+    Dotted,
+    Thick,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Edge {
+    /// Indexes into [`Flowchart::nodes`].
+    pub from: usize,
+    pub to: usize,
+    pub label: Option<String>,
+    /// Its start and end caps, as `board.connector` names them.
+    pub start: &'static str,
+    pub end: &'static str,
+    pub line: Line,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Flowchart {
+    pub direction: Direction,
+    /// In the order they first appear.
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![spec!(
+        "board.mermaid",
+        "Board from a Mermaid flowchart",
+        "{source (Mermaid flowchart text: `flowchart TD` or `graph LR`, nodes, shapes, links with labels), x?, y? (its top-left on the page; default centred in the view)} → {direction, ids, nodes: {diagram id: layer id}, connectors}  shapes with text joined by connectors, selected; other diagram kinds and unsupported syntax are refused with the reason",
+        true,
+        mermaid_cmd
+    )]
+}
+
+fn mermaid_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "board.mermaid";
+    require(s, cmd)?;
+    let source = string(p, "source").ok_or_else(|| bad(cmd, "`source` is the Mermaid flowchart's text"))?;
+    let chart = parse(&source).map_err(|e| bad(cmd, e))?;
+    let (boxes, size) = layout(&chart);
+    let at = top_left(cmd, s, p, size)?;
+    let mut layers = Vec::with_capacity(chart.nodes.len());
+    let mut connectors = Vec::with_capacity(chart.edges.len());
+    let made = build(s, at, |b| {
+        for (n, (x, y, w, h)) in chart.nodes.iter().zip(&boxes) {
+            let p = json!({"shape": n.shape.id(), "width": w, "height": h, "text": n.text});
+            layers.push(b.top("board.shape", *x, *y, p)?);
+        }
+        for e in &chart.edges {
+            let mut p = json!({"style": "elbow", "startCap": e.start, "endCap": e.end});
+            if let Some(label) = &e.label {
+                p["label"] = json!(label);
+            }
+            let id = b.connector(layers[e.from], layers[e.to], p)?;
+            let stroke = &mut b.s.doc_mut()?.get_mut(id)?.stroke;
+            match e.line {
+                Line::Solid => {}
+                Line::Dotted => stroke.dashes = DASHES.to_vec(),
+                Line::Thick => stroke.weight = THICK,
+            }
+            connectors.push(id);
+        }
+        Ok(())
+    })?;
+    let nodes: Map<String, Value> = chart.nodes.iter().zip(&layers).map(|(n, id)| (n.id.clone(), json!(id))).collect();
+    Ok(json!({"direction": chart.direction.id(), "ids": made, "nodes": nodes, "connectors": connectors}))
+}
+
+/// A node's x, y (from the diagram's top-left), width and height.
+type Place = (f64, f64, f64, f64);
+
+/// Each node's place and the diagram's size.
+/// Nodes are ranked by the longest path of links into them (links that close a loop don't count)
+/// and each rank is a row (or column) centred on the others.
+// shortcut: a rank keeps the nodes in the order they first appear, so links may cross; order
+// ranks by their neighbours' places if diagrams come out tangled.
+fn layout(chart: &Flowchart) -> (Vec<Place>, (f64, f64)) {
+    let rank = ranks(chart);
+    let sizes: Vec<(f64, f64)> = chart.nodes.iter().map(node_size).collect();
+    let across = chart.direction.across();
+    // (along, cross): along the direction and across it.
+    let flip = |(w, h): (f64, f64)| if across { (w, h) } else { (h, w) };
+    let ranks = rank.iter().max().map_or(0, |r| r + 1);
+    let mut depth = vec![0.0f64; ranks];
+    let mut breadth = vec![0.0f64; ranks];
+    for (r, size) in rank.iter().zip(&sizes) {
+        let (along, cross) = flip(*size);
+        depth[*r] = depth[*r].max(along);
+        breadth[*r] += cross + if breadth[*r] > 0.0 { CROSS_GAP } else { 0.0 };
+    }
+    let widest = breadth.iter().copied().fold(0.0, f64::max);
+    let total = depth.iter().sum::<f64>() + RANK_GAP * ranks.saturating_sub(1) as f64;
+    // Where each rank starts along the direction, first rank first.
+    let mut start = Vec::with_capacity(ranks);
+    let mut pos = 0.0;
+    for d in &depth {
+        start.push(pos);
+        pos += d + RANK_GAP;
+    }
+    let backwards = matches!(chart.direction, Direction::Up | Direction::Left);
+    let mut next = breadth.iter().map(|b| (widest - b) / 2.0).collect::<Vec<_>>();
+    let boxes = rank
+        .iter()
+        .zip(&sizes)
+        .map(|(r, size)| {
+            let (along, cross) = flip(*size);
+            let mut a = start[*r] + (depth[*r] - along) / 2.0;
+            if backwards {
+                a = total - a - along;
+            }
+            let c = next[*r];
+            next[*r] += cross + CROSS_GAP;
+            let (x, y) = flip((a, c));
+            (x, y, size.0, size.1)
+        })
+        .collect();
+    (boxes, flip((total, widest)))
+}
+
+/// Each node's rank: the longest chain of links leading to it, links that close a loop left out.
+fn ranks(chart: &Flowchart) -> Vec<usize> {
+    let n = chart.nodes.len();
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for e in &chart.edges {
+        out[e.from].push(e.to);
+    }
+    // Depth-first from each node in order; a link to a node still on the path closes a loop.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Seen {
+        No,
+        OnPath,
+        Done,
+    }
+    let mut seen = vec![Seen::No; n];
+    let mut forward: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut post = Vec::with_capacity(n);
+    for root in 0..n {
+        if seen[root] != Seen::No {
+            continue;
+        }
+        seen[root] = Seen::OnPath;
+        let mut stack = vec![(root, 0usize)];
+        while let Some((v, i)) = stack.last_mut() {
+            let v = *v;
+            if let Some(&to) = out[v].get(*i) {
+                *i += 1;
+                match seen[to] {
+                    Seen::OnPath => {}
+                    Seen::Done => forward[v].push(to),
+                    Seen::No => {
+                        forward[v].push(to);
+                        seen[to] = Seen::OnPath;
+                        stack.push((to, 0));
+                    }
+                }
+            } else {
+                seen[v] = Seen::Done;
+                post.push(v);
+                stack.pop();
+            }
+        }
+    }
+    let mut rank = vec![0usize; n];
+    for &v in post.iter().rev() {
+        for &to in &forward[v] {
+            rank[to] = rank[to].max(rank[v] + 1);
+        }
+    }
+    rank
+}
+
+/// A node's width and height: room for its text, more for outlines that leave less inside.
+fn node_size(n: &Node) -> (f64, f64) {
+    let longest = n.text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64;
+    let w = (longest * 9.0 + 60.0).clamp(160.0, 320.0);
+    // Lines wrapped at the width, roughly 30 characters each at its widest.
+    let lines: f64 = n.text.lines().map(|l| (l.chars().count() as f64 * 9.0 / (w - 60.0)).ceil().max(1.0)).sum();
+    let h = (lines * 24.0 + 56.0).max(96.0);
+    let grow = match n.shape {
+        BoardShape::Diamond => 1.5,
+        BoardShape::Ellipse | BoardShape::Hexagon => 1.2,
+        _ => 1.0,
+    };
+    ((w * grow).round(), (h * grow).round())
+}
+
+/// Statement keywords a flowchart may have that a board can't take (yet).
+const REFUSED: &[(&str, &str)] = &[
+    ("subgraph", "subgraphs"),
+    ("end", "subgraphs"),
+    ("direction", "subgraph directions"),
+    ("classDef", "classes and styles"),
+    ("class", "classes and styles"),
+    ("style", "classes and styles"),
+    ("linkStyle", "link styles"),
+    ("click", "click actions"),
+    ("accTitle", "accessible titles"),
+    ("accDescr", "accessible descriptions"),
+];
+
+/// Node shapes: the opening, then each closing it may have with the board shape it becomes.
+const SHAPES: &[(&str, &[(&str, BoardShape)])] = &[
+    ("(((", &[(")))", BoardShape::Ellipse)]),
+    ("([", &[("])", BoardShape::RoundedRectangle)]),
+    ("[[", &[("]]", BoardShape::PredefinedProcess)]),
+    ("[(", &[(")]", BoardShape::Database)]),
+    ("((", &[("))", BoardShape::Ellipse)]),
+    ("{{", &[("}}", BoardShape::Hexagon)]),
+    ("[/", &[("/]", BoardShape::ParallelogramRight), ("\\]", BoardShape::Trapezoid)]),
+    ("[\\", &[("\\]", BoardShape::ParallelogramLeft), ("/]", BoardShape::Trapezoid)]),
+    ("[", &[("]", BoardShape::Rectangle)]),
+    ("(", &[(")", BoardShape::RoundedRectangle)]),
+    ("{", &[("}", BoardShape::Diamond)]),
+];
+
+/// Reads a Mermaid flowchart; why not, when it can't become a board.
+pub fn parse(src: &str) -> std::result::Result<Flowchart, String> {
+    if src.len() > MAX_SOURCE {
+        return Err(format!("the diagram is longer than {MAX_SOURCE} bytes"));
+    }
+    let mut lines = src.lines().enumerate().map(|(i, l)| (i + 1, l.trim())).filter(|(_, l)| !l.is_empty() && !l.starts_with("%%")).peekable();
+    // Front matter (a title, settings) between `---` lines says nothing a board keeps.
+    if lines.peek().is_some_and(|(_, l)| *l == "---") {
+        lines.next();
+        if !lines.by_ref().any(|(_, l)| l == "---") {
+            return Err("the front matter that starts with `---` isn't closed".into());
+        }
+    }
+    let Some((no, header)) = lines.next() else { return Err("the diagram is empty: start it with `flowchart TD` or `graph LR`".into()) };
+    let mut p = Parser { chart: Flowchart { direction: Direction::Down, nodes: Vec::new(), edges: Vec::new() }, index: HashMap::new() };
+    let mut c = Cursor { s: header, i: 0 };
+    let kind = c.take_while(|ch| !ch.is_whitespace() && ch != ';');
+    if kind != "flowchart" && kind != "graph" {
+        return Err(format!("only flowcharts (`flowchart` or `graph`) can become a board, not `{kind}`"));
+    }
+    c.ws();
+    let dir = c.take_while(char::is_alphanumeric);
+    p.chart.direction = match dir {
+        "" | "TB" | "TD" => Direction::Down,
+        "BT" => Direction::Up,
+        "LR" => Direction::Right,
+        "RL" => Direction::Left,
+        other => return Err(format!("line {no}: `{other}` isn't a direction (TB, TD, BT, LR or RL)")),
+    };
+    c.ws();
+    let header_rest = if c.eat(";") { Some((no, c.rest())) } else { None };
+    if header_rest.is_none() && !c.rest().is_empty() {
+        return Err(format!("line {no}: unexpected `{}`", snippet(c.rest())));
+    }
+    for (no, line) in header_rest.into_iter().chain(lines) {
+        p.line(line).map_err(|e| format!("line {no}: {e}"))?;
+    }
+    Ok(p.chart)
+}
+
+struct Parser {
+    chart: Flowchart,
+    /// Node ids to their index.
+    index: HashMap<String, usize>,
+}
+
+impl Parser {
+    /// One line: statements separated by `;`.
+    fn line(&mut self, line: &str) -> std::result::Result<(), String> {
+        let mut c = Cursor { s: line, i: 0 };
+        loop {
+            c.ws();
+            if c.rest().is_empty() {
+                return Ok(());
+            }
+            if !c.eat(";") {
+                self.statement(&mut c)?;
+                c.ws();
+                if !c.rest().is_empty() && !c.eat(";") {
+                    return Err(format!("unexpected `{}`", snippet(c.rest())));
+                }
+            }
+        }
+    }
+
+    /// Nodes, or nodes joined by links: `A --> B -- text --> C & D`.
+    fn statement(&mut self, c: &mut Cursor) -> std::result::Result<(), String> {
+        let word = Cursor { s: c.rest(), i: 0 }.take_while(|ch| ch.is_alphanumeric() || ch == '_').to_string();
+        if let Some((_, what)) = REFUSED.iter().find(|(k, _)| *k == word) {
+            return Err(format!("{what} (`{word}`) can't become a board yet"));
+        }
+        let mut left = self.group(c)?;
+        loop {
+            c.ws();
+            let Some(link) = edge(c)? else { return Ok(()) };
+            c.ws();
+            let right = self.group(c)?;
+            for &from in &left {
+                for &to in &right {
+                    if from == to {
+                        return Err(format!("`{}` links to itself, and a connector joins two different shapes", self.chart.nodes[from].id));
+                    }
+                    if self.chart.edges.len() == MAX_EDGES {
+                        return Err(format!("the diagram has more than {MAX_EDGES} links"));
+                    }
+                    self.chart.edges.push(Edge { from, to, ..link.clone() });
+                }
+            }
+            left = right;
+        }
+    }
+
+    /// Nodes joined by `&`.
+    fn group(&mut self, c: &mut Cursor) -> std::result::Result<Vec<usize>, String> {
+        let mut nodes = vec![self.node(c)?];
+        loop {
+            let at = c.i;
+            c.ws();
+            if !c.eat("&") {
+                c.i = at;
+                return Ok(nodes);
+            }
+            c.ws();
+            nodes.push(self.node(c)?);
+        }
+    }
+
+    /// A node: its id, then its shape and text if it gives them.
+    fn node(&mut self, c: &mut Cursor) -> std::result::Result<usize, String> {
+        let id = c.take_while(|ch| ch.is_alphanumeric() || ch == '_').to_string();
+        if id.is_empty() {
+            return Err(format!("expected a node id at `{}`", snippet(c.rest())));
+        }
+        if c.rest().starts_with(":::") {
+            return Err(format!("classes (`{id}:::…`) can't become a board yet"));
+        }
+        if c.rest().starts_with("@{") {
+            return Err(format!("shapes given as data (`{id}@{{…}}`) can't become a board yet"));
+        }
+        if c.rest().starts_with('>') {
+            return Err(format!("`{id}`'s flag shape (`>…]`) has no board shape"));
+        }
+        let shaped = match SHAPES.iter().find(|(open, _)| c.rest().starts_with(open)) {
+            Some((open, closes)) => {
+                c.i += open.len();
+                Some(shape_text(c, &id, closes)?)
+            }
+            None => None,
+        };
+        let i = match self.index.get(&id) {
+            Some(&i) => i,
+            None => {
+                if self.chart.nodes.len() == MAX_NODES {
+                    return Err(format!("the diagram has more than {MAX_NODES} nodes"));
+                }
+                self.chart.nodes.push(Node { id: id.clone(), text: id.clone(), shape: BoardShape::Rectangle });
+                self.index.insert(id, self.chart.nodes.len() - 1);
+                self.chart.nodes.len() - 1
+            }
+        };
+        // As in Mermaid, the last shape and text given for a node are the ones it has.
+        if let Some((text, shape)) = shaped {
+            self.chart.nodes[i].text = text;
+            self.chart.nodes[i].shape = shape;
+        }
+        Ok(i)
+    }
+}
+
+/// A node's text up to one of `closes` (quoted, or plain up to the first closing), and its shape.
+fn shape_text(c: &mut Cursor, id: &str, closes: &[(&str, BoardShape)]) -> std::result::Result<(String, BoardShape), String> {
+    let unclosed = || format!("`{id}`'s text isn't closed with `{}`", closes.first().map_or("", |(close, _)| *close));
+    let rest = c.rest();
+    let (text, after) = match rest.strip_prefix('"') {
+        Some(quoted) => {
+            let end = quoted.find('"').ok_or_else(unclosed)?;
+            (&quoted[..end], &quoted[end + 1..])
+        }
+        None => {
+            let end = closes.iter().filter_map(|(close, _)| rest.find(close)).min().ok_or_else(unclosed)?;
+            (&rest[..end], &rest[end..])
+        }
+    };
+    let (close, shape) = closes.iter().find(|(close, _)| after.starts_with(close)).ok_or_else(unclosed)?;
+    c.i = c.s.len() - after.len() + close.len();
+    Ok((clean(text), *shape))
+}
+
+/// A link between nodes at the cursor, if there is one: its line, ends and label (all but which
+/// nodes it joins).
+fn edge(c: &mut Cursor) -> std::result::Result<Option<Edge>, String> {
+    let at = c.i;
+    let start = if c.eat("<") { "triangleArrow" } else { "none" };
+    let mut label = None;
+    let line;
+    if c.eat("-.") {
+        line = Line::Dotted;
+        c.take_while(|ch| ch == '.');
+        if !c.eat("-") {
+            // `-. text .->`
+            let end = c.rest().find(".-").ok_or("a link's text after `-.` isn't closed with `.->` or `.-`")?;
+            label = Some(c.rest()[..end].to_string());
+            c.i += end + 2;
+        }
+    } else if c.rest().starts_with("--") || c.rest().starts_with("==") {
+        let ch = if c.rest().starts_with('-') { '-' } else { '=' };
+        line = if ch == '=' { Line::Thick } else { Line::Solid };
+        let run = c.take_while(|x| x == ch).len();
+        if run == 2 && !c.rest().starts_with('>') && !head_ahead(c) {
+            // `-- text -->`, `== text ==>`
+            let close: String = [ch, ch].iter().collect();
+            let end = c.rest().find(&close).ok_or_else(|| format!("a link's text after `{close}` isn't closed with `{close}>`"))?;
+            label = Some(c.rest()[..end].to_string());
+            c.i += end;
+            c.take_while(|x| x == ch);
+        }
+    } else {
+        c.i = at;
+        return Ok(None);
+    }
+    let end = if c.eat(">") {
+        "triangleArrow"
+    } else if head_ahead(c) && c.eat("o") {
+        "circleFilled"
+    } else if head_ahead(c) {
+        return Err("crossed link ends (`--x`) have no connector end".into());
+    } else {
+        "none"
+    };
+    let before = c.i;
+    c.ws();
+    if c.eat("|") {
+        let end = c.rest().find('|').ok_or("a link's text after `|` isn't closed with `|`")?;
+        label = Some(c.rest()[..end].to_string());
+        c.i += end + 1;
+    } else {
+        c.i = before;
+    }
+    let label = label.map(|l| clean(l.trim().trim_matches('"'))).filter(|l| !l.is_empty());
+    Ok(Some(Edge { from: 0, to: 0, label, start, end, line }))
+}
+
+/// Whether the cursor is at an `o` or `x` link end: followed by space, a `|` or nothing (not a
+/// node id that starts with that letter).
+fn head_ahead(c: &Cursor) -> bool {
+    let mut it = c.rest().chars();
+    matches!(it.next(), Some('o' | 'x')) && it.next().is_none_or(|ch| ch.is_whitespace() || ch == '|')
+}
+
+/// Text as a board shows it: line breaks for `<br>`, Markdown backticks and outer space gone.
+fn clean(text: &str) -> String {
+    let text = text.trim();
+    let text = text.strip_prefix('`').and_then(|t| t.strip_suffix('`')).unwrap_or(text);
+    ["<br/>", "<br />", "<br>"].iter().fold(text.to_string(), |t, br| t.replace(br, "\n")).trim().to_string()
+}
+
+/// The start of `s`, for an error.
+fn snippet(s: &str) -> String {
+    let mut out: String = s.chars().take(24).collect();
+    if out.len() < s.len() {
+        out.push('…');
+    }
+    out
+}
+
+struct Cursor<'a> {
+    s: &'a str,
+    /// A byte offset on a character boundary.
+    i: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn rest(&self) -> &'a str {
+        &self.s[self.i..]
+    }
+
+    fn eat(&mut self, t: &str) -> bool {
+        let found = self.rest().starts_with(t);
+        if found {
+            self.i += t.len();
+        }
+        found
+    }
+
+    fn take_while(&mut self, f: impl Fn(char) -> bool) -> &'a str {
+        let rest = self.rest();
+        let n = rest.find(|ch| !f(ch)).unwrap_or(rest.len());
+        self.i += n;
+        &rest[..n]
+    }
+
+    fn ws(&mut self) {
+        self.take_while(char::is_whitespace);
+    }
+}
