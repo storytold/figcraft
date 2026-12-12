@@ -336,7 +336,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.spotlight",
             "Spotlight me",
-            "{on? (default: toggle)} → {spotlighting}: everyone in the session follows your view and page until they move theirs",
+            "{on? (default: toggle)} → {spotlighting}: asks everyone in the session to follow your view and page; those who follow spotlights (pref.followSpotlight, on by default) do until they move theirs, the others can follow by hand",
             false,
             spotlight
         ),

@@ -1629,6 +1629,13 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   isn't the last still asks, and so does a quit when the app can't keep recovery copies
   (Preferences then says so). The message at the next start says the files are from the app's
   last run, whether it quit or stopped unexpectedly.
+- `pref.followSpotlight {on?}`: someone starting a spotlight in a live session takes your view and
+  page along (on by default). Off, your view and page stay where they are; the spotlight still
+  shows (`spotlight` in `collab.peers`, the canvas banner) and `collab.follow {client}` or the
+  banner's Follow follows it by hand (that follow ends with the spotlight, or when someone else's
+  spotlight takes over); a follow of the presenter you had before their spotlight started outlasts
+  it. A value of `on` that isn't on or off is refused and changes nothing. The
+  browser keeps the setting across reloads.
 - `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
   `session` it restores the last run's session when this run started without it (else the one kept
   with the preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?,
@@ -2204,6 +2211,17 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   SVG `<pattern>` and PDF tiling patterns of the source's vectors (a source with effects as an image
   of the tile); the canvas draws one tile at the zoom it shows (at most 2048 px a side) and repeats it.
 
+### Importing a CSV onto a board
+
+Drop a UTF-8 `.csv` file onto a board, choose Import, or run `file.import {"path":"table.csv"}`.
+The command also accepts `data` (base64) with a CSV file name. The editable table starts at the
+drop point or the supplied `x`, `y`, and defaults to the centre of the view. Quoted fields keep
+commas and line breaks, using the editor's usual LF for each line break. Two quotes inside a quoted
+field become one literal quote. If the file exceeds 50 rows or 20 columns, the import report and
+the command's `warnings` list say that the remaining cells were omitted. A CSV file larger than
+4 MiB, or with a cell longer than 10,000 characters, is refused with an error before any table
+is made.
+
 ### Importing SVG
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:
@@ -2757,7 +2775,8 @@ only: a host stops hosting it, a guest leaves it.
   `collab.peers`.
 - `collab.spotlight {on?}` (no `on`: switch) asks everyone in the session to follow your view and
   page; people who join later follow too, and anyone who pans or zooms stops following (the
-  spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
+  spotlight goes on; they can follow again). People with `pref.followSpotlight` off stay where they
+  are and can follow by hand. Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
 - `collab.highFive {peer}` → `{peer, name, answers}` raises your hand at your cursor to `peer`

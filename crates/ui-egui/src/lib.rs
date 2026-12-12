@@ -117,6 +117,8 @@ mod async_dialog_tests;
 #[cfg(test)]
 mod blend_preview_tests;
 #[cfg(test)]
+mod board_reading_order_tests;
+#[cfg(test)]
 mod bool_menu_icon_tests;
 #[cfg(test)]
 mod branch_ui_tests;

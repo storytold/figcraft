@@ -2,12 +2,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use figcraft_collab::message::ClientMsg;
+use figcraft_collab::message::{Accepted, ClientMsg, ServerMsg};
+use figcraft_collab::{Change, Prop};
 use serde_json::json;
 use web_time::Instant;
 
 use crate::live::{Event, Peer, Presence, Role, Signal};
-use crate::live_tests::{Script, info, push, session};
+use crate::live_tests::{Script, info, push, serve, session};
 use crate::{EngineError, Session};
 
 fn peer(id: u32, name: &str) -> Peer {
@@ -492,4 +493,62 @@ fn a_host_without_high_fives_gets_no_wave() {
     }
     assert!(sent(&script).is_empty());
     assert_eq!(s.live().hands.showing(Instant::now()).count(), 0);
+}
+
+/// Through the engine's own signal path (not `Client::receive` directly): until the host's
+/// `ready_for(nodeGuid)` lands here, this client's creations go out tokenless; after it, the
+/// token rides along and the server's ack of that batch leaves the optimistic token untouched.
+#[test]
+fn tokens_ride_only_after_the_hosts_node_guid_ready() {
+    let (mut s, script) = session();
+    s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
+    let (_server, me, mut welcome) = serve(s.doc().unwrap());
+    // As a welcome from a server of before the capability field: no token readiness in it.
+    if let Event::Sync(ServerMsg::Welcome { guid_capable, .. }) = &mut welcome {
+        *guid_capable = false;
+    }
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, me), peers: vec![] }, welcome, Event::Signal(me, Signal::ready())]);
+    s.live_poll();
+    let page = s.doc().unwrap().first_page().unwrap();
+    let carries_guid = |changes: &[Change]| {
+        changes.iter().any(|c| match c {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => true,
+            _ => false,
+        })
+    };
+    let last_batch = |script: &Arc<Mutex<Script>>| {
+        script
+            .lock()
+            .unwrap()
+            .msgs
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                ClientMsg::Changes { batch_id, changes, .. } => Some((*batch_id, changes.clone())),
+                _ => None,
+            })
+            .expect("a batch went out")
+    };
+    let rect = |s: &mut Session, name: &str| {
+        let out = s.execute("node.create", &json!({"type": "rectangle", "parent": page, "name": name, "width": 10, "height": 10})).unwrap();
+        crate::params::id_of(&out["id"]).unwrap()
+    };
+
+    let _first = rect(&mut s, "First");
+    let (batch1, changes1) = last_batch(&script);
+    assert!(!carries_guid(&changes1), "no token rides before the host's ready_for: {changes1:?}");
+    push(&script, vec![Event::Sync(ServerMsg::Changes(Accepted { seq: 1, batch_id: batch1, author: me, changes: changes1 }))]);
+    s.live_poll();
+
+    push(&script, vec![Event::Signal(me, Signal::ready_for(Signal::NODE_GUID))]);
+    s.live_poll();
+    let second = rect(&mut s, "Second");
+    let optimistic = s.doc().unwrap().node(second).unwrap().guid;
+    assert!(!optimistic.is_zero());
+    let (batch2, changes2) = last_batch(&script);
+    assert!(carries_guid(&changes2), "the token rides after ready_for(nodeGuid): {changes2:?}");
+    push(&script, vec![Event::Sync(ServerMsg::Changes(Accepted { seq: 2, batch_id: batch2, author: me, changes: changes2 }))]);
+    s.live_poll();
+    assert_eq!(s.doc().unwrap().node(second).unwrap().guid, optimistic, "the ack does not change the token");
 }

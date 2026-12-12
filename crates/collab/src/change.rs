@@ -191,6 +191,7 @@ node_props! {
     ShowMask => show_mask,
     Markdown => markdown,
     DocsUrl => docs_url,
+    Guid => guid,
 }
 
 /// A document-level property. Lists of entries with ids (styles, comments, variable collections,
@@ -368,28 +369,64 @@ pub(crate) struct Reads {
     pub design_review: bool,
     /// [`Entry::PluginData`] ([`crate::message::PLUGIN_DATA`]).
     pub plugin_data: bool,
+    /// [`Prop::Guid`] ([`crate::message::NODE_GUID`]).
+    pub node_guid: bool,
 }
 
 impl Reads {
-    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true };
+    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true, node_guid: true };
 
     pub(crate) fn of(client_version: &str) -> Self {
-        Reads { design_review: crate::message::reads_design_review(client_version), plugin_data: crate::message::reads_plugin_data(client_version) }
+        Reads {
+            design_review: crate::message::reads_design_review(client_version),
+            plugin_data: crate::message::reads_plugin_data(client_version),
+            node_guid: crate::message::reads_node_guid(client_version),
+        }
     }
 
-    /// Whether the peer can decode `change`.
+    /// Whether the peer can decode `change` as it stands. A `Create` still carrying a
+    /// [`Prop::Guid`] property is not decodable for a peer that doesn't announce
+    /// [`crate::message::NODE_GUID`] either; [`keep`](Self::keep) strips the property first, after
+    /// which the creation reads fine.
     pub(crate) fn reads(self, change: &Change) -> bool {
         match change {
             c if c.is_design_review() => self.design_review,
             Change::Put { entry: Entry::PluginData(..), .. } | Change::Remove { entry: Entry::PluginData(..) } => self.plugin_data,
+            Change::Set { prop: Prop::Guid, .. } => self.node_guid,
+            Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid) => self.node_guid,
             _ => true,
+        }
+    }
+
+    /// `change` without the token property a peer that doesn't announce
+    /// [`crate::message::NODE_GUID`] can't decode, or `None` when nothing of it remains for them
+    /// (a token-only `Set`). The creation itself stays: the layer exists for them too, only its
+    /// token doesn't travel (their replica derives one deterministically, see `replica`).
+    fn without_guid(self, change: Change) -> Option<Change> {
+        if self.node_guid {
+            return Some(change);
+        }
+        match change {
+            Change::Create { id, kind, parent, position, mut props } => {
+                props.retain(|(p, _)| *p != Prop::Guid);
+                Some(Change::Create { id, kind, parent, position, props })
+            }
+            Change::Set { prop: Prop::Guid, .. } => None,
+            other => Some(other),
         }
     }
 
     /// What the peer reads of `changes` (a batch, a catch-up delta or snapshot), order kept.
     pub(crate) fn keep(self, changes: Vec<Change>) -> Vec<Change> {
-        if self == Self::ALL { changes } else { changes.into_iter().filter(|c| self.reads(c)).collect() }
+        if self == Self::ALL { changes } else { changes.into_iter().filter_map(|c| self.without_guid(c)).filter(|c| self.reads(c)).collect() }
     }
+}
+
+/// `changes` without layer-token properties: what a sender hands a server that hasn't said it
+/// reads them (and what publishing uploads, which go out before any session exists to negotiate
+/// on). Creations stay, token-only sets drop, order kept.
+pub fn strip_guid_changes(changes: Vec<Change>) -> Vec<Change> {
+    Reads { design_review: true, plugin_data: true, node_guid: false }.keep(changes)
 }
 
 impl Entry {
