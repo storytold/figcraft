@@ -38,6 +38,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod draw;
+pub mod pages;
 mod plus_darker;
 pub mod print;
 mod raster;
@@ -241,6 +242,8 @@ mod effect_order_tests;
 mod export_tests;
 #[cfg(test)]
 mod group_effects_tests;
+#[cfg(test)]
+mod pages_tests;
 #[cfg(test)]
 mod pattern_depth_tests;
 #[cfg(test)]

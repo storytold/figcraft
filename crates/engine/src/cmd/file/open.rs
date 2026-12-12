@@ -404,7 +404,9 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
         one["y"] = json!(y);
         let out = import(s, &one)?;
         warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
-        if let Some(id) = out.get("id").and_then(crate::params::id_of) {
+        // An image places one layer; a PDF one per page.
+        let placed = out.get("id").into_iter().chain(out.get("ids").and_then(Value::as_array).into_iter().flatten());
+        for id in placed.filter_map(crate::params::id_of) {
             ids.push(id);
             x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + PLACE_ALL_GAP);
         }
@@ -485,6 +487,13 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 out["retryWithHigherFigLimits"] = json!(true);
             }
             Ok(out)
+        }
+        "pdf" => {
+            if ["target", "width"].iter().any(|k| p.get(*k).is_some()) {
+                return Err(bad("file.import", "a PDF is placed as its pages: `target` and `width` are for images"));
+            }
+            let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
+            crate::board_pdf::place(s, "file.import", &bytes, &file_stem(&name), Some(x), Some(y))
         }
         _ => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);

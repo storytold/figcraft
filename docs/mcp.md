@@ -1282,6 +1282,14 @@ one undo step and returns the ids it made:
   `retrospective brainstorm weeklyPlanner flowChart kanban`. `board.template {name, x?, y?}` →
   `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as ordinary
   sections, stickies, shapes, connectors and text, selected, in one undo step.
+- `board.placePdf {path | data, name?, x?, y?}` → `{ids, total, warnings?}`: a PDF as its pages,
+  the way boards exported from other whiteboard tools come in. Each page is drawn over white (2
+  pixels a point, at most 4096 pixels on its longer side) and placed as an image layer at the
+  page's size, in a row from left to right in page order 40 apart, the first page's top-left at
+  `x`, `y` (the row centred in the view without them), selected, in one undo step. At most 50
+  pages come in: `total` counts them all and `warnings` says how many were left out. A damaged
+  or password-protected file is refused with the reason, and a design file refuses it.
+  `file.import` of a `.pdf` on a board, dropping one on a board and Place image do the same.
 - `board.table {rows?, columns?, cells?, x?, y?}` → `{id, rows, columns, cells}`: a table (default
   3 × 3, at most 50 × 20; `cells` is `[["Name", "Role"], …]` row by row and sets the size when
   `rows`/`columns` are left out). It is an auto layout frame of row frames holding cell frames, each
