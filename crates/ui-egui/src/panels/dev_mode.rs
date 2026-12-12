@@ -323,7 +323,8 @@ pub fn code(app: &mut FigApp, ui: &Ui, id: NodeId, lang: CodeLang) -> String {
 }
 
 /// The component playground, for a selected instance, component or component set: a preview of the
-/// component and a control for each variant, boolean, text and instance-swap property. The values
+/// component and a control for each variant, boolean, text and instance-swap property and each
+/// slot (a component to fill it with, empty, or the main's default content). The values
 /// tried here change the preview and the code only (returned when any is set: the Code section
 /// shows it), never the document.
 pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, lang: CodeLang) -> Option<String> {
@@ -367,6 +368,8 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
     });
     ui.add_space(4.0);
     let mut set: Option<(String, serde_json::Value)> = None;
+    // A slot's pick: content to try (`Some`), or back to the main's default content (`None`).
+    let mut slot_pick: Option<(String, Option<serde_json::Value>)> = None;
     for p in &shown.properties {
         let (Some(name), Some(kind)) = (p["name"].as_str(), p["type"].as_str()) else { continue };
         let value = &p["value"];
@@ -410,7 +413,15 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
                     set = Some((name.to_string(), json!(c.0)));
                 }
             }),
-            // Slots show as the component has them.
+            // A slot the shown variant doesn't have (no value) has no control; what was tried in
+            // it stays for the variants that have it.
+            "slot" if value.is_null() => {}
+            "slot" => row(ui, 32.0, |ui| {
+                widgets::label(ui, name, t.text_secondary);
+                let w = ui.available_width().max(60.0);
+                slot_pick =
+                    slot_dropdown(ui, doc, p, play.values.get(name), &comps, w, name).map(|pick| (name.to_string(), pick)).or(slot_pick.take());
+            }),
             _ => {}
         }
     }
@@ -423,7 +434,87 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
     if let Some((k, v)) = set {
         play.values.insert(k, v);
     }
+    if let Some((k, pick)) = slot_pick {
+        try_slot(&mut play.values, k, pick);
+    }
     code
+}
+
+/// Try slot `k` with `pick` (a component's id, or `null` for empty), or back to the main's default
+/// content (`None`).
+fn try_slot(values: &mut serde_json::Map<String, serde_json::Value>, k: String, pick: Option<serde_json::Value>) {
+    match pick {
+        Some(v) => values.insert(k, v),
+        None => values.remove(&k),
+    };
+}
+
+/// The playground's dropdown for slot property `p`, tried with `tried` (a component's id, `null`
+/// for empty, or nothing for the main's default content): its menu lists the slot's preferred
+/// components, then every component in the file (as the Design panel's slot menu does), then Empty
+/// and Default content. The pick: `Some(value)` to try, `None` to go back to the default content.
+fn slot_dropdown(
+    ui: &mut Ui,
+    doc: &Document,
+    p: &serde_json::Value,
+    tried: Option<&serde_json::Value>,
+    comps: &[(NodeId, String)],
+    w: f32,
+    name: &str,
+) -> Option<Option<serde_json::Value>> {
+    let t = Tokens::get(ui.ctx());
+    let tried_comp = tried.and_then(figcraft_engine::params::id_of).filter(|c| doc.contains(*c));
+    let label = match (tried, tried_comp) {
+        (_, Some(c)) => doc.node(c).map(|n| n.name.clone()).unwrap_or_default(),
+        (Some(_), None) => tr("Empty").to_string(),
+        (None, None) if p["value"]["layers"].as_u64() == Some(0) => tr("Empty").to_string(),
+        (None, None) => tr("Default content").to_string(),
+    };
+    let resp = widgets::dropdown(ui, &label, w, Some(Icon::Slot));
+    crate::a11y::combo(&resp, name, &label, crate::a11y::menu_open(&resp));
+    let preferred: Vec<(NodeId, &str)> = p["preferred"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(figcraft_engine::params::id_of)
+        .filter_map(|c| doc.node(c).map(|n| (c, n.name.as_str())))
+        .collect();
+    let all: Vec<(NodeId, &str)> = comps.iter().map(|(c, n)| (*c, n.as_str())).collect();
+    let mut pick = None;
+    menu_popup(&resp).width(w.max(200.0)).show(|ui| {
+        let heading = |ui: &mut Ui, text: &str| ui.label(egui::RichText::new(text).font(semibold(11.0)).color(t.text_secondary));
+        let mut comp = None;
+        if !preferred.is_empty() {
+            heading(ui, tr("Preferred"));
+            comp = check_rows(ui, &preferred, tried_comp);
+        }
+        heading(ui, tr("All components"));
+        comp = egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| check_rows(ui, &all, tried_comp)).inner.or(comp);
+        pick = comp.map(|c| Some(json!(c.0)));
+        ui.separator();
+        if menu_check(ui, tried.is_some() && tried_comp.is_none(), tr("Empty"), "") {
+            pick = Some(Some(serde_json::Value::Null));
+        }
+        if menu_check(ui, tried.is_none(), tr("Default content"), "") {
+            pick = Some(None);
+        }
+        if pick.is_some() {
+            ui.close();
+        }
+    });
+    // Picking what is tried already picks nothing.
+    pick.filter(|v: &Option<serde_json::Value>| v.as_ref() != tried)
+}
+
+/// A menu row for each of `comps` (id, name), `tried` ticked; the one clicked.
+fn check_rows(ui: &mut Ui, comps: &[(NodeId, &str)], tried: Option<NodeId>) -> Option<NodeId> {
+    let mut clicked = None;
+    for &(c, name) in comps {
+        if menu_check(ui, tried == Some(c), name, "") {
+            clicked = Some(c);
+        }
+    }
+    clicked
 }
 
 /// Connect to code for the selected component, set or instance (its main), in the Code section's
