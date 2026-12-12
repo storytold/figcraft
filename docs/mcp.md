@@ -1303,8 +1303,9 @@ one undo step and returns the ids it made:
   Links joining the same two shapes leave and arrive by their own sides: with two, one on each
   side; with three, the middle one between the facing sides. The two shapes are made wide enough
   for those links' labels side by side. They route around objects like any elbow connector, and a
-  label that a shape covers slides along its route to a clear place, so their labels stay apart
-  and off other shapes when the shapes move; more than
+  label that a shape or another of those links' labels covers slides along its route to a clear
+  place (and back when that place is free again), so their labels stay apart and off other shapes
+  when the shapes move, even when a detour puts two of them on one run; more than
   three links between two shapes are refused. `<br>` breaks a line, `%%` comments and front
   matter are skipped. Other diagram kinds, subgraphs, `classDef`/`class`/`style`/`:::`,
   `linkStyle`, `click`, outlines a board has no shape for (double circle `((( )))`, upside-down

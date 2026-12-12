@@ -202,6 +202,32 @@ fn sentence_long_labels_on_three_links_between_two_shapes_stay_apart() {
 }
 
 #[test]
+fn a_shape_moved_into_the_middle_of_three_links_keeps_their_labels_apart() {
+    let mut s = board();
+    let chart = parse("graph TD\nA -->|one| B\nA -->|two| B\nA -->|three| B").unwrap();
+    // Labels as fonts draw them (tests may have none).
+    let size = (40.0, 24.0);
+    let r = place_chart(&mut s, &json!({"x": 0, "y": 0}), &chart, &[Some(size); 3]).unwrap();
+    let cs: Vec<NodeId> = r["connectors"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+    for c in &cs {
+        size_label(&mut s, *c, size);
+    }
+    let n = nodes(&r);
+    let (a, b) = (bounds(&s, n["A"]), bounds(&s, n["B"]));
+    // A block across the middle of the gap, 20 in from each side of the shapes: the middle link
+    // detours past it onto the run an outer link takes.
+    let block = id(&s.execute("board.shape", &json!({"x": 1000, "y": 1000, "width": a.width() - 40.0, "height": b.y0 - a.y1 - 60.0})).unwrap(), "id");
+    s.execute("transform.move", &json!({"ids": [block], "dx": a.x0 + 20.0 - 1000.0, "dy": a.y1 + 30.0 - 1000.0})).unwrap();
+    let block = bounds(&s, block);
+    let ls: Vec<_> = cs.iter().map(|c| label_bounds(&s, *c)).collect();
+    for (i, (c, l)) in cs.iter().zip(&ls).enumerate() {
+        assert!(!crosses(&drawn(&s, *c), block), "the route goes around the block: {:?}", drawn(&s, *c));
+        assert!(l.width() >= size.0 && [block, a, b].iter().all(|r| apart(*l, *r)), "label {i} is clear: {l:?}");
+        assert!(ls.iter().skip(i + 1).all(|m| apart(*l, *m)), "labels apart: {ls:?}");
+    }
+}
+
+#[test]
 fn links_between_the_same_shapes_keep_their_labels_apart_past_a_shape_in_the_way() {
     let mut s = board();
     let r = s.execute("board.mermaid", &json!({"source": "graph TD\nA -->|yes| B\nA -->|no| B", "x": 0, "y": 0})).unwrap();

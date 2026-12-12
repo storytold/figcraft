@@ -334,4 +334,8 @@ fn an_object_moved_onto_only_an_elbows_label_slides_the_label_clear() {
     assert!(r.x0 > drawn(&s, k)[0].x + 2.0, "the block keeps off the line: {r:?}");
     assert!(r.intersect(l).area() <= 0.0, "the label slid off the block: {l:?} {r:?}");
     assert!(before.width() >= 100.0 && (l.center().x - before.center().x).abs() < 1e-6, "still on its line: {before:?} {l:?}");
+    // The block moved away again, clear of the label and its line: the label goes back.
+    s.execute("transform.move", &json!({"ids": [block], "dx": 500, "dy": 0})).unwrap();
+    assert!(bounds(&s, block).intersect(l).area() <= 0.0);
+    assert_eq!(bounds(&s, label), before, "back at the middle");
 }
