@@ -250,6 +250,48 @@ fn a_request_for_a_window_on_screen_wakes_it_while_the_main_window_is_hidden() {
     assert!(woken.lock().unwrap().contains(&other), "the other window is asked to draw: {:?}", woken.lock().unwrap());
 }
 
+#[test]
+fn a_plugin_logging_in_one_window_wakes_the_console_open_in_another() {
+    use base64::Engine as _;
+    let (mut desk, w) = Desk::new(false);
+    desk.ctx.enable_accesskit();
+    let wasm = wat::parse_str(
+        r#"(module (import "figcraft" "log" (func $log (param i32 i32))) (memory (export "memory") 1)
+        (func (export "figcraft_run") (param i32) (result i32) (call $log (i32.const 0) (i32.const 0)) (i32.const 0)))"#,
+    )
+    .unwrap();
+    let manifest = json!({"id": "org.test.log", "name": "Logger", "main": "p.wasm"});
+    with_app(|app| {
+        let wasm = base64::engine::general_purpose::STANDARD.encode(wasm);
+        app.session.execute("plugin.import", &json!({"manifest": manifest, "wasm": wasm})).unwrap();
+        crate::windows::as_window(app, w, crate::plugins_ui::open_console);
+    });
+    desk.frames(2);
+    // Which windows a check after a frame asks to draw, on a context with nothing pending (the
+    // harness's windows never go idle: its clock stands still).
+    let woken = || {
+        let probe = egui::Context::default();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        probe.set_request_repaint_callback(move |info| log.lock().unwrap().push(info.viewport_id));
+        with_app(|app| app.wake_consoles(&probe));
+        std::mem::take(&mut *asked.lock().unwrap())
+    };
+    assert!(!woken().contains(&desk.other), "nothing changed");
+    // A run in the main window, then a Clear there: each wakes the console in the other window,
+    // which then shows the history as it is now with no input of its own.
+    let steps = [("plugin.run", json!({"id": "org.test.log"}), "Logger"), ("plugin.console.clear", json!({}), "No plugin messages yet")];
+    for (cmd, params, shown) in steps {
+        with_app(|app| app.session.execute(cmd, &params).unwrap());
+        assert!(woken().contains(&desk.other), "{cmd} wakes the other window");
+        assert!(!woken().contains(&desk.other), "once");
+        desk.pass(desk.other, vec![]);
+        let tree = desk.tree.take().expect("the other window published its tree");
+        let texts: Vec<&str> = tree.nodes.iter().flat_map(|(_, n)| n.label().into_iter().chain(n.value())).collect();
+        assert!(texts.iter().any(|t| t.contains(shown)), "{cmd}: {shown} in {texts:?}");
+    }
+}
+
 /// Asserts every direct UI frame clears the logic-tick marker so background work runs each
 /// frame.
 #[test]

@@ -59,6 +59,8 @@ pub struct ConsoleLine {
 pub struct Runtime {
     pub console: VecDeque<ConsoleLine>,
     sequence: u64,
+    /// How many times the console was cleared ([`Runtime::console_revision`]).
+    clears: u64,
     /// Modules of plugins imported without a manifest file, by plugin id.
     pub(crate) modules: HashMap<String, Arc<Vec<u8>>>,
     /// The last run (plugin id, command id, params): "Run last plugin".
@@ -108,6 +110,11 @@ impl Runtime {
         self.sequence += 1;
         line.sequence = self.sequence;
         self.console.push_back(line);
+    }
+
+    /// Changes whenever a line is added or the console is cleared: a UI showing it redraws then.
+    pub fn console_revision(&self) -> u64 {
+        self.sequence + self.clears
     }
 
     /// Take `other`'s console lines (a scratch session's, in order) as this console's newest.
@@ -746,6 +753,12 @@ pub(crate) fn plugin_error(s: &mut Session, name: &str, e: PluginError) -> Engin
     EngineError::Other(format!("{name}: {e}"))
 }
 
+/// Record `e`, the engine refusing what plugin `name` handed back after it returned, in the console.
+pub(crate) fn output_error(s: &mut Session, name: &str, e: EngineError) -> EngineError {
+    s.plugins.record(name, true, &e.to_string());
+    e
+}
+
 /// A plugin as `plugin.list` reports it.
 fn describe(s: &Session, p: &InstalledPlugin) -> Value {
     let mut v = serde_json::to_value(&p.manifest).unwrap_or_else(|_| json!({"id": p.manifest.id}));
@@ -1067,6 +1080,7 @@ fn console(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn clear_console(s: &mut Session, _: &Value) -> Result<Value> {
     s.plugins.console.clear();
+    s.plugins.clears += 1;
     Ok(Value::Null)
 }
 

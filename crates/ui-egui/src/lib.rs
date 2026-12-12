@@ -1251,6 +1251,8 @@ pub struct FigApp {
     logic_ticked: bool,
     /// The last frame whose UI setup ran (multi-pass frames set up once).
     ui_frame_stamp: Option<(egui::ViewportId, u64)>,
+    /// The plugin console revision the open consoles were last woken for ([`Self::wake_consoles`]).
+    console_seen: u64,
     /// IME owner/generation/change-cause state for the on-canvas text editor, per viewport.
     pub(crate) ime: egui::ime_context::ImeContextTracker,
     /// The check for a newer release and its prompt (desktop; [`updates_ui`]).

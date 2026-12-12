@@ -30,7 +30,7 @@ use web_time::Instant;
 
 use crate::cmd::CommandSpec;
 use crate::params::{id, num, string};
-use crate::plugins::{InstalledPlugin, call_plugin, close_panel, installed, limits, module_of, open_panel, plugin_error};
+use crate::plugins::{InstalledPlugin, call_plugin, close_panel, installed, limits, module_of, open_panel, output_error, plugin_error};
 use crate::{Result, Session, bad, spec};
 
 /// Layer data FigCraft keeps for widgets starts with this; plugins can't write it.
@@ -306,17 +306,17 @@ fn callback(s: &mut Session, p: &InstalledPlugin, w: NodeId, event: Option<Value
     );
     let mut instance = Instance::new(&wasm, &limits(fuel)).map_err(|e| plugin_error(s, &m.name, e))?;
     let mut out = call_plugin(s, m, &m.name, &mut instance, &input.to_string()).map_err(|(e, _)| e)?;
-    match out.widget.take() {
-        Some(r) if m.api < 4 && r.uses_api_4() => return Err(bad("widget.render", format!("{}: fields and menus need plugin API 4", m.name))),
-        Some(r) if m.api < 6 && r.uses_api_6() => return Err(bad("widget.render", format!("{}: lines and SVG need plugin API 6", m.name))),
+    let drawn = match out.widget.take() {
+        Some(r) if m.api < 4 && r.uses_api_4() => Err(bad("widget.render", format!("{}: fields and menus need plugin API 4", m.name))),
+        Some(r) if m.api < 6 && r.uses_api_6() => Err(bad("widget.render", format!("{}: lines and SVG need plugin API 6", m.name))),
         Some(r) if m.api < 14 && r.uses_api_14() => {
-            return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)));
+            Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)))
         }
-        Some(r) => build(s, &m.id, w, &r)?,
-        None if inserting => return Err(bad("widget.insert", format!("{} drew no widget", m.name))),
-        None => {}
-    }
-    schedule(s, m, w, std::mem::take(&mut out.timers))?;
+        Some(r) => build(s, &m.id, w, &r),
+        None if inserting => Err(bad("widget.insert", format!("{} drew no widget", m.name))),
+        None => Ok(()),
+    };
+    drawn.and_then(|()| schedule(s, m, w, std::mem::take(&mut out.timers))).map_err(|e| output_error(s, &m.name, e))?;
     // API 5: a widget can open its plugin's panel (an older one's `ui_show` is ignored, as before);
     // the module stays loaded for the panel's callbacks, which can redraw this widget.
     match out.ui.take() {
@@ -347,13 +347,14 @@ pub(crate) fn panel_callback(
             usable = u;
             e
         })?;
-        if let Some(r) = out.widget.take() {
-            if m.api < 14 && r.uses_api_14() {
-                return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)));
+        let drawn = match out.widget.take() {
+            Some(r) if m.api < 14 && r.uses_api_14() => {
+                Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)))
             }
-            build(s, &m.id, w, &r)?;
-        }
-        schedule(s, m, w, std::mem::take(&mut out.timers))?;
+            Some(r) => build(s, &m.id, w, &r),
+            None => Ok(()),
+        };
+        drawn.and_then(|()| schedule(s, m, w, std::mem::take(&mut out.timers))).map_err(|e| output_error(s, &m.name, e))?;
         Ok(out)
     })
     .map_err(|e| (e, usable))
