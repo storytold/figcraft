@@ -1623,6 +1623,33 @@ fn a_peers_review_decision_is_unsaved_work_in_a_local_file() {
 }
 
 #[test]
+fn branches_wait_for_main_until_the_server_decides_its_merge() {
+    let doc = base();
+    let (_, rect) = frame_and_rect(&doc);
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+    let main = s.active;
+    let other = ok(&mut s, "branch.create", json!({"name":"Other"}))["id"].clone();
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    // Main shows the merge, but the server may still refuse it: nothing takes it from main yet.
+    for (cmd, p) in [("branch.updateFromMain", json!({"id":other})), ("branch.create", json!({})), ("branch.merge", json!({"id":other}))] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains("decide"), "{cmd}: {err}");
+    }
+    let base_of = |s: &Session| s.ds().unwrap().branches.iter().find(|b| json!(b.id) == other).unwrap().base.node(rect).unwrap().name.clone();
+    assert_ne!(base_of(&s), "Proposal");
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "branch.updateFromMain", json!({"id":other}));
+    assert_eq!(base_of(&s), "Proposal", "once accepted, the merge is main's");
+}
+
+#[test]
 fn undo_after_a_batch_that_left_and_edited_keeps_the_undecided_merge_out() {
     let (mut s, _script, _server, _peer, _, frame, rect) = merge_waiting();
     let edit = json!({"command": "node.set", "params": {"id": frame, "props": {"name": "Edited"}}});

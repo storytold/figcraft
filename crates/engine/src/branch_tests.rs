@@ -489,6 +489,23 @@ fn acknowledging_an_earlier_download_leaves_a_later_ones_edits_unsaved() {
 }
 
 #[test]
+fn a_save_of_branch_edits_makes_an_earlier_download_stale() {
+    let (mut s, _, r) = branched();
+    s.active = 0;
+    let path = std::env::temp_dir().join(format!("figcraft-branch-save-{}.figcraft", std::process::id()));
+    ok(&mut s, "file.saveAs", json!({"path": path}));
+    let download = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    s.active = 1;
+    ok(&mut s, "fill.set", json!({"ids": [r[0]], "color": "#00FF00"}));
+    // Saved in place: the main document itself is saved as it was.
+    ok(&mut s, "file.save", json!({}));
+    let _ = std::fs::remove_file(&path);
+    assert!(!s.docs[1].is_dirty(), "the branch edit was saved");
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": download}))["saved"], false, "a save came after it");
+    assert!(!s.docs[1].is_dirty(), "the branch tab keeps what was saved last");
+}
+
+#[test]
 fn a_download_is_acknowledged_for_its_own_file_whichever_tab_is_active() {
     let (mut s, _, _) = branched();
     s.active = 0;

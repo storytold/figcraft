@@ -269,6 +269,9 @@ pub struct DocState {
     /// The files of the latest downloads (`file.saveAs {data: true}`), oldest first, by the id
     /// each returned: what `file.markSaved {download}` marks once the caller delivered it.
     pub(crate) downloads: Vec<(u64, cmd::file::FileSnapshot)>,
+    /// How many times the file was marked saved: a download taken before another save is stale,
+    /// even when that save changed only branch data and left `saved_doc` as it was.
+    pub(crate) saves: u64,
     /// A version shown in place of the document (read-only).
     pub preview: Option<VersionPreview>,
     /// The document under a live text preview (a hovered font family or style, text style or
@@ -369,6 +372,7 @@ impl DocState {
             versions_changed: false,
             pending_merge: None,
             downloads: Vec::new(),
+            saves: 0,
             preview: None,
             text_preview: None,
             focus: None,
@@ -596,6 +600,7 @@ impl DocState {
 
     pub fn mark_saved(&mut self) {
         self.saved_doc = self.doc.clone();
+        self.saves += 1;
         self.versions_changed = false;
     }
 

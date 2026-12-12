@@ -57,6 +57,9 @@ pub struct FileSnapshot {
     doc: Arc<Document>,
     /// The document as last saved when the snapshot was taken: another save since makes it stale.
     saved: Arc<Document>,
+    /// The tab's [`DocState::saves`] then: a save since, even one that changed only its branches,
+    /// makes the snapshot stale.
+    saves: u64,
     page: NodeId,
     versions: Vec<Version>,
     branches: Vec<figcraft_format::Branch>,
@@ -75,6 +78,7 @@ impl FileSnapshot {
             path: ds.path.clone(),
             doc,
             saved: ds.saved_doc.clone(),
+            saves: ds.saves,
             page: ds.page,
             versions: ds.versions.clone(),
             branches: ds.branches.clone(),
@@ -152,17 +156,19 @@ impl FileSnapshot {
         s.docs.iter_mut().find(|d| self.is_of(d))
     }
 
-    /// Another download of the same tab was delivered and saved it as `now`: taken of the file as
-    /// saved `before` that, this one still is of the tab's own file.
-    fn saved_since(&mut self, before: &Arc<Document>, now: &Arc<Document>) {
-        if Arc::ptr_eq(&self.saved, before) {
-            self.saved = now.clone();
+    /// Another download of the same tab was delivered: taken of the tab as saved `before` (its
+    /// [`saves`](DocState::saves) and saved document) that, this one is still of the tab's own file,
+    /// now saved as `now`. Any other save leaves it stale.
+    fn saved_since(&mut self, before: (u64, &Arc<Document>), now: (u64, &Arc<Document>)) {
+        if self.saves == before.0 && Arc::ptr_eq(&self.saved, before.1) {
+            self.saves = now.0;
+            self.saved = now.1.clone();
         }
     }
 
     /// Taken of tab `d` as it still is: not closed, saved, reverted or given another path since.
     fn is_of(&self, d: &DocState) -> bool {
-        d.uid == self.uid && d.path == self.path && Arc::ptr_eq(&d.saved_doc, &self.saved)
+        d.uid == self.uid && d.path == self.path && d.saves == self.saves && Arc::ptr_eq(&d.saved_doc, &self.saved)
     }
 
     /// Mark the tab (and its branch tabs) saved as of this snapshot; false when [`tab`](Self::tab)
@@ -181,6 +187,7 @@ impl FileSnapshot {
             ds.versions_changed = false;
         }
         ds.saved_doc = self.doc;
+        ds.saves += 1;
         ds.revision += 1;
         for tab in &mut s.docs {
             let Some((_, id)) = tab.branch_of.as_ref().filter(|(main, _)| *main == self.uid) else { continue };
@@ -378,15 +385,15 @@ pub(super) fn mark_saved(s: &mut Session, p: &Value) -> Result<Value> {
     // unsaved; nothing is when the tab was saved, reverted or given another path meanwhile. Older
     // downloads go with it; later ones stay to be acknowledged.
     let Some((_, download)) = ds.downloads.drain(..=at).next_back() else { return Ok(json!({"saved": false})) };
-    let (uid, was_saved) = (ds.uid, ds.saved_doc.clone());
+    let (uid, was) = (ds.uid, (ds.saves, ds.saved_doc.clone()));
     let saved = download.delivered(s);
     if saved {
         // Later downloads were taken of the file as saved before this one; it is still the tab's
         // own file, so they stay good to acknowledge.
         if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == uid) {
-            let now = ds.saved_doc.clone();
+            let now = (ds.saves, ds.saved_doc.clone());
             for (_, later) in &mut ds.downloads {
-                later.saved_since(&was_saved, &now);
+                later.saved_since((was.0, &was.1), (now.0, &now.1));
             }
         }
     }

@@ -358,11 +358,22 @@ fn live_window(s: &Session, main: u64, client: u32) -> Option<NodeId> {
     (space_of(start) == client).then_some(NodeId(start))
 }
 
+/// Main file `m` shows a shared merge the server hasn't decided: a branch made, merged or updated
+/// from it now would take that merge as part of main, and keep it if the server refuses it.
+fn merge_waits(m: &DocState, cmd: &str) -> Option<EngineError> {
+    let p = m.pending_merge.as_ref()?;
+    let name = m.branches.iter().find(|b| b.id == p.branch).map_or("a branch", |b| b.name.as_str());
+    Some(disabled(cmd, format!("waiting for the server to decide the merge of “{name}”: try again once it has")))
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "branch.create";
     let ds = s.ds()?;
     if ds.branch_of.is_some() {
         return Err(disabled(CMD, "this tab is a branch: make branches from the main file"));
+    }
+    if let Some(why) = merge_waits(ds, CMD) {
+        return Err(why);
     }
     let live = s.live_client_id(CMD, ds.uid)?;
     if ds.branches.len() >= figcraft_format::MAX_BRANCHES {
@@ -528,6 +539,9 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     // A session left inside this batch or group: its undecided merge is undone once that ends.
     if s.docs.get(mi).is_some_and(|m| s.live_merge_left_undecided(m.uid)) {
         return Err(disabled(cmd, "the live session was left before the server decided a merge: run this again after the batch"));
+    }
+    if let Some(why) = s.docs.get(mi).and_then(|m| merge_waits(m, cmd)) {
+        return Err(why);
     }
     let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
     let main_uid = m.uid;
