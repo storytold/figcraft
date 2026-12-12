@@ -52,6 +52,8 @@
 mod api;
 #[cfg(test)]
 mod embed_entry_tests;
+#[cfg(any(target_arch = "wasm32", test))]
+mod embed_messages;
 #[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(any(target_arch = "wasm32", test))]
