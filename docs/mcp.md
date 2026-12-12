@@ -1632,8 +1632,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
 - `pref.followSpotlight {on?}`: someone starting a spotlight in a live session takes your view and
   page along (on by default). Off, your view and page stay where they are; the spotlight still
   shows (`spotlight` in `collab.peers`, the canvas banner) and `collab.follow {client}` or the
-  banner's Follow follows it by hand; a follow of the presenter you had before their spotlight
-  started outlasts it. A value of `on` that isn't on or off is refused and changes nothing. The
+  banner's Follow follows it by hand (that follow ends with the spotlight, or when someone else's
+  spotlight takes over); a follow of the presenter you had before their spotlight started outlasts
+  it. A value of `on` that isn't on or off is refused and changes nothing. The
   browser keeps the setting across reloads.
 - `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
   `session` it restores the last run's session when this run started without it (else the one kept

@@ -645,7 +645,7 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             |s, p| {
                 // Only an omitted `on` toggles: a value that isn't on or off changes nothing.
-                if get(p, "on").is_some() && boolean(p, "on").is_none() {
+                if p.get("on").is_some() && boolean(p, "on").is_none() {
                     return Err(bad("pref.followSpotlight", "`on` must be true or false"));
                 }
                 // Kept at once: the browser keeps it across reloads.
@@ -1040,7 +1040,7 @@ mod start_on_home_tests {
     fn follow_spotlight_refuses_a_bad_value_and_asks_to_be_kept() {
         let mut s = Session::new();
         assert!(s.prefs.follow_spotlight, "on by default");
-        for bad in [json!({"on": {}}), json!({"on": "maybe"}), json!({"on": [true]})] {
+        for bad in [json!({"on": {}}), json!({"on": "maybe"}), json!({"on": [true]}), json!({"on": null})] {
             assert!(s.execute("pref.followSpotlight", &bad).is_err(), "{bad}");
             assert!(s.prefs.follow_spotlight && !s.prefs_unsaved, "{bad} changed nothing");
         }

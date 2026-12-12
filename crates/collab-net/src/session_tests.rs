@@ -289,4 +289,24 @@ fn a_guest_who_does_not_follow_spotlights_keeps_its_view() {
     host.execute("collab.spotlight", &json!({"on": false})).unwrap();
     pump(&mut host, &mut guest, "the second spotlight ending", |_, g| g.live().spotlight.is_none());
     assert_eq!(guest.live().follow, Some(hana), "still following by hand");
+    // A follow taken up from one spotlight ends when someone else's takes over.
+    guest.execute("collab.follow", &json!({})).unwrap();
+    host.execute("collab.spotlight", &json!({"on": true})).unwrap();
+    pump(&mut host, &mut guest, "the third spotlight", |_, g| g.live().spotlight == Some(hana));
+    guest.execute("collab.follow", &json!({"client": hana})).unwrap();
+    let mut lin = session("Lin");
+    lin.execute("collab.join", &json!({"link": host.live().info.as_ref().unwrap().link.clone()})).unwrap();
+    pump(&mut host, &mut lin, "Lin joining", |_, l| l.live().signals);
+    let lin_id = lin.live().info.as_ref().unwrap().me;
+    lin.execute("collab.spotlight", &json!({"on": true})).unwrap();
+    let start = Instant::now();
+    while guest.live().spotlight != Some(lin_id) {
+        for s in [&mut host, &mut guest, &mut lin] {
+            s.live_poll();
+            s.live_sync();
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for Lin's spotlight at the guest");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(guest.live().follow, None, "no longer following the first presenter");
 }

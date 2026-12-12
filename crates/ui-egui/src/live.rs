@@ -1073,9 +1073,12 @@ pub fn join_status(app: &FigApp, ui: &mut Ui, t: &Tokens, session: SessionId) {
     }
 }
 
-/// Why a live session failed, in the UI language when it is a reason the UI knows (the transport's
-/// English otherwise).
+/// Why a live session failed, or someone starting a spotlight you don't follow, in the UI language
+/// when it is a message the UI knows (the transport's English otherwise).
 pub(crate) fn failure_text(reason: &str) -> Cow<'_, str> {
+    if let Some(name) = reason.strip_suffix(figcraft_engine::live::SPOTLIGHTING_SUFFIX) {
+        return Cow::Owned(trf("{name} is spotlighting", &[("name", &name)]));
+    }
     let mb = TOO_LARGE_TO_JOIN.split_once("{mb}").and_then(|(before, after)| reason.strip_prefix(before)?.strip_suffix(after));
     mb.map_or(Cow::Borrowed(reason), |mb| Cow::Owned(trf(TOO_LARGE_TO_JOIN, &[("mb", &mb)])))
 }

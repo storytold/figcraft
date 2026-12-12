@@ -569,6 +569,10 @@ pub fn editing_hint(names: &[&str]) -> Option<String> {
     })
 }
 
+/// The end of the message saying someone started a spotlight you don't follow
+/// (`pref.followSpotlight` off): their name comes before it, and the UI says it in its language.
+pub const SPOTLIGHTING_SUFFIX: &str = " is spotlighting";
+
 /// Why team libraries aren't available (no network link, or the browser build).
 pub const NO_TEAM_LIBRARIES: &str = "team libraries on a server need the desktop app or the MCP server";
 

@@ -338,16 +338,21 @@ impl Session {
             }
             (Signal::SPOTLIGHT, Some(name)) if sig.on() => {
                 // Theirs takes over from yours or anyone else's.
+                let outgoing = live.spotlight.filter(|p| *p != peer);
                 let new = live.spotlight != Some(peer);
                 live.spotlight = Some(peer);
                 live.spotlighting = false;
                 // `pref.followSpotlight` off: your view stays; the banner offers to follow. A follow
-                // of them you already had is yours, so it outlasts their spotlight.
+                // of them you already had is yours, so it outlasts their spotlight; one taken up from
+                // the spotlight they take over from ends with it.
                 if !self.prefs.follow_spotlight {
+                    if outgoing.is_some() && live.follow == outgoing && !live.follow_kept {
+                        live.unfollow();
+                    }
                     if new {
                         live.follow_kept = live.follow == Some(peer);
                     }
-                    self.message = Some(format!("{name} is spotlighting: Follow to see their view"));
+                    self.message = Some(format!("{name}{}", super::SPOTLIGHTING_SUFFIX));
                     return;
                 }
                 live.follow = Some(peer);
