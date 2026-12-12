@@ -348,39 +348,29 @@ impl Session {
                     };
                     let flow = !ids.iter().any(pinned_abs) && !home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
                     let mut target = if flow && !ev.space { crate::drop::drag_parent(doc, page, p, &ids) } else { home.unwrap_or(page) };
-                    if let Some(h) = home
-                        && doc.node(h).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. }))
-                        && doc.is_ancestor(h, target)
+                    if let Some(set) = ids
+                        .iter()
+                        .filter_map(|i| doc.node(*i).and_then(|n| n.parent))
+                        .find(|p| doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. })) && doc.is_ancestor(*p, target))
                     {
-                        target = h;
+                        target = set;
                     }
-                    let mut moving = ids.clone();
-                    if dup {
-                        let mut copies = Vec::new();
-                        for i in &ids {
-                            let parent = doc.get(*i)?.parent.unwrap_or(page);
-                            let leaving_set = !ev.space
-                                && matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Component { .. }))
-                                && doc.node(parent).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. }))
-                                && !doc.is_ancestor(parent, target);
-                            let copy = if leaving_set {
-                                // Alt-dragging a variant out of its set extracts an instance of it, not a new main.
-                                let world = doc.world_transform(*i);
-                                let inst = crate::components::create_instance_at(doc, *i, page, 0.0, 0.0, None)?;
-                                doc.get_mut(inst)?.transform = world;
-                                inst
-                            } else {
-                                let idx = doc.index_in_parent(*i).map(|x| x + 1);
-                                crate::components::copy_in_file(doc, *i, parent, idx)?
-                            };
-                            copies.push(copy);
-                        }
-                        crate::library::count_inserted(doc, &copies);
-                        // Connectors copied with what they join join the copies.
-                        let map = crate::board::copy_map(doc, &ids, &copies);
-                        crate::board::rejoin(doc, &crate::board::copied_items(doc, &map), &map, false);
-                        moving = copies;
-                        *sel = moving.clone();
+                    let moving = if dup {
+                        let copies = duplicate_for_drag(doc, page, &ids, target, ev.space)?;
+                        *sel = copies.clone();
+                        copies
+                    } else {
+                        ids.clone()
+                    };
+                    if target != page
+                        && moving.iter().any(|m| {
+                            matches!(
+                                doc.node(*m).map(|n| &n.kind),
+                                Some(NodeKind::Instance { component, .. }) if crate::components::would_contain_itself(doc, *component, target)
+                            )
+                        })
+                    {
+                        target = page;
                     }
                     let home = moving.first().and_then(|i| doc.node(*i)).and_then(|n| n.parent);
                     // With Space, layers from different parents each keep their own: none is placed
@@ -407,6 +397,7 @@ impl Session {
                         for m in &moving {
                             if doc.get(*m)?.parent != Some(target) {
                                 doc.reparent(*m, target, None)?;
+                                doc.get_mut(*m)?.child_layout.absolute = false;
                             }
                         }
                         if let (Some(first), Some((col, row, rect))) = (moving.first().copied(), cell) {
@@ -1061,4 +1052,32 @@ fn slid_onto_the_image(start: f64, len: f64, flipped: bool, image: (f64, f64), l
         return start;
     }
     start.max(lo).min(hi - len)
+}
+
+/// Duplicate `ids` for an Alt-drag towards `target`: variants leaving their component set without
+/// `space` held are extracted as linked instances on `page` at their world transform.
+fn duplicate_for_drag(doc: &mut Document, page: NodeId, ids: &[NodeId], target: NodeId, space: bool) -> Result<Vec<NodeId>> {
+    let mut copies = Vec::with_capacity(ids.len());
+    for i in ids {
+        let parent = doc.get(*i)?.parent.unwrap_or(page);
+        let leaving_set = !space
+            && matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Component { .. }))
+            && doc.node(parent).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. }))
+            && !doc.is_ancestor(parent, target);
+        let copy = if leaving_set {
+            let world = doc.world_transform(*i);
+            let inst = crate::components::create_instance_at(doc, *i, page, 0.0, 0.0, None)?;
+            doc.get_mut(inst)?.transform = world;
+            inst
+        } else {
+            let idx = doc.index_in_parent(*i).map(|x| x + 1);
+            crate::components::copy_in_file(doc, *i, parent, idx)?
+        };
+        copies.push(copy);
+    }
+    crate::library::count_inserted(doc, &copies);
+    // Connectors copied with what they join join the copies.
+    let map = crate::board::copy_map(doc, ids, &copies);
+    crate::board::rejoin(doc, &crate::board::copied_items(doc, &map), &map, false);
+    Ok(copies)
 }
