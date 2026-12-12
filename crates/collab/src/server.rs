@@ -104,6 +104,10 @@ struct BranchData {
     head: Replica,
     /// Node ids deleted on this branch (so undo can bring a peer-created layer back with its id).
     deleted: BTreeSet<NodeId>,
+    /// The generation token of each branch-deleted layer, captured as deletes apply (the branch
+    /// counterpart of the main session's tombstones): a tokenless restoration rejoins this
+    /// identity instead of deriving a new one. Bounded together with `deleted`.
+    deleted_guids: BTreeMap<NodeId, NodeGuid>,
     /// Document-level entries removed on this branch (so undo can bring them back).
     removed: BTreeSet<Entry>,
     /// The branch's own version history, oldest first.
@@ -436,15 +440,21 @@ impl Server {
             }
             Journal::BranchEdit { id, rev, changes } => {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
-                    b.head.apply(&changes, Mode::Lenient)?;
+                    let applied = b.head.apply(&changes, Mode::Lenient)?;
+                    b.deleted.extend(applied.deleted.iter().copied());
+                    b.deleted_guids.extend(applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.deleted_guids.retain(|id, _| b.deleted.contains(id));
                     b.rev = rev;
                 }
                 Ok(())
             }
             Journal::BranchUpdateFromMain { id, rev, base_changes, head_changes } => {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
-                    b.base.apply(&base_changes, Mode::Lenient)?;
-                    b.head.apply(&head_changes, Mode::Lenient)?;
+                    let by_guids = b.base.apply(&base_changes, Mode::Lenient)?.deleted_guids;
+                    let applied = b.head.apply(&head_changes, Mode::Lenient)?;
+                    b.deleted.extend(applied.deleted.iter().copied());
+                    b.deleted_guids.extend(by_guids.into_iter().chain(applied.deleted_guids.iter().map(|(id, g)| (*id, *g))));
+                    b.deleted_guids.retain(|id, _| b.deleted.contains(id));
                     b.rev = rev;
                     b.base_rev = rev;
                 }
@@ -1271,7 +1281,7 @@ impl Server {
         Some(entries)
     }
 
-    fn apply_branch(&self, replica: &Replica, changes: &[Change]) -> Option<(Replica, Vec<NodeId>)> {
+    fn apply_branch(&self, replica: &Replica, changes: &[Change]) -> Option<(Replica, Vec<NodeId>, BTreeMap<NodeId, NodeGuid>)> {
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
                 let mut probe = replica.clone();
@@ -1281,7 +1291,7 @@ impl Server {
         let mut next = replica.clone();
         let applied = next.apply(changes, Mode::Lenient).ok()?;
         next.check(&applied.touched).ok()?;
-        (next.document().node_count() <= self.limits.max_nodes).then_some((next, applied.deleted))
+        (next.document().node_count() <= self.limits.max_nodes).then_some((next, applied.deleted.clone(), applied.deleted_guids.clone()))
     }
 
     fn branch_create(&mut self, from: u32, req: NewBranch) -> Vec<Outgoing> {
@@ -1305,7 +1315,7 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let Some((base, _)) = self.apply_branch(&self.state, &base_diff) else {
+        let Some((base, _, base_guids)) = self.apply_branch(&self.state, &base_diff) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
@@ -1313,7 +1323,7 @@ impl Server {
         {
             return self.branch_reject(from, &id, "branch uses an id outside your id space");
         }
-        let Some((head, _)) = self.apply_branch(&base, &head_diff) else {
+        let Some((head, _, head_guids)) = self.apply_branch(&base, &head_diff) else {
             return self.branch_reject(from, &id, "branch edits couldn't be applied");
         };
         if self.branch_entries_ok(from, base.document(), &head_diff, head.document(), &[self.state.document()], None).is_none() {
@@ -1330,6 +1340,7 @@ impl Server {
             base_rev: 0,
             head,
             deleted: BTreeSet::new(),
+            deleted_guids: base_guids.into_iter().chain(head_guids).collect(),
             removed: BTreeSet::new(),
             versions: Vec::new(),
         };
@@ -1358,11 +1369,25 @@ impl Server {
         if !self.branch_node_ids_ok(from, changes, &existing, Some(&branch.deleted)) {
             return self.branch_reject(from, id, "branch edit uses a node id outside your id space");
         }
-        let Some((next, deleted)) = self.apply_branch(&branch.head, changes) else {
+        // As on the main path: a restoration that arrives without its token (a legacy peer's
+        // undo) is given the branch tombstone's token before it applies, so the head, the
+        // broadcast and the journal all keep the deleted layer's identity; relays to peers
+        // that can't decode the property strip it again (broadcast_branch filters per peer).
+        let mut changes = changes.to_vec();
+        for c in &mut changes {
+            if let Change::Create { id, props, .. } = c
+                && !props.iter().any(|(p, _)| *p == Prop::Guid)
+                && let Some(g) = branch.deleted_guids.get(id).copied()
+                && let Ok(v) = Json::of(&g)
+            {
+                props.push((Prop::Guid, v));
+            }
+        }
+        let Some((next, deleted, deleted_guids)) = self.apply_branch(&branch.head, &changes) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
         let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
-        let Some(entries) = self.branch_entries_ok(from, branch.head.document(), changes, next.document(), &existing, Some(&branch.removed)) else {
+        let Some(entries) = self.branch_entries_ok(from, branch.head.document(), &changes, next.document(), &existing, Some(&branch.removed)) else {
             return self.branch_reject(from, id, "branch edit uses an entry id outside your id space");
         };
         // The committed edit's diff is what broadcasts and journals: serialize it restoring-style
@@ -1384,14 +1409,17 @@ impl Server {
         for c in &applied.changes {
             if let Change::Create { id: nid, .. } = c {
                 candidate.deleted.remove(nid);
+                candidate.deleted_guids.remove(nid);
             }
         }
         candidate.deleted.extend(deleted);
+        candidate.deleted_guids.extend(deleted_guids);
         while candidate.deleted.len() > self.limits.max_nodes {
             if candidate.deleted.pop_first().is_none() {
                 break;
             }
         }
+        candidate.deleted_guids.retain(|id, _| candidate.deleted.contains(id));
         for (entry, now) in entries {
             if now {
                 candidate.removed.remove(&entry);
@@ -1423,10 +1451,10 @@ impl Server {
         {
             return self.branch_reject(from, id, "branch update uses a node id outside your id space");
         }
-        let Some((next_base, _)) = self.apply_branch(&branch.base, base_changes) else {
+        let Some((next_base, _, base_guids)) = self.apply_branch(&branch.base, base_changes) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
-        let Some((next_head, deleted)) = self.apply_branch(&branch.head, head_changes) else {
+        let Some((next_head, deleted, head_guids)) = self.apply_branch(&branch.head, head_changes) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
         if self
@@ -1469,6 +1497,8 @@ impl Server {
             return self.branch_reject(from, id, "a version in the branch's history would exceed the session's message size limit");
         }
         candidate.deleted.extend(deleted);
+        candidate.deleted_guids.extend(base_guids.into_iter().chain(head_guids));
+        candidate.deleted_guids.retain(|id, _| candidate.deleted.contains(id));
         for (entry, now) in entries {
             if now {
                 candidate.removed.remove(&entry);
@@ -1661,7 +1691,7 @@ impl Server {
         if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
             return reject("the version uses a node id outside your id space");
         }
-        let Some((doc, _)) = self.apply_branch(&b.base, &v.diff) else {
+        let Some((doc, _, _)) = self.apply_branch(&b.base, &v.diff) else {
             return reject("the version couldn't be applied");
         };
         if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {
@@ -1743,9 +1773,17 @@ fn clean_branch_name(name: &str) -> String {
 
 fn branch_from_wire(main: &Replica, wb: SharedBranch) -> Result<BranchData, Error> {
     let mut base = main.clone();
-    base.apply(&wb.base_diff, Mode::Lenient)?;
+    let base_applied = base.apply(&wb.base_diff, Mode::Lenient)?;
     let mut head = base.clone();
-    head.apply(&wb.head_diff, Mode::Lenient)?;
+    let head_applied = head.apply(&wb.head_diff, Mode::Lenient)?;
+    let mut deleted: BTreeSet<NodeId> = base_applied.deleted.iter().copied().collect();
+    deleted.extend(head_applied.deleted.iter().copied());
+    let mut deleted_guids: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
+    // The wire diffs are restoring-style (explicit tokens), so replay observes the same
+    // deletions it would live: capture their tokens the same way.
+    deleted_guids.extend(base_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+    deleted_guids.extend(head_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+    deleted_guids.retain(|id, _| deleted.contains(id));
     Ok(BranchData {
         id: wb.id,
         name: wb.name,
@@ -1756,7 +1794,8 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch) -> Result<BranchData, Erro
         base,
         base_rev: wb.rev,
         head,
-        deleted: BTreeSet::new(),
+        deleted,
+        deleted_guids,
         removed: BTreeSet::new(),
         versions: Vec::new(),
     })

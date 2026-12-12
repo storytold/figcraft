@@ -126,6 +126,77 @@ fn a_branch_edit_commits_an_explicit_zero_token() {
     assert_eq!(restored.state().unwrap(), saved, "and the journal/state round-trip keeps it");
 }
 
+/// A legacy peer deletes a branch layer and undoes the deletion with a tokenless restoration:
+/// the branch tombstone rejoins the deleted layer's token before it applies, so the head, the
+/// broadcast (Guid intact for capable peers, stripped from the legacy author's ack) and the
+/// journaled diff all keep the original identity instead of deriving a new one.
+#[test]
+fn a_tokenless_branch_restoration_rejoins_the_deleted_token() {
+    let (d, _, frame, _) = doc();
+    let mut s = Server::new(d.clone(), "tok", Limits::default());
+    let editor = join_editor(&mut s, "Ada");
+    s.receive(editor, create_req("b1", "B", s.seq(), Vec::new(), Vec::new()));
+    // The legacy peer joins with a hello that never announced tokens (its welcome carries no
+    // capability, and no signals are delivered to it here).
+    let mut h = hello("Legacy");
+    h.client_version = crate::message::client_version().replace(" node-guid", "");
+    let (legacy_id, out) = s.join(h).unwrap();
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let _legacy_client = Client::join(welcome).unwrap();
+
+    // Capable editor creates the layer on the branch, token explicit.
+    let mut head_doc = d.clone();
+    head_doc.set_client_id(editor);
+    let added = head_doc.create(frame, NodeKind::Rectangle, "BranchRect", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let guid = head_doc.node(added).unwrap().guid;
+    assert!(!guid.is_zero());
+    let mut create = make_rect_change(added, frame, "BranchRect");
+    if let Change::Create { props, .. } = &mut create {
+        props.push((Prop::Guid, Json::of(&guid).unwrap()));
+    }
+    s.receive(editor, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![create] })));
+
+    // Legacy peer deletes it on the branch.
+    s.receive(legacy_id, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![Change::Delete { id: added }] })));
+
+    // …and undoes the deletion with a tokenless restoration.
+    let restore = make_rect_change(added, frame, "BranchRect");
+    let out = s.receive(legacy_id, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![restore] })));
+    let edited_for = |to: u32| -> Vec<Change> {
+        out.iter()
+            .filter_map(|o| match o {
+                Outgoing::To(id, ServerMsg::Branch(ev)) if *id == to => match &**ev {
+                    BranchEvent::Edited { changes, .. } => Some(changes.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let has_guid = |changes: &[Change]| {
+        changes.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == added && props.iter().any(|(p, v)| *p == Prop::Guid && *v == Json::of(&guid).unwrap())))
+    };
+    let has_any_guid =
+        |changes: &[Change]| changes.iter().any(|c| matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid)));
+    assert!(has_guid(&edited_for(editor)), "capable peer's broadcast carries the rejoined token: {out:?}");
+    assert!(!has_any_guid(&edited_for(legacy_id)), "the legacy author's ack has it stripped: {out:?}");
+    let saved = s.state().unwrap();
+    assert!(
+        saved.branches[0].head_diff.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == added && props.iter().any(|(p, v)| *p == Prop::Guid && *v == Json::of(&guid).unwrap()))),
+        "the serialized head diff carries it too: {:?}",
+        saved.branches[0].head_diff
+    );
+    let restored = Server::restore(saved.clone(), "tok", Limits::default()).unwrap();
+    assert_eq!(restored.state().unwrap(), saved, "and the round-trip keeps it");
+}
+
 fn put_style(id: String) -> Change {
     let style = Style {
         id: id.clone(),
