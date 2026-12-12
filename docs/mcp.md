@@ -2211,6 +2211,17 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   SVG `<pattern>` and PDF tiling patterns of the source's vectors (a source with effects as an image
   of the tile); the canvas draws one tile at the zoom it shows (at most 2048 px a side) and repeats it.
 
+### Importing a CSV onto a board
+
+Drop a UTF-8 `.csv` file onto a board, choose Import, or run `file.import {"path":"table.csv"}`.
+The command also accepts `data` (base64) with a CSV file name. The editable table starts at the
+drop point or the supplied `x`, `y`, and defaults to the centre of the view. Quoted fields keep
+commas and line breaks, using the editor's usual LF for each line break. Two quotes inside a quoted
+field become one literal quote. If the file exceeds 50 rows or 20 columns, the import report and
+the command's `warnings` list say that the remaining cells were omitted. A CSV file larger than
+4 MiB, or with a cell longer than 10,000 characters, is refused with an error before any table
+is made.
+
 ### Importing SVG
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:
