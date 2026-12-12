@@ -24,6 +24,10 @@ const MAX_EDGES: usize = 1000;
 /// Space between ranks (along the direction) and between neighbours in a rank.
 const RANK_GAP: f64 = 100.0;
 const CROSS_GAP: f64 = 60.0;
+/// Space kept clear between a label and the shapes either side of it, and between the labels of
+/// links joining the same two shapes.
+const LABEL_CLEAR: f64 = 24.0;
+const PARALLEL_GAP: f64 = 12.0;
 /// A dotted link's dashes and gaps, and a thick link's weight, as the connector bar sets them.
 const DASHES: [f64; 2] = [8.0, 6.0];
 const THICK: f64 = 4.0;
@@ -105,7 +109,9 @@ fn mermaid_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     require(s, cmd)?;
     let source = string(p, "source").ok_or_else(|| bad(cmd, "`source` is the Mermaid flowchart's text"))?;
     let chart = parse(&source).map_err(|e| bad(cmd, e))?;
-    let (boxes, size) = layout(&chart);
+    let labels: Vec<Option<(f64, f64)>> = chart.edges.iter().map(|e| e.label.as_deref().map(crate::board::label_size)).collect();
+    let parallel = parallels(&chart);
+    let (boxes, size) = layout(&chart, &labels, &parallel);
     let at = top_left(cmd, s, p, size)?;
     let mut layers = Vec::with_capacity(chart.nodes.len());
     let mut connectors = Vec::with_capacity(chart.edges.len());
@@ -114,10 +120,20 @@ fn mermaid_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             let p = json!({"shape": n.shape.id(), "width": w, "height": h, "text": n.text});
             layers.push(b.top("board.shape", *x, *y, p)?);
         }
-        for e in &chart.edges {
+        for (e, (j, k)) in chart.edges.iter().zip(&parallel) {
             let mut p = json!({"style": "elbow", "startCap": e.start, "endCap": e.end});
             if let Some(label) = &e.label {
                 p["label"] = json!(label);
+            }
+            // Links between the same two shapes leave and arrive side by side, so their routes and
+            // labels stay apart wherever the shapes go.
+            if *k > 1 {
+                let ((from_side, from_at), (to_side, to_at)) =
+                    spread_ends(chart.direction, boxes[e.from], boxes[e.to], (j + 1) as f64 / (k + 1) as f64);
+                p["fromSide"] = json!(from_side);
+                p["fromAt"] = json!(from_at);
+                p["toSide"] = json!(to_side);
+                p["toAt"] = json!(to_at);
             }
             let id = b.connector(layers[e.from], layers[e.to], p)?;
             let stroke = &mut b.s.doc_mut()?.get_mut(id)?.stroke;
@@ -137,17 +153,63 @@ fn mermaid_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// A node's x, y (from the diagram's top-left), width and height.
 type Place = (f64, f64, f64, f64);
 
-/// Each node's place and the diagram's size.
-/// Nodes are ranked by the longest path of links into them (links that close a loop don't count)
-/// and each rank is a row (or column) centred on the others.
-// shortcut: a rank keeps the nodes in the order they first appear, so links may cross; order
-// ranks by their neighbours' places if diagrams come out tangled.
-fn layout(chart: &Flowchart) -> (Vec<Place>, (f64, f64)) {
+/// Each link's place among the links joining the same two nodes (either way) and how many those are.
+fn parallels(chart: &Flowchart) -> Vec<(usize, usize)> {
+    let mut groups: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for (i, e) in chart.edges.iter().enumerate() {
+        groups.entry((e.from.min(e.to), e.from.max(e.to))).or_default().push(i);
+    }
+    let mut out = vec![(0, 1); chart.edges.len()];
+    for group in groups.values() {
+        for (j, &i) in group.iter().enumerate() {
+            out[i] = (j, group.len());
+        }
+    }
+    out
+}
+
+/// A connector end's side and place on its box (fractions of it), as `board.connector` takes them.
+type EndAt = (&'static str, [f64; 2]);
+
+/// A link's ends at fraction `f` across the facing sides of boxes `from` and `to`.
+fn spread_ends(dir: Direction, from: Place, to: Place, f: f64) -> (EndAt, EndAt) {
+    let centre = |(x, y, w, h): Place| if dir.across() { x + w / 2.0 } else { y + h / 2.0 };
+    let onward = centre(to) > centre(from);
+    // The far side of the box the link leaves (along the direction it goes) and the near side of
+    // the other.
+    let (out, into) = if onward { (1.0, 0.0) } else { (0.0, 1.0) };
+    let side = |at: f64| match (dir.across(), at > 0.5) {
+        (true, true) => "right",
+        (true, false) => "left",
+        (false, true) => "bottom",
+        (false, false) => "top",
+    };
+    let at = |a: f64| if dir.across() { [a, f] } else { [f, a] };
+    ((side(out), at(out)), (side(into), at(into)))
+}
+
+/// Each node's place and the diagram's size. Nodes are ranked by the longest path of links into
+/// them (links that close a loop don't count) and each rank is a row (or column) centred on the
+/// others. The space between two ranks fits the labels of the links between them, and nodes joined
+/// by several links are wide enough for those links' labels side by side.
+// shortcut: a rank keeps the nodes in the order they first appear, so links may cross, and only
+// links between neighbouring ranks widen the space between them; order ranks by their neighbours'
+// places and route long links if diagrams come out tangled.
+fn layout(chart: &Flowchart, labels: &[Option<(f64, f64)>], parallel: &[(usize, usize)]) -> (Vec<Place>, (f64, f64)) {
     let rank = ranks(chart);
-    let sizes: Vec<(f64, f64)> = chart.nodes.iter().map(node_size).collect();
     let across = chart.direction.across();
     // (along, cross): along the direction and across it.
     let flip = |(w, h): (f64, f64)| if across { (w, h) } else { (h, w) };
+    let mut sizes: Vec<(f64, f64)> = chart.nodes.iter().map(node_size).collect();
+    for ((e, label), (_, k)) in chart.edges.iter().zip(labels).zip(parallel) {
+        if *k > 1 {
+            let room = (*k + 1) as f64 * (label.map_or(0.0, |l| flip(l).1) + PARALLEL_GAP);
+            for n in [e.from, e.to] {
+                let (along, cross) = flip(sizes[n]);
+                sizes[n] = flip((along, cross.max(room.ceil())));
+            }
+        }
+    }
     let ranks = rank.iter().max().map_or(0, |r| r + 1);
     let mut depth = vec![0.0f64; ranks];
     let mut breadth = vec![0.0f64; ranks];
@@ -156,14 +218,22 @@ fn layout(chart: &Flowchart) -> (Vec<Place>, (f64, f64)) {
         depth[*r] = depth[*r].max(along);
         breadth[*r] += cross + if breadth[*r] > 0.0 { CROSS_GAP } else { 0.0 };
     }
+    // The space after each rank: a label sits in the middle of the space its link crosses.
+    let mut gap = vec![RANK_GAP; ranks];
+    for (e, label) in chart.edges.iter().zip(labels) {
+        let (a, b) = (rank[e.from].min(rank[e.to]), rank[e.from].max(rank[e.to]));
+        if let Some(l) = label.filter(|_| b == a + 1) {
+            gap[a] = gap[a].max(flip(l).0 + 2.0 * LABEL_CLEAR);
+        }
+    }
     let widest = breadth.iter().copied().fold(0.0, f64::max);
-    let total = depth.iter().sum::<f64>() + RANK_GAP * ranks.saturating_sub(1) as f64;
+    let total = depth.iter().sum::<f64>() + gap.iter().take(ranks.saturating_sub(1)).sum::<f64>();
     // Where each rank starts along the direction, first rank first.
     let mut start = Vec::with_capacity(ranks);
     let mut pos = 0.0;
-    for d in &depth {
+    for (d, g) in depth.iter().zip(&gap) {
         start.push(pos);
-        pos += d + RANK_GAP;
+        pos += d + g;
     }
     let backwards = matches!(chart.direction, Direction::Up | Direction::Left);
     let mut next = breadth.iter().map(|b| (widest - b) / 2.0).collect::<Vec<_>>();
@@ -266,19 +336,23 @@ const REFUSED: &[(&str, &str)] = &[
     ("accDescr", "accessible descriptions"),
 ];
 
-/// Node shapes: the opening, then each closing it may have with the board shape it becomes.
-const SHAPES: &[(&str, &[(&str, BoardShape)])] = &[
-    ("(((", &[(")))", BoardShape::Ellipse)]),
-    ("([", &[("])", BoardShape::RoundedRectangle)]),
-    ("[[", &[("]]", BoardShape::PredefinedProcess)]),
-    ("[(", &[(")]", BoardShape::Database)]),
-    ("((", &[("))", BoardShape::Ellipse)]),
-    ("{{", &[("}}", BoardShape::Hexagon)]),
-    ("[/", &[("/]", BoardShape::ParallelogramRight), ("\\]", BoardShape::Trapezoid)]),
-    ("[\\", &[("\\]", BoardShape::ParallelogramLeft), ("/]", BoardShape::Trapezoid)]),
-    ("[", &[("]", BoardShape::Rectangle)]),
-    ("(", &[(")", BoardShape::RoundedRectangle)]),
-    ("{", &[("}", BoardShape::Diamond)]),
+/// What a node's brackets make: a board shape, or the name of an outline no board shape draws.
+type ShapeOf = std::result::Result<BoardShape, &'static str>;
+
+/// Node shapes: the opening, then each closing it may have with what it becomes.
+const SHAPES: &[(&str, &[(&str, ShapeOf)])] = &[
+    ("(((", &[(")))", Err("double circle"))]),
+    ("([", &[("])", Ok(BoardShape::RoundedRectangle))]),
+    ("[[", &[("]]", Ok(BoardShape::PredefinedProcess))]),
+    ("[(", &[(")]", Ok(BoardShape::Database))]),
+    ("((", &[("))", Ok(BoardShape::Ellipse))]),
+    ("{{", &[("}}", Ok(BoardShape::Hexagon))]),
+    // The board's trapezoid is wider at the bottom, as `[/…\]` is.
+    ("[/", &[("/]", Ok(BoardShape::ParallelogramRight)), ("\\]", Ok(BoardShape::Trapezoid))]),
+    ("[\\", &[("\\]", Ok(BoardShape::ParallelogramLeft)), ("/]", Err("upside-down trapezoid"))]),
+    ("[", &[("]", Ok(BoardShape::Rectangle))]),
+    ("(", &[(")", Ok(BoardShape::RoundedRectangle))]),
+    ("{", &[("}", Ok(BoardShape::Diamond))]),
 ];
 
 /// Reads a Mermaid flowchart; why not, when it can't become a board.
@@ -406,7 +480,7 @@ impl Parser {
         let shaped = match SHAPES.iter().find(|(open, _)| c.rest().starts_with(open)) {
             Some((open, closes)) => {
                 c.i += open.len();
-                Some(shape_text(c, &id, closes)?)
+                Some(shape_text(c, &id, open, closes)?)
             }
             None => None,
         };
@@ -431,7 +505,7 @@ impl Parser {
 }
 
 /// A node's text up to one of `closes` (quoted, or plain up to the first closing), and its shape.
-fn shape_text(c: &mut Cursor, id: &str, closes: &[(&str, BoardShape)]) -> std::result::Result<(String, BoardShape), String> {
+fn shape_text(c: &mut Cursor, id: &str, open: &str, closes: &[(&str, ShapeOf)]) -> std::result::Result<(String, BoardShape), String> {
     let unclosed = || format!("`{id}`'s text isn't closed with `{}`", closes.first().map_or("", |(close, _)| *close));
     let rest = c.rest();
     let (text, after) = match rest.strip_prefix('"') {
@@ -440,13 +514,31 @@ fn shape_text(c: &mut Cursor, id: &str, closes: &[(&str, BoardShape)]) -> std::r
             (&quoted[..end], &quoted[end + 1..])
         }
         None => {
-            let end = closes.iter().filter_map(|(close, _)| rest.find(close)).min().ok_or_else(unclosed)?;
+            let end = closes.iter().filter_map(|(close, _)| in_statement(rest, close)).min().ok_or_else(unclosed)?;
             (&rest[..end], &rest[end..])
         }
     };
     let (close, shape) = closes.iter().find(|(close, _)| after.starts_with(close)).ok_or_else(unclosed)?;
+    let shape = shape.map_err(|name| format!("`{id}`'s {name} (`{open}…{close}`) has no board shape"))?;
     c.i = c.s.len() - after.len() + close.len();
-    Ok((clean(text), *shape))
+    Ok((clean(text), shape))
+}
+
+/// Where `pat` first is in `rest` before the statement ends at a `;` (one inside quotes doesn't
+/// end it, nor does a `pat` inside quotes count).
+fn in_statement(rest: &str, pat: &str) -> Option<usize> {
+    let mut quoted = false;
+    for (i, ch) in rest.char_indices() {
+        if !quoted && rest[i..].starts_with(pat) {
+            return Some(i);
+        }
+        match ch {
+            '"' => quoted = !quoted,
+            ';' if !quoted => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A link between nodes at the cursor, if there is one: its line, ends and label (all but which
@@ -461,7 +553,7 @@ fn edge(c: &mut Cursor) -> std::result::Result<Option<Edge>, String> {
         c.take_while(|ch| ch == '.');
         if !c.eat("-") {
             // `-. text .->`
-            let end = c.rest().find(".-").ok_or("a link's text after `-.` isn't closed with `.->` or `.-`")?;
+            let end = in_statement(c.rest(), ".-").ok_or("a link's text after `-.` isn't closed with `.->` or `.-`")?;
             label = Some(c.rest()[..end].to_string());
             c.i += end + 2;
         }
@@ -469,10 +561,10 @@ fn edge(c: &mut Cursor) -> std::result::Result<Option<Edge>, String> {
         let ch = if c.rest().starts_with('-') { '-' } else { '=' };
         line = if ch == '=' { Line::Thick } else { Line::Solid };
         let run = c.take_while(|x| x == ch).len();
-        if run == 2 && !c.rest().starts_with('>') && !head_ahead(c) {
+        if run == 2 && !c.rest().starts_with('>') && !marker_ahead(c) {
             // `-- text -->`, `== text ==>`
             let close: String = [ch, ch].iter().collect();
-            let end = c.rest().find(&close).ok_or_else(|| format!("a link's text after `{close}` isn't closed with `{close}>`"))?;
+            let end = in_statement(c.rest(), &close).ok_or_else(|| format!("a link's text after `{close}` isn't closed with `{close}>`"))?;
             label = Some(c.rest()[..end].to_string());
             c.i += end;
             c.take_while(|x| x == ch);
@@ -483,9 +575,9 @@ fn edge(c: &mut Cursor) -> std::result::Result<Option<Edge>, String> {
     }
     let end = if c.eat(">") {
         "triangleArrow"
-    } else if head_ahead(c) && c.eat("o") {
+    } else if c.eat("o") {
         "circleFilled"
-    } else if head_ahead(c) {
+    } else if marker_ahead(c) {
         return Err("crossed link ends (`--x`) have no connector end".into());
     } else {
         "none"
@@ -493,7 +585,7 @@ fn edge(c: &mut Cursor) -> std::result::Result<Option<Edge>, String> {
     let before = c.i;
     c.ws();
     if c.eat("|") {
-        let end = c.rest().find('|').ok_or("a link's text after `|` isn't closed with `|`")?;
+        let end = in_statement(c.rest(), "|").ok_or("a link's text after `|` isn't closed with `|`")?;
         label = Some(c.rest()[..end].to_string());
         c.i += end + 1;
     } else {
@@ -503,11 +595,11 @@ fn edge(c: &mut Cursor) -> std::result::Result<Option<Edge>, String> {
     Ok(Some(Edge { from: 0, to: 0, label, start, end, line }))
 }
 
-/// Whether the cursor is at an `o` or `x` link end: followed by space, a `|` or nothing (not a
-/// node id that starts with that letter).
-fn head_ahead(c: &Cursor) -> bool {
-    let mut it = c.rest().chars();
-    matches!(it.next(), Some('o' | 'x')) && it.next().is_none_or(|ch| ch.is_whitespace() || ch == '|')
+/// Whether the cursor, right after a link's dashes, is at an `o` or `x` end. As in Mermaid, one
+/// straight after them is the link's end even with a node id after it (`A---oB` links to `B`); a
+/// node id that starts with the letter is set apart by a space (`A --- oB`).
+fn marker_ahead(c: &Cursor) -> bool {
+    c.rest().starts_with(['o', 'x'])
 }
 
 /// Text as a board shows it: line breaks for `<br>`, Markdown backticks and outer space gone.

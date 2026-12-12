@@ -127,6 +127,65 @@ fn links_shapes_and_chains_are_read() {
 }
 
 #[test]
+fn an_end_marker_straight_after_the_dashes_is_the_links_and_a_spaced_id_is_a_node() {
+    let f = parse("graph TD\nA---oB\nC --- oD\nE ==o xF\nG[/wide bottom\\]").unwrap();
+    let ids: Vec<&str> = f.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, ["A", "B", "C", "oD", "E", "xF", "G"]);
+    let ends: Vec<(&str, &str, &str)> = f.edges.iter().map(|e| (ids[e.from], ids[e.to], e.end)).collect();
+    assert_eq!(ends, [("A", "B", "circleFilled"), ("C", "oD", "none"), ("E", "xF", "circleFilled")]);
+    assert_eq!(f.nodes[6].shape, BoardShape::Trapezoid);
+    assert!(parse("graph TD\nA ---xB").unwrap_err().contains("crossed"));
+}
+
+fn bounds(s: &Session, id: NodeId) -> figcraft_geom::Rect {
+    s.doc().unwrap().world_bounds(id).unwrap()
+}
+
+fn label_bounds(s: &Session, c: NodeId) -> figcraft_geom::Rect {
+    bounds(s, crate::board::label_of(s.doc().unwrap(), c).unwrap())
+}
+
+fn apart(a: figcraft_geom::Rect, b: figcraft_geom::Rect) -> bool {
+    a.intersect(b).area() <= 0.0
+}
+
+#[test]
+fn links_between_the_same_shapes_keep_their_labels_apart_when_a_shape_moves() {
+    for dir in ["TD", "LR"] {
+        let mut s = board();
+        let r = s
+            .execute(
+                "board.mermaid",
+                &json!({"source": format!("graph {dir}\nA -->|yes, go on| B\nA -->|no, stop here| B\nB -.->|back again| A"), "x": 0, "y": 0}),
+            )
+            .unwrap();
+        let cs: Vec<NodeId> = r["connectors"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+        let all_apart = |s: &Session| {
+            let ls: Vec<_> = cs.iter().map(|c| label_bounds(s, *c)).collect();
+            ls.iter().enumerate().all(|(i, a)| ls.iter().skip(i + 1).all(|b| apart(*a, *b)))
+        };
+        assert!(all_apart(&s), "{dir}: labels overlap");
+        s.execute("transform.move", &json!({"ids": [nodes(&r)["B"]], "dx": 240, "dy": 180})).unwrap();
+        assert!(all_apart(&s), "{dir}: labels overlap after a move");
+    }
+}
+
+#[test]
+fn a_long_label_between_two_ranks_clears_both_shapes() {
+    for dir in ["LR", "RL", "TD"] {
+        let mut s = board();
+        let text = "a sentence-length label that says quite a lot";
+        let r = s.execute("board.mermaid", &json!({"source": format!("graph {dir}\nA[Ask] -->|{text}| B[Answer]"), "x": 0, "y": 0})).unwrap();
+        let n = nodes(&r);
+        let label = label_bounds(&s, NodeId(r["connectors"][0].as_u64().unwrap()));
+        // The layout made room for the label as the board draws it.
+        let measured = crate::board::label_size(text);
+        assert!((label.width() - measured.0).abs() <= 1.5 && (label.height() - measured.1).abs() <= 1.5, "{label:?} {measured:?}");
+        assert!(apart(label, bounds(&s, n["A"])) && apart(label, bounds(&s, n["B"])), "{dir}: {label:?}");
+    }
+}
+
+#[test]
 fn what_a_board_cant_draw_is_refused_with_the_reason_and_nothing_placed() {
     let mut s = board();
     let before = s.doc().unwrap().nodes().count();
@@ -144,6 +203,14 @@ fn what_a_board_cant_draw_is_refused_with_the_reason_and_nothing_placed() {
         ("graph TD\nA --> ", "expected a node id"),
         ("graph TD\nA>flag] --> B", "flag"),
         ("graph TD\nA --> B )", "unexpected"),
+        ("graph TD\nA---xB", "crossed"),
+        ("graph TD\nA(((twice))) --> B", "double circle"),
+        ("graph TD\nA[\\wide top/] --> B", "upside-down trapezoid"),
+        // A label left open doesn't take the next statement as its closing.
+        ("graph TD\nA -- unfinished; C --> D", "isn't closed"),
+        ("graph TD\nA -. unfinished; C .-> D", "isn't closed"),
+        ("graph TD\nA -->|unfinished; C --> D", "isn't closed"),
+        ("graph TD\nA[unfinished; C --> D]", "isn't closed"),
     ] {
         let e = s.execute("board.mermaid", &json!({"source": source})).unwrap_err().to_string();
         assert!(e.contains(reason), "{source:?}: {e}");
@@ -159,7 +226,7 @@ fn what_a_board_cant_draw_is_refused_with_the_reason_and_nothing_placed() {
 fn hostile_sources_never_panic() {
     let mut sources: Vec<String> = Vec::new();
     // Every cut of a real diagram, and of one with every kind of shape and link.
-    let rich = "---\ntitle: x\n---\ngraph RL;A(((a)))-.->B([b])==text==>C[(c)]<-->D{d}\nD-->|\"q\"|E[\\e/] & F[/f\\]";
+    let rich = "---\ntitle: x\n---\ngraph RL;A((a))-.->B([b])==text==>C[(c)]<-->D{d}---oG\nD-->|\"q\"|E[\\e\\] & F[/f\\]";
     for full in [CHART, rich] {
         sources.extend(full.char_indices().map(|(i, _)| full[..i].to_string()));
     }

@@ -1287,16 +1287,22 @@ one undo step and returns the ids it made:
   (the `mermaid_to_board` tool): a Mermaid flowchart (`flowchart` or `graph`, then `TD`, `TB`, `BT`,
   `LR` or `RL`) placed as shapes with text joined by connectors, ranked along its direction (top-left
   at `x`, `y`; centred in the view without them), selected, in one undo step. A node's brackets give
-  its shape: `[ ]` rectangle, `( )` and `([ ])` rounded rectangle, `(( ))` and `((( )))` ellipse,
-  `{ }` diamond, `{{ }}` hexagon, `[( )]` database, `[[ ]]` predefined process, `[/ /]` and `[\ \]`
-  parallelograms, `[/ \]` and `[\ /]` trapezoid; a node without them is a rectangle showing its id.
-  Links: `-->`, `---`, `<-->`, `--o` (filled circle end), dotted `-.->` (dashed connector), thick
-  `==>` (heavier line), with text as `-->|text|`, `-- text -->`, `-. text .->` or `== text ==>`;
-  `A & B --> C` and chains such as `A --> B --> C` work. `<br>` breaks a line, `%%` comments and
-  front matter are skipped. Other diagram kinds, subgraphs, `classDef`/`class`/`style`/`:::`,
-  `linkStyle`, `click`, flag shapes (`>…]`), shapes given as data (`@{…}`), crossed ends (`--x`)
-  and a node linked to itself are refused with the line and the reason, and nothing is placed; so
-  are more than 500 nodes or 1000 links. A loop's link back doesn't push its target down a rank.
+  its shape: `[ ]` rectangle, `( )` and `([ ])` rounded rectangle, `(( ))` ellipse, `{ }` diamond,
+  `{{ }}` hexagon, `[( )]` database, `[[ ]]` predefined process, `[/ /]` and `[\ \]`
+  parallelograms, `[/ \]` trapezoid (wider at the bottom); a node without them is a rectangle
+  showing its id. Links: `-->`, `---`, `<-->`, `--o` (filled circle end), dotted `-.->` (dashed
+  connector), thick `==>` (heavier line), with text as `-->|text|`, `-- text -->`, `-. text .->` or
+  `== text ==>`; `A & B --> C` and chains such as `A --> B --> C` work. An `o` or `x` straight after
+  a link's dashes is its end (`A---oB` links to `B`); a node whose id starts with one is set apart by
+  a space (`A --- oB`). A link's text ends within its statement: one left open before a `;` is
+  refused, not closed by the next statement's link. The space between two ranks fits the labels of
+  the links crossing it, and links joining the same two shapes leave and arrive side by side, so
+  their labels stay apart when the shapes move. `<br>` breaks a line, `%%` comments and front
+  matter are skipped. Other diagram kinds, subgraphs, `classDef`/`class`/`style`/`:::`,
+  `linkStyle`, `click`, outlines a board has no shape for (double circle `((( )))`, upside-down
+  trapezoid `[\ /]`, flag `>…]`), shapes given as data (`@{…}`), crossed ends (`--x`) and a node
+  linked to itself are refused with the line and the reason, and nothing is placed; so are more
+  than 500 nodes or 1000 links. A loop's link back doesn't push its target down a rank.
 - `board.table {rows?, columns?, cells?, x?, y?}` → `{id, rows, columns, cells}`: a table (default
   3 × 3, at most 50 × 20; `cells` is `[["Name", "Role"], …]` row by row and sets the size when
   `rows`/`columns` are left out). It is an auto layout frame of row frames holding cell frames, each
