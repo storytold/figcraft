@@ -11,7 +11,7 @@
 //! step, since one run is one undo step) — and leaves the rest for manual naming.
 
 use figcraft_plugin_sdk::{Event, Input, Result, Value, call, close_ui, entry, json, log, notify, show_ui};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 /// Layers looked at in one run, at most (the `tidy-names` limit).
@@ -117,10 +117,6 @@ type Current = (u64, String, Option<String>, Option<Geometry>, bool);
 
 /// A [`Current`] row borrowed, for partition's lookups.
 type CurrentRef<'a> = (&'a str, Option<&'a str>, Option<Geometry>, bool);
-
-/// Targeted membership fetches by (ancestor, name): the matching ids and their total,
-/// or `None` when the fetch failed.
-type TargetedCache = HashMap<(u64, String), Option<(HashSet<u64>, Option<u64>)>>;
 
 /// One checked layer's remembered view: (id, name at the Check, scope root id, type
 /// then, absolute geometry then, page id then, parent id where the scan saw one,
@@ -658,25 +654,109 @@ enum MemberState {
     Unknown,
 }
 
+/// How many ids targeted fetches may retain at once: two full `MAX_LAYERS`
+/// replies. One candidate-name set is the working set of a name group; a second
+/// full reply can legitimately coexist (a parent fallback beside the page set),
+/// but nothing more is needed before the group-end drops below run — past this,
+/// the oldest entry goes (see [`TargetedCache`]).
+const TARGETED_CACHE_MAX_IDS: usize = 2 * MAX_LAYERS;
+
+/// Targeted membership fetches by (ancestor, name): the matching ids and their
+/// total, or `None` when the fetch failed. Retention is bounded two ways: the
+/// caller drops a name group's sets at group end, transitive parent-name sets are
+/// used-and-dropped immediately (see `scan_ids`), and [`Self::fetch`] evicts
+/// oldest-first while the total retained ids exceed [`TARGETED_CACHE_MAX_IDS`].
+/// Oldest-first is the policy: candidates are processed page/name group by group,
+/// so the oldest entries belong to groups already finished (least likely to be
+/// asked again), and a plain FIFO needs no touch bookkeeping to keep the cache
+/// honest. The newest entry is never evicted by the cap — the caller is answering
+/// from it right now.
+/// One targeted fetch's cache key: (ancestor, query name text).
+type TargetedKey = (u64, String);
+
+/// One targeted fetch's retained reply: the matching ids and their total, or
+/// `None` when the fetch failed.
+type TargetedFetch = Option<(HashSet<u64>, Option<u64>)>;
+
+struct TargetedCache {
+    entries: HashMap<TargetedKey, TargetedFetch>,
+    order: VecDeque<TargetedKey>,
+    total_ids: usize,
+}
+
+impl TargetedCache {
+    fn new() -> Self {
+        TargetedCache { entries: HashMap::new(), order: VecDeque::new(), total_ids: 0 }
+    }
+
+    /// The fetch for (ancestor, name), answered once and cached; on a miss the
+    /// entry joins the back of the FIFO queue and over-cap oldest entries go.
+    fn fetch(&mut self, engine: EngineCall, ancestor: u64, name: &str) -> &TargetedFetch {
+        let key = (ancestor, name.to_string());
+        if !self.entries.contains_key(&key) {
+            let fetched = match engine("node.find", &json!({"root": ancestor, "name": name, "limit": MAX_LAYERS})) {
+                Ok(found) => {
+                    let set: HashSet<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+                    Some((set, found["total"].as_u64()))
+                }
+                Err(_) => None,
+            };
+            if let Some((set, _)) = &fetched {
+                self.total_ids += set.len();
+            }
+            self.entries.insert(key.clone(), fetched);
+            self.order.push_back(key);
+            self.evict_over_cap();
+        }
+        &self.entries[&(ancestor, name.to_string())]
+    }
+
+    fn evict_over_cap(&mut self) {
+        while self.total_ids > TARGETED_CACHE_MAX_IDS && self.order.len() > 1 {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(Some((set, _))) = self.entries.remove(&oldest) {
+                self.total_ids = self.total_ids.saturating_sub(set.len());
+            }
+        }
+    }
+
+    /// Drops one entry now (the transitive parent-name sets: fetched for a single
+    /// candidate's verification, answered, gone — a later candidate that needs the
+    /// same text again simply refetches).
+    fn remove(&mut self, key: &TargetedKey) {
+        self.order = self.order.iter().filter(|queued| *queued != key).cloned().collect();
+        if let Some(Some((set, _))) = self.entries.remove(key) {
+            self.total_ids = self.total_ids.saturating_sub(set.len());
+        }
+    }
+
+    /// Drops every entry fetched for query text `name` (a finished name group's
+    /// candidate-name sets), keeping the insertion order of the rest.
+    fn retain_query_ne(&mut self, name: &str) {
+        self.entries.retain(|(_, query), _| query != name);
+        self.order = std::mem::take(&mut self.order).into_iter().filter(|(_, query)| query != name).collect();
+        self.total_ids = self.entries.values().map(|fetched| fetched.as_ref().map_or(0, |(set, _)| set.len())).sum();
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_ids = 0;
+    }
+}
+
 /// Membership of `id` under `ancestor`, decided by one targeted
 /// `node.find{root: ancestor, name}` fetch per (ancestor, name) pair, cached in
-/// `cache`: the engine still walks the subtree, but the reply carries only matching
-/// ids (at most the limit), so a page or parent with more layers than the limit
-/// cannot push this layer past the cutoff the way a full-set fetch would. Present is
-/// membership; absent with the match total fully returned is not; absent with the
-/// total over the returned — or a failed fetch — decides nothing (`Unknown`).
+/// `cache` (bounded — see [`TargetedCache`]): the engine still walks the subtree,
+/// but the reply carries only matching ids (at most the limit), so a page or
+/// parent with more layers than the limit cannot push this layer past the cutoff
+/// the way a full-set fetch would. Present is membership; absent with the match
+/// total fully returned is not; absent with the total over the returned — or a
+/// failed fetch — decides nothing (`Unknown`).
 fn targeted_state(engine: EngineCall, cache: &mut TargetedCache, ancestor: u64, name: &str, id: u64) -> MemberState {
-    let fetched = cache.entry((ancestor, name.to_string())).or_insert_with(|| {
-        match engine("node.find", &json!({"root": ancestor, "name": name, "limit": MAX_LAYERS})) {
-            Ok(found) => {
-                let set: HashSet<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-                let total = found["total"].as_u64();
-                Some((set, total))
-            }
-            Err(_) => None,
-        }
-    });
-    match fetched {
+    match cache.fetch(engine, ancestor, name) {
         Some((set, _)) if set.contains(&id) => MemberState::Member,
         Some((set, Some(total))) if (*total as usize) <= set.len() => MemberState::NotMember,
         _ => MemberState::Unknown,
@@ -1445,12 +1525,14 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
     // where the recorded parent is the page itself and the exact children list
     // already contains the layer, which proves page membership outright. Parent
     // membership is the exact children list first, a targeted name query only when
-    // that read failed. Targeted sets are dropped at each name group, and all of
-    // them at each page group. `Unknown` layers are skipped and counted separately
-    // — never renamed on a guess, never called changed.
+    // that read failed. Targeted sets are bound to their candidates: a name
+    // group's sets drop at group end, transitive parent-name sets drop the moment
+    // they answer, and the cache caps total retained ids FIFO in between (see
+    // `TargetedCache`). `Unknown` layers are skipped and counted separately —
+    // never renamed on a guess, never called changed.
     let retained: HashSet<u64> = memberships.keys().copied().collect();
     let parents_of: HashMap<u64, Option<u64>> = scope.views.iter().map(|v| (v.0, v.6)).collect();
-    let mut targeted: TargetedCache = HashMap::new();
+    let mut targeted: TargetedCache = TargetedCache::new();
     let mut page_sets: HashMap<u64, Membership> = HashMap::new();
     let mut kids_cache: HashMap<u64, Option<KidsIndex>> = HashMap::new();
     let mut layers: Vec<View> = Vec::new();
@@ -1515,9 +1597,18 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
                     if verdict == MemberState::Unknown
                         && parent_verdict == MemberState::Member
                         && let (Some(parent), Some(parent_name)) = (*parent, entry.8.as_deref())
-                        && targeted_state(cache.engine, &mut targeted, *page, parent_name, parent) == MemberState::Member
                     {
-                        verdict = MemberState::Member;
+                        // Transitive fallback, use-and-drop: this parent-name set
+                        // answers for this candidate alone, so it leaves the cache
+                        // the moment it has answered — its text is a parent's, not
+                        // the candidate name the group-end retain drops by, and on
+                        // a capped page of many distinct parent names it must not
+                        // accumulate until page end.
+                        let parent_state = targeted_state(cache.engine, &mut targeted, *page, parent_name, parent);
+                        targeted.remove(&(*page, parent_name.to_string()));
+                        if parent_state == MemberState::Member {
+                            verdict = MemberState::Member;
+                        }
                     }
                 }
                 if verdict == MemberState::Member && scope.children && id != root {
@@ -1542,7 +1633,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
                     MemberState::Unknown => unknown_entries += 1,
                 }
             }
-            targeted.retain(|(_, query), _| query != name);
+            targeted.retain_query_ne(name);
         }
         if let Some(page) = page {
             page_sets.remove(page);
@@ -2016,10 +2107,11 @@ entry!(run);
 #[cfg(test)]
 mod tests {
     use super::{
-        DescentState, Finding, Fingerprint, LogBudget, NameCache, RootPrint, Scan, Scope, analyze, arm_scope, covered_roots, engine_call,
-        escaped_len, finding_line, findings_json, fingerprint_for_roots, fingerprints_match, matching_roots, measure_scope_fingerprint, omitted_line,
-        parent_kids, partition_current, remember_scope, remembered_scope, reported_count, resolve_parent_descent_with, scan_ids, scope_belongs,
-        short, sibling_order, slugify, summary, top_level_root, unresolved_parent_count,
+        DescentState, Finding, Fingerprint, LogBudget, MemberState, NameCache, RootPrint, Scan, Scope, TARGETED_CACHE_MAX_IDS, TargetedCache, View,
+        analyze, arm_scope, covered_roots, engine_call, escaped_len, finding_line, findings_json, fingerprint_for_roots, fingerprints_match,
+        matching_roots, measure_scope_fingerprint, omitted_line, parent_kids, partition_current, remember_scope, remembered_scope, reported_count,
+        resolve_parent_descent_with, scan_ids, scope_belongs, short, sibling_order, slugify, summary, targeted_state, top_level_root,
+        unresolved_parent_count,
     };
 
     /// An empty roots signature, for scans whose fingerprint is not what the test is about.
@@ -2619,6 +2711,26 @@ mod tests {
                 parents.insert(90000, 77);
                 nodes.insert(90001, ("steps".to_string(), "RECTANGLE".to_string(), (5.0, 5.0, 10.0, 10.0)));
                 parents.insert(90001, 90000);
+            }
+            20 => {
+                // Mode 12, times five: 10,001 page-level `steps` copies cap the
+                // targeted page query, and five checked `steps` sit under five
+                // distinct parent frames (91000+i under 90000+i) — the first two
+                // parents share the name `frame_same`, the rest are distinct — so
+                // transitive verification fetches one parent-name set per parent.
+                for id in 100..=10100u64 {
+                    nodes.insert(id, ("steps".to_string(), "RECTANGLE".to_string(), (500.0, 500.0, 10.0, 10.0)));
+                    parents.insert(id, 77);
+                }
+                for i in 0..5u64 {
+                    let parent_id = 90000 + i;
+                    let parent_name = if i < 2 { "frame_same".to_string() } else { format!("frame_parent_{i}") };
+                    nodes.insert(parent_id, (parent_name, "FRAME".to_string(), (0.0, 0.0, 100.0, 100.0)));
+                    parents.insert(parent_id, 77);
+                    let candidate = 91000 + i;
+                    nodes.insert(candidate, ("steps".to_string(), "RECTANGLE".to_string(), (5.0 + i as f64, 5.0, 10.0, 10.0)));
+                    parents.insert(candidate, parent_id);
+                }
             }
             8 => {
                 // The preceding sibling (11) was deleted: heart (12) is now first.
@@ -3304,6 +3416,68 @@ mod tests {
         let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
         assert_eq!(scan.views.iter().map(|v| v.0).collect::<Vec<_>>(), [90001], "verified transitively through its parent");
         assert_eq!((missing, changed, unreadable, unknown), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn transitive_parent_sets_are_used_and_dropped() {
+        // Mode 20: five checked `steps` under five parents on a page capped by
+        // 10,001 other `steps` — every candidate verifies transitively through its
+        // named parent. The first two parents share the name `frame_same`: if the
+        // transitive set were retained (its text is not the candidate name the
+        // group-end retain drops by), the second candidate would reuse it; with
+        // use-and-drop it is fetched again, exactly twice.
+        let _guard = scope_lock();
+        fake_seed(20);
+        let views: Vec<View> = (0..5u64)
+            .map(|i| {
+                let parent = 90000 + i;
+                let parent_name = if i < 2 { "frame_same".to_string() } else { format!("frame_parent_{i}") };
+                (
+                    91000 + i,
+                    "steps".into(),
+                    91000 + i,
+                    Some("RECTANGLE".into()),
+                    Some((5.0 + i as f64, 5.0, 10.0, 10.0)),
+                    Some(77),
+                    Some(parent),
+                    Some((0, None, None, 1)),
+                    Some(parent_name),
+                )
+            })
+            .collect();
+        let scope = Scope {
+            views,
+            whole_page: false,
+            truncated: false,
+            document: Some(7),
+            document_name: Some("watch.figcraft".into()),
+            children: false,
+            fingerprint: fingerprint((91000..91005).map(|id| root_print(id, Some("steps".into()), None, Vec::new())).collect()),
+        };
+        let mut cache = NameCache::new(fake_engine);
+        let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
+        assert_eq!(scan.views.iter().map(|v| v.0).collect::<Vec<_>>(), [91000, 91001, 91002, 91003, 91004], "every candidate verifies transitively");
+        assert_eq!((missing, changed, unreadable, unknown), (0, 0, 0, 0));
+        let frame_same_fetches = recorded_queries().into_iter().filter(|q| *q == (Some(77), Some("frame_same".to_string()))).count();
+        assert_eq!(frame_same_fetches, 2, "the shared parent-name set was dropped after first use and refetched");
+    }
+
+    #[test]
+    fn targeted_cache_caps_total_retained_ids() {
+        // Mode 12's page holds 10,001 `steps` copies; each substring variant below
+        // matches them all and returns a full 10,000-id set. Five distinct query
+        // texts would retain 50,000 ids unbounded — the FIFO cap (two full
+        // replies) evicts the oldest as each new set lands.
+        let _guard = scope_lock();
+        fake_seed(12);
+        let mut targeted = TargetedCache::new();
+        for query in ["steps", "step", "tep", "eps", "ps"] {
+            assert_eq!(targeted_state(fake_engine, &mut targeted, 77, query, 100), MemberState::Member, "query {query}");
+            assert!(targeted.total_ids <= TARGETED_CACHE_MAX_IDS, "after {query}: {} retained ids", targeted.total_ids);
+        }
+        assert_eq!(targeted.total_ids, TARGETED_CACHE_MAX_IDS, "the two newest full sets are exactly at the cap");
+        assert_eq!(targeted.entries.len(), 2, "only the two newest sets survive");
+        assert!(targeted.entries.contains_key(&(77, "ps".to_string())), "the newest set is never the evicted one");
     }
 
     #[test]
