@@ -527,15 +527,16 @@ fn library_update_renews_token_when_upstream_generation_changes() {
     let body_before = before.iter().find(|(n, _, _)| n == "Body").unwrap();
     let chip_before = before.iter().find(|(n, _, _)| n == "Chip").unwrap();
 
-    // Upstream: Body is recreated (new token for the same library id, set directly) and renamed
-    // so the republish counts as a new version; the Chip frame itself is untouched.
+    // Upstream: Body is recreated (new token for the same library id, set directly) with the
+    // design otherwise untouched; the Chip frame itself is untouched. The token change alone
+    // must count as a new asset version (an update is offered) even though nothing drawn moved.
     lib.doc_mut().unwrap().node_mut(body).unwrap().guid = NodeGuid::fresh();
-    ex(&mut lib, "node.set", json!({"ids": [body], "props": {"name": "Body v2"}}));
     republish(&mut lib);
+    assert_eq!(ex(&mut s, "library.updates", json!({}))["count"], 1, "generation change alone is an update");
     ex(&mut s, "library.acceptUpdates", json!({}));
 
     let after = local_layers(&s);
-    let body_after = after.iter().find(|(n, _, _)| n == "Body v2").expect("renamed layer placed");
+    let body_after = after.iter().find(|(n, _, _)| n == "Body").expect("layer placed");
     assert_eq!(body_after.1, body_before.1, "the local id is reused…");
     assert_ne!(body_after.2, body_before.2, "…but the upstream generation changed, so the token renews");
     assert!(!body_after.2.is_zero());

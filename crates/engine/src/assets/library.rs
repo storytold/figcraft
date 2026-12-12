@@ -414,16 +414,17 @@ fn used_variables(doc: &Document, roots: &[NodeId]) -> (BTreeSet<VariableId>, BT
     (vars, colls)
 }
 
-/// Whether asset `root` is the same in two snapshots (its position on the page aside, and its
-/// generation token: snapshots from older builds minted their layers' tokens fresh at publish
-/// time, so token differences alone never count as the asset changing — design equality is what
-/// bumps a version; consumers pin their own local copies' tokens in `import` by generation).
+/// Whether asset `root` is the same in two snapshots (its position on the page aside). The
+/// generation token counts: snapshots carry the mains' tokens, so a layer recreated upstream
+/// (new token, same design — an undo+recreate keeps the id) is a changed asset and gets a new
+/// version, letting consumers refresh and renew the local identity instead of pinning a
+/// generation that no longer exists upstream.
 fn same_asset(a: &Document, b: &Document, root: NodeId) -> bool {
     let (sa, sb) = (a.subtree(root), b.subtree(root));
     sa == sb
         && sa.iter().all(|i| match (a.node(*i), b.node(*i)) {
-            (Some(x), Some(y)) if *i == root => Node { transform: y.transform, parent: y.parent, guid: y.guid, ..x.clone() } == *y,
-            (Some(x), Some(y)) => Node { guid: y.guid, ..x.clone() } == *y,
+            (Some(x), Some(y)) if *i == root => Node { transform: y.transform, parent: y.parent, ..x.clone() } == *y,
+            (Some(x), Some(y)) => x == y,
             _ => false,
         })
 }
@@ -1162,7 +1163,10 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
         let old_layers: BTreeSet<NodeId> = old.map(|r| doc.subtree(r.root).into_iter().collect()).unwrap_or_default();
         for id in sub {
             let reuse = old.and_then(|r| r.ids.get(id)).copied().filter(|l| (old_layers.contains(l) || !doc.contains(*l)) && !used.contains(l));
-            let same_generation = old.is_some_and(|r| r.guids.get(id).copied() == src.node(*id).map(|n| n.guid));
+            // A zero upstream token is no generation at all (a library from before tokens): two
+            // zeros matching proves nothing about the layer, so it never pins.
+            let upstream = src.node(*id).map(|n| n.guid);
+            let same_generation = matches!(upstream, Some(g) if !g.is_zero()) && old.is_some_and(|r| r.guids.get(id).copied() == upstream);
             if same_generation
                 && let Some(l) = reuse
                 && let Some(n) = doc.node(l)

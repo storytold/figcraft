@@ -498,8 +498,9 @@ tells the layer you meant apart from a later layer that reused its id.
 
 Layers from files saved before tokens existed have none: their `node.get` output simply has no
 `guid` key. Treat a missing guid as unknown identity, never as a match: two layers that both lack
-one are not thereby the same layer, so compare tokens only when both sides have one (and fall
-back to judging by id alone when they don't).
+one are not thereby the same layer, and matching ids alone do not establish identity either. If
+you must compare by id alone when a token is missing, treat the result as unverified — and say so
+in anything you report — rather than as a match. Compare tokens only when both sides have one.
 
 The same applies across `version.restore`: a restored layer carries the token it had when the
 version was saved, which is the current layer's token only if it is the same layer since. When

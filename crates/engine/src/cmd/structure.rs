@@ -696,6 +696,10 @@ fn split_vector(s: &mut Session, p: &Value) -> Result<Value> {
             let pid = doc.alloc_id();
             let mut v = n.clone();
             v.id = pid;
+            // Each piece is a new layer: a fresh token of its own, not the split vector's (which
+            // every piece would otherwise share - and an undo+repeat would revive once the
+            // allocator hands the same ids out again).
+            v.guid = figcraft_doc::NodeGuid::fresh();
             v.children.clear();
             v.kind = NodeKind::Vector { network: piece.into() };
             if in_flow {
