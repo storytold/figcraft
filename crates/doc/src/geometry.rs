@@ -85,8 +85,7 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             lp.x >= -half && lp.x <= n.width + half && lp.y.abs() <= half
         }
         NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. } | NodeKind::Section { .. } => {
-            n.local_rect().inflate(tol_l, tol_l).contains(lp)
-                && (n.corners.style.is_round() || shape_path(n).is_some_and(|path| path.contains(lp) || (tol_l > 0.0 && near_path(&path, lp, tol_l))))
+            in_frame_shape(n, lp, tol_l) || (!outline && hits_outer_border(n, lp, tol_l))
         }
         NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) => {
             let drawn = drawn_network(network, n.corners.smoothing);
@@ -113,6 +112,37 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
     }
 }
 
+/// Whether local point `lp` is in frame `n`'s box, its corners applied: where it shows its layers.
+fn in_frame_shape(n: &Node, lp: Point, tol: f64) -> bool {
+    n.local_rect().inflate(tol, tol).contains(lp)
+        && (n.corners.style.is_round() || shape_path(n).is_some_and(|path| path.contains(lp) || (tol > 0.0 && near_path(&path, lp, tol))))
+}
+
+/// Whether `lp` is on the part of frame `n`'s border that lies outside its box.
+fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
+    let out = match n.stroke.align {
+        StrokeAlign::Inside => return false,
+        StrokeAlign::Center => 0.5,
+        StrokeAlign::Outside => 1.0,
+    };
+    let sides = n.stroke.sides.filter(|_| n.kind.has_independent_corners());
+    let widest = sides.map_or_else(|| n.stroke.max_weight(), |sides| sides.into_iter().fold(0.0, f64::max));
+    // No border reaches past the box grown by its widest side: most points stop here.
+    let reach = widest * out + tol;
+    if !n.has_visible_stroke() || !n.local_rect().inflate(reach, reach).contains(lp) {
+        return false;
+    }
+    // Round corner style with miter joins: square corners stay square, rounded ones grow.
+    if sides.is_none() && n.corners.style.is_round() && n.stroke.join == crate::StrokeJoin::Miter && n.stroke.miter_limit >= std::f64::consts::SQRT_2
+    {
+        return shape_path(n).is_some_and(|path| round_border_covers(n, &path, [widest; 4], out, lp, tol));
+    }
+    shape_path(n).is_some_and(|path| match sides {
+        Some(_) => hits_side_strokes(n, &path, lp, tol),
+        None => near_path(&path, lp, reach),
+    })
+}
+
 /// Whether the fill of `n`, drawn as `path`, covers `lp` (vectors follow the rule of
 /// [`VectorNetwork::fill_contains`](crate::VectorNetwork::fill_contains) on the network as drawn: even-odd when any
 /// region asks for it).
@@ -132,15 +162,18 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     }
     // Only a stroke with nothing filled gets the wider band: a filled shape's edge keeps the plain one.
     let stroke_only = n.has_visible_stroke() && !filled;
-    let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol * STROKE_REACH } else { tol });
+    // A per-side border replaces the overall weight ([`hits_side_strokes`] has its widths).
+    let per_side = n.stroke.sides.is_some() && n.kind.has_independent_corners();
+    let half_weight = if per_side { 0.0 } else { n.stroke.max_weight() / 2.0 };
+    let reach = half_weight.max(if stroke_only { tol * STROKE_REACH } else { tol });
     if !path.bounding_box().inflate(reach, reach).contains(lp) {
         return false;
     }
     near_path(path, lp, reach)
 }
 
-/// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Where corners are
-/// rounded, `lp` must also be on the shape `path`, or as near it as the borders reach outside.
+/// Whether `lp` is on one of `n`'s per-side borders, across its whole width, where the renderer
+/// paints it (`path` is the shape's outline).
 fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
     let Some(sides) = n.stroke.sides.filter(|_| n.kind.has_independent_corners() && n.has_visible_stroke()) else { return false };
     let [t, r, b, l] = sides.map(|w| w.max(0.0));
@@ -150,16 +183,64 @@ fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
         StrokeAlign::Center => 0.5,
         StrokeAlign::Outside => 1.0,
     };
-    let (x0, y0, x1, y1) = (-l * out, -t * out, n.width + r * out, n.height + b * out);
-    lp.x >= x0 - tol
-        && lp.x <= x1 + tol
-        && lp.y >= y0 - tol
-        && lp.y <= y1 + tol
-        && ((t > 0.0 && lp.y <= y0 + t + tol)
-            || (b > 0.0 && lp.y >= y1 - b - tol)
-            || (l > 0.0 && lp.x <= x0 + l + tol)
-            || (r > 0.0 && lp.x >= x1 - r - tol))
-        && (n.corners.uniform() == Some(0.0) || path.winding(lp) != 0 || near_path(path, lp, tol + out * t.max(r).max(b).max(l)))
+    if t + r + b + l <= 0.0 {
+        return false;
+    }
+    // Round (and square) corners: the edges the renderer paints between.
+    if n.corners.style.is_round() || n.corners.uniform() == Some(0.0) {
+        return round_border_covers(n, path, [t, r, b, l], out, lp, tol);
+    }
+    cut_border_covers(n, path, [t, r, b, l], lp, tol)
+}
+
+/// Whether `lp` is on the border of `n` with round (or square) corners, between the edges
+/// `sides` (see [`figcraft_geom::border_edges`]). Those edges know no corner smoothing, so a
+/// smoothed corner is held to its own outline: an inside border lies in the shape, and a border
+/// reaching outside lies within its widest side of it.
+fn round_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], out: f64, lp: Point, tol: f64) -> bool {
+    if !figcraft_geom::border_edges(n.width, n.height, n.corners.radii, sides, out).covers(lp, tol) {
+        return false;
+    }
+    if n.corners.smoothing <= 0.0 || n.corners.uniform() == Some(0.0) {
+        return true;
+    }
+    let widest = sides.into_iter().fold(0.0, f64::max);
+    match n.stroke.align {
+        StrokeAlign::Inside => path.winding(lp) != 0 || near_path(path, lp, tol),
+        _ => path.winding(lp) != 0 || near_path(path, lp, widest * out + tol),
+    }
+}
+
+/// Whether `lp` is on the border of `n` with cut corners (chamfered, concave…), where the
+/// renderer strokes the outline at each side's width and keeps each side's stroke to its own part
+/// of the shape, between the lines from the corners to the middle.
+fn cut_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], lp: Point, tol: f64) -> bool {
+    let (w, h) = (n.width, n.height);
+    let inside = path.winding(lp) != 0;
+    let mid = w.min(h) / 2.0;
+    let centre = [(mid, mid), (w - mid, mid), (w - mid, h - mid), (mid, h - mid)];
+    let pad = 1.0 + 2.0 * sides.into_iter().fold(0.0, f64::max);
+    let corner = [(-pad, -pad), (w + pad, -pad), (w + pad, h + pad), (-pad, h + pad)];
+    let even = sides.iter().all(|s| *s == sides[0]);
+    sides.into_iter().enumerate().filter(|(_, weight)| *weight > 0.0).any(|(i, weight)| {
+        let next = (i + 1) % 4;
+        let in_band = near_path(path, lp, tol)
+            || match n.stroke.align {
+                StrokeAlign::Inside => inside && near_path(path, lp, weight + tol),
+                StrokeAlign::Outside => !inside && near_path(path, lp, weight + tol),
+                StrokeAlign::Center => near_path(path, lp, weight / 2.0 + tol),
+            };
+        in_band
+            && (even || {
+                let mut part = BezPath::new();
+                part.move_to(corner[i]);
+                part.line_to(corner[next]);
+                part.line_to(centre[next]);
+                part.line_to(centre[i]);
+                part.close_path();
+                part.winding(lp) != 0
+            })
+    })
 }
 
 /// Whether a visible fill of `n` covers local point `lp`: an image fill only where its pixels show.
@@ -222,16 +303,23 @@ pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
 /// Whether mask `id` lets what it masks show at `pt`: where it covers, unless it is fully
 /// transparent (a vector mask masks with its outline, whatever its opacity).
 fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
-    (n.mask_type == crate::MaskType::Vector || n.opacity > 0.0) && covers(doc, id, n, pt, depth)
+    let outline = n.mask_type == crate::MaskType::Vector;
+    (outline || n.opacity > 0.0) && covers(doc, id, n, pt, depth, outline)
 }
 
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
-/// shown masks among them, and what lies over a mask only where that mask covers the point).
-fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
+/// shown masks among them, and what lies over a mask only where that mask covers the point). In an
+/// `outline` (vector) mask a frame is its shape alone: a border outside the box masks nothing.
+fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, outline: bool) -> bool {
     if depth >= 512 {
         return false;
     }
-    if hits_node_itself(doc, id, n, pt, 0.0, false, None) {
+    let itself = if outline && n.kind.is_frame_like() {
+        in_frame_shape(n, doc.world_transform(id).inverse() * pt, 0.0)
+    } else {
+        hits_node_itself(doc, id, n, pt, 0.0, false, None)
+    };
+    if itself {
         return true;
     }
     // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one masks
@@ -244,7 +332,7 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool
             if k.visible && k.show_mask && k.opacity > 0.0 && through {
                 return true;
             }
-        } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, pt, depth + 1) {
+        } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, pt, depth + 1, outline) {
             return true;
         }
     }
@@ -342,9 +430,14 @@ fn hit_rec(
         return hits_node_itself(doc, id, n, pt, tol, outline, image).then_some(id);
     }
     let clips = n.clip && n.kind.is_frame_like();
-    // Clipping follows the frame's shape, not its image's pixels.
-    if clips && !hits_node_itself(doc, id, n, pt, 0.0, false, None) {
-        return None;
+    // Clipping follows the frame's shape, not its image's pixels. Nothing inside shows past it,
+    // only a border drawn outside the box.
+    if clips {
+        let lp = doc.world_transform(id).inverse() * pt;
+        if !in_frame_shape(n, lp, 0.0) {
+            let border = !outline && hits_outer_border(n, lp, tol);
+            return (border && hits_self(doc, id, n, pt, tol, outline, opts, image)).then_some(id);
+        }
     }
     // A boolean group is hit where its result is (without one: where an operand is). The leaf is
     // the operand under the point, so a plain click still selects the group (see `select_target`)
@@ -402,9 +495,15 @@ pub fn layers_at_opts(
             return;
         }
         let clips = n.clip && n.kind.is_frame_like();
-        // Clipping follows the frame's shape, not its image's pixels.
-        if clips && !hits_node_itself(doc, id, n, pt, 0.0, false, None) {
-            return;
+        // As in `hit_rec`: past the shape of a clipping frame there is only its border.
+        if clips {
+            let lp = doc.world_transform(id).inverse() * pt;
+            if !in_frame_shape(n, lp, 0.0) {
+                if hits_outer_border(n, lp, tol) {
+                    out.push((id, depth));
+                }
+                return;
+            }
         }
         let at = out.len();
         let whole = matches!(n.kind, NodeKind::BooleanOp { .. } | NodeKind::Section { contents_hidden: true });
