@@ -82,6 +82,15 @@ fn bounds_of(node: &Value) -> Option<Bounds> {
     }
 }
 
+/// Whether this engine type draws per-side stroke widths — the doc model's
+/// `has_independent_corners` (crates/doc/src/node.rs): corner-radius kinds
+/// minus polygon/star/vector/boolean-op, i.e. rectangle, frame, component,
+/// component set, instance **and section**. One rule for both the
+/// stroke-visibility predicate and the per-side growth in the estimate.
+fn corner_supported(ty: &str) -> bool {
+    matches!(ty, "RECTANGLE" | "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE" | "SECTION")
+}
+
 /// One targeted read: name, type, local bounds and the stroke/effect inputs of
 /// the tight-estimate ride along in a single `node.get`, whose children ids
 /// (always serialized at this depth) drive the walk — no single devouring read
@@ -112,7 +121,7 @@ fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
     // paintless ellipse with recorded side widths is still paintless, exactly
     // as the exporter skips it.
     let ty = node["type"].as_str().unwrap_or_default();
-    let rect_like = matches!(ty, "RECTANGLE" | "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE");
+    let rect_like = corner_supported(ty);
     let stroke_visible = paints("strokes") && (stroke_weight.is_some_and(|w| w > 0.0) || (rect_like && sides_positive));
     let draws_nothing = kids.is_empty() && !paint_unknown && !paints("fills") && !stroke_visible && !effects_show;
     Ok((
@@ -186,7 +195,7 @@ fn tight_estimate(
     // only on cornered kinds) grow each side by its own outside share — the
     // exporter's per-side border geometry (geometry.rs `hits_side_strokes`).
     // Malformed sides cannot be accounted for: flag unreliable, keep uniform.
-    let rect_like = matches!(ty, "RECTANGLE" | "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE");
+    let rect_like = corner_supported(ty);
     let parsed_sides: Option<[f64; 4]> = if sides.is_null() {
         None
     } else {
@@ -1038,6 +1047,23 @@ mod tests {
                     }),
                 );
             }
+            22 => {
+                // SECTION with a left-only outside per-side stroke and zero
+                // uniform weight (the rect counterpart is mode 7).
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(82, ("zone".to_string(), "SECTION".to_string(), (100.0, 200.0, 20.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![82]);
+                extras.insert(
+                    82,
+                    figcraft_plugin_sdk::json!({
+                        "strokes": [{"visible": true}],
+                        "strokeWeight": 0,
+                        "strokeAlign": "outside",
+                        "strokeSides": [0, 0, 0, 4],
+                    }),
+                );
+            }
             _ => {
                 // The selected dial frame (mode 0).
                 nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
@@ -1440,6 +1466,18 @@ mod tests {
         assert_eq!(group["tightBoundsEstimate"]["x"], 15.0, "only the filled rect contributes");
         assert_eq!(group["tightBoundsEstimate"]["width"], 10.0, "the paintless ellipse (sides recorded, no stroke on this kind) is excluded");
         assert_eq!(group["placementReliable"], true);
+    }
+
+    #[test]
+    fn a_section_draws_its_per_side_stroke_like_a_rect() {
+        let _guard = test_lock();
+        fake_seed(22);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layer = &saved_json()["frames"][0]["layers"][0];
+        assert_eq!(layer["type"], "SECTION");
+        assert_eq!(layer["tightBoundsEstimate"]["x"], -4.0, "sections have independent corners in the exporter too");
+        assert_eq!(layer["tightBoundsEstimate"]["width"], 24.0);
+        assert_eq!(layer["placementReliable"], true);
     }
 
     #[test]
