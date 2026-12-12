@@ -940,3 +940,39 @@ fn outline_of(b: &Option<BoardItem>) -> Option<BoardShape> {
         _ => None,
     }
 }
+
+#[test]
+fn board_sort_menu_groups_the_selected_stickies() {
+    let mut u = board();
+    let a = id(&u.app.session.execute("board.sticky", &json!({})).unwrap());
+    let b = id(&u.app.session.execute("board.sticky", &json!({"x": 240})).unwrap());
+    let stamp = id(&u.app.session.execute("board.stamp", &json!({"x": 100, "y": 100})).unwrap());
+    select(&mut u, &[a, stamp]);
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Sort"));
+    // A marquee from the empty board around both notes takes the stamp on one too.
+    select(&mut u, &[a, b]);
+    u.app.session.execute("view.zoomSelection", &json!({})).unwrap();
+    u.app.session.execute("view.zoomOut", &json!({})).unwrap();
+    select(&mut u, &[]);
+    u.button(u.app.to_screen(-30.0, -30.0), true);
+    for (x, y) in [(100.0, 50.0), (300.0, 150.0), (470.0, 230.0)] {
+        u.frame(vec![Event::PointerMoved(u.app.to_screen(x, y))]);
+    }
+    u.button(u.app.to_screen(470.0, 230.0), false);
+    u.frame(vec![]);
+    let mut selected = u.app.session.selection().to_vec();
+    selected.sort();
+    assert_eq!(selected, [a, b, stamp]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    click(&mut u, text_center(&shapes, "Sort"));
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    for label in ["Color", "Author", "Stamp count"] {
+        assert!(has_text(&shapes, label));
+    }
+    click(&mut u, text_center(&shapes, "Stamp count"));
+    let section = u.app.session.selection()[0];
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.is_ancestor(section, a) && doc.is_ancestor(section, b));
+    let group = |id| doc.get(doc.get(id).unwrap().parent.unwrap()).unwrap().name.clone();
+    assert_eq!((group(a), group(b)), ("1 stamp".to_string(), "0 stamps".to_string()));
+}

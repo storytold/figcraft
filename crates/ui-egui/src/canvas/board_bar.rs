@@ -157,6 +157,9 @@ fn c32(c: figcraft_color::Color) -> Color32 {
 /// What the selection has that the bar can change.
 #[derive(Default)]
 struct Has {
+    /// Two or more stickies selected, with nothing else but stamps and stickers on them: the
+    /// stickies, for the sort menu (empty for none).
+    sort: Vec<NodeId>,
     color: bool,
     shape: Option<BoardShape>,
     text: bool,
@@ -201,11 +204,13 @@ struct Line {
 fn has(app: &FigApp) -> Option<Has> {
     let ds = app.session.ds().ok()?;
     let mut h = Has::default();
+    let mut stickies = Vec::new();
     let mut others = false;
     for n in ds.selection.iter().filter_map(|id| ds.doc.node(*id)) {
         others |= n.board.is_some() && !matches!(n.board, Some(BoardItem::Connector(_)));
         match &n.board {
             Some(BoardItem::Sticky { .. }) => {
+                stickies.push(n.id);
                 h.color = true;
                 let size = figcraft_engine::board::text_of(&ds.doc, n.id)
                     .and_then(|t| ds.doc.node(t))
@@ -263,6 +268,14 @@ fn has(app: &FigApp) -> Option<Has> {
             }
             None if ds.selection.len() == 1 && n.kind.is_shape() && figcraft_engine::cmd::image::top_image_fill(n).is_some() => h.crop = Some(n.id),
             Some(BoardItem::Stamp { .. } | BoardItem::Sticker { .. } | BoardItem::Link { .. } | BoardItem::StackCount) | None => {}
+        }
+    }
+    // A marquee over stamped stickies takes their stamps too.
+    if stickies.len() >= 2 {
+        let set: std::collections::HashSet<NodeId> = stickies.iter().copied().collect();
+        let on_sticky = |id: &NodeId| ds.doc.node(*id).and_then(|n| n.board.as_ref()?.stuck_on()?).is_some_and(|on| set.contains(&on));
+        if ds.selection.iter().all(|id| set.contains(id) || on_sticky(id)) {
+            h.sort = stickies;
         }
     }
     h.only_lines = h.connector.is_some() && !others;
@@ -336,6 +349,9 @@ impl Has {
         if self.tape.is_some() {
             w += TAPE_W + PART_END;
         }
+        if !self.sort.is_empty() {
+            w += SORT_W + PART_END;
+        }
         if self.stack.is_some() {
             w += STACK_W + PART_END;
         }
@@ -401,6 +417,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         }
         if let Some((pattern, ids)) = &h.tape {
             x = tape_part(app, ui, *pattern, ids, pos2(x, cy), &t);
+        }
+        if !h.sort.is_empty() {
+            x = sort_part(app, ui, &h.sort, pos2(x, cy), &t);
         }
         if let Some(layout) = h.stack {
             x = stack_part(app, ui, layout, pos2(x, cy), &t);
@@ -648,6 +667,22 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
         mind_image_items(app, ui);
     });
     divider(at.x + MIND_W)
+}
+
+const SORT_W: f32 = 68.0;
+
+fn sort_part(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], at: Pos2, t: &Tokens) -> f32 {
+    let tip = tr("Sort stickies");
+    let resp = menu_button(ui, (at, SORT_W), "bb_sort", (tip, tip), tr("Sort"), t);
+    crate::right::menu_popup(&resp).show(|ui| {
+        for (key, label) in [("color", tr("Color")), ("author", tr("Author")), ("stamps", tr("Stamp count"))] {
+            if crate::right::menu_item(ui, label, "") {
+                app.run("board.sort", json!({"by": key, "ids": ids}));
+                ui.close();
+            }
+        }
+    });
+    divider(at.x + SORT_W)
 }
 
 /// The name the stack menu shows for `layout`.

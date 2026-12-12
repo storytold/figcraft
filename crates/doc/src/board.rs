@@ -724,24 +724,69 @@ pub struct MarkPart {
 /// A stamp badge's size.
 pub const STAMP_SIZE: f64 = 40.0;
 
-/// The object a stamp at `p` among `parent`'s layers sits on: the topmost child of `parent` whose
-/// box holds `p`, other than stamps, stickers, connectors and their labels, ink and `except`.
+/// The object a stamp at `p` among `parent`'s layers sits on: the topmost layer whose shown box
+/// holds `p` ([`each_stamp_layer`]), other than `except` and a section or group holding it.
 /// Stickers sit on objects by the same rules.
 pub fn stamp_target(doc: &crate::Document, parent: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
-    let top = doc.node(parent)?.children.clone();
-    top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| stamp_takes(doc, *c) && doc.world_bounds(*c).is_some_and(|b| b.contains(p)))
+    let mut on = None;
+    each_stamp_layer(doc, parent, 0, &mut |id, b| {
+        let hit = b.contains(p) && !except.is_some_and(|e| holds(doc, id, e));
+        on = on.or(hit.then_some(id));
+        hit
+    });
+    on
+}
+
+/// Calls `f` on the layers among `parent`'s that a stamp may sit on, topmost first, with their
+/// boxes, until it returns true; whether it did. Those are its children other than stamps,
+/// stickers, connectors and their labels and ink, and the layers in a section or group as it shows
+/// them (a sorted sticky): above the section, also beyond its box (neither clips), and none while
+/// it hides its contents.
+fn each_stamp_layer(doc: &crate::Document, parent: NodeId, depth: usize, f: &mut dyn FnMut(NodeId, Rect) -> bool) -> bool {
+    let Some(node) = doc.node(parent) else { return false };
+    for &c in node.children.iter().rev() {
+        let (Some(n), Some(b)) = (doc.node(c), doc.world_bounds(c)) else { continue };
+        if !stamp_takes(doc, c) {
+            continue;
+        }
+        if (depth < crate::MAX_RENDER_DEPTH && opens_to_stamps(n) && each_stamp_layer(doc, c, depth + 1, f)) || f(c, b) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether layer `id` is stamp `stamp` or holds it: a stamp never sits on itself or on the section
+/// or group it was sorted into.
+fn holds(doc: &crate::Document, id: NodeId, stamp: NodeId) -> bool {
+    id == stamp || doc.is_ancestor(id, stamp)
+}
+
+/// Whether [`each_stamp_layer`] looks in layer `n`: a section showing its contents, or a group.
+fn opens_to_stamps(n: &crate::Node) -> bool {
+    n.board.is_none() && !n.hides_contents() && matches!(n.kind, crate::NodeKind::Section { .. } | crate::NodeKind::Group)
 }
 
 /// What stamp `stamp` sits on with its middle at `p`, wherever it is: in a sticky or shape, that
 /// object when `p` is on it; else the topmost layer beside it there ([`stamp_target`] among its
-/// parent's layers: the page's, or a section's or frame's for one inside it). The importer, a
-/// stamp let go after a move and the outline while it is dragged all decide by this.
+/// parent's layers: the page's, or a frame's for one inside it; one in a section or group, sorted
+/// with its sticky, looks from where the search enters those). The importer, a stamp let go after
+/// a move and the outline while it is dragged all decide by this.
 pub fn stamp_target_of(doc: &crate::Document, stamp: NodeId, p: Point) -> Option<NodeId> {
     let parent = doc.node(stamp)?.parent?;
     if stamp_holder(doc, parent) {
         return doc.world_bounds(parent).is_some_and(|b| b.contains(p)).then_some(parent);
     }
-    stamp_target(doc, parent, p, Some(stamp))
+    stamp_target(doc, stamp_search_root(doc, parent), p, Some(stamp))
+}
+
+/// Where the search for what a stamp in layer `parent` sits on starts: out of the sections and
+/// groups [`stamp_target`] looks in, so a sorted stamp finds stickies in other groups.
+pub fn stamp_search_root(doc: &crate::Document, mut parent: NodeId) -> NodeId {
+    while let Some(up) = doc.node(parent).filter(|n| opens_to_stamps(n)).and_then(|n| n.parent) {
+        parent = up;
+    }
+    parent
 }
 
 /// Whether a stamp inside layer `parent` sits on it: a sticky or shape holds the stamps in it.
@@ -787,10 +832,11 @@ impl StampTargets {
 
     /// The layers of `parent` a stamp may sit on.
     pub fn new(doc: &crate::Document, parent: NodeId) -> StampTargets {
-        let targets: Vec<(NodeId, Rect)> = doc
-            .node(parent)
-            .map(|p| p.children.iter().rev().filter(|c| stamp_takes(doc, **c)).filter_map(|c| Some((*c, doc.world_bounds(*c)?))).collect())
-            .unwrap_or_default();
+        let mut targets: Vec<(NodeId, Rect)> = Vec::new();
+        each_stamp_layer(doc, parent, 0, &mut |id, b| {
+            targets.push((id, b));
+            false
+        });
         let all = targets.iter().map(|t| t.1).reduce(|a, b| a.union(b)).filter(|r| r.width().is_finite() && r.height().is_finite());
         let side = (targets.len() as f64).sqrt().ceil().clamp(1.0, Self::MAX_SIDE as f64) as usize;
         let mut index = StampTargets { targets, cells: vec![Vec::new(); side * side], wide: Vec::new(), origin: Point::ZERO, cell: (1.0, 1.0), side };
@@ -828,11 +874,22 @@ impl StampTargets {
     /// The topmost layer whose box holds `p`, looking at no more than `budget` boxes (it counts
     /// down): `None` when the budget ran out before the answer was known.
     pub fn find(&self, p: Point, budget: &mut usize) -> Option<Option<NodeId>> {
+        self.find_where(p, budget, |_| false)
+    }
+
+    /// [`Self::find`] for stamp `stamp`, as [`stamp_target_of`] decides: never the stamp itself
+    /// nor a section or group holding it.
+    pub fn find_for(&self, doc: &crate::Document, stamp: NodeId, p: Point, budget: &mut usize) -> Option<Option<NodeId>> {
+        self.find_where(p, budget, |id| holds(doc, id, stamp))
+    }
+
+    fn find_where(&self, p: Point, budget: &mut usize, skip: impl Fn(NodeId) -> bool) -> Option<Option<NodeId>> {
         let (c, r) = self.slot(p);
         let mut first = |list: &[u32]| -> Option<Option<u32>> {
             for i in list {
                 *budget = budget.checked_sub(1)?;
-                if self.targets[*i as usize].1.contains(p) {
+                let (id, b) = self.targets[*i as usize];
+                if b.contains(p) && !skip(id) {
                     return Some(Some(*i));
                 }
             }
