@@ -1,7 +1,8 @@
 //! The component playground: a component tried with other property values without placing it or
 //! touching the document. [`build`] makes a copy of the document holding one extra instance with
 //! the values; what shows it (the Inspect panel, `component.playground`) renders that instance and
-//! generates its code.
+//! generates its code (for a component connected to code, its template's snippet filled with the
+//! values, as [`crate::code_connect`] fills an instance's).
 
 use figcraft_doc::{Document, ExportFormat, NodeId, NodeKind};
 use serde_json::{Map, Value, json};
@@ -52,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "component.playground",
         "Component playground",
-        "{id? (an instance, a component or a component set; default the selection), properties? {name: value} (variant, boolean, text and instance-swap properties, as instance.setProperties takes them), language? css|html|react|leptos|vue|swiftui|compose|arkui|flutter|uno (default react), path? (write the preview there as a PNG), scale? (the PNG's, default 2)} → {component, properties: [{name, type, options?, value}], language, code, width, height, path?}  the component with those property values, tried on a copy: its code and its look. Nothing in the document changes",
+        "{id? (an instance, a component or a component set; default the selection), properties? {name: value} (variant, boolean, text and instance-swap properties, as instance.setProperties takes them), language? css|html|react|leptos|vue|swiftui|compose|arkui|flutter|uno (default react), path? (write the preview there as a PNG), scale? (the PNG's, default 2)} → {component, properties: [{name, type, options?, value}], language, code, connected, width, height, path?}  the component with those property values, tried on a copy: its code and its look. A component connected to code in that language (codeConnect.set) gives its import and its template's snippet filled with the values, as inspect.code does for an instance (connected: true). Nothing in the document changes",
         false,
         |s, p| {
             let cmd = "component.playground";
@@ -70,7 +71,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let n = copy.get(inst)?;
             let mut out = properties(&copy, inst);
             out["language"] = json!(lang.id());
+            // A component connected to code shows its template's snippet filled with the values.
             out["code"] = json!(crate::codegen::code_for(&copy, inst, lang));
+            out["connected"] = json!(crate::code_connect::link(&copy, inst, lang).is_some());
             (out["width"], out["height"]) = (json!(n.width), json!(n.height));
             if let Some(path) = string(p, "path") {
                 let scale = num(p, "scale").filter(|k| k.is_finite()).map_or(2.0, |k| k.clamp(0.01, 16.0));
