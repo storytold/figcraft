@@ -461,6 +461,10 @@ fn guid_token(node: &Value) -> Option<String> {
 /// Anchored on the exact ``unknown field `guid` `` form: on a guid-capable engine
 /// a rejection of some *other* field also mentions `guid` (in its valid-keys
 /// list), and matching that would set the unsupported flag on a capable engine.
+/// The coupling is deliberate and fail-closed: legacy degradation depends on this
+/// exact error format, so if the format ever changes the rejection simply stops
+/// matching — Check reads fail (the error propagates) and Fix counts the affected
+/// layers unreadable. The plugin never silently degrades the wrong way.
 fn guid_rejected(error: &str) -> bool {
     error.contains("unknown field `guid`")
 }
@@ -2213,7 +2217,7 @@ fn run(input: Input) -> Result<Value> {
     }
     match input.command.as_str() {
         "panel" => panel(
-            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered with their names, in this document. Fix applies to the last Check in this panel/session: it renames only suggested layers from that checked scope whose name is unchanged since the Check (even if the selection changes), in one undo step; in another document it renames nothing. Fix lives only in this panel — there is no standalone Fix command. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
+            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered with their names, in this document. Where the engine reports guid tokens, the scope is bound by them too; legacy engines or layers record none and that gate is off there. Fix applies to the last Check in this panel/session: it renames only suggested layers from that checked scope whose name is unchanged since the Check (even if the selection changes), in one undo step; in another document it renames nothing. Fix lives only in this panel — there is no standalone Fix command. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
             &Value::Null,
         ),
         // No standalone fix command: fixing is the panel's Fix button alone (see `on_event`).

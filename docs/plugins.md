@@ -848,9 +848,13 @@ again from each call back.
   if today's token is the same one — a missing or different token counts as changed, so a
   recreated layer reusing the id cannot rename; where no token was recorded (a legacy layer
   or engine), the token gate is off and the name/type/geometry/membership checks decide
-  exactly as before. At most 200 findings are logged and returned in
-  detail (the rest are counted as omitted, in the log and the result); Fix can still rename omitted ones — narrow
-  the scope and Check again to see the rest. A single finding whose own details exceed the
+  exactly as before. The `guid` field is a string hex value; a reply of any other type is
+  treated as no token, which fails closed (a recorded token then counts as changed). The
+  legacy retry is tied to the engine's exact `unknown field \`guid\`` error format: if that
+  format ever changes, the plugin does not silently degrade — Check fails and Fix counts the
+  affected layers unreadable, so nothing is wrongly renamed. At most 200 findings are logged and returned in
+  detail (the rest are counted as omitted, in the log and the result); Fix can still rename
+  omitted ones — narrow the scope and Check again to see the rest. A single finding whose own details exceed the
   256 KiB byte budget stays omitted even then — narrowing the scope cannot display it, only
   the counts still show it.
 
