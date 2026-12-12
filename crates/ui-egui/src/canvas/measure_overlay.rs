@@ -26,6 +26,8 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
     // zoomed in, can run millions of pixels.
     let view = painter.clip_rect().expand(GAP);
     let mut labels: Vec<(Pos2, Pos2, String, Option<LineOf>)> = Vec::new();
+    // The kept measurements' labelled lines as drawn, for the pointer.
+    let mut lines_drawn = Vec::new();
     let kept = crate::dev_mode::saved_lines(app).map(|(l, g)| (Some(l), g));
     for (owner, g) in ov.guides.iter().map(|g| (None, g)).chain(kept) {
         let (a, b) = (app.to_screen(g.x0, g.y0), app.to_screen(g.x1, g.y1));
@@ -41,6 +43,9 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
         }
         if let Some(l) = &g.label {
             labels.push((a, b, l.clone(), owner));
+            if let Some(o) = owner {
+                lines_drawn.push((a, b, o));
+            }
         }
     }
     let galleys: Vec<_> = labels.iter().map(|(_, _, l, _)| painter.layout_no_wrap(l.clone(), semibold(10.0), Color32::WHITE)).collect();
@@ -53,7 +58,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
             hits.push((r, *l));
         }
     }
-    crate::dev_mode::labels_drawn(app, hits);
+    crate::dev_mode::labels_drawn(app, hits, lines_drawn);
 }
 
 /// The part of the segment from `a` to `b` inside `r`, if any.

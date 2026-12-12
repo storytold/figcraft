@@ -635,6 +635,21 @@ fn a_press_on_a_label_just_hidden_never_reaches_the_layer_under_it() {
     let doc = u.app.session.doc().unwrap();
     assert!(doc.contains(under), "the layer under the label stays");
     assert_eq!(doc.node(a).unwrap().measurements.len(), 1);
+    // Shown again, then the same on its line, away from the label.
+    u.run("view.measurements", json!({"on": true}));
+    u.frames(2, Vec::new);
+    let g = crate::dev_mode::saved_lines(&u.app).map(|(_, g)| g).find(|g| g.label.is_some()).cloned().unwrap();
+    let on_line = u.app.to_screen(g.x0 + (g.x1 - g.x0) / 8.0, g.y0 + (g.y1 - g.y0) / 8.0);
+    let label = crate::dev_mode::first_label(&u.app).unwrap();
+    assert!((on_line - label).length() > 20.0, "the press is away from the label");
+    u.app.session.execute("view.measurements", &json!({"on": false})).unwrap();
+    u.button(on_line, true);
+    u.button(on_line, false);
+    assert!(u.app.session.selection().is_empty());
+    u.key(on_line, egui::Key::Delete);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(under), "the layer under the line stays");
+    assert_eq!(doc.node(a).unwrap().measurements.len(), 1);
 }
 
 #[test]

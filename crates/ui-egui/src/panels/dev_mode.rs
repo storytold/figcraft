@@ -121,6 +121,9 @@ pub struct DevUi {
     /// The measurement labels drawn last frame (screen rects, wherever they were placed), with
     /// their line, for the pointer. The overlay draws them from a shared borrow of the app.
     labels: std::cell::RefCell<Vec<(Rect, LineOf)>>,
+    /// The labelled measurement lines drawn last frame (screen ends), with their line: a press on
+    /// one before the next paint is checked as one on a label is.
+    lines: std::cell::RefCell<Vec<(Pos2, Pos2, LineOf)>>,
     /// A measurement's lines where a drag would leave them, drawn instead of its own.
     preview: Vec<Guide>,
     /// The measurement whose label is being edited on the canvas, the line whose label it is over,
@@ -470,10 +473,11 @@ fn placed_pick(m: &Placed) -> Picked {
     Picked::measurement(m.from, m.index, &m.measurement)
 }
 
-/// Keep the measurement labels the overlay drew this frame (screen rects, with their line), for
-/// the pointer.
-pub fn labels_drawn(app: &FigApp, labels: Vec<(Rect, LineOf)>) {
+/// Keep the measurement labels (screen rects) and labelled lines (screen ends) the overlay drew
+/// this frame, each with its line, for the pointer.
+pub fn labels_drawn(app: &FigApp, labels: Vec<(Rect, LineOf)>, lines: Vec<(Pos2, Pos2, LineOf)>) {
     *app.ui.dev.labels.borrow_mut() = labels;
+    *app.ui.dev.lines.borrow_mut() = lines;
 }
 
 /// The way line `g` of measurement `m` moves across itself, on screen.
@@ -550,11 +554,15 @@ fn stale_under(app: &FigApp, pos: Pos2) -> bool {
             };
         *uid != ds.uid || changed || !shows_now(ds, &dev.categories, &dev.measured, shows, false, w)
     };
-    // A label still drawn after View ▸ Measurements went off is stale too (`shows_now` says so).
-    match dev.callouts.iter().rev().find(|(r, _)| r.contains(pos)) {
-        Some((_, w)) => stale(*w),
-        None => dev.labels.borrow().iter().rev().find(|(r, _)| r.contains(pos)).is_some_and(|(_, l)| stale(l.what)),
+    // A label or line still drawn after View ▸ Measurements went off is stale too (`shows_now`
+    // says so). The order is `hit`'s: a callout, else a label, else a line.
+    if let Some((_, w)) = dev.callouts.iter().rev().find(|(r, _)| r.contains(pos)) {
+        return stale(*w);
     }
+    if let Some((_, l)) = dev.labels.borrow().iter().rev().find(|(r, _)| r.contains(pos)) {
+        return stale(l.what);
+    }
+    dev.lines.borrow().iter().rev().find(|(a, b, _)| near_segment(pos, *a, *b, 5.0)).is_some_and(|(.., l)| stale(l.what))
 }
 
 /// Where a primary button went up this frame, if it did.
