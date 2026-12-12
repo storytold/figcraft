@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::collab_tests::{base, random_command};
-use crate::live::{Event, Role, Signal, Status};
+use crate::live::{Event, Role, Status};
 use crate::live_tests::{Mock, Script, info};
 
 const LINK: &str = "figcraft://join?host=127.0.0.1:47900&file=f&token=t";
@@ -547,6 +547,25 @@ fn offline_work_keeps_its_token_when_the_host_reads_tokens() {
     room.check();
     assert_eq!(room.server.document().node(made).unwrap().guid, optimistic, "the merge upload carried the token");
     assert_eq!(room.s(0).doc().unwrap().node(made).unwrap().guid, optimistic, "the ack did not change it");
+}
+
+/// The same-session resume path (no client replacement): the client's own `receive` of the
+/// resumed welcome applies the welcome's capability before `rejoin` flushes the edits made
+/// offline — with no readiness signal anywhere in this flow (the room's route drops signals),
+/// the welcome's bit alone must carry the queued creation's token.
+#[test]
+fn a_resumed_client_keeps_its_offline_tokens_from_the_welcome_alone() {
+    let mut room = Room::new(base(), 1, 13);
+    room.disconnect(0);
+    let made = room.s(0).execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let made = NodeId(made["id"].as_u64().unwrap());
+    let optimistic = room.s(0).doc().unwrap().node(made).unwrap().guid;
+    assert!(!optimistic.is_zero());
+    room.reconnect(0);
+    room.settle();
+    room.check();
+    assert_eq!(room.server.document().node(made).unwrap().guid, optimistic, "the queued creation kept its token through the resume");
+    assert_eq!(room.s(0).doc().unwrap().node(made).unwrap().guid, optimistic, "and the ack did not change it");
 }
 
 #[test]
