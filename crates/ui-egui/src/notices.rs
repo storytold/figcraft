@@ -98,7 +98,9 @@ pub fn bell(app: &mut FigApp, ui: &mut Ui, t: &Tokens, center: egui::Pos2, size:
     let glyph = Rect::from_center_size(r.center(), Vec2::splat(icon));
     icons::paint(ui.painter(), glyph, Icon::Bell, t.icon);
     if unread > 0 {
-        ui.painter().circle(glyph.right_top() + vec2(-2.0, 3.0), 3.5, ACCENT, egui::Stroke::new(1.5, t.tab_bar));
+        // Drawn for a 20 pt bell; a smaller one (a short macOS bar) gets a badge in proportion.
+        let k = icon / 20.0;
+        ui.painter().circle(glyph.right_top() + vec2(-2.0, 3.0) * k, 3.5 * k, ACCENT, egui::Stroke::new(1.5 * k, t.tab_bar));
     }
     if resp.clicked() {
         let open = !app.ui.notices.is_open();
