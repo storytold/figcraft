@@ -249,6 +249,10 @@ fn ui_scale_step(s: &mut Session, dir: i32) -> Result<Value> {
 }
 
 /// Set one of the preferences' on/off settings from `on`, or toggle it when `on` is absent.
+/// The UI request `pref.enhancedContrast` makes when it set the preference (data: `{on}`): a
+/// headless front end keeps the value it names in its own settings file.
+pub const CONTRAST_SET: &str = "pref.enhancedContrast";
+
 fn pref(s: &mut Session, p: &Value, f: fn(&mut crate::Prefs) -> &mut bool) -> Result<Value> {
     let slot = f(&mut s.prefs);
     *slot = boolean(p, "on").unwrap_or(!*slot);
@@ -614,7 +618,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("pref.enhancedContrast", "`on` is true or false"));
                 }
                 s.prefs_unsaved = true;
-                pref(s, p, |x| &mut x.enhanced_contrast)
+                let r = pref(s, p, |x| &mut x.enhanced_contrast)?;
+                // Said only once it took effect (also as a step of a batch), so a front end without
+                // a window keeps exactly the values that were set; a window ignores it.
+                s.request_ui(CONTRAST_SET, r.clone());
+                Ok(r)
             }
         ),
         spec!(

@@ -16,6 +16,9 @@ pub struct Headless {
     /// Enhanced contrast as the file holds it as far as this session knows: only a change made in
     /// this session is written, so a session started earlier never puts back its stale value.
     kept_contrast: bool,
+    /// Whether a command set Enhanced contrast during the current call (directly or as a batch
+    /// step that succeeded): that value is kept even when this session already had it.
+    contrast_set: bool,
 }
 
 /// The file in the app's settings folder that keeps a headless session's settings between runs
@@ -48,18 +51,6 @@ fn ids_of(p: &Value) -> Vec<NodeId> {
     p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default()
 }
 
-/// The command whose setting a headless session keeps ([`Headless::with_prefs_file`]).
-const CONTRAST: &str = "pref.enhancedContrast";
-
-/// Whether the request `p` runs `command` (as its command or one inside a batch).
-fn names_command(p: &Value, command: &str) -> bool {
-    match p {
-        Value::Object(o) => o.get("command").and_then(Value::as_str) == Some(command) || o.values().any(|v| names_command(v, command)),
-        Value::Array(a) => a.iter().any(|v| names_command(v, command)),
-        _ => false,
-    }
-}
-
 impl Headless {
     /// A session with one new, empty document.
     pub fn new() -> Self {
@@ -72,7 +63,7 @@ impl Headless {
         if !session.live.available() {
             session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(|| {}))));
         }
-        Self { session, prefs_file: None, kept_contrast: false }
+        Self { session, prefs_file: None, kept_contrast: false, contrast_set: false }
     }
 
     /// Keep the settings a headless session can change and keep (Enhanced contrast,
@@ -89,18 +80,20 @@ impl Headless {
         self
     }
 
-    /// Write the kept settings when a call set them (`set`: it ran `pref.enhancedContrast`, also
-    /// inside a batch, so an explicit value is kept even when this session already had it) or
-    /// changed them. Other commands that keep preferences at once (`prefs_unsaved`) leave the file
-    /// alone, so a session opened earlier never puts back its stale value. Each write goes through a
-    /// temporary file of its own, so sessions saving at the same moment don't mix their writes.
-    fn keep_prefs(&mut self, set: bool) {
+    /// Write the kept settings when the call set them (`pref.enhancedContrast` succeeded, also as a
+    /// batch step, so an explicit value is kept even when this session already had it) or changed
+    /// them. Other commands that keep preferences at once (`prefs_unsaved`), and a contrast step
+    /// that failed, leave the file alone, so a session opened earlier never puts back its stale
+    /// value. Each write goes through a temporary file of its own, so sessions saving at the same
+    /// moment don't mix their writes. `Err` says why the value couldn't be kept.
+    fn keep_prefs(&mut self) -> Result<(), String> {
         self.session.prefs_unsaved = false;
+        let set = std::mem::take(&mut self.contrast_set);
         let on = self.session.prefs.enhanced_contrast;
         if !set && on == self.kept_contrast {
-            return;
+            return Ok(());
         }
-        let Some(path) = &self.prefs_file else { return };
+        let Some(path) = &self.prefs_file else { return Ok(()) };
         let text = json!({"enhanced_contrast": on}).to_string();
         static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -111,10 +104,17 @@ impl Headless {
             .and_then(|()| std::fs::write(&tmp, text))
             .and_then(|()| std::fs::rename(&tmp, path));
         match written {
-            Ok(()) => self.kept_contrast = on,
+            Ok(()) => {
+                self.kept_contrast = on;
+                Ok(())
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                log::warn!("couldn't keep the headless settings in {}: {e}", path.display());
+                // Said once, with the call that set it: later calls don't try (and fail) again.
+                self.kept_contrast = on;
+                let why = format!("couldn't keep Enhanced contrast in {}: {e}; it applies to this session only", path.display());
+                log::warn!("{why}");
+                Err(why)
             }
         }
     }
@@ -130,7 +130,9 @@ impl Headless {
         while self.session.live_poll() && self.session.live_backlog() {}
         let r = self.session.execute_as(agent, cmd, params).map_err(|e| e.to_string());
         self.session.live_sync();
-        // No UI: dialogs and panels requested by commands are dropped.
+        // No UI: dialogs and panels requested by commands are dropped; a preference a command set
+        // is noted, to be kept.
+        self.contrast_set |= self.session.ui_requests.iter().any(|u| u.kind == figcraft_engine::cmd::view::CONTRAST_SET);
         self.session.ui_requests.clear();
         r
     }
@@ -373,7 +375,6 @@ impl Backend for Headless {
     /// With `document` (an `id` from `doc.list`, or an open file's path) the call acts on that
     /// file, and the file in front stays in front.
     fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
-        let sets_contrast = method == "engine.execute" && names_command(&p, CONTRAST);
         let r = match p.get("document").filter(|d| !d.is_null()) {
             None => self.dispatch(method, p),
             Some(target) => {
@@ -383,8 +384,16 @@ impl Backend for Headless {
                 r
             }
         };
-        self.keep_prefs(sets_contrast && r.is_ok());
-        r
+        // A change the session made but couldn't keep says so in the result, so a caller can tell a
+        // session-only change from a kept preference.
+        match (self.keep_prefs(), r) {
+            (Err(why), Ok(Value::Object(mut o))) => {
+                o.insert("notKept".into(), Value::String(why));
+                Ok(Value::Object(o))
+            }
+            (Err(why), Ok(other)) => Ok(json!({"result": other, "notKept": why})),
+            (_, r) => r,
+        }
     }
 
     fn has_ui(&self) -> bool {
@@ -509,6 +518,25 @@ mod prefs_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// When the settings file can't be written, the command still applies to the session, and its
+    /// result says the value wasn't kept.
+    #[test]
+    fn a_contrast_that_cant_be_kept_says_so() {
+        let dir = std::env::temp_dir().join(format!("figcraft-headless-prefs-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The settings folder is a file: nothing can be written inside it.
+        let blocker = dir.join("not-a-folder");
+        std::fs::write(&blocker, "").unwrap();
+        let mut h = Headless::new().with_prefs_file(blocker.join(HEADLESS_PREFS_FILE));
+        let r = h.call("engine.execute", json!({"command": "pref.enhancedContrast", "params": {"on": true}})).unwrap();
+        assert!(h.session.prefs.enhanced_contrast, "on for this session");
+        assert!(r["notKept"].as_str().is_some_and(|w| w.contains("this session only")), "the result says it wasn't kept: {r}");
+        let fine = h.call("engine.execute", json!({"command": "view.autoHideNavBar", "params": {}})).unwrap();
+        assert!(fine.get("notKept").is_none(), "an unrelated command reports nothing: {fine}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Two sessions open at once: one turns Enhanced contrast on, then the other keeps another
     /// preference at once. The other's stale "off" isn't written over the first one's "on".
     #[test]
@@ -529,6 +557,12 @@ mod prefs_tests {
         let off = json!({"commands": [{"command": "pref.enhancedContrast", "params": {"on": false}}]});
         second.call("engine.execute", json!({"command": "command.batch", "params": off})).unwrap();
         assert!(!Headless::new().with_prefs_file(file.clone()).session.prefs.enhanced_contrast, "an explicit off from the older session is kept");
+        // A contrast step that fails inside a batch that goes on after errors keeps nothing, though
+        // the batch as a whole succeeds.
+        first.call("engine.execute", json!({"command": "pref.enhancedContrast", "params": {"on": true}})).unwrap();
+        let failed = json!({"onError": "continue", "commands": [{"command": "pref.enhancedContrast", "params": {"on": null}}]});
+        second.call("engine.execute", json!({"command": "command.batch", "params": failed})).unwrap();
+        assert!(Headless::new().with_prefs_file(file.clone()).session.prefs.enhanced_contrast, "a failed step keeps nothing");
         let leftovers = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|e| e.path() != file).count();
         assert_eq!(leftovers, 0, "no temporary files left behind");
         let _ = std::fs::remove_dir_all(&dir);

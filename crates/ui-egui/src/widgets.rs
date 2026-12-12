@@ -1798,14 +1798,14 @@ pub fn slider(
     let span = (max - min).max(1e-9);
     let x_of = |v: f64| track.min.x + ((v - min) / span).clamp(0.0, 1.0) as f32 * track.width();
     let p = ui.painter();
-    p.rect_filled(track, CornerRadius::same(2), t.border);
+    p.rect_filled(track, CornerRadius::same(2), t.slider_rest());
     if let Some(m) = mark {
         let dx = x_of(m);
         p.line_segment([pos2(dx, track.min.y - 3.0), pos2(dx, track.max.y + 3.0)], Stroke::new(1.0, t.border_strong));
     }
     if let Some(v) = value {
         let x = x_of(v);
-        p.rect_filled(Rect::from_min_max(track.min, pos2(x, track.max.y)), CornerRadius::same(2), t.accent);
+        p.rect_filled(Rect::from_min_max(track.min, pos2(x, track.max.y)), CornerRadius::same(2), t.indicator());
         p.circle_filled(pos2(x, track.center().y), 6.0, Color32::WHITE);
         let ring = if resp.hovered() || resp.dragged() { crate::theme::ACCENT } else { t.border_strong };
         p.circle_stroke(pos2(x, track.center().y), 6.0, Stroke::new(1.0, ring));

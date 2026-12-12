@@ -1592,7 +1592,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   at once: the app with its preferences, the browser in the page's storage, and a headless
   `figcraft-cli mcp` session in `headless-prefs.json` in the app's settings folder, so the next
   headless session starts with it. Changed through `engine.execute` in an open window, the window
-  says so at the bottom, for screen readers too. Returns `{on}`.
+  says so at the bottom, for screen readers too. Returns `{on}`; when a headless session can't
+  write its settings file, the result also has `notKept`, saying why: the value then applies to
+  that session only.
 - `pref.uiScale {scale?}`: how large the whole interface is drawn, relative to the system's display
   scale: 1 (the default) is the system's own size on every screen, 1.25 means 125 %, not 125; from
   0.75 to 3 (outside the range it stops at the nearest end; `"auto"` is 1). Omit `scale` to read it.

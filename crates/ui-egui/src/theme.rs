@@ -274,6 +274,19 @@ impl Tokens {
         if hovered && self.contrast { self.menu_text } else { self.menu_dim }
     }
 
+    /// The colour that marks a control's active state where the accent alone would be too faint (a
+    /// chosen constraint pin, a slider's filled part, a custom shortcut's keycap): the accent, or
+    /// with enhanced contrast the focus colour, 3:1 or more on the panels, fields and rows.
+    pub fn indicator(&self) -> Color32 {
+        if self.contrast { self.focus } else { self.accent }
+    }
+
+    /// A slider's track beyond its value: the divider colour, or with enhanced contrast the pressed
+    /// fill, which the [`Tokens::indicator`] part stands 3:1 apart from.
+    pub fn slider_rest(&self) -> Color32 {
+        if self.contrast { self.pressed } else { self.border }
+    }
+
     /// The edge of a control filled with the accent (a primary button): none, or with enhanced
     /// contrast the focus colour, which stands 3:1 apart from the panel around the fill.
     pub fn filled_edge(&self) -> Option<Color32> {
@@ -849,6 +862,50 @@ mod tests {
             }
         }
         edges
+    }
+
+    /// A slider's filled part, painted with `t` applied: its colour and the rest of the track's.
+    fn slider_track(t: Tokens) -> (Color32, Color32) {
+        let ctx = crate::framework::headless_context();
+        apply_with(&ctx, t, true);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::widgets::slider(ui, egui::Id::unique("opacity"), 0.0..=1.0, None, Some(0.5), 160.0, "Opacity");
+        });
+        out.textures_delta.clear();
+        let rects: Vec<_> = crate::live_tests::flat(&out.shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.rect.height() <= 4.0 && r.fill != Color32::TRANSPARENT => Some(r),
+                _ => None,
+            })
+            .collect();
+        let whole = rects.iter().max_by(|a, b| a.rect.width().total_cmp(&b.rect.width())).expect("the track");
+        let filled = rects.iter().find(|r| r.rect.width() < whole.rect.width()).expect("the filled part");
+        (filled.fill, whole.fill)
+    }
+
+    #[test]
+    fn enhanced_contrast_active_indicators_stand_out() {
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let theme = if t.dark { "dark" } else { "light" };
+            let at_least = |fg: Color32, bg: Color32, what: &str| {
+                let ratio = c(fg).contrast(c(bg));
+                assert!(ratio >= 3.0, "{theme}: {what} {fg:?} on {bg:?} is {ratio:.2}:1");
+            };
+            // A slider's filled part on the panel and against the rest of its track.
+            let (filled, rest) = slider_track(t);
+            at_least(filled, t.panel, "a slider's filled part");
+            at_least(filled, rest, "a slider's filled part against the rest");
+            // A custom or recording keycap's edge on its field fill and the (hovered) row, and the
+            // custom-shortcut dot on the row.
+            for bg in [t.field, t.hover, t.panel] {
+                at_least(t.indicator(), bg, "an active indicator");
+            }
+        }
+        // The plain themes keep their accent indicators.
+        for t in [Tokens::light(), Tokens::dark()] {
+            assert_eq!(slider_track(t), (t.accent, t.border));
+        }
     }
 
     #[test]

@@ -154,3 +154,40 @@ fn a_part_with_the_keyboard_is_set_by_enter_and_keeps_its_focus_when_lit() {
     key(&mut u, egui::Key::Enter, Modifiers::SHIFT);
     assert_eq!(constraints(&u, r).vertical, VConstraint::TopBottom, "Shift+Enter adds the side");
 }
+
+/// With enhanced contrast in either theme, a pinned side's bar stands 3:1 apart from the field and
+/// panel it is drawn on, and is told apart from the sides that aren't pinned by its colour and its
+/// width.
+#[test]
+fn pinned_sides_stand_out_with_enhanced_contrast() {
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    for theme in ["view.themeLight", "view.themeDark"] {
+        let (mut u, _) = child();
+        u.app.session.execute(theme, &json!({})).unwrap();
+        u.app.session.prefs.enhanced_contrast = true;
+        u.frame(vec![]);
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let t = crate::theme::Tokens::get(&u.ctx);
+        assert!(t.contrast);
+        // The bar drawn in `pin`'s part (a new rectangle is pinned left and top).
+        let bar = |pin: Pin| {
+            let r = part(&u, pin);
+            shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::LineSegment { points, stroke } if points.iter().all(|p| r.expand(1.0).contains(*p)) => Some(*stroke),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{theme}: {pin:?}'s bar is drawn"))
+        };
+        for pin in [Pin::Left, Pin::Top] {
+            let (on, off) = (bar(pin), bar(Pin::Right));
+            assert!(on.color != off.color && on.width > off.width, "{theme}: pinned {on:?} is told apart from {off:?}");
+            let on = on.color;
+            for bg in [t.field, t.panel] {
+                let ratio = c(on).contrast(c(bg));
+                assert!(ratio >= 3.0, "{theme}: {pin:?} pinned, {on:?} on {bg:?} is {ratio:.2}:1");
+            }
+        }
+    }
+}
