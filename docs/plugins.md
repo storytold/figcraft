@@ -837,7 +837,8 @@ again from each call back.
   watch-dial frame(s) — or every `S*_ACTIVE`/`S*_AOD` frame on the page when nothing is selected —
   listing each layer's intended slice file, its Theme Studio role by naming prefix, frame-relative
   bounds, centre offset and a pivot candidate for hands. Read-only: it exports no PNGs and renames
-  nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
+  nothing; the manifest is the handoff document the slice PNGs are exported by hand from. See
+  [Watch faces](watchfaces.md) for the full dial flow (starter, naming, checks, AOD twin).
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and
