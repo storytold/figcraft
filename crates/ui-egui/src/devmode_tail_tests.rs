@@ -670,6 +670,235 @@ fn line_over_a_layer() -> (Ui, figcraft_doc::NodeId, figcraft_doc::NodeId, egui:
     (u, under, a, on_line)
 }
 
+/// The AccessKit node of the canvas overlay named starting with `name`: (its id, whether selected,
+/// whether focused).
+fn overlay_node(u: &mut Ui, name: &str) -> Option<(egui::accesskit::NodeId, bool, bool)> {
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let focus = tree.focus;
+    tree.nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::ListBoxOption && n.label().is_some_and(|l| l.starts_with(name)))
+        .map(|(id, n)| (*id, n.is_selected() == Some(true), *id == focus))
+}
+
+#[test]
+fn the_keyboard_reaches_a_kept_measurement_and_a_callout_and_removes_them() {
+    let (mut u, under, a, _) = line_over_a_layer();
+    u.run("annotation.add", json!({"id": a, "label": "Spacing", "position": {"x": 40.0, "y": 0.0}}));
+    u.run("select.none", json!({}));
+    u.ctx.enable_accesskit();
+    u.frames(2, Vec::new);
+    // Each shows as a named option, the measurement by its label.
+    let (m, selected, _) = overlay_node(&mut u, "80").expect("the measurement's node");
+    assert!(!selected);
+    assert!(overlay_node(&mut u, "Spacing").is_some(), "the callout's node");
+    // Focused (as assistive technology or Tab moves there), it is picked and says so.
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    u.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: m,
+        data: None,
+    })]);
+    u.frame(vec![]);
+    let (_, selected, focused) = overlay_node(&mut u, "80").unwrap();
+    assert!(selected && focused, "picked and focused");
+    // Shift+Tab moves back to the callout (the callouts come first), which picks it and selects
+    // its layer.
+    let key = |u: &mut Ui, key, modifiers| {
+        for pressed in [true, false] {
+            u.frame(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+        }
+    };
+    key(&mut u, egui::Key::Tab, egui::Modifiers::SHIFT);
+    u.frame(vec![]);
+    let (_, selected, focused) = overlay_node(&mut u, "Spacing").unwrap();
+    assert!(selected && focused, "Shift+Tab reaches the callout");
+    assert_eq!(u.app.session.selection(), [a]);
+    // Delete removes the note, not its layer, and the canvas has the keyboard again.
+    key(&mut u, egui::Key::Delete, egui::Modifiers::NONE);
+    u.frame(vec![]);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(a) && doc.contains(under));
+    assert!(doc.node(a).unwrap().annotations.is_empty(), "the note is removed");
+    assert_eq!(doc.node(a).unwrap().measurements.len(), 1, "the measurement stays");
+    assert_eq!(u.ctx.memory(|m| m.focused()), crate::a11y::canvas_id(&u.ctx), "back on the canvas");
+    // Back to the measurement: Delete removes it.
+    let (m, ..) = overlay_node(&mut u, "80").unwrap();
+    u.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: m,
+        data: None,
+    })]);
+    u.frame(vec![]);
+    key(&mut u, egui::Key::Delete, egui::Modifiers::NONE);
+    u.frame(vec![]);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.node(a).unwrap().measurements.is_empty() && doc.contains(under) && doc.contains(a));
+}
+
+fn key_press(u: &mut Ui, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        u.frame(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+    }
+}
+
+#[test]
+fn delete_while_editing_a_vector_removes_its_points_not_its_note() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("annotation.add", json!({"id": b, "label": "Note", "position": {"x": 40.0, "y": 0.0}}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let callout = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
+    // The callout picked (its layer selected with it), then Enter edits the layer's points.
+    u.button(callout, true);
+    u.button(callout, false);
+    assert_eq!(u.app.session.selection(), [b]);
+    key_press(&mut u, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(u.app.session.ds().unwrap().vector_edit.is_some(), "editing its points");
+    let points = |u: &Ui| figcraft_engine::vectoredit::network(u.app.session.doc().unwrap(), b).map_or(0, |n| n.vertices.len());
+    let before = points(&u);
+    // Every point picked from the keyboard, Delete is the editor's: it removes points, not the note.
+    key_press(&mut u, egui::Key::A, egui::Modifiers::COMMAND);
+    key_press(&mut u, egui::Key::Delete, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.node(b).map(|n| n.annotations.len()), Some(1), "the note stays");
+    assert!(points(&u) < before, "points are removed: {} of {before}", points(&u));
+}
+
+#[test]
+fn a_click_settled_in_one_frame_leaves_the_measurement_where_it_was() {
+    let (mut u, _, a, on_line) = line_over_a_layer();
+    let offset = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().measurements[0].offset;
+    let before = offset(&u);
+    let button = |pressed| egui::Event::PointerButton { pos: on_line, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    // Pressed and let go in one frame, then the pointer moves well away.
+    u.frame(vec![egui::Event::PointerMoved(on_line), button(true), button(false)]);
+    u.frame(vec![egui::Event::PointerMoved(on_line + egui::vec2(40.0, 0.0))]);
+    u.frames(2, Vec::new);
+    assert_eq!(offset(&u), before, "not moved");
+    assert!(!crate::dev_mode::pressing(&u.app));
+}
+
+#[test]
+fn a_drag_let_go_on_the_canvas_lands_there_whatever_the_pointer_did_next() {
+    let (mut u, _, a, on_line) = line_over_a_layer();
+    let zoom = u.app.session.ds().unwrap().view.zoom;
+    u.button(on_line, true);
+    u.frame(vec![egui::Event::PointerMoved(on_line + egui::vec2(10.0, 0.0))]);
+    u.frame(vec![egui::Event::PointerMoved(on_line + egui::vec2(20.0, 0.0))]);
+    // Let go 30 to the right, then on out over the panel on the left in the same frame.
+    let drop = on_line + egui::vec2(30.0, 0.0);
+    let outside = egui::pos2(u.app.canvas.rect.min.x - 20.0, drop.y);
+    u.frame(vec![
+        egui::Event::PointerMoved(drop),
+        egui::Event::PointerButton { pos: drop, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        egui::Event::PointerMoved(outside),
+    ]);
+    u.frames(2, Vec::new);
+    let m = &u.app.session.doc().unwrap().node(a).unwrap().measurements[0];
+    assert!((m.offset.abs() - 30.0 / zoom).abs() <= 1.0, "dropped where let go: {} at zoom {zoom}", m.offset);
+}
+
+#[test]
+fn a_right_click_that_starts_off_a_line_opens_the_canvas_menu() {
+    let (mut u, _, _, on_line) = line_over_a_layer();
+    // The line runs down the screen: pressed 6 points beside it (out of its reach), let go 4
+    // beside it (in its reach, still a click).
+    let right = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    let (down_at, up_at) = (on_line + egui::vec2(6.0, 0.0), on_line + egui::vec2(4.0, 0.0));
+    u.frame(vec![egui::Event::PointerMoved(down_at), right(down_at, true)]);
+    u.frame(vec![egui::Event::PointerMoved(up_at), right(up_at, false)]);
+    u.frame(vec![]);
+    assert!(u.app.ui.context_menu.is_some(), "the canvas menu opens");
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(!crate::live_tests::has_text(&shapes, "Remove measurement"), "not the measurement's");
+}
+
+#[test]
+fn a_right_press_let_go_off_the_canvas_claims_no_later_right_click() {
+    let (mut u, _, _, on_line) = line_over_a_layer();
+    let right = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    // A right press on the line, let go out over the panel on the left.
+    u.frame(vec![egui::Event::PointerMoved(on_line), right(on_line, true)]);
+    let outside = egui::pos2(u.app.canvas.rect.min.x - 20.0, on_line.y);
+    u.frame(vec![egui::Event::PointerMoved(outside), right(outside, false)]);
+    // Its menu closed from the keyboard.
+    key_press(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    u.frame(vec![]);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(!crate::live_tests::has_text(&shapes, "Remove measurement"), "the measurement's menu is closed");
+    assert!(u.app.ui.context_menu.is_none());
+    // Back on the canvas, away from the line, a fresh right press comes in the same frame.
+    let away = on_line + egui::vec2(60.0, 0.0);
+    u.frame(vec![egui::Event::PointerMoved(away), right(away, true)]);
+    u.frame(vec![right(away, false)]);
+    u.frame(vec![]);
+    assert!(u.app.ui.context_menu.is_some(), "the canvas menu opens");
+}
+
+#[test]
+fn hovering_a_kept_measurement_clears_the_tools_hover() {
+    let (mut u, under, _, on_line) = line_over_a_layer();
+    // Over the layer under the line, away from it: the layer is hovered.
+    let away = on_line + egui::vec2(60.0, 0.0);
+    u.frame(vec![egui::Event::PointerMoved(away)]);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().unwrap().hover, Some(under));
+    // Onto the line: nothing is hovered there but it, and the line still shows.
+    u.frame(vec![egui::Event::PointerMoved(on_line)]);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().unwrap().hover, None);
+    assert!(u.app.session.tool.overlay.guides.is_empty() && u.app.session.tool.overlay.measure_box.is_none());
+    assert!(crate::dev_mode::saved_lines(&u.app).count() > 0, "the kept measurement still shows");
+}
+
+#[test]
+fn the_focus_view_hides_a_measurement_to_a_layer_outside_its_frame() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let g = id(&s.execute("frame.create", &json!({"x": 400, "y": 0, "width": 300, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 120, "height": 40, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 420, "y": 150, "width": 120, "height": 40, "parent": g})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": a, "to": b}));
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "top"}));
+    u.frames(2, Vec::new);
+    assert_eq!(saved_count(&u), 2);
+    // Focused on a's frame: its side measurement stays, the one out to b's frame goes.
+    u.run("dev.focus", json!({"id": f}));
+    u.frames(2, Vec::new);
+    assert_eq!(saved_count(&u), 1);
+}
+
+/// How many kept measurements show their lines.
+fn saved_count(u: &Ui) -> usize {
+    let mut seen: Vec<crate::dev_mode::Picked> = Vec::new();
+    for (l, _) in crate::dev_mode::saved_lines(&u.app) {
+        if !seen.contains(&l.what) {
+            seen.push(l.what);
+        }
+    }
+    seen.len()
+}
+
+#[test]
+fn a_drag_along_a_measurement_keeps_its_offset() {
+    let (mut u, _, a, on_line) = line_over_a_layer();
+    u.run("devMode.editMeasurement", json!({"from": a, "index": 0, "offset": 0.5}));
+    u.frames(2, Vec::new);
+    // The line runs down the screen: dragged along itself, it doesn't move across.
+    drag(&mut u, on_line, on_line + egui::vec2(0.0, 12.0));
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().measurements[0].offset, 0.5);
+}
+
 #[test]
 fn a_press_on_a_line_after_a_pan_before_it_is_drawn_again_picks_the_line() {
     let (mut u, under, a, on_line) = line_over_a_layer();
@@ -1014,8 +1243,11 @@ fn a_drag_let_go_off_the_canvas_lands_where_it_left_it() {
     let mut u = Ui::new(s);
     u.run("devMode.addMeasurement", json!({"from": a, "side": "left"}));
     u.frames(2, Vec::new);
+    let zoom = u.app.session.ds().unwrap().view.zoom;
     let line = kept_line(&u, |_| true);
     u.button(line, true);
+    // Two places on the canvas, the second the last: the drop is there, not at the first.
+    u.frame(vec![egui::Event::PointerMoved(line + egui::vec2(80.0, 0.0))]);
     u.frame(vec![egui::Event::PointerMoved(line + egui::vec2(30.0, 0.0))]);
     // Out over the panel on the left, and let go there.
     let outside = egui::pos2(u.app.canvas.rect.min.x - 20.0, line.y);
@@ -1023,7 +1255,7 @@ fn a_drag_let_go_off_the_canvas_lands_where_it_left_it() {
     u.button(outside, false);
     u.frames(2, Vec::new);
     let m = &u.app.session.doc().unwrap().node(a).unwrap().measurements[0];
-    assert!(m.offset > 0.0, "kept where the pointer last was on the canvas: {}", m.offset);
+    assert!((m.offset - 30.0 / zoom).abs() <= 1.0, "kept where the pointer last was on the canvas: {} at zoom {zoom}", m.offset);
     assert!(!crate::dev_mode::pressing(&u.app));
 }
 

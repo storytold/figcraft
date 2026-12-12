@@ -163,7 +163,7 @@ pub struct LineOf {
 /// index) on the canvas, with a print of what it is that moving it (or relabelling a measurement)
 /// leaves alone, to find it again when an edit elsewhere moves it in its list. A note's print
 /// counts the same notes before it on its layer, so two alike stay apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Picked {
     Annotation(NodeId, usize, u64),
     Measurement(NodeId, usize, u64),
@@ -252,6 +252,11 @@ fn follow(app: &mut FigApp) {
     let (doc, dev) = (&ds.doc, &mut app.ui.dev);
     if dev.held_in.replace(ds.uid).is_some_and(|uid| uid != ds.uid) {
         (dev.picked, dev.press, dev.menu, dev.label_edit, dev.gone) = (None, None, None, None, None);
+    }
+    // Editing a vector's points or a text: its keys (Delete among them) are the editor's, so the
+    // pick made before (the layer selected with it) goes.
+    if ds.vector_edit.is_some() || ds.text_edit.is_some() {
+        (dev.picked, dev.gone) = (None, None);
     }
     // An edit to the file since the last look: a note with a twin may now be the other one.
     let edited = !std::ptr::eq(dev.doc_seen.as_ptr(), Arc::as_ptr(&ds.doc));
@@ -456,7 +461,9 @@ pub fn refresh_measurements(app: &mut FigApp) {
 /// Whether measurement `m` shows: both its layers shown, and in the focus view inside its frame.
 fn measurement_shown(ds: &figcraft_engine::DocState, m: &Placed) -> bool {
     let shown = |id: NodeId| drawn(&ds.doc, id);
-    shown(m.from) && m.measurement.to.is_none_or(shown) && ds.focused().is_none_or(|f| ds.doc.is_ancestor(f, m.from))
+    // In the focus view both its layers are inside the frame (a side measurement has one).
+    let inside = |f: NodeId| ds.doc.is_ancestor(f, m.from) && m.measurement.to.is_none_or(|to| ds.doc.is_ancestor(f, to));
+    shown(m.from) && m.measurement.to.is_none_or(shown) && ds.focused().is_none_or(inside)
 }
 
 /// Whether layer `id` is drawn: it and every layer around it shown (a hidden frame hides all in it).
@@ -585,7 +592,7 @@ fn stale_under(app: &FigApp, pos: Pos2) -> bool {
 }
 
 /// Where a primary button went up this frame, if it did.
-fn released_at(ctx: &egui::Context) -> Option<Pos2> {
+pub(crate) fn released_at(ctx: &egui::Context) -> Option<Pos2> {
     ctx.input(|i| {
         i.events.iter().rev().find_map(|e| match e {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
@@ -595,12 +602,13 @@ fn released_at(ctx: &egui::Context) -> Option<Pos2> {
 }
 
 /// Measurement `what` with its lines dragged `by` (screen) along `across`, the way the line that
-/// was grabbed moves across itself: its offset (whole page units) and its lines there.
+/// was grabbed moves across itself: its offset moved by whole page units (a drag along the line
+/// leaves it as it was) and its lines there.
 fn moved_measurement(app: &FigApp, what: Picked, by: Vec2, across: Vec2) -> Option<(f64, Vec<Guide>)> {
     let ds = app.session.ds().ok()?;
     let m = app.ui.dev.measured.iter().find(|m| placed_pick(m) == what)?;
-    let d = f64::from(by.dot(across)) / ds.view.zoom.max(1e-6);
-    let offset = (m.measurement.offset + d).round().clamp(-dev_measurements::MAX_OFFSET, dev_measurements::MAX_OFFSET);
+    let d = (f64::from(by.dot(across)) / ds.view.zoom.max(1e-6)).round();
+    let offset = (m.measurement.offset + d).clamp(-dev_measurements::MAX_OFFSET, dev_measurements::MAX_OFFSET);
     let moved = Measurement { offset, ..m.measurement.clone() };
     Some((offset, dev_measurements::lines(&ds.doc, m.from, &moved)))
 }
@@ -622,30 +630,14 @@ fn pick(app: &mut FigApp, what: Picked) {
 pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
     follow(app);
     let (pressed, down, secondary) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_pressed()));
-    if let Some(mut p) = app.ui.dev.press.take() {
-        // Where the pointer is, or where this frame let go: the drop lands there.
-        let pos = if down { pos } else { released_at(ctx).unwrap_or(pos) };
-        p.moved |= (pos - p.from).length() > DRAG_SLOP;
-        p.at = pos;
-        if down {
-            if p.moved {
-                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                if let Picked::Measurement(..) = p.what {
-                    app.ui.dev.preview = moved_measurement(app, p.what, pos - p.from, p.across).map(|m| m.1).unwrap_or_default();
-                }
-            }
-            app.ui.dev.press = Some(p);
-        } else {
-            app.ui.dev.preview.clear();
-            if p.moved {
-                drop_moved(app, p);
-            } else if let Picked::Measurement(..) = p.what
-                && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
-            {
-                app.ui.dev.label_edit = label_edit_of(app, p.what, p.line);
-            }
-        }
+    if let Some(p) = app.ui.dev.press.take() {
+        follow_press(app, ctx, p, pos, down);
         return true;
+    }
+    // A fresh right press makes its own claim: one left over from a release off the canvas (where
+    // this isn't asked) goes.
+    if secondary {
+        app.ui.dev.right_held = false;
     }
     // Only the Move tool takes a press or the hover: every other tool (a shape, the pen, a new
     // measurement, the hand) keeps its press, even over a callout or a kept measurement, and lets
@@ -659,6 +651,11 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
         if right_released {
             return true;
         }
+    }
+    // A right release whose press wasn't taken here is the canvas's (its menu opens then), even
+    // over a callout or a kept measurement.
+    if right_released && !pressed && !secondary {
+        return false;
     }
     if app.session.tool.tool != figcraft_engine::ToolId::Move && (pressed || !secondary) {
         if pressed {
@@ -694,12 +691,110 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
         pick(app, what);
     }
     if pressed {
-        app.ui.dev.press = Some(Press { what, from: pos, at: pos, origin, line, across, moved: false });
+        let p = Press { what, from: pos, at: pos, origin, line, across, moved: false };
+        if down {
+            app.ui.dev.press = Some(p);
+        } else {
+            // Pressed and let go in this one frame: settled where it was let go, not left to the
+            // next frame's pointer.
+            follow_press(app, ctx, p, pos, false);
+        }
     } else if secondary {
         app.ui.dev.menu = Some((pos, what, line, ctx.cumulative_frame_nr()));
         app.ui.dev.right_held = true;
     }
     true
+}
+
+/// Press `p` on a callout or measurement this frame, the pointer at `pos` and the button `down`
+/// or not: dragged on, or let go (dropped where it was moved to, or a double-click on a label).
+fn follow_press(app: &mut FigApp, ctx: &egui::Context, mut p: Press, pos: Pos2, down: bool) {
+    // Where the pointer is, or where this frame let go: the drop lands there (let go off the
+    // canvas: where it last was on it).
+    let pos = match (down, released_at(ctx)) {
+        (true, _) | (false, None) => pos,
+        (false, Some(r)) if app.canvas.rect.contains(r) => r,
+        (false, Some(_)) => p.at,
+    };
+    p.moved |= (pos - p.from).length() > DRAG_SLOP;
+    p.at = pos;
+    if down {
+        if p.moved {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Picked::Measurement(..) = p.what {
+                app.ui.dev.preview = moved_measurement(app, p.what, pos - p.from, p.across).map(|m| m.1).unwrap_or_default();
+            }
+        }
+        app.ui.dev.press = Some(p);
+    } else {
+        app.ui.dev.preview.clear();
+        if p.moved {
+            drop_moved(app, p);
+        } else if let Picked::Measurement(..) = p.what
+            && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+        {
+            app.ui.dev.label_edit = label_edit_of(app, p.what, p.line);
+        }
+    }
+}
+
+/// The keyboard's way to the callouts and kept measurements drawn this frame: each is a stop in
+/// the window's Tab order (after the canvas) and a node for assistive technology, named by what
+/// it shows and selected while picked. Taking the keyboard picks it; then Delete or Backspace
+/// removes it, Enter edits a measurement's label, Shift+F10 or the Menu key opens its menu and
+/// Escape lets it go, each giving the keyboard back to the canvas where it ends there.
+pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
+    let Ok(ds) = app.session.ds() else { return };
+    let dev = &app.ui.dev;
+    let mut stops: Vec<(Rect, Picked, usize, String)> = Vec::new();
+    for (r, what) in &dev.callouts {
+        let Picked::Annotation(id, k, _) = *what else { continue };
+        let label = ds.doc.node(id).and_then(|n| n.annotations.get(k)).map(|a| a.label.clone()).unwrap_or_default();
+        stops.push((*r, *what, 0, trf("{label}, annotation", &[("label", &label)])));
+    }
+    // A measurement once, at its first label drawn.
+    let measured = &dev.measured;
+    for (r, l) in dev.labels.borrow().iter() {
+        if stops.iter().any(|s| s.1 == l.what) {
+            continue;
+        }
+        let label = measured.iter().find(|m| placed_pick(m) == l.what).and_then(|m| m.lines.get(l.line)?.label.clone()).unwrap_or_default();
+        stops.push((*r, l.what, l.line, trf("{label}, measurement", &[("label", &label)])));
+    }
+    let picked = dev.picked.as_ref().map(|p| p.0);
+    let canvas = crate::a11y::canvas_id(ui.ctx());
+    for (rect, what, line, name) in stops {
+        let resp = ui.interact(rect, Id::unique(("dev_overlay_stop", what)), Sense::focusable_noninteractive());
+        crate::a11y::list_item(&resp, &name, picked == Some(what));
+        if resp.gained_focus() {
+            pick(app, what);
+        }
+        if !resp.has_focus() {
+            continue;
+        }
+        let (delete, enter, menu, escape) = ui.input_mut(|i| {
+            let none = egui::Modifiers::NONE;
+            (
+                i.consume_key(none, Key::Delete) || i.consume_key(none, Key::Backspace),
+                i.consume_key(none, Key::Enter),
+                i.consume_key(egui::Modifiers::SHIFT, Key::F10) || i.consume_key(none, Key::Menu),
+                i.consume_key(none, Key::Escape),
+            )
+        });
+        if menu {
+            app.ui.dev.menu = Some((rect.center(), what, line, ui.ctx().cumulative_frame_nr()));
+        } else if enter && matches!(what, Picked::Measurement(..)) {
+            app.ui.dev.label_edit = label_edit_of(app, what, line);
+        } else if delete || escape {
+            if delete {
+                remove(app, what);
+            }
+            app.ui.dev.picked = None;
+            if let Some(c) = canvas {
+                ui.memory_mut(|m| m.request_focus(c));
+            }
+        }
+    }
 }
 
 /// Whether a callout or measurement is being pressed or dragged (it keeps the pointer).
@@ -728,6 +823,10 @@ pub fn label_line(app: &FigApp) -> Option<usize> {
 /// A callout or measurement let go off the canvas (over a panel, or outside the window) lands
 /// where the pointer last was on the canvas.
 pub fn end_released(app: &mut FigApp, ctx: &egui::Context) {
+    // So does a right press taken here: its release off the canvas ends the claim.
+    if !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)) {
+        app.ui.dev.right_held = false;
+    }
     if app.ui.dev.press.is_none() || ctx.input(|i| i.pointer.primary_down()) {
         return;
     }

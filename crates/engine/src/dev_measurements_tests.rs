@@ -172,6 +172,32 @@ fn an_edge_measurement_whose_sides_come_to_line_up_stays_as_a_marker() {
 }
 
 #[test]
+fn a_measurement_started_in_one_file_keeps_nothing_in_another() {
+    use crate::tools::{PointerEvent, PointerKind};
+    // Two files built the same way: the same layer ids.
+    let mut s = Session::empty();
+    let mut made = Vec::new();
+    for name in ["A", "B"] {
+        ok(&mut s, "file.new", json!({"name": name}));
+        let f = id_of(&ok(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 100}))["id"]).unwrap();
+        made.push(rect(&mut s, 20.0, 50.0, Some(f)));
+    }
+    assert_eq!(made[0], made[1]);
+    let a = made[0];
+    ok(&mut s, "doc.switch", json!({"index": 0}));
+    ok(&mut s, "tool.measure", json!({}));
+    // Pressed on a in A, let go (a click) after B shows.
+    s.pointer(&PointerEvent::at(PointerKind::Down, 45.0, 21.0, 1.0)).unwrap();
+    ok(&mut s, "doc.switch", json!({"index": 1}));
+    s.pointer(&PointerEvent::at(PointerKind::Up, 45.0, 21.0, 1.0)).unwrap();
+    assert!(s.docs.iter().all(|d| d.doc.node(a).is_some_and(|n| n.measurements.is_empty())), "nothing is kept in either");
+    // A fresh click in B still measures there.
+    s.pointer(&PointerEvent::at(PointerKind::Down, 45.0, 21.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, 45.0, 21.0, 1.0)).unwrap();
+    assert_eq!(s.doc().unwrap().node(a).unwrap().measurements.len(), 1);
+}
+
+#[test]
 fn the_measurement_tool_measures_what_it_is_dragged_across() {
     use crate::tools::{PointerEvent, PointerKind};
     let (mut s, f, a, b) = setup();

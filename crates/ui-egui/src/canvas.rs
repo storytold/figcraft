@@ -508,6 +508,13 @@ impl FigApp {
         let (sx, sy) = ds.view.page_to_screen(x, y);
         pos2(self.canvas.rect.min.x + sx as f32, self.canvas.rect.min.y + sy as f32)
     }
+    /// [`Self::to_screen`] kept in `f64`, for a point that may be far off screen (cut to the view
+    /// before it becomes a `Pos2`).
+    pub fn to_screen_f64(&self, x: f64, y: f64) -> (f64, f64) {
+        let Ok(ds) = self.session.ds() else { return (0.0, 0.0) };
+        let (sx, sy) = ds.view.page_to_screen(x, y);
+        (f64::from(self.canvas.rect.min.x) + sx, f64::from(self.canvas.rect.min.y) + sy)
+    }
     pub fn to_page(&self, p: Pos2) -> Point {
         let Ok(ds) = self.session.ds() else { return Point::ZERO };
         let (x, y) = ds.view.screen_to_page(f64::from(p.x - self.canvas.rect.min.x), f64::from(p.y - self.canvas.rect.min.y));
@@ -722,6 +729,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     crate::dev_mode::draw(app, &painter);
     crate::dev_mode::label_editor(app, &ctx);
+    crate::dev_mode::focus_stops(app, ui);
     crate::dev_mode::menu(app, &ctx);
     crate::handles::draw(app, &painter);
     crate::board_facilitate::badges(app, &painter);

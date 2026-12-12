@@ -345,10 +345,11 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     app.canvas.space_pan = space && !moving;
     app.canvas.space_keep = space_keep && moving;
     // A callout or kept measurement being dragged has the pointer until it is let go, over a
-    // spacing handle, a comment pin or anything else on the canvas.
+    // spacing handle, a comment pin or anything else on the canvas. Let go this frame, it goes
+    // where it was let go (off the canvas: where it was last on it), wherever the pointer went next.
     if !app.canvas.dragging
         && crate::dev_mode::pressing(app)
-        && let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p))
+        && let Some(pos) = crate::dev_mode::released_at(&ctx).or(hover_pos).filter(|p| app.canvas.rect.contains(*p))
         && crate::dev_mode::input(app, &ctx, pos)
     {
         return false;
@@ -416,6 +417,14 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     }
     // Annotation callouts and kept measurements: picked, dragged, relabelled, removed.
     if !app.canvas.dragging && resp.hovered() && crate::dev_mode::input(app, &ctx, pos) {
+        // They have the pointer: what the tool showed for it before (a hover distance, the layer
+        // it would pick) goes, as when it leaves the canvas.
+        left(app);
+        if let Ok(ds) = app.session.ds_mut()
+            && ds.hover.is_some()
+        {
+            ds.hover = None;
+        }
         return false;
     }
     if !app.canvas.dragging && resp.hovered() && crate::guides::input(app, &ctx, pos) {

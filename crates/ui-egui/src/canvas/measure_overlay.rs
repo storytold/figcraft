@@ -30,7 +30,8 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
     let mut lines_drawn = Vec::new();
     let kept = crate::dev_mode::saved_lines(app).map(|(l, g)| (Some(l), g));
     for (owner, g) in ov.guides.iter().map(|g| (None, g)).chain(kept) {
-        let (a, b) = (app.to_screen(g.x0, g.y0), app.to_screen(g.x1, g.y1));
+        // Projected and cut in `f64`: far off screen, `f32` would round both ends to one point.
+        let (a, b) = (app.to_screen_f64(g.x0, g.y0), app.to_screen_f64(g.x1, g.y1));
         let Some((a, b)) = clip_segment(a, b, view) else { continue };
         if g.x0 == g.x1 && g.y0 == g.y1 {
             for d in [vec2(4.0, 4.0), vec2(4.0, -4.0)] {
@@ -61,11 +62,12 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
     crate::dev_mode::labels_drawn(app, hits, lines_drawn);
 }
 
-/// The part of the segment from `a` to `b` inside `r`, if any.
-fn clip_segment(a: Pos2, b: Pos2, r: Rect) -> Option<(Pos2, Pos2)> {
-    let d = b - a;
-    let (mut t0, mut t1) = (0.0f32, 1.0f32);
-    for (p, q) in [(-d.x, a.x - r.min.x), (d.x, r.max.x - a.x), (-d.y, a.y - r.min.y), (d.y, r.max.y - a.y)] {
+/// The part of the segment from `a` to `b` (screen points in `f64`) inside `r`, if any.
+fn clip_segment(a: (f64, f64), b: (f64, f64), r: Rect) -> Option<(Pos2, Pos2)> {
+    let d = (b.0 - a.0, b.1 - a.1);
+    let (x0, x1, y0, y1) = (f64::from(r.min.x), f64::from(r.max.x), f64::from(r.min.y), f64::from(r.max.y));
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q) in [(-d.0, a.0 - x0), (d.0, x1 - a.0), (-d.1, a.1 - y0), (d.1, y1 - a.1)] {
         if p == 0.0 {
             if q < 0.0 {
                 return None;
@@ -76,7 +78,8 @@ fn clip_segment(a: Pos2, b: Pos2, r: Rect) -> Option<(Pos2, Pos2)> {
             t1 = t1.min(q / p);
         }
     }
-    (t0 <= t1).then(|| (a + d * t0, a + d * t1))
+    let at = |t: f64| pos2((a.0 + d.0 * t) as f32, (a.1 + d.1 * t) as f32);
+    (t0 <= t1).then(|| (at(t0), at(t1)))
 }
 
 /// Label boxes for lines `(a, b, label size)` in screen space: centred on the line when it is long
@@ -127,10 +130,21 @@ mod tests {
     fn lines_are_cut_to_the_view() {
         let view = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
         // Dragged far off, or zoomed far in: only the part on screen is left to dash.
-        let (a, b) = clip_segment(pos2(-1e7, 50.0), pos2(1e7, 50.0), view).unwrap();
+        let (a, b) = clip_segment((-1e7, 50.0), (1e7, 50.0), view).unwrap();
         assert!(view.expand(2.0).contains(a) && view.expand(2.0).contains(b) && b.x - a.x > 90.0, "{a:?} {b:?}");
-        assert!(clip_segment(pos2(-50.0, 200.0), pos2(500.0, 200.0), view).is_none());
-        assert_eq!(clip_segment(pos2(10.0, 10.0), pos2(20.0, 30.0), view), Some((pos2(10.0, 10.0), pos2(20.0, 30.0))));
+        assert!(clip_segment((-50.0, 200.0), (500.0, 200.0), view).is_none());
+        assert_eq!(clip_segment((10.0, 10.0), (20.0, 30.0), view), Some((pos2(10.0, 10.0), pos2(20.0, 30.0))));
+    }
+
+    #[test]
+    fn a_line_far_off_both_ends_still_crosses_the_view() {
+        // Ends a hundred billion pixels out either side: what crosses the view is still there.
+        let view = Rect::from_min_max(pos2(-4.0, 0.0), pos2(804.0, 600.0));
+        let (a, b) = clip_segment((-1.024e11, 300.0), (1.024e11, 300.0), view).expect("on screen");
+        assert!(b.x - a.x > 800.0, "{a:?} {b:?}");
+        // So does a slanted one.
+        let (a, b) = clip_segment((-1.024e11, -1.024e11 + 300.0), (1.024e11, 1.024e11 + 300.0), view).expect("on screen");
+        assert!((b - a).length() > 100.0, "{a:?} {b:?}");
     }
 
     const SIZE: egui::Vec2 = vec2(24.0, 14.0);

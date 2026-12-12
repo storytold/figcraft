@@ -583,11 +583,14 @@ pub(crate) enum Gesture {
     CommentArea {
         start: Point,
     },
-    /// The Measurement tool, pressed at `start` on side `side` of layer `from`.
+    /// The Measurement tool, pressed at `start` on side `side` of layer `from`, on page `page` of
+    /// document `doc` (its uid).
     Measure {
         from: NodeId,
         side: figcraft_doc::Side,
         start: Point,
+        doc: u64,
+        page: NodeId,
     },
     /// The tape tool: laying a strip from `start` in document `doc` (its uid), shown as `preview`
     /// (the strip's id there) meanwhile.

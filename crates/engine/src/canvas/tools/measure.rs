@@ -60,10 +60,22 @@ impl Session {
     /// the measurement a release would keep, and the release keeps it.
     pub(crate) fn measure_pointer(&mut self, ev: &PointerEvent) -> Result<()> {
         self.tool.overlay.cursor = Cursor::Crosshair;
+        // A measurement started in another document or on another page (switched to since) is
+        // over: its layer is not this one's, even with the same id.
+        if let Gesture::Measure { doc, page, .. } = self.tool.gesture
+            && self.ds().is_ok_and(|d| d.uid != doc || d.page != page)
+        {
+            self.tool.gesture = Gesture::None;
+            self.tool.overlay.guides.clear();
+            self.tool.overlay.measure_box = None;
+            if matches!(ev.kind, PointerKind::Up | PointerKind::DoubleClick) {
+                return Ok(());
+            }
+        }
         match ev.kind {
             PointerKind::Hover | PointerKind::Move => {
                 let (mut guides, mut outline) = (Vec::new(), None);
-                if let Gesture::Measure { from, side, start } = self.tool.gesture {
+                if let Gesture::Measure { from, side, start, .. } = self.tool.gesture {
                     if let Some(m) = self.measure_target(ev, from, side, start) {
                         let doc = &self.ds()?.doc;
                         guides = lines(doc, from, &m);
@@ -78,11 +90,12 @@ impl Session {
             }
             PointerKind::Down => {
                 if let Some((from, b)) = self.measure_hit(ev) {
-                    self.tool.gesture = Gesture::Measure { from, side: nearest_side(b, ev.p(), None), start: ev.p() };
+                    let (doc, page) = self.ds().map(|d| (d.uid, d.page))?;
+                    self.tool.gesture = Gesture::Measure { from, side: nearest_side(b, ev.p(), None), start: ev.p(), doc, page };
                 }
             }
             PointerKind::Up | PointerKind::DoubleClick => {
-                let Gesture::Measure { from, side, start } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
+                let Gesture::Measure { from, side, start, .. } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
                 self.tool.overlay.guides.clear();
                 self.tool.overlay.measure_box = None;
                 // Sides that line up have no distance to keep.
