@@ -460,14 +460,55 @@ fn guid_rejected(error: &str) -> bool {
     error.contains("unknown field") && error.contains("guid")
 }
 
+/// Whether this engine build has already rejected the `guid` field. Set on the
+/// first rejection (see [`node_get`]) and never cleared within the process: guid
+/// support is a property of the running engine build, not of any document, and
+/// this panel's guest instance is long-lived, so remembering it here — instead of
+/// re-paying a rejected read + retry on every layer (10,000 layers would burn
+/// ~30,000 host imports of the 100,000 callback budget) — is both safe and
+/// sufficient. A new process/instance starts unknown again and re-learns once;
+/// nothing is persisted, for the same reason the checked scope is not (see
+/// [`CHECKED`]). `None` tokens on a guid-less engine: the token gate stays off.
+static GUID_UNSUPPORTED: Mutex<bool> = Mutex::new(false);
+
+fn guid_unsupported() -> bool {
+    match GUID_UNSUPPORTED.lock() {
+        Ok(flag) => *flag,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
+}
+
+fn remember_guid_unsupported() {
+    match GUID_UNSUPPORTED.lock() {
+        Ok(mut flag) => *flag = true,
+        Err(poisoned) => *poisoned.into_inner() = true,
+    }
+}
+
+/// Test-only: forget the learned capability between guid tests sharing one process
+/// (production never clears it — see [`GUID_UNSUPPORTED`]).
+#[cfg(test)]
+fn clear_guid_unsupported_cache() {
+    match GUID_UNSUPPORTED.lock() {
+        Ok(mut flag) => *flag = false,
+        Err(poisoned) => *poisoned.into_inner() = false,
+    }
+}
+
 /// One `node.get` for layer `id` with `fields` (guid included by the caller where a
-/// token is being recorded): if a guid-less engine rejects the field, the same
-/// read is repeated once without it, degrading the token to `None` instead of
-/// failing the scan.
+/// token is being recorded): on a guid-less engine the first such read is rejected,
+/// remembered ([`GUID_UNSUPPORTED`]), and repeated once without the field; every
+/// later read in this instance goes guid-less directly — at most one wasted pair
+/// of imports per instance instead of per layer. The token degrades to `None`
+/// instead of failing the scan.
 fn node_get(engine: EngineCall, id: u64, fields: &[&str]) -> Result<Value> {
-    match engine("node.get", &json!({"id": id, "fields": fields})) {
-        Err(error) if fields.contains(&"guid") && guid_rejected(&error) => {
-            let fields: Vec<&str> = fields.iter().copied().filter(|field| *field != "guid").collect();
+    let wants_guid = fields.contains(&"guid");
+    let effective: Vec<&str> =
+        if wants_guid && guid_unsupported() { fields.iter().copied().filter(|field| *field != "guid").collect() } else { fields.to_vec() };
+    match engine("node.get", &json!({"id": id, "fields": effective})) {
+        Err(error) if effective.contains(&"guid") && guid_rejected(&error) => {
+            remember_guid_unsupported();
+            let fields: Vec<&str> = effective.iter().copied().filter(|field| *field != "guid").collect();
             engine("node.get", &json!({"id": id, "fields": fields}))
         }
         reply => reply,
@@ -2706,6 +2747,24 @@ mod tests {
         }
     }
 
+    /// How many fake `node.get` calls asked for the `guid` field (the wasted-import
+    /// meter for the capability cache: at most one per instance on legacy engines).
+    static FAKE_GUID_REQUESTS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+    fn reset_guid_requests() {
+        match FAKE_GUID_REQUESTS.lock() {
+            Ok(mut guard) => *guard = 0,
+            Err(poisoned) => *poisoned.into_inner() = 0,
+        }
+    }
+
+    fn guid_request_count() -> usize {
+        match FAKE_GUID_REQUESTS.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
     fn set_fake_kids_shape(shape: u8) {
         match FAKE_KIDS_SHAPE.lock() {
             Ok(mut guard) => *guard = shape,
@@ -2995,6 +3054,7 @@ mod tests {
         set_fake_kids_shape(0);
         set_doc_list_fails(false);
         set_guid_legacy(false);
+        reset_guid_requests();
     }
 
     fn set_current_page(id: u64) {
@@ -3072,6 +3132,12 @@ mod tests {
                     .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.to_string()).collect())
                     .unwrap_or_default();
                 let kids_only = fields.len() == 1 && fields[0] == "children";
+                if fields.iter().any(|f| f == "guid") {
+                    match FAKE_GUID_REQUESTS.lock() {
+                        Ok(mut guard) => *guard += 1,
+                        Err(poisoned) => *poisoned.into_inner() += 1,
+                    }
+                }
                 // Legacy engine: `guid` is an unknown field (validation runs before
                 // the lookup, like the real engine's).
                 let guid_legacy = match FAKE_GUID_LEGACY.lock() {
@@ -3978,6 +4044,7 @@ mod tests {
         // with token c…. Only the guid gate can tell — heart counts changed and
         // never reaches rename, steps (same token) still renames.
         let _guard = scope_lock();
+        super::clear_guid_unsupported_cache();
         fake_seed(29);
         let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
             panic!("the fake capture scan should answer, not fail");
@@ -4003,6 +4070,7 @@ mod tests {
         // the gate stays off, and the same-slot impostor renames — the documented
         // pre-#3604 boundary on engines/layers without a token.
         let _guard = scope_lock();
+        super::clear_guid_unsupported_cache();
         fake_seed(29);
         set_guid_legacy(true);
         let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
@@ -4017,6 +4085,49 @@ mod tests {
         };
         assert_eq!(result["renamed"].as_u64(), Some(2), "without tokens the impostor is indistinguishable and renames");
         assert_eq!(recorded_renames(), [11, 12]);
+        super::clear_guid_unsupported_cache();
+    }
+
+    #[test]
+    fn guid_support_is_remembered_after_the_first_rejection() {
+        // Legacy fake engine: the first guid read is rejected and retried guid-less;
+        // the capability is then remembered for the instance, so of the next reads
+        // none asks for `guid` again — at most one wasted pair per instance, not
+        // two imports per layer.
+        let _guard = scope_lock();
+        super::clear_guid_unsupported_cache();
+        fake_seed(29);
+        set_guid_legacy(true);
+        for id in [10u64, 11, 12, 77, 10, 11, 12, 77] {
+            let Ok(node) = super::node_get(fake_engine, id, &["name", "guid"]) else {
+                panic!("id {id}: the guid-less retry should answer");
+            };
+            assert!(node["guid"].is_null(), "id {id}: no token on a legacy engine");
+        }
+        assert_eq!(guid_request_count(), 1, "only the first read asked for guid (and was rejected once)");
+        assert!(super::guid_unsupported(), "the rejection is remembered");
+        super::clear_guid_unsupported_cache();
+    }
+
+    #[test]
+    fn a_successful_guid_read_never_sets_the_unsupported_flag() {
+        // Guid-capable fake engine: every read asks for the field, tokens come back,
+        // and the unsupported flag is never set.
+        let _guard = scope_lock();
+        super::clear_guid_unsupported_cache();
+        fake_seed(29);
+        for id in [10u64, 11, 12, 77, 10, 11, 12, 77] {
+            let Ok(_) = super::node_get(fake_engine, id, &["name", "guid"]) else {
+                panic!("id {id}: a guid-capable read should answer");
+            };
+        }
+        assert_eq!(guid_request_count(), 8, "every read asked for guid");
+        assert!(!super::guid_unsupported(), "no rejection, no flag");
+        let Ok(heart) = super::node_get(fake_engine, 12, &["name", "guid"]) else {
+            panic!("the guid read should answer");
+        };
+        assert_eq!(heart["guid"].as_str(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        super::clear_guid_unsupported_cache();
     }
 
     #[test]
