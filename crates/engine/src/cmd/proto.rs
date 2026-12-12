@@ -1,8 +1,10 @@
 //! Prototype commands: interactions, flows, settings, presenting.
 
+use std::collections::BTreeSet;
+
 use figcraft_doc::proto::{
-    Action, DeviceRotation, Easing, Expr, Flow, Interaction, MAX_DELAY_MS, MAX_EXPR_DEPTH, OverlayPosition, PrototypeSettings, Transition, Trigger,
-    walk_mut,
+    Action, DeviceRotation, Easing, Expr, Flow, Interaction, MAX_DELAY_MS, MAX_DURATION_MS, MAX_EXPR_DEPTH, OverlayPosition, PrototypeSettings,
+    Transition, Trigger, noun, walk_mut,
 };
 use figcraft_doc::{Document, NodeId, NodeKind, VariableValue, Variables};
 use serde_json::{Value, json};
@@ -30,11 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("proto.interaction.remove", "Remove interaction", "{id?, index}", true, |s, p| {
             let cmd = "proto.interaction.remove";
-            let k = req_num(cmd, p, "index")?;
-            if !(0.0..1e9).contains(&k) || k.fract() != 0.0 {
-                return Err(bad(cmd, "`index` must be a whole number in 0..1e9"));
-            }
-            let k = k as usize;
+            let k = index(cmd, p)?;
             let mut hit = false;
             for i in req_targets(cmd, s, p)? {
                 let n = s.doc_mut()?.get_mut(i)?;
@@ -51,9 +49,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.interaction.set",
             "Edit interaction",
-            "{id?, index, interaction? {..} (replaces it whole), trigger?, action? (first action), actions?, transition?, durationMs? | duration_ms?, easing?, delayMs? | delay_ms?}  patch fields on top of the current interaction (or of interaction)",
+            "{id?, index, interaction? {..} (replaces it whole), trigger?, action? (first action), actions?, transition?, durationMs? | duration_ms?, easing?, delayMs? | delay_ms?}  patch fields on top of the current interaction (or of interaction); a duration, easing or delay given here replaces the variable bound to it",
             true,
             set
+        ),
+        spec!(
+            "proto.interaction.bind",
+            "Bind variable to interaction timing",
+            "{id?, index, field duration|delay|easing, variable (name or id; null unbinds)}  duration and delay take a number variable (milliseconds), easing an easing variable; the interaction takes the variable's value in its layer's modes, so a mode change (in the file or by a prototype action) re-times it",
+            true,
+            bind
         ),
         spec!("proto.flow.add", "Add flow starting point", "{start? (top-level frame id; default selection), name?}", true, |s, p| {
             let cmd = "proto.flow.add";
@@ -418,7 +423,52 @@ pub(crate) fn canonical_expr(vars: &Variables, e: &mut Expr, depth: usize) {
 }
 
 fn duration(p: &Value) -> Option<u32> {
-    num(p, "durationMs").or_else(|| num(p, "duration_ms")).map(|d| d.clamp(0.0, 60_000.0) as u32)
+    num(p, "durationMs").or_else(|| num(p, "duration_ms")).map(|d| d.clamp(0.0, f64::from(MAX_DURATION_MS)) as u32)
+}
+
+/// The interaction a command names by its place in the layer's list (`index`).
+fn index(cmd: &str, p: &Value) -> Result<usize> {
+    let k = req_num(cmd, p, "index")?;
+    if !(0.0..1e9).contains(&k) || k.fract() != 0.0 {
+        return Err(bad(cmd, "`index` must be a whole number in 0..1e9"));
+    }
+    Ok(k as usize)
+}
+
+/// `proto.interaction.bind`: the variable is checked (it exists and has the type the field takes)
+/// before any layer changes; the field takes its value at once.
+fn bind(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "proto.interaction.bind";
+    let k = index(cmd, p)?;
+    let field = string(p, "field").unwrap_or_default();
+    let kind = Interaction::bindable(&field).ok_or_else(|| bad(cmd, "field: duration|delay|easing"))?;
+    let var = match get(p, "variable") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let doc = s.doc()?;
+            let id = super::variables::resolve_strict(cmd, doc, v.as_str().ok_or_else(|| bad(cmd, "variable: a name or id"))?)?;
+            if doc.variables.get_by_id(&id).is_none_or(|v| v.kind != kind) {
+                return Err(bad(cmd, format!("{field} takes {} variable", noun(kind))));
+            }
+            Some(id)
+        }
+    };
+    let ids = req_targets(cmd, s, p)?;
+    let doc = s.doc_mut()?;
+    let mut hit = BTreeSet::new();
+    for i in ids {
+        let Some(it) = doc.get_mut(i)?.interactions.get_mut(k) else { continue };
+        match &var {
+            Some(v) => it.bound.insert(field.clone(), v.clone()),
+            None => it.bound.remove(&field),
+        };
+        hit.insert(i);
+    }
+    if hit.is_empty() {
+        return Err(bad(cmd, format!("no interaction {k}")));
+    }
+    super::styles::apply_bindings_to(doc, Some(&hit));
+    ok()
 }
 
 /// The delay of a mouse enter, leave, down or up trigger, or the hold time of a key/gamepad press
@@ -461,6 +511,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             duration_ms: duration(p).unwrap_or(300),
             easing: parse(cmd, p, "easing")?.unwrap_or_default(),
             delay_ms: 0,
+            bound: Default::default(),
         }
     } else {
         let trigger: Trigger = parse(cmd, p, "trigger")?.unwrap_or_default();
@@ -470,7 +521,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let transition: Transition = parse(cmd, p, "transition")?.unwrap_or_default();
         let easing: Easing = parse(cmd, p, "easing")?.unwrap_or_default();
-        Interaction { trigger, actions, transition, duration_ms: duration(p).unwrap_or(300), easing, delay_ms: 0 }
+        Interaction { trigger, actions, transition, duration_ms: duration(p).unwrap_or(300), easing, delay_ms: 0, bound: Default::default() }
     };
     let mut it = it;
     it.delay_ms = delay(cmd, p)?.unwrap_or(0);
@@ -489,11 +540,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "proto.interaction.set";
     let p = &super::proto_actions::with_expressions(cmd, &s.doc()?.variables, p)?;
-    let k = req_num(cmd, p, "index")?;
-    if !(0.0..1e9).contains(&k) || k.fract() != 0.0 {
-        return Err(bad(cmd, "`index` must be a whole number in 0..1e9"));
-    }
-    let k = k as usize;
+    let k = index(cmd, p)?;
     let whole: Option<Interaction> = parse(cmd, p, "interaction")?;
     let trigger: Option<Trigger> = parse(cmd, p, "trigger")?;
     let action: Option<Action> = parse(cmd, p, "action")?;
@@ -521,14 +568,18 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(t) = transition {
             it.transition = t;
         }
+        // A value set here sticks: the variable bound to the field would write its own back.
         if let Some(e) = easing {
             it.easing = e;
+            it.bound.remove("easing");
         }
         if let Some(d) = dur {
             it.duration_ms = d;
+            it.bound.remove("duration");
         }
         if let Some(d) = wait {
             it.delay_ms = d;
+            it.bound.remove("delay");
         }
         settle(&mut it);
         if it.actions.is_empty() {
@@ -644,6 +695,122 @@ mod tests {
         // A click has no hold: the time goes with the key trigger.
         s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "trigger": {"type": "onClick"}})).unwrap();
         assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0].delay_ms, 0);
+    }
+
+    #[test]
+    fn timing_follows_bound_variables_through_modes_edits_and_reopening() {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0);
+        let b = frame(&mut s, 200.0);
+        s.execute("variable.createCollection", &json!({"name": "Motion", "modes": ["Calm", "Lively"]})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Motion", "name": "speed", "type": "number", "values": {"Calm": 800, "Lively": 150}}))
+            .unwrap();
+        s.execute("variable.create", &json!({"collection": "Motion", "name": "curve", "type": "easing", "values": {"Calm": "linear", "Lively": {"customBezier": {"x1": 0.2, "y1": 0.0, "x2": 0.1, "y2": 1.0}}}}))
+            .unwrap();
+        s.execute("proto.interaction.add", &json!({"id": a, "dest": b, "trigger": {"type": "mouseEnter"}, "durationMs": 300})).unwrap();
+        let bind = |s: &mut Session, field: &str, var: Value| {
+            s.execute("proto.interaction.bind", &json!({"id": a, "index": 0, "field": field, "variable": var}))
+        };
+        // The variable must exist and have the type the field takes; the field must be one that binds.
+        assert!(bind(&mut s, "duration", json!("curve")).is_err());
+        assert!(bind(&mut s, "easing", json!("speed")).is_err());
+        assert!(bind(&mut s, "transition", json!("speed")).is_err());
+        assert!(bind(&mut s, "duration", json!("nothing")).is_err());
+        assert!(s.execute("proto.interaction.bind", &json!({"id": a, "index": 3, "field": "duration", "variable": "speed"})).is_err());
+        bind(&mut s, "duration", json!("speed")).unwrap();
+        bind(&mut s, "delay", json!("speed")).unwrap();
+        bind(&mut s, "easing", json!("curve")).unwrap();
+        let it = |s: &Session| s.doc().unwrap().node(a).unwrap().interactions[0].clone();
+        let calm = it(&s);
+        assert_eq!((calm.duration_ms, calm.delay_ms, calm.easing), (800, 800, Easing::Linear), "bound fields take the default mode's values at once");
+        // The frame switches to the other mode: the timing follows.
+        s.execute("variable.setMode", &json!({"collection": "Motion", "mode": "Lively", "ids": [a]})).unwrap();
+        let lively = it(&s);
+        assert!(lively.duration_ms < calm.duration_ms && lively.delay_ms < calm.delay_ms);
+        assert!(matches!(lively.easing, Easing::CustomBezier { .. }));
+        // Editing the variable's value in that mode re-times it too.
+        s.execute("variable.set", &json!({"variable": "speed", "mode": "Lively", "value": 400})).unwrap();
+        assert_eq!(it(&s).duration_ms, 400);
+        // Saved and reopened, the bindings are there and still resolve.
+        let path = std::env::temp_dir().join(format!("figcraft-interaction-bind-{}.figcraft", std::process::id()));
+        s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut back = Session::empty();
+        back.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let reopened = back.doc().unwrap().node(a).unwrap().interactions[0].clone();
+        assert_eq!(reopened, it(&s));
+        back.execute("variable.setMode", &json!({"collection": "Motion", "mode": "Calm", "ids": [a]})).unwrap();
+        assert_eq!(back.doc().unwrap().node(a).unwrap().interactions[0].duration_ms, 800);
+        // A duration typed in replaces its variable; the others stay bound.
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "durationMs": 120})).unwrap();
+        assert_eq!(it(&s).duration_ms, 120);
+        assert!(!it(&s).bound.contains_key("duration") && it(&s).bound.contains_key("easing"));
+        s.execute("variable.set", &json!({"variable": "speed", "mode": "Lively", "value": 600})).unwrap();
+        assert_eq!(it(&s).duration_ms, 120, "an unbound field keeps its own value");
+        // Deleting a variable keeps the value it gave; unbinding keeps the value too.
+        let shown = it(&s).delay_ms;
+        s.execute("variable.delete", &json!({"variable": "speed"})).unwrap();
+        assert_eq!((it(&s).delay_ms, it(&s).bound.contains_key("delay")), (shown, false));
+        bind(&mut s, "easing", Value::Null).unwrap();
+        assert!(it(&s).bound.is_empty());
+        assert!(matches!(it(&s).easing, Easing::CustomBezier { .. }));
+    }
+
+    /// Two tempos for one number variable: Calm 800, Lively 150.
+    fn speed(s: &mut Session) {
+        s.execute("variable.createCollection", &json!({"name": "Motion", "modes": ["Calm", "Lively"]})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Motion", "name": "speed", "type": "number", "values": {"Calm": 800, "Lively": 150}}))
+            .unwrap();
+    }
+
+    fn timed(s: &mut Session, id: NodeId, trigger: Value) {
+        s.execute("proto.interaction.add", &json!({"id": id, "trigger": trigger, "action": {"type": "back"}})).unwrap();
+        s.execute("proto.interaction.bind", &json!({"id": id, "index": 0, "field": "duration", "variable": "speed"})).unwrap();
+    }
+
+    #[test]
+    fn instances_time_their_interactions_in_their_own_modes_without_overriding() {
+        let mut s = Session::new();
+        speed(&mut s);
+        let card = frame(&mut s, 0.0);
+        let r = s.execute("node.create", &json!({"type": "rectangle", "x": 10, "y": 10, "width": 20, "height": 20, "parent": card})).unwrap();
+        let button = id_of(&r["id"]).unwrap();
+        timed(&mut s, card, json!({"type": "mouseEnter"}));
+        timed(&mut s, button, json!({"type": "onClick"}));
+        let main = id_of(&s.execute("component.create", &json!({"ids": [card]})).unwrap()["id"]).unwrap();
+        let holder = frame(&mut s, 400.0);
+        let inst = id_of(&s.execute("instance.create", &json!({"component": main, "parent": holder})).unwrap()["id"]).unwrap();
+        s.execute("variable.setMode", &json!({"collection": "Motion", "mode": "Lively", "ids": [holder]})).unwrap();
+        let doc = s.doc().unwrap();
+        let copy = doc.node(doc.node(inst).unwrap().children[0]).unwrap();
+        let (calm, lively) = (doc.node(button).unwrap().interactions[0].duration_ms, copy.interactions[0].duration_ms);
+        assert!(lively < calm, "the copy in the instance follows the instance's mode");
+        assert!(!copy.overrides.contains("interactions"), "a mode is no edit of the instance: {:?}", copy.overrides);
+        // An edit of the main's interaction still reaches the instance.
+        s.execute("proto.interaction.set", &json!({"id": button, "index": 0, "easing": "linear"})).unwrap();
+        let doc = s.doc().unwrap();
+        let copy = doc.node(doc.node(inst).unwrap().children[0]).unwrap();
+        assert_eq!((copy.interactions[0].easing, copy.interactions[0].duration_ms), (Easing::Linear, lively));
+        // In the presenter, the instance plays the main's own interaction in the instance's mode.
+        let mut played = doc.clone();
+        crate::proto_run::play_interactions(&mut played);
+        let inherited = &played.node(inst).unwrap().interactions;
+        assert_eq!(inherited.len(), 1, "{inherited:?}");
+        assert_eq!((inherited[0].duration_ms, played.node(main).unwrap().interactions[0].duration_ms), (lively, calm));
+    }
+
+    #[test]
+    fn a_pasted_interaction_whose_variable_is_gone_keeps_its_timing_unbound() {
+        let mut s = Session::new();
+        speed(&mut s);
+        let a = frame(&mut s, 0.0);
+        timed(&mut s, a, json!({"type": "onClick"}));
+        s.execute("edit.copy", &json!({"ids": [a]})).unwrap();
+        s.execute("variable.deleteCollection", &json!({"collection": "Motion"})).unwrap();
+        let r = s.execute("edit.paste", &json!({})).unwrap();
+        let pasted = &s.doc().unwrap().node(id_of(&r["ids"][0]).unwrap()).unwrap().interactions[0];
+        assert!(pasted.bound.is_empty(), "{:?}", pasted.bound);
+        assert_eq!(pasted.duration_ms, 800);
     }
 
     #[test]

@@ -117,7 +117,7 @@ fn shift_digits_zoom() {
     let v = &u.app.session.ds().unwrap().view;
     // Centred in the canvas above the bottom toolbar: the page centre sits half the toolbar's strip lower.
     // The strip is the canvas's bottom edge less the pill's top, worked out here, not read back.
-    let strip = f64::from(u.app.canvas.rect.max.y - crate::toolbar::pill_rect(u.app.canvas.rect, 0.0).min.y);
+    let strip = f64::from(u.app.canvas.rect.max.y - crate::toolbar::pill_rect(u.app.canvas.rect, u.app.canvas.rect, 0.0).min.y);
     assert!(strip > 20.0 && strip < 200.0, "the pill is a toolbar's height: {strip}");
     assert!((v.bottom_inset - strip).abs() < 1e-3, "the app gives the engine the pill's strip: {} vs {strip}", v.bottom_inset);
     let expect_cy = 40.0 + strip / 2.0 / v.zoom;

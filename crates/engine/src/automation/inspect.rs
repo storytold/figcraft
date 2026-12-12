@@ -53,6 +53,7 @@ pub const NODE_KEYS: &[&str] = &[
     "fontVariations",
     "gridCell",
     "grids",
+    "guid",
     "hangingList",
     "hangingPunctuation",
     "height",
@@ -201,6 +202,11 @@ fn node_json_in(doc: &Document, id: NodeId, depth: usize, options: &InspectOptio
     let Some(o) = v.as_object_mut() else { return v };
     insert_prop(o, options, "name", || json!(n.name));
     insert_prop(o, options, "type", || json!(n.kind.type_name()));
+    // The layer's generation token (see `figcraft_doc::NodeGuid`): layers from files saved before
+    // tokens existed have none and report no `guid`, like the other sparse keys.
+    if !n.guid.is_zero() {
+        insert_prop(o, options, "guid", || json!(n.guid.to_string()));
+    }
     if options.explicit("visible") {
         insert_prop(o, options, "visible", || json!(n.visible));
     }

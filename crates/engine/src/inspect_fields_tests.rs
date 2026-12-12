@@ -310,12 +310,34 @@ fn empty_options_keep_the_main_tree_and_document_output() {
     // passes json!'s recursion limit.
     expected["pages"][0]["children"][0]["children"][0]["wordBreak"] = json!("normal");
     let expected_node = &expected["pages"][0]["children"][0];
-    assert_eq!(node_json(s.doc().unwrap(), frame, 4).to_string(), expected_node.to_string());
-    assert_eq!(document(&s, 4, true).to_string(), expected.to_string());
+    // Tokens are per-process, so no golden literal can hold them: drop them from the actual
+    // output (their presence and shape are checked by `guid_is_readable_by_name_and_unique_per_layer`).
+    fn without_guids(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.remove("guid");
+                for c in o.values_mut() {
+                    without_guids(c);
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(without_guids),
+            _ => {}
+        }
+    }
+    let mut actual = node_json(s.doc().unwrap(), frame, 4);
+    without_guids(&mut actual);
+    assert_eq!(actual.to_string(), expected_node.to_string());
+    let mut actual_doc = document(&s, 4, true);
+    without_guids(&mut actual_doc);
+    assert_eq!(actual_doc.to_string(), expected.to_string());
     for params in [json!({}), json!({"outline": false})] {
         let options = InspectOptions::parse(&params).unwrap();
-        assert_eq!(node_json_with_options(s.doc().unwrap(), frame, 4, &options).to_string(), expected_node.to_string());
-        assert_eq!(document_with_options(&s, 4, true, &options).to_string(), expected.to_string());
+        let mut actual = node_json_with_options(s.doc().unwrap(), frame, 4, &options);
+        without_guids(&mut actual);
+        assert_eq!(actual.to_string(), expected_node.to_string());
+        let mut actual_doc = document_with_options(&s, 4, true, &options);
+        without_guids(&mut actual_doc);
+        assert_eq!(actual_doc.to_string(), expected.to_string());
     }
 }
 
@@ -613,5 +635,24 @@ fn every_key_node_get_writes_can_be_asked_for() {
         assert!(crate::inspect::NODE_KEYS.contains(&key.as_str()), "`{key}` is written but `fields` refuses it");
         let one = InspectOptions::parse(&json!({"fields": [key]}));
         assert!(one.is_ok(), "{key}: {one:?}");
+    }
+}
+
+/// A layer's generation token (`guid`, #3604) is read by name like any other field, and two
+/// layers made one after the other never share one.
+#[test]
+fn guid_is_readable_by_name_and_unique_per_layer() {
+    let (mut s, frame, text) = tree();
+    let by_name = run(&mut s, "node.get", json!({"id": frame, "fields": ["guid"]}));
+    let guid = by_name["guid"].as_str().expect("guid is a string");
+    assert_eq!(guid.len(), 32, "{by_name}");
+    assert!(u128::from_str_radix(guid, 16).is_ok_and(|v| v != 0), "{guid}");
+    assert!(by_name.get("name").is_none(), "only the asked field (and the id) come back: {by_name}");
+    let full = run(&mut s, "node.get", json!({"id": frame}));
+    assert_eq!(full["guid"], by_name["guid"], "full output carries the same token: {full}");
+    let other = run(&mut s, "node.get", json!({"id": text, "fields": ["guid"]}));
+    assert_ne!(other["guid"], by_name["guid"]);
+    for key in ["Guid", "GUID", "token"] {
+        assert!(InspectOptions::parse(&json!({"fields": [key]})).is_err(), "{key} stays unknown");
     }
 }

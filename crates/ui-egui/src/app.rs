@@ -462,13 +462,21 @@ impl FigApp {
         }
         // The panels are as wide as asked, less in a window too small for them and the canvas.
         let left_open = !hidden && !minimized && if narrow { mobile == Some(MobilePanel::Left) } else { !self.ui.left_collapsed };
+        // The buttons floating at the canvas's top left sit inside the corner the rulers leave, not
+        // on them; a narrow window's strip beside the open panel grows by the left ruler to hold them.
+        let ruler = self.ruler_inset();
+        let strip = MOBILE_STRIP + ruler;
         let (left_w, right_w) = if narrow {
-            let w = (ui.available_width() - MOBILE_STRIP).max(0.0);
+            let w = (ui.available_width() - strip).max(0.0);
             (if left_open { w } else { 0.0 }, w)
         } else {
             fit_panels(ui.available_width(), left_open.then_some(self.ui.left_width), right_open.then_some(self.ui.right_width))
         };
-        let rows = ui.available_rect_before_wrap().y_range();
+        let room = ui.available_rect_before_wrap();
+        let rows = room.y_range();
+        // The toolbar's pill, taken once, so the sidebars make room for the one it draws.
+        let pill = (!hidden && mobile.is_none()).then(|| toolbar::kind(self));
+        let bar = self.toolbar_footprint(&ctx, room, left_open.then_some(left_w), right_open.then_some(right_w), pill);
         let mut edges: Vec<(&str, f32, f32, f32)> = Vec::new();
         // The x of the edge facing the canvas of a panel `w` wide on the window's start (left)
         // side, or its end side, and which way a drag to the right sizes it.
@@ -495,7 +503,7 @@ impl FigApp {
                         LeftTab::Icons => i18n::tr("Icons"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
-                    layers::left_panel(self, ui)
+                    self.above_toolbar(ui, bar, layers::left_panel)
                 });
         }
         self.ui.right_panel_rect = None;
@@ -520,7 +528,7 @@ impl FigApp {
                     let doc_uid = self.session.ds().ok().map(|d| d.uid);
                     let cur_sel = self.session.selection().to_vec();
                     widgets::update_selection_snapshot(ui.ctx(), doc_uid, cur_sel);
-                    right::right_panel(self, ui)
+                    self.above_toolbar(ui, bar, right::right_panel)
                 });
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
@@ -530,31 +538,35 @@ impl FigApp {
             // Zoom to selection (0 when it's hidden), in the canvas's rect: set first, as the canvas's
             // first sizing may fit a join link's layer.
             let rect = ui.max_rect();
-            let inset = if !hidden && mobile.is_none() { f64::from(rect.max.y - toolbar::covered_top(self, rect)) } else { 0.0 };
+            let inset = pill.map_or(0.0, |pill| f64::from(rect.max.y - toolbar::covered_top(pill, rect)));
             if let Ok(ds) = self.session.ds_mut() {
                 ds.view.bottom_inset = inset;
             }
             canvas::show(self, ui, &mut worker);
             self.worker = Some(worker);
-            if !hidden && mobile.is_none() {
+            if let Some(pill) = pill {
                 ui.scope_builder(egui::UiBuilder::new().id_salt("toolbar"), |ui| {
+                    // Painted and pressed over the sidebars where the canvas is narrower than it.
+                    ui.set_clip_rect(ctx.content_rect());
                     a11y::container(ui, egui::accesskit::Role::Toolbar, i18n::tr("Tools"));
-                    toolbar::show(self, ui);
+                    toolbar::show(self, ui, pill);
                 });
             }
         });
         if narrow {
             // In the strip beside the open panel; with none open, on the Design panel's side.
             let at_right = (mobile == Some(MobilePanel::Left)) != mirrored;
-            let x = if at_right { ctx.content_rect().max.x - MOBILE_STRIP + 4.0 } else { ctx.content_rect().min.x + 4.0 };
-            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + 8.0));
+            let x = if at_right { ctx.content_rect().max.x - strip } else { ctx.content_rect().min.x } + ruler + 4.0;
+            self.mobile_buttons(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         } else if minimized {
             // Where the navigation bar was: on the right in a mirrored window.
-            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + 8.0 };
-            self.expand_button(&ctx, egui::pos2(x, rows.min + 8.0));
+            let x = if mirrored { ctx.content_rect().max.x - 40.0 } else { ctx.content_rect().min.x + ruler + 8.0 };
+            self.expand_button(&ctx, egui::pos2(x, rows.min + ruler + 8.0));
         }
-        // The panels' edges, over the canvas and the panels (drawn after them: they take the press).
+        // The panels' edges, over the canvas and the panels (drawn after them: they take the press),
+        // stopping above the toolbar where it reaches across one.
         for (name, x, shown, grows) in edges {
+            let rows = Self::edge_rows(bar, x, rows);
             if let Some(w) = Self::panel_edge(ui, name, x, rows, shown, grows) {
                 let (l, r) = if name == "left" { (w, self.ui.right_width) } else { (self.ui.left_width, w) };
                 self.set_panel_widths(l, r);

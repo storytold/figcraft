@@ -710,7 +710,29 @@ fn paint_row(
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
         crate::motion::inspector::keyframe_diamond(app, &mut child, layer, prop, &t);
     }
+    if let PaintKind::Image(img) = &p.kind
+        && fills
+        && !region
+        && keyframe.is_none()
+    {
+        alt_text_row(app, ui, &ids, i, &img.alt, &t);
+    }
     r
+}
+
+/// The alt text of image fill `i`, under its row: what the image shows, read by screen readers as
+/// its name (`image.altText`).
+fn alt_text_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, alt: &str, t: &Tokens) {
+    let mut edit = None;
+    row(ui, 32.0, |ui| {
+        let label = tr("Alt text");
+        widgets::label(ui, label, t.text_secondary);
+        let w = ui.available_width();
+        edit = widgets::text_field_named(ui, Id::unique(("image_alt", i)), alt, w, label);
+    });
+    if let Some(alt) = edit.filter(|e| e.trim() != alt) {
+        app.run("image.altText", json!({"ids": ids, "index": i, "alt": alt}));
+    }
 }
 
 /// A paint row's label (also what a drag of it carries): its colour, gradient kind or "Image".

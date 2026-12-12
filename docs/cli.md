@@ -101,6 +101,12 @@ installed (it is kept, so a family installed later draws). In a script, `text.st
 `text.clearStandIn` set, list and clear them for the rest of the run
 ([mcp.md](mcp.md) describes them, beside `text.missingFonts`).
 
+A character the text's own face lacks, in an installed family too, draws from the first fallback
+font that has it (Latin, CJK and other script faces, then symbol fonts). The last is SF Pro, or the
+macOS system font it names: Apple's symbols are private-use characters (U+100000 on) that a face
+such as SF Compact may lack. They draw only where such a face is available to the process; with
+`--no-system-fonts`, or on a system without it, they stay missing glyphs.
+
 On Linux and other Unix systems except macOS, user fonts are read from
 `$XDG_DATA_HOME/fonts`, or `$HOME/.local/share/fonts` when `XDG_DATA_HOME` is unset,
 empty or relative. The legacy `$HOME/.fonts` directory is also scanned.

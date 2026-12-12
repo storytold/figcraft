@@ -33,6 +33,7 @@ mod selection;
 mod sharing;
 pub use assets::components;
 pub use assets::library;
+pub use assets::library_builtin;
 pub use assets::library_relink;
 pub use assets::library_server;
 pub use assets::library_swap;
@@ -515,6 +516,8 @@ mod huge_stroke_tests;
 #[cfg(test)]
 mod id_params_behaviour_tests;
 #[cfg(test)]
+mod image_alt_tests;
+#[cfg(test)]
 mod image_crop_tests;
 #[cfg(test)]
 mod image_data_tests;
@@ -568,6 +571,8 @@ mod lazy_image_save_tests;
 mod library_asset_counts_tests;
 #[cfg(test)]
 mod library_beacon_tests;
+#[cfg(test)]
+mod library_builtin_tests;
 #[cfg(test)]
 mod library_mode_counts_tests;
 #[cfg(test)]

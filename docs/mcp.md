@@ -504,6 +504,15 @@ whatever FigCraft's settings say, as above.
   the original file, never re-encoded. Plugins with read access may call it.
   `image.savePreset {name, filters?}` saves the current (or given) adjustments in the file,
   `image.deletePreset {name}` removes one and `image.presets` lists both kinds.
+  `image.altText {ids?, index?, alt?}` sets the alt text of the layers' image fills (every one, or
+  fill `index`; GIFs and videos included), trimmed, at most 1000 characters; `""` removes it. Without
+  `alt` it reads the first one's, as `{alt}`. A text's fills are the ones its characters show, as the
+  Fill section lists them. A presented prototype names each image fill that shows (not hidden, not
+  fully transparent, not a mask that only masks, not cut away by a clipping frame or the edge of
+  the player; on a text, the fills its characters show) by its alt text for screen readers, one node
+  per fill; an image without any is decoration and isn't read. A board, which isn't presented, is
+  read the same way on its canvas, for the images in view. The Design panel
+  shows it as the Alt text field under an image fill's row.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode
   on the canvas. The crop itself is the paint's `crop` transform (`fill.set`). Crop mode's bar runs
@@ -1620,6 +1629,13 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   isn't the last still asks, and so does a quit when the app can't keep recovery copies
   (Preferences then says so). The message at the next start says the files are from the app's
   last run, whether it quit or stopped unexpectedly.
+- `pref.followSpotlight {on?}`: someone starting a spotlight in a live session takes your view and
+  page along (on by default). Off, your view and page stay where they are; the spotlight still
+  shows (`spotlight` in `collab.peers`, the canvas banner) and `collab.follow {client}` or the
+  banner's Follow follows it by hand (that follow ends with the spotlight, or when someone else's
+  spotlight takes over); a follow of the presenter you had before their spotlight started outlasts
+  it. A value of `on` that isn't on or off is refused and changes nothing. The
+  browser keeps the setting across reloads.
 - `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
   `session` it restores the last run's session when this run started without it (else the one kept
   with the preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?,
@@ -1789,6 +1805,19 @@ a variable) or `{op: {op, args}}` with `add` (text joins when a string is involv
 of its collection whichever mode is chosen, and `{mode: {collection}}` gives the name of the mode a
 collection is in where the interaction runs (as text; it follows set variable mode actions).
 Variables, collections and modes may be given by name; they are stored by id.
+An interaction's timing can come from variables: `proto.interaction.bind {id?, index, field, variable}`
+binds `duration` or `delay` (the delay or hold time) to a number variable, in milliseconds, or
+`easing` to an easing variable (`variable.create {type: "easing"}`, values written as an
+interaction's `easing`); `variable: null` unbinds. The interaction takes the variable's value in the
+modes of the layer that holds it, an instance's inherited interactions in the instance's, so a mode
+chosen on a frame or switched by a set variable mode action re-times the animation the player plays.
+A duration, delay or easing given to `proto.interaction.set` replaces its variable, and deleting or
+unbinding a variable keeps the value it gave. In the app, the interaction editor's easing menu,
+duration and delay fields take a variable from the variable button that shows on hover; the bound
+variable's chip stands in for the field (click it to pick another or detach it). `.fig`, Penpot and
+HTML prototype exports write the values of the current modes and say so (Penpot names, per field,
+whether it was written, approximated or left out); `variable.export` leaves easing variables out in
+every format and names each in `warnings`.
 `proto.evaluate {expression | expr, id?}` computes an expression without changing anything, with
 variables in the modes where layer `id`'s interaction would run (default: the default modes) →
 `{value, type, text}`; it fails with what's wrong, like the interaction commands. Expressions can also
@@ -2181,6 +2210,17 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   two deep draws nothing). Copies made together with their source tile the copied source. Exports:
   SVG `<pattern>` and PDF tiling patterns of the source's vectors (a source with effects as an image
   of the tile); the canvas draws one tile at the zoom it shows (at most 2048 px a side) and repeats it.
+
+### Importing a CSV onto a board
+
+Drop a UTF-8 `.csv` file onto a board, choose Import, or run `file.import {"path":"table.csv"}`.
+The command also accepts `data` (base64) with a CSV file name. The editable table starts at the
+drop point or the supplied `x`, `y`, and defaults to the centre of the view. Quoted fields keep
+commas and line breaks, using the editor's usual LF for each line break. Two quotes inside a quoted
+field become one literal quote. If the file exceeds 50 rows or 20 columns, the import report and
+the command's `warnings` list say that the remaining cells were omitted. A CSV file larger than
+4 MiB, or with a cell longer than 10,000 characters, is refused with an error before any table
+is made.
 
 ### Importing SVG
 
@@ -2735,7 +2775,8 @@ only: a host stops hosting it, a guest leaves it.
   `collab.peers`.
 - `collab.spotlight {on?}` (no `on`: switch) asks everyone in the session to follow your view and
   page; people who join later follow too, and anyone who pans or zooms stops following (the
-  spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
+  spotlight goes on; they can follow again). People with `pref.followSpotlight` off stay where they
+  are and can follow by hand. Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
 - `collab.highFive {peer}` → `{peer, name, answers}` raises your hand at your cursor to `peer`

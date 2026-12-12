@@ -970,6 +970,15 @@ pub fn status(resp: &Response, label: &str, description: &str) {
     });
 }
 
+/// A message screen readers speak when it appears or changes (a polite live region), without
+/// taking the keyboard: a toast.
+pub fn announce(resp: &Response, text: &str) {
+    node(resp, text, |n| {
+        n.set_role(Role::Status);
+        n.set_live(accesskit::Live::Polite);
+    });
+}
+
 /// A tab, selected when it's the one shown.
 pub fn tab(resp: &Response, label: &str, selected: bool) {
     node(resp, label, |n| {
@@ -1025,6 +1034,69 @@ pub fn drawing(resp: &Response, label: &str, description: &str) {
 /// A picture described by `label`.
 pub fn image(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Image));
+}
+
+/// A picture drawn without a widget of its own (an image in a presented prototype), node `id` at
+/// `rect`, described by `label`, in `ui`'s container.
+pub fn image_at(ui: &Ui, id: Id, rect: Rect, label: &str) {
+    ui.ctx().register_accesskit_parent(id, ui.unique_id());
+    ui.ctx().accesskit_node_builder(id, |n| {
+        n.set_role(Role::Image);
+        n.set_label(label);
+        n.set_bounds(bounds(rect));
+    });
+}
+
+/// Each image fill that shows in `root` (a presented screen, a board page) as an [`image_at`] node
+/// named by its alt text, where it shows: `to_screen` places a page rectangle, `clip` is what is in
+/// view. Images without alt text are decoration and left out. What doesn't show isn't read:
+/// hidden or fully transparent layers and what they hold, invisible or fully transparent fills,
+/// masks that only mask (and what they hold), and what clipping frames or `clip` cut away. A text's
+/// fills are what its characters show.
+pub fn image_alts(ui: &Ui, doc: &figcraft_doc::Document, root: figcraft_doc::NodeId, clip: Rect, to_screen: impl Fn(figcraft_geom::Rect) -> Rect) {
+    // Each shown layer's clip on the page (None: nothing clips it), as the prototype hotspots work it out.
+    let mut clips: std::collections::HashMap<figcraft_doc::NodeId, Option<figcraft_geom::Rect>> = std::collections::HashMap::new();
+    for id in doc.subtree(root) {
+        let Some(n) = doc.node(id) else { continue };
+        let parent_clip = match n.parent.filter(|_| id != root) {
+            Some(p) => match clips.get(&p) {
+                Some(c) => *c,
+                // The parent doesn't show.
+                None => continue,
+            },
+            None => None,
+        };
+        if !n.visible || n.opacity <= 0.0 || (n.is_mask && !n.show_mask) {
+            continue;
+        }
+        let shown = doc.world_bounds(id).map(|b| parent_clip.map_or(b, |c| c.intersect(b)));
+        clips.insert(id, if n.clip && n.kind.is_frame_like() { shown.or(parent_clip) } else { parent_clip });
+        let Some(rect) = shown.map(|b| to_screen(b).intersect(clip)).filter(|r| r.is_positive()) else { continue };
+        // A text's fills are what its characters show: each different list its runs show, once.
+        let mut lists = vec![];
+        if let figcraft_doc::NodeKind::Text(t) = &n.kind {
+            for (.., st) in t.spans() {
+                let f = st.fills.as_ref().unwrap_or(&n.fills);
+                if !lists.contains(&f) {
+                    lists.push(f);
+                }
+            }
+        }
+        if lists.is_empty() {
+            lists.push(&n.fills);
+        }
+        for (j, fills) in lists.into_iter().enumerate() {
+            for (k, f) in fills.iter().enumerate() {
+                if let figcraft_color::PaintKind::Image(img) = &f.kind
+                    && f.visible
+                    && f.opacity > 0.0
+                    && !img.alt.is_empty()
+                {
+                    image_at(ui, ui.scope_id().with(("image_alt", id, j, k)), rect, &img.alt);
+                }
+            }
+        }
+    }
 }
 
 /// A slider over `min`..=`max` at `value` (None = mixed).

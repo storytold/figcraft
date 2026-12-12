@@ -13,8 +13,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, Shared, StrokeProps,
-    StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
+    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeGuid, NodeKind, Region, Segment, Shared,
+    StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
 };
 use serde::Serialize;
 use serde::de::MapAccess;
@@ -111,6 +111,7 @@ compact_mirror_fields! {
         "styles" => styles: StyleRefs => eq_plain,
     ],
     value: [
+        "guid" => guid: NodeGuid => eq_plain,
         "name" => name: String => eq_plain,
         "visible" => visible: bool => eq_plain,
         "locked" => locked: bool => eq_plain,
@@ -163,6 +164,7 @@ compact_mirror_fields! {
 fn every_node_field_visited(n: &Node) {
     let Node {
         id: _,
+        guid: _,
         name: _,
         kind: _,
         parent: _,

@@ -338,6 +338,12 @@ pub fn browser_can_read(name: &str, size: f64) -> Result<(), String> {
     if size.is_nan() || size > MAX_BROWSER_FILE {
         return Err(i18n::trf("{name} is too large to open in the browser (over 512 MB).", &[("name", &name)]));
     }
+    // A CSV becomes a board table: refused here at the engine's own limit, before it is read and encoded.
+    let csv = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    if csv && size > figcraft_engine::board_table::MAX_CSV_BYTES as f64 {
+        let mb = figcraft_engine::board_table::MAX_CSV_BYTES >> 20;
+        return Err(i18n::trf("{name} is too large to import as a table (over {mb} MB).", &[("name", &name), ("mb", &mb)]));
+    }
     Ok(())
 }
 

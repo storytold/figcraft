@@ -22,7 +22,7 @@ use std::sync::Arc;
 use figcraft_color::{Paint, PaintKind};
 use serde::{Deserialize, Serialize};
 
-use crate::{CollectionId, Document, Node, NodeId, NodeKind, StyleKind, VariableId};
+use crate::{CollectionId, Document, Node, NodeGuid, NodeId, NodeKind, StyleKind, VariableId};
 
 /// Name of the library store's root (never shown; older readers list it as a page).
 pub const STORE_NAME: &str = "Library components";
@@ -179,6 +179,14 @@ pub struct ImportedComponent {
     /// Library node id → local node id for every layer of the copy (kept across updates).
     #[serde(default)]
     pub ids: BTreeMap<NodeId, NodeId>,
+    /// The upstream generation token of each copied layer at the last import, by library node
+    /// id: an update keeps a local layer's own token only while its upstream layer kept the
+    /// same token (same generation); a layer whose upstream token changed (recreated in the
+    /// library) starts a new local token instead of silently inheriting the old identity.
+    /// Absent on records from files saved before tokens were tracked (their first update
+    /// re-mints and starts tracking).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guids: BTreeMap<NodeId, NodeGuid>,
 }
 
 /// A library style, variable or variable collection copied into the document (a linked,
