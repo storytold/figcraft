@@ -271,7 +271,7 @@ fn moved_areas(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) ->
 /// After layout: a stamp moves with the object it sits on; one moved by itself (a drag, a nudge)
 /// sits on whatever is under its centre now; one whose object is gone, or on another page, sits on
 /// nothing and stays where it is. One already moved along with its object (sorting the object into
-/// a group moves both) keeps it, even when its centre lies off it.
+/// a group moves both), or not moved on the board at all, keeps it, even when its centre lies off it.
 pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) {
     if !is_board(doc) || touched.is_empty() {
         return;
@@ -280,7 +280,10 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
     // Stickers stick by the same rules as stamps.
     let stamps: Vec<(NodeId, Option<NodeId>)> = doc.nodes().filter_map(|n| Some((n.id, n.board.as_ref()?.stuck_on()?))).collect();
     for (id, on) in stamps {
+        // A group refitting around a moved note rewrites the stamps in it without moving them.
+        let moved_on_board = before.world_bounds(id).zip(doc.world_bounds(id)).is_some_and(|(b, n)| (b.center() - n.center()).hypot() > 1e-6);
         let moved_itself = touched.contains(&id)
+            && moved_on_board
             && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform)
             && !on.and_then(|t| still_to_carry(doc, before, id, t)).is_some_and(|d| d.hypot() <= 1e-6);
         let gone = on.is_some_and(|t| !doc.contains(t) || doc.page_of(t) != doc.page_of(id));

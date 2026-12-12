@@ -724,15 +724,40 @@ pub struct MarkPart {
 /// A stamp badge's size.
 pub const STAMP_SIZE: f64 = 40.0;
 
-/// The object a stamp at `p` among `parent`'s layers sits on: the topmost child of `parent` whose
-/// box holds `p`, other than stamps, stickers, connectors and their labels, ink and `except`; in a
-/// section or group, the topmost layer in it there when there is one (a sorted sticky).
-/// Stickers sit on objects by the same rules.
+/// The object a stamp at `p` among `parent`'s layers sits on: the topmost layer whose shown box
+/// holds `p` ([`each_stamp_layer`]), other than `except`. Stickers sit on objects by the same rules.
 pub fn stamp_target(doc: &crate::Document, parent: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
-    let top = doc.node(parent)?.children.iter().rev().filter(|c| Some(**c) != except);
-    let on = *top.filter(|c| stamp_takes(doc, **c)).find(|c| doc.world_bounds(**c).is_some_and(|b| b.contains(p)))?;
-    let opens = doc.node(on).is_some_and(|n| n.board.is_none() && matches!(n.kind, crate::NodeKind::Section { .. } | crate::NodeKind::Group));
-    Some(opens.then(|| stamp_target(doc, on, p, except)).flatten().unwrap_or(on))
+    let mut on = None;
+    each_stamp_layer(doc, parent, None, 0, &mut |id, b| {
+        let hit = Some(id) != except && b.contains(p);
+        on = on.or(hit.then_some(id));
+        hit
+    });
+    on
+}
+
+/// Calls `f` on the layers among `parent`'s that a stamp may sit on, topmost first, with the part
+/// of each box that shows (within `clip`), until it returns true; whether it did. Those are its
+/// children other than stamps, stickers, connectors and their labels and ink, and the layers in a
+/// section or group as it shows them (a sorted sticky): above the section, beyond its box unless it
+/// clips, and none while it hides its contents.
+fn each_stamp_layer(doc: &crate::Document, parent: NodeId, clip: Option<Rect>, depth: usize, f: &mut dyn FnMut(NodeId, Rect) -> bool) -> bool {
+    let Some(node) = doc.node(parent) else { return false };
+    for &c in node.children.iter().rev() {
+        let (Some(n), Some(b)) = (doc.node(c), doc.world_bounds(c)) else { continue };
+        if !stamp_takes(doc, c) {
+            continue;
+        }
+        let shown = clip.map_or(b, |r| b.intersect(r));
+        let opens = depth < crate::MAX_RENDER_DEPTH
+            && n.board.is_none()
+            && !n.hides_contents()
+            && matches!(n.kind, crate::NodeKind::Section { .. } | crate::NodeKind::Group);
+        if (opens && each_stamp_layer(doc, c, if n.clip { Some(shown) } else { clip }, depth + 1, f)) || f(c, shown) {
+            return true;
+        }
+    }
+    false
 }
 
 /// What stamp `stamp` sits on with its middle at `p`, wherever it is: in a sticky or shape, that
@@ -790,10 +815,11 @@ impl StampTargets {
 
     /// The layers of `parent` a stamp may sit on.
     pub fn new(doc: &crate::Document, parent: NodeId) -> StampTargets {
-        let targets: Vec<(NodeId, Rect)> = doc
-            .node(parent)
-            .map(|p| p.children.iter().rev().filter(|c| stamp_takes(doc, **c)).filter_map(|c| Some((*c, doc.world_bounds(*c)?))).collect())
-            .unwrap_or_default();
+        let mut targets: Vec<(NodeId, Rect)> = Vec::new();
+        each_stamp_layer(doc, parent, None, 0, &mut |id, b| {
+            targets.push((id, b));
+            false
+        });
         let all = targets.iter().map(|t| t.1).reduce(|a, b| a.union(b)).filter(|r| r.width().is_finite() && r.height().is_finite());
         let side = (targets.len() as f64).sqrt().ceil().clamp(1.0, Self::MAX_SIDE as f64) as usize;
         let mut index = StampTargets { targets, cells: vec![Vec::new(); side * side], wide: Vec::new(), origin: Point::ZERO, cell: (1.0, 1.0), side };

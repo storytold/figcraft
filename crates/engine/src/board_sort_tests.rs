@@ -131,3 +131,23 @@ fn board_sort_leaves_sorted_stickies_stampable() {
     let group = |id| doc.get(doc.get(id).unwrap().parent.unwrap()).unwrap().name.clone();
     assert_eq!((group(a), group(b)), ("1 stamp".to_string(), "0 stamps".to_string()));
 }
+
+#[test]
+fn board_sort_keeps_a_stamp_on_its_note_moved_past_the_groups_edge() {
+    let mut s = board();
+    let a = id(&s.execute("board.sticky", &json!({})).unwrap(), "id");
+    let b = id(&s.execute("board.sticky", &json!({"x": 400})).unwrap(), "id");
+    let stamp = id(&s.execute("board.stamp", &json!({"x": 100, "y": 100})).unwrap(), "id");
+    s.execute("board.sort", &json!({"by": "stamps", "ids": [a, b]})).unwrap();
+    let group = s.doc().unwrap().get(a).unwrap().parent.unwrap();
+    let origin = s.doc().unwrap().world_bounds(group).unwrap().origin();
+    // Past the group's left edge: the group refits and its origin moves.
+    s.execute("node.set", &json!({"id": a, "props": {"x": -600}})).unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.world_bounds(group).unwrap().x0 < origin.x);
+    assert_eq!(on(&s, stamp), Some(a));
+    assert!(doc.world_bounds(a).unwrap().contains(doc.world_bounds(stamp).unwrap().center()));
+    s.execute("board.sort", &json!({"by": "stamps", "ids": [a, b]})).unwrap();
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.get(doc.get(a).unwrap().parent.unwrap()).unwrap().name, "1 stamp");
+}

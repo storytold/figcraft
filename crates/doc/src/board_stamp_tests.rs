@@ -3,9 +3,43 @@
 
 use figcraft_geom::Point;
 
-use crate::{BoardItem, Document, NodeKind, Stamp, StampTargets, stamp_target};
+use crate::{BoardItem, Document, NodeId, NodeKind, Stamp, StampTargets, stamp_target};
 
-/// Overlapping layers of many sizes, one as wide as them all, a hidden one and a stamp: for every
+/// Sections and a group on `page` with layers in them: one beyond its open section's box, one in a
+/// group, one past a clipping section's edge, and a section hiding a layer: their ids.
+fn nested(doc: &mut Document, page: NodeId) -> [NodeId; 4] {
+    let section = |doc: &mut Document, x: f64, hidden: bool| {
+        doc.create(page, NodeKind::Section { contents_hidden: hidden }, "Section", x, 300.0, 200.0, 200.0).unwrap()
+    };
+    let open = section(doc, 300.0, false);
+    let beyond = doc.create(open, NodeKind::Frame, "Beyond", 150.0, 50.0, 150.0, 60.0).unwrap();
+    let group = doc.create(open, NodeKind::Group, "Group", 20.0, 120.0, 60.0, 60.0).unwrap();
+    let grouped = doc.create(group, NodeKind::Frame, "Grouped", 0.0, 0.0, 60.0, 60.0).unwrap();
+    let clipping = section(doc, 700.0, false);
+    doc.node_mut(clipping).unwrap().clip = true;
+    let clipped = doc.create(clipping, NodeKind::Frame, "Clipped", 100.0, 100.0, 300.0, 50.0).unwrap();
+    let hiding = section(doc, 1100.0, true);
+    doc.create(hiding, NodeKind::Frame, "Hidden", 20.0, 20.0, 50.0, 50.0).unwrap();
+    [beyond, grouped, clipped, hiding]
+}
+
+/// A stamp sits on what a section shows: a layer in it beyond its box or in a group in it, not the
+/// part of one a clipping section cuts off nor one in a section hiding its contents.
+#[test]
+fn stamps_sit_on_what_sections_show() {
+    let mut doc = Document::new("Board");
+    let page = doc.first_page().unwrap();
+    let [beyond, grouped, clipped, hiding] = nested(&mut doc, page);
+    let on = |x, y| stamp_target(&doc, page, Point::new(x, y), None);
+    assert_eq!(on(560.0, 380.0), Some(beyond));
+    assert_eq!(on(350.0, 450.0), Some(grouped));
+    assert_eq!(on(850.0, 420.0), Some(clipped));
+    assert_eq!(on(950.0, 420.0), None);
+    assert_eq!(on(1140.0, 340.0), Some(hiding));
+}
+
+/// Overlapping layers of many sizes, one as wide as them all, a hidden one, a stamp and the layers
+/// of [`nested`] sections: for every
 /// point of a grid over them, the filed search and the plain one agree.
 #[test]
 fn filed_targets_find_the_topmost_layer_as_the_plain_search_does() {
@@ -20,9 +54,10 @@ fn filed_targets_find_the_topmost_layer_as_the_plain_search_does() {
     doc.node_mut(hidden).unwrap().visible = false;
     let stamp = doc.create(page, NodeKind::Frame, "Stamp", 100.0, 100.0, 40.0, 40.0).unwrap();
     doc.node_mut(stamp).unwrap().board = Some(BoardItem::Stamp { stamp: Stamp::Star, author: String::new(), on: None });
+    nested(&mut doc, page);
     let targets = StampTargets::new(&doc, page);
     let mut budget = usize::MAX;
-    for gx in -10..=110 {
+    for gx in -10..=140 {
         for gy in -10..=110 {
             let p = Point::new(f64::from(gx) * 10.0 + 3.0, f64::from(gy) * 10.0 + 3.0);
             assert_eq!(targets.find(p, &mut budget), Some(stamp_target(&doc, page, p, None)), "at {p:?}");

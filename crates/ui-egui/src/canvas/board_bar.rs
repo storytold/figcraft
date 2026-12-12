@@ -271,9 +271,12 @@ fn has(app: &FigApp) -> Option<Has> {
         }
     }
     // A marquee over stamped stickies takes their stamps too.
-    let on_sticky = |id: &NodeId| ds.doc.node(*id).and_then(|n| n.board.as_ref()?.stuck_on()?).is_some_and(|on| stickies.contains(&on));
-    if stickies.len() >= 2 && ds.selection.iter().all(|id| stickies.contains(id) || on_sticky(id)) {
-        h.sort = stickies;
+    if stickies.len() >= 2 {
+        let set: std::collections::HashSet<NodeId> = stickies.iter().copied().collect();
+        let on_sticky = |id: &NodeId| ds.doc.node(*id).and_then(|n| n.board.as_ref()?.stuck_on()?).is_some_and(|on| set.contains(&on));
+        if ds.selection.iter().all(|id| set.contains(id) || on_sticky(id)) {
+            h.sort = stickies;
+        }
     }
     h.only_lines = h.connector.is_some() && !others;
     (h.color
