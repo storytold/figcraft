@@ -183,6 +183,37 @@ fn mirror_delta_preserves_paint_color_alpha_and_signed_zero() {
     assert_docs_json_eq(legacy.document(), decoded.document(), "legacy parity");
 }
 
+/// A legacy document's layers carry no token (`ZERO`): every catch-up and persistence format
+/// must reproduce that identity exactly — compressed catch-up, plain snapshot, and a server
+/// save/restore cycle all restore the same zero tokens, never derived stand-ins.
+#[test]
+fn legacy_zero_tokens_survive_every_catch_up_format_and_a_restart() {
+    let mut doc = Document::new("Legacy");
+    let page = doc.first_page().unwrap();
+    let frame = doc.create(page, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    doc.create(frame, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let mut mirror = doc.node(frame).unwrap().clone();
+    mirror.id = doc.alloc_id();
+    mirror.parent = None;
+    mirror.children.clear();
+    mirror.source = Some(frame);
+    doc.insert(mirror, page, None).unwrap();
+    for id in doc.ids().collect::<Vec<_>>() {
+        doc.node_mut(id).unwrap().guid = NodeGuid::ZERO;
+    }
+    doc.take_dirty();
+    let replica = Replica::new(doc.clone());
+
+    let plain = Replica::from_snapshot(replica.snapshot().unwrap()).unwrap();
+    assert_docs_json_eq(&doc, plain.document(), "plain snapshot keeps the zero tokens");
+    let decoded = decode_delta_snapshot(&encode_delta_snapshot(&replica).unwrap(), 16 << 20, Limits::default().max_nodes).unwrap();
+    assert_docs_json_eq(&doc, decoded.document(), "compressed catch-up keeps the zero tokens");
+
+    let server = Server::new(doc.clone(), "tok", Limits::default());
+    let restored = Server::restore(server.state().unwrap(), "tok", Limits::default()).unwrap();
+    assert_eq!(restored.document(), &doc, "a restart keeps the zero tokens");
+}
+
 #[test]
 fn a_mirror_keeps_its_own_motion() {
     use figcraft_doc::anim::motion::{AnimProperty, AnimValue};

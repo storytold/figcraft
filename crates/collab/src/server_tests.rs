@@ -3,7 +3,7 @@
 use figcraft_doc::{Document, Node, NodeGuid, NodeId, NodeKind};
 
 use crate::change::{Change, DocProp, Entry, Json, Prop};
-use crate::message::{CatchUp, ClientMsg, Hello, PROTOCOL, Presence, ServerMsg, client_version, reads_design_review, reads_node_guid};
+use crate::message::{CatchUp, ClientMsg, Hello, PROTOCOL, Presence, ServerMsg, Signal, client_version, reads_design_review, reads_node_guid};
 use crate::replica::Mode;
 use crate::{Client, Limits, NoRecompute, Outgoing, Server};
 
@@ -453,6 +453,9 @@ fn a_capable_peers_tokens_reach_only_peers_that_read_them() {
     let (d, _, frame) = doc();
     let mut s = Server::new(d, "tok", Limits::default());
     let mut capable = join(&mut s);
+    // `join` dropped the server's ready_for signals; deliver the token one a real join receives,
+    // so this client's batches carry tokens (until then it strips them, see the client-side test).
+    capable.receive(ServerMsg::Signal { client_id: capable.id(), signal: Signal::ready_for(Signal::NODE_GUID) }, &NoRecompute).unwrap();
     let (old_id, out) = s.join(hello_of(&old_version)).unwrap();
     let old = {
         let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
@@ -522,6 +525,100 @@ fn a_capable_peers_tokens_reach_only_peers_that_read_them() {
     };
     let joined = Client::join(welcome).unwrap();
     assert_eq!(joined.document().node(made).unwrap().guid, s.document().node(made).unwrap().guid);
+}
+
+/// The other direction of the same negotiation: a client doesn't know the server reads layer
+/// tokens until the server says so (a `ready_for(nodeGuid)` signal after the welcome). Until
+/// then its batches leave the token properties out — an older server couldn't decode them at
+/// all — and once told, they ride along.
+#[test]
+fn a_client_strips_tokens_until_the_server_says_it_reads_them() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    // `join` drops everything after the welcome (the ready_for signals included): this client
+    // is exactly as informed as one talking to a server from before tokens existed.
+    let mut c = join(&mut s);
+    let carries_guid = |changes: &[Change]| {
+        changes.iter().any(|ch| match ch {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => true,
+            _ => false,
+        })
+    };
+    let msg = edit(&mut c, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(!carries_guid(changes), "no token rides before the server says it reads them: {changes:?}");
+    let seq = s.seq();
+    let _ = s.receive(c.id(), msg);
+    assert_eq!(s.seq(), seq + 1, "the stripped batch still takes its sequence step");
+
+    // The server says it reads tokens.
+    c.receive(ServerMsg::Signal { client_id: c.id(), signal: Signal::ready_for(Signal::NODE_GUID) }, &NoRecompute).unwrap();
+    let msg = edit(&mut c, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made2", 20.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(carries_guid(changes), "tokens ride along once the server said so: {changes:?}");
+
+    // And a fresh join's answers really carry the announcement.
+    let (_, out) = s.join(hello("tok")).unwrap();
+    assert!(
+        out.iter().any(
+            |o| matches!(o, Outgoing::To(_, ServerMsg::Signal { signal, .. }) if signal.kind == Signal::READY && signal.text == Signal::NODE_GUID)
+        ),
+        "join announces node-guid: {out:?}"
+    );
+}
+
+/// A legacy peer deletes a layer and undoes the deletion: its restoration goes out tokenless
+/// (stripped for a server it believes older), but the server's tombstone rejoins the deleted
+/// layer's token before applying and relaying, so capable peers keep the identity instead of
+/// deriving a new one.
+#[test]
+fn a_tokenless_restoration_rejoins_the_deleted_layers_token() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let mut legacy = join(&mut s);
+    let deliver = |c: &mut Client, out: &[Outgoing]| {
+        for m in for_client(out, c.id()) {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    };
+
+    let msg = edit(&mut capable, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    let made = changes.iter().find_map(|c| c.node()).expect("the creation");
+    let out = s.receive(capable.id(), msg);
+    deliver(&mut capable, &out);
+    deliver(&mut legacy, &out);
+    let guid = s.document().node(made).unwrap().guid;
+    assert!(!guid.is_zero(), "the server holds a real token for the layer");
+
+    let msg = edit(&mut legacy, |d| {
+        d.remove(made).unwrap();
+    });
+    let out = s.receive(legacy.id(), msg);
+    deliver(&mut capable, &out);
+    deliver(&mut legacy, &out);
+    assert!(s.document().node(made).is_none());
+    assert_eq!(s.state().unwrap().deleted_guids.get(&made), Some(&guid), "the tombstone remembers the token");
+
+    let msgs = legacy.undo(&NoRecompute).unwrap();
+    let undo_msg = msgs.into_iter().find(|m| matches!(m, ClientMsg::Changes { .. })).expect("the undo batch");
+    let ClientMsg::Changes { changes, .. } = &undo_msg else { panic!("not a batch") };
+    assert!(
+        changes.iter().all(|c| !matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "tokenless on the wire: {changes:?}"
+    );
+    let out = s.receive(legacy.id(), undo_msg);
+    assert_eq!(s.document().node(made).unwrap().guid, guid, "the server rejoins the tombstone identity");
+    deliver(&mut capable, &out);
+    assert_eq!(capable.document().node(made).unwrap().guid, guid, "capable peer keeps the same token");
 }
 
 /// A review-only batch advances the server sequence for every peer. An older peer must still be

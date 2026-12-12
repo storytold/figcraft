@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{self, Access, CatchUp, ClientMsg, Hello, Presence, ServerMsg, Signal};
 use figcraft_collab::{Client, Limits};
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, NodeGuid, NodeId};
 use figcraft_engine::live::{Event, PEOPLE, Status, TOO_LARGE_TO_JOIN};
 use tungstenite::protocol::WebSocket;
 use tungstenite::{Bytes, Message};
@@ -846,7 +846,25 @@ fn welcomes_are_packed_only_for_clients_that_read_them() {
     message::unpack(&mut delta_welcome, 64 << 20).unwrap();
     let delta_doc = Client::join(delta_welcome).unwrap().document().clone();
     let plain_doc = figcraft_collab::Replica::from_snapshot(plain).unwrap().document().clone();
-    assert_eq!(delta_doc, plain_doc, "delta snapshot opens the exact same document");
+    // The capable peer's delta snapshot carries the layers' tokens whole; the older peer's plain
+    // snapshot has them stripped, so its replay derives its own. Strict equality (tokens
+    // included) is the capable peer's contract — pinned here against the packed snapshot's
+    // stripped form rebuilt tokenlessly — while the legacy peer agrees on the design.
+    let tokenless = |doc: &Document| {
+        let mut doc = doc.clone();
+        for id in doc.ids().collect::<Vec<_>>() {
+            if let Some(n) = doc.node_mut(id) {
+                n.guid = NodeGuid::ZERO;
+            }
+        }
+        doc
+    };
+    assert!(
+        delta_doc.nodes().all(|n| !n.guid.is_zero()),
+        "the delta snapshot carries the minted tokens: {:?}",
+        delta_doc.nodes().map(|n| n.guid).collect::<Vec<_>>()
+    );
+    assert_eq!(tokenless(&delta_doc), tokenless(&plain_doc), "same design in both welcomes, tokens aside");
     host.stop();
 }
 

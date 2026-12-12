@@ -5,6 +5,7 @@
 use figcraft_doc::{Document, NodeId, NodeKind};
 use figcraft_geom::Affine;
 
+use crate::delta_snapshot_tests::LEGACY_CLIENT_VERSION;
 use crate::sim::{Rng, Sim};
 use crate::sim_tests::{Width, base, random_edit};
 use crate::{BatchKind, NoRecompute, Notice, Recompute};
@@ -85,6 +86,29 @@ fn creates_and_deletes_invert() {
     sim.redo(1, &NoRecompute).unwrap();
     settle(&mut sim);
     assert!(!sim.server.document().contains(f));
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// The undo checker logs what the server accepted from the author's own (unfiltered) relay
+/// copy: recording a legacy peer's filtered copy instead would lose the plugin-data touch and
+/// flag the author's own undo of it as reverting someone else's write.
+#[test]
+fn undoing_a_filtered_write_is_not_a_violation() {
+    let mut sim = Sim::new(base(), 3, 7, 5).unwrap();
+    // Client 0 (lowest id, hence first in the relay order) announces an older build: it reads
+    // neither plugin data nor layer tokens. It rejoins so the announcement takes effect.
+    sim.set_version(0, LEGACY_CLIENT_VERSION);
+    sim.disconnect(0).unwrap();
+    sim.reconnect(0).unwrap();
+    // Client 2 (capable) writes plugin data; client 0 receives the batch without that edit.
+    edit(&mut sim, 2, |d| {
+        d.plugin_data.entry("org.example".into()).or_default().insert("k".into(), "v".into());
+    });
+    sim.settle(&NoRecompute, 10_000).unwrap();
+    // Client 0 leaves; client 2 undoes its own plugin-data write.
+    sim.disconnect(0).unwrap();
+    assert!(sim.undo(2, &NoRecompute).unwrap());
+    sim.settle(&NoRecompute, 10_000).unwrap();
     assert!(sim.violations.is_empty(), "{:?}", sim.violations);
 }
 

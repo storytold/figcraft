@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use figcraft_doc::{Document, ImageData, NodeId};
+use figcraft_doc::{Document, ImageData, NodeGuid, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::change::{Change, Entry, Family, Prop, Reads, Target};
+use crate::change::{Change, Entry, Family, Json, Prop, Reads, Target};
+use crate::diff::diff_restoring;
 use crate::message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageBytes, ImageRef,
     MAX_IMAGES_PER_REQUEST, MAX_SHARED_BRANCHES, MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer,
@@ -139,6 +140,11 @@ pub struct Server {
     /// Deleted node ids: only these may be created again (by undo); new ids must come from the
     /// creating client's id space. At most [`MAX_DELETED`].
     deleted: BTreeSet<NodeId>,
+    /// The generation token of each remembered deleted layer (subtrees included): a restoration
+    /// that arrives without one (a client that stripped it for an older server, or one from
+    /// before tokens) is given the deleted layer's token before it applies, so every replica
+    /// rejoins the same identity instead of deriving a new one. Bounded together with `deleted`.
+    deleted_guids: BTreeMap<NodeId, NodeGuid>,
     /// Removed document-level entries (styles, variables, collections, comments): these may be
     /// put back by anyone (undo); a new one must not have an id from another client's space.
     removed: BTreeSet<Entry>,
@@ -248,6 +254,9 @@ pub struct SessionState {
     /// Absent in states saved before shared branch histories.
     #[serde(default)]
     pub branch_versions: Vec<BranchHistory>,
+    /// Absent in states saved before deleted layers' tokens were tracked.
+    #[serde(default)]
+    pub deleted_guids: BTreeMap<NodeId, NodeGuid>,
 }
 
 impl Server {
@@ -267,6 +276,7 @@ impl Server {
             presence: BTreeMap::new(),
             acked: BTreeMap::new(),
             deleted: BTreeSet::new(),
+            deleted_guids: BTreeMap::new(),
             removed: BTreeSet::new(),
             issued: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -298,6 +308,7 @@ impl Server {
             next_client: self.next_client,
             issued: self.issued.clone(),
             deleted: self.deleted.clone(),
+            deleted_guids: self.deleted_guids.clone(),
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
@@ -323,6 +334,7 @@ impl Server {
         server.next_client = server.next_client.max(saved);
         server.issued = state.issued.into_iter().filter(|(id, _)| *id < server.next_client).collect();
         server.deleted = state.deleted;
+        server.deleted_guids = state.deleted_guids;
         server.forget_deleted();
         server.removed = state.removed;
         let contiguous = state.log.windows(2).all(|w| matches!(w, [a, b] if a.seq + 1 == b.seq));
@@ -473,6 +485,7 @@ impl Server {
         while self.deleted.len() > MAX_DELETED {
             self.deleted.pop_first();
         }
+        self.deleted_guids.retain(|id, _| self.deleted.contains(id));
     }
 
     /// Beyond [`MAX_REMEMBERED`] client ids, forget the oldest one that isn't connected.
@@ -604,6 +617,10 @@ impl Server {
         if signals {
             self.signals.insert(id);
             outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready() }));
+            // This server reads layer tokens: say so, so a client that can send them only sends
+            // them to a server that can decode them (an older server never says this, and its
+            // clients keep stripping the token properties).
+            outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready_for(Signal::NODE_GUID) }));
             if reads_high_fives(&hello_version) {
                 self.high_five_capable.insert(id);
                 outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready_for(Signal::HIGH_FIVE) }));
@@ -702,7 +719,21 @@ impl Server {
             // A batch already processed (a copy sent again around a reconnect) is ignored: the
             // client learned what happened to it from the catch-up.
             ClientMsg::Changes { batch_id, .. } if self.issued.get(&from).is_some_and(|p| batch_id <= p.last_batch) => Vec::new(),
-            ClientMsg::Changes { base_seq, batch_id, changes } => {
+            ClientMsg::Changes { base_seq, batch_id, mut changes } => {
+                // A restoration that arrives without its token (the sender stripped it for an
+                // older server, or predates tokens) is given the deleted layer's token from the
+                // tombstone before it applies, so every replica rejoins the same identity
+                // instead of deriving a new one; relays to peers that can't decode the property
+                // strip it again as usual.
+                for c in &mut changes {
+                    if let Change::Create { id, props, .. } = c
+                        && !props.iter().any(|(p, _)| *p == Prop::Guid)
+                        && let Some(g) = self.deleted_guids.get(id).copied()
+                        && let Ok(v) = Json::of(&g)
+                    {
+                        props.push((Prop::Guid, v));
+                    }
+                }
                 let mut denied = true;
                 let result = match self.limited.get(&from) {
                     Some(Access::View) => Err(Error::Invalid(VIEW_ONLY.into())),
@@ -862,6 +893,22 @@ impl Server {
                 return Err(Error::Invalid(format!("new node {id} isn't in client {from}'s id space")));
             }
         }
+        // Remember the tokens of what this batch deletes, read before it applies (see
+        // `deleted_guids`): a restoration that arrives tokenless rejoins this identity. A root
+        // already covered by an earlier delete's subtree walk is skipped, so a batch deleting a
+        // deep chain node by node stays linear.
+        let mut tombstones: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
+        for c in changes {
+            if let Change::Delete { id } = c
+                && !tombstones.contains_key(id)
+            {
+                for d in self.state.document().subtree(*id) {
+                    if let Some(n) = self.state.document().node(d) {
+                        tombstones.insert(d, n.guid);
+                    }
+                }
+            }
+        }
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
         if next.document().node_count() > self.limits.max_nodes {
@@ -871,9 +918,11 @@ impl Server {
         for c in changes {
             if let Change::Create { id, .. } = c {
                 self.deleted.remove(id);
+                self.deleted_guids.remove(id);
             }
         }
         self.deleted.extend(applied.deleted);
+        self.deleted_guids.extend(tombstones);
         self.forget_deleted();
         for (entry, now) in entries {
             if now {
@@ -1077,8 +1126,8 @@ impl Server {
         self.branches
             .iter()
             .filter_map(|b| {
-                let base_diff = diff(&self.state, b.base.document()).ok()?.changes;
-                let head_diff = diff(&b.base, b.head.document()).ok()?.changes;
+                let base_diff = diff_restoring(&self.state, b.base.document()).ok()?.changes;
+                let head_diff = diff_restoring(&b.base, b.head.document()).ok()?.changes;
                 Some(SharedBranch {
                     id: b.id.clone(),
                     name: b.name.clone(),
@@ -1136,8 +1185,8 @@ impl Server {
     }
 
     fn wire_branch(&self, b: &BranchData) -> Option<SharedBranch> {
-        let base_diff = diff(&self.state, b.base.document()).ok()?.changes;
-        let head_diff = diff(&b.base, b.head.document()).ok()?.changes;
+        let base_diff = diff_restoring(&self.state, b.base.document()).ok()?.changes;
+        let head_diff = diff_restoring(&b.base, b.head.document()).ok()?.changes;
         Some(SharedBranch {
             id: b.id.clone(),
             name: b.name.clone(),
@@ -1395,10 +1444,10 @@ impl Server {
         ) else {
             return self.branch_reject(from, id, "branch head update uses an entry id outside your id space");
         };
-        let Ok(bd) = diff(&branch.base, next_base.document()) else {
+        let Ok(bd) = diff_restoring(&branch.base, next_base.document()) else {
             return self.branch_reject(from, id, "branch base update couldn't be diffed");
         };
-        let Ok(hd) = diff(&branch.head, next_head.document()) else {
+        let Ok(hd) = diff_restoring(&branch.head, next_head.document()) else {
             return self.branch_reject(from, id, "branch head update couldn't be diffed");
         };
         let mut candidate = branch.clone();
@@ -1718,7 +1767,7 @@ fn wire_version(b: &BranchData, v: &VersionData) -> Option<SharedVersion> {
         description: v.description.clone(),
         time: v.time,
         auto: v.auto,
-        diff: diff(&b.base, v.doc.document()).ok()?.changes,
+        diff: diff_restoring(&b.base, v.doc.document()).ok()?.changes,
     })
 }
 

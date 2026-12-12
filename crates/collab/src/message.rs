@@ -439,6 +439,12 @@ impl Signal {
     /// A hand raised to another person's cursor; theirs raised back in time makes a high-five.
     /// Passed on, never kept.
     pub const HIGH_FIVE: &str = "highFive";
+    /// From the server, about the client itself (with [`ready`](Self::ready)): it reads layer
+    /// generation tokens ([`Prop::Guid`](crate::Prop::Guid)), so the client sends them in its
+    /// changes. Until a server says so (an older one never does), the client leaves token
+    /// properties out of what it sends, as the server leaves them out for peers that don't
+    /// announce [`NODE_GUID`].
+    pub const NODE_GUID: &str = "nodeGuid";
     /// The shortest time between two high-fives from one person (milliseconds): the server drops
     /// the ones that come sooner (on its clock), and a client doesn't send its own sooner. A client
     /// takes the server's spacing of others' high-fives as it is: they may arrive together.
@@ -469,8 +475,8 @@ impl Signal {
     }
 
     /// From the server, about the client itself, after its [`ready`](Self::ready): it takes and
-    /// passes on signals of `kind` too (only [`Signal::HIGH_FIVE`] so far). Clients from before it
-    /// drop a `ready` with a text, so they never take it for the plain one.
+    /// passes on signals of `kind` too ([`Signal::HIGH_FIVE`] and [`Signal::NODE_GUID`] so far).
+    /// Clients from before it drop a `ready` with a text, so they never take it for the plain one.
     pub fn ready_for(kind: &str) -> Signal {
         Signal { kind: Signal::READY.into(), text: kind.into() }
     }
@@ -553,7 +559,7 @@ impl Signal {
                 Some(Signal::chat(if text.trim().is_empty() { "" } else { &text }))
             }
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
-            Signal::READY if self.text.is_empty() || self.text == Signal::HIGH_FIVE => Some(self),
+            Signal::READY if self.text.is_empty() || self.text == Signal::HIGH_FIVE || self.text == Signal::NODE_GUID => Some(self),
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
             Signal::HIGH_FIVE => self.high_five_of().map(|(peer, clap)| if clap { Signal::high_five_clap(peer) } else { Signal::high_five(peer) }),
             Signal::NAME => {

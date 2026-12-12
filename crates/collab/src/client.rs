@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use figcraft_doc::{Document, ImageData, NodeId};
 
-use crate::change::{Change, Prop};
+use crate::change::{Change, Prop, Reads};
 use crate::history::{BACK, BatchKind, FWD, Notice, Step, Touches};
-use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, ImageRef, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg};
+use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, ImageRef, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg, Signal};
 use crate::replica::{Mode, Replica};
 use crate::{Diff, Error, NoRecompute, Recompute, diff};
 
@@ -65,6 +65,10 @@ pub struct Client {
     notices: Vec<Notice>,
     /// What the server lets this client do (a viewer's edits are refused).
     access: Access,
+    /// Whether the server said it reads layer tokens ([`Signal::NODE_GUID`]): until it does
+    /// (an older server never does, a restart resets it), outgoing batches leave the token
+    /// properties out, as the server leaves them out for peers that don't announce `node-guid`.
+    server_reads_guid: bool,
 }
 
 /// The document a catch-up with the whole document carries (a snapshot, a delta snapshot, or a lean
@@ -176,6 +180,7 @@ impl Client {
             history_limit: HISTORY_LIMIT,
             notices: Vec::new(),
             access,
+            server_reads_guid: false,
         })
     }
 
@@ -469,7 +474,14 @@ impl Client {
                 continue;
             }
             p.sent = true;
-            out.push(ClientMsg::Changes { base_seq: p.base_seq, batch_id: p.batch_id, changes: p.changes.clone() });
+            // Until the server said it reads layer tokens, they don't ride along (an older
+            // server couldn't decode the property at all); everything else goes whole.
+            let changes = if self.server_reads_guid {
+                p.changes.clone()
+            } else {
+                Reads { design_review: true, plugin_data: true, node_guid: false }.keep(p.changes.clone())
+            };
+            out.push(ClientMsg::Changes { base_seq: p.base_seq, batch_id: p.batch_id, changes });
             i += 1;
         }
         out
@@ -580,6 +592,11 @@ impl Client {
             ServerMsg::PeerLeft { client_id } => {
                 self.peers.remove(&client_id);
                 self.presence.remove(&client_id);
+                Ok(Vec::new())
+            }
+            // The server saying it reads layer tokens: from here on they ride along in batches.
+            ServerMsg::Signal { signal, .. } if signal.kind == Signal::READY && signal.text == Signal::NODE_GUID => {
+                self.server_reads_guid = true;
                 Ok(Vec::new())
             }
             // Cursor chat, spotlights, what a server says about its hosting and library notices

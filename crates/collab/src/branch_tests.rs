@@ -3,11 +3,11 @@
 //! restore, and concurrent edits.
 
 use figcraft_doc::ids::STYLE_ID_PREFIX;
-use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
+use figcraft_doc::{Document, NodeGuid, NodeId, NodeKind, Style, StyleKind};
 
 use crate::change::{Change, Entry, Json, Prop};
 use crate::message::{Access, BranchEvent, BranchReq, BranchStatus, ClientMsg, Hello, MAX_SHARED_BRANCHES, ServerMsg, SharedBranch};
-use crate::{Client, Journal, Limits, Outgoing, Server};
+use crate::{Client, Journal, Limits, Outgoing, Replica, Server};
 
 fn doc() -> (Document, NodeId, NodeId, NodeId) {
     let mut d = Document::new("Shared");
@@ -42,6 +42,34 @@ fn make_rect_change(id: NodeId, parent: NodeId, name: &str) -> Change {
         position: "a0".into(),
         props: vec![(Prop::Name, Json::of(name).unwrap()), (Prop::Width, Json::of(&50.0f64).unwrap()), (Prop::Height, Json::of(&50.0f64).unwrap())],
     }
+}
+
+/// A branch carrying tokenless (zero-token) layers serializes identity-exactly: state →
+/// restore → state is the same state, zero tokens included, instead of the restore deriving
+/// fresh tokens the main snapshot path never produces.
+#[test]
+fn a_zero_token_branch_survives_state_and_restore() {
+    let (mut d, _, frame, _) = doc();
+    for id in d.ids().collect::<Vec<_>>() {
+        d.node_mut(id).unwrap().guid = NodeGuid::ZERO;
+    }
+    let mut s = Server::new(d.clone(), "tok", Limits::default());
+    let editor = join_editor(&mut s, "Ada");
+    // The branch head adds a tokenless layer to the legacy document.
+    let mut head_doc = d.clone();
+    let added = head_doc.create(frame, NodeKind::Rectangle, "BranchRect", 0.0, 0.0, 10.0, 10.0).unwrap();
+    head_doc.node_mut(added).unwrap().guid = NodeGuid::ZERO;
+    let head_diff = crate::diff::diff_restoring(&Replica::new(d.clone()), &head_doc).unwrap().changes;
+    // A restoring diff carries the zero token explicitly.
+    assert!(
+        head_diff.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == added && props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "explicit zero in the branch diff: {head_diff:?}"
+    );
+    let out = s.receive(editor, create_req("b1", "B", s.seq(), Vec::new(), head_diff));
+    assert!(out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Refused { .. }))), "branch created: {out:?}");
+    let saved = s.state().unwrap();
+    let restored = Server::restore(saved.clone(), "tok", Limits::default()).unwrap();
+    assert_eq!(restored.state().unwrap(), saved, "branch serialization round-trips identity-exactly (zero tokens included)");
 }
 
 fn put_style(id: String) -> Change {

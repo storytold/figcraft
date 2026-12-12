@@ -382,22 +382,27 @@ impl Sim {
             };
             let id = self.ids.get(i).copied().unwrap_or(0);
             let out = self.server.receive(id, msg);
-            // Record the accepted batch once, however the relay addressed it: the fast path
-            // broadcasts it to everyone, the per-peer path sends each peer its own filtered copy.
-            let mut recorded = false;
+            // Record the accepted batch once, from the author's own copy when the relay
+            // addressed peers individually: that copy is unfiltered, while an older peer's copy
+            // (which may come first, in id order) has the edits it can't decode stripped —
+            // recording that one would lose those touches from the log and invent violations
+            // when the author later undoes them.
+            let mut recorded: Option<&Accepted> = None;
             for o in &out {
-                let acc = match o {
-                    Outgoing::All(ServerMsg::Changes(acc))
-                    | Outgoing::To(_, ServerMsg::Changes(acc))
-                    | Outgoing::Others(_, ServerMsg::Changes(acc)) => Some(acc),
-                    _ => None,
+                let (to, acc) = match o {
+                    Outgoing::All(ServerMsg::Changes(acc)) | Outgoing::Others(_, ServerMsg::Changes(acc)) => (None, acc),
+                    Outgoing::To(id, ServerMsg::Changes(acc)) => (Some(*id), acc),
+                    _ => continue,
                 };
-                if let Some(acc) = acc
-                    && !recorded
-                {
-                    self.record(acc, travel);
-                    recorded = true;
+                if recorded.is_none() || to == Some(acc.author) {
+                    recorded = Some(acc);
                 }
+                if to == Some(acc.author) {
+                    break;
+                }
+            }
+            if let Some(acc) = recorded {
+                self.record(acc, travel);
             }
             self.route(out)?;
         } else {

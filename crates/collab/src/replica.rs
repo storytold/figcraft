@@ -236,9 +236,8 @@ impl Replica {
                 if self.doc.contains(*id) {
                     return Err(Error::Invalid(format!("node {id} already exists")));
                 }
-                // Derived before `kind` is read into a `NodeKind` below (the derivation reads its
-                // JSON text).
-                let replay = replay_guid(id, kind, parent, position, props);
+                let has_guid = props.iter().any(|(p, _)| *p == Prop::Guid);
+                let kind_value = kind;
                 let kind: NodeKind = kind.read("kind")?;
                 let mut node = Node::new(*id, kind, "", 0.0, 0.0);
                 for (p, v) in props {
@@ -251,9 +250,10 @@ impl Replica {
                 // must land on the same token everywhere, or replicas applying the same change
                 // diverge and a restart's replay changes tokens. The token `Node::new` minted is
                 // process-local, so it is replaced by one derived from the change itself; a
-                // creation that carries its token keeps the author's.
-                if !props.iter().any(|(p, _)| *p == Prop::Guid) {
-                    node.guid = replay;
+                // creation that carries its token keeps the author's. The derivation (which
+                // serializes the change to hash it) runs only for those tokenless creations.
+                if !has_guid {
+                    node.guid = replay_guid(id, kind_value, parent, position, props);
                 }
                 let is_page = node.is_page();
                 match (is_page, parent) {
