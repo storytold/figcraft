@@ -318,6 +318,8 @@ mod board_sticker_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
 #[cfg(test)]
+mod board_table_csv_export_tests;
+#[cfg(test)]
 mod board_table_paste_tests;
 #[cfg(test)]
 mod board_table_size_tests;
