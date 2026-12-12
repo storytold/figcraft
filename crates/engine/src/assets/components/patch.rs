@@ -5,8 +5,8 @@ use super::guard::{own_slot_content, put_in, relink_copy};
 use super::instances::{copy_group, drawn_scale, field_group, sync_instance_from};
 use super::sync::insert_linked;
 use super::{
-    BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance, owning_component,
-    owning_instance, root_instance, scope, slot_def, slot_edited, slot_scope,
+    BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance,
+    owning_component, owning_instance, root_instance, scope, slot_def, slot_edited, slot_scope,
 };
 use figcraft_doc::LayoutMode;
 
@@ -427,6 +427,8 @@ fn copy_layers(doc: &mut Document, src: NodeId, parent: NodeId) -> Option<NodeId
     for d in &sub {
         let mut n = doc.node(*d)?.clone();
         n.id = *map.get(d)?;
+        // A new copy of a main layer is a new layer: a token of its own (see `NodeGuid`).
+        n.guid = NodeGuid::fresh();
         n.parent = if *d == src { Some(parent) } else { n.parent.and_then(|x| map.get(&x).copied()) };
         n.children = n.children.iter().filter_map(|k| map.get(k).copied()).collect();
         n.source = Some(*d);

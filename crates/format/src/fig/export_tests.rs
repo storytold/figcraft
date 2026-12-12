@@ -767,6 +767,8 @@ fn canon(doc: &Document) -> Vec<Value> {
             let mut v = serde_json::to_value(&n).unwrap();
             // Written even when it's the identity: near-identity read back must compare.
             v["transform"] = serde_json::json!(n.transform.as_coeffs());
+            // `.fig` has nowhere to keep a layer's token; importing mints a new one.
+            v.as_object_mut().unwrap().remove("guid");
             v
         })
         .collect()

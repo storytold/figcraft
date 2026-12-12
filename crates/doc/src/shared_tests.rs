@@ -12,9 +12,10 @@ fn node_kind_stays_compact_with_shared_text_and_vector_payloads() {
     // `Vec`s, 48 B, kept inline so a layer without animation allocates nothing). A page's audio
     // tracks then added one pointer (8 B) to the page kind, the largest variant, a document's
     // Markdown source another shared pointer (8 B), and a component's documentation link another
-    // (8 B). A stroke's dynamic (hand-drawn) settings then added one boxed pointer (8 B).
+    // (8 B). A stroke's dynamic (hand-drawn) settings then added one boxed pointer (8 B), and a
+    // layer's generation token (`guid`, 16 B).
     assert!(size_of::<NodeKind>() <= 144, "NodeKind grew unexpectedly: {} bytes", size_of::<NodeKind>());
-    assert!(size_of::<Node>() <= 1480, "Node grew unexpectedly: {} bytes", size_of::<Node>());
+    assert!(size_of::<Node>() <= 1504, "Node grew unexpectedly: {} bytes", size_of::<Node>());
 }
 
 #[test]

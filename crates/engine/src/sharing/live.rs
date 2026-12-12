@@ -153,6 +153,11 @@ pub struct Live {
     /// The host passes high-fives on (it said so after its `ready`; a host that reads signals but
     /// is older than high-fives doesn't).
     pub high_fives: bool,
+    /// The host reads layer tokens (it said so with `ready_for(nodeGuid)`): this session's sync
+    /// client sends token properties from then on. Kept on the session, not just the client, so
+    /// a client replaced by a welcome inherits it for the same connection (and a signal that
+    /// lands before its welcome isn't lost).
+    pub server_reads_guid: bool,
     /// The hands raised for high-fives, yours among them (under your client id).
     pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every
@@ -491,8 +496,20 @@ impl Lives {
         }
     }
 
-    /// Messages for session `id`'s server, in order.
+    /// Messages for session `id`'s server, in order. Every message goes through the session
+    /// client's outgoing negotiation first (token properties stripped until the server said it
+    /// reads them), so branch and branch-version sends — which bypass the client's own flush —
+    /// are covered too.
     fn send(&mut self, id: SessionId, msgs: impl IntoIterator<Item = ClientMsg>) {
+        let msgs: Vec<ClientMsg> = {
+            let client = self.sessions.get(&id).and_then(|l| l.client.as_ref());
+            msgs.into_iter()
+                .map(|m| match client {
+                    Some(c) => c.outgoing(m),
+                    None => m,
+                })
+                .collect()
+        };
         if let Some(l) = self.link.as_mut() {
             for m in msgs {
                 l.send(id, m);

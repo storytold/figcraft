@@ -488,6 +488,29 @@ top image paint, or the one at `index`) returns `{image, format, width, height, 
 about 12 MB (16 MB once encoded, the largest reply) is refused before it is read. `image.replace` with `data` puts an image
 back, keeping the paint's fill mode, crop and adjustments.
 
+## Layer identity (`guid`)
+
+Layer ids are reused: undoing a creation rewinds the id counter, so the next layer made can take
+the id of the layer that was undone away. `node.get` therefore also reports a layer's `guid` — a
+generation token as 32 hex digits, requestable by name through `fields: ["guid"]` like any other
+field. A layer keeps its token for its whole life (undoing its deletion brings the same token
+back with it); a copy, a paste and a recreated layer get a new one. Holding (id, guid) together
+tells the layer you meant apart from a later layer that reused its id.
+
+Layers from files saved before tokens existed have none: their `node.get` output simply has no
+`guid` key. Treat a missing guid as unknown identity, never as a match: two layers that both lack
+one are not thereby the same layer, and matching ids alone do not establish identity either. If
+you must compare by id alone when a token is missing, treat the result as unverified — and say so
+in anything you report — rather than as a match. Compare tokens only when both sides have one.
+
+The same applies across `version.restore`: a restored layer carries the token it had when the
+version was saved, which is the current layer's token only if it is the same layer since. When
+either side has no guid (a version saved by an older FigCraft, or a layer that predates tokens),
+the identity is unknown — the ids matching is not an identity match. If you compare by id alone
+in that case, treat the result as unverified: say so in anything you report, and prefer a
+token-bearing read (`node.get` with `fields: ["guid"]`) on both sides before claiming two layers
+are the same.
+
 ## Data in the document
 
 A plugin can keep its own data in the document, as string keys and values, in two places:

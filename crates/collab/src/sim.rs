@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use figcraft_doc::Document;
+use figcraft_doc::{Document, NodeGuid};
 
 use crate::change::{Change, Target};
 use crate::history::Touches;
@@ -73,6 +73,10 @@ pub struct Sim {
     /// Each client's id at the server and its first hello (to reconnect with).
     ids: Vec<u32>,
     hellos: Vec<Hello>,
+    /// The client_version each client's *active* connection announced at its last successful
+    /// join — unlike `hellos`, which `set_version` rewrites for the next reconnect, so a client
+    /// still connected as an older build isn't judged by the version it hasn't rejoined with.
+    active_versions: Vec<String>,
     online: Vec<bool>,
     up: Vec<Link>,
     down: Vec<Link>,
@@ -120,6 +124,7 @@ impl Sim {
             clients: Vec::new(),
             ids: Vec::new(),
             hellos: Vec::new(),
+            active_versions: Vec::new(),
             online: Vec::new(),
             up: Vec::new(),
             down: Vec::new(),
@@ -157,6 +162,7 @@ impl Sim {
             let welcome: ServerMsg = message::decode(&message::encode(&welcome)?, limits.max_message_bytes)?;
             sim.clients.push(Client::join(welcome)?);
             sim.ids.push(id);
+            sim.active_versions.push(hello.client_version.clone());
             sim.hellos.push(hello);
             sim.online.push(true);
             sim.gaps.push(Vec::new());
@@ -224,6 +230,15 @@ impl Sim {
     fn unwire<T: serde::de::DeserializeOwned>(&self, w: &Wire) -> Result<T, Error> {
         match w {
             Wire::Binary(b) => message::decode(b, self.limits.max_message_bytes),
+            Wire::Json(t) => message::decode_json(t, self.limits.max_message_bytes),
+        }
+    }
+
+    /// Server messages down: the compat decoder, which also reads welcomes from before the
+    /// token-capability field (serialized only when true).
+    fn unwire_server(&self, w: &Wire) -> Result<ServerMsg, Error> {
+        match w {
+            Wire::Binary(b) => message::decode_server(b, self.limits.max_message_bytes),
             Wire::Json(t) => message::decode_json(t, self.limits.max_message_bytes),
         }
     }
@@ -318,7 +333,11 @@ impl Sim {
         let hello: ClientMsg = message::decode(&message::encode(&ClientMsg::Hello(hello))?, self.limits.max_message_bytes)?;
         let ClientMsg::Hello(hello) = hello else { return Err(Error::Protocol("hello".into())) };
         let seen = self.clients.get(i).map_or(0, Client::seq);
+        let version = hello.client_version.clone();
         let (id, out) = self.server.join(hello).map_err(|m| Error::Protocol(format!("{m:?}")))?;
+        if let Some(v) = self.active_versions.get_mut(i) {
+            *v = version;
+        }
         let catch_up = out.iter().find_map(|o| match o {
             Outgoing::To(to, ServerMsg::Welcome { catch_up, .. }) if *to == id => Some(catch_up),
             _ => None,
@@ -372,15 +391,32 @@ impl Sim {
             };
             let id = self.ids.get(i).copied().unwrap_or(0);
             let out = self.server.receive(id, msg);
+            // Record the accepted batch once, from the author's own copy when the relay
+            // addressed peers individually: that copy is unfiltered, while an older peer's copy
+            // (which may come first, in id order) has the edits it can't decode stripped —
+            // recording that one would lose those touches from the log and invent violations
+            // when the author later undoes them.
+            let mut recorded: Option<&Accepted> = None;
             for o in &out {
-                if let Outgoing::All(ServerMsg::Changes(acc)) = o {
-                    self.record(acc, travel);
+                let (to, acc) = match o {
+                    Outgoing::All(ServerMsg::Changes(acc)) | Outgoing::Others(_, ServerMsg::Changes(acc)) => (None, acc),
+                    Outgoing::To(id, ServerMsg::Changes(acc)) => (Some(*id), acc),
+                    _ => continue,
+                };
+                if recorded.is_none() || to == Some(acc.author) {
+                    recorded = Some(acc);
                 }
+                if to == Some(acc.author) {
+                    break;
+                }
+            }
+            if let Some(acc) = recorded {
+                self.record(acc, travel);
             }
             self.route(out)?;
         } else {
             let Some((_, w)) = self.down.get_mut(i).and_then(|l| l.queue.pop_front()) else { return Ok(false) };
-            let msg: ServerMsg = self.unwire(&w)?;
+            let msg: ServerMsg = self.unwire_server(&w)?;
             self.rejected += usize::from(matches!(msg, ServerMsg::Reject { .. }));
             let replies = match self.clients.get_mut(i) {
                 Some(c) => c.receive(msg, recompute)?,
@@ -488,12 +524,40 @@ impl Sim {
             if c.pending() > 0 || c.seq() != self.server.seq() {
                 return Err(format!("client {} at seq {} with {} pending; server at {}", c.id(), c.seq(), c.pending(), self.server.seq()));
             }
-            if c.view() != server || c.confirmed() != server {
+            // A client whose *active connection* doesn't announce `node-guid` never sees the
+            // tokens its layers carry on the server (they are stripped from its catch-ups and
+            // edits), so its replica derives its own deterministically: convergence for it is
+            // about the design and the positions, not the tokens. The active connection's
+            // announced version is what counts — a version queued for the next reconnect (see
+            // `set_version`) relaxes nothing until the client actually rejoins with it.
+            // Token-aware clients must still agree on every token.
+            let same = if self.active_versions.get(i).is_some_and(|v| message::reads_node_guid(v)) {
+                c.view() == server && c.confirmed() == server
+            } else {
+                same_design(c.view(), server) && same_design(c.confirmed(), server)
+            };
+            if !same {
                 return Err(format!("client {}: {}", c.id(), describe(server, c.view())));
             }
         }
         Ok(())
     }
+}
+
+/// Whether two replicas hold the same design and positions, tokens aside (see
+/// [`Sim::converged`]): a pre-token client's layers carry tokens derived from the changes it
+/// applied, which need not be the server's.
+fn same_design(a: &Replica, b: &Replica) -> bool {
+    fn tokenless(doc: &Document) -> Document {
+        let mut doc = doc.clone();
+        for id in doc.ids().collect::<Vec<_>>() {
+            if let Some(n) = doc.node_mut(id) {
+                n.guid = NodeGuid::ZERO;
+            }
+        }
+        doc
+    }
+    tokenless(a.document()) == tokenless(b.document()) && a.positions() == b.positions()
 }
 
 /// The first difference between two replicas, for test failures.

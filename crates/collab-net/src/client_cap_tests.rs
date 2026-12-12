@@ -89,6 +89,7 @@ fn the_welcome_handed_to_the_sync_client_carries_the_bounded_roster() {
         peers: vec![Peer { client_id: 1, name: long.clone(), color: long }],
         access: Access::default(),
         secret: 0,
+        guid_capable: false,
     };
     take(welcome, &cfg, &inbox, &mut Seen::default(), &resume, &|| {});
     let events = inbox.drain();

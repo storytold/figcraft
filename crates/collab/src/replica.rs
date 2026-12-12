@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use figcraft_doc::{Document, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, Node, NodeGuid, NodeId, NodeKind};
 
 use crate::change::{Change, Json, Prop, Target};
 use crate::frac::{self, FIRST_KEY};
@@ -42,6 +42,10 @@ pub struct Applied {
     pub touched: BTreeSet<NodeId>,
     /// Nodes deleted (subtrees included).
     pub deleted: Vec<NodeId>,
+    /// The generation token of each deleted node as it was when the delete applied — including
+    /// nodes moved into, or created inside, a subtree this same batch then deletes (a pre-batch
+    /// walk of the delete roots would miss both).
+    pub deleted_guids: std::collections::BTreeMap<NodeId, figcraft_doc::NodeGuid>,
     /// Changes skipped in [`Mode::Lenient`].
     pub skipped: usize,
 }
@@ -131,7 +135,11 @@ impl Replica {
         for r in roots {
             for id in self.doc.subtree(r) {
                 if let Some(n) = self.doc.node(id) {
-                    out.push(create_change(n, self.key(id))?);
+                    // A snapshot is an identity-exact serialization (catch-up, save/restore):
+                    // tokenless layers keep their explicit zero token through it, exactly as
+                    // `Server::new` holds them — derivation is only for genuinely tokenless
+                    // creations arriving from elsewhere.
+                    out.push(create_change_restoring(n, self.key(id))?);
                 }
             }
         }
@@ -232,6 +240,8 @@ impl Replica {
                 if self.doc.contains(*id) {
                     return Err(Error::Invalid(format!("node {id} already exists")));
                 }
+                let has_guid = props.iter().any(|(p, _)| *p == Prop::Guid);
+                let kind_value = kind;
                 let kind: NodeKind = kind.read("kind")?;
                 let mut node = Node::new(*id, kind, "", 0.0, 0.0);
                 for (p, v) in props {
@@ -239,6 +249,15 @@ impl Replica {
                         return Err(Error::Invalid("a created node's kind is its own field".into()));
                     }
                     p.set(&mut node, v)?;
+                }
+                // A creation with no token property (an older peer's, or a pre-token snapshot's)
+                // must land on the same token everywhere, or replicas applying the same change
+                // diverge and a restart's replay changes tokens. The token `Node::new` minted is
+                // process-local, so it is replaced by one derived from the change itself; a
+                // creation that carries its token keeps the author's. The derivation (which
+                // serializes the change to hash it) runs only for those tokenless creations.
+                if !has_guid {
+                    node.guid = replay_guid(id, kind_value, parent, position, props);
                 }
                 let is_page = node.is_page();
                 match (is_page, parent) {
@@ -302,6 +321,14 @@ impl Replica {
                 let Some(n) = self.doc.node(*id) else { return Ok(Relist::No) };
                 let page = n.is_page();
                 let gone = self.doc.subtree(*id);
+                // Capture tokens as the subtree stands *now* (batch-internal moves and creations
+                // included): this is the walk the delete itself already pays, so it stays linear
+                // whatever order the batch lists deletions in.
+                for g in &gone {
+                    if let Some(n) = self.doc.node(*g) {
+                        out.deleted_guids.insert(*g, n.guid);
+                    }
+                }
                 self.doc.remove(*id).map_err(doc_err)?;
                 for g in &gone {
                     self.positions.remove(g);
@@ -358,7 +385,28 @@ impl Replica {
 /// The change that creates node `n` as it is, at position `key`: its kind, place and the
 /// properties that differ from a new node of its kind.
 pub(crate) fn create_change(n: &Node, key: &str) -> Result<Change, Error> {
-    let blank = Node::new(n.id, n.kind.clone(), "", 0.0, 0.0);
+    create_change_inner(n, key, false)
+}
+
+/// [`create_change`] for a creation that brings back a layer that already existed — snapshot
+/// serialization, an undo/redo coming back, a server repair, a merge bringing a layer back: the
+/// token always travels as a property, zero included, so replay reproduces the layer's identity
+/// exactly and derivation never runs for it. (For peers that can't decode the property the
+/// server strips it as usual; their copies then derive, as any tokenless creation does.)
+pub(crate) fn create_change_restoring(n: &Node, key: &str) -> Result<Change, Error> {
+    create_change_inner(n, key, true)
+}
+
+fn create_change_inner(n: &Node, key: &str, explicit_token: bool) -> Result<Change, Error> {
+    // The blank's token is zeroed like a file from before tokens existed (unless `explicit_token`):
+    // a tokenless layer's ordinary creation then carries no `Guid` property at all, so replaying
+    // it derives a token (see `replay_guid`) instead of pinning every legacy layer to the shared
+    // zero token. A layer that has a token (minted, or derived on an earlier replay) differs
+    // from the blank and carries it either way.
+    let mut blank = Node::new(n.id, n.kind.clone(), "", 0.0, 0.0);
+    if !explicit_token {
+        blank.guid = NodeGuid::ZERO;
+    }
     let mut props = Vec::new();
     for p in Prop::FIELDS {
         if *p != Prop::Kind && p.differs(&blank, n) {
@@ -366,6 +414,48 @@ pub(crate) fn create_change(n: &Node, key: &str) -> Result<Change, Error> {
         }
     }
     Ok(Change::Create { id: n.id, kind: Json::of(&n.kind)?, parent: n.parent, position: key.to_string(), props })
+}
+
+/// The token for a creation that carries no [`Prop::Guid`]: derived from the change itself (the
+/// node's id, kind, place and properties, in the order sent), so every replica applying the same
+/// change derives the same token, and replaying a pre-token snapshot after a restart changes no
+/// token. Derivation is only the fallback for tokenless input: once derived (or minted by an
+/// author), a token travels as a property in later snapshots ([`create_change`]) and is never
+/// re-derived from content that may since have changed. A genuinely new creation by a
+/// token-aware peer never comes through here: its change carries the author's randomly minted
+/// token as a property, which also keeps a recreated layer (same id, same content) from reusing
+/// the token of the layer it replaces.
+fn replay_guid(id: &NodeId, kind: &Json, parent: &Option<NodeId>, position: &str, props: &[(Prop, Json)]) -> NodeGuid {
+    // One canonical byte string for the change (JSON texts are key-sorted, so the same change
+    // serializes the same everywhere), hashed twice with FNV-1a variants and splitmix-mixed.
+    fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+    fn hash(seed: u64, bytes: &[u8]) -> u64 {
+        bytes.iter().fold(seed, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01B3))
+    }
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&id.0.to_le_bytes());
+    buf.push(u8::from(parent.is_some()));
+    if let Some(p) = parent {
+        buf.extend_from_slice(&p.0.to_le_bytes());
+    }
+    buf.extend_from_slice(position.as_bytes());
+    buf.push(0xFF);
+    buf.extend_from_slice(serde_json::to_string(&kind.0).unwrap_or_default().as_bytes());
+    buf.push(0xFF);
+    for (p, v) in props {
+        // Property discriminants are append-only on the wire, so numbering is stable.
+        buf.push(*p as u8);
+        buf.extend_from_slice(serde_json::to_string(&v.0).unwrap_or_default().as_bytes());
+        buf.push(0xFF);
+    }
+    let lo = mix(hash(0xCBF2_9CE4_8422_2325, &buf));
+    let hi = mix(hash(0x8422_2325_CBF2_9CE4, &buf) ^ lo);
+    let v = ((u128::from(hi)) << 64) | u128::from(lo);
+    NodeGuid(if v == 0 { 1 } else { v })
 }
 
 /// What a change needs of the page list.

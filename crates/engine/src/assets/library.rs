@@ -17,8 +17,8 @@ use std::sync::Arc;
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
     Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
-    LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable, VariableId,
-    Variables, node_images, paint_images, used_images,
+    LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable,
+    VariableId, Variables, node_images, paint_images, used_images,
 };
 use serde_json::Value;
 
@@ -414,7 +414,11 @@ fn used_variables(doc: &Document, roots: &[NodeId]) -> (BTreeSet<VariableId>, BT
     (vars, colls)
 }
 
-/// Whether asset `root` is the same in two snapshots (its position on the page aside).
+/// Whether asset `root` is the same in two snapshots (its position on the page aside). The
+/// generation token counts: snapshots carry the mains' tokens, so a layer recreated upstream
+/// (new token, same design — an undo+recreate keeps the id) is a changed asset and gets a new
+/// version, letting consumers refresh and renew the local identity instead of pinning a
+/// generation that no longer exists upstream.
 fn same_asset(a: &Document, b: &Document, root: NodeId) -> bool {
     let (sa, sb) = (a.subtree(root), b.subtree(root));
     sa == sb
@@ -475,7 +479,11 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
             r.transform = doc.world_transform(*u);
         }
         let ids: BTreeMap<NodeId, NodeId> = nodes.iter().map(|n| (n.id, n.id)).collect();
-        snap.paste_nodes(&nodes, &ids, *u, page, None)?;
+        // Snapshot layers carry the mains' tokens: that token is the upstream generation a
+        // consuming file tracks per layer (`ImportedComponent::guids`), stable across
+        // republishes for as long as the layer lives here.
+        let tokens: BTreeMap<NodeId, NodeGuid> = nodes.iter().map(|n| (n.id, n.guid)).collect();
+        snap.paste_nodes_preserving_guids(&nodes, &ids, *u, page, None, &tokens)?;
     }
     let mut keep: BTreeSet<String> = linked_styles(doc, &units);
     keep.extend(styles.iter().cloned());
@@ -1167,11 +1175,28 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
         }
     }
     let mut used: BTreeSet<NodeId> = map.values().copied().collect();
+    // The token each reused local layer already carries, by library layer id: the refresh below
+    // rewrites those layers under the same local ids, so they keep their tokens (read before the
+    // old copies are removed) — but only while the upstream layer is still the same generation
+    // (its snapshot token matches the one this file last imported, `ImportedComponent::guids`).
+    // A layer recreated upstream (new token) starts a new local token instead of inheriting the
+    // old identity; new layers and records from before guids were tracked mint fresh too.
+    let mut keep: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
     for (u, sub) in &write {
         let old = records.get(u);
         let old_layers: BTreeSet<NodeId> = old.map(|r| doc.subtree(r.root).into_iter().collect()).unwrap_or_default();
         for id in sub {
             let reuse = old.and_then(|r| r.ids.get(id)).copied().filter(|l| (old_layers.contains(l) || !doc.contains(*l)) && !used.contains(l));
+            // A zero upstream token is no generation at all (a library from before tokens): two
+            // zeros matching proves nothing about the layer, so it never pins.
+            let upstream = src.node(*id).map(|n| n.guid);
+            let same_generation = matches!(upstream, Some(g) if !g.is_zero()) && old.is_some_and(|r| r.guids.get(id).copied() == upstream);
+            if same_generation
+                && let Some(l) = reuse
+                && let Some(n) = doc.node(l)
+            {
+                keep.insert(*id, n.guid);
+            }
             let local = reuse.unwrap_or_else(|| doc.alloc_id());
             used.insert(local);
             map.insert(*id, local);
@@ -1197,7 +1222,10 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
             node_images(&n, &mut hashes);
             nodes.push(n);
         }
-        doc.paste_nodes(&nodes, &map, *u, store, None)?;
+        // The refresh rewrites reused layers under their local ids with the tokens those layers
+        // already carry (`keep`), so a reader holding (id, token) keeps seeing the same layer,
+        // updated; layers new to this file mint fresh tokens locally.
+        doc.paste_nodes_preserving_guids(&nodes, &map, *u, store, None, &keep)?;
         // An instance whose main is missing became a plain frame: its lengths stay as drawn (#2090).
         if let Some(root) = map.get(u).copied() {
             crate::cmd::styles::bake_stale_scales(doc, root);
@@ -1207,7 +1235,8 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
     for (u, sub) in &write {
         let Some(root) = map.get(u).copied() else { continue };
         let ids = sub.iter().filter_map(|i| map.get(i).map(|l| (*i, *l))).collect();
-        let rec = ImportedComponent { library: lid.clone(), key: *u, root, version: version_of(*u), ids };
+        let guids = sub.iter().filter_map(|i| src.node(*i).map(|n| (*i, n.guid))).collect();
+        let rec = ImportedComponent { library: lid.clone(), key: *u, root, version: version_of(*u), ids, guids };
         let libs = doc.libraries_mut();
         match libs.components.iter_mut().find(|r| r.library == lid && r.key == *u) {
             Some(r) => *r = rec,
