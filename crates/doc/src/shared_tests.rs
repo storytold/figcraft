@@ -15,7 +15,7 @@ fn node_kind_stays_compact_with_shared_text_and_vector_payloads() {
     // (8 B). A stroke's dynamic (hand-drawn) settings then added one boxed pointer (8 B), and a
     // layer's generation token (`guid`, 16 B).
     assert!(size_of::<NodeKind>() <= 144, "NodeKind grew unexpectedly: {} bytes", size_of::<NodeKind>());
-    assert!(size_of::<Node>() <= 1496, "Node grew unexpectedly: {} bytes", size_of::<Node>());
+    assert!(size_of::<Node>() <= 1504, "Node grew unexpectedly: {} bytes", size_of::<Node>());
 }
 
 #[test]

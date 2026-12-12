@@ -487,6 +487,20 @@ top image paint, or the one at `index`) returns `{image, format, width, height, 
 about 12 MB (16 MB once encoded, the largest reply) is refused before it is read. `image.replace` with `data` puts an image
 back, keeping the paint's fill mode, crop and adjustments.
 
+## Layer identity (`guid`)
+
+Layer ids are reused: undoing a creation rewinds the id counter, so the next layer made can take
+the id of the layer that was undone away. `node.get` therefore also reports a layer's `guid` — a
+generation token as 32 hex digits, requestable by name through `fields: ["guid"]` like any other
+field. A layer keeps its token for its whole life (undoing its deletion brings the same token
+back with it); a copy, a paste and a recreated layer get a new one. Holding (id, guid) together
+tells the layer you meant apart from a later layer that reused its id.
+
+Layers from files saved before tokens existed have none: their `node.get` output simply has no
+`guid` key. Treat a missing guid as unknown identity, never as a match: two layers that both lack
+one are not thereby the same layer, so compare tokens only when both sides have one (and fall
+back to judging by id alone when they don't).
+
 ## Data in the document
 
 A plugin can keep its own data in the document, as string keys and values, in two places:

@@ -434,6 +434,71 @@ fn library_components_keep_their_variable_bindings() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A library update rewrites the store copies under the same local ids: layers that remain keep
+/// the tokens they already had locally (a plugin holding (id, guid) keeps seeing the same layer,
+/// updated), a layer added in the library mints a fresh local token, and a deleted layer's token
+/// is not resurrected on any layer.
+#[test]
+fn library_updates_keep_store_layer_tokens() {
+    let d = dir("guids");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Chip"})));
+    let body = idv(&ex(&mut lib, "node.create", json!({"type": "rectangle", "parent": f, "name": "Body", "width": 50, "height": 20})));
+    let dot = idv(&ex(&mut lib, "node.create", json!({"type": "rectangle", "parent": f, "name": "Dot", "x": 60, "width": 10, "height": 10})));
+    ex(&mut lib, "variable.bind", json!({"ids": [body], "field": "fill", "variable": "primary"}));
+    ex(&mut lib, "variable.setMode", json!({"ids": [f], "collection": "Theme", "mode": "Dark"}));
+    let chip = idv(&ex(&mut lib, "component.create", json!({"ids": [f]})));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Chip", "x": 0, "y": 0})));
+    // (local id → guid) for a subtree, the store copy's and the instance's alike.
+    let tokens_of = |s: &Session, root: NodeId| {
+        let doc = s.doc().unwrap();
+        doc.subtree(root).into_iter().map(|id| (id, doc.node(id).unwrap().guid)).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let store_root = |s: &Session| s.doc().unwrap().libraries.components.iter().find(|r| r.key == chip).unwrap().root;
+    let before = tokens_of(&s, store_root(&s));
+    let inst_before = tokens_of(&s, inst);
+    let dot_local = before.keys().find(|id| s.doc().unwrap().node(**id).unwrap().name == "Dot").copied().unwrap();
+    let dot_guid = before[&dot_local];
+    assert!(before.values().all(|g| !g.is_zero()), "store layers carry tokens: {before:?}");
+
+    // The library changes: Body renamed, Dot deleted, a layer added to the main.
+    ex(&mut lib, "node.set", json!({"ids": [body], "props": {"name": "Body v2"}}));
+    ex(&mut lib, "edit.delete", json!({"ids": [dot]}));
+    idv(&ex(&mut lib, "node.create", json!({"type": "rectangle", "parent": chip, "name": "Added", "x": 80, "width": 10, "height": 10})));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+
+    let after = tokens_of(&s, store_root(&s));
+    // Surviving store layers: same local ids, same tokens as before the refresh.
+    for (id, g) in &before {
+        if *id == dot_local {
+            continue;
+        }
+        assert_eq!(after.get(id), Some(g), "store layer {id} keeps its token across the refresh");
+    }
+    assert!(!after.contains_key(&dot_local), "the deleted layer's local id is gone");
+    assert!(!after.values().any(|g| *g == dot_guid), "the deleted layer's token does not resurrect");
+    // The added layer is here with a fresh token of its own: nonzero, and none of the old ones.
+    let added_local = after.keys().find(|id| s.doc().unwrap().node(**id).unwrap().name == "Added").copied().unwrap();
+    let added_guid = after[&added_local];
+    assert!(!added_guid.is_zero() && !before.values().any(|g| *g == added_guid), "the new layer minted locally: {added_guid:?}");
+    // The instance's surviving layers keep their tokens too (sync pinning, unchanged).
+    let inst_after = tokens_of(&s, inst);
+    for (id, g) in &inst_before {
+        if let Some(now) = inst_after.get(id) {
+            assert_eq!(now, g, "instance layer {id} keeps its token");
+        }
+    }
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The colour of the first paint of region 0 of vector `id`, as hex.
 fn region_fill(s: &Session, id: NodeId) -> String {
     match &s.doc().unwrap().node(id).unwrap().kind {

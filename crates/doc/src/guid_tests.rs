@@ -37,6 +37,42 @@ fn a_copy_gets_a_new_token_not_the_originals() {
 }
 
 #[test]
+fn preserving_paste_keeps_mapped_tokens_and_mints_the_rest() {
+    let mut d = Document::new("x");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let r = d.create(f, NodeKind::Rectangle, "R", 0.0, 0.0, 5.0, 5.0).unwrap();
+    let nodes: Vec<Node> = d.subtree(f).iter().filter_map(|i| d.node(*i).cloned()).collect();
+    let fresh_map = |d: &mut Document| nodes.iter().map(|n| (n.id, d.alloc_id())).collect::<std::collections::BTreeMap<_, _>>();
+
+    // The in-place refresh path (a library update rewriting layers under the same ids): a mapped
+    // source layer's copy carries the mapped token (the local copy's old token, which need not
+    // be the source's), a mapped zero stays zero, and an unmapped copy mints fresh.
+    let (frame_token, _zero) = (NodeGuid::fresh(), NodeGuid::ZERO);
+    let tokens = std::collections::BTreeMap::from([(f, frame_token), (r, NodeGuid::ZERO)]);
+    let map = fresh_map(&mut d);
+    let kept = d.paste_nodes_preserving_guids(&nodes, &map, f, p, None, &tokens).unwrap();
+    assert_ne!(kept, f);
+    assert_eq!(guid_of(&d, kept), frame_token, "the mapped token, not the source layer's");
+    assert_ne!(frame_token, guid_of(&d, f));
+    let kept_child = d.node(kept).unwrap().children[0];
+    assert_eq!(guid_of(&d, kept_child), NodeGuid::ZERO, "a mapped zero is pinned, not reminted");
+
+    // Only the frame mapped: the child is a new layer here and mints a fresh token.
+    let tokens = std::collections::BTreeMap::from([(f, frame_token)]);
+    let map = fresh_map(&mut d);
+    let partial = d.paste_nodes_preserving_guids(&nodes, &map, f, p, None, &tokens).unwrap();
+    let partial_child = d.node(partial).unwrap().children[0];
+    assert_ne!(guid_of(&d, partial_child), guid_of(&d, r));
+    assert!(!guid_of(&d, partial_child).is_zero());
+
+    // An ordinary copy is a new layer all the same: new token.
+    let map = fresh_map(&mut d);
+    let renewed = d.paste_nodes(&nodes, &map, f, p, None).unwrap();
+    assert_ne!(guid_of(&d, renewed), guid_of(&d, f));
+}
+
+#[test]
 fn undoing_a_creation_and_making_a_layer_again_reuses_the_id_not_the_token() {
     // The ABA case (#3604): restoring the snapshot taken before a layer was made rewinds the
     // document's id counter, so the next layer made takes the same id. Its token must differ,

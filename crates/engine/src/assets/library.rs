@@ -17,8 +17,8 @@ use std::sync::Arc;
 use figcraft_doc::proto::Action;
 use figcraft_doc::{
     Collection, CollectionId, Document, ImportedComponent, ImportedRecord, ImportedStyle, LibraryAsset, LibraryCollection, LibraryLink,
-    LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable, VariableId,
-    Variables, node_images, paint_images, used_images,
+    LibraryManifest, LibraryStyle, LibraryVariable, Node, NodeGuid, NodeId, NodeKind, PropDef, PublishedLibrary, Style, StyleKind, Variable,
+    VariableId, Variables, node_images, paint_images, used_images,
 };
 use serde_json::Value;
 
@@ -415,7 +415,9 @@ fn used_variables(doc: &Document, roots: &[NodeId]) -> (BTreeSet<VariableId>, BT
 }
 
 /// Whether asset `root` is the same in two snapshots (its position on the page aside, and its
-/// generation token: a snapshot is another document, whose layers carry tokens of their own).
+/// generation token: snapshot layers are copies minted fresh at publish time, so their tokens
+/// churn between publishes and say nothing about whether the asset changed — consumers pin their
+/// own local copies' tokens across a refresh in `import`, not the snapshot's).
 fn same_asset(a: &Document, b: &Document, root: NodeId) -> bool {
     let (sa, sb) = (a.subtree(root), b.subtree(root));
     sa == sb
@@ -1144,11 +1146,20 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
         }
     }
     let mut used: BTreeSet<NodeId> = map.values().copied().collect();
+    // The token each reused local layer already carries, by library layer id: the refresh below
+    // rewrites those layers under the same local ids, so they keep their tokens (read before the
+    // old copies are removed); genuinely new layers mint fresh ones when pasted.
+    let mut keep: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
     for (u, sub) in &write {
         let old = records.get(u);
         let old_layers: BTreeSet<NodeId> = old.map(|r| doc.subtree(r.root).into_iter().collect()).unwrap_or_default();
         for id in sub {
             let reuse = old.and_then(|r| r.ids.get(id)).copied().filter(|l| (old_layers.contains(l) || !doc.contains(*l)) && !used.contains(l));
+            if let Some(l) = reuse
+                && let Some(n) = doc.node(l)
+            {
+                keep.insert(*id, n.guid);
+            }
             let local = reuse.unwrap_or_else(|| doc.alloc_id());
             used.insert(local);
             map.insert(*id, local);
@@ -1174,7 +1185,10 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
             node_images(&n, &mut hashes);
             nodes.push(n);
         }
-        doc.paste_nodes(&nodes, &map, *u, store, None)?;
+        // The refresh rewrites reused layers under their local ids with the tokens those layers
+        // already carry (`keep`), so a reader holding (id, token) keeps seeing the same layer,
+        // updated; layers new to this file mint fresh tokens locally.
+        doc.paste_nodes_preserving_guids(&nodes, &map, *u, store, None, &keep)?;
         // An instance whose main is missing became a plain frame: its lengths stay as drawn (#2090).
         if let Some(root) = map.get(u).copied() {
             crate::cmd::styles::bake_stale_scales(doc, root);

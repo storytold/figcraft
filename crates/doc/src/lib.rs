@@ -1098,7 +1098,8 @@ impl Document {
 
     /// Insert copies of `nodes` (a subtree rooted at `root`, from this or another document) with ids
     /// remapped by `map`. Interactions, instance references and pattern sources pointing inside the
-    /// subtree are remapped too.
+    /// subtree are remapped too. Each copy is a new layer and gets a fresh generation token (see
+    /// [`paste_nodes_preserving_guids`](Self::paste_nodes_preserving_guids) for the exception).
     pub fn paste_nodes(
         &mut self,
         nodes: &[Node],
@@ -1106,6 +1107,38 @@ impl Document {
         root: NodeId,
         parent: NodeId,
         index: Option<usize>,
+    ) -> DocResult<NodeId> {
+        self.paste_nodes_inner(nodes, map, root, parent, index, None)
+    }
+
+    /// [`paste_nodes`](Self::paste_nodes), but a copy whose source layer's id is in `tokens` gets
+    /// the mapped token instead of a fresh one (a mapped [`NodeGuid::ZERO`] stays zero); copies
+    /// of unmapped layers mint fresh tokens as usual. For rewriting the same layers in place
+    /// under the same ids — a library component refreshed from a newer library version (see
+    /// `figcraft_engine::library::import`): a layer that reuses its local id keeps the token
+    /// readers already hold for it, while a genuinely new layer still mints its own. Callers
+    /// keep at most one copy of each source layer in the document, which is what makes keeping
+    /// a token sound.
+    pub fn paste_nodes_preserving_guids(
+        &mut self,
+        nodes: &[Node],
+        map: &BTreeMap<NodeId, NodeId>,
+        root: NodeId,
+        parent: NodeId,
+        index: Option<usize>,
+        tokens: &BTreeMap<NodeId, NodeGuid>,
+    ) -> DocResult<NodeId> {
+        self.paste_nodes_inner(nodes, map, root, parent, index, Some(tokens))
+    }
+
+    fn paste_nodes_inner(
+        &mut self,
+        nodes: &[Node],
+        map: &BTreeMap<NodeId, NodeId>,
+        root: NodeId,
+        parent: NodeId,
+        index: Option<usize>,
+        keep: Option<&BTreeMap<NodeId, NodeGuid>>,
     ) -> DocResult<NodeId> {
         let p = self.get(parent)?;
         if !p.kind.is_container() {
@@ -1121,8 +1154,9 @@ impl Document {
             let Some(new_id) = map.get(&n.id) else { continue };
             let mut c = n.clone();
             c.id = *new_id;
-            // A copy is a new layer: it gets a new token, not the original's (see `NodeGuid`).
-            c.guid = NodeGuid::fresh();
+            // A copy is a new layer and mints a fresh token (see `NodeGuid`), unless the caller
+            // is rewriting this same layer in place and named the token it keeps.
+            c.guid = keep.and_then(|k| k.get(&n.id).copied()).unwrap_or_else(NodeGuid::fresh);
             c.children = n.children.iter().filter_map(|k| map.get(k).copied()).collect();
             c.parent = if n.id == root { Some(parent) } else { n.parent.and_then(|p| map.get(&p).copied()) };
             for it in &mut c.interactions {
