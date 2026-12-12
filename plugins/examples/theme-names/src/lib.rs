@@ -381,6 +381,17 @@ fn active_page(engine: EngineCall) -> Option<u64> {
     pages.as_array()?.iter().find(|p| p["current"].as_bool().unwrap_or(false)).and_then(|p| p["id"].as_u64())
 }
 
+/// Every page id the document currently has, from `page.list` — the proof that a
+/// recorded page id still *is* a page at Fix time (an id-only children list alone
+/// proves only that some node holds the child; allocator ids can be reused by a
+/// component main after the original page is gone).
+fn page_ids(engine: EngineCall) -> HashSet<u64> {
+    match engine("page.list", &json!({})) {
+        Ok(pages) => pages.as_array().map(|a| a.iter().filter_map(|p| p["id"].as_u64()).collect()).unwrap_or_default(),
+        Err(_) => HashSet::new(),
+    }
+}
+
 fn scope_belongs(scope: &Scope, active: Option<u64>) -> bool {
     scope.document.is_some() && scope.document == active
 }
@@ -974,11 +985,22 @@ struct DescentState {
     /// Child -> parent links for the branches the descent chose to enter (the
     /// ancestry chain above a resolved parent, for component-ownership walks).
     parents: HashMap<u64, u64>,
+    /// Whether branch reads also ask for `name` (capture descents need the
+    /// parent's name for `parent_name`; Fix-time ownership descents do not —
+    /// membership + type only, so wide subtrees stay off the reply-size limit).
+    want_names: bool,
 }
 
 impl DescentState {
     fn new() -> Self {
-        DescentState { limit: DESCENT_CALL_BUDGET, calls: 0, branches: HashMap::new(), finds: HashMap::new(), parents: HashMap::new() }
+        DescentState {
+            limit: DESCENT_CALL_BUDGET,
+            calls: 0,
+            branches: HashMap::new(),
+            finds: HashMap::new(),
+            parents: HashMap::new(),
+            want_names: true,
+        }
     }
 
     /// Spends one descent call, or reports the budget exhausted (`false`).
@@ -1003,7 +1025,8 @@ fn descent_branch(engine: EngineCall, state: &mut DescentState, branch: u64) -> 
         return cached.clone();
     }
     let read = if state.spend() {
-        engine("node.get", &json!({"id": branch, "fields": ["name", "children", "type"]})).ok().and_then(|node| {
+        let fields: &[&str] = if state.want_names { &["name", "children", "type"] } else { &["children", "type"] };
+        engine("node.get", &json!({"id": branch, "fields": fields})).ok().and_then(|node| {
             let kids = strict_children_ids(&node, branch)?;
             Some((node["name"].as_str().unwrap_or_default().to_string(), node["type"].as_str().unwrap_or_default().to_string(), kids))
         })
@@ -1724,6 +1747,7 @@ fn fresh_component_ownership(
     descent: &mut DescentState,
     view: &View,
     parents_of: &HashMap<u64, Option<u64>>,
+    pages: &HashSet<u64>,
 ) -> Ownership {
     if view.10 {
         return Ownership::Owned;
@@ -1746,18 +1770,15 @@ fn fresh_component_ownership(
     let mut steps = 0;
     while let Some(parent) = cur {
         if Some(parent) == view.5 {
-            // The page link itself: the page's current children must hold `child`.
-            // Holding proves the whole recorded chain live up to the page; a
-            // broken/unreadable page link falls through to the live descent.
-            if matches!(parent_kids(engine, &mut cache.kids, parent), Some((_, index)) if index.contains_key(&child)) {
-                // Link proven by the id-only list — the chain closes here. The
-                // page's own type is deliberately *not* read through the layer
-                // cache: that full read serializes every immediate child's
-                // details too, so on a wide page unrelated layers can push it
-                // over the host limit and fail a verification the id-only list
-                // already proved. A page is by definition not a component main,
-                // so the id-only proof is sufficient at this one link; every
-                // other ancestor keeps the readable-type requirement above.
+            // The page link itself: the page's current children must hold `child`,
+            // *and* the recorded page id must still be a page (`pages`, from the
+            // document's page list — proved without dragging every child's
+            // details through a full layer read, which a wide page can push over
+            // the host limit). The id-only list alone proves only that some node
+            // holds the child; after an undo freed the page, the reused id could
+            // be a component main holding a matching child. Both proofs together
+            // close the chain here; anything less falls through to the descent.
+            if pages.contains(&parent) && matches!(parent_kids(engine, &mut cache.kids, parent), Some((_, index)) if index.contains_key(&child)) {
                 return Ownership::NotOwned;
             }
             break;
@@ -1784,10 +1805,18 @@ fn fresh_component_ownership(
             return Ownership::Unverified;
         }
     }
-    // Live descent on the current tree.
+    // Live descent on the current tree. Its page level starts from the shared
+    // id-only children list (seeded branch, no name-carrying page read — on a
+    // wide page those names alone can blow the reply limit); deeper levels ask
+    // for children + type only (`want_names` off for this Fix-run descent).
     let Some(page) = view.5 else {
         return Ownership::Unverified;
     };
+    if !descent.branches.contains_key(&page)
+        && let Some((kids, _)) = parent_kids(engine, &mut cache.kids, page)
+    {
+        descent.branches.insert(page, Some((String::new(), String::new(), kids.clone())));
+    }
     let Some((mut branch, _, _)) = resolve_parent_descent_with(engine, descent, page, id, &view.1) else {
         return Ownership::Unverified;
     };
@@ -1803,7 +1832,9 @@ fn fresh_component_ownership(
                     return Ownership::Owned;
                 }
                 if branch == page {
-                    return Ownership::NotOwned;
+                    // The page closes the chain only when the recorded id is
+                    // still a page in the document's page list (MINOR 1 proof).
+                    return if pages.contains(&page) { Ownership::NotOwned } else { Ownership::Unverified };
                 }
                 if ty.is_empty() {
                     return Ownership::Unverified;
@@ -2307,6 +2338,8 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
     let views_by_id: HashMap<u64, &View> = scan.views.iter().map(|view| (view.0, view)).collect();
     let parents_of: HashMap<u64, Option<u64>> = scope.views.iter().map(|view| (view.0, view.6)).collect();
     let mut descent = DescentState::new();
+    descent.want_names = false;
+    let pages = page_ids(engine);
     let mut renamed = 0;
     let mut skipped_component_main = 0;
     let mut skipped_component_names: Vec<String> = Vec::new();
@@ -2316,7 +2349,7 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
         if let Some(suggested) = &finding.suggested {
             let ownership = views_by_id
                 .get(&finding.id)
-                .map_or(Ownership::Unverified, |view| fresh_component_ownership(engine, &mut cache, &mut descent, view, &parents_of));
+                .map_or(Ownership::Unverified, |view| fresh_component_ownership(engine, &mut cache, &mut descent, view, &parents_of, &pages));
             match ownership {
                 Ownership::Owned => {
                     skipped_component_main += 1;
@@ -3154,6 +3187,29 @@ mod tests {
         }
     }
 
+    /// Whether page 77 no longer exists as a page (its id reused by a component
+    /// main): `page.list` then omits it (mode 41).
+    static FAKE_PAGE_GONE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    fn set_page_gone(gone: bool) {
+        match FAKE_PAGE_GONE.lock() {
+            Ok(mut guard) => *guard = gone,
+            Err(poisoned) => *poisoned.into_inner() = gone,
+        }
+    }
+
+    /// Whether a names-carrying read of the page itself fails (wide page: the
+    /// reply's top-level names blow the host limit; id-only/type-only reads of
+    /// the same page still answer — mode 40).
+    static FAKE_PAGE_NAMES_FAIL: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    fn set_page_names_fail(fails: bool) {
+        match FAKE_PAGE_NAMES_FAIL.lock() {
+            Ok(mut guard) => *guard = fails,
+            Err(poisoned) => *poisoned.into_inner() = fails,
+        }
+    }
+
     /// How many id-only children reads of layer 10 the fake host served (the
     /// shared-kids-cache meter: one per Fix callback per parent).
     static FAKE_KIDS10_READS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
@@ -3398,6 +3454,25 @@ mod tests {
                     parents.insert(id, 77);
                 }
             }
+            40 => {
+                // Wide page as mode 39, but the failure is names-shaped: a page
+                // read asking for `name` fails (see FAKE_PAGE_NAMES_FAIL) while
+                // id-only and type-only page reads still answer.
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+                for id in 1000..1300u64 {
+                    nodes.insert(id, (format!("filler_{id}"), "RECTANGLE".to_string(), (600.0, 500.0, 10.0, 10.0)));
+                    parents.insert(id, 77);
+                }
+            }
+            41 => {
+                // Sequel of mode 33: page 77 is gone and its id was reused by a
+                // component main (same id 77, COMPONENT now, still holding frame
+                // 10 -> steps 11). `page.list` omits 77 (see FAKE_PAGE_GONE).
+                nodes.insert(77, ("comp_main".to_string(), "COMPONENT".to_string(), (0.0, 0.0, 100.0, 100.0)));
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+            }
             8 => {
                 // The preceding sibling (11) was deleted: heart (12) is now first.
                 nodes.remove(&11);
@@ -3538,6 +3613,8 @@ mod tests {
         reset_kids10_reads();
         set_type_fail_10(mode == 38);
         set_page_type_fail(mode == 39);
+        set_page_gone(mode == 41);
+        set_page_names_fail(mode == 40);
         // Test isolation lives here, centrally: every seed forgets the learned
         // guid capability, so a leaked flag (e.g. after a panicking test) can never
         // poison the next test's first read. Production never clears it.
@@ -3664,6 +3741,13 @@ mod tests {
                 if page_type_fail && id == 77 && fields.iter().any(|f| f == "absoluteBounds") {
                     return Err("page reply too large".into());
                 }
+                let page_names_fail = match FAKE_PAGE_NAMES_FAIL.lock() {
+                    Ok(guard) => *guard,
+                    Err(poisoned) => *poisoned.into_inner(),
+                };
+                if page_names_fail && id == 77 && fields.iter().any(|f| f == "name") {
+                    return Err("page names reply too large".into());
+                }
                 let found = match FAKE_NODES.lock() {
                     Ok(guard) => guard.get(&id).cloned(),
                     Err(poisoned) => poisoned.into_inner().get(&id).cloned(),
@@ -3741,10 +3825,20 @@ mod tests {
                     Ok(guard) => *guard,
                     Err(poisoned) => *poisoned.into_inner(),
                 };
-                Ok(figcraft_plugin_sdk::json!([
-                    {"id": 77, "name": "Watch A", "current": current == 77, "children": 1, "divider": false},
-                    {"id": 78, "name": "Watch B", "current": current == 78, "children": 1, "divider": false},
-                ]))
+                let gone = match FAKE_PAGE_GONE.lock() {
+                    Ok(guard) => *guard,
+                    Err(poisoned) => *poisoned.into_inner(),
+                };
+                if gone {
+                    Ok(figcraft_plugin_sdk::json!([
+                        {"id": 78, "name": "Watch B", "current": current == 78, "children": 1, "divider": false},
+                    ]))
+                } else {
+                    Ok(figcraft_plugin_sdk::json!([
+                        {"id": 77, "name": "Watch A", "current": current == 77, "children": 1, "divider": false},
+                        {"id": 78, "name": "Watch B", "current": current == 78, "children": 1, "divider": false},
+                    ]))
+                }
             }
             "object.rename" => {
                 if let Some(id) = params["ids"].as_array().and_then(|a| a.first()).and_then(Value::as_u64) {
@@ -4920,6 +5014,51 @@ mod tests {
         };
         assert_eq!(result["renamed"].as_u64(), Some(1), "the ordinary layer renames on the wide page");
         assert_eq!(result["ownershipUnverified"].as_u64(), Some(0), "the page link needed no full page read");
+        assert_eq!(recorded_renames(), [11]);
+    }
+
+    #[test]
+    fn a_reused_page_id_that_is_now_a_main_is_unverified() {
+        // Mode 33 captured frame+steps on page 77; mode 41 deletes that page and
+        // the allocator reuses id 77 for a component main still holding the same
+        // frame/child. The id-only list alone would "verify" the old page link —
+        // the page.list proof (77 is no longer a page) refuses it, and the live
+        // descent cannot close the chain at a non-page: unverified, no rename.
+        let _guard = scope_lock();
+        fake_seed(33);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10, 11], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        fake_seed(41);
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(0), "a reused page id must never verify as a page");
+        assert_eq!(result["ownershipUnverified"].as_u64(), Some(1));
+        assert_eq!(result["componentMainSkipped"].as_u64(), Some(0));
+        assert!(recorded_renames().is_empty());
+    }
+
+    #[test]
+    fn a_nested_layer_on_a_wide_page_verifies_by_id_only_descent() {
+        // Mode 40: names-carrying reads of the page fail, id-only/type-only ones
+        // answer. A directly selected nested layer (recorded chain ends at its
+        // unviewed frame) verifies through the descent seeded from the id-only
+        // page list — no names-carrying page read — and renames.
+        let _guard = scope_lock();
+        fake_seed(40);
+        let Ok(scanned) = super::scan_with(fake_engine, &[11], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let steps = scanned.views.iter().find(|v| v.0 == 11).expect("steps was checked");
+        assert_eq!(steps.6, Some(10), "capture resolved its immediate parent");
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(1), "the nested layer renames through the id-only-seeded descent");
+        assert_eq!(result["ownershipUnverified"].as_u64(), Some(0));
         assert_eq!(recorded_renames(), [11]);
     }
 
