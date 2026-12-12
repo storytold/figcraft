@@ -1396,12 +1396,17 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
             // sweep lists descendants only, so it could never resolve them anyway
             // — it used to burn up to 10,000 unrelated reads before the page's own
             // list was consulted below. Only roots the page list does not contain
-            // fall through to sweep + descent, exactly as before.
+            // fall through to sweep + descent, exactly as before. The list is
+            // cached for the whole capture (`page_children`, name empty from this
+            // id-only read): the post-sweep page check and the descent's page
+            // level below reuse it instead of re-reading the page.
+            let mut page_children: Option<(String, Vec<u64>)> = None;
             if !unresolved.is_empty()
                 && let Some(page) = page
                 && let Ok(node) = engine("node.get", &json!({"id": page, "fields": ["children"]}))
                 && let Some(kids) = strict_children_ids(&node, page)
             {
+                page_children = Some((String::new(), kids.clone()));
                 let mut resolved_any = false;
                 for kid in &kids {
                     if unresolved.remove(kid) {
@@ -1443,22 +1448,35 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                 }
                 // A selected root on the page itself has the page as its parent: the
                 // sweep lists descendants only, so it never appears as anyone's child
-                // there — read the page's own children directly for the leftovers.
+                // there — consult the page's own children directly for the leftovers.
+                // The list cached above is reused when the first read earned it; only
+                // a capture whose first read failed/malformed fetches here (with the
+                // page's name, cached alongside for the descent seeding below).
                 if !unresolved.is_empty()
                     && let Some(page) = page
-                    && let Ok(node) = engine("node.get", &json!({"id": page, "fields": ["name", "children"]}))
                 {
-                    swept_names.insert(page, node["name"].as_str().unwrap_or_default().to_string());
-                    let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
-                    let mut resolved_any = false;
-                    for kid in &kids {
-                        if unresolved.remove(kid) {
-                            parents.insert(*kid, page);
-                            resolved_any = true;
+                    let page_list = match page_children.clone() {
+                        Some(list) => Some(list),
+                        None => engine("node.get", &json!({"id": page, "fields": ["name", "children"]})).ok().map(|node| {
+                            let name = node["name"].as_str().unwrap_or_default().to_string();
+                            let kids: Vec<u64> =
+                                node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+                            swept_names.insert(page, name.clone());
+                            page_children = Some((name.clone(), kids.clone()));
+                            (name, kids)
+                        }),
+                    };
+                    if let Some((_, kids)) = page_list {
+                        let mut resolved_any = false;
+                        for kid in &kids {
+                            if unresolved.remove(kid) {
+                                parents.insert(*kid, page);
+                                resolved_any = true;
+                            }
                         }
-                    }
-                    if resolved_any {
-                        children_lists.push((page, kids));
+                        if resolved_any {
+                            children_lists.push((page, kids));
+                        }
                     }
                 }
                 // Still unresolved (past the sweep's fetch limit): descend from the
@@ -1471,6 +1489,14 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                 {
                     let names: HashMap<u64, String> = layers.iter().map(|(id, name)| (*id, name.clone())).collect();
                     let mut descent = DescentState::new();
+                    // Seed the descent's page branch from the capture's cached page
+                    // list: level zero is then replayed from cache, not re-fetched.
+                    // (Its name is "" when only the id-only read earned the list —
+                    // harmless: a target on that list was already resolved above,
+                    // so the descent never returns the page as a parent from it.)
+                    if let Some((page_name, page_kids)) = &page_children {
+                        descent.branches.insert(page, Some((page_name.clone(), page_kids.clone())));
+                    }
                     for root in unresolved.clone() {
                         if descent.exhausted() {
                             break;
@@ -2799,6 +2825,25 @@ mod tests {
         }
     }
 
+    /// How many fake `node.get` calls read the page itself (id 77): page-first,
+    /// post-sweep leftover check and the descent's page level must share one read
+    /// per capture.
+    static FAKE_PAGE_READS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+    fn reset_page_reads() {
+        match FAKE_PAGE_READS.lock() {
+            Ok(mut guard) => *guard = 0,
+            Err(poisoned) => *poisoned.into_inner() = 0,
+        }
+    }
+
+    fn page_read_count() -> usize {
+        match FAKE_PAGE_READS.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
     fn set_fake_kids_shape(shape: u8) {
         match FAKE_KIDS_SHAPE.lock() {
             Ok(mut guard) => *guard = shape,
@@ -3089,6 +3134,7 @@ mod tests {
         set_doc_list_fails(false);
         set_guid_legacy(false);
         reset_guid_requests();
+        reset_page_reads();
         // Test isolation lives here, centrally: every seed forgets the learned
         // guid capability, so a leaked flag (e.g. after a panicking test) can never
         // poison the next test's first read. Production never clears it.
@@ -3172,6 +3218,12 @@ mod tests {
                 let kids_only = fields.len() == 1 && fields[0] == "children";
                 if fields.iter().any(|f| f == "guid") {
                     match FAKE_GUID_REQUESTS.lock() {
+                        Ok(mut guard) => *guard += 1,
+                        Err(poisoned) => *poisoned.into_inner() += 1,
+                    }
+                }
+                if id == 77 {
+                    match FAKE_PAGE_READS.lock() {
                         Ok(mut guard) => *guard += 1,
                         Err(poisoned) => *poisoned.into_inner() += 1,
                     }
@@ -4353,6 +4405,21 @@ mod tests {
         let (scan, _, _, _, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
         assert!(scan.views.is_empty(), "the unverifiable sibling is not a rename candidate");
         assert_eq!(unknown, 1, "and counts unknown, not changed");
+    }
+
+    #[test]
+    fn a_capped_sweep_reuses_the_cached_page_children_read() {
+        // Mode 17 with only the capped heart selected: the page list is read once
+        // (page-first), the sweep caps out below its frame, and neither the
+        // post-sweep leftover check nor the descent's page level re-reads the page.
+        let _guard = scope_lock();
+        fake_seed(17);
+        let Ok(scanned) = super::scan_with(fake_engine, &[11002], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let heart = scanned.views.iter().find(|v| v.0 == 11002).expect("heart was checked");
+        assert_eq!(heart.6, None, "the descent still caps out below it — unresolved, as before");
+        assert_eq!(page_read_count(), 1, "the page's children were read exactly once for the whole capture");
     }
 
     #[test]
