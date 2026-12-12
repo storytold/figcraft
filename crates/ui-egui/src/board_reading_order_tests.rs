@@ -91,7 +91,7 @@ fn objects_in_groups_and_frames_read_with_the_board_and_say_when_selected() {
     let grouped = id(&ex(&mut s, "board.sticky", json!({"x": 0, "y": 0, "text": "Grouped"})));
     ex(&mut s, "object.group", json!({"ids": [grouped]}));
     let frame = id(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 400, "height": 400, "name": "Box"})));
-    ex(&mut s, "board.shape", json!({"x": 450, "y": 50, "text": "Framed", "parent": frame}));
+    ex(&mut s, "board.shape", json!({"x": 50, "y": 50, "text": "Framed", "parent": frame}));
     ex(&mut s, "board.sticky", json!({"x": 0, "y": 600, "text": "After"}));
     ex(&mut s, "select.set", json!({"ids": [grouped]}));
 
@@ -147,4 +147,41 @@ fn hidden_text_is_not_read() {
         "hidden text isn't read"
     );
     assert!(t.iter().any(|(_, n)| n.role() == Role::Note && n.label() == Some("Sticky note")), "a sticky with hidden text is read as a sticky");
+}
+
+#[test]
+fn a_fanned_stacks_notes_read_in_order() {
+    let mut s = Session::new();
+    ex(&mut s, "file.newBoard", json!({"name": "Ideas"}));
+    let notes: Vec<Value> = ["One", "Two", "Three"]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| ex(&mut s, "board.sticky", json!({"x": 0, "y": i * 400, "text": t}))["id"].clone())
+        .collect();
+    let k = ex(&mut s, "board.stack", json!({"ids": notes}))["id"].clone();
+    ex(&mut s, "board.stackLayout", json!({"id": k, "layout": "fan"}));
+
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let t = tree(&mut u);
+    let top = parent_of(&t, named(&t, "One").0);
+    assert_eq!(order(&t, top, &["One", "Two", "Three"]), ["One", "Two", "Three"], "a stack's notes are read, left to right");
+}
+
+#[test]
+fn a_locked_containers_objects_say_locked_and_clipped_ones_are_not_read() {
+    let mut s = Session::new();
+    ex(&mut s, "file.newBoard", json!({"name": "Ideas"}));
+    let f = ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 400, "name": "Box"}))["id"].clone();
+    ex(&mut s, "board.sticky", json!({"x": 40, "y": 40, "text": "Inside", "parent": f}));
+    let out = ex(&mut s, "board.sticky", json!({"x": 40, "y": 40, "text": "Outside", "parent": f}))["id"].clone();
+    ex(&mut s, "node.set", json!({"id": out, "props": {"x": 1000, "y": 1000}}));
+    ex(&mut s, "node.set", json!({"ids": [f], "props": {"clip": true, "locked": true}}));
+
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let t = tree(&mut u);
+    let said = named(&t, "Inside").1.description().unwrap_or_default();
+    assert!(said.contains("locked"), "a locked frame's sticky is locked too: {said:?}");
+    assert!(!t.iter().any(|(_, n)| n.label() == Some("Outside") && n.role() == Role::Note), "a sticky clipped away isn't read");
 }
