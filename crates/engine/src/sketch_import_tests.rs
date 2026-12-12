@@ -148,6 +148,250 @@ fn sketch_masks_show_their_content() {
     assert!(px(2, 2).alpha() < 50);
 }
 
+/// A layer with two borders of different widths and positions draws both, as Sketch does: a thin
+/// one inside its edge and a thick one outside it.
+#[test]
+fn sketch_borders_of_different_widths_all_draw() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let card = shape(
+        "rectangle",
+        "Card",
+        [20.0, 20.0, 40.0, 40.0],
+        json!({"style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(2, 8.0, [0.0, 0.0, 1.0])]}}),
+    );
+    let board = shape("artboard", "Board", [0.0, 0.0, 80.0, 80.0], json!({"layers": [card]}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("50.2", &[("A", "Page")], &[board]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let board = doc.nodes().find(|n| n.name == "Board").unwrap().id;
+    let pix = figcraft_render::render_node(doc, board, 1.0).unwrap();
+    let px = |x: u32, y: u32| pix.pixel(x, y).unwrap();
+    // The thin border inside the edge (x 20–22), the thick one outside it (x 12–20).
+    let inside = px(21, 40);
+    assert!(inside.red() > 200 && inside.blue() < 60, "inside border: {inside:?}");
+    let outside = px(15, 40);
+    assert!(outside.blue() > 200 && outside.red() < 60, "outside border: {outside:?}");
+    // The middle and well outside show the board's white.
+    for (x, y) in [(40, 40), (4, 40)] {
+        let c = px(x, y);
+        assert!(c.red() > 200 && c.blue() > 200, "({x}, {y}): {c:?}");
+    }
+}
+
+/// A layer's imported export setting exports what it draws: all its borders.
+#[test]
+fn sketch_bordered_layers_export_all_their_borders() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let card = shape(
+        "rectangle",
+        "Card",
+        [20.0, 20.0, 40.0, 40.0],
+        json!({"style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(2, 8.0, [0.0, 0.0, 1.0])]},
+            "exportOptions": {"exportFormats": [{"fileFormat": "png", "scale": 1, "name": "", "namingScheme": 0, "absoluteSize": 0, "visibleScaleType": 0}]}}),
+    );
+    let board = shape("artboard", "Board", [0.0, 0.0, 80.0, 80.0], json!({"layers": [card]}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("50.2", &[("A", "Page")], &[board]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let r = s.execute("file.exportLayers", &json!({})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{r}");
+    let png = base64::engine::general_purpose::STANDARD.decode(files[0]["data"].as_str().unwrap()).unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let has = |f: &dyn Fn(&image::Rgba<u8>) -> bool| img.pixels().any(f);
+    assert!(has(&|p| p[3] > 200 && p[0] > 200 && p[2] < 60), "the inside border");
+    assert!(has(&|p| p[3] > 200 && p[2] > 200 && p[0] < 60), "the outside border");
+}
+
+/// A translucent layer's borders of different widths are faded together, as one layer: where they
+/// overlap the top one shows at the layer's opacity, not mixed with the one under it.
+#[test]
+fn sketch_translucent_layers_fade_their_borders_together() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let card = shape(
+        "rectangle",
+        "Card",
+        [20.0, 20.0, 40.0, 40.0],
+        json!({"style": {"fills": [], "borders": [border(1, 4.0, [1.0, 0.0, 0.0]), border(0, 4.0, [0.0, 0.0, 1.0])],
+            "contextSettings": {"blendMode": 0, "opacity": 0.5}}}),
+    );
+    let board = shape("artboard", "Board", [0.0, 0.0, 80.0, 80.0], json!({"layers": [card]}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("50.2", &[("A", "Page")], &[board]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let board = doc.nodes().find(|n| n.name == "Board").unwrap().id;
+    let pix = figcraft_render::render_node(doc, board, 1.0).unwrap();
+    // x 20–22: the inside red border under the centred blue one. As one layer at half opacity:
+    // half blue over white (about 128, 128, 255); faded one by one, red would tint it and green
+    // fall to about a quarter.
+    let c = pix.pixel(21, 40).unwrap();
+    assert!(c.green() > 100 && c.blue() > 200 && (i32::from(c.red()) - i32::from(c.green())).abs() < 20, "overlap: {c:?}");
+}
+
+/// A blurred layer's borders are blurred as one, as Sketch blurs the drawn layer: a red border
+/// wholly under a wider blue one never shows, even at the soft edges of the blur.
+#[test]
+fn sketch_blurred_layers_blur_their_borders_together() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let card = shape(
+        "rectangle",
+        "Card",
+        [20.0, 20.0, 40.0, 40.0],
+        json!({"style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(0, 8.0, [0.0, 0.0, 1.0])],
+            "blur": {"isEnabled": true, "radius": 3, "type": 0}}}),
+    );
+    let board = shape("artboard", "Board", [0.0, 0.0, 80.0, 80.0], json!({"layers": [card]}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("50.2", &[("A", "Page")], &[board]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let board = doc.nodes().find(|n| n.name == "Board").unwrap().id;
+    let pix = figcraft_render::render_node(doc, board, 1.0).unwrap();
+    // Blue over white has as much red as green; red blurred on its own would show through the
+    // blurred blue's soft edges.
+    let mut bluest = 255;
+    for x in 0..40 {
+        let c = pix.pixel(x, 40).unwrap();
+        assert!(i32::from(c.red()) - i32::from(c.green()) < 8, "x {x}: {c:?}");
+        bluest = bluest.min(c.red());
+    }
+    assert!(bluest < 100, "the border draws");
+}
+
+/// A stacked symbol that clips its layers still draws all its borders in full, several outside
+/// and centred ones of different widths too, in the master and in its instances, while its layers
+/// stay clipped and its stack still hugs them.
+#[test]
+fn sketch_clipped_symbols_draw_all_their_borders() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let item = shape("rectangle", "Item", [10.0, 10.0, 20.0, 20.0], json!({"points": []}));
+    // A layer out of the stack reaching past the left edge, which the symbol clips.
+    let mut dot = shape("rectangle", "Dot", [-10.0, 10.0, 20.0, 20.0], json!({"points": []}));
+    dot["style"] = json!({"fills": [{"isEnabled": true, "fillType": 0, "color": {"red": 0, "green": 0, "blue": 0, "alpha": 1}}]});
+    dot["flexItem"] = json!({"ignoreLayout": true});
+    let layout = json!({"_class": "MSImmutableFlexGroupLayout", "flexDirection": 0, "justifyContent": 0, "alignItems": 0, "allGuttersGap": 0, "stackingOrder": 0});
+    let borders =
+        [border(2, 8.0, [0.0, 0.0, 1.0]), border(2, 3.0, [1.0, 1.0, 0.0]), border(0, 2.0, [0.0, 1.0, 0.0]), border(1, 2.0, [1.0, 0.0, 0.0])];
+    let master = shape(
+        "symbolMaster",
+        "Badge",
+        [0.0, 0.0, 40.0, 40.0],
+        json!({"symbolID": "S", "groupBehavior": 1, "clippingBehavior": 1, "layers": [dot, item], "groupLayout": layout,
+            "horizontalSizing": 1, "verticalSizing": 1, "leftPadding": 10, "rightPadding": 10, "topPadding": 10, "bottomPadding": 10,
+            "style": {"fills": [], "borders": borders}}),
+    );
+    let inst = shape("symbolInstance", "Copy", [100.0, 100.0, 40.0, 40.0], json!({"symbolID": "S", "overrideValues": []}));
+    // The instance on one page, the master on a page of its own.
+    let data = {
+        let refs = [("A", "Page"), ("B", "Symbols")];
+        let mut out = Vec::new();
+        {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+            let o = zip::write::SimpleFileOptions::default();
+            let pages: Vec<Value> = refs.iter().map(|(id, _)| json!({"_class": "MSJSONFileReference", "_ref": format!("pages/{id}")})).collect();
+            z.start_file("document.json", o).unwrap();
+            z.write_all(json!({"_class": "document", "pages": pages}).to_string().as_bytes()).unwrap();
+            z.start_file("meta.json", o).unwrap();
+            z.write_all(json!({"app": "com.bohemiancoding.sketch3", "appVersion": "2026.3.1", "version": 196}).to_string().as_bytes()).unwrap();
+            for ((id, name), layers) in refs.iter().zip([vec![inst], vec![master]]) {
+                z.start_file(format!("pages/{id}.json"), o).unwrap();
+                z.write_all(json!({"_class": "page", "do_objectID": id, "name": name, "layers": layers}).to_string().as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        base64::engine::general_purpose::STANDARD.encode(out)
+    };
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    for kind in ["component", "instance"] {
+        let n = doc
+            .nodes()
+            .find(|n| match kind {
+                "component" => matches!(n.kind, NodeKind::Component { .. }),
+                _ => matches!(n.kind, NodeKind::Instance { .. }),
+            })
+            .unwrap_or_else(|| panic!("no {kind}"));
+        let b = doc.world_bounds(n.id).unwrap();
+        assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 40.0).abs() < 1e-6, "{kind} still hugs its layers: {b:?}");
+        let area = figcraft_doc::geom::Rect::new(b.x0 - 20.0, b.y0 - 20.0, b.x1 + 20.0, b.y1 + 20.0);
+        let pix = figcraft_render::render_area(doc, &[n.id], area, 1.0).unwrap();
+        let px = |x: u32| pix.pixel(x, 40).unwrap();
+        // The edge is 20 px into the area. Bottom to top: blue outside at 12–20, yellow outside at
+        // 17–20, green centred at 19–21, red inside at 20–22.
+        let is = |x: u32, rgb: [bool; 3]| {
+            let c = px(x);
+            let on = |v: u8, want: bool| if want { v > 200 } else { v < 60 };
+            assert!(c.alpha() > 200 && on(c.red(), rgb[0]) && on(c.green(), rgb[1]) && on(c.blue(), rgb[2]), "{kind} at {x}: {c:?}");
+        };
+        is(14, [false, false, true]);
+        is(17, [true, true, false]);
+        is(19, [false, true, false]);
+        is(21, [true, false, false]);
+        // The layer reaching past the edge stays clipped there.
+        assert!(px(11).alpha() < 30, "{kind}: the clip lets {:?} through", px(11));
+    }
+}
+
+/// Border copies of a stack item move and resize with it when the stack lays an instance out
+/// again for its size.
+#[test]
+fn sketch_border_copies_follow_their_stack_item() {
+    let borders = json!([{"isEnabled": true, "fillType": 0, "position": 1, "thickness": 1, "color": {"red": 0, "green": 0, "blue": 0, "alpha": 1}},
+        {"isEnabled": true, "fillType": 0, "position": 2, "thickness": 4, "color": {"red": 1, "green": 0, "blue": 0, "alpha": 1}}]);
+    let a =
+        shape("rectangle", "A", [22.0, 12.0, 40.0, 20.0], json!({"points": [], "horizontalSizing": 2, "style": {"fills": [], "borders": borders}}));
+    let b = shape("rectangle", "B", [70.0, 12.0, 20.0, 20.0], json!({"points": []}));
+    let layout = json!({"_class": "MSImmutableFlexGroupLayout", "flexDirection": 0, "justifyContent": 1, "alignItems": 1, "allGuttersGap": 8, "stackingOrder": 0});
+    let master = shape(
+        "symbolMaster",
+        "Button",
+        [0.0, 0.0, 112.0, 44.0],
+        json!({"symbolID": "S", "groupBehavior": 1, "groupLayout": layout, "horizontalSizing": 1, "verticalSizing": 1,
+            "leftPadding": 22, "rightPadding": 22, "topPadding": 12, "bottomPadding": 12, "layers": [b, a]}),
+    );
+    let inst = shape(
+        "symbolInstance",
+        "Wide",
+        [0.0, 100.0, 342.0, 44.0],
+        json!({"symbolID": "S", "overrideValues": [], "horizontalSizing": 0, "verticalSizing": 1}),
+    );
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("2026.3.1", &[("A", "Page")], &[master, inst]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let inst = doc.nodes().find(|n| n.name == "Wide").unwrap().id;
+    let layers: Vec<_> = doc.subtree(inst).into_iter().filter_map(|id| doc.node(id)).collect();
+    let at = |name: &str, kind_ok: &dyn Fn(&NodeKind) -> bool| {
+        let n = layers.iter().find(|n| n.name == name && kind_ok(&n.kind)).unwrap_or_else(|| panic!("no {name}"));
+        doc.world_bounds(n.id).unwrap()
+    };
+    let shape_of = |k: &NodeKind| !matches!(k, NodeKind::Frame);
+    let (a, copy) = (at("A", &shape_of), at("A (border)", &shape_of));
+    // A fills what B and the padding leave: 342 − 44 − 8 − 20 = 270 wide, from x 22.
+    assert!((a.width() - 270.0).abs() < 0.5 && (a.x0 - 22.0).abs() < 0.5, "{a:?}");
+    for (p, q) in [(a.x0, copy.x0), (a.y0, copy.y0), (a.x1, copy.x1), (a.y1, copy.y1)] {
+        assert!((p - q).abs() < 0.5, "the copy {copy:?} left the layer {a:?}");
+    }
+}
+
 /// Family names guessed from PostScript names find the installed family whatever its spaces.
 #[test]
 fn sketch_font_families_match_installed_ones() {

@@ -83,6 +83,27 @@ fn stacks_become_auto_layout() {
     assert!(format!("{c:?}").contains("SpaceBetween"), "{c:?}");
 }
 
+/// A stack item with border copies is one item of the stack: the frame holding the layer and its
+/// copies takes the layer's place in the flow and its sizing.
+#[test]
+fn bordered_stack_items_stay_one_item() {
+    let border = |pos: i64, t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
+    let mut two = styled(rect("Two", 0.0, 0.0, 20.0, 20.0), "borders", json!([border(1, 1.0), border(2, 4.0)]));
+    two["horizontalSizing"] = json!(2);
+    let row = stack(frame_group("Row", 0.0, 0.0, 200.0, 40.0, vec![rect("Last", 30.0, 0.0, 20.0, 20.0), two]), 0, 0, 0, 8.0, [0.0; 4]);
+    let (doc, _) = open(vec![row]);
+    let r = node(&doc, "Row");
+    let kids: Vec<&Node> = r.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+    let names: Vec<&str> = kids.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["Two", "Last"], "flow order");
+    let item = kids[0];
+    assert_eq!(item.kind, NodeKind::Frame);
+    assert!(!item.child_layout.absolute);
+    assert_eq!(item.child_layout.sizing_h, figcraft_doc::Sizing::Fill);
+    let inside: Vec<&str> = item.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
+    assert_eq!(inside, ["Two", "Two (border)"]);
+}
+
 /// A frame resized as an instance's layer follows its pins and sizing (Sketch 2025+ keep them in
 /// `horizontalPins`/`horizontalSizing`, `resizingConstraint` stays 63).
 #[test]
@@ -188,6 +209,87 @@ fn masters_and_instances_keep_frame_styles_and_stacks() {
         assert!(!n.clip, "{}", n.name);
         let order: Vec<&str> = n.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
         assert_eq!(order, ["Label", "Icon"], "{}", n.name);
+    }
+}
+
+/// A master with borders of different widths stays the component its instances link to: its
+/// borders are drawn by copies over its layers, outside its stack, in its own place.
+#[test]
+fn masters_with_borders_of_different_widths_stay_live() {
+    let border = |pos: i64, t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
+    let mut m = master("M", "S", "Button", 120.0, 44.0, vec![rect("Label", 0.0, 0.0, 60.0, 20.0)]);
+    m["groupBehavior"] = json!(1);
+    m["style"]["borders"] = json!([border(1, 1.0), border(2, 4.0)]);
+    let m = stack(m, 0, 1, 1, 10.0, [0.0; 4]);
+    let z = sketch_zip(
+        "2026.3.1",
+        196,
+        document(&["P", "S"]),
+        &[page("P", "Page", vec![instance("I", "S", 0.0, 0.0, 120.0, 44.0, &[])]), page("S", "Symbols", vec![m])],
+        &[],
+    );
+    let (doc, _) = import(&z, "f").unwrap();
+    let main = doc.nodes().find(|n| matches!(n.kind, NodeKind::Component { .. })).expect("the master is a component");
+    let inst = doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { .. })).expect("the instance stays an instance");
+    let NodeKind::Instance { component, .. } = inst.kind else { panic!("not an instance") };
+    assert_eq!(component, main.id, "the instance links to the master");
+    assert_eq!(main.name, "Button");
+    for n in [main, inst] {
+        assert!(n.strokes.is_empty(), "{}: its borders are all copies, in order", n.name);
+        let kids: Vec<&Node> = n.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+        let copies: Vec<&&Node> = kids.iter().filter(|k| k.name.ends_with("(border)")).collect();
+        assert_eq!(copies.len(), 2, "{}", n.name);
+        // Stretched over it, out of its stack, the first border at the bottom.
+        let weights: Vec<f64> = copies.iter().rev().map(|c| c.stroke.weight).collect();
+        assert_eq!(weights, [1.0, 4.0], "{}: the stack draws its first layer on top", n.name);
+        for c in copies {
+            assert!(c.child_layout.absolute && (c.width, c.height) == (120.0, 44.0), "{}: {c:?}", n.name);
+        }
+        assert!(kids.iter().any(|k| k.name == "Label" && !k.child_layout.absolute));
+    }
+}
+
+/// A master that clips its layers would clip copies of its borders too: its layers go into a
+/// frame that clips them in its place, taking its stack, and all its borders are copies above that
+/// frame, outside its clip; it and its instances stay linked.
+#[test]
+fn clipping_masters_clip_their_layers_not_their_borders() {
+    let border = |pos: i64, t: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
+    let mut m = master("M", "S", "Badge", 40.0, 40.0, vec![rect("Dot", 10.0, 10.0, 20.0, 20.0)]);
+    m["groupBehavior"] = json!(1);
+    m["clippingBehavior"] = json!(1);
+    m["style"]["borders"] = json!([border(2, 6.0), border(0, 2.0), border(2, 3.0), border(1, 1.0)]);
+    m["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "radii": [8], "style": 0});
+    let mut m = stack(m, 0, 0, 0, 0.0, [10.0; 4]);
+    m["horizontalSizing"] = json!(1);
+    m["verticalSizing"] = json!(1);
+    let z = sketch_zip(
+        "2026.3.1",
+        196,
+        document(&["P", "S"]),
+        &[page("P", "Page", vec![instance("I", "S", 0.0, 0.0, 40.0, 40.0, &[])]), page("S", "Symbols", vec![m])],
+        &[],
+    );
+    let (doc, _) = import(&z, "f").unwrap();
+    let main = doc.nodes().find(|n| matches!(n.kind, NodeKind::Component { .. })).expect("a component");
+    let inst = doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { .. })).expect("an instance");
+    let NodeKind::Instance { component, .. } = inst.kind else { panic!("not an instance") };
+    assert_eq!(component, main.id, "the instance links to the master");
+    for n in [main, inst] {
+        assert!(!n.clip && n.strokes.is_empty(), "{}: clips nothing itself, draws no stroke itself", n.name);
+        let kids: Vec<&Node> = n.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+        let names: Vec<&str> = kids.iter().map(|k| k.name.as_str()).collect();
+        let copy = format!("{} (border)", n.name);
+        assert_eq!(names, ["Content", copy.as_str(), copy.as_str(), copy.as_str(), copy.as_str()], "{}", n.name);
+        let content = kids[0];
+        assert!(content.clip && content.corners.radii == [8.0; 4], "{}: {content:?}", n.name);
+        assert!(content.layout.is_some() && !content.child_layout.absolute, "{}: the stack is the frame's", n.name);
+        assert_eq!(content.layout.as_ref().unwrap().padding, [10.0; 4]);
+        assert_eq!(doc.node(content.children[0]).unwrap().name, "Dot");
+        let weights: Vec<f64> = kids[1..].iter().map(|k| k.stroke.weight).collect();
+        assert_eq!(weights, [6.0, 2.0, 3.0, 1.0], "{}: every border, in order", n.name);
+        assert!(kids[1..].iter().all(|k| k.child_layout.absolute), "{}", n.name);
+        assert_eq!(n.child_layout.sizing_h, figcraft_doc::Sizing::Hug, "{}: still hugs", n.name);
     }
 }
 
