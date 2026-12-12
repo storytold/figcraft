@@ -134,6 +134,33 @@ fn csv_import_warns_only_when_a_row_or_column_is_lost() {
 }
 
 #[test]
+fn a_pasted_last_cell_with_an_open_quote_drops_the_final_line_break() {
+    assert_eq!(spreadsheet_cells("a\t\"b\n").unwrap().0, [["a", "b"]]);
+}
+
+#[test]
+fn csv_over_the_size_or_cell_limit_is_refused_before_it_is_read() {
+    use crate::board_table::{MAX_CSV_BYTES, MAX_CSV_CELL_CHARS};
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let before = s.doc().unwrap().node_count();
+    let big = vec![b'a'; MAX_CSV_BYTES as usize + 1];
+    let dir = std::env::temp_dir().join(format!("figcraft-csv-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big.csv");
+    std::fs::write(&path, &big).unwrap();
+    let by_path = s.execute("file.import", &json!({"path": path.to_string_lossy()}));
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(by_path.is_err());
+    assert!(s.execute("file.import", &csv_params(&big)).is_err());
+    let long = "b".repeat(MAX_CSV_CELL_CHARS + 1);
+    assert!(s.execute("file.import", &csv_params(long.as_bytes())).is_err());
+    assert_eq!(s.doc().unwrap().node_count(), before);
+    // At the cell limit it still imports.
+    assert!(s.execute("file.import", &csv_params(&long.as_bytes()[1..])).is_ok());
+}
+
+#[test]
 fn invalid_csv_and_csv_outside_a_board_leave_the_document_intact() {
     let mut s = Session::new();
     assert!(s.execute("file.import", &csv_params(b"a,b")).is_err());

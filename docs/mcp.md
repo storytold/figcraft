@@ -2218,7 +2218,9 @@ The command also accepts `data` (base64) with a CSV file name. The editable tabl
 drop point or the supplied `x`, `y`, and defaults to the centre of the view. Quoted fields keep
 commas and line breaks, using the editor's usual LF for each line break. Two quotes inside a quoted
 field become one literal quote. If the file exceeds 50 rows or 20 columns, the import report and
-the command's `warnings` list say that the remaining cells were omitted.
+the command's `warnings` list say that the remaining cells were omitted. A CSV file larger than
+4 MiB, or with a cell longer than 10,000 characters, is refused with an error before any table
+is made.
 
 ### Importing SVG
 

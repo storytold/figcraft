@@ -424,13 +424,16 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
     let (bytes, name) = if let Some(path) = &path {
-        (read(path)?, path.clone())
+        let bytes = if ext(path) == "csv" { super::load::read_capped(path, crate::board_table::MAX_CSV_BYTES)? } else { read(path)? };
+        (bytes, path.clone())
     } else if let Some(d) = string(p, "data") {
         let d = d.split_once(',').map(|(_, b)| b.to_string()).unwrap_or(d);
-        (
-            base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?,
-            string(p, "name").unwrap_or_else(|| "import.png".into()),
-        )
+        let name = string(p, "name").unwrap_or_else(|| "import.png".into());
+        // Every 4 base64 characters decode to at most 3 bytes: a CSV too large isn't decoded.
+        if ext(&name) == "csv" && d.trim().len() as u64 / 4 * 3 > crate::board_table::MAX_CSV_BYTES {
+            return Err(crate::board_table::csv_too_large());
+        }
+        (base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?, name)
     } else {
         return Err(bad("file.import", "pass `path` or `data`"));
     };

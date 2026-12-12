@@ -78,6 +78,9 @@ pub fn spreadsheet_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
     if !text.contains('\t') {
         return None;
     }
+    // A spreadsheet ends its copy with a line break: no empty row after the last, nor a line break
+    // in a last cell whose quote is never closed.
+    let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\n', '\r'])).unwrap_or(text);
     let (cells, more, multiple_columns) = delimited_cells(text, '\t').ok()?;
     multiple_columns.then_some((cells, more))
 }
@@ -135,7 +138,8 @@ fn delimited_cells(text: &str, separator: char) -> Result<(Vec<Vec<String>>, boo
     if quoted && separator == ',' {
         return Err(bad("file.import", "unterminated quoted CSV field"));
     }
-    if !row_ended && rows.len() < MAX_ROWS {
+    // Pasted text has its final line break stripped already: a line break left there is an empty row.
+    if (!row_ended || separator == '\t') && rows.len() < MAX_ROWS {
         if row.len() < MAX_COLUMNS {
             row.push(cell);
         } else {
@@ -146,19 +150,40 @@ fn delimited_cells(text: &str, separator: char) -> Result<(Vec<Vec<String>>, boo
     Ok((rows, more, multiple_columns))
 }
 
+/// The largest CSV file `file.import` reads (checked before it is read or decoded).
+pub const MAX_CSV_BYTES: u64 = 4 << 20;
+/// The most characters one imported CSV cell may hold.
+pub const MAX_CSV_CELL_CHARS: usize = 10_000;
+
+/// The note a CSV import gives when it kept only the first [`MAX_ROWS`] × [`MAX_COLUMNS`] cells.
+pub fn csv_truncated_note() -> String {
+    format!("Only the first {MAX_ROWS} rows and {MAX_COLUMNS} columns were imported.")
+}
+
 pub(crate) fn import_csv(s: &mut Session, bytes: &[u8], p: &Value) -> Result<Value> {
     require(s, "file.import")?;
+    if bytes.len() as u64 > MAX_CSV_BYTES {
+        return Err(csv_too_large());
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| bad("file.import", "CSV must be UTF-8 text"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.is_empty() {
         return Err(bad("file.import", "the CSV file is empty"));
     }
     let (cells, more, _) = delimited_cells(text, ',')?;
+    if cells.iter().flatten().any(|c| c.chars().nth(MAX_CSV_CELL_CHARS).is_some()) {
+        return Err(bad("file.import", format!("a CSV cell is longer than {MAX_CSV_CELL_CHARS} characters")));
+    }
     let mut out = build_table(s, &json!({"x": p["x"], "y": p["y"]}), &cells, "file.import")?;
     if more {
-        out["warnings"] = json!([format!("Only the first {MAX_ROWS} rows and {MAX_COLUMNS} columns were imported.")]);
+        out["warnings"] = json!([csv_truncated_note()]);
     }
     Ok(out)
+}
+
+/// The error for a CSV file larger than [`MAX_CSV_BYTES`].
+pub(crate) fn csv_too_large() -> EngineError {
+    bad("file.import", format!("the CSV file is larger than {} MiB", MAX_CSV_BYTES >> 20))
 }
 
 /// A count from 1 to `max` (`default` when missing).

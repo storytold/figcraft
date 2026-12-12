@@ -140,11 +140,11 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
         // comes with no position: the file then lands in the middle of the view, not at 0, 0.
         let pt = app.to_page(hover_pos.unwrap_or_else(|| app.canvas.rect.center()));
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped.png".into());
-        let picture = std::path::Path::new(&name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| crate::colorpicker::IMAGE_FILES.contains(&e.to_ascii_lowercase().as_str()));
-        let (command, mut params) = match (well.take(), node.filter(|_| picture)) {
+        let ext = std::path::Path::new(&name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+        let picture = crate::colorpicker::IMAGE_FILES.contains(&ext.as_str());
+        // A CSV becomes a table, never a picker's image.
+        let to_well = if ext == "csv" { None } else { well.take() };
+        let (command, mut params) = match (to_well, node.filter(|_| picture)) {
             (Some(params), _) => ("image.replace", params),
             (None, Some(n)) => {
                 node = None;
