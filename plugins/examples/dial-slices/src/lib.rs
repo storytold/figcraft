@@ -23,8 +23,9 @@ const MAX_LAYERS: usize = 10_000;
 /// sit a stroke/shadow margin away from these numbers.
 type Bounds = (f64, f64, f64, f64);
 
-/// One `node.get` as this plugin reads it: (name, type, local bounds, child ids).
-type NodeRead = (String, String, Option<Bounds>, Vec<u64>);
+/// One `node.get` as this plugin reads it: (name, type, local bounds, child ids,
+/// stroke weight, stroke align, effects).
+type NodeRead = (String, String, Option<Bounds>, Vec<u64>, Option<f64>, Option<String>, Value);
 
 /// One engine command call, as a function: the real host call in production, a
 /// fake in tests.
@@ -47,6 +48,8 @@ struct LayerData {
     name: String,
     ty: String,
     bounds: Option<Bounds>,
+    tight: Option<Bounds>,
+    placement_reliable: bool,
 }
 
 /// One manifest frame entry.
@@ -77,28 +80,110 @@ fn bounds_of(node: &Value) -> Option<Bounds> {
     }
 }
 
-/// One targeted read: name, type and local bounds ride along in a single
-/// `node.get`, whose children ids (always serialized at this depth) drive the
-/// walk — no single devouring read of a whole frame.
+/// One targeted read: name, type, local bounds and the stroke/effect inputs of
+/// the tight-estimate ride along in a single `node.get`, whose children ids
+/// (always serialized at this depth) drive the walk — no single devouring read
+/// of a whole frame.
 fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
-    let node = engine("node.get", &json!({"id": id, "fields": ["name", "type", "absoluteBounds"]}))?;
+    let node = engine("node.get", &json!({"id": id, "fields": ["name", "type", "absoluteBounds", "strokeWeight", "strokeAlign", "effects"]}))?;
     let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
-    Ok((node["name"].as_str().unwrap_or_default().to_string(), node["type"].as_str().unwrap_or_default().to_string(), bounds_of(&node), kids))
+    Ok((
+        node["name"].as_str().unwrap_or_default().to_string(),
+        node["type"].as_str().unwrap_or_default().to_string(),
+        bounds_of(&node),
+        kids,
+        node["strokeWeight"].as_f64().filter(|w| w.is_finite()),
+        node["strokeAlign"].as_str().map(|s| s.to_string()),
+        node["effects"].clone(),
+    ))
+}
+
+/// A conservative tight-crop estimate from the local box: grown by the outside
+/// stroke (full weight outside, half at centre alignment, none inside) and by
+/// visible effects (drop shadows translated by their offset and grown by
+/// 1.5×radius + spread — mirroring the doc model's export framing, generously;
+/// layer blurs grown by their radius). The host exposes no painted/export
+/// bounds field to plugins, so this estimate is deliberately approximate: sharp
+/// mitered corners and unknown effect kinds can paint past it, which the
+/// returned reliability flag reports (`false` when any visible effect could not
+/// be accounted for). Inner shadows paint inside and never grow the box.
+fn tight_estimate(local: Bounds, stroke_weight: Option<f64>, stroke_align: Option<&str>, effects: &Value) -> (Bounds, bool) {
+    let inflate = |b: Bounds, g: f64| (b.0 - g, b.1 - g, b.2 + 2.0 * g, b.3 + 2.0 * g);
+    let union = |a: Bounds, b: Bounds| {
+        let x0 = a.0.min(b.0);
+        let y0 = a.1.min(b.1);
+        let x1 = (a.0 + a.2).max(b.0 + b.2);
+        let y1 = (a.1 + a.3).max(b.1 + b.3);
+        (x0, y0, x1 - x0, y1 - y0)
+    };
+    let mut reliable = true;
+    let w = stroke_weight.map_or(0.0, |w| w.max(0.0));
+    let stroke_grow = match stroke_align {
+        Some("outside") => w,
+        Some("center") => w / 2.0,
+        Some("inside") | None => 0.0,
+        Some(_) => {
+            reliable = false;
+            w
+        }
+    };
+    let mut rect = inflate(local, stroke_grow);
+    if let Some(list) = effects.as_array() {
+        for effect in list {
+            if effect["visible"].as_bool() == Some(false) {
+                continue;
+            }
+            match effect["type"].as_str() {
+                Some("dropShadow") => {
+                    let offset = match &effect["offset"] {
+                        Value::Array(pair) if pair.len() == 2 => pair[0].as_f64().zip(pair[1].as_f64()),
+                        other => other["x"].as_f64().zip(other["y"].as_f64()),
+                    };
+                    match (offset, effect["radius"].as_f64()) {
+                        (Some((dx, dy)), Some(radius)) if dx.is_finite() && dy.is_finite() && radius.is_finite() => {
+                            let g = radius.abs() * 1.5 + effect["spread"].as_f64().unwrap_or(0.0).max(0.0);
+                            let grown = inflate(local, g);
+                            rect = union(rect, (grown.0 + dx, grown.1 + dy, grown.2, grown.3));
+                        }
+                        _ => reliable = false,
+                    }
+                }
+                Some("layerBlur") => match effect["radius"].as_f64().filter(|r| r.is_finite()) {
+                    Some(radius) => rect = inflate(rect, radius.abs()),
+                    None => reliable = false,
+                },
+                Some("innerShadow") => {}
+                _ => reliable = false,
+            }
+        }
+    } else if !effects.is_null() {
+        reliable = false;
+    }
+    (rect, reliable)
 }
 
 /// The pipeline role of a layer name, by the team's naming-convention prefix
 /// (`bg_/time_/date_/comp_/hand_/aod_/label_`); anything else is unclassified —
 /// listed, never silently dropped.
 fn role_of(name: &str) -> &'static str {
-    match name.split('_').next() {
-        Some("bg") => "background",
-        Some("time") => "time",
-        Some("date") => "date",
-        Some("comp") => "complication",
-        Some("hand") => "hand",
-        Some("aod") => "aod",
-        Some("label") => "label",
-        _ => "unclassified",
+    // The documented prefixes carry their underscore: a bare `hand`/`bg` is not
+    // the `hand_`/`bg_` role (and earns no pivot candidate).
+    if name.starts_with("bg_") {
+        "background"
+    } else if name.starts_with("time_") {
+        "time"
+    } else if name.starts_with("date_") {
+        "date"
+    } else if name.starts_with("comp_") {
+        "complication"
+    } else if name.starts_with("hand_") {
+        "hand"
+    } else if name.starts_with("aod_") {
+        "aod"
+    } else if name.starts_with("label_") {
+        "label"
+    } else {
+        "unclassified"
     }
 }
 
@@ -144,7 +229,7 @@ fn discover_roots(engine: EngineCall, selection: &[u64]) -> Result<(Vec<RootInfo
         let mut roots = Vec::new();
         let mut skipped_non_frame = 0;
         for &id in selection {
-            let (name, ty, bounds, kids) = read_node(engine, id)?;
+            let (name, ty, bounds, kids, ..) = read_node(engine, id)?;
             if ty == "FRAME" {
                 roots.push(RootInfo { id, name, bounds, kids });
             } else {
@@ -158,7 +243,7 @@ fn discover_roots(engine: EngineCall, selection: &[u64]) -> Result<(Vec<RootInfo
     let discovery_truncated = found["total"].as_u64().is_some_and(|total| total > ids.len() as u64);
     let mut roots = Vec::new();
     for id in ids {
-        let (name, ty, bounds, kids) = read_node(engine, id)?;
+        let (name, ty, bounds, kids, ..) = read_node(engine, id)?;
         if ty == "FRAME" && is_dial_frame_name(&name) {
             roots.push(RootInfo { id, name, bounds, kids });
         }
@@ -191,12 +276,19 @@ fn collect_layers(
             break;
         }
         *budget -= 1;
-        let (name, ty, bounds, kids) = read_node(engine, id)?;
+        let (name, ty, bounds, kids, stroke_weight, stroke_align, effects) = read_node(engine, id)?;
         let rel = match (root.bounds, bounds) {
             (Some((fx, fy, _, _)), Some((x, y, w, h))) => Some((x - fx, y - fy, w, h)),
             _ => None,
         };
-        layers.push(LayerData { name, ty, bounds: rel });
+        let (tight, placement_reliable) = match rel {
+            Some(local) => {
+                let (tight, reliable) = tight_estimate(local, stroke_weight, stroke_align.as_deref(), &effects);
+                (Some(tight), reliable)
+            }
+            None => (None, false),
+        };
+        layers.push(LayerData { name, ty, bounds: rel, tight, placement_reliable });
         stack.extend(kids.iter().rev().copied());
     }
     Ok(layers)
@@ -207,7 +299,12 @@ fn collect_layers(
 fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<FrameData>, bool, usize)> {
     let (roots, mut truncated, skipped_non_frame) = discover_roots(engine, selection)?;
     if roots.is_empty() {
-        return Err("No dial frame selected or found on this page — select a dial frame, or use S*_ACTIVE/S*_AOD frames".into());
+        return Err(if truncated {
+            "No dial frame found within the capped discovery scan — dial frames may exist past the limit; select a frame directly or narrow the page"
+                .into()
+        } else {
+            "No dial frame selected or found on this page — select a dial frame, or use S*_ACTIVE/S*_AOD frames".into()
+        });
     }
     let names: HashSet<&str> = roots.iter().map(|root| root.name.as_str()).collect();
     let mut budget = MAX_LAYERS;
@@ -242,7 +339,8 @@ fn manifest_json(frames: &[FrameData], truncated: bool) -> Value {
                     sequence += 1;
                     let file = format!("A100_{sequence:03}_{}.png", file_stem(&layer.name));
                     let bounds = layer.bounds.map(|(x, y, w, h)| json!({"x": x, "y": y, "width": w, "height": h}));
-                    let offset = match (layer.bounds, frame.width, frame.height) {
+                    let tight = layer.tight.map(|(x, y, w, h)| json!({"x": x, "y": y, "width": w, "height": h}));
+                    let offset = match (layer.tight, frame.width, frame.height) {
                         (Some((x, y, w, h)), Some(fw), Some(fh)) => {
                             json!({"dx": x + w / 2.0 - fw / 2.0, "dy": y + h / 2.0 - fh / 2.0})
                         }
@@ -258,6 +356,8 @@ fn manifest_json(frames: &[FrameData], truncated: bool) -> Value {
                         "type": layer.ty,
                         "role": role_of(&layer.name),
                         "localBounds": bounds,
+                        "tightBoundsEstimate": tight,
+                        "placementReliable": layer.placement_reliable,
                         "offsetFromCenter": offset,
                         "pivotCandidate": pivot,
                     })
@@ -286,7 +386,8 @@ fn run_with(engine: EngineCall, save: SaveCall, selection: &[u64], inside: bool)
     let text = manifest_json(&frames, truncated).to_string();
     save("MANIFEST.json", "application/json", text.as_bytes())?;
     let skipped_note = if skipped_non_frame > 0 { format!(" ({skipped_non_frame} non-frame selection(s) skipped)") } else { String::new() };
-    notify(&format!("Exporting slice manifest for {} frame(s), {} layer(s){skipped_note}", frames.len(), total));
+    let partial_note = if truncated { " — partial manifest: discovery or layer cap reached" } else { "" };
+    notify(&format!("Exporting slice manifest for {} frame(s), {} layer(s){partial_note}{skipped_note}", frames.len(), total));
     Ok(json!({"frames": frames.len(), "layers": total, "truncated": truncated, "skippedNonFrame": skipped_non_frame}))
 }
 
@@ -318,11 +419,15 @@ mod tests {
 
     static FAKE_NODES: std::sync::LazyLock<Mutex<HashMap<u64, FakeNode>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     static FAKE_KIDS: std::sync::LazyLock<Mutex<HashMap<u64, Vec<u64>>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    /// Extra `node.get` reply fields per layer (stroke/effects fixtures), merged
+    /// into that layer's reply object.
+    static FAKE_EXTRAS: std::sync::LazyLock<Mutex<HashMap<u64, Value>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     static SAVED: Mutex<Option<(String, String, Vec<u8>)>> = Mutex::new(None);
 
     fn fake_seed(mode: u8) {
         let mut nodes: HashMap<u64, FakeNode> = HashMap::new();
         let mut kids: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut extras: HashMap<u64, Value> = HashMap::new();
         nodes.insert(77, ("Watch A".to_string(), "PAGE".to_string(), (0.0, 0.0, 0.0, 0.0)));
         match mode {
             1 => {
@@ -382,6 +487,31 @@ mod tests {
                 kids.insert(60, vec![61, 62, 63, 64]);
                 kids.insert(90, vec![91]);
             }
+            5 => {
+                // Asymmetric-shadow hand (tight-estimate fixture): outside stroke
+                // 4 + drop shadow offset (6,10), radius 8, spread 2.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(61, ("hand_hour".to_string(), "RECTANGLE".to_string(), (300.0, 350.0, 20.0, 100.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![61]);
+                extras.insert(
+                    61,
+                    figcraft_plugin_sdk::json!({
+                        "strokeWeight": 4,
+                        "strokeAlign": "outside",
+                        "effects": [{"type": "dropShadow", "visible": true, "offset": [6, 10], "radius": 8, "spread": 2}],
+                    }),
+                );
+            }
+            6 => {
+                // Discovery overflow with no dial frame at all: 10,001 FRAMEs.
+                let mut top = Vec::new();
+                for id in 30000..40001u64 {
+                    nodes.insert(id, (format!("Card_{id}"), "FRAME".to_string(), (0.0, 0.0, 10.0, 10.0)));
+                    top.push(id);
+                }
+                kids.insert(77, top);
+            }
             _ => {
                 // The selected dial frame (mode 0).
                 nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
@@ -398,6 +528,9 @@ mod tests {
         }
         if let Ok(mut guard) = FAKE_KIDS.lock() {
             *guard = kids
+        }
+        if let Ok(mut guard) = FAKE_EXTRAS.lock() {
+            *guard = extras
         }
         if let Ok(mut guard) = SAVED.lock() {
             *guard = None
@@ -430,14 +563,26 @@ mod tests {
             }
             "node.get" => {
                 let id = params["id"].as_u64().unwrap_or_default();
-                let nodes = FAKE_NODES.lock().map(|g| g.clone()).unwrap_or_default();
+                // Single-node lookups only (no whole-map clone per read — the
+                // overflow fixtures read ~10,000 nodes through here).
+                let found = FAKE_NODES.lock().map(|g| g.get(&id).cloned()).unwrap_or_default();
                 let kids = FAKE_KIDS.lock().map(|g| g.get(&id).cloned().unwrap_or_default()).unwrap_or_default();
-                match nodes.get(&id) {
-                    Some((name, ty, (x, y, w, h))) => Ok(figcraft_plugin_sdk::json!({
-                        "id": id, "name": name, "type": ty,
-                        "absoluteBounds": {"x": x, "y": y, "width": w, "height": h},
-                        "children": kids.iter().map(|k| figcraft_plugin_sdk::json!({"id": k})).collect::<Vec<_>>(),
-                    })),
+                match found {
+                    Some((name, ty, (x, y, w, h))) => {
+                        let mut reply = figcraft_plugin_sdk::json!({
+                            "id": id, "name": name, "type": ty,
+                            "absoluteBounds": {"x": x, "y": y, "width": w, "height": h},
+                            "children": kids.iter().map(|k| figcraft_plugin_sdk::json!({"id": k})).collect::<Vec<_>>(),
+                        });
+                        if let Ok(guard) = FAKE_EXTRAS.lock()
+                            && let Some(extra) = guard.get(&id).and_then(Value::as_object)
+                        {
+                            for (key, value) in extra {
+                                reply[key] = value.clone();
+                            }
+                        }
+                        Ok(reply)
+                    }
                     None => Ok(Value::Null),
                 }
             }
@@ -532,6 +677,47 @@ mod tests {
         assert_eq!(result["frames"].as_u64(), Some(1), "only the dial frame is listed");
         assert_eq!(result["truncated"].as_bool(), Some(true), "the find total exceeded the returned ids");
         assert_eq!(saved_json()["truncated"], true);
+    }
+
+    #[test]
+    fn a_shadowed_hand_gets_a_tight_estimate_and_offset_from_it() {
+        // Mode 5: outside stroke 4 + asymmetric drop shadow (6,10) r8 spread2 on
+        // a (200,150,20,100) local box. Estimate: stroke -> (196,146,28,108);
+        // shadow grown by 1.5*8+2=14, translated -> (192,146,48,128); union wins.
+        let _guard = test_lock();
+        fake_seed(5);
+        let result = run_fake(fake_engine, fake_save, &[60], true);
+        assert_eq!(result["layers"].as_u64(), Some(1));
+        let layer = &saved_json()["frames"][0]["layers"][0];
+        assert_eq!(layer["localBounds"]["x"], 200.0);
+        assert_eq!(layer["tightBoundsEstimate"]["x"], 192.0);
+        assert_eq!(layer["tightBoundsEstimate"]["y"], 146.0);
+        assert_eq!(layer["tightBoundsEstimate"]["width"], 48.0);
+        assert_eq!(layer["tightBoundsEstimate"]["height"], 128.0);
+        assert_eq!(layer["offsetFromCenter"]["dx"], -17.0, "centre offset comes from the tight estimate centre (216,210)");
+        assert_eq!(layer["offsetFromCenter"]["dy"], -23.0);
+        assert_eq!(layer["placementReliable"], true);
+        assert_eq!(layer["pivotCandidate"]["x"], 210.0, "pivot stays at the local-box centre");
+        assert_eq!(layer["pivotCandidate"]["y"], 200.0);
+    }
+
+    #[test]
+    fn bare_prefix_names_are_unclassified_and_get_no_pivot() {
+        assert_eq!(super::role_of("hand"), "unclassified");
+        assert_eq!(super::role_of("bg"), "unclassified");
+        assert_eq!(super::role_of("hand_hour"), "hand");
+        assert_eq!(super::role_of("bg_dial"), "background");
+    }
+
+    #[test]
+    fn an_overflowing_discovery_with_no_dial_frame_says_so() {
+        let _guard = test_lock();
+        fake_seed(6);
+        let Err(error) = super::run_with(fake_engine, fake_save, &[], true) else {
+            panic!("an overflowing scan with no dial frame should be refused");
+        };
+        assert!(error.contains("past the limit"), "{error}");
+        assert!(SAVED.lock().expect("saved lock").is_none(), "no manifest was written");
     }
 
     #[test]

@@ -36,7 +36,9 @@ FigCraft by hand, following this manifest (production pipeline Step 4).
           "role": "background",  // bg_->background time_->time date_->date comp_->complication
                                  // hand_->hand aod_->aod label_->label, else "unclassified"
           "localBounds": { "x": 8, "y": 8, "width": 450, "height": 451 },  // frame-relative local box; null if unknown
-          "offsetFromCenter": { "dx": -0.5, "dy": -0.5 },             // localBounds centre vs frame centre; null is unknown
+          "tightBoundsEstimate": { "x": 8, "y": 8, "width": 450, "height": 451 },  // local box grown by outside stroke + visible drop-shadow/layer-blur reach; null if unknown
+          "placementReliable": true,   // false when an effect/stroke input could not be accounted for
+          "offsetFromCenter": { "dx": 0, "dy": 0.5 },             // tightBoundsEstimate centre vs frame centre; null is unknown
           "pivotCandidate": null // hand_* only: localBounds centre in frame coordinates
         }
       ]
@@ -52,11 +54,15 @@ Notes on the mapping:
   fall back to plain `A100_xxx.png` and work from the manifest mapping — the
   `file` field is the only place the name lives.
 - `localBounds` is the layer's local box (the host exposes no tight/export
-  bounds to plugins), **not** the tight-crop PNG placement: a tight-crop PNG
-  of a layer with outside strokes or shadows paints beyond the local box, so
-  the exported PNG's position can deviate from `localBounds` by that
-  stroke/shadow margin — `offsetFromCenter` and `pivotCandidate` inherit the
-  same approximation. Verify placements against the actual exports.
+  bounds to plugins). `tightBoundsEstimate` is this plugin's conservative
+  estimate of the tight-crop area: the local box grown by the outside stroke
+  (full weight outside, half at centre alignment) and by visible drop-shadow
+  (offset-translated, 1.5×radius + spread) / layer-blur reach. It is still an
+  estimate — sharp mitered corners and unknown effect kinds can paint past
+  it, which `placementReliable: false` flags — and `offsetFromCenter` is
+  computed from the estimate, while `pivotCandidate` stays at the local-box
+  centre. Verify placements against the actual exports; tight-crop placement
+  cannot be derived exactly from this data alone.
 - `pivotCandidate` is the local-bounds centre only. The slice-internal Rotate
   Point is entered separately in Theme Studio (it cannot be derived here); the
   (233,233) canvas centre is a Position value, not a copy-paste pivot.
