@@ -652,6 +652,72 @@ fn a_press_on_a_label_just_hidden_never_reaches_the_layer_under_it() {
     assert_eq!(doc.node(a).unwrap().measurements.len(), 1);
 }
 
+/// A frame with a layer filling it (`under`) and a measurement between two layers over it, drawn,
+/// nothing selected; with the measurement's `from` and a point on its line away from its label.
+fn line_over_a_layer() -> (Ui, figcraft_doc::NodeId, figcraft_doc::NodeId, egui::Pos2) {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let under = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 400, "parent": f})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 120, "height": 40, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 150, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": a, "to": b}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let g = crate::dev_mode::saved_lines(&u.app).map(|(_, g)| g).find(|g| g.label.is_some()).cloned().unwrap();
+    let on_line = u.app.to_screen(g.x0 + (g.x1 - g.x0) / 8.0, g.y0 + (g.y1 - g.y0) / 8.0);
+    assert!((on_line - crate::dev_mode::first_label(&u.app).unwrap()).length() > 20.0, "away from the label");
+    (u, under, a, on_line)
+}
+
+#[test]
+fn a_press_on_a_line_after_a_pan_before_it_is_drawn_again_picks_the_line() {
+    let (mut u, under, a, on_line) = line_over_a_layer();
+    // The view pans, and the press on the line where it was drawn comes before it is drawn again:
+    // the measurement seen there is picked, not the layer under it.
+    let before = u.app.to_screen(0.0, 0.0);
+    u.app.session.execute("view.pan", &json!({"dx": 1, "dy": 0, "big": true})).unwrap();
+    assert!((u.app.to_screen(0.0, 0.0) - before).length() > 6.0, "the view moved past the line's reach");
+    u.button(on_line, true);
+    u.button(on_line, false);
+    assert!(u.app.session.selection().is_empty(), "no layer is selected");
+    u.key(on_line, egui::Key::Delete);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(under), "the layer under the line stays");
+    assert!(doc.node(a).unwrap().measurements.is_empty(), "the measurement pressed is removed");
+}
+
+#[test]
+fn a_press_on_a_line_counts_where_it_went_down() {
+    let (mut u, under, a, on_line) = line_over_a_layer();
+    // A press on the line, the pointer moving on off it within the same frame (a slow frame): the
+    // press is where the button went down, as the canvas has it.
+    let press_and_move = |u: &mut Ui| {
+        let away = on_line + egui::vec2(12.0, 0.0);
+        u.frame(vec![
+            egui::Event::PointerMoved(on_line),
+            egui::Event::PointerButton { pos: on_line, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerMoved(away),
+        ]);
+        u.button(on_line, false);
+    };
+    press_and_move(&mut u);
+    let picked = u.app.ui.dev.picked.as_ref().map(|p| p.0);
+    assert!(matches!(picked, Some(crate::dev_mode::Picked::Measurement(from, _, _)) if from == a), "the line is picked");
+    u.key(on_line, egui::Key::Escape);
+    u.frames(2, Vec::new);
+    // The same just after View ▸ Measurements went off, before the canvas is drawn again: nothing
+    // is picked or selected, and Delete deletes nothing.
+    u.app.session.execute("view.measurements", &json!({"on": false})).unwrap();
+    press_and_move(&mut u);
+    assert!(u.app.ui.dev.picked.is_none());
+    assert!(u.app.session.selection().is_empty(), "no layer is selected");
+    u.key(on_line, egui::Key::Delete);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(under), "the layer under the line stays");
+    assert_eq!(doc.node(a).unwrap().measurements.len(), 1);
+}
+
 #[test]
 fn a_press_on_a_callout_of_the_tab_just_left_goes_nowhere() {
     // Two files built the same way: the same page, layer and note ids.

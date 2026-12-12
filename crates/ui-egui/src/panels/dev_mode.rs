@@ -514,25 +514,29 @@ fn near_segment(p: Pos2, a: Pos2, b: Pos2, tol: f32) -> bool {
     p.distance(a + ab * t) <= tol
 }
 
-/// The callout (the topmost) or measurement under `pos`: on its label as drawn or near one of its
-/// distance lines. With where the callout's corner is, and the measurement line under the pointer
-/// (a callout: line 0, not moving across).
+/// The callout (the topmost) or measurement under `pos`, where they were drawn last (what the user
+/// sees, whatever the view did since): on its label or near one of its labelled lines. With where
+/// the callout's corner is, and the measurement line under the pointer (a callout: line 0, not
+/// moving across).
 fn hit(app: &FigApp, pos: Pos2) -> Option<(LineOf, Pos2)> {
     if let Some((r, what)) = app.ui.dev.callouts.iter().rev().find(|(r, _)| r.contains(pos)) {
         return Some((LineOf { what: *what, line: 0, across: Vec2::ZERO }, r.min));
     }
     let ds = app.session.ds().ok().filter(|_| shows_measurements(app))?;
-    if let Some((_, l)) = app.ui.dev.labels.borrow().iter().rev().find(|(r, _)| r.contains(pos)) {
-        return Some((LineOf { what: l.what.find(&ds.doc)?, ..*l }, pos));
-    }
-    app.ui.dev.measured.iter().rev().filter(|m| measurement_shown(ds, m)).find_map(|m| {
-        let (line, g) = m
-            .lines
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| g.label.is_some())
-            .find(|(_, g)| near_segment(pos, app.to_screen(g.x0, g.y0), app.to_screen(g.x1, g.y1), 5.0))?;
-        Some((LineOf { what: placed_pick(m), line, across: across(&m.measurement, g) }, pos))
+    let label = app.ui.dev.labels.borrow().iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, l)| *l);
+    let l = label.or_else(|| app.ui.dev.lines.borrow().iter().rev().find(|(a, b, _)| near_segment(pos, *a, *b, 5.0)).map(|(.., l)| *l))?;
+    Some((LineOf { what: l.what.find(&ds.doc)?, ..l }, pos))
+}
+
+/// Where a primary or secondary button went down this frame, if one did: a press lands there,
+/// wherever the pointer went in the same frame.
+fn pressed_at(ctx: &egui::Context) -> Option<Pos2> {
+    use egui::PointerButton::{Primary, Secondary};
+    ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: Primary | Secondary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        })
     })
 }
 
@@ -631,7 +635,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
     // A press on a callout or label drawn from the file before an edit that just landed waits for
     // them to be drawn again, rather than pick what may now be another one in its place. It lets
     // go of what was picked, and the next Delete, Backspace or Escape is still the canvas's while
-    // the selection stands, so it reaches neither a layer nor another overlay.
+    // the selection stands, so it reaches neither a layer nor another overlay. A press is tested
+    // where its button went down, as the canvas tests it, even if the pointer moved on since.
+    let pos = if pressed || secondary { pressed_at(ctx).unwrap_or(pos) } else { pos };
     if (pressed || secondary) && stale_under(app, pos) {
         (app.ui.dev.picked, app.ui.dev.gone) = (None, Some(app.session.selection()));
         return true;
