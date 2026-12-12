@@ -258,6 +258,9 @@ impl Session {
     /// newer version first (`library.updates`, `library.list`). Fetches report how the active
     /// document uses the library.
     pub fn fetch_library(&mut self, path: &str, fresh: bool) -> Result<Arc<PublishedLibrary>> {
+        if crate::library_builtin::is_builtin_link(path) {
+            return crate::library_builtin::load(path);
+        }
         if !is_server_link(path) {
             // A library link is stored in the document, so opening someone else's file would
             // otherwise reach whatever path it names. Only a path on this computer is followed: a

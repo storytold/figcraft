@@ -645,6 +645,9 @@ impl Cache {
     /// [`load`](Self::load), refusing files larger than `max_bytes`. A server library link gives
     /// what was last fetched ([`Session::load_library`](crate::Session::load_library) fetches).
     pub fn load_limited(&mut self, path: &str, max_bytes: u64) -> Result<Arc<PublishedLibrary>> {
+        if crate::library_builtin::is_builtin_link(path) {
+            return crate::library_builtin::load(path);
+        }
         if crate::library_server::is_server_link(path) {
             return match self.cached(path) {
                 Some(r) => r.cloned().map_err(|e| EngineError::Other(e.to_string())),
@@ -682,6 +685,9 @@ impl Cache {
 
     /// What the last read of `path` gave (no file access).
     pub fn cached(&self, path: &str) -> Option<std::result::Result<&Arc<PublishedLibrary>, &str>> {
+        if let Some(lib) = crate::library_builtin::get(path) {
+            return Some(lib);
+        }
         self.entries.get(path).map(|e| e.result.as_ref().map_err(String::as_str))
     }
 
@@ -789,6 +795,11 @@ fn relative_to(doc_path: &str, lib: &str) -> Option<String> {
     up.chain(down).collect::<Option<Vec<_>>>().map(|parts| parts.join("/"))
 }
 
+/// Whether a library's path is no file's: a server link or a built-in library.
+fn elsewhere(path: &str) -> bool {
+    crate::library_server::is_server_link(path) || crate::library_builtin::is_builtin_link(path)
+}
+
 /// Before saving the document to `doc_path`: a library file link says where the file is from the
 /// document's folder instead of its absolute path, which would carry this computer's folders (and
 /// the user's name) into every copy of the file (#2794). Only a library with no relative path to it
@@ -798,9 +809,7 @@ pub fn relate_links(doc: &mut Document, doc_path: &str) {
         return;
     }
     for l in &mut doc.libraries_mut().enabled {
-        if let Some(relative) =
-            Some(&l.path).filter(|p| !p.is_empty() && !crate::library_server::is_server_link(p)).and_then(|p| relative_to(doc_path, p))
-        {
+        if let Some(relative) = Some(&l.path).filter(|p| !p.is_empty() && !elsewhere(p)).and_then(|p| relative_to(doc_path, p)) {
             l.path = relative;
         }
         // Files from before kept both; `path` says it all now.
@@ -814,12 +823,12 @@ pub fn relate_links(doc: &mut Document, doc_path: &str) {
 /// working directory.
 /// The open document keeps only the absolute `path`.
 pub fn resolve_links(doc: &mut Document, doc_path: &str) {
-    if doc.libraries.enabled.iter().all(|l| crate::library_server::is_server_link(&l.path) && l.relative.is_empty()) {
+    if doc.libraries.enabled.iter().all(|l| elsewhere(&l.path) && l.relative.is_empty()) {
         return;
     }
     let Some(folder) = doc_folder(doc_path) else { return };
     for l in &mut doc.libraries_mut().enabled {
-        if crate::library_server::is_server_link(&l.path) {
+        if elsewhere(&l.path) {
             l.relative.clear();
             continue;
         }
@@ -840,10 +849,19 @@ pub fn resolve_links(doc: &mut Document, doc_path: &str) {
     }
 }
 
-/// The enabled library `key` (its id, name or path).
+/// The enabled library `key` (its id, name or path), else the built-in one.
 pub fn find_link<'a>(doc: &'a Document, key: &str) -> Option<&'a LibraryLink> {
-    let l = &doc.libraries.enabled;
-    l.iter().find(|l| l.id == key).or_else(|| l.iter().find(|l| l.name == key || l.path == key))
+    fn find<'b>(l: impl Iterator<Item = &'b LibraryLink> + Clone, key: &str) -> Option<&'b LibraryLink> {
+        l.clone().find(|l| l.id == key).or_else(|| l.clone().find(|l| l.name == key || l.path == key))
+    }
+    find(doc.libraries.enabled.iter(), key).or_else(|| find(crate::library_builtin::links(), key))
+}
+
+/// The libraries `doc` lists: those it enabled, then the built-in ones (as it enabled them, if it did).
+pub fn listed_links(doc: &Document) -> impl Iterator<Item = &LibraryLink> {
+    let builtin = |l: &&LibraryLink| crate::library_builtin::links().any(|b| b.path == l.path);
+    let own = doc.libraries.enabled.iter().filter(move |l| !builtin(l));
+    own.chain(crate::library_builtin::links().map(|b| doc.libraries.enabled.iter().find(|l| l.path == b.path).unwrap_or(b)))
 }
 
 /// Copy images `hashes` of `src` that `doc` lacks.
@@ -938,6 +956,9 @@ pub fn import_styles(doc: &mut Document, lib: &PublishedLibrary, keys: &BTreeSet
         }
     }
     copy_images(doc, &lib.doc, &hashes);
+    if !out.is_empty() {
+        crate::library_builtin::enable(doc, &lib.manifest.id);
+    }
     out
 }
 
@@ -1037,6 +1058,9 @@ pub fn import_variables(
             None => doc.variables.variables.push(copy),
         }
         set_record(&mut doc.libraries_mut().variables, ImportedRecord { library: from.to_string(), key: from_key.to_string(), local, version });
+    }
+    if out != VariableMap::default() {
+        crate::library_builtin::enable(doc, &m.id);
     }
     out
 }
@@ -1190,6 +1214,7 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
             None => libs.components.push(rec),
         }
     }
+    crate::library_builtin::enable(doc, &lid);
     Ok(map)
 }
 
