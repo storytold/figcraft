@@ -298,10 +298,19 @@ fn short(text: &str) -> String {
     }
 }
 
-/// Whether a panel Check's scan may arm a scope: only when it determined its page
-/// (a scope without a recorded page cannot be verified at Fix time at all).
+/// Whether a panel Check's scan may arm a scope: only when it determined both its
+/// page and its document (a scope without a recorded page cannot be verified at Fix
+/// time, and one without a document id belongs to no document at all).
 fn arm_scope(scan: &Scan) -> bool {
-    scan.page.is_some()
+    scan.page.is_some() && scan.document.is_some()
+}
+
+/// How many captured views carry no resolved parent (the bounded sweep and the
+/// targeted descent both failed to find one): disclosed in the panel note and the
+/// log instead of degrading silently, and fail-closed at Fix where sibling context
+/// was nevertheless recorded (see `scan_ids`).
+fn unresolved_parent_count(views: &[View]) -> usize {
+    views.iter().filter(|view| view.6.is_none()).count()
 }
 
 /// Remember `scan`'s layers as the scope Fix may touch, for this panel/session only:
@@ -528,6 +537,38 @@ fn fingerprint_for_roots(
     Some(Fingerprint { roots: prints })
 }
 
+/// The top-level ancestor of `id` in the scan's parent map, walking up with the same
+/// `len + 4096` step cap the other ancestry walks use (`covered_roots`,
+/// `promoted_root`) so a cyclic parent map — impossible in a real tree, kept
+/// terminating anyway — cannot loop forever. Resolved nodes are cached.
+fn top_level_root(id: u64, parents: &HashMap<u64, u64>, cache: &mut HashMap<u64, u64>) -> u64 {
+    if let Some(&root) = cache.get(&id) {
+        return root;
+    }
+    let mut trail = Vec::new();
+    let mut cur = id;
+    let mut steps = 0;
+    loop {
+        if let Some(&root) = cache.get(&cur) {
+            cur = root;
+            break;
+        }
+        trail.push(cur);
+        match parents.get(&cur) {
+            Some(&parent) => cur = parent,
+            None => break,
+        }
+        steps += 1;
+        if steps > parents.len() + 4096 {
+            break;
+        }
+    }
+    for node in trail {
+        cache.insert(node, cur);
+    }
+    cur
+}
+
 /// The roots worth fingerprinting, decided from the ancestry the scan itself just
 /// walked (`parents`: child -> parent, built from the same `node.get` replies): a
 /// root that sits inside another checked root adds nothing (its contents are already
@@ -658,23 +699,44 @@ fn ensure_membership(engine: EngineCall, sets: &mut HashMap<u64, Membership>, an
     sets.insert(ancestor, membership);
 }
 
+/// The ordered child ids in a `node.get` reply for `parent`, read strictly: a
+/// reply whose `children` is present but not an array of id-carrying objects, or
+/// that reports children (`childCount > 0`) without the list, decides nothing
+/// (`None`) — answering from it could invent a `NotMember`. Absence of both is a
+/// leaf's honest shape (engine `node_json_in` at depth 1 omits `children` exactly
+/// when the layer has none) and reads as the empty list.
+fn strict_children_ids(node: &Value, parent: u64) -> Option<Vec<u64>> {
+    if node["id"].as_u64() != Some(parent) {
+        return None;
+    }
+    match node.get("children") {
+        Some(Value::Array(items)) => items.iter().map(|child| child["id"].as_u64()).collect(),
+        Some(_) => None,
+        None => match node.get("childCount") {
+            None => Some(Vec::new()),
+            Some(Value::Number(count)) if count.as_u64() == Some(0) => Some(Vec::new()),
+            Some(_) => None,
+        },
+    }
+}
+
 /// `parent`'s children as an ordered list plus an id->index map, built once per
-/// distinct parent: `None` when the parent cannot be read. The read asks only for
-/// `children` — engine-verified: `node_json_in` serializes children at its fixed
+/// distinct parent: `None` when the parent cannot be read exactly. The read asks only
+/// for `children` — engine-verified: `node_json_in` serializes children at its fixed
 /// depth 1 regardless of fields, but applies the field filter to every node it
 /// touches, so with `fields: ["children"]` each child comes back as a bare
 /// `{"id": …}` (plus a `childCount` when it has children of its own) and no sibling
-/// names ride along to blow the reply-size limit. `fields: ["name"]` (the previous
-/// form) serialized every sibling's name as well.
+/// names ride along — an id-only parent read cannot blow the reply limit on names
+/// the way the previous `fields: ["name"]` form could. It is not unbounded, though:
+/// a parent of around a million children still serializes ~a million ids, and if
+/// that reply fails the read is `None` here and the caller falls back to `Unknown`
+/// (targeted/skip), never to an empty-but-successful list.
 fn parent_kids(engine: EngineCall, cache: &mut HashMap<u64, Option<KidsIndex>>, parent: u64) -> Option<&KidsIndex> {
     cache
         .entry(parent)
         .or_insert_with(|| {
             let node = engine("node.get", &json!({"id": parent, "fields": ["children"]})).ok()?;
-            if node["id"].as_u64() != Some(parent) {
-                return None;
-            }
-            let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+            let kids = strict_children_ids(&node, parent)?;
             let index: HashMap<u64, usize> = kids.iter().enumerate().map(|(i, kid)| (*kid, i)).collect();
             Some((kids, index))
         })
@@ -707,12 +769,90 @@ fn order_holds(index: &HashMap<u64, usize>, id: u64, expected: Siblings) -> bool
 
 /// Whether `id`'s surviving-neighbour order still holds, from its parent's children
 /// list (one id-only `node.get` per distinct parent, cached — see [`parent_kids`]:
-/// `fields: ["children"]` returns ids only, so even a parent with very many children
-/// cannot blow the reply limit with sibling names, and no weaker depth-first fallback
-/// is needed). `None` when the parent cannot be read at all: undecidable, counted
-/// unknown by the caller — never a guess from a weaker reading.
+/// `fields: ["children"]` returns ids only, so sibling names cannot blow the reply
+/// limit; an extreme child count can still fail that read, which is `None` here and
+/// counted unknown by the caller). No weaker depth-first fallback is used: a layer
+/// moved into a previous sibling's frame must fail this gate, not pass on a weaker
+/// reading of its descendants.
 fn sibling_order(engine: EngineCall, kids_cache: &mut HashMap<u64, Option<KidsIndex>>, parent: u64, id: u64, expected: Siblings) -> Option<bool> {
     parent_kids(engine, kids_cache, parent).map(|(_, index)| order_holds(index, id, expected))
+}
+
+/// Engine calls one capture may spend descending for unresolved parents, across
+/// all roots: at most a tenth of the host's 100,000-call callback budget, reserving
+/// the rest for the scan itself and its fingerprint. Past it, remaining roots stay
+/// parentless (counted and disclosed — see [`unresolved_parent_count`]) instead of
+/// the descent filling the host limit inside Check, before any warning could show.
+const DESCENT_CALL_BUDGET: usize = 10_000;
+
+/// One capture's descent state: the shared call budget plus the branch reads and
+/// targeted finds already answered, so a later root never re-walks a branch an
+/// earlier root's descent already read (roots under one frame share every level
+/// above it).
+#[derive(Default)]
+struct DescentState {
+    limit: usize,
+    calls: usize,
+    branches: HashMap<u64, Option<(String, Vec<u64>)>>,
+    finds: HashMap<(u64, String), Option<Vec<u64>>>,
+}
+
+impl DescentState {
+    fn new() -> Self {
+        DescentState { limit: DESCENT_CALL_BUDGET, calls: 0, branches: HashMap::new(), finds: HashMap::new() }
+    }
+
+    /// Spends one descent call, or reports the budget exhausted (`false`).
+    fn spend(&mut self) -> bool {
+        if self.calls >= self.limit {
+            return false;
+        }
+        self.calls += 1;
+        true
+    }
+
+    fn exhausted(&self) -> bool {
+        self.calls >= self.limit
+    }
+}
+
+/// `branch`'s (name, ordered children) for the descent, cached across roots in
+/// `state` and counted against its budget on a miss only. `None` when the read
+/// fails, answers malformed, or the budget is spent.
+fn descent_branch(engine: EngineCall, state: &mut DescentState, branch: u64) -> Option<(String, Vec<u64>)> {
+    if let Some(cached) = state.branches.get(&branch) {
+        return cached.clone();
+    }
+    let read = if state.spend() {
+        engine("node.get", &json!({"id": branch, "fields": ["name", "children"]})).ok().and_then(|node| {
+            let kids = strict_children_ids(&node, branch)?;
+            Some((node["name"].as_str().unwrap_or_default().to_string(), kids))
+        })
+    } else {
+        None
+    };
+    state.branches.insert(branch, read.clone());
+    read
+}
+
+/// The ids a targeted `node.find{root, name}` answered for the descent, cached
+/// across roots in `state` and counted against its budget on a miss only; `None`
+/// when the fetch failed or answered malformed.
+fn descent_find(engine: EngineCall, state: &mut DescentState, root: u64, name: &str) -> Option<Vec<u64>> {
+    let key = (root, name.to_string());
+    if let Some(cached) = state.finds.get(&key) {
+        return cached.clone();
+    }
+    let read = if state.spend() {
+        match engine("node.find", &json!({"root": root, "name": name, "limit": MAX_LAYERS})) {
+            Ok(found) => found["ids"].as_array().and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>()),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    state.finds.insert(key, read.clone());
+    read
 }
 
 /// Resolves `target`'s parent by descending from `page`: at each branch, a targeted
@@ -721,23 +861,25 @@ fn sibling_order(engine: EngineCall, kids_cache: &mut HashMap<u64, Option<KidsIn
 /// traversal counts the whole subtree while answering only matches), until the
 /// branch whose own children list contains the target — that branch is the parent,
 /// returned with its name and children. Descent only, for roots the bounded sweep
-/// could not reach; `None` when no branch answers.
-fn resolve_parent_descent(engine: EngineCall, page: u64, target: u64, target_name: &str) -> Option<(u64, String, Vec<u64>)> {
+/// could not reach; `None` when no branch answers, the reply shapes are malformed,
+/// or `state`'s shared budget is spent. Branch reads and finds are cached in
+/// `state` across the roots of one capture.
+fn resolve_parent_descent_with(
+    engine: EngineCall,
+    state: &mut DescentState,
+    page: u64,
+    target: u64,
+    target_name: &str,
+) -> Option<(u64, String, Vec<u64>)> {
     let mut branch = page;
     for _ in 0..64 {
-        let node = engine("node.get", &json!({"id": branch, "fields": ["name", "children"]})).ok()?;
-        if node["id"].as_u64() != Some(branch) {
-            return None;
-        }
-        let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+        let (branch_name, kids) = descent_branch(engine, state, branch)?;
         if kids.contains(&target) {
-            return Some((branch, node["name"].as_str().unwrap_or_default().to_string(), kids));
+            return Some((branch, branch_name, kids));
         }
         let mut next = None;
         for kid in &kids {
-            if let Ok(found) = engine("node.find", &json!({"root": kid, "name": target_name, "limit": MAX_LAYERS}))
-                && found["ids"].as_array().is_some_and(|a| a.iter().filter_map(Value::as_u64).any(|id| id == target))
-            {
+            if descent_find(engine, state, *kid, target_name).is_some_and(|ids| ids.contains(&target)) {
                 next = Some(*kid);
                 break;
             }
@@ -1022,28 +1164,7 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                 }
             }
             let mut cache: HashMap<u64, u64> = HashMap::new();
-            entry_roots = layers
-                .iter()
-                .map(|(id, _)| {
-                    let mut trail = Vec::new();
-                    let mut cur = *id;
-                    loop {
-                        if let Some(&root) = cache.get(&cur) {
-                            cur = root;
-                            break;
-                        }
-                        trail.push(cur);
-                        match parents.get(&cur) {
-                            Some(&p) => cur = p,
-                            None => break,
-                        }
-                    }
-                    for node in trail {
-                        cache.insert(node, cur);
-                    }
-                    cur
-                })
-                .collect();
+            entry_roots = layers.iter().map(|(id, _)| top_level_root(*id, &parents, &mut cache)).collect();
             if let Some(page) = page {
                 let tops: Vec<u64> = layers.iter().map(|(id, _)| *id).filter(|id| !parents.contains_key(id)).collect();
                 children_lists.push((page, tops));
@@ -1136,19 +1257,37 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                     }
                 }
                 // Still unresolved (past the sweep's fetch limit): descend from the
-                // page by targeted name queries instead of fetching the whole page.
+                // page by targeted name queries instead of fetching the whole page —
+                // under one shared call budget and branch cache for the whole capture
+                // (see `DescentState`), so many roots cannot each re-walk the same
+                // branches or fill the host budget before the scan can warn.
                 if !unresolved.is_empty()
                     && let Some(page) = page
                 {
                     let names: HashMap<u64, String> = layers.iter().map(|(id, name)| (*id, name.clone())).collect();
+                    let mut descent = DescentState::new();
                     for root in unresolved.clone() {
+                        if descent.exhausted() {
+                            break;
+                        }
                         let Some(name) = names.get(&root) else {
                             continue;
                         };
-                        if let Some((pid, pname, kids)) = resolve_parent_descent(engine, page, root, name) {
-                            parents.insert(root, pid);
+                        if let Some((pid, pname, kids)) = resolve_parent_descent_with(engine, &mut descent, page, root, name) {
                             swept_names.insert(pid, pname);
-                            children_lists.push((pid, kids));
+                            children_lists.push((pid, kids.clone()));
+                            // Every unresolved sibling in the returned children list
+                            // has this parent too — register them all now, not only
+                            // the descent's target: a sibling whose own descent later
+                            // fails (its name query caps out) must not be left with
+                            // sibling context but no parent (the bypass `scan_ids`
+                            // also fails closed on, belt and braces).
+                            for kid in &kids {
+                                if unresolved.remove(kid) {
+                                    parents.insert(*kid, pid);
+                                }
+                            }
+                            parents.insert(root, pid);
                             unresolved.remove(&root);
                         }
                     }
@@ -1281,15 +1420,34 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
             (entry.0, name.clone(), ty.clone(), *geo, true)
         })
         .collect();
-    let (candidates, partition_missing, mut changed) = partition_current(&present, &current0);
+    let (partitioned, partition_missing, mut changed) = partition_current(&present, &current0);
+    // Analyze before any ancestry work: only layers carrying a suggestion are
+    // rename candidates and pay for membership queries — a validly named layer
+    // (most of a large page) never triggers a page walk per distinct name.
+    // Problem layers without a suggestion cannot rename either, so they too skip
+    // the gates; they ride along as unresolved findings (below), never renamed.
+    let mut candidates: Vec<View> = Vec::new();
+    let mut report_only: HashSet<u64> = HashSet::new();
+    for entry in partitioned.iter() {
+        match analyze(&entry.1) {
+            Some((_, Some(_))) => candidates.push(entry.clone()),
+            Some(_) => {
+                report_only.insert(entry.0);
+            }
+            None => {}
+        }
+    }
     // Membership is verified for every candidate that is not its own root, matching
     // fingerprint or not: a layer moved out of its checked root (world position kept)
     // must not rename on its name alone. Page membership is one full descendant fetch
     // per page when the page fits the fetch limit, falling back to a targeted name
-    // query past it, and then to transitivity through a verified parent; parent
-    // membership is a targeted name query under the recorded parent. Fetched sets are
-    // dropped once their page group is done. `Unknown` layers are skipped and counted
-    // separately — never renamed on a guess, never called changed.
+    // query past it, and then to transitivity through a verified parent — except
+    // where the recorded parent is the page itself and the exact children list
+    // already contains the layer, which proves page membership outright. Parent
+    // membership is the exact children list first, a targeted name query only when
+    // that read failed. Targeted sets are dropped at each name group, and all of
+    // them at each page group. `Unknown` layers are skipped and counted separately
+    // — never renamed on a guess, never called changed.
     let retained: HashSet<u64> = memberships.keys().copied().collect();
     let parents_of: HashMap<u64, Option<u64>> = scope.views.iter().map(|v| (v.0, v.6)).collect();
     let mut targeted: TargetedCache = HashMap::new();
@@ -1305,78 +1463,104 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
         }
     }
     for (page, group) in &page_groups {
-        let mut group_parents: HashSet<u64> = HashSet::new();
+        // Within the page, work name group by name group (first-seen order): the
+        // targeted sets fetched for one name are dropped when its group ends —
+        // retention stays bounded by a page, never by the whole run.
+        let mut name_groups: Vec<(String, Vec<View>)> = Vec::new();
         for entry in group {
-            let (id, expected, root, _, _, _, parent, _, _) = entry;
-            let mut verdict = MemberState::Member;
-            let mut parent_verdict = MemberState::Member;
-            if let Some(parent) = parent {
-                group_parents.insert(*parent);
-                // Exact children list first (already fetched for the sibling order
-                // check below, one read per distinct parent): membership is id
-                // presence in it. Only when that read failed does the targeted name
-                // query answer — and past its cap it answers Unknown, never a guess.
-                parent_verdict = match parent_kids(cache.engine, &mut kids_cache, *parent) {
-                    Some((_, index)) => {
-                        if index.contains_key(id) {
-                            MemberState::Member
-                        } else {
-                            MemberState::NotMember
+            match name_groups.iter_mut().find(|(name, _)| name == &entry.1) {
+                Some((_, members)) => members.push(entry.clone()),
+                None => name_groups.push((entry.1.clone(), vec![entry.clone()])),
+            }
+        }
+        for (name, members) in &name_groups {
+            for entry in members {
+                let (id, expected, root, _, _, _, parent, _, _) = entry;
+                // Fail closed on a partial capture: sibling context recorded but no
+                // parent resolved (one sibling's descent failed where another's
+                // succeeded) leaves nothing to order-check against — the layer is
+                // Unknown, never renamed past the sibling gate.
+                let sibling_without_parent = entry.7.is_some() && parent.is_none();
+                let mut verdict = if sibling_without_parent { MemberState::Unknown } else { MemberState::Member };
+                let mut parent_verdict = verdict;
+                let mut exact_parent_list = false;
+                if let Some(parent) = parent {
+                    // Exact children list first (already fetched for the sibling order
+                    // check below, one read per distinct parent): membership is id
+                    // presence in it. Only when that read failed does the targeted name
+                    // query answer — and past its cap it answers Unknown, never a guess.
+                    parent_verdict = match parent_kids(cache.engine, &mut kids_cache, *parent) {
+                        Some((_, index)) => {
+                            exact_parent_list = true;
+                            if index.contains_key(id) { MemberState::Member } else { MemberState::NotMember }
                         }
-                    }
-                    None => targeted_state(cache.engine, &mut targeted, *parent, expected, *id),
-                };
-                verdict = parent_verdict;
-            }
-            if verdict == MemberState::Member
-                && let Some(page) = page
-            {
-                ensure_membership(cache.engine, &mut page_sets, *page);
-                verdict = membership_state(&page_sets, *page, *id);
-                if verdict == MemberState::Unknown {
-                    verdict = targeted_state(cache.engine, &mut targeted, *page, expected, *id);
+                        None => targeted_state(cache.engine, &mut targeted, *parent, expected, *id),
+                    };
+                    verdict = parent_verdict;
                 }
-                if verdict == MemberState::Unknown
-                    && parent_verdict == MemberState::Member
-                    && let (Some(parent), Some(parent_name)) = (*parent, entry.8.as_deref())
-                    && targeted_state(cache.engine, &mut targeted, *page, parent_name, parent) == MemberState::Member
+                // A direct page child proven by the page's own exact children list
+                // needs no separate page verdict: past the fetch/name caps a capped
+                // page search could never return it, and transitivity through the
+                // page's own id is impossible — the list is the proof.
+                let proven_by_page_list = exact_parent_list && parent == page && parent_verdict == MemberState::Member;
+                if verdict == MemberState::Member
+                    && !proven_by_page_list
+                    && let Some(page) = page
                 {
-                    verdict = MemberState::Member;
+                    ensure_membership(cache.engine, &mut page_sets, *page);
+                    verdict = membership_state(&page_sets, *page, *id);
+                    if verdict == MemberState::Unknown {
+                        verdict = targeted_state(cache.engine, &mut targeted, *page, expected, *id);
+                    }
+                    if verdict == MemberState::Unknown
+                        && parent_verdict == MemberState::Member
+                        && let (Some(parent), Some(parent_name)) = (*parent, entry.8.as_deref())
+                        && targeted_state(cache.engine, &mut targeted, *page, parent_name, parent) == MemberState::Member
+                    {
+                        verdict = MemberState::Member;
+                    }
+                }
+                if verdict == MemberState::Member && scope.children && id != root {
+                    verdict = match promoted_root(entry, &parents_of, &retained) {
+                        Some(ancestor) => membership_state(memberships, ancestor, *id),
+                        None => MemberState::Unknown,
+                    };
+                }
+                if verdict == MemberState::Member
+                    && let Some(expected_sib) = entry.7
+                    && let Some(parent) = parent
+                {
+                    match sibling_order(cache.engine, &mut kids_cache, *parent, *id, expected_sib) {
+                        Some(true) => {}
+                        Some(false) => verdict = MemberState::NotMember,
+                        None => verdict = MemberState::Unknown,
+                    }
+                }
+                match verdict {
+                    MemberState::Member => layers.push(entry.clone()),
+                    MemberState::NotMember => stale_entries += 1,
+                    MemberState::Unknown => unknown_entries += 1,
                 }
             }
-            if verdict == MemberState::Member && scope.children && id != root {
-                verdict = match promoted_root(entry, &parents_of, &retained) {
-                    Some(ancestor) => membership_state(memberships, ancestor, *id),
-                    None => MemberState::Unknown,
-                };
-            }
-            if verdict == MemberState::Member
-                && let Some(expected_sib) = entry.7
-                && let Some(parent) = parent
-            {
-                match sibling_order(cache.engine, &mut kids_cache, *parent, *id, expected_sib) {
-                    Some(true) => {}
-                    Some(false) => verdict = MemberState::NotMember,
-                    None => verdict = MemberState::Unknown,
-                }
-            }
-            match verdict {
-                MemberState::Member => layers.push(entry.clone()),
-                MemberState::NotMember => stale_entries += 1,
-                MemberState::Unknown => unknown_entries += 1,
-            }
+            targeted.retain(|(_, query), _| query != name);
         }
         if let Some(page) = page {
             page_sets.remove(page);
         }
-        targeted.retain(|(ancestor, _), _| Some(*ancestor) != *page && !group_parents.contains(ancestor));
+        targeted.clear();
     }
     changed += stale_entries;
-    let checked = layers.len();
-    let views = layers.clone();
-    let findings = layers
-        .into_iter()
-        .filter_map(|(id, name, _, _, _, _, _, _, _)| analyze(&name).map(|(problem, suggested)| Finding { id, name, problem, suggested }))
+    // Verified candidates plus the suggestion-less problems (which skipped the
+    // gates above and cannot rename), in partition order; validly named layers
+    // were dropped by the analyze split and appear in neither.
+    let verified: HashSet<u64> = layers.iter().map(|view| view.0).collect();
+    let views: Vec<View> = partitioned.into_iter().filter(|view| verified.contains(&view.0) || report_only.contains(&view.0)).collect();
+    let checked = views.len();
+    let findings = views
+        .iter()
+        .filter_map(|(id, name, _, _, _, _, _, _, _)| {
+            analyze(name).map(|(problem, suggested)| Finding { id: *id, name: name.clone(), problem, suggested })
+        })
         .collect();
     (
         Scan {
@@ -1449,11 +1633,37 @@ fn reported_count(scan: &Scan) -> usize {
     shown
 }
 
+/// The log line for findings past the cap, worded for where findings actually go:
+/// a Check result carries the shown findings in its returned JSON, a Fix result
+/// carries none at all (counts only), so the same line must not claim otherwise.
+fn omitted_line(scan: &Scan, shown: usize, findings_returned: bool) -> Option<String> {
+    let omitted = scan.findings.len() - shown;
+    if omitted == 0 {
+        return None;
+    }
+    Some(format!(
+        "theme-names: …and {omitted} more finding(s) not shown here or in the {} ({shown} shown) — {}",
+        if findings_returned { "returned findings JSON" } else { "Fix result JSON (counts only, no findings)" },
+        omitted_advice(scan, shown)
+    ))
+}
+
 /// The scan's heading, its findings one log line each (details stop at
 /// [`reported_count`], the same cap as the returned JSON), how many checked layers no
 /// longer exist or changed since the Check, and any findings past the cap. Every line
-/// goes through `budget`.
-fn report(scan: &Scan, missing: usize, changed: usize, unreadable: usize, unknown: usize, budget: &mut LogBudget) {
+/// goes through `budget`. `unresolved_parents` is the captured scope's parentless
+/// count (see [`unresolved_parent_count`]); `findings_returned` distinguishes a
+/// Check result JSON (carries findings) from a Fix result JSON (counts only).
+fn report(
+    scan: &Scan,
+    missing: usize,
+    changed: usize,
+    unreadable: usize,
+    unknown: usize,
+    unresolved_parents: usize,
+    findings_returned: bool,
+    budget: &mut LogBudget,
+) {
     budget.emit(&format!(
         "theme-names: scope={} checked={} findings={}{}",
         if scan.whole_page { "page" } else { "selection" },
@@ -1473,16 +1683,17 @@ fn report(scan: &Scan, missing: usize, changed: usize, unreadable: usize, unknow
     if unknown > 0 {
         budget.emit(&format!("theme-names: {unknown} checked layer(s) could not be verified under their root and were skipped"));
     }
+    if unresolved_parents > 0 {
+        budget.emit(&format!(
+            "theme-names: {unresolved_parents} checked layer(s) had no resolved parent (page sweep/descent) — parent checks were skipped or counted unknown where sibling context exists"
+        ));
+    }
     let shown = reported_count(scan);
     for finding in scan.findings.iter().take(shown) {
         budget.emit(&finding_line(finding));
     }
-    let omitted = scan.findings.len() - shown;
-    if omitted > 0 {
-        budget.emit(&format!(
-            "theme-names: …and {omitted} more finding(s) not shown here or in the returned JSON ({shown} shown) — {}",
-            omitted_advice(scan, shown)
-        ));
+    if let Some(line) = omitted_line(scan, shown, findings_returned) {
+        budget.emit(&line);
     }
 }
 
@@ -1515,13 +1726,7 @@ fn summary(scan: &Scan) -> String {
         scan.findings.len(),
         fixable,
         if scan.truncated { " (incomplete scan: truncated at 10,000 layers)".to_string() } else { String::new() },
-        if single_oversized(scan, shown) {
-            "; 1 finding omitted — its own details exceed the size limit, so it stays omitted even alone".to_string()
-        } else if omitted > 0 {
-            format!("; {omitted} more finding(s) not listed — narrow the scope to see them")
-        } else {
-            String::new()
-        }
+        if omitted > 0 { format!("; {omitted} finding(s) omitted — {}", omitted_advice(scan, shown)) } else { String::new() }
     )
 }
 
@@ -1557,7 +1762,7 @@ fn findings_json(scan: &Scan) -> Value {
 fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value> {
     let scan = scan(selection, children, whole_page, false)?;
     let mut budget = LogBudget::new();
-    report(&scan, 0, 0, 0, 0, &mut budget);
+    report(&scan, 0, 0, 0, 0, 0, true, &mut budget);
     budget.emit("theme-names: standalone Check is a read-only report and sets no Fix scope — to fix, run Check in the panel and use Fix there, in that same panel/session");
     notify(&format!("{} — nothing renamed", summary(&scan)));
     Ok(findings_json(&scan))
@@ -1609,7 +1814,7 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
             "theme-names: {stale_roots} checked root(s) changed since the last Check; their layers were checked by name and membership"
         ));
     }
-    report(&scan, missing, changed, unreadable, unknown, &mut budget);
+    report(&scan, missing, changed, unreadable, unknown, unresolved_parent_count(&scope.views), false, &mut budget);
     if large_scope(scope.views.len(), scope.fingerprint.roots.len()) {
         budget.emit(&format!(
             "theme-names: large scope ({} layers, {} roots) — if this run fails or is rolled back, narrow the scope ({}), then Check again",
@@ -1689,14 +1894,25 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
             clear_scope();
             let scan = scan(selection, children, whole_page, true)?;
             let mut budget = LogBudget::new();
-            report(&scan, 0, 0, 0, 0, &mut budget);
-            // A Check that could not determine its page arms nothing: without the
-            // recorded page there is nothing to verify a later Fix against.
+            let unresolved_parents = unresolved_parent_count(&scan.views);
+            report(&scan, 0, 0, 0, 0, unresolved_parents, true, &mut budget);
+            // A Check that could not determine its page and document arms nothing:
+            // without the recorded page there is nothing to verify a later Fix
+            // against, and without the document id the scope belongs nowhere.
             let armed = arm_scope(&scan);
+            let unarmed_what = if armed {
+                ""
+            } else if scan.page.is_none() && scan.document.is_none() {
+                "current page or document"
+            } else if scan.page.is_none() {
+                "current page"
+            } else {
+                "current document"
+            };
             if armed {
                 remember_scope(&scan);
             } else {
-                budget.emit("theme-names: could not determine the current page; scope not armed — run Check again");
+                budget.emit(&format!("theme-names: could not determine the {unarmed_what}; scope not armed — run Check again"));
             }
             if large_scope(scan.views.len(), scan.fingerprint.roots.len()) {
                 budget.emit(&format!(
@@ -1707,10 +1923,15 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
             }
             panel(
                 &format!(
-                    "{} Nothing renamed yet — see the plugin log. Fix applies to the last Check in this panel/session, even if the selection changes.{}{}",
+                    "{} Nothing renamed yet — see the plugin log. Fix applies to the last Check in this panel/session, even if the selection changes.{}{}{}",
                     summary(&scan),
                     large_scope_suffix(scan.views.len(), scan.fingerprint.roots.len(), scan.whole_page),
-                    if armed { "" } else { " Could not determine the current page — nothing was armed; run Check again." }
+                    if unresolved_parents > 0 {
+                        format!(" {unresolved_parents} checked layer(s) had no resolved parent (page sweep/descent).")
+                    } else {
+                        String::new()
+                    },
+                    if armed { String::new() } else { format!(" Could not determine the {unarmed_what} — nothing was armed; run Check again.") }
                 ),
                 &event.values,
             )?;
@@ -1729,7 +1950,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                     result["unresolved"].as_u64().unwrap_or(0),
                     if result["staleRoots"].as_u64().unwrap_or(0) > 0 {
                         format!(
-                            " {} checked root(s) changed since the Check; their layers were checked by name.",
+                            " {} checked root(s) changed since the Check; their layers were checked by name and membership.",
                             result["staleRoots"].as_u64().unwrap_or(0)
                         )
                     } else {
@@ -1795,9 +2016,10 @@ entry!(run);
 #[cfg(test)]
 mod tests {
     use super::{
-        Finding, Fingerprint, LogBudget, NameCache, RootPrint, Scan, Scope, analyze, covered_roots, engine_call, escaped_len, finding_line,
-        findings_json, fingerprint_for_roots, fingerprints_match, matching_roots, measure_scope_fingerprint, partition_current, remember_scope,
-        remembered_scope, reported_count, scan_ids, scope_belongs, short, slugify,
+        DescentState, Finding, Fingerprint, LogBudget, NameCache, RootPrint, Scan, Scope, analyze, arm_scope, covered_roots, engine_call,
+        escaped_len, finding_line, findings_json, fingerprint_for_roots, fingerprints_match, matching_roots, measure_scope_fingerprint, omitted_line,
+        parent_kids, partition_current, remember_scope, remembered_scope, reported_count, resolve_parent_descent_with, scan_ids, scope_belongs,
+        short, sibling_order, slugify, summary, top_level_root, unresolved_parent_count,
     };
 
     /// An empty roots signature, for scans whose fingerprint is not what the test is about.
@@ -2293,6 +2515,26 @@ mod tests {
     /// The fake document's ordered children per parent (seeded explicitly where order matters).
     static FAKE_CHILDREN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<u64>>>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    /// Malformed-shape mode for a children-only `node.get` of frame 10 (see
+    /// `parent_kids`): 0 normal, 1 read error, 2 null reply, 3 `childCount` without
+    /// `children`, 4 a child entry without an id, 5 leaf-style omission.
+    static FAKE_KIDS_SHAPE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);
+    /// Whether the fake `doc.list` fails (no document id can be bound).
+    static FAKE_DOC_FAILS: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    fn set_fake_kids_shape(shape: u8) {
+        match FAKE_KIDS_SHAPE.lock() {
+            Ok(mut guard) => *guard = shape,
+            Err(poisoned) => *poisoned.into_inner() = shape,
+        }
+    }
+
+    fn set_doc_list_fails(fails: bool) {
+        match FAKE_DOC_FAILS.lock() {
+            Ok(mut guard) => *guard = fails,
+            Err(poisoned) => *poisoned.into_inner() = fails,
+        }
+    }
 
     /// Seeds the fake tree: frame 10 (`frame_main`) always holds `steps` (11); mode 0
     /// renames the sentinel inside it, 1 deletes it, 2 moves a same-named impostor
@@ -2391,6 +2633,70 @@ mod tests {
                 nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
                 parents.insert(12, 10);
             }
+            13 => {
+                // Unchanged heart-before-steps frame (children override below): the
+                // capture half of the preceding-sibling-deletion fixture.
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+            }
+            14 => {
+                // Its sequel: heart (12) deleted, steps (11) now first under frame 10.
+            }
+            15 => {
+                // `steps` (11) stays under its inner frame (30), but that frame was
+                // moved out of checked root 10 to the page, and two replacement
+                // leaves keep the root's descendant total at 11 — only checked-root
+                // membership can tell. The nine extras (20..=28) hold the root's
+                // first eight layers unchanged.
+                nodes.insert(30, ("frame_inner".to_string(), "FRAME".to_string(), (2.0, 2.0, 50.0, 50.0)));
+                parents.insert(11, 30);
+                parents.insert(30, 77);
+                for i in 0..9u64 {
+                    let id = 20 + i;
+                    nodes.insert(
+                        id,
+                        (format!("extra_{}", (b'a' + i as u8) as char), "RECTANGLE".to_string(), (30.0 + 15.0 * i as f64, 5.0, 10.0, 10.0)),
+                    );
+                    parents.insert(id, 10);
+                }
+                for id in [31u64, 32] {
+                    nodes.insert(id, ("extra_z".to_string(), "RECTANGLE".to_string(), (200.0, 5.0, 10.0, 10.0)));
+                    parents.insert(id, 10);
+                }
+            }
+            16 => {
+                // 10,001 page-level `steps` copies (100..=10100) followed by the
+                // checked top-level `steps` (20000): past every page fetch cap.
+                for id in 100..=10100u64 {
+                    nodes.insert(id, ("steps".to_string(), "RECTANGLE".to_string(), (500.0, 500.0, 10.0, 10.0)));
+                    parents.insert(id, 77);
+                }
+                nodes.insert(20000, ("steps".to_string(), "RECTANGLE".to_string(), (5.0, 5.0, 10.0, 10.0)));
+                parents.insert(20000, 77);
+            }
+            17 | 18 => {
+                // A 10,000-leaf subtree (80) pushes frame 90000 past the capture
+                // sweep; inside it, `steps` (11001) leads, 10,001 `heart` fillers
+                // follow, and the checked `heart` (11002) sits last — a targeted
+                // heart descent caps out below it. Mode 18 (the sequel) moves that
+                // heart to the front of the frame (children override below).
+                for id in 100..=10099u64 {
+                    nodes.insert(id, (format!("filler_{id}"), "RECTANGLE".to_string(), (500.0, 500.0, 10.0, 10.0)));
+                    parents.insert(id, 80);
+                }
+                nodes.insert(80, ("bg_big".to_string(), "FRAME".to_string(), (0.0, 0.0, 90.0, 90.0)));
+                parents.insert(80, 77);
+                nodes.insert(90000, ("frame_main".to_string(), "FRAME".to_string(), (0.0, 0.0, 100.0, 100.0)));
+                parents.insert(90000, 77);
+                nodes.insert(11001, ("steps".to_string(), "RECTANGLE".to_string(), (5.0, 5.0, 10.0, 10.0)));
+                parents.insert(11001, 90000);
+                for id in 20000..=30000u64 {
+                    nodes.insert(id, ("heart".to_string(), "RECTANGLE".to_string(), (600.0, 500.0, 10.0, 10.0)));
+                    parents.insert(id, 90000);
+                }
+                nodes.insert(11002, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(11002, 90000);
+            }
             _ => {
                 nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
                 parents.insert(12, 10);
@@ -2409,8 +2715,19 @@ mod tests {
         for kids in children.values_mut() {
             kids.sort_unstable();
         }
-        if mode == 9 {
+        if mode == 9 || mode == 13 {
             children.insert(10, vec![12, 11]);
+        }
+        if mode == 17 {
+            let mut kids = vec![11001];
+            kids.extend(20000..=30000);
+            kids.push(11002);
+            children.insert(90000, kids);
+        }
+        if mode == 18 {
+            let mut kids = vec![11002, 11001];
+            kids.extend(20000..=30000);
+            children.insert(90000, kids);
         }
         match FAKE_NODES.lock() {
             Ok(mut guard) => *guard = nodes,
@@ -2431,6 +2748,8 @@ mod tests {
             Ok(mut guard) => *guard = 77,
             Err(poisoned) => *poisoned.into_inner() = 77,
         }
+        set_fake_kids_shape(0);
+        set_doc_list_fails(false);
     }
 
     fn set_current_page(id: u64) {
@@ -2469,16 +2788,25 @@ mod tests {
                     Ok(guard) => guard.clone(),
                     Err(poisoned) => poisoned.into_inner().clone(),
                 };
-                let Some(root) = root else {
-                    return Ok(figcraft_plugin_sdk::json!({"ids": [], "total": 999}));
+                // Rootless finds look on the showing page, like the engine.
+                let root = match root {
+                    Some(root) => root,
+                    None => match CURRENT_PAGE.lock() {
+                        Ok(guard) => *guard,
+                        Err(poisoned) => *poisoned.into_inner(),
+                    },
                 };
                 if !nodes.contains_key(&root) {
                     return Err("no such node".into());
                 }
                 let mut found: Vec<u64> = Vec::new();
                 let mut stack: Vec<u64> = children.get(&root).cloned().unwrap_or_default().into_iter().rev().collect();
+                let mut visited: std::collections::HashSet<u64> = std::collections::HashSet::new();
                 let needle = name.as_deref().map(|n| n.to_lowercase());
                 while let Some(id) = stack.pop() {
+                    if !visited.insert(id) {
+                        continue;
+                    }
                     if let Some(kids) = children.get(&id) {
                         stack.extend(kids.iter().rev().copied());
                     }
@@ -2493,25 +2821,75 @@ mod tests {
             }
             "node.get" => {
                 let id = params["id"].as_u64().unwrap_or_default();
-                let nodes = match FAKE_NODES.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
+                let fields: Vec<String> = params
+                    .get("fields")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.to_string()).collect())
+                    .unwrap_or_default();
+                let kids_only = fields.len() == 1 && fields[0] == "children";
+                let found = match FAKE_NODES.lock() {
+                    Ok(guard) => guard.get(&id).cloned(),
+                    Err(poisoned) => poisoned.into_inner().get(&id).cloned(),
+                };
+                let Some((name, ty, (x, y, w, h))) = found else {
+                    // Like the engine: a missing layer answers null, it does not fail.
+                    return Ok(figcraft_plugin_sdk::Value::Null);
                 };
                 let kids: Vec<u64> = match FAKE_CHILDREN.lock() {
                     Ok(guard) => guard.get(&id).cloned().unwrap_or_default(),
                     Err(poisoned) => poisoned.into_inner().get(&id).cloned().unwrap_or_default(),
                 };
-                match nodes.get(&id) {
-                    Some((name, ty, (x, y, w, h))) => Ok(figcraft_plugin_sdk::json!({
-                        "id": id, "name": name, "type": ty,
-                        "absoluteBounds": {"x": x, "y": y, "width": w, "height": h},
-                        "children": kids.iter().map(|k| figcraft_plugin_sdk::json!({"id": k})).collect::<Vec<_>>(),
-                    })),
-                    // Like the engine: a missing layer answers null, it does not fail.
-                    None => Ok(figcraft_plugin_sdk::Value::Null),
+                // Field-sensitive like the engine: a children-only read carries no
+                // names (each child a bare id, plus `childCount` when it has its own
+                // children); other reads carry name/type/bounds, and a leaf omits
+                // `children` entirely.
+                if kids_only && id == 10 {
+                    let shape = match FAKE_KIDS_SHAPE.lock() {
+                        Ok(guard) => *guard,
+                        Err(poisoned) => *poisoned.into_inner(),
+                    };
+                    match shape {
+                        1 => return Err("reply too large".into()),
+                        2 => return Ok(figcraft_plugin_sdk::Value::Null),
+                        3 => return Ok(figcraft_plugin_sdk::json!({"id": id, "childCount": 3})),
+                        4 => return Ok(figcraft_plugin_sdk::json!({"id": id, "children": [{"name": "x"}]})),
+                        5 => return Ok(figcraft_plugin_sdk::json!({"id": id})),
+                        _ => {}
+                    }
+                }
+                let child_json = |kid: u64| {
+                    let grandkids = match FAKE_CHILDREN.lock() {
+                        Ok(guard) => guard.get(&kid).map_or(0, Vec::len),
+                        Err(poisoned) => poisoned.into_inner().get(&kid).map_or(0, Vec::len),
+                    };
+                    if kids_only && grandkids > 0 {
+                        figcraft_plugin_sdk::json!({"id": kid, "childCount": grandkids})
+                    } else {
+                        figcraft_plugin_sdk::json!({"id": kid})
+                    }
+                };
+                let mut reply = figcraft_plugin_sdk::json!({"id": id});
+                if !kids_only {
+                    reply["name"] = figcraft_plugin_sdk::json!(name);
+                    reply["type"] = figcraft_plugin_sdk::json!(ty);
+                    reply["absoluteBounds"] = figcraft_plugin_sdk::json!({"x": x, "y": y, "width": w, "height": h});
+                }
+                if !kids.is_empty() {
+                    reply["children"] = figcraft_plugin_sdk::json!(kids.iter().map(|k| child_json(*k)).collect::<Vec<_>>());
+                }
+                Ok(reply)
+            }
+            "doc.list" => {
+                let fails = match FAKE_DOC_FAILS.lock() {
+                    Ok(guard) => *guard,
+                    Err(poisoned) => *poisoned.into_inner(),
+                };
+                if fails {
+                    Err("doc.list unavailable".into())
+                } else {
+                    Ok(figcraft_plugin_sdk::json!([{"index": 0, "id": 7, "name": "watch.figcraft", "dirty": false, "active": true}]))
                 }
             }
-            "doc.list" => Ok(figcraft_plugin_sdk::json!([{"index": 0, "id": 7, "name": "watch.figcraft", "dirty": false, "active": true}])),
             "page.list" => {
                 let current = match CURRENT_PAGE.lock() {
                     Ok(guard) => *guard,
@@ -2999,7 +3377,7 @@ mod tests {
         // targeted descent from the page still walks straight to its parent.
         let _guard = scope_lock();
         fake_seed(11);
-        let resolved = super::resolve_parent_descent(fake_engine, 77, 20000, "steps");
+        let resolved = resolve_parent_descent_with(fake_engine, &mut DescentState::new(), 77, 20000, "steps");
         assert_eq!(resolved.map(|(pid, pname, _)| (pid, pname)), Some((10, "frame_main".to_string())));
     }
 
@@ -3015,15 +3393,17 @@ mod tests {
     #[test]
     fn a_layer_moved_out_of_its_root_is_not_renamed() {
         let _guard = scope_lock();
-        // `steps` was reparented out of frame 10 to the page (world position kept, so
-        // name, type and absolute geometry all still match) and a ninth child took its
-        // place in the count: the root's total and first eight layers are unchanged, so
-        // the fingerprint matches — only the always-on membership check catches it.
-        fake_seed(5);
+        // `steps` (11) still sits under its recorded parent — inner frame 30 — so
+        // the exact-parent check passes; but frame 30 itself was moved out of
+        // checked root 10 to the page (mode 15), keeping the root's descendant
+        // total and first eight layers unchanged. Only the checked-root membership
+        // gate (promoted through the recorded parent chain 11 -> 30 -> 10) can
+        // catch it; removing that gate would rename `steps`.
+        fake_seed(15);
         let expected = fingerprint(vec![root_print(
             10,
             Some("frame_main".into()),
-            Some(9),
+            Some(11),
             vec![
                 (20, Some("extra_a".into())),
                 (21, Some("extra_b".into())),
@@ -3038,15 +3418,26 @@ mod tests {
         let scope = Scope {
             views: vec![
                 (
+                    30,
+                    "frame_inner".into(),
+                    10,
+                    Some("FRAME".into()),
+                    Some((2.0, 2.0, 50.0, 50.0)),
+                    Some(77),
+                    Some(10),
+                    Some((9, Some(28), None, 10)),
+                    Some("frame_main".into()),
+                ),
+                (
                     11,
                     "steps".into(),
                     10,
                     Some("RECTANGLE".into()),
                     Some((5.0, 5.0, 10.0, 10.0)),
                     Some(77),
-                    Some(10),
-                    Some((0, None, Some(12), 2)),
-                    Some("frame_main".into()),
+                    Some(30),
+                    Some((0, None, None, 1)),
+                    Some("frame_inner".into()),
                 ),
                 (
                     20,
@@ -3071,10 +3462,11 @@ mod tests {
         let (now, memberships) = measure_scope_fingerprint(&scope, &mut cache);
         assert!(fingerprints_match(&expected, &now), "the fingerprint itself still matches: total and first eight unchanged");
         let matching = matching_roots(&expected, &now);
-        assert!(matching.contains(&10), "the fingerprint matches: only membership can catch the move");
+        assert!(matching.contains(&10), "the fingerprint matches: only checked-root membership can catch the move");
         let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
         let kept: Vec<u64> = scan.views.iter().map(|v| v.0).collect();
-        assert_eq!(kept, [20], "the moved-out layer is excluded by membership, its sibling still renames");
+        assert_eq!(kept, [30, 20], "steps is excluded by checked-root membership; its report-only neighbours stay");
+        assert!(!scan.findings.iter().any(|f| f.id == 11 && f.suggested.is_some()), "the moved-out layer never reaches the rename list");
         assert_eq!((missing, changed, unreadable, unknown), (0, 1, 0, 0));
     }
 
@@ -3089,65 +3481,28 @@ mod tests {
 
     #[test]
     fn deleting_the_preceding_sibling_still_renames() {
-        // `heart` (12) follows `steps` (11); `steps` was deleted since the Check. The
-        // old absolute-index gate would skip `heart` (index 1 -> 0); the surviving-
-        // neighbour order gate lets it rename — its recorded previous sibling is gone.
+        // Through the real capture path: `heart` (12) precedes `steps` (11) in
+        // frame 10 (mode 13). The Check must itself record steps' preceding
+        // sibling — asserted on the captured view, so a capture that stopped
+        // recording it fails here — then heart is deleted (mode 14) and Fix runs.
+        // The old absolute-index gate would skip `steps` (index 1 -> 0); the
+        // surviving-neighbour order gate lets it rename.
         let _guard = scope_lock();
-        fake_seed(8);
-        let scope = Scope {
-            views: vec![
-                (
-                    10,
-                    "frame_main".into(),
-                    10,
-                    Some("FRAME".into()),
-                    Some((0.0, 0.0, 100.0, 100.0)),
-                    Some(77),
-                    Some(77),
-                    Some((0, None, None, 1)),
-                    None,
-                ),
-                (
-                    12,
-                    "heart".into(),
-                    10,
-                    Some("RECTANGLE".into()),
-                    Some((20.0, 5.0, 10.0, 10.0)),
-                    Some(77),
-                    Some(10),
-                    Some((1, Some(11), None, 2)),
-                    Some("frame_main".into()),
-                ),
-            ],
-            whole_page: false,
-            truncated: false,
-            document: Some(7),
-            document_name: Some("watch.figcraft".into()),
-            children: true,
-            fingerprint: fingerprint(vec![root_print(
-                10,
-                Some("frame_main".into()),
-                Some(2),
-                vec![(11, Some("steps".into())), (12, Some("heart".into()))],
-            )]),
+        fake_seed(13);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
         };
-        remember_scope(&Scan {
-            checked: scope.views.len(),
-            findings: Vec::new(),
-            truncated: false,
-            whole_page: false,
-            views: scope.views.clone(),
-            document: scope.document,
-            document_name: scope.document_name.clone(),
-            children: true,
-            page: Some(77),
-            fingerprint: scope.fingerprint.clone(),
-        });
+        let steps = scanned.views.iter().find(|v| v.0 == 11).expect("steps was checked");
+        assert_eq!(steps.6, Some(10), "the scan recorded steps' parent");
+        assert_eq!(steps.7, Some((1, Some(12), None, 2)), "the scan recorded steps' preceding sibling heart");
+        fake_seed(14);
+        remember_scope(&scanned);
         let Ok(result) = super::do_fix_with(fake_engine) else {
             panic!("Fix against the fake host should answer, not fail");
         };
-        assert_eq!(result["renamed"].as_u64(), Some(1), "heart still renames after its preceding sibling was deleted");
-        assert_eq!(recorded_renames(), [12]);
+        assert_eq!(result["renamed"].as_u64(), Some(1), "steps still renames after its preceding sibling was deleted");
+        assert_eq!(result["missing"].as_u64(), Some(1), "the deleted heart counts missing");
+        assert_eq!(recorded_renames(), [11]);
     }
 
     #[test]
@@ -3234,5 +3589,235 @@ mod tests {
         assert_eq!(result["renamed"].as_u64(), Some(1), "steps renames through the captured scope");
         assert_eq!(result["membershipUnknown"].as_u64(), Some(0));
         assert_eq!(recorded_renames(), [11]);
+    }
+
+    #[test]
+    fn a_page_child_beyond_every_page_cap_renames_via_the_exact_list() {
+        // Mode 16: 10,001 page-level `steps` copies precede the checked top-level
+        // `steps` (20000), so the full page fetch and the targeted page name query
+        // both cap out below it. The capture itself records parent = the page (from
+        // the page's own children read), and at Fix the page's exact children list
+        // — already fetched for the parent/sibling checks — proves membership.
+        let _guard = scope_lock();
+        fake_seed(16);
+        let Ok(scanned) = super::scan_with(fake_engine, &[20000], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let target = scanned.views.iter().find(|v| v.0 == 20000).expect("the top-level steps was checked");
+        assert_eq!(target.6, Some(77), "the capture recorded the page itself as the parent");
+        assert_eq!(target.7.map(|s| s.1), Some(Some(10100)), "and its preceding sibling from the page list");
+        remember_scope(&scanned);
+        recorded_queries();
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(1), "the capped page child still renames");
+        assert_eq!(result["membershipUnknown"].as_u64(), Some(0));
+        assert_eq!(recorded_renames(), [20000]);
+        assert!(
+            !recorded_queries().contains(&(Some(77), Some("steps".to_string()))),
+            "no separate capped page name-search was spent on a layer the exact list already proves"
+        );
+    }
+
+    #[test]
+    fn a_wrong_order_sibling_after_a_partial_descent_is_not_renamed() {
+        // Mode 17: two selected siblings (steps 11001, heart 11002) sit in frame
+        // 90000 past the capture sweep. The heart's own descent caps out on the
+        // frame's 10,001 heart fillers, but the steps descent's returned children
+        // list registers the heart's parent too — so both views carry a parent and
+        // the sibling gate applies. Mode 18 then moves the heart (same id, name,
+        // type and geometry) to the front of the frame, on the wrong side of its
+        // recorded previous sibling: it must not rename.
+        let _guard = scope_lock();
+        fake_seed(17);
+        let Ok(scanned) = super::scan_with(fake_engine, &[11001, 11002], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        for id in [11001, 11002] {
+            let view = scanned.views.iter().find(|v| v.0 == id).expect("both siblings were checked");
+            assert_eq!(view.6, Some(90000), "every sibling in a successful descent's list gets the parent registered");
+        }
+        let heart = scanned.views.iter().find(|v| v.0 == 11002).expect("heart was checked");
+        assert_eq!(heart.7.map(|s| s.1), Some(Some(30000)), "heart's preceding sibling is the last filler");
+        fake_seed(18);
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(1), "only the correctly ordered sibling renames");
+        assert_eq!(recorded_renames(), [11001], "the wrong-order heart never reaches object.rename");
+    }
+
+    #[test]
+    fn sibling_context_without_a_parent_fails_closed() {
+        // Belt and braces for the partial-capture bypass: a view carrying sibling
+        // context but no resolved parent has nothing to order-check against, so
+        // the candidate is Unknown (skipped), never renamed past the gate.
+        let _guard = scope_lock();
+        fake_seed(3);
+        let scope = Scope {
+            views: vec![(
+                11,
+                "steps".into(),
+                10,
+                Some("RECTANGLE".into()),
+                Some((5.0, 5.0, 10.0, 10.0)),
+                Some(77),
+                None,
+                Some((0, None, Some(12), 2)),
+                Some("frame_main".into()),
+            )],
+            whole_page: false,
+            truncated: false,
+            document: Some(7),
+            document_name: Some("watch.figcraft".into()),
+            children: false,
+            fingerprint: fingerprint(vec![root_print(11, Some("steps".into()), None, Vec::new())]),
+        };
+        let mut cache = NameCache::new(fake_engine);
+        let (scan, _, _, _, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
+        assert!(scan.views.is_empty(), "the unverifiable sibling is not a rename candidate");
+        assert_eq!(unknown, 1, "and counts unknown, not changed");
+    }
+
+    #[test]
+    fn an_unresolvable_parent_is_counted_for_disclosure() {
+        // Mode 17 with only the capped heart selected: sweep and descent both fail,
+        // so the captured view stays parentless — the count the panel note and the
+        // log report instead of degrading silently.
+        let _guard = scope_lock();
+        fake_seed(17);
+        let Ok(scanned) = super::scan_with(fake_engine, &[11002], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let heart = scanned.views.iter().find(|v| v.0 == 11002).expect("heart was checked");
+        assert_eq!(heart.6, None, "no parent could be resolved for it");
+        assert_eq!(unresolved_parent_count(&scanned.views), 1, "the disclosure count sees it");
+    }
+
+    #[test]
+    fn parent_kids_rejects_malformed_children_shapes() {
+        // The fake host's children-only shape modes: only an exact list (or a
+        // leaf's omission) may answer Member/NotMember; every malformed shape is
+        // None -> Unknown upstream, never an empty-but-successful list.
+        let _guard = scope_lock();
+        for (shape, expected) in [(1u8, None), (2, None), (3, None), (4, None), (5, Some(Vec::new())), (0, Some(vec![11, 12, 13, 14, 15]))] {
+            fake_seed(3);
+            set_fake_kids_shape(shape);
+            let mut cache = std::collections::HashMap::new();
+            let kids = parent_kids(fake_engine, &mut cache, 10).map(|(ids, _)| ids.clone());
+            assert_eq!(kids, expected, "shape {shape}");
+            let order = sibling_order(fake_engine, &mut cache, 10, 11, (0, None, Some(12), 5));
+            match shape {
+                1..=4 => assert_eq!(order, None, "shape {shape}: undecidable, never a guess"),
+                5 => assert_eq!(order, Some(false), "shape 5: an honest empty list puts steps nowhere"),
+                _ => assert_eq!(order, Some(true), "shape 0: the exact list decides"),
+            }
+        }
+        // The normal children-only read is field-sensitive: no names, ids only,
+        // with `childCount` on a child that has children of its own.
+        fake_seed(7);
+        let reply = fake_engine("node.get", &figcraft_plugin_sdk::json!({"id": 10, "fields": ["children"]})).expect("fake read");
+        assert!(reply.get("name").is_none(), "a children-only read carries no names");
+        let child = &reply["children"][0];
+        assert_eq!(child["id"].as_u64(), Some(20));
+        assert_eq!(child["childCount"].as_u64(), Some(2), "a child with its own children reports the count, still no name");
+        assert!(child.get("name").is_none());
+    }
+
+    #[test]
+    fn descent_shares_one_budget_and_caches_branches_across_roots() {
+        let _guard = scope_lock();
+        fake_seed(11);
+        let mut limited = DescentState::new();
+        limited.limit = 1;
+        assert!(resolve_parent_descent_with(fake_engine, &mut limited, 77, 20000, "steps").is_none(), "a spent budget resolves nothing");
+        assert_eq!(limited.calls, 1);
+        assert!(limited.exhausted());
+        let mut state = DescentState::new();
+        let first = resolve_parent_descent_with(fake_engine, &mut state, 77, 20000, "steps");
+        assert_eq!(first.map(|(pid, _, _)| pid), Some(10));
+        let calls = state.calls;
+        let second = resolve_parent_descent_with(fake_engine, &mut state, 77, 20000, "steps");
+        assert_eq!(second.map(|(pid, _, _)| pid), Some(10));
+        assert_eq!(state.calls, calls, "the second root reuses the cached branches and finds");
+        assert!(state.branches.contains_key(&10) && state.branches.contains_key(&77));
+    }
+
+    #[test]
+    fn a_cyclic_parent_map_still_terminates() {
+        // The whole-page top-level walk shares the len+4096 cap of the other
+        // ancestry walks: a cyclic fixture ends (on some node of the cycle)
+        // instead of looping forever.
+        let parents: std::collections::HashMap<u64, u64> = [(12, 10), (10, 11), (11, 10)].into_iter().collect();
+        let mut cache = std::collections::HashMap::new();
+        let root = top_level_root(12, &parents, &mut cache);
+        assert!(root == 10 || root == 11, "the walk stops inside the cycle, got {root}");
+        assert_eq!(cache.get(&12), Some(&root));
+        let chain: std::collections::HashMap<u64, u64> = [(12, 10), (10, 77)].into_iter().collect();
+        let mut fresh_cache = std::collections::HashMap::new();
+        assert_eq!(top_level_root(12, &chain, &mut fresh_cache), 77, "an acyclic chain still reaches its top");
+    }
+
+    #[test]
+    fn arming_a_scope_requires_page_and_document() {
+        let make = |page: Option<u64>, document: Option<u64>| Scan {
+            checked: 0,
+            findings: Vec::new(),
+            truncated: false,
+            whole_page: false,
+            views: Vec::new(),
+            document,
+            document_name: None,
+            children: true,
+            page,
+            fingerprint: fingerprint(Vec::new()),
+        };
+        assert!(arm_scope(&make(Some(77), Some(7))));
+        assert!(!arm_scope(&make(None, Some(7))), "no page: nothing to verify against");
+        assert!(!arm_scope(&make(Some(77), None)), "no document: the scope belongs nowhere");
+        assert!(!arm_scope(&make(None, None)));
+    }
+
+    #[test]
+    fn a_failed_doc_list_arms_no_scope() {
+        // The genuine capture with `doc.list` failing: the page is known, the
+        // document is not (None) — such a scan must not look armed to the panel.
+        let _guard = scope_lock();
+        fake_seed(3);
+        set_doc_list_fails(true);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        assert_eq!(scanned.document, None);
+        assert_eq!(scanned.page, Some(77));
+        assert!(!arm_scope(&scanned), "a document-less capture arms nothing");
+    }
+
+    #[test]
+    fn the_single_oversized_wording_reaches_summary_and_report_line() {
+        // One helper feeds both surfaces: the panel/notify summary and the log's
+        // omitted line must carry the same "stays omitted even alone" sentence.
+        let scan = Scan {
+            checked: 1,
+            findings: vec![Finding { id: 1, name: "x".repeat(300_000), problem: "p".into(), suggested: None }],
+            truncated: false,
+            whole_page: true,
+            views: Vec::new(),
+            document: None,
+            document_name: None,
+            children: true,
+            page: None,
+            fingerprint: fingerprint(Vec::new()),
+        };
+        let shown = reported_count(&scan);
+        assert_eq!(shown, 0);
+        assert!(summary(&scan).contains("stays omitted even alone"), "summary: {}", summary(&scan));
+        let fix_line = omitted_line(&scan, shown, false).expect("the finding is omitted");
+        assert!(fix_line.contains("stays omitted even alone"), "report line: {fix_line}");
+        assert!(fix_line.contains("Fix result JSON (counts only, no findings)"), "a Fix result carries no findings: {fix_line}");
+        let check_line = omitted_line(&scan, shown, true).expect("the finding is omitted");
+        assert!(check_line.contains("returned findings JSON"), "a Check result does carry them: {check_line}");
     }
 }
