@@ -2233,7 +2233,11 @@ then one line per sticky, in layer order: its text, its colour (a board colour's
 `blue`, otherwise `#RRGGBB`), its author and how many stamps sit on it. Fields holding a comma, a
 quote or a line break are quoted, with quotes doubled, and lines end in CRLF (RFC 4180), so the
 file imports back as the same table. A selection with both a table and stickies, more than one
-table, or neither is refused. The result gives the file's `rows`.
+table, or neither is refused, as is an `ids` that isn't a list of layer ids; a sticky named more
+than once (or with a group it is in) gives one line. The result gives the file's `rows`, and
+`warnings` lists each CSV import limit the file passes (more than 50 lines, the header line
+included, or 20 columns; a cell over 10,000 characters; a file over 4 MiB). The file itself keeps
+everything; File ▸ Export says so in a toast and lists the limits in the export report.
 
 ### Importing SVG
 

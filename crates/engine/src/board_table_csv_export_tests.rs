@@ -66,6 +66,71 @@ fn sticky_rows_carry_their_text_author_colour_and_stamps() {
     assert_eq!(rows[2], ["Later", "#123456", "Bo", "0"]);
 }
 
+fn warnings(s: &mut Session, p: Value) -> Vec<Value> {
+    s.execute("file.export", &p).unwrap()["warnings"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_leading_byte_order_mark_character_stays_in_the_first_cell() {
+    let mut s = board();
+    let t = s.execute("board.table", &json!({"cells": [["\u{feff}x", "y"]], "x": 0, "y": 0})).unwrap();
+    let before = texts(&s, &t["cells"]);
+    let csv = exported(&mut s, json!({"format": "csv", "ids": [t["id"]]}));
+    assert_eq!(reimported(&mut s, &csv), before);
+}
+
+#[test]
+fn a_sticky_named_twice_or_with_its_group_gives_one_row() {
+    let mut s = board();
+    let a = s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "A"})).unwrap();
+    let b = s.execute("board.sticky", &json!({"x": 400, "y": 0, "text": "B"})).unwrap();
+    s.set_selection(vec![id_of(&a["id"]).unwrap(), id_of(&b["id"]).unwrap()]);
+    let g = s.execute("object.group", &json!({})).unwrap();
+    let group = s.selection().first().copied().or_else(|| id_of(&g["id"])).unwrap();
+    let csv = exported(&mut s, json!({"format": "csv", "ids": [a["id"], group, a["id"]]}));
+    let rows = reimported(&mut s, &csv);
+    let texts: Vec<&str> = rows.iter().skip(1).map(|r| r[0].as_str()).collect();
+    assert_eq!(texts, ["A", "B"]);
+}
+
+#[test]
+fn passing_the_import_limits_is_reported_and_nothing_is_cut() {
+    let mut s = board();
+    // A table cell longer than the import takes.
+    let t = s.execute("board.table", &json!({"rows": 1, "columns": 1, "x": 0, "y": 0})).unwrap();
+    let long = "x".repeat(crate::board_table::MAX_CSV_CELL_CHARS + 1);
+    s.execute("text.set", &json!({"id": t["cells"][0][0], "characters": long})).unwrap();
+    let p = json!({"format": "csv", "ids": [t["id"]]});
+    assert_eq!(warnings(&mut s, p.clone()).len(), 1, "an over-long cell is reported");
+    assert!(String::from_utf8(exported(&mut s, p)).unwrap().contains(&long), "and kept whole");
+
+    // Stickies at the row limit: the header takes a row, so one sticky fewer fits.
+    let mut s = board();
+    let mut ids = Vec::new();
+    for i in 0..crate::board_table::MAX_ROWS {
+        let st = s.execute("board.sticky", &json!({"x": 300 * i, "y": 0, "text": format!("n{i}")})).unwrap();
+        ids.push(st["id"].clone());
+    }
+    let fits = json!({"format": "csv", "ids": ids[1..]});
+    assert!(warnings(&mut s, fits.clone()).is_empty(), "a header and 49 stickies import back");
+    let csv = exported(&mut s, fits);
+    assert_eq!(reimported(&mut s, &csv).len(), crate::board_table::MAX_ROWS);
+    let over = json!({"format": "csv", "ids": ids});
+    assert_eq!(warnings(&mut s, over.clone()).len(), 1, "a 50th sticky is past the limit");
+    let rows = String::from_utf8(exported(&mut s, over)).unwrap().matches("\r\n").count();
+    assert_eq!(rows, crate::board_table::MAX_ROWS + 1, "the file still holds every sticky");
+}
+
+#[test]
+fn malformed_targets_are_refused() {
+    let mut s = board();
+    let st = s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "x"})).unwrap();
+    s.set_selection(vec![id_of(&st["id"]).unwrap()]);
+    for ids in [json!([st["id"], "nope"]), json!("nope"), json!(7)] {
+        assert!(s.execute("file.export", &json!({"format": "csv", "ids": ids})).is_err(), "{ids}");
+    }
+}
+
 #[test]
 fn other_selections_are_refused() {
     let mut s = board();

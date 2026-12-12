@@ -152,6 +152,52 @@ fn the_export_dialog_has_an_xml_preset() {
     assert!(nodes.iter().any(|(l, _)| l == "XML"), "no XML preset in {nodes:?}");
 }
 
+/// On a board in a short window, File > Export scrolls down to the CSV row, which a screen reader
+/// finds by its label, and a click on it runs the export.
+#[test]
+fn the_csv_row_is_reachable_in_a_short_window() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "Idea"})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.screen = egui::vec2(1280.0, 360.0);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    crate::menus::invoke(&mut u.app, "file.export");
+    let label = "Stickies or table as CSV";
+    let row = |u: &mut crate::layers_drag_tests::Ui| {
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let node = nodes.into_iter().map(|(_, n)| n).find(|n| n.label() == Some(label)).expect("the CSV row is a named control");
+        let b = node.bounds().expect("where it is drawn");
+        egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
+    };
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, u.screen);
+    let mut r = row(&mut u);
+    assert!(!screen.contains_rect(r), "the dialog is taller than this window, so the row starts below it");
+    let mid = screen.center();
+    for _ in 0..40 {
+        if screen.shrink(8.0).contains_rect(r) {
+            break;
+        }
+        u.frame(vec![
+            egui::Event::PointerMoved(mid),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Unknown,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            },
+        ]);
+        r = row(&mut u);
+    }
+    assert!(screen.contains_rect(r), "scrolling brings the CSV row into the window ({r:?} in {screen:?})");
+    click(&mut u, r.center());
+    assert!(!u.app.ui.export_preview, "the click chose the CSV export, which closes the dialog");
+}
+
 /// On a page with an animation, File > Export offers its timeline as JSON and, on the desktop,
 /// as a WebM video.
 #[test]

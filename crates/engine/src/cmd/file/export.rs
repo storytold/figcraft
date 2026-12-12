@@ -183,15 +183,13 @@ pub fn jam_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
 }
 
 /// The selected stickies, or the selected board table's cells, as a CSV file (RFC 4180) that
-/// `file.import` reads back as a table: see [`crate::board_table::csv_rows`].
+/// `file.import` reads back as a table: see [`crate::board_table::csv_rows`]. `warnings` lists
+/// the CSV import's limits the file passes; the file itself keeps everything.
 fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export";
     crate::board::require(s, cmd)?;
-    let ids = targets(s, p);
+    let ids = req_targets(cmd, s, p)?;
     let doc = s.doc()?;
-    for i in &ids {
-        doc.get(*i)?;
-    }
     let rows = crate::board_table::csv_rows(doc, &ids).map_err(|why| EngineError::Disabled(cmd.into(), why.into()))?;
     let bytes = crate::board_table::csv_text(&rows).into_bytes();
     let mut out = match string(p, "path") {
@@ -202,6 +200,7 @@ fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
         None => json!({"format": "csv", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}),
     };
     out["rows"] = json!(rows.len());
+    out["warnings"] = json!(crate::board_table::csv_import_limits(&rows, bytes.len()));
     Ok(out)
 }
 

@@ -68,15 +68,27 @@ fn save_csv(app: &mut FigApp, name: &str, ids: Vec<figcraft_doc::NodeId>) {
             && app.download(&filename, &r)
         {
             r["name"] = json!(filename);
-            fig_exported(app, &r);
+            csv_exported(app, &r);
         }
         return;
     }
     app.pick_save(tr("Export"), &filename, &["csv"], move |app, p| {
         if let Some(r) = app.run("file.export", json!({"format": "csv", "ids": ids, "path": p.to_string_lossy()})) {
-            fig_exported(app, &r);
+            csv_exported(app, &r);
         }
     });
+}
+
+/// A CSV export keeps everything; the toast says when the CSV import can't read all of it back,
+/// and the export report lists why.
+fn csv_exported(app: &mut FigApp, result: &Value) {
+    let file = result_file_name(result);
+    if result["warnings"].as_array().is_some_and(|w| !w.is_empty()) {
+        app.toast(trf("Exported {name}. The CSV import can't read all of it back: see the export report.", &[("name", &file)]));
+        crate::import_report::capture_export(app, &file, result);
+    } else {
+        app.toast(trf("Exported {name}", &[("name", &file)]));
+    }
 }
 
 /// What the Export dialog was asked to do.
@@ -134,109 +146,113 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         preset(1.0, ExportFormat::VectorDrawable),
     ];
     let mut choice = None;
+    // A short window or a larger interface size scrolls the rows rather than cutting them off.
     window(tr("Export"), ctx).open(&mut open).show(ctx, |ui| {
-        ui.set_width(320.0);
-        let caption = |ui: &mut egui::Ui, s: &str| {
-            ui.label(RichText::new(s).font(regular(11.0)).color(t.text_secondary));
-        };
-        let divider = |ui: &mut egui::Ui| {
-            ui.add_space(10.0);
-            let (r, _) = ui.allocate_exact_size(vec2(320.0, 1.0), Sense::hover());
-            ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0, t.border));
-            ui.add_space(10.0);
-        };
-        let row_tip = |ui: &mut egui::Ui, label: &str, tip: Option<&str>| {
-            let (r, resp) = ui.allocate_exact_size(vec2(320.0, 30.0), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+        super::scrolling_body(ui, |ui| {
+            ui.set_width(320.0);
+            let caption = |ui: &mut egui::Ui, s: &str| {
+                ui.label(RichText::new(s).font(regular(11.0)).color(t.text_secondary));
+            };
+            let divider = |ui: &mut egui::Ui| {
+                ui.add_space(10.0);
+                let (r, _) = ui.allocate_exact_size(vec2(320.0, 1.0), Sense::hover());
+                ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0, t.border));
+                ui.add_space(10.0);
+            };
+            let row_tip = |ui: &mut egui::Ui, label: &str, tip: Option<&str>| {
+                let (r, resp) = ui.allocate_exact_size(vec2(320.0, 30.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+                }
+                ui.painter().text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, label, regular(12.0), t.text);
+                crate::a11y::named_button(&resp, label);
+                match tip {
+                    Some(tip) => resp.on_hover_text(tip).clicked(),
+                    None => resp.clicked(),
+                }
+            };
+            let row = |ui: &mut egui::Ui, label: &str| row_tip(ui, label, None);
+            if !jobs.is_empty() {
+                caption(ui, tr("With the layers' export settings"));
+                const SHOWN: usize = 6;
+                for j in jobs.iter().take(SHOWN) {
+                    ui.label(RichText::new(&j.file).font(regular(12.0)).color(t.text));
+                }
+                if jobs.len() > SHOWN {
+                    caption(ui, &trn("and {n} more", jobs.len() - SHOWN, &[]));
+                }
+                ui.add_space(6.0);
+                let layers = jobs.iter().map(|j| j.id).collect::<std::collections::BTreeSet<_>>().len();
+                let label = trn("Export {n} layers", layers, &[]);
+                if crate::widgets::button(ui, &label, true, true).clicked() {
+                    choice = Some(ExportChoice::Layers);
+                }
+                divider(ui);
             }
-            ui.painter().text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, label, regular(12.0), t.text);
-            match tip {
-                Some(tip) => resp.on_hover_text(tip).clicked(),
-                None => resp.clicked(),
+            caption(ui, &trn("{n} layers as one file", ids.len(), &[]));
+            ui.add_space(4.0);
+            for p in &presets {
+                let label = if p.format.is_raster() { format!("{} @{}", p.format.label(), p.size.label()) } else { p.format.label().to_string() };
+                if row_tip(ui, &label, crate::export_panel::format_tip(p.format)) {
+                    choice = Some(ExportChoice::Once(p.clone()));
+                }
             }
-        };
-        let row = |ui: &mut egui::Ui, label: &str| row_tip(ui, label, None);
-        if !jobs.is_empty() {
-            caption(ui, tr("With the layers' export settings"));
-            const SHOWN: usize = 6;
-            for j in jobs.iter().take(SHOWN) {
-                ui.label(RichText::new(&j.file).font(regular(12.0)).color(t.text));
-            }
-            if jobs.len() > SHOWN {
-                caption(ui, &trn("and {n} more", jobs.len() - SHOWN, &[]));
-            }
+            // The PDF preset's print options.
             ui.add_space(6.0);
-            let layers = jobs.iter().map(|j| j.id).collect::<std::collections::BTreeSet<_>>().len();
-            let label = trn("Export {n} layers", layers, &[]);
-            if crate::widgets::button(ui, &label, true, true).clicked() {
-                choice = Some(ExportChoice::Layers);
+            caption(ui, tr("PDF print options"));
+            if let Some(next) = crate::export_panel::print_options(ui, egui::Id::unique("export_dialog_print"), &print) {
+                app.ui.pdf_print = next;
             }
             divider(ui);
-        }
-        caption(ui, &trn("{n} layers as one file", ids.len(), &[]));
-        ui.add_space(4.0);
-        for p in &presets {
-            let label = if p.format.is_raster() { format!("{} @{}", p.format.label(), p.size.label()) } else { p.format.label().to_string() };
-            if row_tip(ui, &label, crate::export_panel::format_tip(p.format)) {
-                choice = Some(ExportChoice::Once(p.clone()));
-            }
-        }
-        // The PDF preset's print options.
-        ui.add_space(6.0);
-        caption(ui, tr("PDF print options"));
-        if let Some(next) = crate::export_panel::print_options(ui, egui::Id::unique("export_dialog_print"), &print) {
-            app.ui.pdf_print = next;
-        }
-        divider(ui);
-        caption(ui, &trn("{n} layers as PNGs in an app project's folders", ids.len(), &[]));
-        ui.add_space(4.0);
-        for (layout, label, tip) in APP_LAYOUTS {
-            if row_tip(ui, tr(label), Some(tr(tip))) {
-                choice = Some(ExportChoice::App(layout));
-            }
-        }
-        divider(ui);
-        if animated {
-            caption(ui, tr("This page's animation"));
+            caption(ui, &trn("{n} layers as PNGs in an app project's folders", ids.len(), &[]));
             ui.add_space(4.0);
-            let tip = tr("Every animated layer's keyframes, easing and clips, for developers");
-            if row_tip(ui, tr("Motion timeline as JSON"), Some(tip)) {
-                choice = Some(ExportChoice::Motion("json"));
-            }
-            // The browser version has no video encoder: no row it would refuse.
-            let tip = tr("Every frame of the timeline at its frame rate, as a WebM video");
-            if cfg!(not(target_arch = "wasm32")) && row_tip(ui, tr("Motion timeline as WebM video"), Some(tip)) {
-                choice = Some(ExportChoice::Motion("webm"));
+            for (layout, label, tip) in APP_LAYOUTS {
+                if row_tip(ui, tr(label), Some(tr(tip))) {
+                    choice = Some(ExportChoice::App(layout));
+                }
             }
             divider(ui);
-        }
-        if board {
-            caption(ui, tr("The selection's data"));
-            ui.add_space(4.0);
-            let tip = tr("The selected table's cells, or a row per selected sticky with its text, colour, author and stamps");
-            if row_tip(ui, tr("Stickies or table as CSV"), Some(tip)) {
-                choice = Some(ExportChoice::Csv);
+            if animated {
+                caption(ui, tr("This page's animation"));
+                ui.add_space(4.0);
+                let tip = tr("Every animated layer's keyframes, easing and clips, for developers");
+                if row_tip(ui, tr("Motion timeline as JSON"), Some(tip)) {
+                    choice = Some(ExportChoice::Motion("json"));
+                }
+                // The browser version has no video encoder: no row it would refuse.
+                let tip = tr("Every frame of the timeline at its frame rate, as a WebM video");
+                if cfg!(not(target_arch = "wasm32")) && row_tip(ui, tr("Motion timeline as WebM video"), Some(tip)) {
+                    choice = Some(ExportChoice::Motion("webm"));
+                }
+                divider(ui);
             }
-            divider(ui);
-        }
-        caption(ui, tr("The whole file"));
-        ui.add_space(4.0);
-        if row(ui, tr(".fig (experimental)")) {
-            choice = Some(ExportChoice::Fig);
-        }
-        // A board also writes the whiteboard's own file, its stickies and shapes as FigJam's.
-        if board && row(ui, tr(".jam (experimental)")) {
-            choice = Some(ExportChoice::Jam);
-        }
-        caption(
-            ui,
             if board {
-                tr("Other apps may not open every .jam file exported here.")
-            } else {
-                tr("Other apps may not open every .fig file exported here.")
-            },
-        );
+                caption(ui, tr("The selection's data"));
+                ui.add_space(4.0);
+                let tip = tr("The selected table's cells, or a row per selected sticky with its text, colour, author and stamps");
+                if row_tip(ui, tr("Stickies or table as CSV"), Some(tip)) {
+                    choice = Some(ExportChoice::Csv);
+                }
+                divider(ui);
+            }
+            caption(ui, tr("The whole file"));
+            ui.add_space(4.0);
+            if row(ui, tr(".fig (experimental)")) {
+                choice = Some(ExportChoice::Fig);
+            }
+            // A board also writes the whiteboard's own file, its stickies and shapes as FigJam's.
+            if board && row(ui, tr(".jam (experimental)")) {
+                choice = Some(ExportChoice::Jam);
+            }
+            caption(
+                ui,
+                if board {
+                    tr("Other apps may not open every .jam file exported here.")
+                } else {
+                    tr("Other apps may not open every .fig file exported here.")
+                },
+            );
+        })
     });
     let close = choice.is_some() || !open;
     match choice {

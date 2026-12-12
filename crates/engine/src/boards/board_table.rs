@@ -196,7 +196,12 @@ pub fn csv_rows(doc: &Document, ids: &[NodeId]) -> std::result::Result<Vec<Vec<S
     tables.dedup();
     let mut stickies = Vec::new();
     let mut stack: Vec<NodeId> = crate::cmd::edit::z_sorted(doc, ids).into_iter().rev().collect();
+    // A layer named twice, or named with a group it is in, gives one row.
+    let mut seen = BTreeSet::new();
     while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
         let Some(n) = doc.node(id) else { continue };
         match &n.board {
             Some(BoardItem::Sticky { .. }) => stickies.push(id),
@@ -249,7 +254,8 @@ pub fn csv_rows(doc: &Document, ids: &[NodeId]) -> std::result::Result<Vec<Vec<S
 
 /// `rows` as CSV text (RFC 4180): fields separated by commas, a CRLF after each row, and a field
 /// holding a comma, a quote or a line break in quotes, a quote in it doubled. A row of one empty
-/// field is written as an empty line, which [`import_csv`] reads back as that row.
+/// field is written as an empty line, which [`import_csv`] reads back as that row. A field that
+/// starts with U+FEFF is quoted too, so the first one isn't read back as a byte order mark.
 pub fn csv_text(rows: &[Vec<String>]) -> String {
     let mut out = String::new();
     for row in rows {
@@ -257,7 +263,7 @@ pub fn csv_text(rows: &[Vec<String>]) -> String {
             if i > 0 {
                 out.push(',');
             }
-            if field.contains([',', '"', '\r', '\n']) {
+            if field.contains([',', '"', '\r', '\n']) || field.starts_with('\u{feff}') {
                 out.push('"');
                 out.push_str(&field.replace('"', "\"\""));
                 out.push('"');
@@ -268,6 +274,22 @@ pub fn csv_text(rows: &[Vec<String>]) -> String {
         out.push_str("\r\n");
     }
     out
+}
+
+/// What an exported CSV of `rows`, `bytes` long, holds that [`import_csv`] can't read back in
+/// full: one note per limit it passes (the file itself keeps everything).
+pub fn csv_import_limits(rows: &[Vec<String>], bytes: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    if bytes as u64 > MAX_CSV_BYTES {
+        notes.push(format!("The file is larger than {} MiB: the CSV import refuses it.", MAX_CSV_BYTES >> 20));
+    }
+    if rows.iter().flatten().any(|c| c.chars().nth(MAX_CSV_CELL_CHARS).is_some()) {
+        notes.push(format!("A cell is longer than {MAX_CSV_CELL_CHARS} characters: the CSV import refuses the file."));
+    }
+    if rows.len() > MAX_ROWS || rows.iter().any(|r| r.len() > MAX_COLUMNS) {
+        notes.push(format!("The file has {} rows: the CSV import keeps only the first {MAX_ROWS} rows and {MAX_COLUMNS} columns.", rows.len()));
+    }
+    notes
 }
 
 /// The error for a CSV file larger than [`MAX_CSV_BYTES`].
