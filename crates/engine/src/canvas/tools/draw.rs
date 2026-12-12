@@ -200,13 +200,12 @@ impl Session {
                     let in_al =
                         moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
                     let target = drop_target.unwrap_or(page);
-                    let current = moving.first().and_then(|m| doc.node(*m)).and_then(|n| n.parent);
-                    if !in_al && !keep_parent && current != Some(target) {
+                    if !in_al && !keep_parent && moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent) != Some(target)) {
                         let ds = self.ds_mut()?;
                         let before = ds.doc.clone();
                         let d = ds.doc_mut();
                         for m in &moving {
-                            if stays_in_parent(d, *m, target) {
+                            if d.node(*m).and_then(|n| n.parent) == Some(target) || stays_in_parent(d, *m, target) {
                                 continue;
                             }
                             // A layer can't go into itself; it stays where it is.

@@ -291,13 +291,109 @@ fn alt_dragging_a_variant_out_of_its_set_copies_an_instance() {
 }
 
 #[test]
+fn alt_dragging_a_variant_over_a_sibling_or_with_space_keeps_it_a_variant() {
+    use crate::tools::{PointerEvent, PointerKind};
+    let mut s = Session::new();
+    let (set, default, hover) = button_set(&mut s);
+    let hover_kids_before = kids(&s, hover).len();
+
+    // Over a sibling variant inside the same set: stays a variant in `set`, does not mutate sibling.
+    ex(&mut s, "select.set", json!({"ids": [default]}));
+    let dc = s.doc().unwrap().world_bounds(default).unwrap().center();
+    let hc = s.doc().unwrap().world_bounds(hover).unwrap().center();
+    let ev = |kind, x, y| PointerEvent { alt: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    s.pointer(&ev(PointerKind::Down, dc.x, dc.y)).unwrap();
+    s.pointer(&ev(PointerKind::Move, (dc.x + hc.x) / 2.0, (dc.y + hc.y) / 2.0)).unwrap();
+    s.pointer(&ev(PointerKind::Move, hc.x, hc.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, hc.x, hc.y)).unwrap();
+    let [sibling_drop] = s.selection()[..] else { panic!("one copy selected") };
+    assert!(matches!(node(&s, sibling_drop).kind, NodeKind::Component { .. }));
+    assert_eq!(node(&s, sibling_drop).parent, Some(set));
+    assert_eq!(kids(&s, set).len(), 3);
+    assert_eq!(kids(&s, hover).len(), hover_kids_before);
+
+    // Alt + Space across two sets: each copy stays a variant in its own set.
+    let (set2, default2, _) = button_set(&mut s);
+    ex(&mut s, "node.set", json!({"id": set2, "props": {"y": 300}}));
+    ex(&mut s, "select.set", json!({"ids": [hover, default2]}));
+    let hc = s.doc().unwrap().world_bounds(hover).unwrap().center();
+    let space_ev = |kind, x, y| PointerEvent { alt: true, space: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    s.pointer(&space_ev(PointerKind::Down, hc.x, hc.y)).unwrap();
+    s.pointer(&space_ev(PointerKind::Move, hc.x, hc.y + 150.0)).unwrap();
+    s.pointer(&space_ev(PointerKind::Up, hc.x, hc.y + 150.0)).unwrap();
+    let copies = s.selection();
+    assert_eq!(copies.len(), 2);
+    assert!(matches!(node(&s, copies[0]).kind, NodeKind::Component { .. }));
+    assert!(matches!(node(&s, copies[1]).kind, NodeKind::Component { .. }));
+    assert_eq!(node(&s, copies[0]).parent, Some(set));
+    assert_eq!(node(&s, copies[1]).parent, Some(set2));
+    healthy(&s);
+}
+
+#[test]
+fn alt_dragging_mixed_selection_and_absolute_variant_onto_page_reparents_all_copies() {
+    use crate::tools::{PointerEvent, PointerKind};
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let page = s.page().unwrap();
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 200, "height": 200, "name": "Box"})));
+    let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40, "parent": frame})));
+
+    // Mixed selection [variant, rect_in_frame] dragged onto page: both copies land on page.
+    ex(&mut s, "select.set", json!({"ids": [hover, rect]}));
+    let hc = s.doc().unwrap().world_bounds(hover).unwrap().center();
+    let ev = |kind, x, y| PointerEvent { alt: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    s.pointer(&ev(PointerKind::Down, hc.x, hc.y)).unwrap();
+    s.pointer(&ev(PointerKind::Move, hc.x, 300.0)).unwrap();
+    s.pointer(&ev(PointerKind::Up, hc.x, 300.0)).unwrap();
+    let copies = s.selection();
+    assert_eq!(copies.len(), 2);
+    assert_eq!(component_of(&s, copies[0]), hover);
+    assert_eq!(node(&s, copies[0]).parent, Some(page));
+    assert!(matches!(node(&s, copies[1]).kind, NodeKind::Rectangle));
+    assert_eq!(node(&s, copies[1]).parent, Some(page));
+
+    // Variant marked `absolute` inside a free-layout set still extracts an instance onto page.
+    s.doc_mut().unwrap().get_mut(hover).unwrap().child_layout.absolute = true;
+    ex(&mut s, "select.set", json!({"ids": [hover]}));
+    let hc = s.doc().unwrap().world_bounds(hover).unwrap().center();
+    s.pointer(&ev(PointerKind::Down, hc.x, hc.y)).unwrap();
+    s.pointer(&ev(PointerKind::Move, hc.x, 450.0)).unwrap();
+    s.pointer(&ev(PointerKind::Up, hc.x, 450.0)).unwrap();
+    let [abs_copy] = s.selection()[..] else { panic!("one copy selected") };
+    assert_eq!(component_of(&s, abs_copy), hover);
+    assert_eq!(node(&s, abs_copy).parent, Some(page));
+    assert_eq!(kids(&s, set).len(), 2);
+    healthy(&s);
+}
+
+#[test]
 fn pasting_a_variant_with_its_set_selected_adds_a_variant_below_the_others() {
     let mut s = Session::new();
     let (set, _, hover) = button_set(&mut s);
+    let page = s.page().unwrap();
     let bounds = |s: &Session, i: NodeId| s.doc().unwrap().world_bounds(i).unwrap();
     let named = |s: &Session, i: NodeId, name: &str| kids(s, i).into_iter().find(|c| node(s, *c).name == name).unwrap();
     ex(&mut s, "select.set", json!({"ids": [hover]}));
     ex(&mut s, "edit.copy", json!({}));
+
+    // With the variant (or a layer inside it) still selected, plain paste produces an instance.
+    let inst = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
+    assert_eq!(component_of(&s, inst), hover);
+    assert_eq!(node(&s, inst).parent, Some(page));
+    assert_eq!(kids(&s, set).len(), 2);
+    ex(&mut s, "edit.undo", json!({}));
+
+    let label = named(&s, hover, "Label");
+    ex(&mut s, "select.set", json!({"ids": [label]}));
+    let inst2 = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
+    assert_eq!(component_of(&s, inst2), hover);
+    assert_eq!(node(&s, inst2).parent, Some(page));
+    assert_eq!(kids(&s, set).len(), 2);
+    ex(&mut s, "edit.undo", json!({}));
+
+    // With the set itself selected, plain paste adds a new variant below the others.
+    ex(&mut s, "select.set", json!({"ids": [set]}));
     let bottom = kids(&s, set).iter().map(|k| bounds(&s, *k).y1).fold(f64::MIN, f64::max);
     let pasted = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
     assert!(matches!(node(&s, pasted).kind, NodeKind::Component { .. }));
@@ -307,14 +403,8 @@ fn pasting_a_variant_with_its_set_selected_adds_a_variant_below_the_others() {
     let (b, h) = (bounds(&s, pasted), bounds(&s, hover));
     assert_eq!((b.x0, b.y0), (h.x0, bottom + 20.0));
     assert!(bounds(&s, set).y1 >= b.y1, "the set grows to hold it");
-
-    let label = named(&s, hover, "Label");
-    ex(&mut s, "select.set", json!({"ids": [label]}));
-    let second = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
-    assert_eq!(node(&s, second).parent, Some(set), "a layer inside a variant selected");
-    assert_eq!(bounds(&s, second).y0, b.y1 + 20.0);
     ex(&mut s, "edit.undo", json!({}));
-    assert_eq!(kids(&s, set).len(), 3);
+    assert_eq!(kids(&s, set).len(), 2);
     healthy(&s);
 }
 
@@ -327,6 +417,7 @@ fn a_variant_pasted_into_its_set_after_the_set_moved_lands_under_the_variant() {
     ex(&mut s, "edit.copy", json!({}));
     let x = bounds(&s, set).x0;
     ex(&mut s, "node.set", json!({"id": set, "props": {"x": x + 1000.0}}));
+    ex(&mut s, "select.set", json!({"ids": [set]}));
     let pasted = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
     let (b, h, sb) = (bounds(&s, pasted), bounds(&s, hover), bounds(&s, set));
     assert_eq!(b.x0, h.x0, "under the copied variant where it is now, not where it was copied");

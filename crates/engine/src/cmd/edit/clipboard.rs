@@ -354,9 +354,9 @@ pub fn paste_into(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>) -> Re
 
 /// [`paste_into`]. With `as_variants`, copied variants pasted into `parent`, their own set, are
 /// deep copies (new variants, as Duplicate makes) and the set grows to hold them. Only a plain
-/// paste with that set, or a layer in it, selected asks for this; every other paste of a copied
-/// main, into another set too, still makes an instance. With `mains_as_instances`, mains copied
-/// inside the layers also paste as instances of the originals, within the file they were copied in.
+/// paste with that set itself selected asks for this; every other paste of a copied main, into
+/// another set too, still makes an instance. With `mains_as_instances`, mains copied inside the
+/// layers also paste as instances of the originals, within the file they were copied in.
 fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_variants: bool, mains_as_instances: bool) -> Result<Vec<NodeId>> {
     let clip = s.clipboard.clone();
     if clip.nodes.is_empty() {
@@ -587,16 +587,10 @@ fn pastes_into(s: &Session, doc: &Document, i: NodeId, copy_local: bool) -> bool
         && (!copy_local || !s.clipboard.copied_components.iter().any(|root| doc.is_ancestor(*root, i)))
 }
 
-/// The set copied variants paste into as new variants: a plain paste with the selection inside it.
+/// The set copied variants paste into as new variants: a plain paste with the set itself selected.
 fn variants_target(s: &Session, doc: &Document, p: &Value, sel: &[NodeId], copy_local: bool) -> Option<NodeId> {
-    copied_variants_set(doc, &s.clipboard.nodes).filter(|set| {
-        copy_local
-            && id(p, "parent").is_none()
-            && num(p, "x").is_none()
-            && num(p, "y").is_none()
-            && !sel.is_empty()
-            && sel.iter().all(|i| doc.is_ancestor(*set, *i))
-    })
+    copied_variants_set(doc, &s.clipboard.nodes)
+        .filter(|set| copy_local && id(p, "parent").is_none() && num(p, "x").is_none() && num(p, "y").is_none() && sel == [*set])
 }
 
 /// One paste: into `parent`, else the selected frame, else next to the one selected layer or on the page.

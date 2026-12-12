@@ -342,17 +342,27 @@ impl Session {
                     // Absolute children of an auto layout frame stay in it, and so do the layers of
                     // groups, boolean groups and instances ([`crate::drop::keeps_layers`]); the
                     // rest may change parent, unless Space is held (they keep it and only move).
-                    let flow = ids.iter().all(|i| doc.node(*i).is_some_and(|n| !n.child_layout.absolute))
-                        && !home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
-                    let target = if flow && !ev.space { crate::drop::drag_parent(doc, page, p, &ids) } else { home.unwrap_or(page) };
+                    let pinned_abs = |i: &NodeId| {
+                        doc.node(*i)
+                            .is_some_and(|n| n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()))
+                    };
+                    let flow = !ids.iter().any(pinned_abs) && !home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
+                    let mut target = if flow && !ev.space { crate::drop::drag_parent(doc, page, p, &ids) } else { home.unwrap_or(page) };
+                    if let Some(h) = home
+                        && doc.node(h).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. }))
+                        && doc.is_ancestor(h, target)
+                    {
+                        target = h;
+                    }
                     let mut moving = ids.clone();
                     if dup {
                         let mut copies = Vec::new();
                         for i in &ids {
                             let parent = doc.get(*i)?.parent.unwrap_or(page);
-                            let leaving_set = matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Component { .. }))
+                            let leaving_set = !ev.space
+                                && matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Component { .. }))
                                 && doc.node(parent).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. }))
-                                && target != parent;
+                                && !doc.is_ancestor(parent, target);
                             let copy = if leaving_set {
                                 // Alt-dragging a variant out of its set extracts an instance of it, not a new main.
                                 let world = doc.world_transform(*i);
