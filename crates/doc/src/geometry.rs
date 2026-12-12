@@ -132,15 +132,18 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
     }
     // Only a stroke with nothing filled gets the wider band: a filled shape's edge keeps the plain one.
     let stroke_only = n.has_visible_stroke() && !filled;
-    let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol * STROKE_REACH } else { tol });
+    // A per-side border replaces the overall weight ([`hits_side_strokes`] has its widths).
+    let per_side = n.stroke.sides.is_some() && n.kind.has_independent_corners();
+    let half_weight = if per_side { 0.0 } else { n.stroke.max_weight() / 2.0 };
+    let reach = half_weight.max(if stroke_only { tol * STROKE_REACH } else { tol });
     if !path.bounding_box().inflate(reach, reach).contains(lp) {
         return false;
     }
     near_path(path, lp, reach)
 }
 
-/// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Where corners are
-/// rounded, `lp` must also be on the shape `path`, or as near it as the borders reach outside.
+/// Whether `lp` is on one of `n`'s per-side borders, across its whole width, where the renderer
+/// paints it (`path` is the shape's outline).
 fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
     let Some(sides) = n.stroke.sides.filter(|_| n.kind.has_independent_corners() && n.has_visible_stroke()) else { return false };
     let [t, r, b, l] = sides.map(|w| w.max(0.0));
@@ -150,16 +153,64 @@ fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
         StrokeAlign::Center => 0.5,
         StrokeAlign::Outside => 1.0,
     };
-    let (x0, y0, x1, y1) = (-l * out, -t * out, n.width + r * out, n.height + b * out);
-    lp.x >= x0 - tol
-        && lp.x <= x1 + tol
-        && lp.y >= y0 - tol
-        && lp.y <= y1 + tol
-        && ((t > 0.0 && lp.y <= y0 + t + tol)
-            || (b > 0.0 && lp.y >= y1 - b - tol)
-            || (l > 0.0 && lp.x <= x0 + l + tol)
-            || (r > 0.0 && lp.x >= x1 - r - tol))
-        && (n.corners.uniform() == Some(0.0) || path.winding(lp) != 0 || near_path(path, lp, tol + out * t.max(r).max(b).max(l)))
+    if t + r + b + l <= 0.0 {
+        return false;
+    }
+    // Round (and square) corners: the edges the renderer paints between.
+    if n.corners.style.is_round() || n.corners.uniform() == Some(0.0) {
+        return round_border_covers(n, path, [t, r, b, l], out, lp, tol);
+    }
+    cut_border_covers(n, path, [t, r, b, l], lp, tol)
+}
+
+/// Whether `lp` is on the border of `n` with round (or square) corners, between the edges
+/// `sides` (see [`figcraft_geom::border_edges`]). Those edges know no corner smoothing, so a
+/// smoothed corner is held to its own outline: an inside border lies in the shape, and a border
+/// reaching outside lies within its widest side of it.
+fn round_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], out: f64, lp: Point, tol: f64) -> bool {
+    if !figcraft_geom::border_edges(n.width, n.height, n.corners.radii, sides, out).covers(lp, tol) {
+        return false;
+    }
+    if n.corners.smoothing <= 0.0 || n.corners.uniform() == Some(0.0) {
+        return true;
+    }
+    let widest = sides.into_iter().fold(0.0, f64::max);
+    match n.stroke.align {
+        StrokeAlign::Inside => path.winding(lp) != 0 || near_path(path, lp, tol),
+        _ => path.winding(lp) != 0 || near_path(path, lp, widest * out + tol),
+    }
+}
+
+/// Whether `lp` is on the border of `n` with cut corners (chamfered, concave…), where the
+/// renderer strokes the outline at each side's width and keeps each side's stroke to its own part
+/// of the shape, between the lines from the corners to the middle.
+fn cut_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], lp: Point, tol: f64) -> bool {
+    let (w, h) = (n.width, n.height);
+    let inside = path.winding(lp) != 0;
+    let mid = w.min(h) / 2.0;
+    let centre = [(mid, mid), (w - mid, mid), (w - mid, h - mid), (mid, h - mid)];
+    let pad = 1.0 + 2.0 * sides.into_iter().fold(0.0, f64::max);
+    let corner = [(-pad, -pad), (w + pad, -pad), (w + pad, h + pad), (-pad, h + pad)];
+    let even = sides.iter().all(|s| *s == sides[0]);
+    sides.into_iter().enumerate().filter(|(_, weight)| *weight > 0.0).any(|(i, weight)| {
+        let next = (i + 1) % 4;
+        let in_band = near_path(path, lp, tol)
+            || match n.stroke.align {
+                StrokeAlign::Inside => inside && near_path(path, lp, weight + tol),
+                StrokeAlign::Outside => !inside && near_path(path, lp, weight + tol),
+                StrokeAlign::Center => near_path(path, lp, weight / 2.0 + tol),
+            };
+        in_band
+            && (even || {
+                let mut part = BezPath::new();
+                part.move_to(corner[i]);
+                part.line_to(corner[next]);
+                part.line_to(centre[next]);
+                part.line_to(centre[i]);
+                part.close_path();
+                part.winding(lp) != 0
+            })
+    })
 }
 
 /// Whether a visible fill of `n` covers local point `lp`: an image fill only where its pixels show.

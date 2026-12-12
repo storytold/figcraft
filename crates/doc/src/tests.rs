@@ -1247,6 +1247,77 @@ fn zero_weight_stroke_is_visible_only_with_side_weights() {
 /// A click inside a wide one-sided border of an unfilled rectangle hits it, whatever the overall
 /// stroke weight; the unpainted middle stays hollow (#3572).
 #[test]
+fn a_border_round_a_large_corner_is_hit_where_it_is_painted() {
+    // (box, radius, bottom width, alignment, overall weight, point, painted)
+    for (size, radius, bottom, align, weight, (x, y), painted) in [
+        // The inside edge curves above the straight band.
+        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Inside, 0.0, (40.0, 153.0), true),
+        // The outside corner grows more down than across: no circle round the box's own corner.
+        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Outside, 0.0, (20.0, 280.0), false),
+        // Choosing one side keeps the overall weight; it paints nothing.
+        ((400.0, 240.0), 120.0, 80.0, StrokeAlign::Outside, 80.0, (5.0, 220.0), false),
+        ((100.0, 60.0), 30.0, 20.0, StrokeAlign::Outside, 0.0, (2.0, 70.0), false),
+        ((100.0, 60.0), 30.0, 20.0, StrokeAlign::Outside, 0.0, (50.0, 70.0), true),
+    ] {
+        let mut d = Document::new("x");
+        let p = page(&d);
+        let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, size.0, size.1).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills.clear();
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+        (n.stroke.weight, n.stroke.sides, n.stroke.align) = (weight, Some([0.0, 0.0, bottom, 0.0]), align);
+        n.corners.radii = [radius; 4];
+        let hit = crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+        assert_eq!(hit, painted.then_some(r), "{align:?} radius {radius} at ({x}, {y})");
+    }
+}
+
+#[test]
+fn a_border_on_cut_corners_is_hit_where_it_is_painted() {
+    use figcraft_geom::CornerStyle;
+    // (box, radius, style, sides, align, point, painted)
+    for (size, radius, style, sides, align, (x, y), painted) in [
+        // Inside the chamfer, in the top border's part of the shape, 14 from the cut.
+        ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [30.0, 0.0, 0.0, 0.0], StrokeAlign::Inside, (36.0, 34.0), true),
+        // The same distance from the cut, but under the left border, which has no width.
+        ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [0.0; 4], StrokeAlign::Inside, (36.0, 34.0), false),
+        ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [30.0, 0.0, 0.0, 0.0], StrokeAlign::Inside, (100.0, 50.0), false),
+        // Past the cut corner there is no shape to border.
+        ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [30.0, 0.0, 0.0, 0.0], StrokeAlign::Inside, (5.0, 5.0), false),
+        // Wide inside both sides: the cut is bordered by both, at the width of each.
+        ((100.0, 100.0), 40.0, CornerStyle::Chamfer, [20.0; 4], StrokeAlign::Inside, (26.0, 26.0), true),
+    ] {
+        let mut d = Document::new("x");
+        let p = page(&d);
+        let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, size.0, size.1).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills.clear();
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+        (n.stroke.weight, n.stroke.sides, n.stroke.align) = (30.0, Some(sides), align);
+        (n.corners.radii, n.corners.style) = ([radius; 4], style);
+        let hit = crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+        assert_eq!(hit, painted.then_some(r), "{sides:?} at ({x}, {y})");
+    }
+}
+
+#[test]
+fn a_border_on_smoothed_corners_is_hit_where_it_is_painted() {
+    // A smoothed corner leaves the corner more than the ellipse does: what the ellipse still
+    // counts outside the painted edge is not the border.
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 10_000.0, 10_000.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills.clear();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.sides, n.stroke.align) = (0.0, Some([0.0, 0.0, 2000.0, 0.0]), StrokeAlign::Inside);
+    (n.corners.radii, n.corners.smoothing) = ([2000.0; 4], 1.0);
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+    assert_eq!(hit(5000.0, 9500.0), Some(r));
+    assert_eq!(hit(270.0, 9000.0), None);
+}
+
+#[test]
 fn a_one_sided_border_is_hit_across_its_width() {
     let mut d = Document::new("x");
     let p = page(&d);
