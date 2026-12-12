@@ -321,20 +321,41 @@ impl Clone for RootInfo {
     }
 }
 
-/// Detail log lines must stay under the sandbox log cap (1,000 lines — the
-/// 1,001st aborts the run before notify/result): emit at most this many check
-/// lines, then one disclosure line naming how many were omitted. The full
-/// detail always survives in the result JSON.
+/// Detail log lines must stay under the sandbox log caps (1,000 lines, 8 KiB per
+/// line, 1 MiB total — breaching any aborts the run before notify/result): emit
+/// at most this many check lines, then one disclosure line naming how many were
+/// omitted. The full detail always survives in the result JSON.
 const MAX_CHECK_LOG_LINES: usize = 900;
+/// Per-line byte cap for log output (sandbox limit is 8 KiB/line).
+const MAX_LOG_LINE_BYTES: usize = 8000;
+/// Cumulative log-byte budget for detail lines (sandbox total is 1 MiB; the
+/// disclosure line gets the reserved tail below).
+const MAX_LOG_TOTAL_BYTES: usize = 512 * 1024;
+const LOG_DISCLOSURE_RESERVE: usize = 128;
 
-/// Builds the per-check log lines for a run, capped: detail lines first, then
-/// the partial-manifest line, then (when anything was omitted) one disclosure
-/// line — at most `MAX_CHECK_LOG_LINES + 1` lines in total.
+/// Truncates one log line to `max` bytes at a UTF-8 character boundary, with an
+/// ellipsis when cut. Frame names may be truncated *in the log only* — the
+/// result JSON always carries the full name.
+fn truncate_log_line(line: &str, max: usize) -> String {
+    if line.len() <= max {
+        return line.to_string();
+    }
+    let cut = line.floor_char_boundary(max.saturating_sub(3));
+    format!("{}…", &line[..cut])
+}
+
+/// Builds the per-check log lines for a run, capped in count *and* bytes:
+/// detail lines first, then the partial-manifest line, then (when anything was
+/// omitted) one disclosure line — at most `MAX_CHECK_LOG_LINES + 1` lines and
+/// at most `MAX_LOG_TOTAL_BYTES` bytes in total.
 fn check_log_lines(frames: &[FrameReport], truncated: bool) -> Vec<String> {
     let mut lines = Vec::new();
     let mut omitted = 0usize;
-    let push = |line: String, lines: &mut Vec<String>, omitted: &mut usize| {
-        if lines.len() < MAX_CHECK_LOG_LINES {
+    let mut bytes = 0usize;
+    let push = |line: String, lines: &mut Vec<String>, omitted: &mut usize, bytes: &mut usize| {
+        let line = truncate_log_line(&line, MAX_LOG_LINE_BYTES);
+        if lines.len() < MAX_CHECK_LOG_LINES && *bytes + line.len() <= MAX_LOG_TOTAL_BYTES - LOG_DISCLOSURE_RESERVE {
+            *bytes += line.len();
             lines.push(line);
         } else {
             *omitted += 1;
@@ -342,11 +363,16 @@ fn check_log_lines(frames: &[FrameReport], truncated: bool) -> Vec<String> {
     };
     for (root, checks, _) in frames {
         for check in checks {
-            push(format!("watchface-check: {} {} [{}] {}", root.name, check.id, check.status, check.detail), &mut lines, &mut omitted);
+            push(format!("watchface-check: {} {} [{}] {}", root.name, check.id, check.status, check.detail), &mut lines, &mut omitted, &mut bytes);
         }
     }
     if truncated {
-        push("watchface-check: partial — discovery or layer cap reached; results may be incomplete".to_string(), &mut lines, &mut omitted);
+        push(
+            "watchface-check: partial — discovery or layer cap reached; results may be incomplete".to_string(),
+            &mut lines,
+            &mut omitted,
+            &mut bytes,
+        );
     }
     if omitted > 0 {
         lines.push(format!("watchface-check: …and {omitted} more check line(s) not logged (full detail in the result JSON)"));
@@ -648,6 +674,21 @@ mod tests {
             false,
         );
         assert!(lines.len() <= 901, "log lines capped under the sandbox limit: {}", lines.len());
+        assert!(lines.iter().map(String::len).sum::<usize>() <= super::MAX_LOG_TOTAL_BYTES, "log bytes capped under the sandbox total");
         assert!(lines.last().expect("disclosure line").contains("not logged"), "omitted detail is disclosed: {}", lines.last().expect("last line"));
+    }
+
+    #[test]
+    fn a_four_thousand_character_frame_name_stays_under_every_log_cap() {
+        let long_name = "N".repeat(4096);
+        let frames = vec![(
+            super::RootInfo { id: 1, name: long_name.clone(), bounds: None, kids: Vec::new(), visible: true },
+            vec![super::Check { id: "size", status: "warn", detail: format!("{long_name} is 1x2, not 466x466") }],
+            false,
+        )];
+        let lines = super::check_log_lines(&frames, false);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() <= super::MAX_LOG_LINE_BYTES, "one line, {} bytes", lines[0].len());
+        assert!(lines[0].ends_with('…'), "truncated with ellipsis");
     }
 }
