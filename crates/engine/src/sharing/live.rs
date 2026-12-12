@@ -487,8 +487,20 @@ impl Lives {
         }
     }
 
-    /// Messages for session `id`'s server, in order.
+    /// Messages for session `id`'s server, in order. Every message goes through the session
+    /// client's outgoing negotiation first (token properties stripped until the server said it
+    /// reads them), so branch and branch-version sends — which bypass the client's own flush —
+    /// are covered too.
     fn send(&mut self, id: SessionId, msgs: impl IntoIterator<Item = ClientMsg>) {
+        let msgs: Vec<ClientMsg> = {
+            let client = self.sessions.get(&id).and_then(|l| l.client.as_ref());
+            msgs.into_iter()
+                .map(|m| match client {
+                    Some(c) => c.outgoing(m),
+                    None => m,
+                })
+                .collect()
+        };
         if let Some(l) = self.link.as_mut() {
             for m in msgs {
                 l.send(id, m);
