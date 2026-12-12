@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 
 use figcraft_doc::BoardShape;
+use figcraft_geom::Point;
+use figcraft_geom::kurbo::{self, ParamCurve};
 use serde_json::{Map, Value, json};
 
 use crate::board::require;
@@ -125,11 +127,15 @@ fn mermaid_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(label) = &e.label {
                 p["label"] = json!(label);
             }
-            // Links between the same two shapes leave and arrive side by side, so their routes and
-            // labels stay apart wherever the shapes go.
+            // Links between the same two shapes leave and arrive side by side as straight lines,
+            // which never detour around what is in their way: their middles, where the labels
+            // sit, stay as far apart as their ends wherever the shapes go.
             if *k > 1 {
-                let ((from_side, from_at), (to_side, to_at)) =
-                    spread_ends(chart.direction, boxes[e.from], boxes[e.to], (j + 1) as f64 / (k + 1) as f64);
+                let f = (j + 1) as f64 / (k + 1) as f64;
+                let ends = spread_ends(chart.direction, boxes[e.from], boxes[e.to], f);
+                let at = |(side, at): EndAt, n: usize| (side, on_outline(chart.nodes[n].shape, boxes[n], chart.direction, at));
+                let ((from_side, from_at), (to_side, to_at)) = (at(ends.0, e.from), at(ends.1, e.to));
+                p["style"] = json!("straight");
                 p["fromSide"] = json!(from_side);
                 p["fromAt"] = json!(from_at);
                 p["toSide"] = json!(to_side);
@@ -151,10 +157,10 @@ fn mermaid_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A node's x, y (from the diagram's top-left), width and height.
-type Place = (f64, f64, f64, f64);
+pub(crate) type Place = (f64, f64, f64, f64);
 
 /// Each link's place among the links joining the same two nodes (either way) and how many those are.
-fn parallels(chart: &Flowchart) -> Vec<(usize, usize)> {
+pub(crate) fn parallels(chart: &Flowchart) -> Vec<(usize, usize)> {
     let mut groups: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     for (i, e) in chart.edges.iter().enumerate() {
         groups.entry((e.from.min(e.to), e.from.max(e.to))).or_default().push(i);
@@ -188,14 +194,40 @@ fn spread_ends(dir: Direction, from: Place, to: Place, f: f64) -> (EndAt, EndAt)
     ((side(out), at(out)), (side(into), at(into)))
 }
 
+/// Spot `at` on the side of box `place` moved along the flow onto the outline of `shape` drawn in
+/// it: an off-centre spot on a diamond's box is off the diamond. The spot stays where it was when
+/// the outline doesn't cross its line.
+fn on_outline(shape: BoardShape, (_, _, w, h): Place, dir: Direction, at: [f64; 2]) -> [f64; 2] {
+    let across = dir.across();
+    let line =
+        if across { kurbo::Line::new((-1.0, at[1] * h), (w + 1.0, at[1] * h)) } else { kurbo::Line::new((at[0] * w, -1.0), (at[0] * w, h + 1.0)) };
+    let along = |p: Point| if across { p.x / w } else { p.y / h };
+    // The far side of the box takes the outline's farthest crossing, the near side its nearest.
+    let far = (if across { at[0] } else { at[1] }) > 0.5;
+    let hit = shape
+        .path(w, h)
+        .segments()
+        .flat_map(|s| s.intersect_line(line))
+        .map(|i| along(line.eval(i.line_t)))
+        .filter(|v| v.is_finite())
+        .reduce(|a, b| if far { a.max(b) } else { a.min(b) });
+    match hit.map(|v| v.clamp(0.0, 1.0)) {
+        Some(v) if across => [v, at[1]],
+        Some(v) => [at[0], v],
+        None => at,
+    }
+}
+
 /// Each node's place and the diagram's size. Nodes are ranked by the longest path of links into
 /// them (links that close a loop don't count) and each rank is a row (or column) centred on the
 /// others. The space between two ranks fits the labels of the links between them, and nodes joined
-/// by several links are wide enough for those links' labels side by side.
-// shortcut: a rank keeps the nodes in the order they first appear, so links may cross, and only
-// links between neighbouring ranks widen the space between them; order ranks by their neighbours'
-// places and route long links if diagrams come out tangled.
-fn layout(chart: &Flowchart, labels: &[Option<(f64, f64)>], parallel: &[(usize, usize)]) -> (Vec<Place>, (f64, f64)) {
+/// by several links are wide enough for those links' labels side by side. A labelled link that
+/// skips ranks gets the room for its label along the flow, and a clear channel through the middle
+/// of each rank it skips, where it runs from a node alone in its rank to another.
+// shortcut: a rank keeps the nodes in the order they first appear, so links may cross, and a link
+// skipping ranks from a node that shares its rank may miss the channel; order ranks by their
+// neighbours' places and route long links through their channels if diagrams come out tangled.
+pub(crate) fn layout(chart: &Flowchart, labels: &[Option<(f64, f64)>], parallel: &[(usize, usize)]) -> (Vec<Place>, (f64, f64)) {
     let rank = ranks(chart);
     let across = chart.direction.across();
     // (along, cross): along the direction and across it.
@@ -212,21 +244,52 @@ fn layout(chart: &Flowchart, labels: &[Option<(f64, f64)>], parallel: &[(usize, 
     }
     let ranks = rank.iter().max().map_or(0, |r| r + 1);
     let mut depth = vec![0.0f64; ranks];
-    let mut breadth = vec![0.0f64; ranks];
-    for (r, size) in rank.iter().zip(&sizes) {
-        let (along, cross) = flip(*size);
-        depth[*r] = depth[*r].max(along);
-        breadth[*r] += cross + if breadth[*r] > 0.0 { CROSS_GAP } else { 0.0 };
+    let mut members = vec![Vec::new(); ranks];
+    for (n, (r, size)) in rank.iter().zip(&sizes).enumerate() {
+        depth[*r] = depth[*r].max(flip(*size).0);
+        members[*r].push(n);
     }
     // The space after each rank: a label sits in the middle of the space its link crosses.
     let mut gap = vec![RANK_GAP; ranks];
-    for (e, label) in chart.edges.iter().zip(labels) {
-        let (a, b) = (rank[e.from].min(rank[e.to]), rank[e.from].max(rank[e.to]));
-        if let Some(l) = label.filter(|_| b == a + 1) {
-            gap[a] = gap[a].max(flip(l).0 + 2.0 * LABEL_CLEAR);
-        }
+    let spans: Vec<(usize, usize, (f64, f64))> =
+        chart.edges.iter().zip(labels).filter_map(|(e, l)| Some((rank[e.from].min(rank[e.to]), rank[e.from].max(rank[e.to]), flip((*l)?)))).collect();
+    for &(a, _, (along, _)) in spans.iter().filter(|(a, b, _)| *b == a + 1) {
+        gap[a] = gap[a].max(along + 2.0 * LABEL_CLEAR);
     }
-    let widest = breadth.iter().copied().fold(0.0, f64::max);
+    // A link skipping ranks: the room along the flow is shared by the spaces it crosses, and each
+    // rank it skips keeps a channel as wide as its label across.
+    let mut channel = vec![0.0f64; ranks];
+    for &(a, b, (along, cross)) in spans.iter().filter(|(a, b, _)| *b > a + 1) {
+        let room = depth[a + 1..b].iter().sum::<f64>() + gap[a..b].iter().sum::<f64>();
+        let short = along + 2.0 * LABEL_CLEAR - room;
+        if short > 0.0 {
+            gap[a..b].iter_mut().for_each(|g| *g += short / (b - a) as f64);
+        }
+        channel[a + 1..b].iter_mut().for_each(|c| *c = c.max(cross));
+    }
+    // Each node's place across its rank from where the rank starts, and how far the rank reaches
+    // before and after its middle line (a channel's middle, else its own).
+    let mut cross_at = vec![0.0f64; sizes.len()];
+    let mut reach = vec![(0.0f64, 0.0f64); ranks];
+    for (r, m) in members.iter().enumerate() {
+        let (mut pos, mut middle) = (0.0, None);
+        for (i, &n) in m.iter().enumerate() {
+            if channel[r] > 0.0 && i == m.len().div_ceil(2) {
+                middle = Some(pos + channel[r] / 2.0);
+                pos += channel[r] + CROSS_GAP;
+            }
+            cross_at[n] = pos;
+            pos += flip(sizes[n]).1 + CROSS_GAP;
+        }
+        if channel[r] > 0.0 && middle.is_none() {
+            middle = Some(pos + channel[r] / 2.0);
+            pos += channel[r] + CROSS_GAP;
+        }
+        let end = pos - CROSS_GAP;
+        let middle = middle.unwrap_or(end / 2.0);
+        reach[r] = (middle, end - middle);
+    }
+    let widest = reach.iter().map(|(before, after)| 2.0 * before.max(*after)).fold(0.0, f64::max);
     let total = depth.iter().sum::<f64>() + gap.iter().take(ranks.saturating_sub(1)).sum::<f64>();
     // Where each rank starts along the direction, first rank first.
     let mut start = Vec::with_capacity(ranks);
@@ -236,18 +299,18 @@ fn layout(chart: &Flowchart, labels: &[Option<(f64, f64)>], parallel: &[(usize, 
         pos += d + g;
     }
     let backwards = matches!(chart.direction, Direction::Up | Direction::Left);
-    let mut next = breadth.iter().map(|b| (widest - b) / 2.0).collect::<Vec<_>>();
     let boxes = rank
         .iter()
         .zip(&sizes)
-        .map(|(r, size)| {
-            let (along, cross) = flip(*size);
+        .zip(&cross_at)
+        .map(|((r, size), at)| {
+            let along = flip(*size).0;
             let mut a = start[*r] + (depth[*r] - along) / 2.0;
             if backwards {
                 a = total - a - along;
             }
-            let c = next[*r];
-            next[*r] += cross + CROSS_GAP;
+            // Every rank's middle line on the diagram's.
+            let c = widest / 2.0 - reach[*r].0 + at;
             let (x, y) = flip((a, c));
             (x, y, size.0, size.1)
         })
@@ -567,7 +630,10 @@ fn edge(c: &mut Cursor) -> std::result::Result<Option<Edge>, String> {
             let end = in_statement(c.rest(), &close).ok_or_else(|| format!("a link's text after `{close}` isn't closed with `{close}>`"))?;
             label = Some(c.rest()[..end].to_string());
             c.i += end;
-            c.take_while(|x| x == ch);
+            // It closes with an end (`-->`, `--o`, `--x`) or, open, with three or more (`---`).
+            if c.take_while(|x| x == ch).len() < 3 && !c.rest().starts_with('>') && !marker_ahead(c) {
+                return Err(format!("a link's text after `{close}` is closed with `{close}>` or `{close}{ch}`, not `{close}`"));
+            }
         }
     } else {
         c.i = at;

@@ -1295,9 +1295,13 @@ one undo step and returns the ids it made:
   `== text ==>`; `A & B --> C` and chains such as `A --> B --> C` work. An `o` or `x` straight after
   a link's dashes is its end (`A---oB` links to `B`); a node whose id starts with one is set apart by
   a space (`A --- oB`). A link's text ends within its statement: one left open before a `;` is
-  refused, not closed by the next statement's link. The space between two ranks fits the labels of
-  the links crossing it, and links joining the same two shapes leave and arrive side by side, so
-  their labels stay apart when the shapes move. `<br>` breaks a line, `%%` comments and front
+  refused, not closed by the next statement's link; open text links close with three or more
+  (`-- text ---`, `== text ===`), so `-- text --` is refused. The space between two ranks fits the
+  labels of the links crossing it; a labelled link that skips ranks gets that room spread over the
+  spaces it crosses, and a clear channel through the middle of each rank it skips. Links joining
+  the same two shapes are straight connectors that leave and arrive side by side, on the shapes'
+  outlines, so their labels stay apart when the shapes move, even past a shape in the way (straight
+  connectors don't go around objects as elbows do). `<br>` breaks a line, `%%` comments and front
   matter are skipped. Other diagram kinds, subgraphs, `classDef`/`class`/`style`/`:::`,
   `linkStyle`, `click`, outlines a board has no shape for (double circle `((( )))`, upside-down
   trapezoid `[\ /]`, flag `>…]`), shapes given as data (`@{…}`), crossed ends (`--x`) and a node

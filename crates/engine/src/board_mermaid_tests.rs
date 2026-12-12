@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 
-use figcraft_doc::{BoardItem, BoardShape, NodeId, NodeKind};
+use figcraft_doc::{BoardItem, BoardShape, End, NodeId, NodeKind};
 use serde_json::{Value, json};
 
-use crate::board_mermaid::{Direction, Line, parse};
+use crate::board_mermaid::{Direction, Line, Place, layout, parallels, parse};
 use crate::board_tests::{board, connector, node};
 use crate::{EngineError, Session};
 
@@ -171,6 +171,52 @@ fn links_between_the_same_shapes_keep_their_labels_apart_when_a_shape_moves() {
 }
 
 #[test]
+fn links_between_the_same_shapes_keep_their_labels_apart_past_a_shape_in_the_way() {
+    let mut s = board();
+    let r = s.execute("board.mermaid", &json!({"source": "graph TD\nA -->|yes| B\nA -->|no| B", "x": 0, "y": 0})).unwrap();
+    let cs: Vec<NodeId> = r["connectors"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+    // A shape between them, then B moved past it: the links don't detour onto one route.
+    s.execute("board.shape", &json!({"x": 35, "y": 298, "width": 320, "height": 96})).unwrap();
+    s.execute("transform.move", &json!({"ids": [nodes(&r)["B"]], "dx": 0, "dy": 400})).unwrap();
+    assert!(apart(label_bounds(&s, cs[0]), label_bounds(&s, cs[1])), "{:?} {:?}", label_bounds(&s, cs[0]), label_bounds(&s, cs[1]));
+}
+
+#[test]
+fn links_leaving_a_diamond_side_by_side_start_on_its_outline() {
+    let mut s = board();
+    let r = s.execute("board.mermaid", &json!({"source": "graph TD\nA{Pick} -->|one| B\nA -->|two| B", "x": 0, "y": 0})).unwrap();
+    for c in r["connectors"].as_array().unwrap() {
+        let c = connector(&s, NodeId(c.as_u64().unwrap()));
+        let (End::Node { at: Some([x, y]), .. }, End::Node { at: Some([_, to_y]), .. }) = (c.from, c.to) else { panic!("spread ends") };
+        assert!(x != 0.5 && ((x - 0.5f64).abs() + (y - 0.5f64).abs() - 0.5).abs() < 1e-6, "on the diamond: {x}, {y}");
+        assert_eq!(to_y, 0.0, "on the rectangle's top");
+    }
+}
+
+/// The box a label of `size` takes centred on `at`.
+fn label_box(at: (f64, f64), (w, h): (f64, f64)) -> figcraft_geom::Rect {
+    figcraft_geom::Rect::new(at.0 - w / 2.0, at.1 - h / 2.0, at.0 + w / 2.0, at.1 + h / 2.0)
+}
+
+#[test]
+fn a_long_label_on_a_link_that_skips_a_rank_clears_every_shape() {
+    // Laid out with a label sized as fonts would draw it (tests may have no fonts).
+    for dir in ["LR", "TD"] {
+        let chart = parse(&format!("graph {dir}\nA --> B & D\nB --> C\nA -->|long| C")).unwrap();
+        let label = (420.0, 24.0);
+        let labels: Vec<_> = chart.edges.iter().map(|e| e.label.as_ref().map(|_| label)).collect();
+        let (boxes, _) = layout(&chart, &labels, &parallels(&chart));
+        let rect = |(x, y, w, h): Place| figcraft_geom::Rect::new(x, y, x + w, y + h);
+        let (a, c) = (rect(boxes[0]), rect(boxes[3]));
+        // The link runs straight from A's facing side to C's, and its label sits in the middle.
+        let middle = if dir == "LR" { ((a.x1 + c.x0) / 2.0, a.center().y) } else { (a.center().x, (a.y1 + c.y0) / 2.0) };
+        let l = label_box(middle, label);
+        assert_eq!(if dir == "LR" { a.center().y } else { a.center().x }, if dir == "LR" { c.center().y } else { c.center().x }, "{dir}: in line");
+        assert!(boxes.iter().all(|b| apart(l, rect(*b))), "{dir}: {l:?} {boxes:?}");
+    }
+}
+
+#[test]
 fn a_long_label_between_two_ranks_clears_both_shapes() {
     for dir in ["LR", "RL", "TD"] {
         let mut s = board();
@@ -211,6 +257,9 @@ fn what_a_board_cant_draw_is_refused_with_the_reason_and_nothing_placed() {
         ("graph TD\nA -. unfinished; C .-> D", "isn't closed"),
         ("graph TD\nA -->|unfinished; C --> D", "isn't closed"),
         ("graph TD\nA[unfinished; C --> D]", "isn't closed"),
+        // An open link with text closes with three dashes (or equals), not two.
+        ("graph TD\nA -- label -- B", "not `--`"),
+        ("graph TD\nA == label == B", "not `==`"),
     ] {
         let e = s.execute("board.mermaid", &json!({"source": source})).unwrap_err().to_string();
         assert!(e.contains(reason), "{source:?}: {e}");
