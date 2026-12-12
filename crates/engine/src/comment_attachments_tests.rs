@@ -70,6 +70,13 @@ fn too_large_damaged_or_too_many_files_are_refused_and_nothing_changes() {
     let e = add(&mut s, vec![item(&png, "ok.png"), item(&big, "huge.png")]).unwrap_err().to_string();
     assert!(e.contains("huge.png") && e.contains("MB"), "{e}");
 
+    let mut jpeg = Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(16, 16, image::Rgb([20, 40, 60])).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+    let mut jpeg = jpeg.into_inner();
+    jpeg.pop();
+    let e = add(&mut s, vec![item(&jpeg, "cut.jpg")]).unwrap_err().to_string();
+    assert!(e.contains("cut.jpg") && e.contains("truncated"), "{e}");
+
     let damaged = png[..png.len() - 12].to_vec();
     let e = add(&mut s, vec![item(&damaged, "broken.png")]).unwrap_err().to_string();
     assert!(e.contains("broken.png"), "{e}");

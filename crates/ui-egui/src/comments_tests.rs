@@ -1067,6 +1067,31 @@ fn clearing_the_caption_keeps_the_attached_image() {
 }
 
 #[test]
+fn comment_gif_playback_fits_each_texture_to_the_viewer_and_backend() {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for shade in [60, 200] {
+            let pixels = image::RgbaImage::from_pixel(1536, 6, image::Rgba([shade, 0, 0, 255]));
+            encoder.encode_frame(image::Frame::from_parts(pixels, 0, 0, image::Delay::from_numer_denom_ms(100, 1))).unwrap();
+        }
+    }
+    let key = figcraft_format::image_hash(&bytes);
+    let data = figcraft_doc::ImageData::new(Arc::new(bytes), 1536, 6);
+    let ctx = egui::Context::default();
+    let input = egui::RawInput { max_texture_side: Some(1024), ..Default::default() };
+    let mut output = ctx.run_ui(input, |ui| {
+        for (frame, now) in [(0, 0.0), (1, 0.15)] {
+            for (side, expected) in [(1400.0, [1024, 4]), (512.0, [512, 2])] {
+                let texture = crate::comments::picture(ui.ctx(), &key, Some(&data), Default::default(), side, (frame, now)).unwrap();
+                assert_eq!(texture.size(), expected);
+            }
+        }
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
 fn a_threads_image_opens_larger_and_escape_closes_it_before_the_thread() {
     use base64::Engine as _;
     let mut s = Session::new();

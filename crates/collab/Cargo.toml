@@ -9,7 +9,7 @@ description = "FigCraft real-time collaboration core: the synced object/property
 workspace = true
 
 [dependencies]
-figcraft-doc = { workspace = true, features = ["attachment-gif"] }
+figcraft-doc = { workspace = true, features = ["attachment-images"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -20,11 +20,7 @@ postcard = { workspace = true }
 flate2 = { workspace = true }
 sha2 = { workspace = true }
 
-craft-image-codecs = { workspace = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-image-codecs = { workspace = true, features = ["default", "heif", "avif-decode"] }
-
 [dev-dependencies]
+craft-image-codecs = { workspace = true }
 figcraft-color = { workspace = true }
 figcraft-geom = { workspace = true }

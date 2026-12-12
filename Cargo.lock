@@ -3163,6 +3163,7 @@ name = "figcraft-doc"
 version = "0.20.0"
 dependencies = [
  "craft-gif",
+ "craft-image-codecs",
  "figcraft-color",
  "figcraft-geom",
  "imbl",

@@ -64,6 +64,7 @@ use std::io::Write;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+use figcraft_doc::attachment_image::desktop_image_format;
 use figcraft_doc::{Document, ImageData};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -239,6 +240,7 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
 /// pixel size, without registering them: what a preview of an image still to place shows.
 pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError> {
     let bytes = developed_if_raw(bytes)?;
+    #[cfg(target_arch = "wasm32")]
     if let Some(format) = desktop_image_format(&bytes) {
         return Err(FormatError::Corrupt(format!("{} images require the desktop app; convert to PNG, JPEG or WebP for the browser", format.name())));
     }
@@ -259,32 +261,20 @@ pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError>
     Ok((bytes, w, h))
 }
 
-/// Less-common codecs omitted from the browser package; desktop keeps the full codec set.
-fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
-    use craft_image_codecs::Format;
-    if !cfg!(target_arch = "wasm32") {
-        return None;
-    }
-    craft_image_codecs::detect(bytes).filter(|format| {
-        matches!(
-            format,
-            Format::Dds
-                | Format::Dicom
-                | Format::Dpx
-                | Format::Cineon
-                | Format::OpenExr
-                | Format::Fits
-                | Format::Iff
-                | Format::Jp2
-                | Format::JpegLs
-                | Format::Pnm
-                | Format::Tga
-                | Format::Tiff
-                | Format::Xpm
-                | Format::Heif
-                | Format::Avif
-        )
-    })
+/// Prepare an intact image every participant can display. Desktop-only still formats
+/// are stored as PNG with the orientation applied during decode.
+pub fn prepare_attachment(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), String> {
+    use figcraft_doc::attachment_image::decode;
+    let (bytes, _, _) = prepare_image(bytes).map_err(|e| e.to_string())?;
+    let image = decode(&bytes)?;
+    let (w, h) = image.dimensions();
+    let bytes = if desktop_image_format(&bytes).is_some() {
+        let rgba = image.converted(craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+        craft_image_codecs::encode(&rgba, craft_image_codecs::Format::Png, &Default::default()).map_err(|e| e.to_string())?
+    } else {
+        bytes
+    };
+    Ok((bytes, w, h))
 }
 
 /// `bytes`, or the picture developed from them when they are a camera raw file. Camera makers

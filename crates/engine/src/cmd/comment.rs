@@ -333,13 +333,8 @@ fn new_text(cmd: &str, p: &Value, attached: &[Attachment]) -> crate::Result<Stri
     }
 }
 
-/// The file `bytes` (named `which` in what it says) as a comment attachment keeps them: their
-/// content hash and the image, decoded once to prove it reads (the decode is the renderer's own,
-/// cached for `profile`, so drawing it next doesn't repeat it). Why not, for a file larger than
-/// [`Attachment::MAX_BYTES`] (kept, too: a camera raw file is kept developed), a video, or one
-/// that isn't an image FigCraft reads or is damaged. The composer checks a file with it as it is
-/// attached; `comment.add` and `comment.reply` check it again.
-pub fn attachment_image(which: &str, bytes: Vec<u8>, profile: figcraft_color::ColorProfile) -> Result<(String, ImageData), String> {
+/// Validate a comment image and return the portable file representation and its content hash.
+pub fn attachment_image(which: &str, bytes: Vec<u8>) -> Result<(String, ImageData), String> {
     const MB: u64 = 1024 * 1024;
     let too_big = |len: usize| {
         let len = len as u64;
@@ -352,16 +347,12 @@ pub fn attachment_image(which: &str, bytes: Vec<u8>, profile: figcraft_color::Co
     if figcraft_format::video::size(&bytes).is_some() {
         return Err(format!("{which} is a video: attach an image or a GIF"));
     }
-    figcraft_render::images::validate_gif(&bytes).map_err(|e| format!("{which}: {e}"))?;
-    let (bytes, w, h) = figcraft_format::prepare_image(bytes).map_err(|e| format!("{which}: {e}"))?;
+    let (bytes, w, h) = figcraft_format::prepare_attachment(bytes).map_err(|e| format!("{which}: {e}"))?;
     if let Some(why) = too_big(bytes.len()) {
         return Err(why);
     }
     let hash = figcraft_format::image_hash(&bytes);
     let data = ImageData::new(std::sync::Arc::new(bytes), w, h);
-    if figcraft_render::images::get(&hash, Some(&data), &figcraft_color::ImageFilters::default(), profile).is_none() {
-        return Err(format!("{which} can't be read: the file is damaged or too large"));
-    }
     Ok((hash, data))
 }
 
@@ -402,7 +393,7 @@ fn attachments(cmd: &str, s: &mut Session, p: &Value) -> crate::Result<Vec<Attac
         let name = name.trim().to_string();
         let which = if name.is_empty() { format!("attachment {}", i + 1) } else { name.clone() };
         let bytes = attachment_bytes(item, &which).map_err(|why| bad(cmd, why))?;
-        let (image, data) = attachment_image(&which, bytes, s.doc()?.color_profile).map_err(|why| bad(cmd, why))?;
+        let (image, data) = attachment_image(&which, bytes).map_err(|why| bad(cmd, why))?;
         total += data.byte_len();
         if total > Attachment::MAX_BYTES {
             return Err(bad(cmd, format!("{which}: the images in one message may total at most {} MB", Attachment::MAX_BYTES >> 20)));

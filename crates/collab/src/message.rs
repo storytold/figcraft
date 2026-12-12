@@ -30,6 +30,9 @@ pub const HOSTING: &str = "hosting";
 /// reads [`Access::Comment`]: older ones get a comment link as a view link.
 pub const COMMENTS: &str = "comments";
 
+/// The peer retains attachment lists when it writes back a comment thread.
+pub const COMMENT_ATTACHMENTS: &str = "comment-attachments";
+
 /// The word a client puts in its [`Hello::client_version`] when it reads [`CatchUp::Packed`]: a
 /// server compresses the document in a welcome only for clients that say so (older ones couldn't
 /// read it).
@@ -120,7 +123,7 @@ pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {COMMENT_ATTACHMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -136,7 +139,7 @@ pub fn reads_image_cache(client_version: &str) -> bool {
 }
 
 /// Whether `client_version` announces `word`.
-fn announces(client_version: &str, word: &str) -> bool {
+pub(crate) fn announces(client_version: &str, word: &str) -> bool {
     client_version.split_whitespace().any(|w| w == word)
 }
 

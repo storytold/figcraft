@@ -40,6 +40,19 @@ fn an_avif_placed_or_dropped_comes_in_as_an_image_layer() {
 }
 
 #[test]
+fn comment_attachment_shares_avif_pixels_as_a_portable_png() {
+    let mut session = Session::new();
+    let post = ex(&mut session, "comment.add", json!({"x": 0, "y": 0, "attachments": [{"name":"photo.avif", "data":QUADRANTS}]}));
+    let doc = session.doc().unwrap();
+    let attachment = &doc.comment(post["id"].as_u64().unwrap()).unwrap().first.attachments[0];
+    let bytes = doc.images[&attachment.image].bytes().unwrap();
+    let pixels = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap().to_rgb8();
+    assert_eq!(pixels.dimensions(), (33, 17));
+    let [r, g, b] = pixels.get_pixel(2, 2).0;
+    assert!(r > 200 && g < 80 && b < 80);
+}
+
+#[test]
 fn file_open_takes_an_avif_as_a_file_of_its_own() {
     let mut s = Session::new();
     ex(&mut s, "file.open", json!({"data": QUADRANTS, "name": "photo.avif"}));

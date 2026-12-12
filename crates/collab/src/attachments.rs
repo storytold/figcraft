@@ -7,7 +7,7 @@ use figcraft_doc::{Attachment, Document};
 use crate::Error;
 use crate::change::{Change, DocProp, Entry};
 
-pub(crate) fn validate(before: &Document, doc: &Document, changes: &[Change], comment_link: bool) -> Result<(), Error> {
+pub(crate) fn validate(before: &Document, doc: &Document, changes: &[Change], comment_link: bool, reads_attachments: bool) -> Result<(), Error> {
     let mut threads = BTreeSet::new();
     let mut images = BTreeSet::new();
     let mut all_threads = false;
@@ -27,6 +27,11 @@ pub(crate) fn validate(before: &Document, doc: &Document, changes: &[Change], co
         return Ok(());
     }
     let previous: BTreeMap<_, _> = before.comments.iter().filter(|c| all_threads || threads.contains(&c.id)).map(|c| (c.id, c)).collect();
+    // A legacy peer replaces the whole thread even for a read receipt. It cannot
+    // distinguish an omitted attachment list from one intentionally cleared.
+    if !reads_attachments && previous.values().any(|thread| thread.messages().any(|m| !m.attachments.is_empty())) {
+        return Err(Error::Invalid("update your app to change a thread with image attachments".into()));
+    }
     let mut decoded = BTreeMap::new();
     for thread in &doc.comments {
         let changed = all_threads || threads.contains(&thread.id);
@@ -73,10 +78,8 @@ pub(crate) fn validate(before: &Document, doc: &Document, changes: &[Change], co
 }
 
 fn decoded_size(bytes: &[u8]) -> Result<(u32, u32), String> {
-    use craft_image_codecs::{DecodeOptions, Format, Limits};
-    figcraft_doc::attachment_gif::validate_gif(bytes)?;
-    let keep_orientation = !matches!(craft_image_codecs::detect(bytes), Some(Format::Heif | Format::Avif));
-    let side = crate::docprops::MAX_IMAGE_SIDE;
-    let opts = DecodeOptions { keep_orientation, limits: Limits::new(side, side, u64::MAX, 512 << 20) };
-    craft_image_codecs::decode_with(bytes, &opts).map(|image| image.dimensions()).map_err(|e| format!("unreadable image: {e}"))
+    if let Some(format) = figcraft_doc::attachment_image::desktop_image_format(bytes) {
+        return Err(format!("convert {} to PNG before sharing it in a comment", format.name()));
+    }
+    figcraft_doc::attachment_image::decode(bytes).map(|image| image.dimensions())
 }

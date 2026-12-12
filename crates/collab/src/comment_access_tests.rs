@@ -217,7 +217,12 @@ fn live_attachment_validation_rejects_the_whole_batch_with_a_reason() {
         large.extend_from_slice(&block);
     }
     large.extend_from_slice(&[0, 0x3b]);
+    let solid = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![20, 40, 60]).unwrap();
+    let mut jpeg = craft_image_codecs::encode(&solid, craft_image_codecs::Format::Jpeg, &Default::default()).unwrap();
+    jpeg.pop();
+    assert_eq!(craft_image_codecs::decode(&jpeg).unwrap().dimensions(), (1, 1));
     for (count, bytes, existing, access, reason) in [
+        (1, jpeg, false, Access::Comment, "truncated"),
         (1, b"broken".to_vec(), false, Access::Comment, "unreadable image"),
         (1, b"broken".to_vec(), true, Access::Edit, "unreadable image"),
         (Attachment::MAX_PER_MESSAGE + 1, gif(40), true, Access::Comment, "at most"),
@@ -251,6 +256,57 @@ fn live_attachment_validation_rejects_the_whole_batch_with_a_reason() {
         assert_eq!(s.seq(), seq);
         assert!(s.document().comments[0].replies.is_empty());
         assert_eq!(s.document().images.contains_key(&key), existing);
+    }
+}
+
+#[test]
+fn legacy_read_receipt_cannot_remove_comment_attachments() {
+    let mut doc = base();
+    let mut thread = comment(doc.new_comment_id(), &doc, "Review");
+    let bytes = gif(40);
+    let image = crate::image_tests::sha256_hex(&bytes);
+    doc.images.insert(image.clone(), figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), 1, 1));
+    thread.first.attachments.push(figcraft_doc::Attachment { image, width: 1, height: 1, name: "idea.gif".into() });
+    doc.comments.push(thread.clone());
+    let mut server = Server::new(doc, "", Limits::default());
+    let mut old = join_as(&mut server, Access::Comment, "0.12.1 comments");
+    let out = send(
+        &mut server,
+        &mut old,
+        |doc| {
+            doc.comments[0].read_by = Some(vec!["Ada".into()]);
+            doc.comments[0].first.attachments.clear();
+        },
+        &mut [],
+    );
+    assert!(matches!(&out[..], [Outgoing::To(_, ServerMsg::Reject { reason, .. })] if reason.contains("update your app")));
+    assert_eq!(server.document().comments[0], thread);
+}
+
+#[test]
+fn shared_branch_refuses_a_comment_with_a_missing_attachment() {
+    use crate::message::{BranchEvent, BranchReq};
+    let mut doc = base();
+    let thread = comment(doc.new_comment_id(), &doc, "Review");
+    doc.comments.push(thread.clone());
+    let mut server = Server::new(doc, "", Limits::default());
+    let client = join_as(&mut server, Access::Edit, &message::client_version());
+    let id = "review".to_string();
+    let mut changed = thread;
+    changed.first.attachments.push(figcraft_doc::Attachment { image: "missing".into(), width: 1, height: 1, name: "idea.gif".into() });
+    let put = Change::Put { entry: Entry::Comment(changed.id), value: Json::of(&changed).unwrap() };
+    let create = |head_diff| BranchReq::Create { id: id.clone(), name: "Review".into(), time: 0, base_seq: 0, base_diff: Vec::new(), head_diff };
+    for req in [create(vec![put.clone()]), create(Vec::new()), BranchReq::Edit { id: id.clone(), changes: vec![put] }] {
+        let valid = matches!(&req, BranchReq::Create { head_diff, .. } if head_diff.is_empty());
+        let out = server.receive(client.id(), ClientMsg::Branch(Box::new(req)));
+        assert!(
+            matches!(&out[..], [Outgoing::To(_, ServerMsg::Branch(event))] if match event.as_ref() {
+                BranchEvent::Created { .. } => valid,
+                BranchEvent::Rejected { reason, .. } => !valid && reason.contains("idea.gif: missing image"),
+                _ => false,
+            }),
+            "{out:?}"
+        );
     }
 }
 

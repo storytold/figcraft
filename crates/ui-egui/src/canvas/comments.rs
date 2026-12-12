@@ -763,7 +763,7 @@ const PENDING_THUMB: f32 = 44.0;
 
 /// Image `key`'s picture as a texture about `side` points on its longer side, made once per image
 /// and size (the renderer's own decode); `None` when it can't be drawn.
-fn picture(
+pub(crate) fn picture(
     ctx: &egui::Context,
     key: &str,
     data: Option<&ImageData>,
@@ -772,8 +772,8 @@ fn picture(
     frame: (usize, f64),
 ) -> Option<egui::TextureHandle> {
     type Textures = egui::cache::FramePublisher<Id, egui::TextureHandle>;
-    let px = (side * ctx.pixels_per_point()).ceil().max(1.0);
-    let id = Id::unique(("comment_attachment_picture", key, px as u32, profile, frame.0));
+    let px = ((side * ctx.pixels_per_point()).ceil() as u32).clamp(1, ctx.input(|i| i.max_texture_side as u32).max(1));
+    let id = Id::unique(("comment_attachment_picture", key, px, profile, frame.0));
     let kept = ctx.memory_mut(|m| m.caches.cache::<Textures>().get(&id).cloned());
     let tex = match kept {
         Some(texture) => texture,
@@ -784,6 +784,7 @@ fn picture(
             } else {
                 figcraft_render::images::frame_at(key, data, &filters, profile, frame.1)?
             };
+            let pm = figcraft_render::images::fit_frame(pm, px)?;
             ctx.load_texture("comment-attachment", crate::render_worker::screen_image(&pm, profile), egui::TextureOptions::LINEAR)
         }
     };
@@ -925,7 +926,7 @@ fn attach(app: &mut FigApp, name: String, bytes: Vec<u8>) {
         return;
     }
     let profile = app.session.doc().map(|d| d.color_profile).unwrap_or_default();
-    match cc::attachment_image(shown_name(&name), bytes, profile) {
+    match cc::attachment_image(shown_name(&name), bytes) {
         Ok((_, data)) if data.byte_len() + app.ui.comments.pending.iter().map(|p| p.data.byte_len()).sum::<u64>() > Attachment::MAX_BYTES => {
             app.toast(trf("The images in one message may total at most {size} MB", &[("size", &(Attachment::MAX_BYTES >> 20))]));
         }

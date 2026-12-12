@@ -812,6 +812,14 @@ fn shrink(p: Pixmap, max_side: u32) -> Option<Pixmap> {
     Pixmap::from_vec(thumbnail_u8((w, h), (nw, nh), false, p.take())?, tiny_skia::IntSize::from_wh(nw, nh)?)
 }
 
+/// The frame as a texture bounded on both axes, retaining its original proportions.
+pub fn fit_frame(frame: Arc<Pixmap>, max_side: u32) -> Option<Arc<Pixmap>> {
+    if frame.width().max(frame.height()) <= max_side {
+        return Some(frame);
+    }
+    shrink(Arc::unwrap_or_clone(frame), max_side).map(Arc::new)
+}
+
 /// The filters, then the conversion into the document's colour space.
 fn finish(p: &mut Pixmap, filters: &ImageFilters, profile: ColorProfile) {
     if !filters.is_identity() {

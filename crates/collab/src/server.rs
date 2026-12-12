@@ -787,7 +787,7 @@ impl Server {
     /// and the peer's own accounting included) with those edits left out and everything else in
     /// order.
     fn relay_changes(&self, acc: Accepted) -> Vec<Outgoing> {
-        let oldest = Reads { design_review: false, plugin_data: false };
+        let oldest = Reads { comment_attachments: false, design_review: false, plugin_data: false };
         if acc.changes.iter().all(|c| oldest.reads(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
             return vec![Outgoing::All(ServerMsg::Changes(acc))];
         }
@@ -858,7 +858,13 @@ impl Server {
         }
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
-        crate::attachments::validate(self.document(), next.document(), changes, self.limited.get(&from) == Some(&Access::Comment))?;
+        crate::attachments::validate(
+            self.document(),
+            next.document(),
+            changes,
+            self.limited.get(&from) == Some(&Access::Comment),
+            self.reads(from).comment_attachments,
+        )?;
         if next.document().node_count() > self.limits.max_nodes {
             return Err(Error::Invalid(format!("more than {} layers", self.limits.max_nodes)));
         }
@@ -1210,17 +1216,21 @@ impl Server {
         Some(entries)
     }
 
-    fn apply_branch(&self, replica: &Replica, changes: &[Change]) -> Option<(Replica, Vec<NodeId>)> {
+    fn apply_branch(&self, from: u32, replica: &Replica, changes: &[Change]) -> Result<(Replica, Vec<NodeId>), Error> {
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
                 let mut probe = replica.clone();
-                probe.apply(std::slice::from_ref(c), Mode::Strict).ok()?;
+                probe.apply(std::slice::from_ref(c), Mode::Strict)?;
             }
         }
         let mut next = replica.clone();
-        let applied = next.apply(changes, Mode::Lenient).ok()?;
-        next.check(&applied.touched).ok()?;
-        (next.document().node_count() <= self.limits.max_nodes).then_some((next, applied.deleted))
+        let applied = next.apply(changes, Mode::Lenient)?;
+        next.check(&applied.touched)?;
+        if next.document().node_count() > self.limits.max_nodes {
+            return Err(Error::Invalid(format!("more than {} layers", self.limits.max_nodes)));
+        }
+        crate::attachments::validate(replica.document(), next.document(), changes, false, self.reads(from).comment_attachments)?;
+        Ok((next, applied.deleted))
     }
 
     fn branch_create(&mut self, from: u32, req: NewBranch) -> Vec<Outgoing> {
@@ -1244,16 +1254,18 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let Some((base, _)) = self.apply_branch(&self.state, &base_diff) else {
-            return self.branch_reject(from, &id, "branch base couldn't be applied");
+        let (base, _) = match self.apply_branch(from, &self.state, &base_diff) {
+            Ok(applied) => applied,
+            Err(e) => return self.branch_reject(from, &id, e.to_string()),
         };
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
             || !self.branch_node_ids_ok(from, &head_diff, &[base.document()], None)
         {
             return self.branch_reject(from, &id, "branch uses an id outside your id space");
         }
-        let Some((head, _)) = self.apply_branch(&base, &head_diff) else {
-            return self.branch_reject(from, &id, "branch edits couldn't be applied");
+        let (head, _) = match self.apply_branch(from, &base, &head_diff) {
+            Ok(applied) => applied,
+            Err(e) => return self.branch_reject(from, &id, e.to_string()),
         };
         if self.branch_entries_ok(from, base.document(), &head_diff, head.document(), &[self.state.document()], None).is_none() {
             return self.branch_reject(from, &id, "branch uses an entry id outside your id space");
@@ -1297,8 +1309,9 @@ impl Server {
         if !self.branch_node_ids_ok(from, changes, &existing, Some(&branch.deleted)) {
             return self.branch_reject(from, id, "branch edit uses a node id outside your id space");
         }
-        let Some((next, deleted)) = self.apply_branch(&branch.head, changes) else {
-            return self.branch_reject(from, id, "branch edit couldn't be applied");
+        let (next, deleted) = match self.apply_branch(from, &branch.head, changes) {
+            Ok(applied) => applied,
+            Err(e) => return self.branch_reject(from, id, e.to_string()),
         };
         let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
         let Some(entries) = self.branch_entries_ok(from, branch.head.document(), changes, next.document(), &existing, Some(&branch.removed)) else {
@@ -1359,11 +1372,13 @@ impl Server {
         {
             return self.branch_reject(from, id, "branch update uses a node id outside your id space");
         }
-        let Some((next_base, _)) = self.apply_branch(&branch.base, base_changes) else {
-            return self.branch_reject(from, id, "branch base update couldn't be applied");
+        let (next_base, _) = match self.apply_branch(from, &branch.base, base_changes) {
+            Ok(applied) => applied,
+            Err(e) => return self.branch_reject(from, id, e.to_string()),
         };
-        let Some((next_head, deleted)) = self.apply_branch(&branch.head, head_changes) else {
-            return self.branch_reject(from, id, "branch head update couldn't be applied");
+        let (next_head, deleted) = match self.apply_branch(from, &branch.head, head_changes) {
+            Ok(applied) => applied,
+            Err(e) => return self.branch_reject(from, id, e.to_string()),
         };
         if self
             .branch_entries_ok(
@@ -1597,8 +1612,9 @@ impl Server {
         if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
             return reject("the version uses a node id outside your id space");
         }
-        let Some((doc, _)) = self.apply_branch(&b.base, &v.diff) else {
-            return reject("the version couldn't be applied");
+        let (doc, _) = match self.apply_branch(from, &b.base, &v.diff) {
+            Ok(applied) => applied,
+            Err(e) => return reject(&e.to_string()),
         };
         if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {
             return reject("the version uses an entry id outside your id space");

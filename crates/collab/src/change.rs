@@ -396,6 +396,7 @@ impl Change {
 /// client version announces: the server keeps the others out of everything it sends that peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reads {
+    pub comment_attachments: bool,
     /// [`DocProp::DesignReview`] ([`crate::message::DESIGN_REVIEW`]).
     pub design_review: bool,
     /// [`Entry::PluginData`] ([`crate::message::PLUGIN_DATA`]).
@@ -403,10 +404,14 @@ pub(crate) struct Reads {
 }
 
 impl Reads {
-    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true };
+    pub(crate) const ALL: Reads = Reads { comment_attachments: true, design_review: true, plugin_data: true };
 
     pub(crate) fn of(client_version: &str) -> Self {
-        Reads { design_review: crate::message::reads_design_review(client_version), plugin_data: crate::message::reads_plugin_data(client_version) }
+        Reads {
+            comment_attachments: crate::message::announces(client_version, crate::message::COMMENT_ATTACHMENTS),
+            design_review: crate::message::reads_design_review(client_version),
+            plugin_data: crate::message::reads_plugin_data(client_version),
+        }
     }
 
     /// Whether the peer can decode `change`.

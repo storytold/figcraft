@@ -11,6 +11,8 @@
 pub mod anim;
 #[cfg(feature = "attachment-gif")]
 pub mod attachment_gif;
+#[cfg(feature = "attachment-images")]
+pub mod attachment_image;
 pub mod board;
 mod board_code;
 mod board_mindmap;
