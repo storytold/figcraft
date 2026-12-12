@@ -168,7 +168,10 @@ impl Raw {
                 // As the app's clients do: a packed welcome is read before anything sees it.
                 let mut m = message::decode(&b, usize::MAX).unwrap();
                 message::unpack(&mut m, usize::MAX).unwrap();
-                return m;
+                // The upload limit sent ahead of a welcome is a setting, not part of what tests read.
+                if !matches!(m, ServerMsg::UploadLimit(_)) {
+                    return m;
+                }
             }
         }
     }

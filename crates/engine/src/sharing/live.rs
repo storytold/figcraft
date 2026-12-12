@@ -201,6 +201,22 @@ impl Live {
         self.info.as_ref().map(|i| i.role)
     }
 
+    /// The most encoded bytes one edit may take on this connection: what the host advertised;
+    /// else the hosting file size plus a MiB for its envelope; else, for a guest before hosting
+    /// info arrives, the default public file budget.
+    pub(crate) fn upload_limit(&self) -> u64 {
+        let private_limit = figcraft_collab::Limits::default().max_message_bytes as u64;
+        self.upload_limit.unwrap_or_else(|| {
+            self.hosting.as_ref().map_or_else(
+                || if self.role() == Some(Role::Host) { private_limit } else { 17 << 20 },
+                |host| {
+                    let limit = host.max_file_mb.saturating_add(1).saturating_mul(1 << 20);
+                    if host.open { limit } else { limit.max(private_limit) }
+                },
+            )
+        })
+    }
+
     /// The session's invite link and WebSocket URL as `collab.peers` gives them. A file shared
     /// on the local network gives the ones that go with the code shown: the session's own link
     /// and URL are the edit way in, and a view-only share must not hand them out. Otherwise the

@@ -457,6 +457,31 @@ fn a_session_that_cant_go_on_stays_on_its_tab_and_merges_when_it_joins_again() {
 }
 
 #[test]
+fn offline_posts_that_exceed_the_upload_limit_together_open_beside_the_file() {
+    let mut room = Room::new(base(), 1, 7);
+    let tabs = room.s(0).docs.len();
+    room.disconnect(0);
+    room.event(0, Event::Status(Status::Failed { reason: "gone".into() }));
+    // Each post fits the limit on its own; together they don't (two images: the same one is kept once).
+    for size in [600 << 10, 610 << 10] {
+        let post = json!({"x": 0, "y": 0, "attachments": [crate::live_upload_tests::gif_attachment(size)]});
+        room.s(0).execute("comment.add", &post).unwrap();
+    }
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed;
+    room.event(0, Event::Sync(ServerMsg::UploadLimit(1 << 20)));
+    room.welcome_as(0, resumed);
+    room.settle();
+    room.check();
+    assert!(room.server.document().comments.is_empty(), "nothing too large was sent");
+    let s = room.s(0);
+    assert_eq!(s.live().status, Status::Live, "still connected");
+    assert_eq!(s.docs.len(), tabs + 1);
+    assert_eq!(s.docs.last().unwrap().doc.comments.len(), 2, "the posts are in the offline copy");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("1 MiB live upload limit")), "{:?}", s.message);
+}
+
+#[test]
 fn the_same_thing_changed_both_ways_keeps_the_others_and_opens_your_version_beside_it() {
     let mut room = Room::new(base(), 2, 7);
     let (f, r) = frame_and_rect(room.server.document());

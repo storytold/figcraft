@@ -94,7 +94,7 @@ fn a_session_this_app_hosts_uploads_nothing() {
     assert!(s.live_summary()["upload"].is_null());
 }
 
-fn gif_attachment(size: usize) -> Value {
+pub(crate) fn gif_attachment(size: usize) -> Value {
     use base64::Engine as _;
     // A complete single-pixel GIF padded with valid GIF comment data.
     let mut gif = b"GIF89a".to_vec();
@@ -112,10 +112,10 @@ fn guest(limit: u64) -> (crate::Session, std::sync::Arc<std::sync::Mutex<crate::
     doc.repair();
     let (server, me, welcome) = serve(&doc);
     s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
-    push(
-        &script,
-        vec![Event::Welcome { info: info(Role::Guest, me), peers: vec![] }, welcome, Event::Sync(figcraft_collab::ServerMsg::UploadLimit(limit))],
-    );
+    // The limit comes ahead of the welcome, and may arrive in an earlier poll.
+    push(&script, vec![Event::Sync(figcraft_collab::ServerMsg::UploadLimit(limit))]);
+    s.live_poll();
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, me), peers: vec![] }, welcome]);
     s.live_poll();
     (s, script, server, me)
 }

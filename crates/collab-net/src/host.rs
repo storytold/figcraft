@@ -141,6 +141,7 @@ impl Host {
             resume: None,
         };
         let (me, outs) = server.join(hello).map_err(|r| io::Error::other(format!("{r:?}")))?;
+        inbox.push(Event::Sync(ServerMsg::UploadLimit(cfg.limits.max_client_message as u64)));
         // The host's window syncs through its own client too: its welcome carries the document.
         for o in outs {
             match o {
@@ -151,7 +152,6 @@ impl Host {
                 _ => {}
             }
         }
-        inbox.push(Event::Sync(ServerMsg::UploadLimit(cfg.limits.max_client_message as u64)));
         let me = server.peers().find(|p| p.client_id == me).cloned().ok_or_else(|| io::Error::other("the host didn't join its own session"))?;
         let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token, comment: cfg.comment_token };
         let local = Local { file: cfg.file, server, id: me.client_id, inbox };

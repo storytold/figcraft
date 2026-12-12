@@ -574,7 +574,9 @@ impl Session {
     /// ways, or layers `client` can't make) leaves the server's as it is, and your whole version opens
     /// beside it, unsaved, so nothing is lost.
     fn live_merge_offline_work(&mut self, id: SessionId, uid: u64, client: &mut Client) -> Option<ClientMsg> {
-        let held = self.live.sessions.get(&id)?.stranded.as_ref()?;
+        let live = self.live.sessions.get(&id)?;
+        let limit = live.upload_limit();
+        let held = live.stranded.as_ref()?;
         let local = self.docs.iter().find(|d| d.uid == uid)?.doc.clone();
         let name = local.name.clone();
         let plan = merge::plan(held.confirmed.document(), &local, client.document()).ok();
@@ -586,9 +588,12 @@ impl Session {
         let me = u64::from(client.id());
         let own = mine.is_some_and(|m| m.iter().all(|c| !matches!(c, Change::Create { id, .. } if id.0 >> 32 != me)));
         let merged = plan.as_ref().filter(|_| own).and_then(|p| p.merge(client.document(), Side::Branch, &|_| Some(Side::Main)).ok());
+        let mut too_large = false;
         let sent = merged.and_then(|(mut doc, touched)| {
             doc.mark_dirty(touched);
-            client.edit_with(&doc, Some("Changes made while disconnected")).ok()
+            // Sized before the client takes it in: a batch the server can't receive would end the connection.
+            too_large = client.edit_size(&doc).is_ok_and(|size| size as u64 > limit);
+            (!too_large).then(|| client.edit_with(&doc, Some("Changes made while disconnected")).ok()).flatten()
         });
         if sent.is_some() && plan.is_some_and(|p| p.conflicts.is_empty()) {
             self.message = Some(format!("Reconnected to {name}. What you changed while disconnected is in the file"));
@@ -598,9 +603,16 @@ impl Session {
         let copy_name = format!("{name} (offline copy)");
         Arc::make_mut(&mut copy.doc).name.clone_from(&copy_name);
         self.docs.push(copy);
-        self.message = Some(format!(
-            "Reconnected to {name}. Some of what you changed while disconnected couldn't go in: your whole version is open beside it as “{copy_name}”"
-        ));
+        self.message = Some(if too_large {
+            format!(
+                "Reconnected to {name}. What you changed while disconnected exceeds the {} MiB live upload limit, so none of it went in: your whole version is open beside it as “{copy_name}”",
+                limit >> 20
+            )
+        } else {
+            format!(
+                "Reconnected to {name}. Some of what you changed while disconnected couldn't go in: your whole version is open beside it as “{copy_name}”"
+            )
+        });
         sent.flatten()
     }
 

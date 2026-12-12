@@ -439,10 +439,10 @@ impl<B: Backend> Hub<B> {
                 let old = room.ids.insert(id, conn).filter(|old| *old != conn);
                 self.backend.changed(&file, &mut room.server);
                 // The newcomer learns how it is shown, then where everyone is.
-                let mut more = if packed { packed_welcome(outs) } else { outs };
-                if upload_limit {
-                    more.push(Outgoing::To(id, ServerMsg::UploadLimit(self.max_client_message as u64)));
-                }
+                // The upload limit goes ahead of the welcome: the guest may post as soon as it is in.
+                let mut more: Vec<Outgoing> =
+                    upload_limit.then_some(Outgoing::To(id, ServerMsg::UploadLimit(self.max_client_message as u64))).into_iter().collect();
+                more.extend(if packed { packed_welcome(outs) } else { outs });
                 if let Some(me) = room.server.peers().find(|p| p.client_id == id) {
                     more.push(Outgoing::To(id, ServerMsg::PeerJoined(me.clone())));
                 }

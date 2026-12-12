@@ -32,7 +32,7 @@ pub const COMMENTS: &str = "comments";
 
 /// The peer retains attachment lists when it writes back a comment thread.
 pub const COMMENT_ATTACHMENTS: &str = "comment-attachments";
-/// The peer reads the transport receive limit sent after its welcome.
+/// The peer reads the transport receive limit sent ahead of its welcome.
 pub const UPLOAD_LIMIT: &str = "upload-limit";
 
 /// The word a client puts in its [`Hello::client_version`] when it reads [`CatchUp::Packed`]: a
@@ -1971,7 +1971,7 @@ pub enum ServerMsg {
         done: bool,
     },
     /// Maximum encoded bytes the session transport accepts in one client message.
-    /// Sent after the welcome only to clients announcing [`UPLOAD_LIMIT`].
+    /// Sent just ahead of the welcome, only to clients announcing [`UPLOAD_LIMIT`].
     UploadLimit(u64),
 }
 

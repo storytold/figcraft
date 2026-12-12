@@ -158,11 +158,15 @@ impl Raw {
         r
     }
 
-    /// The next server message; `None` once the connection closed.
+    /// The next server message, past the upload limit sent ahead of the welcome; `None` once the
+    /// connection closed.
     fn next(&mut self) -> Option<ServerMsg> {
         loop {
             match self.0.read() {
-                Ok(Message::Binary(b)) => return Some(message::decode(&b, 64 << 20).unwrap()),
+                Ok(Message::Binary(b)) => match message::decode(&b, 64 << 20).unwrap() {
+                    ServerMsg::UploadLimit(_) => {}
+                    m => return Some(m),
+                },
                 Ok(Message::Close(_)) | Err(_) => return None,
                 Ok(_) => {}
             }
@@ -543,9 +547,15 @@ fn too_many_connections_are_turned_away() {
 fn comment_upload_limit_reaches_the_host_and_guest() {
     let (mut host, mut hp, invite) = start_with(NetLimits { max_client_message: 4096, ..fast_limits() }, Limits::default());
     let (_guest, mut gp) = join(&invite, "Ada");
-    let advertised = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Sync(ServerMsg::UploadLimit(4096))));
+    let limit_at = |events: &[Event]| events.iter().position(|e| matches!(e, Event::Sync(ServerMsg::UploadLimit(4096))));
+    let welcome_at = |events: &[Event]| events.iter().position(|e| matches!(e, Event::Sync(ServerMsg::Welcome { .. })));
+    let advertised = |events: &[Event]| limit_at(events).is_some() && welcome_at(events).is_some();
     gp.wait("the transport upload limit", advertised);
     hp.wait("the transport upload limit", advertised);
+    // Ahead of the welcome: a guest knows it before it can post.
+    for events in [&gp.events, &hp.events] {
+        assert!(limit_at(events) < welcome_at(events), "{events:#?}");
+    }
     host.stop();
 }
 

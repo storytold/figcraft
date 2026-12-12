@@ -62,18 +62,7 @@ impl Session {
             client.edit_size(&ds.doc)
         }
         .map_err(|e| bad(cmd, e.to_string()))?;
-        // Public servers allow the advertised file size plus a MiB for its envelope. Until
-        // hosting info arrives, a guest uses the default public file budget.
-        let private_limit = figcraft_collab::Limits::default().max_message_bytes as u64;
-        let limit = live.upload_limit.unwrap_or_else(|| {
-            live.hosting.as_ref().map_or_else(
-                || if live.role() == Some(super::Role::Host) { private_limit } else { 17 << 20 },
-                |host| {
-                    let limit = host.max_file_mb.saturating_add(1).saturating_mul(1 << 20);
-                    if host.open { limit } else { limit.max(private_limit) }
-                },
-            )
-        });
+        let limit = live.upload_limit();
         if size as u64 > limit {
             return Err(bad(cmd, format!("this post exceeds the {} MiB live upload limit after encoding; use smaller images", limit >> 20)));
         }
