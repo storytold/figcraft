@@ -81,6 +81,13 @@ pub(super) fn sort_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(CMD, "by must be color, author or stamps")),
     };
     let mut ids = req_targets(CMD, s, p)?;
+    if p.get("ids").is_none_or(Value::is_null) && p.get("id").is_none_or(Value::is_null) {
+        // A marquee over stamped stickies selects their stamps too: those go with their stickies.
+        let doc = s.doc()?;
+        let stickies: BTreeSet<NodeId> =
+            ids.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| matches!(n.board, Some(BoardItem::Sticky { .. })))).collect();
+        ids.retain(|id| !doc.node(*id).and_then(|n| n.board.as_ref()?.stuck_on()?).is_some_and(|on| stickies.contains(&on)));
+    }
     let mut seen = BTreeSet::new();
     ids.retain(|id| seen.insert(*id));
     if ids.len() < 2 {
@@ -105,8 +112,11 @@ pub(super) fn sort_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let key = match by.as_str() {
             "color" => Key::Color(
+                // The colour it shows: its topmost visible solid fill.
                 n.fills
                     .iter()
+                    .rev()
+                    .filter(|f| f.visible)
                     .find_map(Paint::solid_color)
                     .map(|c| BOARD_COLORS.iter().find(|(_, color)| *color == c).map_or_else(|| c.to_css_hex(), |(name, _)| name.to_string())),
             ),

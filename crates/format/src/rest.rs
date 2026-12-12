@@ -956,9 +956,10 @@ impl<'a> Ctx<'a> {
             let on = if figcraft_doc::stamp_holder(doc, parent) {
                 Some(parent)
             } else {
-                let targets = beside.entry(parent).or_insert_with(|| figcraft_doc::StampTargets::new(doc, parent));
+                let root = figcraft_doc::stamp_search_root(doc, parent);
+                let targets = beside.entry(root).or_insert_with(|| figcraft_doc::StampTargets::new(doc, root));
                 match doc.world_bounds(id).map(|b| b.center()) {
-                    Some(middle) => targets.find(middle, &mut budget).unwrap_or_else(|| {
+                    Some(middle) => targets.find_for(doc, id, middle, &mut budget).unwrap_or_else(|| {
                         unresolved += 1;
                         None
                     }),

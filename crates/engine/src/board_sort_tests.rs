@@ -74,7 +74,12 @@ fn board_sort_validates_targets_and_syncs_the_section() {
     let b = id(&s.execute("board.sticky", &json!({"x": 400, "author": false})).unwrap(), "id");
     let stamp = id(&s.execute("board.stamp", &json!({"x": 36, "y": 50})).unwrap(), "id");
     let count = s.doc().unwrap().nodes().count();
-    for params in [json!({"by": "author", "ids": [a, stamp]}), json!({"by": "color", "ids": [a,a]}), json!({"by":"size","ids":[a,b]})] {
+    for params in [
+        json!({"by": "author", "ids": [a, stamp]}),
+        json!({"by": "author", "ids": [a, b, stamp]}),
+        json!({"by": "color", "ids": [a,a]}),
+        json!({"by":"size","ids":[a,b]}),
+    ] {
         assert!(s.execute("board.sort", &params).is_err());
         assert_eq!(s.doc().unwrap().nodes().count(), count);
     }
@@ -91,6 +96,54 @@ fn board_sort_validates_targets_and_syncs_the_section() {
     for note in [a, b] {
         assert_eq!(doc.get(note).unwrap().parent, Some(groups[0]));
     }
+    // Without ids, a selection taking a selected sticky's stamp (a marquee's) sorts the stickies.
+    s.set_selection(vec![a, b, stamp]);
+    let section = id(&s.execute("board.sort", &json!({"by": "stamps"})).unwrap(), "id");
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.get(section).unwrap().children.len(), 2);
+    assert_eq!(on(&s, stamp), Some(a));
+}
+
+#[test]
+fn board_sort_by_color_takes_the_colour_a_sticky_shows() {
+    let mut s = board();
+    let a = id(&s.execute("board.sticky", &json!({"color": "yellow"})).unwrap(), "id");
+    let b = id(&s.execute("board.sticky", &json!({"x": 400, "color": "blue"})).unwrap(), "id");
+    let paint = |name| figcraft_color::Paint::solid(figcraft_doc::board_color(name).unwrap());
+    let mut hidden = paint("yellow");
+    hidden.visible = false;
+    // Blue covering yellow on one, a hidden yellow over blue on the other: both show blue.
+    s.doc_mut().unwrap().get_mut(a).unwrap().fills = vec![paint("yellow"), paint("blue")];
+    s.doc_mut().unwrap().get_mut(b).unwrap().fills = vec![paint("blue"), hidden];
+    let section = id(&s.execute("board.sort", &json!({"by": "color", "ids": [a, b]})).unwrap(), "id");
+    let doc = s.doc().unwrap();
+    let groups = &doc.get(section).unwrap().children;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(doc.get(groups[0]).unwrap().name, "blue");
+}
+
+#[test]
+fn board_sort_lets_a_stamp_dragged_into_another_group_stick_there() {
+    let mut s = board();
+    let a = id(&s.execute("board.sticky", &json!({})).unwrap(), "id");
+    let b = id(&s.execute("board.sticky", &json!({"x": 400})).unwrap(), "id");
+    let stamp = id(&s.execute("board.stamp", &json!({"x": 100, "y": 100})).unwrap(), "id");
+    s.execute("board.sort", &json!({"by": "stamps", "ids": [a, b]})).unwrap();
+    let doc = s.doc().unwrap();
+    assert_ne!(doc.get(a).unwrap().parent, doc.get(b).unwrap().parent);
+    // A drag keeps the stamp in its group: it lands on b, in the other group.
+    let to = doc.world_bounds(b).unwrap().center();
+    // x and y are in the section's space (a group has none of its own).
+    let section = doc.get(doc.get(stamp).unwrap().parent.unwrap()).unwrap().parent.unwrap();
+    let local = doc.world_transform(section).inverse() * to;
+    s.execute("node.set", &json!({"id": stamp, "props": {"x": local.x - 20.0, "y": local.y - 20.0}})).unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.world_bounds(b).unwrap().contains(doc.world_bounds(stamp).unwrap().center()));
+    assert_eq!(on(&s, stamp), Some(b));
+    s.execute("board.sort", &json!({"by": "stamps", "ids": [a, b]})).unwrap();
+    let doc = s.doc().unwrap();
+    let group = |id| doc.get(doc.get(id).unwrap().parent.unwrap()).unwrap().name.clone();
+    assert_eq!((group(a), group(b)), ("0 stamps".to_string(), "1 stamp".to_string()));
 }
 
 fn on(s: &crate::Session, stamp: figcraft_doc::NodeId) -> Option<figcraft_doc::NodeId> {

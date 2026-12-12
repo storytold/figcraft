@@ -1105,8 +1105,10 @@ one undo step and returns the ids it made:
   board).
 - `board.sort {by: color|author|stamps, ids?}` → `{id}` moves two or more stickies on the current
   board page into a new section to their right. Each colour, author or attached stamp count
-  (including zero) gets a labelled group. Omit `ids` to sort the selection, or use **Sort** in
-  the bar above the selected stickies. One undo restores their original positions.
+  (including zero) gets a labelled group; a colour is the one a sticky shows. Omit `ids` to sort
+  the selection (stamps and stickers on the selected stickies may be selected too; they go with
+  their stickies), or use **Sort** in the bar above the selected stickies. Given `ids` must all be
+  stickies. One undo restores their original positions.
 - `board.stack {ids?}` → `{id, count, stickies}`: the stickies and sticky stacks given (or
   selected) as one stack (`{type: stack, layout?: fan}`) where the first one is: a frame holding the
   stickies, bottom first, piled 6 units below and right of each other, with a badge counting them
