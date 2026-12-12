@@ -980,8 +980,14 @@ pub fn as_focused<R>(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp
     let id = if app.windows.exists(app.windows.focused) { app.windows.focused } else { 0 };
     let files_before = app.session.docs.len();
     if id == 0 {
+        let before = app.session.ds().ok().map(|d| d.uid);
         let r = f(app);
         settle(app, ctx, files_before);
+        // Another window's file went to that window: the main window keeps the tab it showed.
+        if !app.session.ds().is_ok_and(|d| app.shows(d.uid)) {
+            show_own(app, before);
+            app.observe_presentation();
+        }
         return Some(r);
     }
     let e = enter(app, id)?;

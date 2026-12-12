@@ -3023,7 +3023,6 @@ dependencies = [
  "craft-atomic",
  "craft-automation",
  "craft-control",
- "craft-keymap",
  "craft-menu",
  "craft-nightly",
  "craft-settings",

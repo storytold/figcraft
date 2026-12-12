@@ -498,10 +498,11 @@ pub fn known_recent_files(app: &FigApp) -> Vec<RecentFile> {
         .collect()
 }
 
-/// Have the Home screen's reader look at the recent files again, on its own thread.
+/// Have the Home screen's reader look at the recent files again now, on its own thread.
 pub fn read_recent_files(app: &mut FigApp, ctx: &egui::Context) {
     let paths: Vec<String> = crate::home_recents::listed(&app.session.prefs.recent_files).cloned().collect();
     let time = ctx.input(|i| i.time);
+    app.ui.home_view.recents.ask_again();
     app.ui.home_view.recents.refresh(ctx, &paths, time);
 }
 

@@ -2,7 +2,6 @@
 //! model, with the labels, shortcuts, states, recent files and plugins the in-window main menu
 //! shows (`figcraft_ui_egui::menus`), so the system bar and the window's menu list the same commands.
 
-use craft_keymap::{Key, Mods};
 use craft_menu::{Chord, CommandRef, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, Node};
 use figcraft_engine::catalog::{MENU, SEP};
 use figcraft_ui_egui::FigApp;
@@ -71,16 +70,25 @@ fn editing(app: &FigApp) -> bool {
     app.ui.keyboard_taken || app.session.ds().is_ok_and(|d| d.text_edit.is_some())
 }
 
-/// The Edit commands a text being edited takes as its own.
-const TEXT_COMMANDS: [&str; 6] = ["edit.undo", "edit.redo", "edit.cut", "edit.copy", "edit.paste", "select.all"];
+/// The key a text being edited does each of Edit's text commands with.
+fn text_key(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "edit.undo" => "Cmd+Z",
+        "edit.redo" => "Shift+Cmd+Z",
+        "edit.cut" => "Cmd+X",
+        "edit.copy" => "Cmd+C",
+        "edit.paste" => "Cmd+V",
+        "select.all" => "Cmd+A",
+        _ => return None,
+    })
+}
 
-/// Whether `it` is greyed while text is edited: craft-menu sends a click on one of
-/// [`TEXT_COMMANDS`] to the text as its key when that key is one a text field reads; without such
-/// a key (none, or one the person changed it to) the click would act on the document instead.
+/// Whether `it` is greyed while text is edited: craft-menu sends a click on one of Edit's text
+/// commands to the text as a press of its key, so it does what it says only with its own text key
+/// ([`text_key`]). With none, the click would act on the document; with another (Cut given ⌘Z), the
+/// text would do another thing.
 fn greyed_while_editing(it: &Item) -> bool {
-    const CLIPBOARD: [Chord; 3] = [Chord::new(Mods::CMD, Key::C), Chord::new(Mods::CMD, Key::X), Chord::new(Mods::CMD, Key::V)];
-    let text_key = |c: &Chord| CLIPBOARD.contains(c) || craft_keymap::text_editing_chords(craft_keymap::Platform::Mac).contains(c);
-    TEXT_COMMANDS.contains(&it.command.id.as_str()) && !it.shortcut.as_ref().is_some_and(text_key)
+    text_key(&it.command.id).is_some_and(|key| it.shortcut != Chord::parse(key).ok())
 }
 
 /// Run a chosen item.
@@ -246,19 +254,19 @@ mod tests {
     /// While text is edited, Edit's text commands stay available only with a key a text field reads,
     /// which craft-menu sends to the text; without one a click would act on the document.
     #[test]
-    fn edit_text_commands_without_a_text_key_are_greyed_while_editing() {
-        use craft_keymap::{Key, Mods};
+    fn edit_text_commands_without_their_text_key_are_greyed_while_editing() {
         use craft_menu::{Chord, Item};
-        let cut = |key: Option<Chord>| {
+        let cut = |key: Option<&str>| {
             let it = Item::new("edit.cut", "Cut");
-            super::greyed_while_editing(&match key {
+            super::greyed_while_editing(&match key.map(|k| Chord::parse(k).expect("a chord")) {
                 Some(c) => it.shortcut(c),
                 None => it,
             })
         };
-        assert!(!cut(Some(Chord::new(Mods::CMD, Key::X))), "⌘X reaches the text");
+        assert!(!cut(Some("Cmd+X")), "⌘X cuts the text");
         assert!(cut(None), "no key: greyed");
-        assert!(cut(Some(Chord::new(Mods::CMD, Key::U))), "a key a text field doesn't read: greyed");
+        assert!(cut(Some("Cmd+U")), "a key a text field doesn't read: greyed");
+        assert!(cut(Some("Cmd+Z")), "another text command's key would undo: greyed");
         assert!(!super::greyed_while_editing(&Item::new("edit.duplicate", "Duplicate")), "not a text command");
     }
 

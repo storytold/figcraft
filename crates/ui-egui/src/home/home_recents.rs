@@ -503,6 +503,12 @@ impl Recents {
         }
     }
 
+    /// Have the next [`Recents::refresh`] ask for every file again, however recently it was asked
+    /// (a file still being looked at is not asked twice).
+    pub(crate) fn ask_again(&mut self) {
+        self.files.values_mut().for_each(|k| k.asked = false);
+    }
+
     /// Take in what the reader found since, without asking it anything (nothing before it was
     /// first asked). `time`: the input time.
     pub(crate) fn poll(&mut self, ctx: &egui::Context, time: f64) {

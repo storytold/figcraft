@@ -935,3 +935,27 @@ fn a_file_of_another_window_chosen_outside_a_frame_stays_shown() {
     assert_eq!(app.session.ds().unwrap().uid, a2, "the main window shows A2");
     assert_eq!(app.windows.focused, 0, "and has the focus");
 }
+
+/// Asserts the main window, with the focus, keeps the tab it showed when a menu outside the
+/// windows shows another window's file there.
+#[test]
+fn the_main_window_keeps_its_tab_when_another_windows_file_is_chosen() {
+    let mut s = Session::empty();
+    for n in ["A1", "A2", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 2})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    app.session.active = 1;
+    frame(&ctx, &mut app, false);
+    let a2 = app.session.docs[1].uid;
+    assert_eq!(app.session.ds().unwrap().uid, a2);
+    app.windows.focused = 0;
+    crate::windows::as_focused(&mut app, &ctx, |app| app.session.active = 2);
+    assert_eq!(app.windows.focused, w, "B's window has the focus");
+    assert_eq!(app.session.ds().unwrap().uid, a2, "the main window still shows A2");
+}
