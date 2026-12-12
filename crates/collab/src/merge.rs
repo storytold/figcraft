@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::change::{Change, DocProp, Entry, Json, Prop};
-use crate::replica::{Mode, Positions, Replica, create_change};
+use crate::replica::{Mode, Positions, Replica, create_change_restoring};
 use crate::{Error, diff};
 
 /// One side of a merge.
@@ -550,10 +550,10 @@ impl Plan {
                 && by != from
             {
                 // `into` deleted the layer and `from`'s edits win: bring back what it deleted (as
-                // it was in the base), then `from`'s edits apply to it.
+                // it was in the base, identity and token included), then `from`'s edits apply.
                 for n in self.base.document().subtree(*id) {
                     if let Some(node) = self.base.document().node(n).filter(|_| !into.contains(n)) {
-                        batch.push(create_change(node, self.base.key(n))?);
+                        batch.push(create_change_restoring(node, self.base.key(n))?);
                     }
                 }
             }

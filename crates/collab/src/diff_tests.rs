@@ -290,28 +290,61 @@ fn a_tokenless_creation_replays_to_the_same_guid_everywhere() {
     assert_eq!(back1, back2);
 }
 
-/// A legacy document's layers carry no token (`ZERO`): their snapshot creations carry no `Guid`
-/// property either, so replaying derives a real token per layer — nonzero, the same on every
-/// replay, and different across layers — instead of pinning them all to the shared zero.
+/// A snapshot is an identity-exact serialization: a legacy (tokenless) document's layers keep
+/// their explicit zero tokens through snapshot → restore → snapshot, exactly as a server holds
+/// them. Derivation is only for creations that arrive genuinely tokenless from elsewhere.
 #[test]
-fn a_tokenless_snapshot_replays_to_derived_nonzero_tokens() {
+fn a_legacy_snapshot_round_trips_with_its_zero_tokens() {
     let (a, _, _, _) = setup();
     let mut legacy = a.document().clone();
     for id in legacy.ids().collect::<Vec<_>>() {
         legacy.node_mut(id).unwrap().guid = figcraft_doc::NodeGuid::ZERO;
     }
-    let snap = Replica::new(legacy).snapshot().unwrap();
+    let snap = Replica::new(legacy.clone()).snapshot().unwrap();
     assert!(
-        snap.iter().all(|c| !matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
-        "no token property rides along: {snap:?}"
+        snap.iter().any(|c| matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _) | *p == Prop::Guid))),
+        "the zero token travels explicitly in a snapshot: {snap:?}"
     );
-    let one = Replica::from_snapshot(snap.clone()).unwrap();
-    let two = Replica::from_snapshot(snap).unwrap();
+    let back = Replica::from_snapshot(snap.clone()).unwrap();
+    assert_eq!(back.document(), &legacy, "restore reproduces the tokenless document exactly");
+    assert_eq!(back.snapshot().unwrap(), snap, "snapshot again is the same snapshot");
+}
+
+/// A snapshot that arrives genuinely tokenless (built by a pre-token peer, token properties
+/// stripped) derives a real token per layer on replay: nonzero, the same on every replay, and
+/// different across layers. Once derived, the token travels as a property: editing the layer
+/// and snapshotting again keeps it (never re-derived from changed content).
+#[test]
+fn a_truly_tokenless_snapshot_replays_to_derived_tokens() {
+    let (a, _, frame, _) = setup();
+    let snap = a.snapshot().unwrap();
+    let stripped: Vec<Change> = snap
+        .iter()
+        .map(|c| match c {
+            Change::Create { id, kind, parent, position, props } => Change::Create {
+                id: *id,
+                kind: kind.clone(),
+                parent: *parent,
+                position: position.clone(),
+                props: props.iter().filter(|(p, _)| *p != Prop::Guid).cloned().collect(),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    let one = Replica::from_snapshot(stripped.clone()).unwrap();
+    let two = Replica::from_snapshot(stripped).unwrap();
     assert_eq!(one, two, "replaying the same tokenless snapshot agrees with itself");
     let guids: Vec<_> = one.document().nodes().map(|n| n.guid).collect();
     assert!(guids.iter().all(|g| !g.is_zero()), "derived, not the shared zero: {guids:?}");
     let distinct: std::collections::BTreeSet<_> = guids.iter().collect();
     assert_eq!(distinct.len(), guids.len(), "each layer derives its own token: {guids:?}");
+
+    // The derived token is carried, not re-derived: rename the frame, snapshot, restore.
+    let derived = one.document().node(frame).unwrap().guid;
+    let mut renamed = one.clone();
+    renamed.document_mut().node_mut(frame).unwrap().name = "Renamed".into();
+    let back = Replica::from_snapshot(renamed.snapshot().unwrap()).unwrap();
+    assert_eq!(back.document().node(frame).unwrap().guid, derived, "carried, not re-derived from new content");
 }
 
 #[test]

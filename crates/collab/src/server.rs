@@ -14,7 +14,7 @@ use crate::message::{
     Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments,
     reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_signals,
 };
-use crate::replica::{Mode, Replica, create_change};
+use crate::replica::{Mode, Replica, create_change_restoring};
 use crate::{Error, Limits, diff, docprops, same_secret};
 
 /// A message for the transport to deliver.
@@ -1061,7 +1061,9 @@ impl Server {
             while let Some(d) = stack.pop() {
                 let Some(n) = doc.node(d) else { continue };
                 if restored.insert(d) {
-                    nodes.push(create_change(n, self.state.key(d))?);
+                    // A repair restoring a deleted subtree is authoritative: the layers come
+                    // back with their tokens explicit (zero included), never re-derived.
+                    nodes.push(create_change_restoring(n, self.state.key(d))?);
                     stack.extend(n.children.iter().rev());
                 }
             }

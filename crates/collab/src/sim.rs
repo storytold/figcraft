@@ -73,6 +73,10 @@ pub struct Sim {
     /// Each client's id at the server and its first hello (to reconnect with).
     ids: Vec<u32>,
     hellos: Vec<Hello>,
+    /// The client_version each client's *active* connection announced at its last successful
+    /// join — unlike `hellos`, which `set_version` rewrites for the next reconnect, so a client
+    /// still connected as an older build isn't judged by the version it hasn't rejoined with.
+    active_versions: Vec<String>,
     online: Vec<bool>,
     up: Vec<Link>,
     down: Vec<Link>,
@@ -120,6 +124,7 @@ impl Sim {
             clients: Vec::new(),
             ids: Vec::new(),
             hellos: Vec::new(),
+            active_versions: Vec::new(),
             online: Vec::new(),
             up: Vec::new(),
             down: Vec::new(),
@@ -157,6 +162,7 @@ impl Sim {
             let welcome: ServerMsg = message::decode(&message::encode(&welcome)?, limits.max_message_bytes)?;
             sim.clients.push(Client::join(welcome)?);
             sim.ids.push(id);
+            sim.active_versions.push(hello.client_version.clone());
             sim.hellos.push(hello);
             sim.online.push(true);
             sim.gaps.push(Vec::new());
@@ -318,7 +324,11 @@ impl Sim {
         let hello: ClientMsg = message::decode(&message::encode(&ClientMsg::Hello(hello))?, self.limits.max_message_bytes)?;
         let ClientMsg::Hello(hello) = hello else { return Err(Error::Protocol("hello".into())) };
         let seen = self.clients.get(i).map_or(0, Client::seq);
+        let version = hello.client_version.clone();
         let (id, out) = self.server.join(hello).map_err(|m| Error::Protocol(format!("{m:?}")))?;
+        if let Some(v) = self.active_versions.get_mut(i) {
+            *v = version;
+        }
         let catch_up = out.iter().find_map(|o| match o {
             Outgoing::To(to, ServerMsg::Welcome { catch_up, .. }) if *to == id => Some(catch_up),
             _ => None,
@@ -500,11 +510,14 @@ impl Sim {
             if c.pending() > 0 || c.seq() != self.server.seq() {
                 return Err(format!("client {} at seq {} with {} pending; server at {}", c.id(), c.seq(), c.pending(), self.server.seq()));
             }
-            // A client that doesn't announce `node-guid` never sees the tokens its layers carry
-            // on the server (they are stripped from its catch-ups and edits), so its replica
-            // derives its own deterministically: convergence for it is about the design and the
-            // positions, not the tokens. Token-aware clients must still agree on every token.
-            let same = if self.hellos.get(i).is_some_and(|h| message::reads_node_guid(&h.client_version)) {
+            // A client whose *active connection* doesn't announce `node-guid` never sees the
+            // tokens its layers carry on the server (they are stripped from its catch-ups and
+            // edits), so its replica derives its own deterministically: convergence for it is
+            // about the design and the positions, not the tokens. The active connection's
+            // announced version is what counts — a version queued for the next reconnect (see
+            // `set_version`) relaxes nothing until the client actually rejoins with it.
+            // Token-aware clients must still agree on every token.
+            let same = if self.active_versions.get(i).is_some_and(|v| message::reads_node_guid(v)) {
                 c.view() == server && c.confirmed() == server
             } else {
                 same_design(c.view(), server) && same_design(c.confirmed(), server)

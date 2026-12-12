@@ -131,7 +131,11 @@ impl Replica {
         for r in roots {
             for id in self.doc.subtree(r) {
                 if let Some(n) = self.doc.node(id) {
-                    out.push(create_change(n, self.key(id))?);
+                    // A snapshot is an identity-exact serialization (catch-up, save/restore):
+                    // tokenless layers keep their explicit zero token through it, exactly as
+                    // `Server::new` holds them — derivation is only for genuinely tokenless
+                    // creations arriving from elsewhere.
+                    out.push(create_change_restoring(n, self.key(id))?);
                 }
             }
         }
@@ -369,13 +373,28 @@ impl Replica {
 /// The change that creates node `n` as it is, at position `key`: its kind, place and the
 /// properties that differ from a new node of its kind.
 pub(crate) fn create_change(n: &Node, key: &str) -> Result<Change, Error> {
-    // The blank's token is zeroed like a file from before tokens existed: a tokenless layer's
-    // creation then carries no `Guid` property at all, so replaying it derives a token (see
-    // `replay_guid`) instead of pinning every legacy layer to the shared zero token. A layer
-    // that has a token (minted, or derived on an earlier replay) differs from the blank and
-    // carries it.
+    create_change_inner(n, key, false)
+}
+
+/// [`create_change`] for a creation that brings back a layer that already existed — snapshot
+/// serialization, an undo/redo coming back, a server repair, a merge bringing a layer back: the
+/// token always travels as a property, zero included, so replay reproduces the layer's identity
+/// exactly and derivation never runs for it. (For peers that can't decode the property the
+/// server strips it as usual; their copies then derive, as any tokenless creation does.)
+pub(crate) fn create_change_restoring(n: &Node, key: &str) -> Result<Change, Error> {
+    create_change_inner(n, key, true)
+}
+
+fn create_change_inner(n: &Node, key: &str, explicit_token: bool) -> Result<Change, Error> {
+    // The blank's token is zeroed like a file from before tokens existed (unless `explicit_token`):
+    // a tokenless layer's ordinary creation then carries no `Guid` property at all, so replaying
+    // it derives a token (see `replay_guid`) instead of pinning every legacy layer to the shared
+    // zero token. A layer that has a token (minted, or derived on an earlier replay) differs
+    // from the blank and carries it either way.
     let mut blank = Node::new(n.id, n.kind.clone(), "", 0.0, 0.0);
-    blank.guid = NodeGuid::ZERO;
+    if !explicit_token {
+        blank.guid = NodeGuid::ZERO;
+    }
     let mut props = Vec::new();
     for p in Prop::FIELDS {
         if *p != Prop::Kind && p.differs(&blank, n) {

@@ -88,6 +88,32 @@ fn creates_and_deletes_invert() {
     assert!(sim.violations.is_empty(), "{:?}", sim.violations);
 }
 
+/// Undoing a deletion is a restoration, not a new creation: the layer comes back with its
+/// original token (the restoration change carries it explicitly, derivation never runs), and
+/// redoing the deletion and undoing again restores the same token again.
+#[test]
+fn undoing_a_delete_restores_the_same_token() {
+    let mut sim = Sim::new(base(), 2, 4, 5).unwrap();
+    let (_, child) = frame(&sim);
+    let guid = sim.server.document().node(child).unwrap().guid;
+    assert!(!guid.is_zero());
+    edit(&mut sim, 0, |d| {
+        d.remove(child).unwrap();
+    });
+    settle(&mut sim);
+    assert!(sim.server.document().node(child).is_none());
+    assert!(sim.undo(0, &NoRecompute).unwrap());
+    settle(&mut sim);
+    assert_eq!(sim.server.document().node(child).unwrap().guid, guid, "restoration carries the original token");
+    assert!(sim.redo(0, &NoRecompute).unwrap());
+    settle(&mut sim);
+    assert!(sim.server.document().node(child).is_none());
+    assert!(sim.undo(0, &NoRecompute).unwrap());
+    settle(&mut sim);
+    assert_eq!(sim.server.document().node(child).unwrap().guid, guid, "and again");
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
 #[test]
 fn a_created_frame_someone_built_in_stays() {
     let mut sim = Sim::new(base(), 2, 3, 5).unwrap();
