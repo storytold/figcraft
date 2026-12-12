@@ -844,8 +844,11 @@ again from each call back.
   remembers the checked scope with each layer's name for this panel/session only; the panel's
   Fix button (there is no standalone Fix command) applies to the last Check in this
   panel/session and renames only the suggested layers in that scope still carrying that name,
-  in one undo step. At most 200 findings are logged and returned in detail (the rest are
-  counted as omitted, in the log and the result); Fix can still rename omitted ones — narrow
+  in one undo step. Where the engine reports each layer's guid token, the scope remembers it
+  too and Fix renames only layers whose token is unchanged — a recreated layer reusing the id
+  is otherwise indistinguishable; layers and engines without a token keep the name/type/
+  geometry/membership checks exactly as before. At most 200 findings are logged and returned in
+  detail (the rest are counted as omitted, in the log and the result); Fix can still rename omitted ones — narrow
   the scope and Check again to see the rest. A single finding whose own details exceed the
   256 KiB byte budget stays omitted even then — narrowing the scope cannot display it, only
   the counts still show it.

@@ -112,30 +112,33 @@ struct Finding {
 type Geometry = (f64, f64, f64, f64);
 
 /// One layer as read at Fix time: (id, current name, current type, current absolute
-/// geometry, sibling order still holds).
-type Current = (u64, String, Option<String>, Option<Geometry>, bool);
+/// geometry, sibling order still holds, current engine guid token where the engine
+/// reports one).
+type Current = (u64, String, Option<String>, Option<Geometry>, bool, Option<String>);
 
 /// A [`Current`] row borrowed, for partition's lookups.
-type CurrentRef<'a> = (&'a str, Option<&'a str>, Option<Geometry>, bool);
+type CurrentRef<'a> = (&'a str, Option<&'a str>, Option<Geometry>, bool, Option<&'a str>);
 
 /// One checked layer's remembered view: (id, name at the Check, scope root id, type
 /// then, absolute geometry then, page id then, parent id where the scan saw one,
-/// sibling context then, parent's name then). Name, type and geometry ride in the
-/// same `node.get` reads the scan already makes; page and parent/siblings come from
-/// `page.list` and the scan's own parent/children lists, so recording them costs no
-/// extra calls either (a directly selected leaf's parent is resolved from a bounded
-/// page sweep at capture — see `scan`).
-type View = (u64, String, u64, Option<String>, Option<Geometry>, Option<u64>, Option<u64>, Option<Siblings>, Option<String>);
+/// sibling context then, parent's name then, engine guid token then). Name, type,
+/// geometry and guid ride in the same `node.get` reads the scan already makes; page
+/// and parent/siblings come from `page.list` and the scan's own parent/children
+/// lists, so recording them costs no extra calls either (a directly selected leaf's
+/// parent is resolved from a bounded page sweep at capture — see `scan`). The guid
+/// is `None` where the engine reported none (legacy layer, or an engine without
+/// the field — the token gate then stays off, see `partition_current`).
+type View = (u64, String, u64, Option<String>, Option<Geometry>, Option<u64>, Option<u64>, Option<Siblings>, Option<String>, Option<String>);
 
 /// A layer's place among its parent's children: (index, previous sibling id, next
 /// sibling id, parent's child count). The gate is the surviving-neighbour order, not
 /// the index itself: recorded neighbours that still sit under the parent must still
 /// precede/follow this layer — a deleted neighbour shifts the index harmlessly, a
-/// recreated layer landing on the wrong side of a surviving neighbour fails. No
-/// per-layer token exists to record instead: `crates/doc`'s `Node` has no guid/uuid
-/// field (only the allocator `id`), inspect's `NODE_KEYS` has no such key, and the
-/// `fig.guid` pluginData keys exist only on Figma-imported component mains
-/// (upstream issue #3604 tracks a stable per-layer token).
+/// recreated layer landing on the wrong side of a surviving neighbour fails. Where
+/// the engine reports a guid token (#3604) the partition's token gate is stronger —
+/// it catches even a same-slot recreation — but legacy layers and engines record
+/// no token, and there this order gate remains the only same-slot protection (see
+/// [`partition_current`]).
 type Siblings = (usize, Option<u64>, Option<u64>, usize);
 
 /// One parent's children as an ordered list plus its id->index map (see [`parent_kids`]).
@@ -419,29 +422,72 @@ impl NameCache {
     /// The name layer `id` carries now, from the same single read as [`NameCache::read`].
     fn get(&mut self, id: u64) -> Option<String> {
         match self.read(id) {
-            Read::Found(name, _, _) => Some(name),
+            Read::Found(name, _, _, _) => Some(name),
             _ => None,
         }
     }
 }
 
-/// One layer read: its name, type and geometry as found, gone (the host answered but
-/// the id is not there), or unreadable (the read itself failed).
+/// One checked layer's live read, as `scan_ids` partitions it: (name, type,
+/// geometry, guid token).
+type LayerRead = (String, Option<String>, Option<Geometry>, Option<String>);
+
+/// One layer read: its name, type, geometry and guid token as found, gone (the host
+/// answered but the id is not there), or unreadable (the read itself failed).
 #[derive(Clone, Debug, PartialEq)]
 enum Read {
-    Found(String, Option<String>, Option<Geometry>),
+    Found(String, Option<String>, Option<Geometry>, Option<String>),
     Gone,
     Failed,
 }
 
-/// Reads layer `id` in one `node.get` (name, type and absolute geometry ride along free).
+/// The all-zero guid: how a layer without a token answers where the field exists at
+/// all. Absence and this sentinel both normalize to no token (`None`).
+const ZERO_GUID: &str = "00000000000000000000000000000000";
+
+/// The guid token a `node.get` reply carries, normalized: a present non-zero string
+/// is the token; a missing key, an empty value or the all-zero sentinel is `None`
+/// (legacy layer, or an engine that took the guid-less retry below).
+fn guid_token(node: &Value) -> Option<String> {
+    let guid = node["guid"].as_str()?.trim();
+    if guid.is_empty() || guid == ZERO_GUID { None } else { Some(guid.to_string()) }
+}
+
+/// Whether an engine error is the field rejection of an engine without `guid`
+/// (`unknown field \`guid\`` from inspect's field validation) — the one failure
+/// worth exactly one guid-less retry; anything else propagates as-is.
+fn guid_rejected(error: &str) -> bool {
+    error.contains("unknown field") && error.contains("guid")
+}
+
+/// One `node.get` for layer `id` with `fields` (guid included by the caller where a
+/// token is being recorded): if a guid-less engine rejects the field, the same
+/// read is repeated once without it, degrading the token to `None` instead of
+/// failing the scan.
+fn node_get(engine: EngineCall, id: u64, fields: &[&str]) -> Result<Value> {
+    match engine("node.get", &json!({"id": id, "fields": fields})) {
+        Err(error) if fields.contains(&"guid") && guid_rejected(&error) => {
+            let fields: Vec<&str> = fields.iter().copied().filter(|field| *field != "guid").collect();
+            engine("node.get", &json!({"id": id, "fields": fields}))
+        }
+        reply => reply,
+    }
+}
+
+/// Reads layer `id` in one `node.get` (name, type, absolute geometry — and the guid
+/// token where the engine has it — ride along free; a guid-less engine is retried
+/// once without the field, see [`node_get`]).
 fn read_layer(engine: EngineCall, id: u64) -> Read {
-    let node = match engine("node.get", &json!({"id": id, "fields": ["name", "type", "absoluteBounds"]})) {
-        Ok(node) if node["id"].as_u64() == Some(id) => node,
-        Ok(_) => return Read::Gone,
-        Err(_) => return Read::Failed,
-    };
-    Read::Found(node["name"].as_str().unwrap_or_default().to_string(), node["type"].as_str().map(|t| t.to_string()), geometry_of(&node))
+    match node_get(engine, id, &["name", "type", "absoluteBounds", "guid"]) {
+        Ok(node) if node["id"].as_u64() == Some(id) => Read::Found(
+            node["name"].as_str().unwrap_or_default().to_string(),
+            node["type"].as_str().map(|t| t.to_string()),
+            geometry_of(&node),
+            guid_token(&node),
+        ),
+        Ok(_) => Read::Gone,
+        Err(_) => Read::Failed,
+    }
 }
 
 /// The absolute geometry in a `node.get` reply, when `absoluteBounds` is present in
@@ -994,7 +1040,7 @@ fn membership_state(sets: &HashMap<u64, Membership>, root: u64, id: u64) -> Memb
 /// that cannot be measured keeps no total, so it matches nothing checked, and its
 /// membership is `Failed`.
 fn measure_scope_fingerprint(scope: &Scope, cache: &mut NameCache) -> (Fingerprint, HashMap<u64, Membership>) {
-    let known: HashMap<u64, &str> = scope.views.iter().map(|(id, name, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
+    let known: HashMap<u64, &str> = scope.views.iter().map(|(id, name, _, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
     let mut budget = SENTINEL_READ_BUDGET;
     let mut prints = Vec::new();
     let mut sets: HashMap<u64, Membership> = HashMap::new();
@@ -1191,6 +1237,9 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
     let mut layers: Vec<(u64, String)> = Vec::new();
     let mut layer_types: Vec<Option<String>> = Vec::new();
     let mut layer_geos: Vec<Option<Geometry>> = Vec::new();
+    // The guid token each captured layer carried then (`None` on legacy layers or
+    // engines without the field — token gate off for those, see `partition_current`).
+    let mut layer_guids: Vec<Option<String>> = Vec::new();
     let mut entry_roots: Vec<u64> = Vec::new();
     // Child -> parent for every layer read at capture: lets the fingerprint drop
     // roots already covered by another checked root before spending any fetch on them.
@@ -1216,7 +1265,7 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                 break;
             }
             let node = if capture {
-                engine("node.get", &json!({"id": id, "fields": ["name", "children", "type", "absoluteBounds"]}))?
+                node_get(engine, id, &["name", "children", "type", "absoluteBounds", "guid"])?
             } else {
                 engine("node.get", &json!({"id": id, "fields": ["name", "type"]}))?
             };
@@ -1228,6 +1277,7 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
             layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
             layer_types.push(node["type"].as_str().map(|t| t.to_string()));
             layer_geos.push(geometry_of(&node));
+            layer_guids.push(guid_token(&node));
         }
         // Without capture there is no parent map to build and no root list to keep:
         // a standalone report uses neither (its views are never stored).
@@ -1257,8 +1307,13 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                 truncated = true;
                 break;
             }
-            // Only the name, type, absolute geometry and the children ids (to walk into) are read.
-            let node = engine("node.get", &json!({"id": id, "fields": ["name", "children", "type", "absoluteBounds"]}))?;
+            // Only the name, type, absolute geometry, the children ids (to walk
+            // into) — and, on capture, the guid token — are read.
+            let node = if capture {
+                node_get(engine, id, &["name", "children", "type", "absoluteBounds", "guid"])?
+            } else {
+                engine("node.get", &json!({"id": id, "fields": ["name", "children", "type", "absoluteBounds"]}))?
+            };
             let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
             if capture {
                 for kid in &kids {
@@ -1272,6 +1327,7 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
             layers.push((id, node["name"].as_str().unwrap_or_default().to_string()));
             layer_types.push(node["type"].as_str().map(|t| t.to_string()));
             layer_geos.push(geometry_of(&node));
+            layer_guids.push(guid_token(&node));
             if capture {
                 entry_roots.push(root);
             }
@@ -1385,18 +1441,19 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
             .zip(&entry_roots)
             .zip(&layer_types)
             .zip(&layer_geos)
-            .map(|((((id, name), root), ty), geo)| {
+            .zip(&layer_guids)
+            .map(|(((((id, name), root), ty), geo), guid)| {
                 let parent = parents.get(id).copied().or(if whole_page { page } else { None });
                 let parent_name =
                     parent.and_then(|p| layers.iter().find(|(lid, _)| lid == &p).map(|(_, n)| n.clone()).or_else(|| swept_names.get(&p).cloned()));
-                (*id, name.clone(), *root, ty.clone(), *geo, page, parent, siblings_of.get(id).copied(), parent_name)
+                (*id, name.clone(), *root, ty.clone(), *geo, page, parent, siblings_of.get(id).copied(), parent_name, guid.clone())
             })
             .collect()
     } else {
         Vec::new()
     };
     let fingerprint = if capture {
-        let known: HashMap<u64, &str> = views.iter().map(|(id, name, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
+        let known: HashMap<u64, &str> = views.iter().map(|(id, name, _, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
         capture_fingerprint(engine, &views, &known, children, &parents)
     } else {
         Fingerprint::default()
@@ -1412,20 +1469,42 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
 /// layer of another document — or a new layer reusing an id after an undo, however
 /// faithfully it copies the name — is never touched for its name alone. A layer
 /// recreated at a different place fails the geometry check even under its own root.
+///
+/// The guid token gate sits beside them: with a token recorded at the Check,
+/// today’s token must be the same one — a different token means a recreated layer
+/// (even same id, name, type, geometry and slot: the impostor the other gates
+/// cannot tell apart), and a recorded token with none reported now is fail-closed
+/// the same way (the token identity cannot be verified, so the layer counts
+/// `changed`, never renamed on hope — token skips need no separate counter, they
+/// are `changed`). With no token recorded (legacy layer or engine at the Check)
+/// the gate is off entirely and the name/type/geometry/order gates decide, exactly
+/// as before #3604.
 fn partition_current(views: &[View], current: &[Current]) -> (Vec<View>, usize, usize) {
     let current: HashMap<u64, CurrentRef<'_>> =
-        current.iter().map(|(id, name, ty, geo, sib)| (*id, (name.as_str(), ty.as_deref(), *geo, *sib))).collect();
+        current.iter().map(|(id, name, ty, geo, sib, guid)| (*id, (name.as_str(), ty.as_deref(), *geo, *sib, guid.as_deref()))).collect();
     let (mut kept, mut missing, mut changed) = (Vec::new(), 0, 0);
-    for (id, expected, root, expected_ty, expected_geo, page, parent, expected_sib, parent_name) in views {
+    for (id, expected, root, expected_ty, expected_geo, page, parent, expected_sib, parent_name, guid) in views {
         match current.get(id) {
             None => missing += 1,
-            Some(&(name, ty, geo, order_ok))
+            Some(&(name, ty, geo, order_ok, current_guid))
                 if name == expected.as_str()
                     && (expected_ty.is_none() || expected_ty.as_deref() == ty)
                     && (expected_geo.is_none() || *expected_geo == geo)
-                    && (expected_sib.is_none() || order_ok) =>
+                    && (expected_sib.is_none() || order_ok)
+                    && (guid.is_none() || guid.as_deref() == current_guid) =>
             {
-                kept.push((*id, name.to_string(), *root, expected_ty.clone(), *expected_geo, *page, *parent, *expected_sib, parent_name.clone()))
+                kept.push((
+                    *id,
+                    name.to_string(),
+                    *root,
+                    expected_ty.clone(),
+                    *expected_geo,
+                    *page,
+                    *parent,
+                    *expected_sib,
+                    parent_name.clone(),
+                    guid.clone(),
+                ))
             }
             Some(_) => changed += 1,
         }
@@ -1466,18 +1545,19 @@ fn promoted_root(view: &View, parents: &HashMap<u64, Option<u64>>, retained: &Ha
 /// roots), and membership of their recorded parent where the scan saw one. A member
 /// fetch that cannot decide (capped or failed) counts separately as unknown and is
 /// skipped. The exact name, type and geometry are rechecked in `partition_current`
-/// in all cases: a layer recreated elsewhere under the same name, type and absolute
-/// geometry — or in the same slot of the same parent — is indistinguishable (see
-/// [`Fingerprint`]).
+/// in all cases, beside the guid token gate there: a layer recreated elsewhere
+/// under the same name, type and absolute geometry — or in the same slot of the
+/// same parent — is indistinguishable unless a token was recorded, in which case
+/// only the same token passes (see [`Fingerprint`]).
 fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut NameCache) -> (Scan, usize, usize, usize, usize) {
     let mut present: Vec<View> = Vec::new();
-    let mut reads: HashMap<u64, (String, Option<String>, Option<Geometry>)> = HashMap::new();
+    let mut reads: HashMap<u64, LayerRead> = HashMap::new();
     let (mut missing, mut unreadable) = (0, 0);
     for entry in &scope.views {
         match cache.read(entry.0) {
-            Read::Found(name, ty, geo) => {
+            Read::Found(name, ty, geo, guid) => {
                 present.push(entry.clone());
-                reads.insert(entry.0, (name, ty, geo));
+                reads.insert(entry.0, (name, ty, geo, guid));
             }
             Read::Gone => missing += 1,
             Read::Failed => unreadable += 1,
@@ -1490,8 +1570,8 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
     let current0: Vec<Current> = present
         .iter()
         .map(|entry| {
-            let (name, ty, geo) = &reads[&entry.0];
-            (entry.0, name.clone(), ty.clone(), *geo, true)
+            let (name, ty, geo, guid) = &reads[&entry.0];
+            (entry.0, name.clone(), ty.clone(), *geo, true, guid.clone())
         })
         .collect();
     let (partitioned, partition_missing, mut changed) = partition_current(&present, &current0);
@@ -1551,7 +1631,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
         }
         for (name, members) in &name_groups {
             for entry in members {
-                let (id, expected, root, _, _, _, parent, _, _) = entry;
+                let (id, expected, root, _, _, _, parent, _, _, _) = entry;
                 // Fail closed on a partial capture: sibling context recorded but no
                 // parent resolved (one sibling's descent failed where another's
                 // succeeded) leaves nothing to order-check against — the layer is
@@ -1641,7 +1721,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
     let checked = views.len();
     let findings = views
         .iter()
-        .filter_map(|(id, name, _, _, _, _, _, _, _)| {
+        .filter_map(|(id, name, _, _, _, _, _, _, _, _)| {
             analyze(name).map(|(problem, suggested)| Finding { id: *id, name: name.clone(), problem, suggested })
         })
         .collect();
@@ -2101,8 +2181,8 @@ mod tests {
     use super::{
         DescentState, Finding, Fingerprint, LogBudget, MemberState, NameCache, RootPrint, Scan, Scope, TARGETED_CACHE_MAX_IDS, TargetedCache, View,
         analyze, arm_scope, covered_roots, engine_call, escaped_len, finding_line, findings_json, fingerprint_for_roots, fingerprints_match,
-        matching_roots, measure_scope_fingerprint, omitted_line, parent_kids, partition_current, remember_scope, remembered_scope, reported_count,
-        resolve_parent_descent_with, scan_ids, scope_belongs, short, sibling_order, slugify, summary, targeted_state, top_level_root,
+        guid_token, matching_roots, measure_scope_fingerprint, omitted_line, parent_kids, partition_current, remember_scope, remembered_scope,
+        reported_count, resolve_parent_descent_with, scan_ids, scope_belongs, short, sibling_order, slugify, summary, targeted_state, top_level_root,
         unresolved_parent_count,
     };
 
@@ -2257,8 +2337,8 @@ mod tests {
             truncated: true,
             whole_page: true,
             views: vec![
-                (7, "steps".into(), 7, Some("RECTANGLE".into()), None, None, None, None, None),
-                (9, "heart".into(), 7, Some("RECTANGLE".into()), None, None, None, None, None),
+                (7, "steps".into(), 7, Some("RECTANGLE".into()), None, None, None, None, None, None),
+                (9, "heart".into(), 7, Some("RECTANGLE".into()), None, None, None, None, None, None),
             ],
             document: Some(7),
             document_name: Some("watch.figcraft".into()),
@@ -2279,9 +2359,9 @@ mod tests {
     fn a_layer_whose_name_changed_since_the_check_is_skipped() {
         let scope = Scope {
             views: vec![
-                (1, "steps".into(), 1, None, None, None, None, None, None),
-                (2, "BG Dial".into(), 2, None, None, None, None, None, None),
-                (3, "heart".into(), 3, None, None, None, None, None, None),
+                (1, "steps".into(), 1, None, None, None, None, None, None, None),
+                (2, "BG Dial".into(), 2, None, None, None, None, None, None, None),
+                (3, "heart".into(), 3, None, None, None, None, None, None, None),
             ],
             whole_page: false,
             truncated: false,
@@ -2291,9 +2371,9 @@ mod tests {
             fingerprint: fingerprint(Vec::new()),
         };
         // Id 1 unchanged, id 2 now carries another layer's name (another document?), id 3 gone.
-        let current = vec![(1, "steps".into(), None, None, true), (2, "comp_weather".into(), None, None, true)];
+        let current = vec![(1, "steps".into(), None, None, true, None), (2, "comp_weather".into(), None, None, true, None)];
         let (kept, missing, changed) = partition_current(&scope.views, &current);
-        assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None)]);
+        assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None)]);
         assert_eq!(missing, 1);
         assert_eq!(changed, 1);
     }
@@ -2305,7 +2385,7 @@ mod tests {
             findings: (0..300).map(|i| Finding { id: i, name: "x".into(), problem: "p".into(), suggested: None }).collect(),
             truncated: false,
             whole_page: true,
-            views: (0..300).map(|i| (i, "x".into(), i, None, None, None, None, None, None)).collect(),
+            views: (0..300).map(|i| (i, "x".into(), i, None, None, None, None, None, None, None)).collect(),
             document: None,
             document_name: None,
             children: true,
@@ -2326,7 +2406,7 @@ mod tests {
             findings: (0..5).map(|i| Finding { id: i, name: "x".repeat(100_000), problem: "p".into(), suggested: None }).collect(),
             truncated: false,
             whole_page: true,
-            views: (0..5).map(|i| (i, "x".into(), i, None, None, None, None, None, None)).collect(),
+            views: (0..5).map(|i| (i, "x".into(), i, None, None, None, None, None, None, None)).collect(),
             document: None,
             document_name: None,
             children: true,
@@ -2344,7 +2424,7 @@ mod tests {
     #[test]
     fn a_scope_from_another_document_blocks_fix() {
         let scope = Scope {
-            views: vec![(1, "steps".into(), 1, None, None, None, None, None, None)],
+            views: vec![(1, "steps".into(), 1, None, None, None, None, None, None, None)],
             whole_page: false,
             truncated: false,
             document: Some(7),
@@ -2399,7 +2479,7 @@ mod tests {
             findings: vec![Finding { id: 1, name: "\\".repeat(200_000), problem: "p".into(), suggested: None }],
             truncated: false,
             whole_page: true,
-            views: vec![(1, "x".into(), 1, None, None, None, None, None, None)],
+            views: vec![(1, "x".into(), 1, None, None, None, None, None, None, None)],
             document: None,
             document_name: None,
             children: true,
@@ -2447,7 +2527,7 @@ mod tests {
         // it), so the strict measurement answers `None` and Fix refuses: off-wasm every
         // host call fails, which is exactly that path.
         let scope = Scope {
-            views: vec![(1, "steps".into(), 10, None, None, None, None, None, None)],
+            views: vec![(1, "steps".into(), 10, None, None, None, None, None, None, None)],
             whole_page: false,
             truncated: false,
             document: Some(7),
@@ -2455,7 +2535,7 @@ mod tests {
             children: true,
             fingerprint: expected.clone(),
         };
-        let known: std::collections::HashMap<u64, &str> = scope.views.iter().map(|(id, name, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
+        let known: std::collections::HashMap<u64, &str> = scope.views.iter().map(|(id, name, _, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
         assert!(
             fingerprint_for_roots(&[10], &known, true, true, true, &mut NameCache::new(engine_call)).is_none(),
             "an unmeasurable root measures as nothing: stale, its layers then judged by name"
@@ -2493,10 +2573,11 @@ mod tests {
             fingerprint(vec![root_print(1, Some("steps".into()), None, Vec::new()), root_print(2, Some("heart_manual".into()), None, Vec::new())]);
         let matching = matching_roots(&expected, &now);
         assert!(matching.contains(&1) && !matching.contains(&2), "only the renamed leaf's root is stale");
-        let views = vec![(1, "steps".into(), 1, None, None, None, None, None, None), (2, "heart".into(), 2, None, None, None, None, None, None)];
-        let current = vec![(1, "steps".into(), None, None, true), (2, "heart_manual".into(), None, None, true)];
+        let views =
+            vec![(1, "steps".into(), 1, None, None, None, None, None, None, None), (2, "heart".into(), 2, None, None, None, None, None, None, None)];
+        let current = vec![(1, "steps".into(), None, None, true, None), (2, "heart_manual".into(), None, None, true, None)];
         let (kept, missing, changed) = partition_current(&views, &current);
-        assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None)], "the unchanged leaf still renames");
+        assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None)], "the unchanged leaf still renames");
         assert_eq!(missing, 0);
         assert_eq!(changed, 1, "the renamed leaf counts as changed, not as a batch failure");
     }
@@ -2524,6 +2605,7 @@ mod tests {
                     Some(77),
                     Some((0, None, None, 1)),
                     None,
+                    None,
                 ),
                 (
                     11,
@@ -2535,6 +2617,7 @@ mod tests {
                     Some(10),
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
                 (
                     12,
@@ -2546,6 +2629,7 @@ mod tests {
                     Some(10),
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
             ],
             whole_page: false,
@@ -2608,6 +2692,19 @@ mod tests {
     static FAKE_KIDS_SHAPE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);
     /// Whether the fake `doc.list` fails (no document id can be bound).
     static FAKE_DOC_FAILS: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    /// The fake document's guid tokens by layer id (absent id = no token reported).
+    static FAKE_GUIDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, String>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    /// Whether the fake engine is legacy for `guid`: a `node.get` asking for the
+    /// field fails with the unknown-field error (the plugin must retry guid-less).
+    static FAKE_GUID_LEGACY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    fn set_guid_legacy(legacy: bool) {
+        match FAKE_GUID_LEGACY.lock() {
+            Ok(mut guard) => *guard = legacy,
+            Err(poisoned) => *poisoned.into_inner() = legacy,
+        }
+    }
 
     fn set_fake_kids_shape(shape: u8) {
         match FAKE_KIDS_SHAPE.lock() {
@@ -2637,6 +2734,7 @@ mod tests {
         .collect();
         let mut parents: std::collections::HashMap<u64, u64> = [(11, 10), (10, 77)].into_iter().collect();
         nodes.insert(77, ("Watch A".to_string(), "PAGE".to_string(), (0.0, 0.0, 0.0, 0.0)));
+        let mut guids: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
         match mode {
             0 => {
                 nodes.insert(12, ("heart_manual".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
@@ -2743,6 +2841,24 @@ mod tests {
                 parents.insert(91000, 50);
                 nodes.insert(91001, ("steps".to_string(), "RECTANGLE".to_string(), (15.0, 5.0, 10.0, 10.0)));
                 parents.insert(91001, 50);
+            }
+            29 => {
+                // Guid-capable originals (capture half of the same-slot test):
+                // steps/heart under frame 10 with tokens a…/b….
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+                guids.insert(10, "ffffffffffffffffffffffffffffffff".to_string());
+                guids.insert(11, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+                guids.insert(12, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string());
+            }
+            30 => {
+                // The same-slot impostor: identical tree, order and geometry, but
+                // heart (12) carries a fresh token c… — only the guid can tell.
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+                guids.insert(10, "ffffffffffffffffffffffffffffffff".to_string());
+                guids.insert(11, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+                guids.insert(12, "cccccccccccccccccccccccccccccccc".to_string());
             }
             8 => {
                 // The preceding sibling (11) was deleted: heart (12) is now first.
@@ -2865,6 +2981,10 @@ mod tests {
             Ok(mut guard) => *guard = children,
             Err(poisoned) => *poisoned.into_inner() = children,
         }
+        match FAKE_GUIDS.lock() {
+            Ok(mut guard) => *guard = guids,
+            Err(poisoned) => *poisoned.into_inner() = guids,
+        }
         recorded_roots();
         recorded_queries();
         recorded_renames();
@@ -2874,6 +2994,7 @@ mod tests {
         }
         set_fake_kids_shape(0);
         set_doc_list_fails(false);
+        set_guid_legacy(false);
     }
 
     fn set_current_page(id: u64) {
@@ -2951,6 +3072,15 @@ mod tests {
                     .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.to_string()).collect())
                     .unwrap_or_default();
                 let kids_only = fields.len() == 1 && fields[0] == "children";
+                // Legacy engine: `guid` is an unknown field (validation runs before
+                // the lookup, like the real engine's).
+                let guid_legacy = match FAKE_GUID_LEGACY.lock() {
+                    Ok(guard) => *guard,
+                    Err(poisoned) => *poisoned.into_inner(),
+                };
+                if guid_legacy && fields.iter().any(|f| f == "guid") {
+                    return Err("unknown field `guid`; valid keys: id, name, type, children, absoluteBounds".into());
+                }
                 let found = match FAKE_NODES.lock() {
                     Ok(guard) => guard.get(&id).cloned(),
                     Err(poisoned) => poisoned.into_inner().get(&id).cloned(),
@@ -2997,6 +3127,15 @@ mod tests {
                     reply["name"] = figcraft_plugin_sdk::json!(name);
                     reply["type"] = figcraft_plugin_sdk::json!(ty);
                     reply["absoluteBounds"] = figcraft_plugin_sdk::json!({"x": x, "y": y, "width": w, "height": h});
+                    if fields.iter().any(|f| f == "guid") {
+                        let guid = match FAKE_GUIDS.lock() {
+                            Ok(guard) => guard.get(&id).cloned(),
+                            Err(poisoned) => poisoned.into_inner().get(&id).cloned(),
+                        };
+                        if let Some(guid) = guid {
+                            reply["guid"] = figcraft_plugin_sdk::json!(guid);
+                        }
+                    }
                 }
                 if !kids.is_empty() {
                     reply["children"] = figcraft_plugin_sdk::json!(kids.iter().map(|k| child_json(*k)).collect::<Vec<_>>());
@@ -3083,6 +3222,7 @@ mod tests {
                     Some(77),
                     Some((0, None, None, 1)),
                     None,
+                    None,
                 ),
                 (
                     11,
@@ -3094,6 +3234,7 @@ mod tests {
                     Some(10),
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
                 (
                     12,
@@ -3105,6 +3246,7 @@ mod tests {
                     Some(10),
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
             ],
             whole_page: false,
@@ -3148,6 +3290,7 @@ mod tests {
                     Some(77),
                     Some((0, None, None, 1)),
                     None,
+                    None,
                 ),
                 (
                     11,
@@ -3159,6 +3302,7 @@ mod tests {
                     Some(10),
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
                 (
                     12,
@@ -3170,6 +3314,7 @@ mod tests {
                     Some(10),
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
             ],
             whole_page: false,
@@ -3204,11 +3349,11 @@ mod tests {
     #[test]
     fn a_recreated_layer_at_another_place_is_changed() {
         // Own-root (children=false) impostor geometry: same id, name and type, moved.
-        let views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None)];
-        let moved = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((200.0, 200.0, 10.0, 10.0)), true)];
+        let views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None)];
+        let moved = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((200.0, 200.0, 10.0, 10.0)), true, None)];
         let (kept, missing, changed) = partition_current(&views, &moved);
         assert!(kept.is_empty() && missing == 0 && changed == 1, "geometry moved: changed, never renamed");
-        let same = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true)];
+        let same = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, None)];
         let (kept, _, _) = partition_current(&views, &same);
         assert_eq!(kept.len(), 1, "unchanged geometry still renames");
     }
@@ -3233,6 +3378,7 @@ mod tests {
                     Some(10),
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
                 (
                     12,
@@ -3244,6 +3390,7 @@ mod tests {
                     Some(10),
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
             ],
             whole_page: false,
@@ -3305,6 +3452,7 @@ mod tests {
                     Some(10),
                     Some((0, None, None, 1)),
                     Some("frame_main".into()),
+                    None,
                 ),
                 (
                     11,
@@ -3316,6 +3464,7 @@ mod tests {
                     Some(20),
                     Some((0, None, Some(12), 2)),
                     Some("frame_inner".into()),
+                    None,
                 ),
                 (
                     12,
@@ -3327,6 +3476,7 @@ mod tests {
                     Some(20),
                     Some((1, Some(11), None, 2)),
                     Some("frame_inner".into()),
+                    None,
                 ),
                 (
                     10,
@@ -3337,6 +3487,7 @@ mod tests {
                     Some(77),
                     Some(77),
                     Some((0, None, None, 1)),
+                    None,
                     None,
                 ),
             ],
@@ -3384,6 +3535,7 @@ mod tests {
                 Some(10),
                 Some((10001, Some(10100), None, 10002)),
                 Some("frame_main".into()),
+                None,
             )],
             whole_page: false,
             truncated: false,
@@ -3416,6 +3568,7 @@ mod tests {
                 Some(90000),
                 Some((0, None, None, 1)),
                 Some("frame_main".into()),
+                None,
             )],
             whole_page: false,
             truncated: false,
@@ -3453,6 +3606,7 @@ mod tests {
                     Some(parent),
                     Some((0, None, None, 1)),
                     Some(parent_name),
+                    None,
                 )
             })
             .collect();
@@ -3496,6 +3650,7 @@ mod tests {
                     Some(50),
                     Some((10001, Some(10200), Some(91001), 10003)),
                     Some("steps".into()),
+                    None,
                 ),
                 (
                     91001,
@@ -3507,6 +3662,7 @@ mod tests {
                     Some(50),
                     Some((10002, Some(91000), None, 10003)),
                     Some("steps".into()),
+                    None,
                 ),
             ],
             whole_page: false,
@@ -3566,6 +3722,7 @@ mod tests {
                     Some(77),
                     Some((0, None, None, 1)),
                     None,
+                    None,
                 ),
                 (
                     11,
@@ -3577,6 +3734,7 @@ mod tests {
                     Some(10),
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
             ],
             whole_page: false,
@@ -3667,6 +3825,7 @@ mod tests {
                     Some(10),
                     Some((9, Some(28), None, 10)),
                     Some("frame_main".into()),
+                    None,
                 ),
                 (
                     11,
@@ -3678,6 +3837,7 @@ mod tests {
                     Some(30),
                     Some((0, None, None, 1)),
                     Some("frame_inner".into()),
+                    None,
                 ),
                 (
                     20,
@@ -3689,6 +3849,7 @@ mod tests {
                     Some(10),
                     Some((0, None, Some(21), 9)),
                     Some("frame_main".into()),
+                    None,
                 ),
             ],
             whole_page: false,
@@ -3764,6 +3925,7 @@ mod tests {
                     Some(10),
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
                 (
                     12,
@@ -3775,6 +3937,7 @@ mod tests {
                     Some(10),
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
+                    None,
                 ),
             ],
             whole_page: false,
@@ -3806,6 +3969,90 @@ mod tests {
         };
         assert_eq!(result["renamed"].as_u64(), Some(0), "both layers sit on the wrong side of a surviving neighbour");
         assert!(recorded_renames().is_empty());
+    }
+
+    #[test]
+    fn a_same_slot_impostor_with_a_different_guid_is_changed() {
+        // Through the real capture path: mode 29 records heart's token b…; mode 30
+        // recreates heart in the same parent, slot, order, name, type and geometry
+        // with token c…. Only the guid gate can tell — heart counts changed and
+        // never reaches rename, steps (same token) still renames.
+        let _guard = scope_lock();
+        fake_seed(29);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let heart = scanned.views.iter().find(|v| v.0 == 12).expect("heart was checked");
+        assert_eq!(heart.9.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), "the capture recorded heart's token");
+        let steps = scanned.views.iter().find(|v| v.0 == 11).expect("steps was checked");
+        assert_eq!(steps.9.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "and steps'");
+        fake_seed(30);
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(1), "only the same-token steps renames");
+        assert_eq!(result["changed"].as_u64(), Some(1), "the impostor counts changed, in the existing counter");
+        assert_eq!(recorded_renames(), [11]);
+    }
+
+    #[test]
+    fn a_legacy_engine_without_guid_keeps_the_old_same_slot_boundary() {
+        // Same capture and sequel, but the fake engine rejects `guid` as an unknown
+        // field at both Check and Fix: reads retry guid-less, no token is recorded,
+        // the gate stays off, and the same-slot impostor renames — the documented
+        // pre-#3604 boundary on engines/layers without a token.
+        let _guard = scope_lock();
+        fake_seed(29);
+        set_guid_legacy(true);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
+            panic!("the legacy capture scan should answer via the guid-less retry, not fail");
+        };
+        assert!(scanned.views.iter().all(|v| v.9.is_none()), "no token was recorded through the retry");
+        fake_seed(30);
+        set_guid_legacy(true);
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(2), "without tokens the impostor is indistinguishable and renames");
+        assert_eq!(recorded_renames(), [11, 12]);
+    }
+
+    #[test]
+    fn the_guid_gate_fails_closed_when_the_token_disappears() {
+        // Recorded token, current read reports none (dropped field / legacy layer
+        // took the id): identity cannot be verified -> changed, never kept. And a
+        // view recorded without a token ignores today's token entirely (backcompat).
+        let views = vec![(
+            2,
+            "heart".into(),
+            2,
+            Some("RECTANGLE".into()),
+            Some((20.0, 5.0, 10.0, 10.0)),
+            None,
+            None,
+            None,
+            None,
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+        )];
+        let gone = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, None)];
+        let (kept, missing, changed) = partition_current(&views, &gone);
+        assert!(kept.is_empty() && missing == 0 && changed == 1, "a vanished token fails closed as changed");
+        let different =
+            vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, Some("cccccccccccccccccccccccccccccccc".into()))];
+        let (kept, _, changed) = partition_current(&views, &different);
+        assert!(kept.is_empty() && changed == 1, "a different token is changed");
+        let legacy_views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None)];
+        let (kept, _, changed) = partition_current(&legacy_views, &different);
+        assert_eq!(kept.len(), 1, "no recorded token: the gate is off and today's token is ignored");
+        assert_eq!(changed, 0);
+        assert_eq!(guid_token(&figcraft_plugin_sdk::json!({"guid": "00000000000000000000000000000000"})), None, "the zero sentinel is no token");
+        assert_eq!(guid_token(&figcraft_plugin_sdk::json!({})), None, "an absent key is no token");
+        assert_eq!(
+            guid_token(&figcraft_plugin_sdk::json!({"guid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})).as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
     }
 
     #[test]
@@ -3907,6 +4154,7 @@ mod tests {
                 None,
                 Some((0, None, Some(12), 2)),
                 Some("frame_main".into()),
+                None,
             )],
             whole_page: false,
             truncated: false,
