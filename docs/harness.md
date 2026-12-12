@@ -166,12 +166,30 @@ so their own plan pays for it and FigCraft never holds that login:
 | OpenCode | `opencode` | whatever OpenCode is signed in to (OpenCode Go, Zen, …) |
 
 `cli::status` looks for the program on `PATH` and in the folders installers use (`~/.local/bin`,
-`~/.opencode/bin`, Homebrew, …) and asks it whether it is signed in. On Windows it takes the
+`~/.opencode/bin`, Homebrew, …) and asks it whether it is signed in. On Windows it also searches
+the package managers' folders, so a program installed while FigCraft runs is found on **Check
+again**: npm (`%APPDATA%\npm`), pnpm (`%PNPM_HOME%` and `%LOCALAPPDATA%\pnpm`, each with its
+`bin` folder), Scoop (`%SCOOP%\shims`, `~\scoop\shims`), Chocolatey (`%ChocolateyInstall%\bin`,
+`%ProgramData%\chocolatey\bin`) and WinGet (`%LOCALAPPDATA%\Microsoft\WinGet\Links`,
+`%ProgramFiles%\WinGet\Links`). There it takes the
 `.exe`, or for Codex and OpenCode also the `.cmd` launcher pnpm and npm install; a batch launcher
 can't pass a line break in an argument, so those two then get the request on standard input
-(Codex: `-` as the prompt). A card then shows **Connect**, or the install or sign-in command with a
-Copy button; the install command is the one for the platform (`CliPreset::install_command`; Codex
-on Windows: its PowerShell installer).
+(Codex: `-` as the prompt). OpenCode counts as signed in when `opencode auth list --format json`
+lists an integration (OpenCode 2), or, from an OpenCode that refuses `--format`, when the text of
+`opencode auth list` shows a saved account or a key in the environment (OpenCode 1's summary
+lines; OpenCode 2's rows, which end with the type `stored` or `environment`). When that question
+fails (OpenCode didn't start, exited with an error or took too long) the card says it didn't
+answer. If the program is a launcher for `@opencode/cli` (OpenCode 2) or `opencode-ai` (OpenCode
+1) in the global folder `npm prefix -g` names, and every path it runs lies in that package in the
+folder's `node_modules`, the card shows the command that runs that package's install script again, such as `npm rebuild -g
+--allow-scripts=@opencode/cli @opencode/cli` (installing the same version again would leave it as
+it is). Otherwise, as for a launcher pnpm wrote, it asks the person to reinstall OpenCode and check
+again. A card then shows **Connect**, or the install or sign-in command with a Copy button; the
+install command is the one for the platform (`CliPreset::install_command`; OpenCode on macOS and
+Linux: OpenCode 2's install script, `https://opencode.ai/v2/install`; Codex on Windows: its
+PowerShell installer; OpenCode on Windows: `npm install -g --allow-scripts=@opencode/cli
+@opencode/cli`, since npm 12 skips the install script that puts OpenCode's program in place
+unless it is allowed).
 
 A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,
