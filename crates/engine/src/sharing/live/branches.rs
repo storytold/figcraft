@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use figcraft_doc::branch_review::{BranchReview, Decision};
+use figcraft_doc::branch_review::{BranchReview, Decision, Reviewers};
 
 use figcraft_collab::message::{BranchEvent, BranchReq, BranchStatus, ClientMsg, SharedBranch};
 use figcraft_collab::{Access, Change, Mode, Replica, diff};
@@ -446,15 +446,15 @@ impl Session {
                 if author == me {
                     self.finish_branch_review(main_uid, &id);
                 }
-                if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
-                    && let Some(i) = m.branches.iter().position(|b| b.id == id)
-                    && review.validate(&reviewer, &m.branches[i].reviewers).is_ok()
-                {
-                    let branches = if author == me { m.branches_mut() } else { &mut m.branches };
-                    branches[i].reviewers.insert(reviewer, review);
-                    if invited {
-                        self.message = Some(format!("You were asked to review branch “{}”", branches[i].name));
-                    }
+                let name = self.store_reviews(main_uid, &id, author == me, |rows| {
+                    review.validate(&reviewer, rows).is_ok().then(|| {
+                        let mut rows = rows.clone();
+                        rows.insert(reviewer, review);
+                        rows
+                    })
+                });
+                if let Some(name) = name.filter(|_| invited) {
+                    self.message = Some(format!("You were asked to review branch “{name}”"));
                 }
             }
             BranchEvent::Reviews { id, reviewers } => {
@@ -485,11 +485,7 @@ impl Session {
                     self.keep_review_drafts(main_uid, &id, failed);
                     self.live.send(session_id, resend);
                 }
-                if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
-                    && let Some(i) = m.branches.iter().position(|b| b.id == id && b.reviewers != reviewers)
-                {
-                    m.branches[i].reviewers = reviewers;
-                }
+                self.store_reviews(main_uid, &id, false, |rows| (*rows != reviewers).then_some(reviewers));
             }
             BranchEvent::Created { author, branch } => {
                 let (id, name) = (branch.id.clone(), branch.name.clone());
@@ -546,6 +542,25 @@ impl Session {
                 self.handle_branch_rejected(session_id, main_uid, &id, &reason);
             }
         }
+    }
+
+    /// Review decisions from the session are unsaved work in a file this computer keeps: a local
+    /// file, or one no expiry-free server keeps (an app-hosted session keeps nothing once it ends).
+    fn reviews_kept_here(&self, main: u64) -> bool {
+        let kept_online = self.live.doc(main).is_some_and(|l| l.hosting.as_ref().is_some_and(|h| h.expires.is_none()));
+        !kept_online || self.docs.iter().any(|d| d.uid == main && d.path.is_some())
+    }
+
+    /// Replace branch `id`'s reviews with what `update` makes of them (`None`: leave them), as
+    /// unsaved work when they are yours or kept here; the branch's name when they changed.
+    fn store_reviews(&mut self, main: u64, id: &str, mine: bool, update: impl FnOnce(&Reviewers) -> Option<Reviewers>) -> Option<String> {
+        let unsaved = mine || self.reviews_kept_here(main);
+        let m = self.docs.iter_mut().find(|d| d.uid == main)?;
+        let i = m.branches.iter().position(|b| b.id == id)?;
+        let rows = update(&m.branches[i].reviewers)?;
+        let branch = if unsaved { &mut m.branches_mut()[i] } else { &mut m.branches[i] };
+        branch.reviewers = rows;
+        Some(branch.name.clone())
     }
 
     fn finish_branch_review(&mut self, main: u64, id: &str) -> Option<PendingReview> {

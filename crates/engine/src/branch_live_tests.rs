@@ -1278,3 +1278,99 @@ fn terminal_branch_session_failure_keeps_each_unacknowledged_review() {
     assert_eq!(drafts[0][1]["note"], "For Pat");
     assert_eq!(drafts[1][1]["note"], "For Lee");
 }
+
+#[test]
+fn rejoining_after_a_lost_merge_keeps_later_edits_but_not_the_merge() {
+    use crate::live::Status;
+    use figcraft_collab::{BranchEvent, BranchStatus, Client, ClientMsg, Outgoing, ServerMsg};
+    let (mut s, script) = session();
+    let doc = base();
+    let (frame, rect) = frame_and_rect(&doc);
+    ok(&mut s, "collab.join", json!({"link":"figcraft://join?host=a:1&file=f&token=t"}));
+    let (mut server, peer, welcome) = serve_as(&doc, Access::Edit);
+    push(
+        &script,
+        vec![
+            Event::Welcome { info: info(Role::Guest, peer), peers: vec![] },
+            welcome,
+            Event::Sync(ServerMsg::Branch(Box::new(BranchEvent::ReviewsReady))),
+            Event::Sync(ServerMsg::Branches(vec![])),
+        ],
+    );
+    s.live_poll();
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    push(&script, relay(&script, &mut server, peer));
+    s.live_poll();
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
+    s.live_sync();
+    push(&script, relay(&script, &mut server, peer));
+    s.live_poll();
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"After merge"}}));
+    // Neither the merge nor the later edit reaches the server, and the session can't go on.
+    s.live_sync();
+    script.lock().unwrap().msgs.clear();
+    push(&script, vec![Event::Status(Status::Failed { reason: "gone".into() })]);
+    s.live_poll();
+    server.leave(peer);
+    ok(&mut s, "collab.reconnect", json!({}));
+    let ClientMsg::Hello(mut h) = Client::hello("f", "", "Me", "") else { panic!() };
+    h.resume = script.lock().unwrap().resumed;
+    let (resumed, events) = server.join(h).unwrap();
+    let mut incoming = vec![Event::Welcome { info: info(Role::Guest, resumed), peers: vec![] }];
+    incoming.extend(events.into_iter().filter_map(|o| match o {
+        Outgoing::To(to, m) if to == resumed => Some(Event::Sync(m)),
+        _ => None,
+    }));
+    push(&script, incoming);
+    s.live_poll();
+    push(&script, relay(&script, &mut server, resumed));
+    s.live_poll();
+    let doc = server.document();
+    assert_eq!(doc.node(frame).unwrap().name, "After merge");
+    assert_ne!(doc.node(rect).unwrap().name, "Proposal", "the undecided merge isn't replayed as an edit");
+    assert_eq!(server.state().unwrap().branches[0].status, BranchStatus::Active);
+}
+
+#[test]
+fn a_peers_review_decision_is_unsaved_work_in_a_local_file() {
+    use figcraft_collab::{BranchEvent, ServerMsg};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (mut s, script) = session();
+    ok(&mut s, "collab.join", json!({"link":"figcraft://join?host=a:1&file=f&token=t"}));
+    let (mut server, peer, welcome) = serve_as(&base(), Access::Edit);
+    push(
+        &script,
+        vec![
+            Event::Welcome { info: info(Role::Guest, peer), peers: vec![] },
+            welcome,
+            Event::Sync(ServerMsg::Branch(Box::new(BranchEvent::ReviewsReady))),
+            Event::Sync(ServerMsg::Branches(vec![])),
+        ],
+    );
+    s.live_poll();
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    push(&script, relay(&script, &mut server, peer));
+    s.live_poll();
+    ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":"Pat"}));
+    push(&script, relay(&script, &mut server, peer));
+    s.live_poll();
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    let path = std::env::temp_dir().join(format!("figcraft-peer-review-{}.figcraft", std::process::id()));
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert!(!s.ds().unwrap().is_dirty());
+    let review = BranchReview { decision: Decision::Approved, note: "Looks right".into() };
+    let event = BranchEvent::Reviewed { id: id.clone(), rev: 9, author: peer + 1, reviewer: "Pat".into(), review };
+    push(&script, vec![Event::Sync(ServerMsg::Branch(Box::new(event)))]);
+    s.live_poll();
+    assert!(s.ds().unwrap().is_dirty(), "closing asks to save the decision");
+    ok(&mut s, "file.save", json!({}));
+    let mut reopened = Session::new();
+    ok(&mut reopened, "file.open", json!({"path":path}));
+    let review = ok(&mut reopened, "branch.review", json!({"id":id}));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(review["reviewers"]["Pat"]["note"], "Looks right");
+}

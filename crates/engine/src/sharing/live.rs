@@ -185,7 +185,8 @@ pub struct Live {
 struct Stranded {
     /// The invite link you joined with (it holds the token: never shown).
     link: String,
-    /// The server's state when it stopped: what's different from it in the tab is your own work.
+    /// The server's state when it stopped, with any merge still awaiting its decision: what's
+    /// different from it in the tab is your own work (an undecided merge isn't resent as an edit).
     confirmed: Box<figcraft_collab::Replica>,
     /// Who you were: the layers you made are in that client's id space.
     resume: Resume,
@@ -223,7 +224,7 @@ impl Live {
     fn hold(&mut self) {
         let joined = self.info.as_ref().filter(|i| i.role == Role::Guest && !i.link.is_empty());
         if let (None, Some(client), Some(info)) = (&self.stranded, &self.client, joined) {
-            self.stranded = Some(Stranded { link: info.link.clone(), confirmed: Box::new(client.confirmed().clone()), resume: client.resume() });
+            self.stranded = Some(Stranded { link: info.link.clone(), confirmed: Box::new(client.confirmed_with_merges()), resume: client.resume() });
         }
     }
 

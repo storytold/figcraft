@@ -528,3 +528,25 @@ fn capacity_refused_branch_merge_leaves_no_checkpoint_on_snapshot_resume() {
     assert_ne!(c.document().node(rect).unwrap().name, "Branch edit");
     assert_eq!(server.state().unwrap().branches[0].status, BranchStatus::Active);
 }
+
+#[test]
+fn a_merge_waits_until_earlier_main_edits_are_decided() {
+    let (doc, _, _, rect) = doc();
+    let mut server = Server::new(doc, "tok", Limits::default());
+    let (peer, out) = server.join(hello("Ada")).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    let mut c = Client::join(welcome).unwrap();
+    server.receive(peer, create_req("b", "Draft", 0, vec![], vec![]));
+    let rev = server.state().unwrap().branches[0].rev;
+    // An older main edit already carries the branch's change, so a merge built on it would omit it.
+    let mut d = c.document().clone();
+    d.node_mut(rect).unwrap().name = "Branch edit".into();
+    let Some(ClientMsg::Changes { batch_id, .. }) = c.edit(&d).unwrap() else { panic!() };
+    assert!(c.merge_branch(&d, "b", rev, false).is_err());
+    for out in server.refuse_batch(peer, batch_id, "refused".into(), vec![]) {
+        let Outgoing::To(_, reject) = out else { panic!() };
+        c.receive(reject, &crate::NoRecompute).unwrap();
+    }
+    let Some(ClientMsg::Merge { changes, .. }) = c.merge_branch(&d, "b", rev, false).unwrap() else { panic!() };
+    assert!(!changes.is_empty(), "the refused edit's change goes with the merge");
+}

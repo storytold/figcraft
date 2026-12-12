@@ -252,6 +252,16 @@ impl Client {
         std::mem::take(&mut self.merged)
     }
 
+    /// The confirmed state with this client's undecided merges applied: what recovery takes as
+    /// already sent, so a merge the server never decided isn't replayed as an ordinary edit.
+    pub fn confirmed_with_merges(&self) -> Replica {
+        let mut out = self.confirmed.clone();
+        for p in self.pending.iter().filter(|p| p.merge.is_some()) {
+            let _ = out.apply(&p.changes, Mode::Lenient);
+        }
+        out
+    }
+
     pub fn merging(&self, id: &str) -> bool {
         self.pending.iter().any(|p| p.merge.as_ref().is_some_and(|(branch, ..)| branch == id))
     }
@@ -289,6 +299,11 @@ impl Client {
     pub fn merge_branch(&mut self, doc: &Document, id: &str, rev: u64, confirmed: bool) -> Result<Option<ClientMsg>, Error> {
         if self.merging(id) {
             return Err(Error::Invalid("waiting for the server to confirm the merge".into()));
+        }
+        // The merge's diff is taken against the optimistic view: an earlier batch the server could
+        // still refuse would leave what it carried out of main once the branch closes.
+        if !self.pending.is_empty() {
+            return Err(Error::Invalid("waiting for the server to confirm earlier edits. Merge again once they sync".into()));
         }
         self.edit_batch(doc, Some("Merge branch"), Some((id.to_owned(), rev, confirmed)))
     }
