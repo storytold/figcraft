@@ -281,10 +281,10 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
     let stamps: Vec<(NodeId, Option<NodeId>)> = doc.nodes().filter_map(|n| Some((n.id, n.board.as_ref()?.stuck_on()?))).collect();
     for (id, on) in stamps {
         // A group refitting around a moved note rewrites the stamps in it without moving them.
-        let moved_on_board = before.world_bounds(id).zip(doc.world_bounds(id)).is_some_and(|(b, n)| (b.center() - n.center()).hypot() > 1e-6);
+        let moved_on_board = || before.world_bounds(id).zip(doc.world_bounds(id)).is_some_and(|(b, n)| (b.center() - n.center()).hypot() > 1e-6);
         let moved_itself = touched.contains(&id)
-            && moved_on_board
             && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform)
+            && moved_on_board()
             && !on.and_then(|t| still_to_carry(doc, before, id, t)).is_some_and(|d| d.hypot() <= 1e-6);
         let gone = on.is_some_and(|t| !doc.contains(t) || doc.page_of(t) != doc.page_of(id));
         let now = if moved_itself {
@@ -301,6 +301,28 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
             && let Some(slot) = doc.node_mut(id).and_then(|n| n.board.as_mut()).and_then(BoardItem::stuck_on_mut)
         {
             *slot = now;
+        }
+        if let Some(t) = now.filter(|_| moved_itself) {
+            lift_above(doc, id, t);
+        }
+    }
+}
+
+/// Stamp `id`, sorted into a section or group and let go on object `on` in another layer, goes
+/// just above it there, where it shows (it keeps its place on the board).
+fn lift_above(doc: &mut Document, id: NodeId, on: NodeId) {
+    let (Some(from), Some(to)) = (doc.node(id).and_then(|n| n.parent), doc.node(on).and_then(|n| n.parent)) else { return };
+    if from == to || on == from || figcraft_doc::stamp_search_root(doc, from) == from {
+        return;
+    }
+    let Some(at) = doc.index_in_parent(on) else { return };
+    if doc.reparent(id, to, Some(at + 1)).is_err() {
+        return;
+    }
+    for g in [from, to] {
+        if doc.node(g).is_some_and(|n| matches!(n.kind, NodeKind::Group)) {
+            // A group's box follows its layers; one that can't be fitted keeps its old box.
+            let _ = doc.fit_to_children(g);
         }
     }
 }

@@ -204,3 +204,39 @@ fn board_sort_keeps_a_stamp_on_its_note_moved_past_the_groups_edge() {
     let doc = s.doc().unwrap();
     assert_eq!(doc.get(doc.get(a).unwrap().parent.unwrap()).unwrap().name, "1 stamp");
 }
+
+/// Layers in paint order, bottom first.
+fn paint_order(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, out: &mut Vec<figcraft_doc::NodeId>) {
+    out.push(id);
+    for c in &doc.get(id).unwrap().children {
+        paint_order(doc, *c, out);
+    }
+}
+
+#[test]
+fn board_sort_shows_a_stamp_dragged_onto_a_sticky_in_a_later_group() {
+    use crate::tools::{PointerEvent, PointerKind};
+    let mut s = board();
+    let a = id(&s.execute("board.sticky", &json!({"author": "A"})).unwrap(), "id");
+    let b = id(&s.execute("board.sticky", &json!({"x": 400, "author": "B"})).unwrap(), "id");
+    let stamp = id(&s.execute("board.stamp", &json!({"x": 100, "y": 100})).unwrap(), "id");
+    // A's group paints below B's.
+    s.execute("board.sort", &json!({"by": "author", "ids": [a, b]})).unwrap();
+    let doc = s.doc().unwrap();
+    let (from, to) = (doc.world_bounds(stamp).unwrap().center(), doc.world_bounds(b).unwrap().center());
+    s.set_selection(vec![stamp]);
+    for (kind, p) in [(PointerKind::Down, from), (PointerKind::Move, from.lerp(to, 0.5)), (PointerKind::Move, to), (PointerKind::Up, to)] {
+        s.pointer(&PointerEvent::at(kind, p.x, p.y, 1.0)).unwrap();
+    }
+    assert_eq!(on(&s, stamp), Some(b));
+    let doc = s.doc().unwrap();
+    assert!(doc.world_bounds(b).unwrap().contains(doc.world_bounds(stamp).unwrap().center()));
+    let mut order = Vec::new();
+    paint_order(doc, doc.page_of(b).unwrap(), &mut order);
+    let at = |id| order.iter().position(|o| *o == id).unwrap();
+    assert!(at(stamp) > at(b), "the badge paints over its new sticky");
+    s.execute("board.sort", &json!({"by": "stamps", "ids": [a, b]})).unwrap();
+    let doc = s.doc().unwrap();
+    let group = |id| doc.get(doc.get(id).unwrap().parent.unwrap()).unwrap().name.clone();
+    assert_eq!((group(a), group(b)), ("0 stamps".to_string(), "1 stamp".to_string()));
+}
