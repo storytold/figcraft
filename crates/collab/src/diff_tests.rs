@@ -247,6 +247,49 @@ fn document_level_data_round_trips() {
     assert!(matches!(changes.as_slice(), [Change::SetDoc { prop: DocProp::Styles, .. }]));
 }
 
+/// A creation with no token property (a pre-token peer's batch, or a pre-token snapshot) lands
+/// on the same token on every replica that applies it, and replaying such a snapshot from
+/// scratch after a restart changes no token.
+#[test]
+fn a_tokenless_creation_replays_to_the_same_guid_everywhere() {
+    let (a, _, frame, _) = setup();
+    let mut b = a.document().clone();
+    let kid = rect(&mut b, frame, "Replayed");
+    let changes = diff(&a, &b).unwrap().changes;
+    assert!(
+        changes.iter().any(|c| matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "the diff carries the token: {changes:?}"
+    );
+    // The same changes as a pre-token peer sent them: token properties left out.
+    let strip = |cs: &[Change]| {
+        cs.iter()
+            .map(|c| match c {
+                Change::Create { id, kind, parent, position, props } => Change::Create {
+                    id: *id,
+                    kind: kind.clone(),
+                    parent: *parent,
+                    position: position.clone(),
+                    props: props.iter().filter(|(p, _)| *p != Prop::Guid).cloned().collect(),
+                },
+                other => other.clone(),
+            })
+            .collect::<Vec<Change>>()
+    };
+    let (mut r1, mut r2) = (a.clone(), a.clone());
+    r1.apply(&strip(&changes), Mode::Strict).unwrap();
+    r2.apply(&strip(&changes), Mode::Strict).unwrap();
+    let g1 = r1.document().node(kid).unwrap().guid;
+    assert!(!g1.is_zero());
+    assert_eq!(g1, r2.document().node(kid).unwrap().guid, "same change, same token");
+
+    // And a tokenless snapshot replayed twice from scratch (a restart) agrees with itself.
+    let snap = strip(&r1.snapshot().unwrap());
+    let back1 = Replica::from_snapshot(snap.clone()).unwrap();
+    let back2 = Replica::from_snapshot(snap).unwrap();
+    assert_eq!(back1.document().node(kid).unwrap().guid, back2.document().node(kid).unwrap().guid);
+    assert_eq!(back1, back2);
+}
+
 #[test]
 fn snapshots_rebuild_the_same_state() {
     let (a, page, frame, _) = setup();

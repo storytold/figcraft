@@ -1,9 +1,9 @@
 //! The server's ordering and validation, and the client's reconciliation, message by message.
 
-use figcraft_doc::{Document, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, Node, NodeGuid, NodeId, NodeKind};
 
 use crate::change::{Change, DocProp, Entry, Json, Prop};
-use crate::message::{CatchUp, ClientMsg, Hello, PROTOCOL, Presence, ServerMsg, client_version, reads_design_review};
+use crate::message::{CatchUp, ClientMsg, Hello, PROTOCOL, Presence, ServerMsg, client_version, reads_design_review, reads_node_guid};
 use crate::replica::Mode;
 use crate::{Client, Limits, NoRecompute, Outgoing, Server};
 
@@ -437,6 +437,94 @@ fn a_review_edit_reaches_only_the_peers_that_read_it() {
     let crate::message::CatchUp::Snapshot(changes) = catch_up else { panic!("not a snapshot") };
     assert!(changes.iter().all(|c| !c.is_design_review()), "{changes:?}");
     assert!(changes.iter().any(|c| matches!(c, Change::SetDoc { prop: DocProp::Name, .. })), "{changes:?}");
+}
+
+/// The token equivalent of [`a_review_edit_reaches_only_the_peers_that_read_it`]: a capable
+/// peer's creations and token edits reach a peer built before tokens existed with the token left
+/// out (the creation itself still arrives), and a newcomer that doesn't announce `node-guid`
+/// catches up with a filtered snapshot instead of the cached delta snapshot (whose guid deltas
+/// it couldn't decode).
+#[test]
+fn a_capable_peers_tokens_reach_only_peers_that_read_them() {
+    assert!(reads_node_guid(&client_version()));
+    // An otherwise current peer that just doesn't announce the token word.
+    let old_version = client_version().replace(" node-guid", "");
+    assert!(!reads_node_guid(&old_version));
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let (old_id, out) = s.join(hello_of(&old_version)).unwrap();
+    let old = {
+        let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+        Client::join(welcome).unwrap()
+    };
+    assert_eq!(old.id(), old_id);
+    let carries_guid = |ms: &[ServerMsg]| {
+        accepted_changes(ms).iter().any(|c| match c {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => true,
+            _ => false,
+        })
+    };
+
+    // The capable peer makes a layer: its batch carries the token property.
+    let msg = edit(&mut capable, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(
+        changes.iter().any(|c| matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "the author's batch carries the token: {changes:?}"
+    );
+    let made = changes.iter().find_map(|c| c.node()).expect("the creation");
+    let out = s.receive(capable.id(), msg);
+    let for_old = for_client(&out, old.id());
+    assert!(!carries_guid(&for_old), "no token reaches the old peer: {for_old:?}");
+    assert!(
+        accepted_changes(&for_old).iter().any(|c| matches!(c, Change::Create { id, .. } if *id == made)),
+        "the layer itself still arrives: {for_old:?}"
+    );
+    let for_new = for_client(&out, capable.id());
+    assert!(carries_guid(&for_new), "the capable peer hears the token whole: {for_new:?}");
+
+    // A token-only edit is left out entirely for the old peer (an empty batch, still sequenced).
+    let msg = edit(&mut capable, |d| d.get_mut(made).unwrap().guid = NodeGuid::fresh());
+    let out = s.receive(capable.id(), msg);
+    let for_old = for_client(&out, old.id());
+    assert!(accepted_changes(&for_old).is_empty(), "nothing readable in a token-only batch: {for_old:?}");
+    assert!(
+        for_old.iter().any(|m| matches!(m, ServerMsg::Changes(_))),
+        "the old peer still takes the sequence step: {for_old:?}"
+    );
+
+    // A newcomer that doesn't announce the token catches up with a snapshot (never the cached
+    // delta snapshot), with no token property anywhere and the layer itself present.
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    let Some(Outgoing::To(_, ServerMsg::Welcome { catch_up, .. })) =
+        out.into_iter().find(|o| matches!(o, Outgoing::To(_, ServerMsg::Welcome { .. })))
+    else {
+        panic!("no welcome");
+    };
+    let CatchUp::Snapshot(changes) = catch_up else { panic!("not a snapshot") };
+    assert!(
+        changes.iter().all(|c| match c {
+            Change::Create { props, .. } => props.iter().all(|(p, _)| *p != Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => false,
+            _ => true,
+        }),
+        "{changes:?}"
+    );
+    assert!(changes.iter().any(|c| matches!(c, Change::Create { id, .. } if *id == made)), "{changes:?}");
+
+    // A capable newcomer still gets the delta snapshot, token included.
+    let (_, out) = s.join(hello("tok")).unwrap();
+    let Some(Outgoing::To(_, welcome @ ServerMsg::Welcome { .. })) =
+        out.into_iter().find(|o| matches!(o, Outgoing::To(_, ServerMsg::Welcome { .. })))
+    else {
+        panic!("no welcome");
+    };
+    let joined = Client::join(welcome).unwrap();
+    assert_eq!(joined.document().node(made).unwrap().guid, s.document().node(made).unwrap().guid);
 }
 
 /// A review-only batch advances the server sequence for every peer. An older peer must still be

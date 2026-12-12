@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use figcraft_doc::Document;
+use figcraft_doc::{Document, NodeGuid};
 
 use crate::change::{Change, Target};
 use crate::history::Touches;
@@ -372,9 +372,17 @@ impl Sim {
             };
             let id = self.ids.get(i).copied().unwrap_or(0);
             let out = self.server.receive(id, msg);
+            // Record the accepted batch once, however the relay addressed it: the fast path
+            // broadcasts it to everyone, the per-peer path sends each peer its own filtered copy.
+            let mut recorded = false;
             for o in &out {
-                if let Outgoing::All(ServerMsg::Changes(acc)) = o {
+                let acc = match o {
+                    Outgoing::All(ServerMsg::Changes(acc)) | Outgoing::To(_, ServerMsg::Changes(acc)) | Outgoing::Others(_, ServerMsg::Changes(acc)) => Some(acc),
+                    _ => None,
+                };
+                if let Some(acc) = acc && !recorded {
                     self.record(acc, travel);
+                    recorded = true;
                 }
             }
             self.route(out)?;
@@ -488,12 +496,37 @@ impl Sim {
             if c.pending() > 0 || c.seq() != self.server.seq() {
                 return Err(format!("client {} at seq {} with {} pending; server at {}", c.id(), c.seq(), c.pending(), self.server.seq()));
             }
-            if c.view() != server || c.confirmed() != server {
+            // A client that doesn't announce `node-guid` never sees the tokens its layers carry
+            // on the server (they are stripped from its catch-ups and edits), so its replica
+            // derives its own deterministically: convergence for it is about the design and the
+            // positions, not the tokens. Token-aware clients must still agree on every token.
+            let same = if self.hellos.get(i).is_some_and(|h| message::reads_node_guid(&h.client_version)) {
+                c.view() == server && c.confirmed() == server
+            } else {
+                same_design(c.view(), server) && same_design(c.confirmed(), server)
+            };
+            if !same {
                 return Err(format!("client {}: {}", c.id(), describe(server, c.view())));
             }
         }
         Ok(())
     }
+}
+
+/// Whether two replicas hold the same design and positions, tokens aside (see
+/// [`Sim::converged`]): a pre-token client's layers carry tokens derived from the changes it
+/// applied, which need not be the server's.
+fn same_design(a: &Replica, b: &Replica) -> bool {
+    fn tokenless(doc: &Document) -> Document {
+        let mut doc = doc.clone();
+        for id in doc.ids().collect::<Vec<_>>() {
+            if let Some(n) = doc.node_mut(id) {
+                n.guid = NodeGuid::ZERO;
+            }
+        }
+        doc
+    }
+    tokenless(a.document()) == tokenless(b.document()) && a.positions() == b.positions()
 }
 
 /// The first difference between two replicas, for test failures.

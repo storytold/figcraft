@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
-    BoardTimer, Comment, DesignReview, DevSnapshot, Document, ImageData, ImagePreset, Libraries, NodeId, NodeKind, Segment, TextData, VectorNetwork,
-    Vertex, Vote, VoteRecord,
+    BoardTimer, Comment, DesignReview, DevSnapshot, Document, ImageData, ImagePreset, Libraries, NodeGuid, NodeId, NodeKind, Segment, TextData,
+    VectorNetwork, Vertex, Vote, VoteRecord,
 };
 use figcraft_geom::Affine;
 
@@ -18,6 +18,19 @@ use crate::message::{self, CatchUp, ClientMsg, ServerMsg};
 use crate::{Client, Error, Limits, Outgoing, Replica, Server};
 
 pub(crate) const LEGACY_CLIENT_VERSION: &str = "0.18.1 signals hosting comments packed design-review branches";
+
+/// The document with every layer's token cleared: a pre-token peer's snapshot carries no tokens,
+/// so its layers hold tokens derived from the changes it applied, not the server's. Comparisons
+/// involving such a peer are design equality (see `assert_docs_json_eq` for the strict form).
+pub(crate) fn tokenless(doc: &Document) -> Document {
+    let mut doc = doc.clone();
+    for id in doc.ids().collect::<Vec<_>>() {
+        if let Some(n) = doc.node_mut(id) {
+            n.guid = NodeGuid::ZERO;
+        }
+    }
+    doc
+}
 
 /// Compare two documents via serialized JSON (excluding per-client `next_id`) so
 /// non-structural `PartialEq` cannot hide silent data loss.
@@ -222,7 +235,9 @@ fn corrupt_hash_image_matches_legacy_join_parity() {
     let delta_client = join_with(&mut srv, None);
     assert!(!delta_client.document().images.contains_key(&bad_key));
     assert!(delta_client.document().images.contains_key("svg_icon_1"));
-    assert_docs_json_eq(legacy_client.document(), delta_client.document(), "corrupt-image parity");
+    // The legacy client's snapshot carries no tokens (its layers hold derived ones): parity is
+    // about the images and the design, tokens aside.
+    assert_docs_json_eq(&tokenless(legacy_client.document()), &tokenless(delta_client.document()), "corrupt-image parity");
 }
 
 #[test]

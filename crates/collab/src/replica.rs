@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use figcraft_doc::{Document, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, Node, NodeGuid, NodeId, NodeKind};
 
 use crate::change::{Change, Json, Prop, Target};
 use crate::frac::{self, FIRST_KEY};
@@ -232,6 +232,9 @@ impl Replica {
                 if self.doc.contains(*id) {
                     return Err(Error::Invalid(format!("node {id} already exists")));
                 }
+                // Derived before `kind` is read into a `NodeKind` below (the derivation reads its
+                // JSON text).
+                let replay = replay_guid(id, kind, parent, position, props);
                 let kind: NodeKind = kind.read("kind")?;
                 let mut node = Node::new(*id, kind, "", 0.0, 0.0);
                 for (p, v) in props {
@@ -239,6 +242,14 @@ impl Replica {
                         return Err(Error::Invalid("a created node's kind is its own field".into()));
                     }
                     p.set(&mut node, v)?;
+                }
+                // A creation with no token property (an older peer's, or a pre-token snapshot's)
+                // must land on the same token everywhere, or replicas applying the same change
+                // diverge and a restart's replay changes tokens. The token `Node::new` minted is
+                // process-local, so it is replaced by one derived from the change itself; a
+                // creation that carries its token keeps the author's.
+                if !props.iter().any(|(p, _)| *p == Prop::Guid) {
+                    node.guid = replay;
                 }
                 let is_page = node.is_page();
                 match (is_page, parent) {
@@ -366,6 +377,45 @@ pub(crate) fn create_change(n: &Node, key: &str) -> Result<Change, Error> {
         }
     }
     Ok(Change::Create { id: n.id, kind: Json::of(&n.kind)?, parent: n.parent, position: key.to_string(), props })
+}
+
+/// The token for a creation that carries no [`Prop::Guid`]: derived from the change itself (the
+/// node's id, kind, place and properties, in the order sent), so every replica applying the same
+/// change derives the same token, and replaying a pre-token snapshot after a restart changes no
+/// token. A genuinely new creation by a token-aware peer never comes through here: its change
+/// carries the author's randomly minted token as a property, which also keeps a recreated layer
+/// (same id, same content) from reusing the token of the layer it replaces.
+fn replay_guid(id: &NodeId, kind: &Json, parent: &Option<NodeId>, position: &str, props: &[(Prop, Json)]) -> NodeGuid {
+    // One canonical byte string for the change (JSON texts are key-sorted, so the same change
+    // serializes the same everywhere), hashed twice with FNV-1a variants and splitmix-mixed.
+    fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+    fn hash(seed: u64, bytes: &[u8]) -> u64 {
+        bytes.iter().fold(seed, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01B3))
+    }
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&id.0.to_le_bytes());
+    buf.push(u8::from(parent.is_some()));
+    if let Some(p) = parent {
+        buf.extend_from_slice(&p.0.to_le_bytes());
+    }
+    buf.extend_from_slice(position.as_bytes());
+    buf.push(0xFF);
+    buf.extend_from_slice(serde_json::to_string(&kind.0).unwrap_or_default().as_bytes());
+    buf.push(0xFF);
+    for (p, v) in props {
+        // Property discriminants are append-only on the wire, so numbering is stable.
+        buf.push(*p as u8);
+        buf.extend_from_slice(serde_json::to_string(&v.0).unwrap_or_default().as_bytes());
+        buf.push(0xFF);
+    }
+    let lo = mix(hash(0xCBF2_9CE4_8422_2325, &buf));
+    let hi = mix(hash(0x8422_2325_CBF2_9CE4, &buf) ^ lo);
+    let v = ((u128::from(hi)) << 64) | u128::from(lo);
+    NodeGuid(if v == 0 { 1 } else { v })
 }
 
 /// What a change needs of the page list.

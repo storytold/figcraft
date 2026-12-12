@@ -118,7 +118,8 @@ delta_fields! {
         ShowMask(bool) => show_mask via eq_plain,
         Markdown(Option<Shared<String>>) => markdown via eq_plain,
         DocsUrl(Option<Shared<String>>) => docs_url via eq_plain,
-        // Appended last: older snapshots (and clients) keep their variant numbering.
+        // Appended last, and capability-gated: delta snapshots are only sent to peers announcing
+        // `node-guid` (see `Server::join`), so older clients never meet this variant.
         Guid(NodeGuid) => guid via eq_plain,
     ]
 }

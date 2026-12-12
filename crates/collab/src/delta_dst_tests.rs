@@ -5,7 +5,7 @@ use figcraft_doc::{Document, NodeId};
 use figcraft_geom::Affine;
 
 use crate::delta_snapshot::{decode_delta_snapshot, encode_delta_snapshot};
-use crate::delta_snapshot_tests::{LEGACY_CLIENT_VERSION, assert_docs_json_eq, design_system_doc};
+use crate::delta_snapshot_tests::{LEGACY_CLIENT_VERSION, assert_docs_json_eq, design_system_doc, tokenless};
 use crate::message::{CatchUp, ClientMsg, Hello, ServerMsg};
 use crate::sim::Rng;
 use crate::{Client, Limits, NoRecompute, Outgoing, Server};
@@ -108,9 +108,15 @@ fn apply_random_dst_edit(edited: &mut Document, rng: &mut Rng, comp: NodeId, mai
 fn assert_dst_invariants(server: &Server, clients: &[(Client, Hello, bool)], seed: u64, step: usize) {
     let decoded = decode_delta_snapshot(&encode_delta_snapshot(server.replica()).unwrap(), 64 << 20, Limits::default().max_nodes).unwrap();
     assert_docs_json_eq(server.document(), decoded.document(), &format!("seed={seed} step={step} roundtrip"));
-    for (i, (c, _, _)) in clients.iter().enumerate() {
+    for (i, (c, _, delta_capable)) in clients.iter().enumerate() {
         if c.is_online() {
-            assert_docs_json_eq(server.document(), c.document(), &format!("seed={seed} step={step} client {i}"));
+            // The legacy client's catch-ups carry no tokens, so its layers hold derived ones:
+            // compare designs for it, documents whole (tokens included) for the others.
+            if *delta_capable {
+                assert_docs_json_eq(server.document(), c.document(), &format!("seed={seed} step={step} client {i}"));
+            } else {
+                assert_docs_json_eq(&tokenless(server.document()), &tokenless(c.document()), &format!("seed={seed} step={step} client {i}"));
+            }
         }
     }
 }

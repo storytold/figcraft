@@ -554,14 +554,16 @@ impl Server {
             // A client that keeps the images it has seen gets the document without the bytes of
             // its content-addressed images, and takes them from its cache or asks for them.
             _ if reads_image_cache(&hello.client_version) && self.state.document().images.keys().any(|k| ImageData::claims_content_hash(k)) => {
-                self.lean_catch_up(reads_delta && reads.design_review && delta_fits).map_err(|e| refuse(&e.to_string()))?
+                self.lean_catch_up(reads_delta && reads.design_review && reads.node_guid && delta_fits).map_err(|e| refuse(&e.to_string()))?
             }
-            // Only send the cached delta snapshot to peers that also read `design-review`, since
-            // the compressed payload carries the document's review config without per-peer filtering,
-            // and only when the document fits within the client decoder's default node cap. (Its
-            // plugin data is a key older decoders pass over.)
+            // Only send the cached delta snapshot to peers that also read `design-review` and the
+            // layer tokens (`node-guid`), since the compressed payload carries the document's
+            // review config and its layers' tokens without per-peer filtering, and only when the
+            // document fits within the client decoder's default node cap. (Its plugin data is a
+            // key older decoders pass over.) Everyone else catches up with a snapshot, filtered
+            // per peer by `filter_catch_up` below.
             // If delta encoding fails (e.g. materialized budget exceeded), fall back to `Snapshot`.
-            _ if reads_delta && reads.design_review && delta_fits => match self.cached_delta_snapshot() {
+            _ if reads_delta && reads.design_review && reads.node_guid && delta_fits => match self.cached_delta_snapshot() {
                 Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
                 Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
             },
@@ -724,7 +726,14 @@ impl Server {
                         self.note(Journal::Refused { client: from, batch_id });
                         // A refusal for lack of permission costs no repair: the client's confirmed copy
                         // already is the server's state, so the fixes would only repeat it.
-                        let fixes = if denied { Vec::new() } else { self.fixes(&changes).unwrap_or_default() };
+                        // The fixes are built from the server's state, so they can carry what the
+                        // author can't decode (a restored node's token property, from a change a
+                        // pre-token author never sent): only what the author reads goes back.
+                        let fixes = if denied {
+                            Vec::new()
+                        } else {
+                            self.reads(from).keep(self.fixes(&changes).unwrap_or_default())
+                        };
                         vec![Outgoing::To(from, ServerMsg::Reject { batch_id, reason: reason(&e), fixes })]
                     }
                 }
@@ -783,11 +792,12 @@ impl Server {
     }
 
     /// Send an accepted batch to every connected peer. A peer that doesn't read the review
-    /// settings or the plugin data can't decode them, so it gets the same batch (its seq, batch id
-    /// and the peer's own accounting included) with those edits left out and everything else in
+    /// settings, the plugin data or the layer tokens can't decode them, so it gets the same batch
+    /// (its seq, batch id and the peer's own accounting included) with those edits left out (a
+    /// creation's token property stripped, its other properties kept) and everything else in
     /// order.
     fn relay_changes(&self, acc: Accepted) -> Vec<Outgoing> {
-        let oldest = Reads { design_review: false, plugin_data: false };
+        let oldest = Reads { design_review: false, plugin_data: false, node_guid: false };
         if acc.changes.iter().all(|c| oldest.reads(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
             return vec![Outgoing::All(ServerMsg::Changes(acc))];
         }
