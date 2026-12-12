@@ -116,8 +116,13 @@ fn plugin_console_announces_errors_and_clears_the_headless_history_by_keyboard()
     u.app.run("plugins.console", json!({}));
     u.frame(vec![]);
     let wasm = wat::parse_str(
-        r#"(module (memory (export "memory") 1)
-        (func (export "figcraft_run") (param i32) (result i32) unreachable))"#,
+        r#"(module (import "figcraft" "log" (func $log (param i32 i32)))
+        (memory (export "memory") 1) (data (i32.const 0) "Oldest line")
+        (func (export "figcraft_run") (param i32) (result i32) (local $i i32)
+          (call $log (i32.const 0) (i32.const 11))
+          (loop $fill (call $log (i32.const 0) (i32.const 0))
+            (br_if $fill (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 254))))
+          unreachable))"#,
     )
     .unwrap();
     let id = "org.test.crash";
@@ -126,11 +131,40 @@ fn plugin_console_announces_errors_and_clears_the_headless_history_by_keyboard()
     assert!(u.app.session.execute("plugin.run", &json!({"id": id})).is_err());
     u.frame(vec![]);
     let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
-    assert!(
-        tree.iter()
-            .any(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite)
-                && n.label().is_some_and(|s| s.contains("Crash test") && s.contains("Error")))
-    );
+    let live_error = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+        nodes
+            .iter()
+            .find(|(_, n)| {
+                n.live() == Some(egui::accesskit::Live::Polite) && n.label().is_some_and(|s| s.contains("Crash test") && s.contains("Error"))
+            })
+            .map(|(id, _)| *id)
+    };
+    let error_id = live_error(&tree).expect("new error announced");
+    let oldest_visible = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+        let viewport = nodes.iter().find(|(_, n)| n.label() == Some("Plugin log history")).unwrap().1.bounds().unwrap();
+        nodes.iter().any(|(_, n)| {
+            n.label().into_iter().chain(n.value()).any(|s| s.contains("Oldest line"))
+                && n.bounds().is_some_and(|r| r.y0 >= viewport.y0 - 1.0 && r.y1 <= viewport.y1 + 1.0)
+        })
+    };
+    assert!(!oldest_visible(&tree));
+    key(&mut u, egui::Key::Home);
+    assert!(oldest_visible(&u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes));
+    key(&mut u, egui::Key::End);
+    let one_log = wat::parse_str(
+        r#"(module (import "figcraft" "log" (func $log (param i32 i32)))
+        (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32)
+        (call $log (i32.const 0) (i32.const 0)) (i32.const 0)))"#,
+    )
+    .unwrap();
+    u.app
+        .session
+        .execute("plugin.import", &json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(one_log)}))
+        .unwrap();
+    u.app.session.execute("plugin.run", &json!({"id": id})).unwrap();
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    assert_eq!(live_error(&tree), Some(error_id), "eviction preserves the live node's identity");
+    key(&mut u, egui::Key::Tab);
     key(&mut u, egui::Key::Tab);
     key(&mut u, egui::Key::Enter);
     assert_eq!(u.app.session.execute("plugin.console", &json!({})).unwrap()["lines"], json!([]));

@@ -252,6 +252,21 @@ fn files_dialogs_history_and_plugins_are_off_limits() {
 }
 
 #[test]
+fn plugin_console_reports_a_handled_memory_growth_refusal() {
+    let mut s = Session::new();
+    let id = "org.test.grow";
+    let tail = "(call $log (i32.const 0) (i32.const 0))
+        (if (i32.ne (memory.grow (i32.const 2000)) (i32.const -1)) (then unreachable))
+        (call $log (i32.const 0) (i32.const 0))";
+    install(&mut s, manifest(id, "read", &[]), &script(&[], OnRefusal::Fail, tail));
+    ex(&mut s, "plugin.run", json!({"id": id}));
+    let history = ex(&mut s, "plugin.console", json!({}));
+    let lines = history["lines"].as_array().unwrap();
+    assert_eq!(lines.iter().map(|line| line["error"].as_bool().unwrap()).collect::<Vec<_>>(), [false, true, false]);
+    assert!(lines[1]["message"].as_str().unwrap().contains("memory limit"));
+}
+
+#[test]
 fn traps_endless_loops_and_memory_hogs_roll_back() {
     let mut s = Session::new();
     let a = rect(&mut s, 0.0);

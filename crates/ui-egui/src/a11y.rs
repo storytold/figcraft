@@ -957,6 +957,11 @@ pub fn toggle(resp: &Response, tip: &str, on: bool) {
     });
 }
 
+/// A focusable viewport whose content can be scrolled from the keyboard.
+pub fn scroll_view(resp: &Response, label: &str) {
+    node(resp, label, |n| n.set_role(Role::ScrollView));
+}
+
 /// A static, non-editable text label.
 pub fn label(resp: &Response, text: &str) {
     node(resp, text, |n| n.set_role(Role::Label));

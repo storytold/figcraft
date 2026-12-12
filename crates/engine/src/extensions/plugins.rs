@@ -17,6 +17,8 @@ use crate::cmd::{CommandSpec, find_command};
 use crate::params::{get, num, string};
 use crate::{EngineError, Result, Session, bad, spec};
 
+use figcraft_plugin::{CONSOLE_LINES, bounded_text};
+
 pub use figcraft_plugin::{Access, MANIFEST_FILE, Manifest, Panel, Param, ParamKind, Placement};
 
 /// What one plugin may keep in its settings (keys and JSON values, in bytes), and its longest key.
@@ -50,15 +52,6 @@ pub struct ConsoleLine {
     pub plugin: String,
     pub error: bool,
     pub message: String,
-}
-
-const CONSOLE_LINES: usize = 256;
-
-fn bounded_text(text: &str, bytes: usize) -> String {
-    if text.len() <= bytes {
-        return text.to_owned();
-    }
-    format!("{}…", &text[..text.floor_char_boundary(bytes - '…'.len_utf8())])
 }
 
 /// Per-session plugin state.
@@ -108,7 +101,7 @@ impl Runtime {
             time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             plugin: bounded_text(plugin, 256),
             error,
-            message: bounded_text(message, 8192),
+            message: bounded_text(message, figcraft_plugin::CONSOLE_MESSAGE_BYTES),
         });
     }
 

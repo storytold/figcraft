@@ -45,12 +45,14 @@ fn console_window(app: &mut FigApp, ctx: &Context) {
     let lines = &app.session.plugins.console;
     floating(tr("Plugin console"), ctx).id(Id::unique("plugin_console")).open(&mut open).show(ctx, |ui| {
         ui.set_width(420.0_f32.min(ctx.content_rect().width() * 0.8));
-        egui::ScrollArea::vertical().max_height(300.0).stick_to_bottom(true).show(ui, |ui| {
+        let history_id = ui.make_persistent_id("history");
+        let history = egui::ScrollArea::vertical().max_height(300.0).animated(false).stick_to_bottom(true).show_viewport(ui, |ui, viewport| {
             if lines.is_empty() {
                 ui.label(tr("No plugin messages yet"));
             }
             for line in lines {
-                ui.push_id(line.sequence, |ui| {
+                let row_id = history_id.with(line.sequence);
+                ui.scope_builder(egui::UiBuilder::new().scope_id(row_id), |ui| {
                     let level = if line.error { tr("Error") } else { tr("Log") };
                     let text = format!("{}  {}  {level}\n{}", line.time, line.plugin, line.message);
                     let response = ui.add(egui::Label::new(&text).wrap());
@@ -59,12 +61,20 @@ fn console_window(app: &mut FigApp, ctx: &Context) {
                     }
                 });
             }
+            if ui.memory(|m| m.has_focus(history_id)) {
+                scroll_history(ui, viewport);
+            }
         });
+        let target = ui.interact(history.inner_rect, history_id, egui::Sense::focusable_noninteractive());
+        crate::a11y::scroll_view(&target, tr("Plugin log history"));
+        if std::mem::take(&mut state.focus) {
+            target.request_focus();
+        }
+        if target.has_focus() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(history_id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
+        }
         ui.horizontal(|ui| {
             let dismiss = widgets::button(ui, tr("Close"), false, true);
-            if std::mem::take(&mut state.focus) {
-                dismiss.request_focus();
-            }
             close = dismiss.clicked();
             clear = widgets::button(ui, tr("Clear"), false, !lines.is_empty()).clicked();
         });
@@ -74,6 +84,25 @@ fn console_window(app: &mut FigApp, ctx: &Context) {
     }
     if close || !open {
         app.ui.plugin_console = None;
+    }
+}
+
+fn scroll_history(ui: &Ui, viewport: egui::Rect) {
+    use egui::Key;
+    let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+    let end = (ui.min_size().y - viewport.max.y).max(0.0);
+    let steps = [
+        (Key::ArrowUp, row),
+        (Key::ArrowDown, -row),
+        (Key::PageUp, viewport.height()),
+        (Key::PageDown, -viewport.height()),
+        (Key::Home, viewport.min.y),
+        (Key::End, -end),
+    ];
+    for (key, delta) in steps {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+            ui.scroll_with_delta(egui::vec2(0.0, delta));
+        }
     }
 }
 

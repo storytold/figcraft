@@ -45,6 +45,21 @@ use wasmi::{
 use crate::manifest::Panel;
 use crate::widget::{MAX_TIMERS, WidgetRender, WidgetTimer};
 
+/// Number of entries retained by the host console and its pending diagnostics.
+pub const CONSOLE_LINES: usize = 256;
+
+/// Maximum UTF-8 bytes retained for a single diagnostic.
+pub const CONSOLE_MESSAGE_BYTES: usize = 8192;
+
+/// Keep at most `bytes` UTF-8 bytes, marking a truncated entry when the ellipsis fits.
+pub fn bounded_text(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        return text.to_owned();
+    }
+    let marker = if bytes >= '…'.len_utf8() { "…" } else { "" };
+    format!("{}{marker}", &text[..text.floor_char_boundary(bytes - marker.len())])
+}
+
 /// The module host functions are imported from.
 pub const IMPORT_MODULE: &str = "figcraft";
 /// The exported entry point.
@@ -194,7 +209,6 @@ pub struct RunOutput {
 /// [`Instance::call`]), so the store never borrows the host and can outlive one call.
 enum Request {
     Call(String, String),
-    Refused(String),
     Selection,
     Log(String),
     Notify(String),
@@ -209,6 +223,7 @@ enum Request {
 struct State {
     limits: Limits,
     store_limits: StoreLimits,
+    pending_errors: std::collections::VecDeque<std::borrow::Cow<'static, str>>,
     reply: Vec<u8>,
     out: RunOutput,
     log_bytes: usize,
@@ -218,7 +233,49 @@ struct State {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl wasmi::ResourceLimiter for State {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool, wasmi_core::LimiterError> {
+        let allowed = self.store_limits.memory_growing(current, desired, maximum)?;
+        if !allowed && desired > self.limits.memory_bytes {
+            self.queue_error("memory.grow exceeded the plugin memory limit".into());
+        }
+        Ok(allowed)
+    }
+
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> Result<bool, wasmi_core::LimiterError> {
+        self.store_limits.table_growing(current, desired, maximum)
+    }
+
+    fn instances(&self) -> usize {
+        self.store_limits.instances()
+    }
+
+    fn memories(&self) -> usize {
+        self.store_limits.memories()
+    }
+
+    fn tables(&self) -> usize {
+        self.store_limits.tables()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl State {
+    /// Synchronous Wasm operations have no borrowed host. Keep the console's tail until
+    /// the interpreter next yields, including when the guest returns or traps.
+    fn queue_error(&mut self, message: std::borrow::Cow<'static, str>) {
+        if self.pending_errors.len() == CONSOLE_LINES {
+            self.pending_errors.pop_front();
+        }
+        self.pending_errors.push_back(message);
+    }
+
+    fn refuse_sync(&mut self, message: String) -> i32 {
+        self.queue_error(bounded_text(&message, CONSOLE_MESSAGE_BYTES).into());
+        self.set_reply(message.into_bytes());
+        1
+    }
+
     /// Make `message` the reply and return status 1 (refused).
     fn refuse(&mut self, host: &mut dyn Host, message: String) -> i32 {
         host.error(&message);
@@ -250,7 +307,6 @@ impl State {
     fn answer(&mut self, host: &mut dyn Host, request: Request) -> Option<i32> {
         match request {
             Request::Call(cmd, params) => Some(self.status(host.call(&cmd, &params), host)),
-            Request::Refused(m) => Some(self.refuse(host, m)),
             Request::Http(req) => Some(self.status(host.http(&req), host)),
             Request::Selection => Some(self.set_reply(host.selection().into_bytes())),
             Request::Log(line) => {
@@ -372,9 +428,18 @@ impl Instance {
         let module = compile(&engine, bytes, limits)?;
         let store_limits =
             StoreLimitsBuilder::new().memory_size(limits.memory_bytes).memories(1).tables(4).table_elements(100_000).instances(1).build();
-        let state = State { limits: *limits, store_limits, reply: Vec::new(), out: RunOutput::default(), log_bytes: 0, abort: None, request: None };
+        let state = State {
+            limits: *limits,
+            store_limits,
+            pending_errors: Default::default(),
+            reply: Vec::new(),
+            out: RunOutput::default(),
+            log_bytes: 0,
+            abort: None,
+            request: None,
+        };
         let mut store = Store::new(&engine, state);
-        store.limiter(|s| &mut s.store_limits);
+        store.limiter(|s| s);
         store.set_fuel(limits.fuel).map_err(|e| PluginError::Trap(e.to_string()))?;
         let linker = linker(&engine)?;
         let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| classify(&mut store, &e, true))?;
@@ -395,9 +460,12 @@ impl Instance {
         st.abort = None;
         st.request = None;
         self.store.set_fuel(limits.fuel).map_err(|e| PluginError::Trap(e.to_string()))?;
-        let mut call = self.entry.call_resumable(&mut self.store, input_len).map_err(|e| classify(&mut self.store, &e, false))?;
+        let mut call = self.entry.call_resumable(&mut self.store, input_len);
         let status = loop {
-            match call {
+            for message in self.store.data_mut().pending_errors.drain(..) {
+                host.error(&message);
+            }
+            match call.map_err(|e| classify(&mut self.store, &e, false))? {
                 TypedResumableCall::Finished(status) => break status,
                 TypedResumableCall::OutOfFuel(_) => return Err(PluginError::OutOfFuel),
                 TypedResumableCall::HostTrap(paused) => {
@@ -405,7 +473,7 @@ impl Instance {
                         return Err(classify(&mut self.store, paused.host_error(), false));
                     };
                     let results: Vec<Val> = self.store.data_mut().answer(host, request).map(Val::I32).into_iter().collect();
-                    call = paused.resume(&mut self.store, &results).map_err(|e| classify(&mut self.store, &e, false))?;
+                    call = paused.resume(&mut self.store, &results);
                 }
             }
         };
@@ -594,7 +662,7 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
                 st.out.ui = Some(UiChange::Show(panel));
                 Ok(0)
             }
-            Err(why) => Err(ask(&mut c, Request::Refused(why))),
+            Err(why) => Ok(st.refuse_sync(why)),
         }
     })
     .map_err(err)?;
@@ -607,7 +675,7 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
                 st.out.widget = Some(w);
                 Ok(0)
             }
-            Err(why) => Err(ask(&mut c, Request::Refused(why))),
+            Err(why) => Ok(st.refuse_sync(why)),
         }
     })
     .map_err(err)?;
@@ -628,7 +696,7 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
         });
         match added {
             Ok(()) => Ok(0),
-            Err(why) => Err(ask(&mut c, Request::Refused(why))),
+            Err(why) => Ok(st.refuse_sync(why)),
         }
     })
     .map_err(err)?;
@@ -664,7 +732,7 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
         // Too much data is a refusal the plugin can handle, not a limit that fails the run.
         let (len, max) = (dl as u32 as usize, c.data().limits.max_message);
         if len > max {
-            return Err(ask(&mut c, Request::Refused(format!("a file to save is limited to {max} bytes, this one has {len}"))));
+            return Ok(c.data_mut().refuse_sync(format!("a file to save is limited to {max} bytes, this one has {len}")));
         }
         let data = read_bytes(&mut c, dp, dl)?;
         Err(ask(&mut c, Request::SaveFile(name, mime, data)))
