@@ -21,14 +21,20 @@ fn hosts(doc: &Document, id: NodeId) -> BTreeSet<NodeId> {
     std::iter::once(id).chain(doc.ancestors(id)).filter(|a| is_component(doc, *a)).collect()
 }
 
+/// The components an instance of `component` with `props` shows: its main, and those its
+/// instance swap properties pick (they swap a layer inside it when it's rebuilt).
+fn shown_with_props(doc: &Document, component: NodeId, props: &BTreeMap<String, serde_json::Value>) -> Vec<NodeId> {
+    let Some(NodeKind::Component { props: defs, .. }) = doc.node(component).map(|n| &n.kind) else { return Vec::new() };
+    let swaps =
+        defs.iter().filter(|(_, d)| matches!(d, PropDef::InstanceSwap { .. })).filter_map(|(k, _)| props.get(k).and_then(crate::params::id_of));
+    std::iter::once(component).chain(swaps).filter(|c| is_component(doc, *c)).collect()
+}
+
 /// The components instance `id` shows: its main, and those its instance swap properties pick
 /// (they swap a layer inside it when it's rebuilt).
 fn shown(doc: &Document, id: NodeId) -> Vec<NodeId> {
     let Some(NodeKind::Instance { component, props }) = doc.node(id).map(|n| &n.kind) else { return Vec::new() };
-    let Some(NodeKind::Component { props: defs, .. }) = doc.node(*component).map(|n| &n.kind) else { return Vec::new() };
-    let swaps =
-        defs.iter().filter(|(_, d)| matches!(d, PropDef::InstanceSwap { .. })).filter_map(|(k, _)| props.get(k).and_then(crate::params::id_of));
-    std::iter::once(*component).chain(swaps).filter(|c| is_component(doc, *c)).collect()
+    shown_with_props(doc, *component, props)
 }
 
 fn graph(doc: &Document) -> Graph {
@@ -105,7 +111,10 @@ pub fn drop_would_cycle(doc: &Document, roots: &[NodeId], parent: NodeId, dup: b
     }
     let g = graph(doc);
     for &root in roots {
-        if dup && is_component(doc, root) && reachable_host(&g, root, &hosts) {
+        if dup
+            && let Some(comp) = doc.node(root).filter(|n| matches!(n.kind, NodeKind::Component { .. }))
+            && shown_with_props(doc, root, &super::instances::start_props(doc, comp)).into_iter().any(|c| reachable_host(&g, c, &hosts))
+        {
             return true;
         }
         let mut stack = vec![root];

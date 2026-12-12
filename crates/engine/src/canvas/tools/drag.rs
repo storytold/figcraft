@@ -347,6 +347,7 @@ impl Session {
                             .is_some_and(|n| n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()))
                     };
                     let kept = home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
+                    let any_free = !kept && ids.iter().any(|i| !pinned_abs(i));
                     let flow = !ids.iter().any(pinned_abs) && !kept;
                     let mut target = if !kept && !ev.space { crate::drop::drag_parent(doc, page, p, &ids) } else { home.unwrap_or(page) };
                     if let Some(set) = ids
@@ -457,8 +458,9 @@ impl Session {
                         }
                     }
                     for m in moving.iter().filter(|m| !placed.contains(*m)) {
+                        let is_abs = doc.node(*m).is_some_and(|n| n.child_layout.absolute);
                         let in_al = doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some());
-                        if flow && in_al && !ev.space {
+                        if !kept && !is_abs && in_al && !ev.space {
                             doc.reparent(*m, page, None)?;
                         }
                         move_world(doc, *m, d.x, d.y)?;
@@ -466,7 +468,7 @@ impl Session {
                             shifted &= !crate::snap::settle_on_pixels(doc, *m)?;
                         }
                     }
-                    drop_target = (flow && !ev.space && target != page).then_some(target);
+                    drop_target = (any_free && !ev.space && target != page).then_some(target);
                     // Stickies let go here stack (or leave their stack), as the drop will have it.
                     shifted &= !crate::board::stack_drops(doc, &moving, &moving);
                     Ok(())

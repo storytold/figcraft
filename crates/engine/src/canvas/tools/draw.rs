@@ -197,25 +197,15 @@ impl Session {
                     let sources = if duplicate { ids.clone() } else { Vec::new() };
                     let moving = if duplicate { sel } else { ids };
                     let doc = self.doc()?.clone();
-                    let in_al =
-                        moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
+                    let in_al = moving.iter().any(|m| {
+                        doc.node(*m)
+                            .is_some_and(|n| !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()))
+                    });
                     let target = drop_target.unwrap_or(page);
                     if !in_al && !keep_parent && moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent) != Some(target)) {
                         let ds = self.ds_mut()?;
                         let before = ds.doc.clone();
-                        let d = ds.doc_mut();
-                        for m in &moving {
-                            if d.node(*m).and_then(|n| n.parent) == Some(target) || stays_in_parent(d, *m, target) {
-                                continue;
-                            }
-                            // A layer can't go into itself; it stays where it is.
-                            let _ = d.reparent(*m, target, None);
-                            // Frames, sections and components land on whole pixels of the frame
-                            // they are dropped into too.
-                            if d.node(*m).is_some_and(crate::snap::always_on_pixels) {
-                                crate::snap::settle_on_pixels(d, *m)?;
-                            }
-                        }
+                        reparent_dropped(ds.doc_mut(), &moving, target)?;
                         crate::normalize(ds.doc_mut(), &before);
                     }
                     // Reordering or dragging layers out of an instance (outside its slots), or
@@ -347,13 +337,36 @@ impl Session {
     }
 }
 
+fn reparent_dropped(d: &mut figcraft_doc::Document, moving: &[NodeId], target: NodeId) -> Result<()> {
+    let target_al = d.node(target).is_some_and(|n| n.layout.is_some());
+    for m in moving {
+        if d.node(*m).and_then(|n| n.parent) == Some(target) || stays_in_parent(d, *m, target) {
+            continue;
+        }
+        // A layer can't go into itself; it stays where it is.
+        let _ = d.reparent(*m, target, None);
+        if target_al && d.node(*m).and_then(|n| n.parent) == Some(target) {
+            d.get_mut(*m)?.child_layout.absolute = false;
+        }
+        // Frames, sections and components land on whole pixels of the frame
+        // they are dropped into too.
+        if d.node(*m).is_some_and(crate::snap::always_on_pixels) {
+            crate::snap::settle_on_pixels(d, *m)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether layer `m`, dropped into `target`, stays in its parent. Group, boolean group and
 /// instance layers stay put (they only move), as does what can't change an instance's structure;
 /// a sticky in a sticky stack stays in it too: the drag stacked it, or kept it in its own stack,
 /// and only stickies moved off a stack leave it.
 fn stays_in_parent(d: &figcraft_doc::Document, m: NodeId, target: NodeId) -> bool {
     let from = d.node(m).and_then(|n| n.parent);
-    from.is_some_and(|f| crate::drop::keeps_layers(d, f) || crate::board::is_stack(d, f)) || crate::components::structure_locked(d, target)
+    let pinned_abs = d.node(m).is_some_and(|n| n.child_layout.absolute) && from.and_then(|f| d.node(f)).is_some_and(|f| f.layout.is_some());
+    pinned_abs
+        || from.is_some_and(|f| crate::drop::keeps_layers(d, f) || crate::board::is_stack(d, f))
+        || crate::components::structure_locked(d, target)
 }
 
 /// The colour a new shape takes with Preferences ▸ New shapes use the selected layer's colour: the
