@@ -581,8 +581,10 @@ impl Server {
                 // Only for a branch this replay just created (like `BranchCreate` itself): over
                 // a snapshot that already carries the branch, the creation-time tokens are
                 // stale — the snapshot's later tombstones stand, and the delta must not
-                // overwrite them when an old log replays over a newer snapshot.
-                if self.replay_new_branches.contains(&id)
+                // overwrite them when an old log replays over a newer snapshot. The marker is
+                // consumed as it applies, so replaying the same journal again on this instance
+                // (creation skipped, edits revision-skipped) cannot reapply it either.
+                if self.replay_new_branches.remove(&id)
                     && let Some(b) = self.branches.iter_mut().find(|b| b.id == id)
                 {
                     b.deleted.extend(base_deleted_guids.keys().copied());

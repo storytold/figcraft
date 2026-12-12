@@ -942,6 +942,44 @@ fn replaying_an_old_log_over_a_snapshot_keeps_a_tombstone_only_edits_token() {
     );
 }
 
+/// The creation marker is consumed when its delta applies: replaying the same journal a
+/// second time on the same server instance skips the branch creation (it exists) and the
+/// edits (revision guard), and must not reapply the creation tombstones over the newer
+/// token the first replay (and the live server) settled on.
+#[test]
+fn replaying_the_same_journal_twice_does_not_reapply_creation_tombstones() {
+    let (d, _, frame, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut s, "Ada");
+    let initial = s.state().unwrap();
+    s.journaling(true);
+    let added = NodeId((u64::from(a) << 32) | 33);
+    let g1 = NodeGuid(45_000_021);
+    let g2 = NodeGuid(45_000_022);
+    let create_with = |guid: NodeGuid| {
+        let mut c = make_rect_change(added, frame, "Temp");
+        if let Change::Create { props, .. } = &mut c {
+            props.push((Prop::Guid, Json::of(&guid).unwrap()));
+        }
+        c
+    };
+    s.receive(a, create_req("b1", "B", s.seq(), Vec::new(), vec![create_with(g1), Change::Delete { id: added }]));
+    s.receive(a, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![create_with(g2), Change::Delete { id: added }] })));
+    let source = s.state().unwrap();
+    assert_eq!(source.branch_deleted_guids["b1"].get(&added), Some(&g2), "live tombstone is g2");
+    let journal = s.take_journal();
+    let mut recovered = Server::restore(initial, "tok", Limits::default()).unwrap();
+    for entry in journal.clone() {
+        recovered.replay(entry).unwrap();
+    }
+    assert_eq!(recovered.state().unwrap(), source, "the first replay recovers the live state");
+    for entry in journal {
+        recovered.replay(entry).unwrap();
+    }
+    assert_eq!(recovered.state().unwrap().branch_deleted_guids["b1"].get(&added), Some(&g2), "the second replay did not reapply the creation delta");
+    assert_eq!(recovered.state().unwrap(), source, "and the whole state is unchanged");
+}
+
 fn put_style(id: String) -> Change {
     let style = Style {
         id: id.clone(),
