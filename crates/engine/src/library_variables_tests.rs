@@ -499,6 +499,52 @@ fn library_updates_keep_store_layer_tokens() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Generation matters, per layer: when the upstream layer is recreated (its token changes) the
+/// refresh does not pin the old local token — the local layer (same reused id) starts a new one —
+/// while layers whose upstream generation held keep theirs.
+#[test]
+fn library_update_renews_token_when_upstream_generation_changes() {
+    let d = dir("guidgen");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Chip"})));
+    let body = idv(&ex(&mut lib, "node.create", json!({"type": "rectangle", "parent": f, "name": "Body", "width": 50, "height": 20})));
+    ex(&mut lib, "variable.bind", json!({"ids": [body], "field": "fill", "variable": "primary"}));
+    ex(&mut lib, "variable.setMode", json!({"ids": [f], "collection": "Theme", "mode": "Dark"}));
+    let chip = idv(&ex(&mut lib, "component.create", json!({"ids": [f]})));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Chip", "x": 0, "y": 0})));
+    let local_layers = |s: &Session| {
+        let doc = s.doc().unwrap();
+        let root = doc.libraries.components.iter().find(|r| r.key == chip).unwrap().root;
+        doc.subtree(root).into_iter().map(|id| (doc.node(id).unwrap().name.clone(), id, doc.node(id).unwrap().guid)).collect::<Vec<_>>()
+    };
+    let before = local_layers(&s);
+    let body_before = before.iter().find(|(n, _, _)| n == "Body").unwrap();
+    let chip_before = before.iter().find(|(n, _, _)| n == "Chip").unwrap();
+
+    // Upstream: Body is recreated (new token for the same library id, set directly) and renamed
+    // so the republish counts as a new version; the Chip frame itself is untouched.
+    lib.doc_mut().unwrap().node_mut(body).unwrap().guid = NodeGuid::fresh();
+    ex(&mut lib, "node.set", json!({"ids": [body], "props": {"name": "Body v2"}}));
+    republish(&mut lib);
+    ex(&mut s, "library.acceptUpdates", json!({}));
+
+    let after = local_layers(&s);
+    let body_after = after.iter().find(|(n, _, _)| n == "Body v2").expect("renamed layer placed");
+    assert_eq!(body_after.1, body_before.1, "the local id is reused…");
+    assert_ne!(body_after.2, body_before.2, "…but the upstream generation changed, so the token renews");
+    assert!(!body_after.2.is_zero());
+    let chip_after = after.iter().find(|(n, _, _)| n == "Chip").unwrap();
+    assert_eq!(chip_after.2, chip_before.2, "an untouched upstream layer keeps its generation (and token)");
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The colour of the first paint of region 0 of vector `id`, as hex.
 fn region_fill(s: &Session, id: NodeId) -> String {
     match &s.doc().unwrap().node(id).unwrap().kind {

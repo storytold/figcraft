@@ -501,6 +501,14 @@ Layers from files saved before tokens existed have none: their `node.get` output
 one are not thereby the same layer, so compare tokens only when both sides have one (and fall
 back to judging by id alone when they don't).
 
+The same applies across `version.restore`: a restored layer carries the token it had when the
+version was saved, which is the current layer's token only if it is the same layer since. When
+either side has no guid (a version saved by an older FigCraft, or a layer that predates tokens),
+the identity is unknown — the ids matching is not an identity match. If you compare by id alone
+in that case, treat the result as unverified: say so in anything you report, and prefer a
+token-bearing read (`node.get` with `fields: ["guid"]`) on both sides before claiming two layers
+are the same.
+
 ## Data in the document
 
 A plugin can keep its own data in the document, as string keys and values, in two places:

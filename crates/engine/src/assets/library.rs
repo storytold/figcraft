@@ -415,9 +415,9 @@ fn used_variables(doc: &Document, roots: &[NodeId]) -> (BTreeSet<VariableId>, BT
 }
 
 /// Whether asset `root` is the same in two snapshots (its position on the page aside, and its
-/// generation token: snapshot layers are copies minted fresh at publish time, so their tokens
-/// churn between publishes and say nothing about whether the asset changed — consumers pin their
-/// own local copies' tokens across a refresh in `import`, not the snapshot's).
+/// generation token: snapshots from older builds minted their layers' tokens fresh at publish
+/// time, so token differences alone never count as the asset changing — design equality is what
+/// bumps a version; consumers pin their own local copies' tokens in `import` by generation).
 fn same_asset(a: &Document, b: &Document, root: NodeId) -> bool {
     let (sa, sb) = (a.subtree(root), b.subtree(root));
     sa == sb
@@ -478,7 +478,11 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
             r.transform = doc.world_transform(*u);
         }
         let ids: BTreeMap<NodeId, NodeId> = nodes.iter().map(|n| (n.id, n.id)).collect();
-        snap.paste_nodes(&nodes, &ids, *u, page, None)?;
+        // Snapshot layers carry the mains' tokens: that token is the upstream generation a
+        // consuming file tracks per layer (`ImportedComponent::guids`), stable across
+        // republishes for as long as the layer lives here.
+        let tokens: BTreeMap<NodeId, NodeGuid> = nodes.iter().map(|n| (n.id, n.guid)).collect();
+        snap.paste_nodes_preserving_guids(&nodes, &ids, *u, page, None, &tokens)?;
     }
     let mut keep: BTreeSet<String> = linked_styles(doc, &units);
     keep.extend(styles.iter().cloned());
@@ -1148,14 +1152,19 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
     let mut used: BTreeSet<NodeId> = map.values().copied().collect();
     // The token each reused local layer already carries, by library layer id: the refresh below
     // rewrites those layers under the same local ids, so they keep their tokens (read before the
-    // old copies are removed); genuinely new layers mint fresh ones when pasted.
+    // old copies are removed) — but only while the upstream layer is still the same generation
+    // (its snapshot token matches the one this file last imported, `ImportedComponent::guids`).
+    // A layer recreated upstream (new token) starts a new local token instead of inheriting the
+    // old identity; new layers and records from before guids were tracked mint fresh too.
     let mut keep: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
     for (u, sub) in &write {
         let old = records.get(u);
         let old_layers: BTreeSet<NodeId> = old.map(|r| doc.subtree(r.root).into_iter().collect()).unwrap_or_default();
         for id in sub {
             let reuse = old.and_then(|r| r.ids.get(id)).copied().filter(|l| (old_layers.contains(l) || !doc.contains(*l)) && !used.contains(l));
-            if let Some(l) = reuse
+            let same_generation = old.is_some_and(|r| r.guids.get(id).copied() == src.node(*id).map(|n| n.guid));
+            if same_generation
+                && let Some(l) = reuse
                 && let Some(n) = doc.node(l)
             {
                 keep.insert(*id, n.guid);
@@ -1198,7 +1207,8 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
     for (u, sub) in &write {
         let Some(root) = map.get(u).copied() else { continue };
         let ids = sub.iter().filter_map(|i| map.get(i).map(|l| (*i, *l))).collect();
-        let rec = ImportedComponent { library: lid.clone(), key: *u, root, version: version_of(*u), ids };
+        let guids = sub.iter().filter_map(|i| src.node(*i).map(|n| (*i, n.guid))).collect();
+        let rec = ImportedComponent { library: lid.clone(), key: *u, root, version: version_of(*u), ids, guids };
         let libs = doc.libraries_mut();
         match libs.components.iter_mut().find(|r| r.library == lid && r.key == *u) {
             Some(r) => *r = rec,
