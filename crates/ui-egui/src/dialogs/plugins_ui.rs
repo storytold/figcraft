@@ -322,7 +322,12 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     }
     if !ctx.input(|i| i.pointer.any_down()) {
         let pending: Vec<_> = window_panels(app).filter(|p| p.has_pending_event(&app.session)).map(|p| p.manifest.id.clone()).collect();
+        // A callback that switches tabs (to another window's file) ends this frame's deliveries.
+        let file = app.session.ds().map(|ds| ds.uid).ok();
         for id in pending {
+            if app.session.ds().map(|ds| ds.uid).ok() != file {
+                break;
+            }
             app.run("plugin.event", json!({"id": id, "changes": true}));
             ctx.request_repaint();
         }

@@ -276,6 +276,19 @@ fn rolling_back_a_tab_close_keeps_its_open_panel() {
 }
 
 #[test]
+fn rolling_back_a_new_tab_closes_the_panel_opened_in_it() {
+    let mut s = Session::new();
+    let result = s.grouped("Open tab", |s| {
+        s.execute("file.new", &json!({}))?;
+        watch(s, "observer", 0);
+        Err::<(), _>(EngineError::Other("rollback".into()))
+    });
+    assert!(result.is_err());
+    assert_eq!(s.docs.len(), 1);
+    assert!(s.plugins.panel("observer").is_none());
+}
+
+#[test]
 fn a_history_callback_cannot_archive_a_branch() {
     let mut s = Session::new();
     let branch = ex(&mut s, "branch.create", json!({"name": "Draft"}));

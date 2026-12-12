@@ -409,7 +409,8 @@ impl Session {
             for ds in &mut self.docs {
                 ds.history.group_step = None;
             }
-            if self.at_outermost() && !self.closed_in_group.is_empty() {
+            // A rollback can also drop tabs opened inside the group, so check every panel's owner.
+            if self.at_outermost() {
                 self.plugins.prune_panels(&self.docs);
             }
             self.closed_in_group.clear();

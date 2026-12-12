@@ -34,8 +34,13 @@ pub(crate) fn panel_module() -> Vec<u8> {
 /// A plugin whose first call shows panel `spec` and whose later calls (the panel's events) make a
 /// rectangle.
 pub(crate) fn module_showing(spec: &Value) -> Vec<u8> {
+    module_calling(spec, "shape.rectangle", r#"{"x":0,"y":0,"width":10,"height":10}"#)
+}
+
+/// A plugin whose first call shows panel `spec` and whose later calls run `command` with `args`
+/// (its parameters, up to 800 bytes).
+fn module_calling(spec: &Value, command: &str, args: &str) -> Vec<u8> {
     let spec = spec.to_string();
-    let rect = r#"{"x":0,"y":0,"width":10,"height":10}"#;
     let wat = format!(
         r#"(module
           (import "figcraft" "call" (func $call (param i32 i32 i32 i32) (result i32)))
@@ -43,7 +48,7 @@ pub(crate) fn module_showing(spec: &Value) -> Vec<u8> {
           (import "figcraft" "reply_read" (func $reply_read (param i32 i32) (result i32)))
           (import "figcraft" "set_output" (func $set_output (param i32 i32)))
           (memory (export "memory") 1)
-          (data (i32.const 1000) "{}") (data (i32.const 100) "shape.rectangle") (data (i32.const 200) "{}")
+          (data (i32.const 1000) "{}") (data (i32.const 100) "{command}") (data (i32.const 200) "{params}")
           (data (i32.const 49152) "event ")
           (func (export "figcraft_run") (param $n i32) (result i32)
             (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1)))
@@ -51,11 +56,12 @@ pub(crate) fn module_showing(spec: &Value) -> Vec<u8> {
               (then (return (call $ui_show (i32.const 1000) (i32.const {})))))
             (drop (call $reply_read (i32.const 49158) (local.get $n)))
             (call $set_output (i32.const 49152) (i32.add (i32.const 6) (local.get $n)))
-            (call $call (i32.const 100) (i32.const 15) (i32.const 200) (i32.const {}))))"#,
+            (call $call (i32.const 100) (i32.const {}) (i32.const 200) (i32.const {}))))"#,
         spec.replace('"', "\\\""),
-        rect.replace('"', "\\\""),
         spec.len(),
-        rect.len()
+        command.len(),
+        args.len(),
+        params = args.replace('"', "\\\""),
     );
     wat::parse_str(&wat).unwrap()
 }
@@ -81,10 +87,13 @@ fn session_with_api(api: u32) -> Session {
 }
 
 fn open_panel(s: &mut Session, api: u32) {
-    let wasm = panel_module();
-    let manifest = json!({"id": "org.test.panel", "name": "Panel test", "main": "p.wasm", "api": api, "permissions": {"access": "write"}});
+    open_plugin(s, "org.test.panel", api, &panel_module());
+}
+
+fn open_plugin(s: &mut Session, id: &str, api: u32, wasm: &[u8]) {
+    let manifest = json!({"id": id, "name": "Panel test", "main": "p.wasm", "api": api, "permissions": {"access": "write"}});
     s.execute("plugin.import", &json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(wasm)})).unwrap();
-    s.execute("plugin.run", &json!({"id": "org.test.panel"})).unwrap();
+    s.execute("plugin.run", &json!({"id": id})).unwrap();
 }
 
 fn layers(u: &Ui) -> usize {
@@ -150,6 +159,28 @@ fn closing_the_opening_tab_ends_its_panel_in_a_detached_window() {
     assert_eq!(u.app.windows.of(other), win);
     assert!(u.app.session.plugins.panel("org.test.panel").is_none());
     assert_eq!(layers(&u), 0);
+}
+
+#[test]
+fn a_callback_that_opens_another_windows_tab_ends_the_frames_deliveries() {
+    let mut u = Ui::new(Session::new());
+    let main = u.app.session.ds().unwrap().uid;
+    let id = u.app.run("branch.create", json!({"name": "Draft"})).unwrap()["id"].clone();
+    let branch = u.app.session.ds().unwrap().uid;
+    u.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    let other = u.app.session.ds().unwrap().uid;
+    crate::windows::take_tabs(&mut u.app, win, &[branch, other], Some(other));
+    let index = |u: &Ui, uid| u.app.session.docs.iter().position(|d| d.uid == uid).unwrap();
+    u.app.run("doc.switch", json!({"index": index(&u, main)})).unwrap();
+    let opener = module_calling(&json!({"title": "Opener", "controls": []}), "branch.open", &json!({"id": id}).to_string());
+    open_plugin(&mut u.app.session, "org.test.opener", 15, &opener);
+    open_panel(&mut u.app.session, 15);
+    u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    u.frame(vec![]);
+    let ds = u.app.session.ds().unwrap();
+    assert_eq!(ds.uid, branch, "the first callback opened the branch");
+    assert!(ds.doc.node(ds.page).unwrap().children.is_empty(), "the second panel did not edit the branch");
 }
 
 #[test]
