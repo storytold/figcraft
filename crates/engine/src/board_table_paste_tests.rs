@@ -139,6 +139,15 @@ fn a_pasted_last_cell_with_an_open_quote_drops_the_final_line_break() {
 }
 
 #[test]
+fn a_blank_row_after_a_full_paste_is_reported_as_cut_off() {
+    let full = "a\tb\n".repeat(MAX_ROWS);
+    assert!(!spreadsheet_cells(&full).unwrap().1);
+    let (cells, more) = spreadsheet_cells(&format!("{full}\n")).unwrap();
+    assert_eq!(cells.len(), MAX_ROWS);
+    assert!(more);
+}
+
+#[test]
 fn csv_over_the_size_or_cell_limit_is_refused_before_it_is_read() {
     use crate::board_table::{MAX_CSV_BYTES, MAX_CSV_CELL_CHARS};
     let mut s = Session::new();
@@ -152,7 +161,13 @@ fn csv_over_the_size_or_cell_limit_is_refused_before_it_is_read() {
     let by_path = s.execute("file.import", &json!({"path": path.to_string_lossy()}));
     std::fs::remove_dir_all(&dir).ok();
     assert!(by_path.is_err());
-    assert!(s.execute("file.import", &csv_params(&big)).is_err());
+    // As base64 data: a file of exactly the limit (its encoding padded) imports, a byte more doesn't.
+    let mut at_limit = b"a\n".repeat(MAX_CSV_BYTES as usize / 2);
+    let imported = s.execute("file.import", &csv_params(&at_limit)).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(imported["warnings"].is_array(), "its rows are cut to the table's limit");
+    at_limit.push(b'a');
+    assert!(s.execute("file.import", &csv_params(&at_limit)).is_err());
     let long = "b".repeat(MAX_CSV_CELL_CHARS + 1);
     assert!(s.execute("file.import", &csv_params(long.as_bytes())).is_err());
     assert_eq!(s.doc().unwrap().node_count(), before);

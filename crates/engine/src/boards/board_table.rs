@@ -139,13 +139,16 @@ fn delimited_cells(text: &str, separator: char) -> Result<(Vec<Vec<String>>, boo
         return Err(bad("file.import", "unterminated quoted CSV field"));
     }
     // Pasted text has its final line break stripped already: a line break left there is an empty row.
-    if (!row_ended || separator == '\t') && rows.len() < MAX_ROWS {
-        if row.len() < MAX_COLUMNS {
+    if !row_ended || separator == '\t' {
+        if rows.len() < MAX_ROWS && row.len() < MAX_COLUMNS {
             row.push(cell);
+            rows.push(row);
         } else {
             more = true;
+            if rows.len() < MAX_ROWS {
+                rows.push(row);
+            }
         }
-        rows.push(row);
     }
     Ok((rows, more, multiple_columns))
 }
