@@ -810,6 +810,138 @@ fn a_snapshot_does_not_invent_base_tombstones_from_later_main_layers() {
     );
 }
 
+/// An interrupted compaction (a newer snapshot in place, the old log replayed over it):
+/// `BranchCreate` is skipped because the snapshot already carries the branch, and its
+/// creation tombstone delta must be skipped with it — the layer was deleted at creation
+/// (g_old), restored with a new token and deleted again before the snapshot, so the
+/// snapshot's tombstone (g_new) is the truth and replaying the creation delta over it
+/// would resurrect g_old. Journal-only recovery (branch created by the replay) is unaffected.
+#[test]
+fn replaying_an_old_log_over_a_newer_snapshot_keeps_the_newer_tombstone() {
+    let (d, _, frame, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut s, "Ada");
+    let initial = s.state().unwrap();
+    s.journaling(true);
+    let added = NodeId((u64::from(a) << 32) | 31);
+    let g_old = NodeGuid(45_000_001);
+    let g_new = NodeGuid(45_000_002);
+    let mut created = make_rect_change(added, frame, "Temp");
+    if let Change::Create { props, .. } = &mut created {
+        props.push((Prop::Guid, Json::of(&g_old).unwrap()));
+    }
+    s.receive(a, create_req("b1", "B", s.seq(), Vec::new(), vec![created, Change::Delete { id: added }]));
+    // Restored with a new token, then deleted again: the live tombstone is g_new.
+    let mut restored = make_rect_change(added, frame, "Temp");
+    if let Change::Create { props, .. } = &mut restored {
+        props.push((Prop::Guid, Json::of(&g_new).unwrap()));
+    }
+    s.receive(a, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![restored] })));
+    s.receive(a, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![Change::Delete { id: added }] })));
+    let source = s.state().unwrap();
+    assert_eq!(source.branch_deleted_guids["b1"].get(&added), Some(&g_new), "live tombstone is the new token");
+    let journal = s.take_journal();
+    // Interrupted compaction: restore the snapshot that already covers everything, then
+    // replay the old log over it.
+    let mut recovered = Server::restore(source.clone(), "tok", Limits::default()).unwrap();
+    for entry in journal {
+        recovered.replay(entry).unwrap();
+    }
+    assert_eq!(
+        recovered.state().unwrap().branch_deleted_guids["b1"].get(&added),
+        Some(&g_new),
+        "the creation delta did not overwrite the newer tombstone"
+    );
+    assert_eq!(recovered.state().unwrap(), source, "and the whole state is the snapshot's");
+    // Journal-only recovery over the pre-branch snapshot still applies the creation delta.
+    let mut replayed = Server::restore(initial, "tok", Limits::default()).unwrap();
+    let journal = {
+        // Rebuild the journal from a fresh run of the same creation to replay from scratch.
+        let mut again = Server::new(doc().0, "tok", Limits::default());
+        let a2 = join_editor(&mut again, "Ada");
+        again.journaling(true);
+        let mut created2 = make_rect_change(added, frame, "Temp");
+        if let Change::Create { props, .. } = &mut created2 {
+            props.push((Prop::Guid, Json::of(&g_old).unwrap()));
+        }
+        // The added id sits in the first editor's space; the second run's editor is also id 1.
+        again.receive(a2, create_req("b1", "B", again.seq(), Vec::new(), vec![created2, Change::Delete { id: added }]));
+        again.take_journal()
+    };
+    for entry in journal {
+        replayed.replay(entry).unwrap();
+    }
+    assert_eq!(
+        replayed.state().unwrap().branch_deleted_guids["b1"].get(&added),
+        Some(&g_old),
+        "a branch created by this replay takes its creation tombstone"
+    );
+    // And a tokenless restoration after the interrupted-compaction recovery rejoins g_new.
+    let mut h = hello("Legacy");
+    h.client_version = crate::message::client_version().replace(" node-guid", "");
+    let (legacy_id, _) = recovered.join(h).unwrap();
+    recovered
+        .receive(legacy_id, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![make_rect_change(added, frame, "Temp")] })));
+    let saved = recovered.state().unwrap();
+    assert!(
+        saved.branches[0]
+            .head_diff
+            .iter()
+            .any(|c| matches!(c, Change::Create { id, props, .. } if *id == added && props.iter().any(|(p, v)| *p == Prop::Guid && *v == Json::of(&g_new).unwrap()))),
+        "restored with the snapshot's token: {:?}",
+        saved.branches[0].head_diff
+    );
+}
+
+/// The same gate on the tombstone-only-edit route: a branch created with `[Create X(g1),
+/// Delete X]`, then a `[Create X(g2), Delete X]` edit commits g2 at rev 1; a snapshot
+/// covering rev 1 followed by replay of the old log must keep g2 (the creation delta is
+/// skipped for a snapshot-carried branch, exactly as its skipped creation entry is), and a
+/// tokenless restoration after recovery rejoins g2.
+#[test]
+fn replaying_an_old_log_over_a_snapshot_keeps_a_tombstone_only_edits_token() {
+    let (d, _, frame, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut s, "Ada");
+    s.journaling(true);
+    let added = NodeId((u64::from(a) << 32) | 32);
+    let g1 = NodeGuid(45_000_011);
+    let g2 = NodeGuid(45_000_012);
+    let create_with = |guid: NodeGuid| {
+        let mut c = make_rect_change(added, frame, "Temp");
+        if let Change::Create { props, .. } = &mut c {
+            props.push((Prop::Guid, Json::of(&guid).unwrap()));
+        }
+        c
+    };
+    s.receive(a, create_req("b1", "B", s.seq(), Vec::new(), vec![create_with(g1), Change::Delete { id: added }]));
+    s.receive(a, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![create_with(g2), Change::Delete { id: added }] })));
+    let source = s.state().unwrap();
+    assert_eq!(source.branches[0].rev, 1, "the tombstone-only edit committed at rev 1");
+    assert_eq!(source.branch_deleted_guids["b1"].get(&added), Some(&g2), "live tombstone is g2");
+    let journal = s.take_journal();
+    let mut recovered = Server::restore(source.clone(), "tok", Limits::default()).unwrap();
+    for entry in journal {
+        recovered.replay(entry).unwrap();
+    }
+    assert_eq!(recovered.state().unwrap().branch_deleted_guids["b1"].get(&added), Some(&g2), "the creation delta did not overwrite g2 with g1");
+    assert_eq!(recovered.state().unwrap(), source);
+    let mut h = hello("Legacy");
+    h.client_version = crate::message::client_version().replace(" node-guid", "");
+    let (legacy_id, _) = recovered.join(h).unwrap();
+    recovered
+        .receive(legacy_id, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![make_rect_change(added, frame, "Temp")] })));
+    let saved = recovered.state().unwrap();
+    assert!(
+        saved.branches[0]
+            .head_diff
+            .iter()
+            .any(|c| matches!(c, Change::Create { id, props, .. } if *id == added && props.iter().any(|(p, v)| *p == Prop::Guid && *v == Json::of(&g2).unwrap()))),
+        "tokenless restoration after recovery rejoins g2: {:?}",
+        saved.branches[0].head_diff
+    );
+}
+
 fn put_style(id: String) -> Change {
     let style = Style {
         id: id.clone(),

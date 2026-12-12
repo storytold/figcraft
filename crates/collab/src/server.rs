@@ -225,6 +225,11 @@ pub struct Server {
     limited: BTreeMap<u32, Access>,
     /// What changed the lasting state since it was last taken (`None`: not kept).
     journal: Option<Vec<Journal>>,
+    /// Shared branches this server's journal replay created itself (not ones a restored
+    /// snapshot already carried): their creation tombstone delta applies only to those, so
+    /// replaying an old log over a newer snapshot (an interrupted compaction) cannot overwrite
+    /// newer tombstones with creation-time tokens.
+    replay_new_branches: BTreeSet<String>,
     /// The connected clients that read signals (cursor chat, spotlight).
     signals: BTreeSet<u32>,
     /// The connected clients that read shared branches.
@@ -358,6 +363,7 @@ impl Server {
             log_bytes: 0,
             limited: BTreeMap::new(),
             journal: None,
+            replay_new_branches: BTreeSet::new(),
             signals: BTreeSet::new(),
             branches_capable: BTreeSet::new(),
             branches: Vec::new(),
@@ -534,6 +540,7 @@ impl Server {
                     if b.client < u32::MAX {
                         self.next_client = self.next_client.max(b.client.saturating_add(1));
                     }
+                    self.replay_new_branches.insert(b.id.clone());
                     self.branches.push(b);
                 }
                 Ok(())
@@ -571,7 +578,13 @@ impl Server {
                 Ok(())
             }
             Journal::BranchCreateDeletedGuids { id, base_deleted_guids, head_deleted_guids } => {
-                if let Some(b) = self.branches.iter_mut().find(|b| b.id == id) {
+                // Only for a branch this replay just created (like `BranchCreate` itself): over
+                // a snapshot that already carries the branch, the creation-time tokens are
+                // stale — the snapshot's later tombstones stand, and the delta must not
+                // overwrite them when an old log replays over a newer snapshot.
+                if self.replay_new_branches.contains(&id)
+                    && let Some(b) = self.branches.iter_mut().find(|b| b.id == id)
+                {
                     b.deleted.extend(base_deleted_guids.keys().copied());
                     b.deleted.extend(head_deleted_guids.keys().copied());
                     b.base_deleted_guids.extend(base_deleted_guids.iter().map(|(id, g)| (*id, *g)));
