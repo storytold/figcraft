@@ -346,6 +346,28 @@ and --automation-write-root`). Add both roots: around FigCraft's agent folder fo
 ([Set up](#in-the-open-figcraft-window)), or with `--headless` for a session without a window
 whatever FigCraft's settings say, as above.
 
+### OpenCode
+
+`opencode.json` (the project's, or `~/.config/opencode/opencode.json`):
+
+```json
+{
+  "mcp": {
+    "figcraft": { "type": "local", "enabled": true, "command": ["/path/to/figcraft-cli", "mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] }
+  }
+}
+```
+
+The repository also carries an OpenCode skill, `.opencode/skills/figcraft/`: how to drive FigCraft
+through this server (workflow order, auto layout instead of x/y, calls that reinterpret input
+without an error, recovering in attached mode) with task recipes, a generated command catalog
+(`references/commands.md`) and scripts (`scripts/probe.sh`, `scripts/dump-commands.sh`,
+`scripts/smoke-test.sh`). OpenCode loads it by itself in a FigCraft checkout; to use it in other
+projects, run `mkdir -p ~/.config/opencode/skills && cp -R .opencode/skills/figcraft
+~/.config/opencode/skills/` from the checkout's root. It is kept with the code it describes: a
+change to a tool, a command it names or the behaviour it warns about updates the skill in the same
+pull request, and the catalog is regenerated at each release ([releasing.md](releasing.md)).
+
 ## Conventions agents must know
 
 - Coordinates are **page units** (1 unit = 1 px at 100% zoom), x right, **y down**.
