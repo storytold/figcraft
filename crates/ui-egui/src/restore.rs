@@ -367,8 +367,9 @@ fn panels(ui: &mut UiState, saved: &SavedWindow) {
 pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
     let wins = &app.windows;
     let window = |id: u64, geo: &Geometry, ui: &UiState, active: Option<u64>| {
-        let open: Vec<(u64, SavedTab)> =
+        let mut open: Vec<(u64, SavedTab)> =
             app.session.docs.iter().filter(|d| wins.of(d.uid) == id).filter_map(|d| Some((d.uid, app.session.saved_tab(d)?))).collect();
+        let groups = app.session.saved_groups(&mut open);
         let front = open.iter().find(|(uid, _)| Some(*uid) == active).map(|(_, tab)| tab.clone());
         // Online files still on their way back stay tabs of their windows, in their places (of the
         // main window, when theirs is gone).
@@ -386,6 +387,7 @@ pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
             right_tab: right_id(ui.right_tab).into(),
             left_collapsed: ui.left_collapsed,
             panel_widths: Some([ui.left_width, ui.right_width]),
+            groups,
         }
     };
     let main = window(0, &wins.main, &app.ui, app.session.ds().ok().map(|d| d.uid));

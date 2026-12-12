@@ -455,6 +455,8 @@ mod style_props_tests;
 #[cfg(test)]
 mod tab_copy_id_tests;
 #[cfg(test)]
+mod tab_groups_tests;
+#[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
 mod text_enter_tests;

@@ -12,7 +12,7 @@ use figcraft_collab::message::{Admin, AdminReply, ClientMsg, HostInfo};
 use serde_json::{Value, json};
 
 use crate::live::{Access, Event, HostOptions, LiveLink, Presence, PublishOptions, Role, SessionInfo, Shared, Status};
-use crate::restore::{Arrival, MAX_TABS, MAX_WINDOWS, SavedSession, SavedTab, SavedWindow};
+use crate::restore::{Arrival, MAX_TABS, MAX_WINDOWS, SavedGroup, SavedSession, SavedTab, SavedWindow};
 use crate::{Prefs, Session};
 
 const SERVER: &str = "wss://share.example/";
@@ -68,7 +68,13 @@ fn a_saved_session_survives_the_preferences_file() {
                 monitor: Some([0.0, 0.0, 1920.0, 1080.0]),
                 scale: Some(2.0),
                 tabs: vec![
-                    SavedTab { path: Some("C:/work/a.figcraft".into()), page: 2, view: Some([10.5, -4.0, 2.0]), ..SavedTab::default() },
+                    SavedTab {
+                        path: Some("C:/work/a.figcraft".into()),
+                        page: 2,
+                        view: Some([10.5, -4.0, 2.0]),
+                        group: Some(0),
+                        ..SavedTab::default()
+                    },
                     SavedTab { server: Some(SERVER.into()), file: Some("f1".into()), ..SavedTab::default() },
                 ],
                 front: 1,
@@ -76,6 +82,7 @@ fn a_saved_session_survives_the_preferences_file() {
                 right_tab: "inspect".into(),
                 left_collapsed: true,
                 panel_widths: Some([300.0, 280.0]),
+                groups: vec![SavedGroup { name: "Work".into(), color: "red".into(), folded: true }],
             },
             window(vec![tab("/home/me/b.figcraft")], 0),
         ],
@@ -173,6 +180,35 @@ fn tabs_come_back_in_order_with_their_page_view_and_the_one_in_front() {
     // A document that was never saved isn't a tab of a saved session.
     s.execute("file.new", &json!({})).unwrap();
     assert_eq!(s.saved_tab(s.ds().unwrap()), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Tab groups come back with their name, colour and fold, around the same tabs; a group whose
+/// files are all gone is gone too, and a tab naming a group that isn't there joins none.
+#[test]
+fn tab_groups_come_back_after_a_restart() {
+    let (dir, paths) = files("groups", &["A", "B", "C", "D"]);
+    let mut s = Session::empty();
+    for p in &paths {
+        s.execute("file.open", &json!({"path": p})).unwrap();
+    }
+    s.execute("tabGroup.create", &json!({"tabs": [1, 3], "name": "Review", "color": "purple", "folded": true})).unwrap();
+    let mut open: Vec<(u64, SavedTab)> = s.docs.iter().filter_map(|d| Some((d.uid, s.saved_tab(d)?))).collect();
+    let groups = s.saved_groups(&mut open);
+    assert_eq!(groups, [SavedGroup { name: "Review".into(), color: "purple".into(), folded: true }]);
+    let mut tabs: Vec<SavedTab> = open.into_iter().map(|(_, t)| t).collect();
+    assert_eq!(tabs.iter().map(|t| t.group).collect::<Vec<_>>(), [None, Some(0), Some(0), None]);
+    tabs[0].group = Some(7);
+    let gone = SavedGroup { name: "Gone".into(), ..groups[0].clone() };
+    tabs.push(SavedTab { group: Some(1), ..tab(&dir.join("gone.figcraft").to_string_lossy()) });
+    let mut s = run_with(SavedSession { windows: vec![SavedWindow { tabs, groups: vec![groups[0].clone(), gone], ..SavedWindow::default() }] });
+    s.execute("session.restore", &json!({})).unwrap();
+    let r = s.execute("tabGroup.list", &json!({})).unwrap();
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(1));
+    let g = &r["groups"][0];
+    assert_eq!((g["name"].as_str(), g["color"].as_str(), g["folded"].as_bool()), (Some("Review"), Some("purple"), Some(true)));
+    let grouped: Vec<String> = g["tabs"].as_array().unwrap().iter().map(|i| s.docs[i.as_u64().unwrap() as usize].doc.name.clone()).collect();
+    assert_eq!(grouped, ["B", "D"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
