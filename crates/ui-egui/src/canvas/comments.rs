@@ -627,6 +627,7 @@ fn composer(
     people: &[String],
     me: &str,
     pick: &mut MentionPick,
+    existing_images: bool,
     mut pending: Option<&mut Vec<Pending>>,
 ) -> Ask {
     let t = Tokens::get(ui.ctx());
@@ -637,7 +638,7 @@ fn composer(
         pending_row(ui, &t, list);
         ui.add_space(6.0);
     }
-    let has_images = pending.as_deref().is_some_and(|l| !l.is_empty());
+    let has_images = existing_images || pending.as_deref().is_some_and(|l| !l.is_empty());
     // The picker's keys and Enter, before the text field sees them.
     if ui.memory(|m| m.has_focus(id)) {
         if pick.field == Some(id) && pick.active() {
@@ -959,7 +960,7 @@ fn take_images(app: &mut FigApp, ctx: &egui::Context, field: Id, area: Rect) {
     // A control-channel frame never reads the person's clipboard.
     if ctx.memory(|m| m.has_focus(field))
         && !app.control_synthetic
-        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)) || crate::menus::is_paste_key(e)))
+        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)) || crate::menus::is_paste_key(e)))
     {
         if let Some(path) = app.services.clipboard_image_file() {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -967,7 +968,22 @@ fn take_images(app: &mut FigApp, ctx: &egui::Context, field: Id, area: Rect) {
                 Ok(bytes) => attach(app, name, bytes),
                 Err(e) => app.toast(e.to_string()),
             }
-        } else if let Some(bytes) = app.services.clipboard_get_png().or_else(|| crate::menus::encoded_clipboard_image(app)) {
+        } else if let Some(bytes) = app
+            .services
+            .clipboard_get_png()
+            .or_else(|| {
+                // The desktop event carries pixels. A browser event signals that clipboard_get_png is ready.
+                let img = ctx.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::PasteImage(img) if !img.pixels.is_empty() => Some(img.clone()),
+                        _ => None,
+                    })
+                })?;
+                let rgba = img.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+                crate::menus::encode_png(image::RgbaImage::from_raw(img.width().try_into().ok()?, img.height().try_into().ok()?, rgba)?)
+            })
+            .or_else(|| crate::menus::encoded_clipboard_image(app))
+        {
             attach(app, String::new(), bytes);
         }
     }
@@ -1193,7 +1209,18 @@ fn message(
                 ui.horizontal(|ui| {
                     ui.add_space(indent);
                     ui.vertical(|ui| {
-                        if composer(ui, Id::unique(("comment_edit", id, i)), text, tr("Edit comment"), cx.people, cx.me, pick, None) == Ask::Post {
+                        if composer(
+                            ui,
+                            Id::unique(("comment_edit", id, i)),
+                            text,
+                            tr("Edit comment"),
+                            cx.people,
+                            cx.me,
+                            pick,
+                            !m.attachments.is_empty(),
+                            None,
+                        ) == Ask::Post
+                        {
                             let mut p = message_params(id, i);
                             p["text"] = json!(text.trim());
                             *act = Some(Act::Run("comment.edit", p));
@@ -1325,7 +1352,7 @@ fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect,
     let area = egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(at, bounds)).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
             ui.set_width(POPOVER_W - 24.0);
-            ask = composer(ui, field, &mut text, tr("Add a comment"), &people, &me, &mut pick, Some(&mut pending));
+            ask = composer(ui, field, &mut text, tr("Add a comment"), &people, &me, &mut pick, false, Some(&mut pending));
         });
     });
     app.ui.comments.mention = pick;
@@ -1445,7 +1472,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                     message(ui, &cx, i, m, &mut editing, &mut pick, &mut act);
                 }
             });
-            match composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick, Some(&mut pending)) {
+            match composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick, false, Some(&mut pending)) {
                 Ask::Post => {
                     let mut p = json!({"id": id, "text": reply.trim()});
                     if !pending.is_empty() {

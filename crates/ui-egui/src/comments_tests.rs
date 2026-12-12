@@ -1016,24 +1016,54 @@ fn picking_an_image_adds_it_to_the_draft() {
 
 #[test]
 fn pasting_clipboard_pixels_attaches_them_to_a_reply() {
-    struct Clipboard;
-    impl Services for Clipboard {
+    struct BrowserClipboard;
+    impl Services for BrowserClipboard {
+        fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
+            Some(png())
+        }
+    }
+    struct BitmapClipboard;
+    impl Services for BitmapClipboard {
         fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
             Some((1, 1, vec![40, 120, 200, 255]))
         }
     }
-    let mut s = Session::new();
-    let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
-    let mut u = Ui::new(s);
-    u.app.services = Box::new(Clipboard);
+    let pastes: [(Box<dyn Services>, Event); 3] = [
+        (Box::new(BitmapClipboard), Event::Paste(String::new())),
+        (Box::new(BrowserClipboard), Event::PasteImage(Default::default())),
+        (Box::new(crate::NoServices), Event::PasteImage(Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED)))),
+    ];
+    for (clipboard, event) in pastes {
+        let mut s = Session::new();
+        let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
+        let mut u = Ui::new(s);
+        u.app.services = clipboard;
+        u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+        u.app.ui.comments.show(id);
+        u.frames(2, Vec::new);
+        u.frame(vec![event]);
+        key(&mut u, Key::Enter, Modifiers::NONE);
+        let c = u.app.session.doc().unwrap().comment(id).unwrap();
+        assert_eq!(c.replies.len(), 1);
+        assert_eq!(c.replies[0].attachments.len(), 1);
+    }
+}
+
+#[test]
+fn clearing_the_caption_keeps_the_attached_image() {
+    use base64::Engine as _;
+    let mut u = Ui::new(Session::new());
     u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    let data = base64::engine::general_purpose::STANDARD.encode(png());
+    let id = u.run("comment.add", json!({"x": 100, "y": 100, "text": "Caption", "attachments": [{"data": data}]}))["id"].as_u64().unwrap();
     u.app.ui.comments.show(id);
+    u.app.ui.comments.editing = Some((id, 0, String::new()));
     u.frames(2, Vec::new);
-    u.frame(vec![Event::Paste(String::new())]);
+    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("comment_edit", id, 0usize))));
     key(&mut u, Key::Enter, Modifiers::NONE);
-    let c = u.app.session.doc().unwrap().comment(id).unwrap();
-    assert_eq!(c.replies.len(), 1);
-    assert_eq!(c.replies[0].attachments.len(), 1);
+    let message = &u.app.session.doc().unwrap().comment(id).unwrap().first;
+    assert!(message.text.is_empty());
+    assert_eq!(message.attachments.len(), 1);
 }
 
 #[test]

@@ -858,6 +858,7 @@ impl Server {
         }
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
+        crate::attachments::validate(self.document(), next.document(), changes, self.limited.get(&from) == Some(&Access::Comment))?;
         if next.document().node_count() > self.limits.max_nodes {
             return Err(Error::Invalid(format!("more than {} layers", self.limits.max_nodes)));
         }

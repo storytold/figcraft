@@ -138,6 +138,11 @@ fn a_commenter_changes_comment_threads_and_nothing_else() {
     assert_eq!(cy.document().node(page).unwrap().name, "Home");
 }
 
+/// One pixel with a two-colour palette.
+fn gif(red: u8) -> Vec<u8> {
+    [b"GIF89a".as_slice(), &[1, 0, 1, 0, 0x80, 0, 0, red, 0, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b]].concat()
+}
+
 #[test]
 fn a_commenter_sends_the_images_its_messages_attach_and_no_others() {
     use std::sync::Arc;
@@ -148,8 +153,8 @@ fn a_commenter_sends_the_images_its_messages_attach_and_no_others() {
     let mut editor = join_as(&mut s, Access::Edit, &message::client_version());
     let mut cy = join_as(&mut s, Access::Comment, &message::client_version());
     let image = |n: u8| {
-        let bytes = vec![n; 64];
-        (crate::image_tests::sha256_hex(&bytes), ImageData::new(Arc::new(bytes), 4, 4))
+        let bytes = gif(n);
+        (crate::image_tests::sha256_hex(&bytes), ImageData::new(Arc::new(bytes), 1, 1))
     };
     let (key, data) = image(1);
     let out = send(
@@ -157,7 +162,7 @@ fn a_commenter_sends_the_images_its_messages_attach_and_no_others() {
         &mut cy,
         |d| {
             let mut c = comment(d.new_comment_id(), d, "Like this?");
-            c.first.attachments.push(Attachment { image: key.clone(), width: 4, height: 4, name: "idea.png".into() });
+            c.first.attachments.push(Attachment { image: key.clone(), width: 1, height: 1, name: "idea.gif".into() });
             d.comments.push(c);
             d.images.insert(key.clone(), data.clone());
         },
@@ -166,6 +171,23 @@ fn a_commenter_sends_the_images_its_messages_attach_and_no_others() {
     assert!(accepted(&out), "{out:?}");
     assert!(editor.document().images.contains_key(&key), "the attachment reaches the others");
     assert_eq!(editor.document().comments[0].first.attachments[0].image, key);
+    for undo in [true, false] {
+        let messages = if undo { cy.undo(&NoRecompute) } else { cy.redo(&NoRecompute) }.unwrap();
+        assert!(!messages.is_empty());
+        for message in messages {
+            let out = s.receive(cy.id(), message);
+            assert!(accepted(&out), "{out:?}");
+            for event in out {
+                if let Outgoing::All(msg) = event {
+                    cy.receive(msg.clone(), &NoRecompute).unwrap();
+                    editor.receive(msg, &NoRecompute).unwrap();
+                }
+            }
+        }
+        assert_eq!(editor.document().comments.is_empty(), undo);
+        assert!(editor.document().images.contains_key(&key));
+        assert_eq!(cy.document().comments, s.document().comments);
+    }
     // An image no message attaches, or the removal of one, is no comment change.
     let (loose, loose_data) = image(2);
     assert!(refused(&send(&mut s, &mut cy, |d| drop(d.images.insert(loose.clone(), loose_data.clone())), &mut [])));
@@ -181,6 +203,55 @@ fn a_commenter_sends_the_images_its_messages_attach_and_no_others() {
     )));
     assert_eq!(s.document().images[&key].width, data.width);
     assert!(s.document().images.contains_key(&key) && !s.document().images.contains_key(&loose));
+}
+
+#[test]
+fn live_attachment_validation_rejects_the_whole_batch_with_a_reason() {
+    use figcraft_doc::{Attachment, ImageData};
+    // A valid GIF with enough comment data to exceed the message limit when referenced twice.
+    let mut large = gif(40);
+    large.pop();
+    large.extend_from_slice(&[0x21, 0xfe]);
+    let block = [255u8; 256];
+    while large.len() as u64 <= Attachment::MAX_BYTES / 2 {
+        large.extend_from_slice(&block);
+    }
+    large.extend_from_slice(&[0, 0x3b]);
+    for (count, bytes, existing, access, reason) in [
+        (1, b"broken".to_vec(), false, Access::Comment, "unreadable image"),
+        (1, b"broken".to_vec(), true, Access::Edit, "unreadable image"),
+        (Attachment::MAX_PER_MESSAGE + 1, gif(40), true, Access::Comment, "at most"),
+        (2, large, true, Access::Comment, "20 MiB"),
+    ] {
+        let key = crate::image_tests::sha256_hex(&bytes);
+        let image = ImageData::new(std::sync::Arc::new(bytes), 1, 1);
+        let mut doc = base();
+        let thread = comment(doc.new_comment_id(), &doc, "Review");
+        doc.comments.push(thread);
+        if existing {
+            doc.images.insert(key.clone(), image.clone());
+        }
+        let mut s = Server::new(doc, "", Limits::default());
+        let mut client = join_as(&mut s, access, &message::client_version());
+        let seq = s.seq();
+        let out = send(
+            &mut s,
+            &mut client,
+            |doc| {
+                let mut reply = Message::new("Cy", "See this", 1);
+                reply.attachments = vec![Attachment { image: key.clone(), width: 1, height: 1, name: "idea.gif".into() }; count];
+                doc.comments[0].replies.push(reply);
+                if !existing {
+                    doc.images.insert(key.clone(), image);
+                }
+            },
+            &mut [],
+        );
+        assert!(matches!(&out[..], [Outgoing::To(_, ServerMsg::Reject { reason: why, .. })] if why.contains(reason)), "expected {reason}");
+        assert_eq!(s.seq(), seq);
+        assert!(s.document().comments[0].replies.is_empty());
+        assert_eq!(s.document().images.contains_key(&key), existing);
+    }
 }
 
 #[test]

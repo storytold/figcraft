@@ -3109,6 +3109,7 @@ version = "0.20.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "craft-image-codecs",
  "figcraft-color",
  "figcraft-doc",
  "figcraft-geom",
@@ -3161,6 +3162,7 @@ dependencies = [
 name = "figcraft-doc"
 version = "0.20.0"
 dependencies = [
+ "craft-gif",
  "figcraft-color",
  "figcraft-geom",
  "imbl",

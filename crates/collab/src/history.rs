@@ -95,8 +95,11 @@ fn capture(pre: &Replica, post: &Replica, changes: &[Change], same: bool) -> Res
     let (a, b) = (pre.document(), post.document());
     let mut writes = Writes::new();
     let mut nodes = Nodes::new();
+    // Keep new attachment assets for redo and for other posts that reuse them.
+    let posting_images = changes.iter().any(Change::is_image) && Change::only_comments(a, changes);
     for c in changes {
         match c {
+            Change::Put { entry: Entry::Image(key), .. } if posting_images && !a.images.contains_key(key) => {}
             Change::Create { id, .. } => {
                 if let Some(n) = b.node(*id)
                     && !a.contains(*id)

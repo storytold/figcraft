@@ -820,10 +820,7 @@ fn finish(p: &mut Pixmap, filters: &ImageFilters, profile: ColorProfile) {
     ColorProfile::Srgb.conversion_to(profile).apply_pixels(p.data_mut());
 }
 
-/// The most frames of an animated GIF that play.
-pub const MAX_FRAMES: usize = 500;
-/// The most decoded bytes an animated GIF's frames take (frames past it don't play).
-pub const MAX_ANIMATION_BYTES: u64 = 128 << 20;
+pub use figcraft_doc::attachment_gif::{MAX_ANIMATION_BYTES, MAX_FRAMES, validate_gif};
 /// The most decoded bytes the cached animations take together.
 const MAX_CACHED_ANIMATION_BYTES: u64 = 256 << 20;
 
@@ -870,7 +867,7 @@ pub fn frame_secs(numer: u32, denom: u32) -> f64 {
 /// big for one frame within [`MAX_ANIMATION_BYTES`]. A damaged frame ends the animation there.
 /// shortcut: GIFs always loop (their repeat count is ignored); read it if a one-shot GIF matters.
 pub fn decode_frames(bytes: &[u8]) -> Option<Vec<(Pixmap, f64)>> {
-    let anim = craft_gif::frames::read_frames(bytes, &gif_limits()).ok()?;
+    let anim = craft_gif::frames::read_frames(bytes, &figcraft_doc::attachment_gif::gif_limits()).ok()?;
     if anim.frames.len() <= 1 || anim.width > MAX_SIDE || anim.height > MAX_SIDE {
         return None;
     }
@@ -880,38 +877,6 @@ pub fn decode_frames(bytes: &[u8]) -> Option<Vec<(Pixmap, f64)>> {
         out.push((pm, frame_secs(f.delay_ms, 1)));
     }
     Some(out)
-}
-
-fn gif_limits() -> craft_gif::frames::FrameLimits {
-    let mut limits = craft_gif::frames::FrameLimits::default();
-    limits.max_frames = MAX_FRAMES;
-    limits.max_bytes = MAX_ANIMATION_BYTES;
-    limits.max_canvas_bytes = MAX_ANIMATION_BYTES;
-    limits
-}
-
-/// Check that every frame of a GIF attachment can be displayed within the playback budget.
-pub fn validate_gif(bytes: &[u8]) -> Result<(), String> {
-    use craft_gif::frames::Stop;
-    if !craft_gif::sniff(bytes) {
-        return Ok(());
-    }
-    let info = craft_gif::scan(bytes, MAX_FRAMES + 1).ok_or("invalid GIF")?;
-    if info.frames.len() > MAX_FRAMES {
-        return Err("too many GIF frames".into());
-    }
-    if !info.complete {
-        return Err("incomplete GIF".into());
-    }
-    if info.frames.len() > 1 && u32::from(info.width.max(info.height)) > MAX_SIDE {
-        return Err("GIF exceeds the animation size limit".into());
-    }
-    let animation = craft_gif::frames::read_frames(bytes, &gif_limits()).map_err(|e| e.to_string())?;
-    match animation.stop {
-        Stop::End => Ok(()),
-        Stop::Damaged(reason) => Err(reason),
-        Stop::FrameLimit | Stop::ByteLimit => Err("GIF exceeds the animation size limit".into()),
-    }
 }
 
 type AnimKey = (String, [u32; 8], ColorProfile);

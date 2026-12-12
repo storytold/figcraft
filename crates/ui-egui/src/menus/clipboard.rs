@@ -396,6 +396,10 @@ fn with_pixel_size(png: Vec<u8>) -> Option<(Vec<u8>, (u32, u32))> {
 pub(crate) fn encoded_clipboard_image(app: &mut FigApp) -> Option<Vec<u8>> {
     let (w, h, rgba) = app.services.clipboard_get_image()?;
     let img = image::RgbaImage::from_raw(w, h, rgba)?;
+    encode_png(img)
+}
+
+pub(crate) fn encode_png(img: image::RgbaImage) -> Option<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png).ok()?;
     Some(out.into_inner())
