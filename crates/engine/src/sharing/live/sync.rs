@@ -215,7 +215,7 @@ impl Session {
             // with nothing applied, and the headless drain (`while live_poll && live_backlog`)
             // would spin until that gesture ends, which only a later call can do.
             let branch = match &m {
-                ServerMsg::Branch(ev) => Some(ev.id()),
+                ServerMsg::Branch(ev) => ev.id(),
                 // After the branch's own events, in order: a version's diff is from its base then.
                 ServerMsg::BranchVersion(ev) => ev.branch(),
                 _ => None,

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use egui::{Align2, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
-use figcraft_doc::branch_review::{Decision, Reviewers};
+use figcraft_doc::branch_review::{BranchReview, Decision, Reviewers};
 use figcraft_doc::{Document, NodeId};
 use figcraft_engine::branches::{self, BranchState, Review, Side, SideChanges};
 use figcraft_engine::devcompare::ChangeKind;
@@ -34,6 +34,7 @@ pub struct ReviewView {
     hovered: Option<NodeId>,
     reviewer: String,
     note: String,
+    submitted: Option<(String, BranchReview)>,
     cache: Option<Cached>,
 }
 
@@ -49,6 +50,7 @@ impl ReviewView {
             hovered: None,
             reviewer: String::new(),
             note: String::new(),
+            submitted: None,
             cache: None,
         }
     }
@@ -110,7 +112,7 @@ pub fn banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
 enum Action {
     Show(NodeId),
     Pick(String, Side),
-    Review(&'static str),
+    Review(Decision),
     Update,
     Merge,
     Close,
@@ -164,6 +166,18 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     }
     let branch = &app.session.docs[mi].branches[bi];
     let reviewers = &branch.reviewers;
+    let pending = app.session.branch_reviews_pending(view.main, &view.id);
+    if !pending
+        && let Some((name, review)) = view.submitted.take()
+        && reviewers.get(&name) == Some(&review)
+    {
+        if view.note == review.note {
+            view.note.clear();
+        }
+        if review.decision == Decision::Requested && view.reviewer.trim() == name {
+            view.reviewer.clear();
+        }
+    }
     let writable = branch.state == BranchState::Active && app.session.live_read_only(view.main).is_none();
     let me = app.session.branch_reviewer_name(view.main);
     let warning = reviewers.values().any(|r| r.decision == Decision::ChangesRequested);
@@ -203,7 +217,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 ui.allocate_ui_with_layout(vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| match &cache.review {
                     Ok(r) => {
                         if let Some(a) = list(ui, &t, r, &view.picks, view.selected, &mut view.hovered, |ui| {
-                            review_controls(ui, reviewers, &me, writable, &mut view.reviewer, &mut view.note)
+                            ui.add_enabled_ui(!pending, |ui| review_controls(ui, reviewers, &me, writable, &mut view.reviewer, &mut view.note)).inner
                         }) {
                             action = Some(a);
                         }
@@ -223,16 +237,20 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         Some(Action::Pick(key, side)) => {
             view.picks.insert(key, side);
         }
-        Some(Action::Review(cmd)) => {
+        Some(Action::Review(decision)) => {
+            let cmd = match decision {
+                Decision::Requested => "branch.requestReview",
+                Decision::Approved => "branch.approve",
+                Decision::ChangesRequested => "branch.requestChanges",
+            };
             let mut params = json!({"id": view.id, "note": view.note});
-            if cmd == "branch.requestReview" {
+            if decision == Decision::Requested {
                 params["reviewer"] = json!(view.reviewer);
             }
-            if app.run(cmd, params).is_some() {
-                view.note.clear();
-                if cmd == "branch.requestReview" {
-                    view.reviewer.clear();
-                }
+            if let Some(result) = app.run(cmd, params)
+                && let Some(name) = result["reviewer"].as_str()
+            {
+                view.submitted = Some((name.to_owned(), BranchReview { decision, note: view.note.clone() }));
             }
         }
         Some(Action::Update) => {
@@ -242,8 +260,8 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             }
         }
         Some(Action::Merge) => {
-            if app.run("branch.merge", json!({"id": view.id, "resolutions": resolutions(), "confirmChangesRequested": warning})).is_some() {
-                app.toast(tr("Branch merged"));
+            if let Some(result) = app.run("branch.merge", json!({"id": view.id, "resolutions": resolutions(), "confirmChangesRequested": warning})) {
+                app.toast(if result["pending"] == true { tr("Merge submitted") } else { tr("Branch merged") });
                 open = false;
             }
         }
@@ -372,15 +390,15 @@ fn review_controls(ui: &mut Ui, rows: &Reviewers, me: &str, editable: bool, revi
         let note_label = ui.label(tr("Review note"));
         ui.add(egui::TextEdit::multiline(note).desired_rows(2).desired_width(ui.available_width())).labelled_by(note_label.id);
         if widgets::button(ui, tr("Request review"), false, !reviewer.trim().is_empty()).clicked() {
-            action = Some(Action::Review("branch.requestReview"));
+            action = Some(Action::Review(Decision::Requested));
         }
         if rows.contains_key(me) {
             ui.horizontal_wrapped(|ui| {
                 if widgets::button(ui, tr("Approve"), false, true).clicked() {
-                    action = Some(Action::Review("branch.approve"));
+                    action = Some(Action::Review(Decision::Approved));
                 }
                 if widgets::button(ui, tr("Request changes"), false, true).clicked() {
-                    action = Some(Action::Review("branch.requestChanges"));
+                    action = Some(Action::Review(Decision::ChangesRequested));
                 }
             });
         }

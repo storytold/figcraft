@@ -438,6 +438,7 @@ fn named_decisions_warn_before_merge_and_can_be_revised() {
     s.prefs.user_name = "Lee".into();
     assert!(s.execute("branch.approve", &json!({})).is_err());
     ok(&mut s, "branch.requestReview", json!({"reviewer":"Sam"}));
+    s.agent = Some("Assistant".into());
     s.prefs.user_name = "Sam".into();
     ok(&mut s, "branch.approve", json!({"note":"Looks good"}));
     s.prefs.user_name = "Lee".into();

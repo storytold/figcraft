@@ -65,8 +65,8 @@ pub const LIBRARY_NOTICES: &str = "library-notices";
 /// clients that say so (older ones keep a branch's history on their own computer).
 pub const BRANCH_VERSIONS: &str = "branch-versions";
 
-/// A peer can read shared branch review decisions.
-pub const BRANCH_REVIEWS: &str = "branch-reviews";
+/// A peer reads review decisions and submits shared merges with their confirmation.
+pub const BRANCH_REVIEWS: &str = "branch-reviews-v1";
 
 /// The word a client puts in its managing or hosting connection's `client_version` when it reads
 /// [`AdminReply::LinksWithExpiry`] and [`AdminReply::LinkWithExpiry`]: a server tells a link's
@@ -1697,20 +1697,22 @@ pub enum BranchEvent {
         id: String,
         reason: String,
     },
+    ReviewsReady,
 }
 
 impl BranchEvent {
     /// The branch id this event targets.
-    pub fn id(&self) -> &str {
+    pub fn id(&self) -> Option<&str> {
         match self {
-            BranchEvent::Created { branch, .. } => &branch.id,
+            BranchEvent::ReviewsReady => None,
+            BranchEvent::Created { branch, .. } => Some(&branch.id),
             BranchEvent::Edited { id, .. }
             | BranchEvent::UpdatedFromMain { id, .. }
             | BranchEvent::State { id, .. }
             | BranchEvent::Reviewed { id, .. }
             | BranchEvent::ReviewRejected { id, .. }
             | BranchEvent::Reviews { id, .. }
-            | BranchEvent::Rejected { id, .. } => id,
+            | BranchEvent::Rejected { id, .. } => Some(id),
         }
     }
 }
@@ -1897,6 +1899,14 @@ pub enum ClientMsg {
     /// [`ServerMsg::Images`].
     Images {
         keys: Vec<String>,
+    },
+    /// Merge a shared branch in the same transaction as its main document edits.
+    Merge {
+        id: String,
+        confirmed: bool,
+        base_seq: u64,
+        batch_id: u64,
+        changes: Vec<Change>,
     },
 }
 

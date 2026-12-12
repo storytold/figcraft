@@ -221,10 +221,13 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
     let (generation, body) = snapshot_body(bytes)?;
     let state = match message::decode::<SessionState>(body, body.len()) {
         Ok(state) => state,
-        Err(err) => match message::decode::<(SessionStateV2, Vec<figcraft_collab::BranchHistory>)>(body, body.len())
-            .or_else(|_| message::decode::<SessionStateV2>(body, body.len()).map(|v2| (v2, Vec::new())))
+        Err(err) => match message::decode::<(SessionStateV2, Vec<figcraft_collab::BranchHistory>, _)>(body, body.len())
+            .or_else(|_| {
+                message::decode::<(SessionStateV2, Vec<figcraft_collab::BranchHistory>)>(body, body.len()).map(|(v, h)| (v, h, Default::default()))
+            })
+            .or_else(|_| message::decode::<SessionStateV2>(body, body.len()).map(|v2| (v2, Vec::new(), Default::default())))
         {
-            Ok((v2, histories)) => SessionState {
+            Ok((v2, histories, reviews)) => SessionState {
                 session: v2.session,
                 snapshot: v2.snapshot,
                 seq: v2.seq,
@@ -235,7 +238,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 log: v2.log,
                 branches: v2.branches,
                 branch_versions: histories,
-                reviews: Default::default(),
+                reviews,
+                guest_numbers: Default::default(),
             },
             Err(_) => match message::decode::<SessionStateV1>(body, body.len()) {
                 Ok(v1) => SessionState {
@@ -250,6 +254,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                     branches: Vec::new(),
                     branch_versions: Vec::new(),
                     reviews: Default::default(),
+                    guest_numbers: Default::default(),
                 },
                 Err(_) => return Err(format!("the snapshot can't be read: {err}")),
             },

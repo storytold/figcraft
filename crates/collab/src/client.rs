@@ -23,6 +23,7 @@ struct Pending {
     base_seq: u64,
     changes: Vec<Change>,
     kind: BatchKind,
+    merge: Option<(String, bool)>,
     /// The undo step this batch applies (its edit, undo or redo).
     step: Option<u64>,
     /// Someone else's batch was ordered before this one: its derived data may be stale.
@@ -270,11 +271,20 @@ impl Client {
     /// [`edit`](Self::edit) with the undo step's label (`None`: not undoable, e.g. a change no
     /// command made; the redo steps stay).
     pub fn edit_with(&mut self, doc: &Document, undo_label: Option<&str>) -> Result<Option<ClientMsg>, Error> {
+        self.edit_batch(doc, undo_label, None)
+    }
+
+    /// Queue a merge with the decision the user made about outstanding reviews.
+    pub fn merge_branch(&mut self, doc: &Document, id: &str, confirmed: bool) -> Result<Option<ClientMsg>, Error> {
+        self.edit_batch(doc, Some("Merge branch"), Some((id.to_owned(), confirmed)))
+    }
+
+    fn edit_batch(&mut self, doc: &Document, undo_label: Option<&str>, merge: Option<(String, bool)>) -> Result<Option<ClientMsg>, Error> {
         let d = diff(self.view(), doc)?;
-        if d.changes.is_empty() {
+        if d.changes.is_empty() && merge.is_none() {
             return Ok(None);
         }
-        let step = match undo_label {
+        let step = match undo_label.filter(|_| !d.changes.is_empty()) {
             Some(label) => {
                 let id = self.next_step;
                 self.next_step += 1;
@@ -291,6 +301,9 @@ impl Client {
             self.trim_history();
         }
         self.queue(d.changes, BatchKind::Edit, step_id);
+        if let Some(pending) = self.pending.back_mut() {
+            pending.merge = merge;
+        }
         // Everything queued before this batch is waiting (or it would have gone already), so at
         // most this edit goes now, and no undo becomes ready to go.
         Ok(self.flush(&NoRecompute).pop())
@@ -438,7 +451,7 @@ impl Client {
         let batch_id = self.next_batch;
         // `next_batch` starts from the welcome's `last_batch`, the host's word: saturate.
         self.next_batch = self.next_batch.saturating_add(1);
-        self.pending.push_back(Pending { batch_id, base_seq: self.seq, changes, kind, step, rebased: false, sent: false });
+        self.pending.push_back(Pending { batch_id, merge: None, base_seq: self.seq, changes, kind, step, rebased: false, sent: false });
     }
 
     /// The waiting batches that can go now, in order (see [`Pending::sent`]).
@@ -463,13 +476,18 @@ impl Client {
                 }
             }
             let Some(p) = self.pending.get_mut(i) else { break };
-            if p.changes.is_empty() {
+            if p.changes.is_empty() && p.merge.is_none() {
                 // A follow-up with nothing to bring up to date.
                 self.pending.remove(i);
                 continue;
             }
             p.sent = true;
-            out.push(ClientMsg::Changes { base_seq: p.base_seq, batch_id: p.batch_id, changes: p.changes.clone() });
+            out.push(match &p.merge {
+                Some((id, confirmed)) => {
+                    ClientMsg::Merge { id: id.clone(), confirmed: *confirmed, base_seq: p.base_seq, batch_id: p.batch_id, changes: p.changes.clone() }
+                }
+                None => ClientMsg::Changes { base_seq: p.base_seq, batch_id: p.batch_id, changes: p.changes.clone() },
+            });
             i += 1;
         }
         out

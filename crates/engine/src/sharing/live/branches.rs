@@ -1,7 +1,10 @@
 //! Shared branches in a live session: sync branch creation, edits, updates from main, and
 //! merge/archive state changes across everyone connected to the same server file.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+
+use figcraft_doc::branch_review::{BranchReview, Decision};
 
 use figcraft_collab::message::{BranchEvent, BranchReq, BranchStatus, ClientMsg, SharedBranch};
 use figcraft_collab::{Access, Change, Mode, Replica, diff};
@@ -29,7 +32,19 @@ pub(super) struct SyncedBranch {
     /// Original create request while awaiting server confirmation.
     pub(super) pending_create: Option<BranchReq>,
     reviews_ready: bool,
-    pending_reviews: usize,
+    pending_reviews: VecDeque<PendingReview>,
+}
+
+struct PendingReview {
+    reviewer: String,
+    previous: Option<BranchReview>,
+    review: BranchReview,
+}
+
+impl PendingReview {
+    fn message(&self, id: &str) -> ClientMsg {
+        ClientMsg::Branch(Box::new(BranchReq::Review { id: id.to_owned(), reviewer: self.reviewer.clone(), review: self.review.clone() }))
+    }
 }
 
 impl SyncedBranch {
@@ -65,32 +80,38 @@ impl Session {
     }
 
     pub fn branch_reviewer_name(&self, main: u64) -> String {
-        self.live.doc(main).and_then(|l| l.info.as_ref()).map(|i| i.name.clone()).unwrap_or_else(|| crate::cmd::comment::acting_name(self))
+        self.live.doc(main).and_then(|l| l.info.as_ref()).map(|i| i.name.clone()).unwrap_or_else(|| crate::cmd::comment::user_name(self))
     }
 
     /// Shared decisions become visible on server confirmation, in the same order for all peers.
-    pub(crate) fn send_branch_review(
-        &mut self,
-        main: u64,
-        id: &str,
-        reviewer: &str,
-        review: &figcraft_doc::branch_review::BranchReview,
-    ) -> Result<bool, &'static str> {
+    pub(crate) fn send_branch_review(&mut self, main: u64, id: &str, reviewer: &str, review: &BranchReview) -> Result<bool, &'static str> {
         let Some(live) = self.live.doc_mut(main) else { return Ok(false) };
         let connected = live.shared_branches && !live.disconnected();
         let Some(branch) = live.branch_replicas.get_mut(id) else { return Ok(false) };
         if !branch.reviews_ready || !connected {
             return Err("branch reviews require a connected server with review support");
         }
-        let req = BranchReq::Review { id: id.to_owned(), reviewer: reviewer.to_owned(), review: review.clone() };
+        if branch.pending_reviews.iter().any(|p| p.reviewer == reviewer) {
+            return Err("waiting for the previous review for this person");
+        }
+        let previous = self
+            .docs
+            .iter()
+            .find(|d| d.uid == main)
+            .and_then(|m| m.branches.iter().find(|b| b.id == id))
+            .and_then(|b| b.reviewers.get(reviewer))
+            .cloned();
+        let pending = PendingReview { reviewer: reviewer.to_owned(), previous, review: review.clone() };
+        let msg = pending.message(id);
         let session_id = live.id;
-        branch.pending_reviews += 1;
-        self.live.send(session_id, [ClientMsg::Branch(Box::new(req))]);
+        branch.pending_reviews.push_back(pending);
+        self.live.send(session_id, [msg]);
         Ok(true)
     }
 
-    pub(crate) fn branch_reviews_pending(&self, main: u64, id: &str) -> bool {
-        self.live.doc(main).and_then(|l| l.branch_replicas.get(id)).is_some_and(|b| b.pending_reviews > 0)
+    /// A submission still waiting for the server, including across a reconnect.
+    pub fn branch_reviews_pending(&self, main: u64, id: &str) -> bool {
+        self.live.doc(main).and_then(|l| l.branch_replicas.get(id)).is_some_and(|b| !b.pending_reviews.is_empty())
     }
 
     /// Share a newly created branch of live document `uid` with the server.
@@ -127,7 +148,7 @@ impl Session {
                     synced,
                     confirmed_on_server: false,
                     reviews_ready: false,
-                    pending_reviews: 0,
+                    pending_reviews: VecDeque::new(),
                     pending_create: Some(req.clone()),
                 },
             );
@@ -199,6 +220,26 @@ impl Session {
         sb.pending.push(hd.changes.clone());
         let req = BranchReq::UpdateFromMain { id: branch_id.to_string(), base_changes: bd.changes, head_changes: hd.changes };
         self.live.send(session_id, [ClientMsg::Branch(Box::new(req))]);
+    }
+
+    /// Queue the merge as a single server decision, including when its document diff is empty.
+    pub(crate) fn submit_reviewed_merge(&mut self, uid: u64, branch: &str, doc: &Arc<Document>, confirmed: bool) -> Result<bool, String> {
+        let Some(live) = self.live.doc_mut(uid).filter(|l| l.branch_replicas.contains_key(branch)) else { return Ok(false) };
+        if !live.shared_branches || live.disconnected() {
+            return Err("reconnect before merging a shared branch".into());
+        }
+        if !live.reviewed_merges {
+            return Ok(false);
+        }
+        if live.hold > 0 {
+            return Err("finish the command group before merging a shared branch".into());
+        }
+        let client = live.client.as_mut().ok_or("waiting for the session")?;
+        let msg = client.merge_branch(doc, branch, confirmed).map_err(|e| e.to_string())?;
+        live.synced = Some(doc.clone());
+        let id = live.id;
+        self.live.send(id, msg);
+        Ok(true)
     }
 
     /// Most recent main-document `ClientMsg::Changes` batch id sent for live document `main_uid`.
@@ -307,7 +348,7 @@ impl Session {
         main_uid: u64,
         confirmed: &Replica,
         wb: SharedBranch,
-        previous: Option<SyncedBranch>,
+        mut previous: Option<SyncedBranch>,
         can_edit: bool,
     ) -> Option<ClientMsg> {
         let mut base_rep = confirmed.clone();
@@ -320,6 +361,13 @@ impl Session {
         }
         let mut pending = Vec::new();
         let mut view_rep = head_rep.clone();
+        let mut pending_reviews = previous.as_mut().map(|b| std::mem::take(&mut b.pending_reviews)).unwrap_or_default();
+        if (!can_edit || wb.status != BranchStatus::Active)
+            && let Some(p) = pending_reviews.front()
+        {
+            self.message = Some(format!("Review on {} could not be confirmed: {}", wb.name, p.review.note));
+            pending_reviews.clear();
+        }
         let mut to_send = None;
         if can_edit
             && wb.status == BranchStatus::Active
@@ -356,7 +404,7 @@ impl Session {
                     synced: head_doc.clone(),
                     confirmed_on_server: true,
                     reviews_ready: false,
-                    pending_reviews: 0,
+                    pending_reviews,
                     pending_create: None,
                 },
             );
@@ -393,11 +441,20 @@ impl Session {
             return;
         };
         match ev {
+            BranchEvent::ReviewsReady => {
+                if let Some(live) = self.live.sessions.get_mut(&session_id) {
+                    live.reviewed_merges = true;
+                }
+            }
             BranchEvent::ReviewRejected { id, reason } => {
-                self.finish_branch_review(main_uid, &id);
-                self.message = Some(format!("Branch review refused: {reason}"));
+                let pending = self.finish_branch_review(main_uid, &id);
+                self.message = Some(match pending {
+                    Some(p) if !p.review.note.is_empty() => format!("Branch review refused: {reason}. Note: {}", p.review.note),
+                    _ => format!("Branch review refused: {reason}"),
+                });
             }
             BranchEvent::Reviewed { id, author, reviewer, review } => {
+                let invited = author != me && review.decision == Decision::Requested && reviewer == self.branch_reviewer_name(main_uid);
                 if author == me {
                     self.finish_branch_review(main_uid, &id);
                 }
@@ -407,6 +464,9 @@ impl Session {
                 {
                     let branches = if author == me { m.branches_mut() } else { &mut m.branches };
                     branches[i].reviewers.insert(reviewer, review);
+                    if invited {
+                        self.message = Some(format!("You were asked to review branch “{}”", branches[i].name));
+                    }
                 }
             }
             BranchEvent::Reviews { id, reviewers } => {
@@ -415,6 +475,20 @@ impl Session {
                 }
                 if let Some(branch) = self.live.doc_mut(main_uid).and_then(|l| l.branch_replicas.get_mut(&id)) {
                     branch.reviews_ready = true;
+                    let mut resend = Vec::new();
+                    branch.pending_reviews.retain(|p| {
+                        let current = reviewers.get(&p.reviewer);
+                        if current == Some(&p.review) {
+                            return false;
+                        }
+                        if current != p.previous.as_ref() {
+                            self.message = Some(format!("The review for {} changed while disconnected. Your note: {}", p.reviewer, p.review.note));
+                            return false;
+                        }
+                        resend.push(p.message(&id));
+                        true
+                    });
+                    self.live.send(session_id, resend);
                 }
                 if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
                     && let Some(i) = m.branches.iter().position(|b| b.id == id && b.reviewers != reviewers)
@@ -451,6 +525,14 @@ impl Session {
                     b.state = state;
                     name = Some(b.name.clone());
                 }
+                if author == me
+                    && state == BranchState::Merged
+                    && self.live.doc(main_uid).is_some_and(|l| l.reviewed_merges)
+                    && let Some(name) = &name
+                    && let Some(m) = self.docs.iter_mut().find(|m| m.uid == main_uid)
+                {
+                    crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
+                }
                 if state != BranchState::Active {
                     if let Some(live) = self.live.sessions.get_mut(&session_id) {
                         live.branch_replicas.remove(&id);
@@ -477,10 +559,8 @@ impl Session {
         }
     }
 
-    fn finish_branch_review(&mut self, main: u64, id: &str) {
-        if let Some(b) = self.live.doc_mut(main).and_then(|l| l.branch_replicas.get_mut(id)) {
-            b.pending_reviews = b.pending_reviews.saturating_sub(1);
-        }
+    fn finish_branch_review(&mut self, main: u64, id: &str) -> Option<PendingReview> {
+        self.live.doc_mut(main)?.branch_replicas.get_mut(id)?.pending_reviews.pop_front()
     }
 
     fn peer_name(&self, session_id: SessionId, peer_id: u32) -> String {
@@ -562,7 +642,7 @@ impl Session {
                     synced: head_doc.clone(),
                     confirmed_on_server: true,
                     reviews_ready: false,
-                    pending_reviews: 0,
+                    pending_reviews: VecDeque::new(),
                     pending_create: None,
                 },
             );

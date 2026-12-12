@@ -214,7 +214,8 @@ In **Review and merge**, enter a reviewer's display name and choose **Request re
 An invited reviewer can approve or request changes and leave a note. The list shows each
 person's latest decision. Requesting another review from the same person returns them to
 awaiting review. Decisions save with the branch and sync between editors on servers that
-support branch reviews.
+support branch reviews. Invited collaborators see a notice in the live file. Commands use the
+editor's display name, including when an agent runs them.
 
 Use `branch.requestReview {"reviewer":"Lee"}` to invite Lee. As Lee, use
 `branch.requestChanges {"note":"Check spacing"}` or `branch.approve {"note":"Ready"}`.

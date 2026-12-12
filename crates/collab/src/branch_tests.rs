@@ -421,6 +421,16 @@ fn review_responses_belong_to_the_invited_editor() {
         }))
     };
     server.receive(owner, request(Decision::Requested));
+    let mut old_hello = hello("Older editor");
+    old_hello.client_version =
+        old_hello.client_version.split_whitespace().filter(|w| *w != crate::message::BRANCH_REVIEWS).collect::<Vec<_>>().join(" ");
+    let (old, _) = join_as(&mut server, old_hello, Access::Edit);
+    server.receive(lee, request(Decision::ChangesRequested));
+    let untagged = ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![] };
+    assert!(matches!(&server.receive(old, untagged.clone())[..], [Outgoing::To(_, ServerMsg::Reject { .. })]));
+    let seq = server.seq();
+    server.receive(owner, untagged);
+    assert_eq!(server.seq(), seq + 1, "current editors can still edit main");
     let pending = server.state().unwrap();
     for peer in [owner, viewer] {
         let out = server.receive(peer, request(Decision::Approved));
@@ -434,4 +444,13 @@ fn review_responses_belong_to_the_invited_editor() {
         restored.replay(entry).unwrap();
     }
     assert_eq!(restored.state().unwrap().reviews["b"]["Lee"].decision, Decision::Approved);
+
+    // Main and branch state also recover together when the server has only its journal.
+    server.receive(owner, ClientMsg::Merge { id: "b".into(), confirmed: false, base_seq: server.seq(), batch_id: 2, changes: vec![] });
+    let entries = server.take_journal();
+    assert!(matches!(&entries[..], [Journal::BranchMerge { .. }]));
+    for entry in entries {
+        restored.replay(entry).unwrap();
+    }
+    assert_eq!(restored.state().unwrap(), server.state().unwrap());
 }

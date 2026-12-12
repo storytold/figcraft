@@ -112,17 +112,22 @@ fit FigCraft's architecture:
   `BranchUpdateFromMain` / `BranchState`; `figcraft-server` falls back to decoding pre-branch
   snapshots without `branches`). Each editor allocates new branch ids in their own client space,
   2^24 above every id made there on the main file and its branches. When any editor merges a shared
-  branch, the merge goes out as one ordinary batch on main (the server accepts node and entry ids
+  branch, the merge goes out as one batch on main (the server accepts node and entry ids
   that already belong to a kept shared branch), and peers with that branch tab open have it closed.
   Merging an offline or earlier-session branch whose new layers, styles, variables or comments lie
   in another id space is still refused by the app before anything is sent (see
   `crates/engine/src/sharing/branches.rs` and `crates/engine/src/sharing/live/branches.rs`).
-- **Branch reviews** sync for peers that announce both `branches` and `branch-reviews`.
+- **Branch reviews** sync for peers that announce both `branches` and `branch-reviews-v1`. The server announces support with `ReviewsReady`.
   After the branch list or a branch creation, `BranchEvent::Reviews` carries that branch's
   reviewer names, decisions and notes. Editors send `BranchReq::Review` to invite a name or
   respond under their own session display name. The server broadcasts accepted decisions as
   `Reviewed` and sends `ReviewRejected` to the sender on refusal. Each branch keeps up to
-  64 reviewers. Confirmed decisions survive reconnects and server restarts.
+  64 reviewers. Confirmed decisions survive reconnects and server restarts. After reconnecting,
+  clients compare pending submissions with the server's snapshot before resending.
+  A shared merge carries the branch ID, document batch and explicit confirmation together.
+  The server checks current decisions before applying the batch and closing the branch.
+  Older branch clients send merges as ordinary edits. While changes are requested on an active
+  branch, these clients must upgrade to write to main.
 - **A shared branch's version history** (versions saved by hand or autosaved on its tab, and its
   own entries for its creation and updates from main) syncs too when the client also announces
   `branch-versions` (and its server answers): after `ServerMsg::Branches` the server sends

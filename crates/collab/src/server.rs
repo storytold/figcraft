@@ -48,27 +48,69 @@ pub const NO_SESSION_SPACE: u32 = 1 << 31;
 #[serde(rename_all = "camelCase")]
 pub enum Journal {
     /// A client id was handed out.
-    Issued { client: u32 },
+    Issued {
+        client: u32,
+    },
     /// A batch was accepted.
     Accepted(Accepted),
     /// A client's batch was refused.
-    Refused { client: u32, batch_id: u64 },
+    Refused {
+        client: u32,
+        batch_id: u64,
+    },
     /// A shared branch was created.
     BranchCreate(SharedBranch),
     /// A shared branch was edited.
-    BranchEdit { id: String, rev: u64, changes: Vec<Change> },
+    BranchEdit {
+        id: String,
+        rev: u64,
+        changes: Vec<Change>,
+    },
     /// A shared branch was updated from main.
-    BranchUpdateFromMain { id: String, rev: u64, base_changes: Vec<Change>, head_changes: Vec<Change> },
+    BranchUpdateFromMain {
+        id: String,
+        rev: u64,
+        base_changes: Vec<Change>,
+        head_changes: Vec<Change>,
+    },
     /// A shared branch changed state (merged or archived).
-    BranchState { id: String, rev: u64, status: BranchStatus },
+    BranchState {
+        id: String,
+        rev: u64,
+        status: BranchStatus,
+    },
     /// A version was saved in a shared branch's history (`diff` from the branch's base then).
-    BranchVersionSave { branch: String, version: SharedVersion },
+    BranchVersionSave {
+        branch: String,
+        version: SharedVersion,
+    },
     /// A version in a shared branch's history was renamed.
-    BranchVersionRename { branch: String, id: String, name: String, description: String },
+    BranchVersionRename {
+        branch: String,
+        id: String,
+        name: String,
+        description: String,
+    },
     /// A version was deleted from a shared branch's history.
-    BranchVersionDelete { branch: String, id: String },
+    BranchVersionDelete {
+        branch: String,
+        id: String,
+    },
     /// An invitation or the named reviewer's latest decision.
-    BranchReview { id: String, reviewer: String, review: BranchReview },
+    BranchReview {
+        id: String,
+        reviewer: String,
+        review: BranchReview,
+    },
+    GuestNumber {
+        client: u32,
+        number: u32,
+    },
+    BranchMerge {
+        id: String,
+        rev: u64,
+        batch: Accepted,
+    },
 }
 
 /// A shared branch's version history as saved with the session's state: each version's `diff`
@@ -136,6 +178,7 @@ pub struct Server {
     token: String,
     limits: Limits,
     next_client: u32,
+    guest_numbers: BTreeMap<u32, u32>,
     peers: BTreeMap<u32, Peer>,
     presence: BTreeMap<u32, Presence>,
     acked: BTreeMap<u32, u64>,
@@ -256,6 +299,8 @@ pub struct SessionState {
     /// Decisions by branch id and reviewer display name.
     #[serde(default)]
     pub reviews: BTreeMap<String, Reviewers>,
+    #[serde(default)]
+    pub guest_numbers: BTreeMap<u32, u32>,
 }
 
 impl Server {
@@ -287,6 +332,7 @@ impl Server {
             branches_capable: BTreeSet::new(),
             review_capable: Default::default(),
             reviews: Default::default(),
+            guest_numbers: Default::default(),
             branches: Vec::new(),
             branch_versions_capable: BTreeSet::new(),
             reads: BTreeMap::new(),
@@ -312,6 +358,7 @@ impl Server {
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
             reviews: self.reviews.clone(),
+            guest_numbers: self.guest_numbers.clone(),
             branch_versions: self.branches.iter().map(|b| BranchHistory { branch: b.id.clone(), versions: wire_versions(b) }).collect(),
         })
     }
@@ -333,6 +380,7 @@ impl Server {
         };
         server.next_client = server.next_client.max(saved);
         server.issued = state.issued.into_iter().filter(|(id, _)| *id < server.next_client).collect();
+        server.guest_numbers = state.guest_numbers;
         server.deleted = state.deleted;
         server.forget_deleted();
         server.removed = state.removed;
@@ -397,6 +445,14 @@ impl Server {
     /// error (the rest of that log can't be trusted). Replayed entries aren't journaled again.
     pub fn replay(&mut self, j: Journal) -> Result<(), Error> {
         match j {
+            Journal::GuestNumber { client, number } => {
+                self.guest_numbers.insert(client, number);
+                Ok(())
+            }
+            Journal::BranchMerge { id, rev, batch } => {
+                self.replay(Journal::Accepted(batch))?;
+                self.replay(Journal::BranchState { id, rev, status: BranchStatus::Merged })
+            }
             Journal::Issued { client } => {
                 if let std::collections::btree_map::Entry::Vacant(v) = self.issued.entry(client) {
                     v.insert(Processed::default());
@@ -502,6 +558,7 @@ impl Server {
         {
             self.issued.remove(&old);
             self.secrets.remove(&old);
+            self.guest_numbers.remove(&old);
         }
     }
 
@@ -609,7 +666,20 @@ impl Server {
         let hello_version = hello.client_version.clone();
         let branches = reads_branches(&hello.client_version);
         let branch_versions = branches && reads_branch_versions(&hello.client_version);
-        let peer = Peer { client_id: id, name: hello.name, color: hello.color };
+        let name = if hello.name.is_empty() {
+            let number = if let Some(number) = self.guest_numbers.get(&id) {
+                *number
+            } else {
+                let number = self.guest_numbers.values().max().copied().unwrap_or_default().saturating_add(1);
+                self.guest_numbers.insert(id, number);
+                self.note(Journal::GuestNumber { client: id, number });
+                number
+            };
+            format!("Guest {number}")
+        } else {
+            hello.name
+        };
+        let peer = Peer { client_id: id, name, color: hello.color };
         let others = self.peers.values().filter(|p| p.client_id != id).cloned().collect();
         let welcome = ServerMsg::Welcome { session: self.session, client_id: id, seq: self.seq, catch_up, processed, peers: others, access, secret };
         self.peers.insert(id, peer.clone());
@@ -637,6 +707,9 @@ impl Server {
         }
         if branches {
             self.branches_capable.insert(id);
+            if hello_version.split_whitespace().any(|w| w == crate::message::BRANCH_REVIEWS) {
+                outs.push(Outgoing::To(id, ServerMsg::Branch(Box::new(BranchEvent::ReviewsReady))));
+            }
             outs.push(Outgoing::To(id, readable(ServerMsg::Branches(self.wire_branches_within_limit()), reads)));
         } else {
             self.branches_capable.remove(&id);
@@ -726,37 +799,9 @@ impl Server {
         }
         match msg {
             ClientMsg::Hello(_) => vec![Outgoing::To(from, ServerMsg::Refused { reason: "already joined".into() })],
-            // A batch already processed (a copy sent again around a reconnect) is ignored: the
-            // client learned what happened to it from the catch-up.
-            ClientMsg::Changes { batch_id, .. } if self.issued.get(&from).is_some_and(|p| batch_id <= p.last_batch) => Vec::new(),
-            ClientMsg::Changes { base_seq, batch_id, changes } => {
-                let mut denied = true;
-                let result = match self.limited.get(&from) {
-                    Some(Access::View) => Err(Error::Invalid(VIEW_ONLY.into())),
-                    Some(Access::Comment) if !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
-                    _ => {
-                        denied = false;
-                        self.accept(from, base_seq, &changes)
-                    }
-                };
-                if let Some(p) = self.issued.get_mut(&from) {
-                    p.note(batch_id, result.is_err());
-                }
-                match result {
-                    Ok(()) => {
-                        let acc = Accepted { seq: self.seq, author: from, batch_id, changes };
-                        self.remember(acc.clone());
-                        self.note(Journal::Accepted(acc.clone()));
-                        self.relay_changes(acc)
-                    }
-                    Err(e) => {
-                        self.note(Journal::Refused { client: from, batch_id });
-                        // A refusal for lack of permission costs no repair: the client's confirmed copy
-                        // already is the server's state, so the fixes would only repeat it.
-                        let fixes = if denied { Vec::new() } else { self.fixes(&changes).unwrap_or_default() };
-                        vec![Outgoing::To(from, ServerMsg::Reject { batch_id, reason: reason(&e), fixes })]
-                    }
-                }
+            ClientMsg::Changes { base_seq, batch_id, changes } => self.receive_batch(from, base_seq, batch_id, changes, None),
+            ClientMsg::Merge { id, confirmed, base_seq, batch_id, changes } => {
+                self.receive_batch(from, base_seq, batch_id, changes, Some((id, confirmed)))
             }
             ClientMsg::Presence(p) => {
                 self.presence.insert(from, p.clone());
@@ -865,6 +910,73 @@ impl Server {
     /// About how many bytes the batches kept for reconnecting clients hold.
     pub fn log_bytes(&self) -> usize {
         self.log_bytes
+    }
+
+    fn changes_requested(&self, id: &str) -> bool {
+        self.reviews.get(id).is_some_and(|rows| rows.values().any(|r| r.decision == Decision::ChangesRequested))
+    }
+
+    fn receive_batch(&mut self, from: u32, base_seq: u64, batch_id: u64, changes: Vec<Change>, merge: Option<(String, bool)>) -> Vec<Outgoing> {
+        if self.issued.get(&from).is_some_and(|p| batch_id <= p.last_batch) {
+            return Vec::new();
+        }
+        let target = merge.as_ref().and_then(|(id, _)| self.branches.iter().position(|b| b.id == *id && b.status == BranchStatus::Active));
+        let review_error = if let Some((id, confirmed)) = &merge {
+            if !self.review_capable.contains(&from) || target.is_none() {
+                Some("the shared branch is no longer available for merge")
+            } else if !confirmed && self.changes_requested(id) {
+                Some("changes have been requested. Confirm to merge anyway")
+            } else {
+                None
+            }
+        } else if !self.limited.contains_key(&from)
+            && self.branches_capable.contains(&from)
+            && !self.review_capable.contains(&from)
+            && self.branches.iter().any(|b| b.status == BranchStatus::Active && self.changes_requested(&b.id))
+        {
+            // Older branch clients send their merge as an ordinary main edit before SetState.
+            Some("update your client to edit main while branch changes are requested")
+        } else {
+            None
+        };
+        let mut denied = true;
+        let result = match (self.limited.get(&from), review_error) {
+            (Some(Access::View), _) => Err(Error::Invalid(VIEW_ONLY.into())),
+            (Some(Access::Comment), _) if merge.is_some() || !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
+            (_, Some(reason)) => Err(Error::Invalid(reason.into())),
+            _ => {
+                denied = false;
+                self.accept(from, base_seq, &changes)
+            }
+        };
+        if let Some(p) = self.issued.get_mut(&from) {
+            p.note(batch_id, result.is_err());
+        }
+        match result {
+            Ok(()) => {
+                let acc = Accepted { seq: self.seq, author: from, batch_id, changes };
+                self.remember(acc.clone());
+                let mut out = self.relay_changes(acc.clone());
+                if let Some(b) = target.and_then(|i| self.branches.get_mut(i)) {
+                    let id = b.id.clone();
+                    b.status = BranchStatus::Merged;
+                    b.rev = b.rev.saturating_add(1);
+                    let rev = b.rev;
+                    self.note(Journal::BranchMerge { id: id.clone(), rev, batch: acc });
+                    out.extend(self.broadcast_branch(None, BranchEvent::State { id, rev, author: from, status: BranchStatus::Merged }));
+                } else {
+                    self.note(Journal::Accepted(acc));
+                }
+                out
+            }
+            Err(e) => {
+                self.note(Journal::Refused { client: from, batch_id });
+                // A refusal for lack of permission costs no repair: the client's confirmed copy
+                // already is the server's state, so the fixes would only repeat it.
+                let fixes = if denied { Vec::new() } else { self.fixes(&changes).unwrap_or_default() };
+                vec![Outgoing::To(from, ServerMsg::Reject { batch_id, reason: reason(&e), fixes })]
+            }
+        }
     }
 
     /// Validate and apply a batch; on success it has the next sequence number.
@@ -1498,6 +1610,9 @@ impl Server {
     }
 
     fn branch_set_state(&mut self, from: u32, id: &str, status: BranchStatus) -> Vec<Outgoing> {
+        if status == BranchStatus::Merged && self.changes_requested(id) {
+            return self.branch_reject(from, id, "changes have been requested. Confirm to merge anyway");
+        }
         if status == BranchStatus::Active {
             return self.branch_reject(from, id, "can't reopen a merged or archived branch");
         }
@@ -1872,7 +1987,8 @@ fn readable(mut msg: ServerMsg, reads: Reads) -> ServerMsg {
                 keep(base_changes);
                 keep(head_changes);
             }
-            BranchEvent::Reviewed { .. }
+            BranchEvent::ReviewsReady
+            | BranchEvent::Reviewed { .. }
             | BranchEvent::ReviewRejected { .. }
             | BranchEvent::Reviews { .. }
             | BranchEvent::State { .. }

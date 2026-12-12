@@ -666,6 +666,45 @@ fn connections_without_a_hello_are_told_why_they_end() {
 }
 
 #[test]
+fn unnamed_guest_can_answer_branch_review_after_resume() {
+    use figcraft_collab::message::{BranchEvent, BranchReq};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (mut host, mut hp, invite) = start();
+    let (guest, mut gp) = join(&invite, "");
+    let name = "Guest 1";
+    gp.wait("assigned name", |events| events.iter().any(|e| matches!(e, Event::Welcome { info, .. } if info.name == name)));
+    let client = gp.me();
+    host.send(ClientMsg::Branch(Box::new(BranchReq::Create {
+        id: "b".into(),
+        name: "Draft".into(),
+        time: 1,
+        base_seq: 0,
+        base_diff: vec![],
+        head_diff: vec![],
+    })));
+    let review = |decision| {
+        ClientMsg::Branch(Box::new(BranchReq::Review {
+            id: "b".into(),
+            reviewer: name.into(),
+            review: BranchReview { decision, note: String::new() },
+        }))
+    };
+    host.send(review(Decision::Requested));
+    gp.wait("invitation", |events| {
+        events.iter().any(
+            |e| matches!(e, Event::Sync(ServerMsg::Branch(ev)) if matches!(ev.as_ref(), BranchEvent::Reviewed { reviewer, .. } if reviewer == name)),
+        )
+    });
+    gp.events.clear();
+    host.cut_connections();
+    gp.wait("restored invitation", |events| events.iter().any(|e| matches!(e, Event::Sync(ServerMsg::Branch(ev)) if matches!(ev.as_ref(), BranchEvent::Reviews { reviewers, .. } if reviewers.contains_key(name)))));
+    gp.wait("resumed name", |events| events.iter().any(|e| matches!(e, Event::Welcome { info, .. } if info.me == client && info.name == name)));
+    guest.send(review(Decision::Approved));
+    hp.wait("guest approval", |events| events.iter().any(|e| matches!(e, Event::Sync(ServerMsg::Branch(ev)) if matches!(ev.as_ref(), BranchEvent::Reviewed { author, review, .. } if *author == client && review.decision == Decision::Approved))));
+    host.stop();
+}
+
+#[test]
 fn guests_reconnect_after_a_network_failure() {
     let (mut host, mut hp, invite) = start();
     let (g, mut gp) = join(&invite, "Ada");

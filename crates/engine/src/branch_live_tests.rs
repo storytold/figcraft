@@ -1095,13 +1095,32 @@ fn reviewer_decisions_reach_the_branch_owner() {
     room.s(1).live_mut().unwrap().signals = true;
     ok(room.s(1), "pref.userName", json!({"name":"Lee"}));
     room.settle();
-    ok(room.s(0), "branch.requestReview", json!({"reviewer":"Lee"}));
+    let (frame, _) = frame_and_rect(room.server.document());
+    ok(room.s(0), "node.set", json!({"id":frame, "props":{"name":"Reviewed design"}}));
+    ok(room.s(0), "branch.requestReview", json!({"reviewer":"Lee","note":"Please inspect spacing"}));
+    // The connection drops with the invitation still in the sender's queue.
+    room.disconnect(0);
     room.settle();
+    room.reconnect(0);
+    room.settle();
+    assert!(room.s(1).message.as_deref().is_some_and(|m| m.contains("asked to review")));
+    assert_eq!(ok(room.s(1), "branch.review", json!({"id":id}))["reviewers"]["Lee"]["note"], "Please inspect spacing");
+    room.s(1).agent = Some("Assistant".into());
     ok(room.s(1), "branch.requestChanges", json!({"id":id,"note":"Check spacing"}));
+    room.send_up(1);
+    // The server has the decision, but its event is still on the way to the owner.
+    let seq = room.server.seq();
+    assert_eq!(ok(room.s(0), "branch.merge", json!({"id":id}))["pending"], true);
     room.settle();
+    assert_eq!(room.server.seq(), seq);
+    assert_ne!(room.server.document().node(frame).unwrap().name, "Reviewed design");
+    assert_eq!(ok(room.s(0), "branch.list", json!({}))[0]["state"], "active");
     room.restart();
     room.settle();
     let review = ok(room.s(0), "branch.review", json!({"id":id}));
     assert_eq!(review["reviewers"]["Lee"], json!({"decision":"changesRequested","note":"Check spacing"}));
     ok(room.s(0), "branch.merge", json!({"id":id,"confirmChangesRequested":true}));
+    room.settle();
+    assert_eq!(room.server.document().node(frame).unwrap().name, "Reviewed design");
+    assert_eq!(ok(room.s(1), "branch.list", json!({}))[0]["state"], "merged");
 }

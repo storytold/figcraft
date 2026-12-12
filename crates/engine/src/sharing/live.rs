@@ -157,6 +157,7 @@ pub struct Live {
     branch_bases: BTreeSet<String>,
     /// The server supports shared branches (it sent [`ServerMsg::Branches`] after the welcome).
     pub shared_branches: bool,
+    pub(super) reviewed_merges: bool,
     /// Synced replicas of each shared branch on this client.
     branch_replicas: BTreeMap<String, branches::SyncedBranch>,
     /// The server syncs shared branches' version histories (it said so after the welcome).

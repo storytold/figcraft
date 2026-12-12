@@ -502,10 +502,8 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     if state != BranchState::Active {
         return Err(disabled(cmd, "the branch was merged or archived"));
     }
-    if from == Side::Branch
-        && m.branches[bi].reviewers.values().any(|r| r.decision == Decision::ChangesRequested)
-        && p.get("confirmChangesRequested").and_then(Value::as_bool) != Some(true)
-    {
+    let confirmed = p.get("confirmChangesRequested").and_then(Value::as_bool) == Some(true);
+    if from == Side::Branch && m.branches[bi].reviewers.values().any(|r| r.decision == Decision::ChangesRequested) && !confirmed {
         return Err(disabled(cmd, "changes have been requested. Set confirmChangesRequested to true to merge anyway"));
     }
     // The main file itself, not a version shown in its place.
@@ -589,20 +587,23 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     let doc = Arc::new(doc);
     let mut out = json!({"changes": plan.changes(from).len(), "conflicts": plan.conflicts.len()});
     if from == Side::Branch {
+        let guarded = s.submit_reviewed_merge(main_uid, &id, &doc, confirmed).map_err(|why| disabled(cmd, why))?;
         let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
         let (selection, page) = (m.selection.clone(), m.page);
         // The main file's history keeps it as it was before the merge, then the merge itself; the
         // branch keeps its own history.
         crate::cmd::file::keep_in_history(m);
         show(m, doc);
-        let name = m.branches.get(bi).map(|b| b.name.clone()).unwrap_or_default();
-        crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
-        if let Some(b) = m.branches_mut().get_mut(bi) {
-            b.state = BranchState::Merged;
+        if !guarded {
+            let name = &m.branches[bi].name;
+            crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
+            m.branches_mut()[bi].state = BranchState::Merged;
         }
         let before_batch = s.live_last_batch(main_uid);
         s.record(main_uid, Some("Merge branch"), main, selection, page);
-        s.live_branch_merge(main_uid, &id, before_batch);
+        if !guarded {
+            s.live_branch_merge(main_uid, &id, before_batch);
+        }
         close_tabs(s, main_uid, Some(&id));
         // The branch keeps what it added under the ids it merged with, and the highest id the
         // merge gave: later branches and merges in your space start above it ([`live_window`]),
@@ -617,6 +618,9 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         }
         s.active = s.docs.iter().position(|d| d.uid == main_uid).unwrap_or(s.active);
         out["merged"] = json!(true);
+        if guarded {
+            out["pending"] = json!(true);
+        }
         out["index"] = json!(s.active);
     } else {
         if let Some(t) = tab_of(s, main_uid, &id).and_then(|t| s.docs.get_mut(t)) {
