@@ -24,8 +24,8 @@ const MAX_LAYERS: usize = 10_000;
 type Bounds = (f64, f64, f64, f64);
 
 /// One `node.get` as this plugin reads it: (name, type, local bounds, child ids,
-/// stroke weight, stroke align, effects).
-type NodeRead = (String, String, Option<Bounds>, Vec<u64>, Option<f64>, Option<String>, Value);
+/// stroke weight, stroke align, effects, stroke sides, clip, visible).
+type NodeRead = (String, String, Option<Bounds>, Vec<u64>, Option<f64>, Option<String>, Value, Value, Option<bool>, bool);
 
 /// One engine command call, as a function: the real host call in production, a
 /// fake in tests.
@@ -85,7 +85,10 @@ fn bounds_of(node: &Value) -> Option<Bounds> {
 /// (always serialized at this depth) drive the walk — no single devouring read
 /// of a whole frame.
 fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
-    let node = engine("node.get", &json!({"id": id, "fields": ["name", "type", "absoluteBounds", "strokeWeight", "strokeAlign", "effects"]}))?;
+    let node = engine(
+        "node.get",
+        &json!({"id": id, "fields": ["name", "type", "absoluteBounds", "strokeWeight", "strokeAlign", "effects", "strokeSides", "clip", "visible"]}),
+    )?;
     let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
     Ok((
         node["name"].as_str().unwrap_or_default().to_string(),
@@ -95,6 +98,9 @@ fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
         node["strokeWeight"].as_f64().filter(|w| w.is_finite()),
         node["strokeAlign"].as_str().map(|s| s.to_string()),
         node["effects"].clone(),
+        node["strokeSides"].clone(),
+        node["clip"].as_bool(),
+        node["visible"].as_bool().unwrap_or(true),
     ))
 }
 
@@ -111,7 +117,15 @@ fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
 /// corners, width profiles and unknown effect kinds can paint past it — the
 /// reliability flag reports the last of those (`false` when a visible effect
 /// could not be accounted for). Inner shadows paint inside and never grow.
-fn tight_estimate(local: Bounds, ty: &str, stroke_weight: Option<f64>, stroke_align: Option<&str>, effects: &Value) -> (Bounds, bool) {
+fn tight_estimate(
+    local: Bounds,
+    ty: &str,
+    stroke_weight: Option<f64>,
+    stroke_align: Option<&str>,
+    sides: &Value,
+    clip: Option<bool>,
+    effects: &Value,
+) -> (Bounds, bool) {
     let inflate = |b: Bounds, g: f64| (b.0 - g, b.1 - g, b.2 + 2.0 * g, b.3 + 2.0 * g);
     let union = |a: Bounds, b: Bounds| {
         let x0 = a.0.min(b.0);
@@ -132,7 +146,45 @@ fn tight_estimate(local: Bounds, ty: &str, stroke_weight: Option<f64>, stroke_al
             w
         }
     };
-    let base = inflate(local, stroke_grow);
+    // Per-side stroke widths (`strokeSides`: [top, right, bottom, left], drawn
+    // only on cornered kinds) grow each side by its own outside share — the
+    // exporter's per-side border geometry (geometry.rs `hits_side_strokes`).
+    // Malformed sides cannot be accounted for: flag unreliable, keep uniform.
+    let rect_like = matches!(ty, "RECTANGLE" | "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE");
+    let parsed_sides: Option<[f64; 4]> = if sides.is_null() {
+        None
+    } else {
+        match sides.as_array() {
+            Some(pair) if pair.len() == 4 => match (pair[0].as_f64(), pair[1].as_f64(), pair[2].as_f64(), pair[3].as_f64()) {
+                (Some(t), Some(r), Some(b), Some(l)) if [t, r, b, l].iter().all(|v| v.is_finite()) => {
+                    Some([t.max(0.0), r.max(0.0), b.max(0.0), l.max(0.0)])
+                }
+                _ => {
+                    reliable = false;
+                    None
+                }
+            },
+            _ => {
+                reliable = false;
+                None
+            }
+        }
+    };
+    let base = match parsed_sides {
+        Some([t, r, b, l]) if rect_like => {
+            let out = match stroke_align {
+                Some("outside") => 1.0,
+                Some("center") => 0.5,
+                Some("inside") | None => 0.0,
+                Some(_) => {
+                    reliable = false;
+                    1.0
+                }
+            };
+            (local.0 - l * out, local.1 - t * out, local.2 + (l + r) * out, local.3 + (t + b) * out)
+        }
+        _ => inflate(local, stroke_grow),
+    };
     // First pass: combined layer-blur/texture reach and the shadow list, so
     // shadows are cast from the blurred layer exactly as the exporter does.
     let mut blur_sq = 0.0;
@@ -151,7 +203,16 @@ fn tight_estimate(local: Bounds, ty: &str, stroke_weight: Option<f64>, stroke_al
                     };
                     match (offset, effect["radius"].as_f64()) {
                         (Some((dx, dy)), Some(radius)) if dx.is_finite() && dy.is_finite() && radius.is_finite() => {
-                            shadows.push((dx, dy, radius, effect["spread"].as_f64().unwrap_or(0.0)));
+                            // The exporter drops spread on unclipped frame-likes
+                            // (`shadows_spread`: !(frame_like && !clip)); clipped
+                            // frames and all plain layers keep it.
+                            let frame_like = matches!(ty, "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE");
+                            let raw_spread = effect["spread"].as_f64().unwrap_or(0.0);
+                            if frame_like && clip.is_none() && raw_spread > 0.0 {
+                                reliable = false;
+                            }
+                            let spread = if frame_like && clip != Some(true) { 0.0 } else { raw_spread };
+                            shadows.push((dx, dy, radius, spread));
                         }
                         _ => reliable = false,
                     }
@@ -305,8 +366,15 @@ fn collect_layers(
         return Ok(layers);
     }
     let mut seen: HashSet<u64> = HashSet::from([root_id]);
-    let mut stack: Vec<u64> = root.kids.iter().rev().copied().collect();
-    while let Some(id) = stack.pop() {
+    // (id, parent layer index) — the container union below is built bottom-up
+    // from the visible children's tight estimates, like the exporter's
+    // painted-bounds walk over a container's shown children.
+    let mut stack: Vec<(u64, Option<usize>)> = root.kids.iter().rev().map(|&id| (id, None)).collect();
+    let mut parents_pos: Vec<Option<usize>> = Vec::new();
+    let mut visibles: Vec<bool> = Vec::new();
+    let mut own_effects: Vec<Value> = Vec::new();
+    let mut own_clips: Vec<Option<bool>> = Vec::new();
+    while let Some((id, parent_pos)) = stack.pop() {
         if !seen.insert(id) {
             continue;
         }
@@ -315,20 +383,58 @@ fn collect_layers(
             break;
         }
         *budget -= 1;
-        let (name, ty, bounds, kids, stroke_weight, stroke_align, effects) = read_node(engine, id)?;
+        let (name, ty, bounds, kids, stroke_weight, stroke_align, effects, sides, clip, visible) = read_node(engine, id)?;
         let rel = match (root.bounds, bounds) {
             (Some((fx, fy, _, _)), Some((x, y, w, h))) => Some((x - fx, y - fy, w, h)),
             _ => None,
         };
         let (tight, placement_reliable) = match rel {
             Some(local) => {
-                let (tight, reliable) = tight_estimate(local, &ty, stroke_weight, stroke_align.as_deref(), &effects);
+                let (tight, reliable) = tight_estimate(local, &ty, stroke_weight, stroke_align.as_deref(), &sides, clip, &effects);
                 (Some(tight), reliable)
             }
             None => (None, false),
         };
+        let index = layers.len();
+        parents_pos.push(parent_pos);
+        visibles.push(visible);
+        own_effects.push(effects);
+        own_clips.push(clip);
         layers.push(LayerData { name, ty, bounds: rel, tight, placement_reliable });
-        stack.extend(kids.iter().rev().copied());
+        stack.extend(kids.iter().rev().map(|&kid| (kid, Some(index))));
+    }
+    // Bottom-up container union: a container's tight estimate covers what its
+    // visible children paint (recursive estimates), grown by the container's
+    // own effects — a clipping frame keeps only its own area, a group is
+    // covered by its grown children alone. Any unreliable child (or growth)
+    // makes the container unreliable.
+    let union = |a: Bounds, b: Bounds| {
+        let x0 = a.0.min(b.0);
+        let y0 = a.1.min(b.1);
+        let x1 = (a.0 + a.2).max(b.0 + b.2);
+        let y1 = (a.1 + a.3).max(b.1 + b.3);
+        (x0, y0, x1 - x0, y1 - y0)
+    };
+    for i in (0..layers.len()).rev() {
+        let kid_idxs: Vec<usize> = (0..layers.len()).filter(|&j| parents_pos[j] == Some(i) && visibles[j]).collect();
+        if kid_idxs.is_empty() {
+            continue;
+        }
+        let frame_like = matches!(layers[i].ty.as_str(), "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE");
+        if frame_like && own_clips[i] == Some(true) {
+            continue;
+        }
+        let Some(kids_union) = kid_idxs.iter().filter_map(|&j| layers[j].tight).reduce(union) else {
+            layers[i].placement_reliable = false;
+            continue;
+        };
+        let (grown, grow_reliable) = tight_estimate(kids_union, &layers[i].ty, None, None, &Value::Null, own_clips[i], &own_effects[i]);
+        let kids_reliable = kid_idxs.iter().all(|&j| layers[j].placement_reliable);
+        layers[i].tight = Some(match layers[i].ty.as_str() {
+            "GROUP" => grown,
+            _ => layers[i].tight.map_or(grown, |own| union(own, grown)),
+        });
+        layers[i].placement_reliable = layers[i].placement_reliable && kids_reliable && grow_reliable;
     }
     Ok(layers)
 }
@@ -551,6 +657,50 @@ mod tests {
                 }
                 kids.insert(77, top);
             }
+            7 => {
+                // Left-only outside stroke: rect 61 at the frame origin, sides
+                // [top0, right0, bottom0, left4].
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(61, ("hand_hour".to_string(), "RECTANGLE".to_string(), (100.0, 200.0, 20.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![61]);
+                extras.insert(61, figcraft_plugin_sdk::json!({"strokeWeight": 4, "strokeAlign": "outside", "strokeSides": [0, 0, 0, 4]}));
+            }
+            8 => {
+                // Unclipped inner frame 70 (clip:false) with spread shadow; its
+                // child 71 sits inside it.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(70, ("panel".to_string(), "FRAME".to_string(), (700.0, 200.0, 50.0, 50.0)));
+                nodes.insert(71, ("comp_steps".to_string(), "RECTANGLE".to_string(), (705.0, 205.0, 40.0, 40.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![70]);
+                kids.insert(70, vec![71]);
+                extras.insert(
+                    70,
+                    figcraft_plugin_sdk::json!({
+                        "clip": false,
+                        "effects": [{"type": "dropShadow", "visible": true, "offset": [-10, 0], "radius": 4, "spread": 6}],
+                    }),
+                );
+            }
+            9 => {
+                // Group 70 sticking out past its own box via child 72.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(70, ("cluster".to_string(), "GROUP".to_string(), (110.0, 210.0, 50.0, 50.0)));
+                nodes.insert(71, ("comp_a".to_string(), "RECTANGLE".to_string(), (115.0, 215.0, 10.0, 10.0)));
+                nodes.insert(72, ("comp_b".to_string(), "RECTANGLE".to_string(), (200.0, 300.0, 20.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![70]);
+                kids.insert(70, vec![71, 72]);
+            }
+            10 => {
+                // Malformed strokeSides on the hand: cannot be accounted for.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(61, ("hand_hour".to_string(), "RECTANGLE".to_string(), (100.0, 200.0, 20.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![61]);
+                extras.insert(61, figcraft_plugin_sdk::json!({"strokeSides": ["left", 0, 0, 0]}));
+            }
             _ => {
                 // The selected dial frame (mode 0).
                 nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
@@ -746,7 +896,7 @@ mod tests {
         // origin, drop shadow blur 8 offset +10x, spread 0. The exporter frames
         // the crop at 1.0x radius — x = 0..38 — and so must the estimate.
         let effects = figcraft_plugin_sdk::json!([{"type": "dropShadow", "visible": true, "offset": [10, 0], "radius": 8, "spread": 0}]);
-        let (tight, reliable) = super::tight_estimate((0.0, 0.0, 20.0, 20.0), "RECTANGLE", None, None, &effects);
+        let (tight, reliable) = super::tight_estimate((0.0, 0.0, 20.0, 20.0), "RECTANGLE", None, None, &Value::Null, None, &effects);
         assert_eq!(tight, (0.0, -8.0, 38.0, 36.0));
         assert!(reliable, "the exporter formula accounts for this shadow exactly");
     }
@@ -768,6 +918,57 @@ mod tests {
         };
         assert!(error.contains("past the limit"), "{error}");
         assert!(SAVED.lock().expect("saved lock").is_none(), "no manifest was written");
+    }
+
+    #[test]
+    fn a_left_only_outside_stroke_grows_only_the_left() {
+        let _guard = test_lock();
+        fake_seed(7);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layer = &saved_json()["frames"][0]["layers"][0];
+        assert_eq!(layer["tightBoundsEstimate"]["x"], -4.0);
+        assert_eq!(layer["tightBoundsEstimate"]["y"], 0.0);
+        assert_eq!(layer["tightBoundsEstimate"]["width"], 24.0);
+        assert_eq!(layer["tightBoundsEstimate"]["height"], 20.0);
+        assert_eq!(layer["placementReliable"], true);
+    }
+
+    #[test]
+    fn an_unclipped_frame_drops_shadow_spread_like_the_exporter() {
+        let _guard = test_lock();
+        fake_seed(8);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layers = saved_json()["frames"][0]["layers"].as_array().expect("layers array").clone();
+        let panel = layers.iter().find(|l| l["layer"] == "panel").expect("panel layer");
+        // Unclipped: spread 6 ignored -> g = 4 (radius only). The panel's own
+        // shadow reaches x=586; with spread applied it would reach x=580.
+        assert_eq!(panel["tightBoundsEstimate"]["x"], 586.0);
+        assert_eq!(panel["tightBoundsEstimate"]["y"], -4.0);
+        assert_eq!(panel["tightBoundsEstimate"]["width"], 64.0);
+        assert_eq!(panel["tightBoundsEstimate"]["height"], 58.0);
+    }
+
+    #[test]
+    fn a_container_crop_unions_its_visible_children() {
+        let _guard = test_lock();
+        fake_seed(9);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layers = saved_json()["frames"][0]["layers"].as_array().expect("layers array").clone();
+        let group = layers.iter().find(|l| l["layer"] == "cluster").expect("group layer");
+        assert_eq!(group["tightBoundsEstimate"]["x"], 15.0);
+        assert_eq!(group["tightBoundsEstimate"]["y"], 15.0);
+        assert_eq!(group["tightBoundsEstimate"]["width"], 105.0);
+        assert_eq!(group["tightBoundsEstimate"]["height"], 105.0);
+        assert_eq!(group["placementReliable"], true);
+    }
+
+    #[test]
+    fn malformed_stroke_sides_are_unreliable() {
+        let _guard = test_lock();
+        fake_seed(10);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layer = &saved_json()["frames"][0]["layers"][0];
+        assert_eq!(layer["placementReliable"], false);
     }
 
     #[test]
