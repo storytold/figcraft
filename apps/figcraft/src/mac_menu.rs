@@ -35,7 +35,33 @@ pub fn layout(bar: &MenuBar) -> Layout {
 
 fn mac_layout_for(bar: &MenuBar, label: &dyn Fn(&'static str) -> String) -> Layout {
     // The build channel's name, so the Nightly's menus say "FigCraft Nightly".
-    craft_menu::mac_layout(bar, &LayoutOptions::new(figcraft_ui_egui::channel::name()).label(label))
+    let mut layout = craft_menu::mac_layout(bar, &LayoutOptions::new(figcraft_ui_egui::channel::name()).label(label));
+    for menu in &mut layout.bar.menus {
+        keymap_keys_only(&mut menu.children);
+    }
+    layout
+}
+
+/// The layout gives Settings… ⌘, when nothing holds it, also when the person removed that key
+/// from Preferences…: one of FigCraft's own commands keeps only the keys its keymap gives it.
+/// The system's items (Hide, Quit, Minimize) keep theirs.
+fn keymap_keys_only(nodes: &mut [Node]) {
+    for node in nodes {
+        match node {
+            Node::Item(it) if it.layout_shortcut && craft_menu::Builtin::of(&it.command).is_none() => {
+                it.shortcut = None;
+                it.layout_shortcut = false;
+            }
+            Node::Submenu { children, .. } => keymap_keys_only(children),
+            _ => {}
+        }
+    }
+}
+
+/// Whether a text layer is being edited on the canvas, which takes the text-editing keys as a
+/// text field does.
+pub fn editing_text(app: &FigApp) -> bool {
+    app.session.ds().is_ok_and(|d| d.text_edit.is_some())
 }
 
 /// Run a chosen item.
@@ -107,7 +133,8 @@ fn item(app: &FigApp, id: &str, english: &str) -> Item {
 
 /// File ▸ Open recent: the recent files (greyed when gone), then Clear recent.
 fn recents(app: &FigApp) -> Vec<Node> {
-    let files = menus::recent_files(app);
+    // Not `recent_files`: the bar is rebuilt every frame, and a file on a slow or gone volume would stall it.
+    let files = menus::known_recent_files(app);
     let mut nodes: Vec<Node> = files
         .iter()
         .map(|f| Item::new(CommandRef::with_params("file.openRecent", json!({"path": f.path})), f.name.clone()).enabled(f.exists).into())
@@ -192,6 +219,32 @@ mod tests {
             let in_main_menu = figcraft_ui_egui::menus::TOP_MENUS.contains(&top) && (figcraft_ui_egui::menus::PLUGINS_RUN || top != "Plugins");
             assert_eq!(shown.iter().any(|id| id == m.id), in_main_menu, "{} ({}) in the system bar", m.id, m.menu);
         }
+    }
+
+    /// Preferences… shows ⌘, while the keymap gives it that key, and no key once the person removed it:
+    /// the layout's own ⌘, for Settings would otherwise run it from a key the person took away.
+    #[test]
+    fn settings_keeps_only_the_key_the_keymap_gives_it() {
+        let mut bar = super::bar(&app());
+        let settings = |layout: &craft_menu::Layout| {
+            let menu = layout.bar.menu(MenuRole::App).expect("an app menu");
+            menu.children.iter().find_map(|n| match n {
+                Node::Item(it) if it.command.id == "app.preferences" => Some(it.shortcut),
+                _ => None,
+            })
+        };
+        let bound = settings(&super::mac_layout_for(&bar, &english)).expect("Settings in the app menu");
+        assert!(bound.is_some(), "the keymap's ⌘, shows");
+        for menu in &mut bar.menus {
+            for n in &mut menu.children {
+                if let Node::Item(it) = n
+                    && it.command.id == "app.preferences"
+                {
+                    it.shortcut = None;
+                }
+            }
+        }
+        assert_eq!(settings(&super::mac_layout_for(&bar, &english)), Some(None), "no key once the keymap gives it none");
     }
 
     /// About and Settings… go to the app menu, which keeps craft-menu's Quit that asks about

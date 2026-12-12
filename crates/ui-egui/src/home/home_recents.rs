@@ -484,7 +484,29 @@ impl Recents {
         self.drawn = pass;
         self.focused = focused;
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(RECHECK_SECS));
+        self.loader.get_or_insert_with(|| Loader::new(ctx));
+        self.poll(ctx, time);
+        // Looked up once per file: the library lists many thousands.
+        let listed: HashSet<&String> = paths.iter().collect();
+        self.files.retain(|p, _| listed.contains(p));
+        if self.selected.as_ref().is_some_and(|s| !listed.contains(s)) {
+            self.selected = None;
+        }
         let loader = self.loader.get_or_insert_with(|| Loader::new(ctx));
+        for p in paths {
+            let k = self.files.entry(p.clone()).or_default();
+            if !k.pending && !k.asked {
+                k.pending = true;
+                k.asked = true;
+                loader.submit(Job::Stat(p.clone()));
+            }
+        }
+    }
+
+    /// Take in what the reader found since, without asking it anything (nothing before it was
+    /// first asked). `time`: the input time.
+    pub(crate) fn poll(&mut self, ctx: &egui::Context, time: f64) {
+        let Some(loader) = self.loader.as_mut() else { return };
         for reply in loader.poll() {
             match reply {
                 Reply::Stat(path, stat) => {
@@ -516,20 +538,11 @@ impl Recents {
                 }
             }
         }
-        // Looked up once per file: the library lists many thousands.
-        let listed: HashSet<&String> = paths.iter().collect();
-        self.files.retain(|p, _| listed.contains(p));
-        if self.selected.as_ref().is_some_and(|s| !listed.contains(s)) {
-            self.selected = None;
-        }
-        for p in paths {
-            let k = self.files.entry(p.clone()).or_default();
-            if !k.pending && !k.asked {
-                k.pending = true;
-                k.asked = true;
-                loader.submit(Job::Stat(p.clone()));
-            }
-        }
+    }
+
+    /// Whether `path` was found when last looked at: `None` before that.
+    pub(crate) fn exists(&self, path: &str) -> Option<bool> {
+        self.files.get(path)?.stat.map(|s| s.exists)
     }
 
     /// The picture for `path` (asking for it when the card is in view and the file has changed

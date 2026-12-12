@@ -484,6 +484,33 @@ pub fn recent_files(app: &FigApp) -> Vec<RecentFile> {
         .collect()
 }
 
+/// [`recent_files`] without touching the disk, for a menu rebuilt every frame (the macOS menu
+/// bar): whether each file is there as the Home screen's reader last found it, a file it hasn't
+/// looked at yet counting as there. [`read_recent_files`] asks the reader again.
+pub fn known_recent_files(app: &FigApp) -> Vec<RecentFile> {
+    let recents = &app.ui.home_view.recents;
+    crate::home_recents::listed(&app.session.prefs.recent_files)
+        .map(|p| {
+            let path = std::path::Path::new(p);
+            let name = path.file_name().map_or_else(|| p.clone(), |f| f.to_string_lossy().into_owned());
+            RecentFile { path: p.clone(), name, exists: recents.exists(p).unwrap_or(true) }
+        })
+        .collect()
+}
+
+/// Have the Home screen's reader look at the recent files again, on its own thread.
+pub fn read_recent_files(app: &mut FigApp, ctx: &egui::Context) {
+    let paths: Vec<String> = crate::home_recents::listed(&app.session.prefs.recent_files).cloned().collect();
+    let time = ctx.input(|i| i.time);
+    app.ui.home_view.recents.refresh(ctx, &paths, time);
+}
+
+/// Take in what the recent files' reader found since ([`read_recent_files`]).
+pub fn poll_recent_files(app: &mut FigApp, ctx: &egui::Context) {
+    let time = ctx.input(|i| i.time);
+    app.ui.home_view.recents.poll(ctx, time);
+}
+
 /// Run an Open recent item: `{"path"}` opens that file, `{"clear": true}` clears the list.
 pub fn open_recent(app: &mut FigApp, params: Value) {
     // Through the user path, so an import report shows; `file.openRecent` also drops a file that is gone.

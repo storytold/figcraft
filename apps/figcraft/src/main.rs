@@ -39,7 +39,7 @@ mod file_watch;
 mod gamepad;
 mod graphics;
 mod launch_profile;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 mod mac_menu;
 mod nightly_session;
 mod process_identity;
@@ -168,13 +168,28 @@ impl eframe::App for App {
             }
             #[cfg(target_os = "macos")]
             if let Some(menu) = self.native_menu.as_mut() {
-                let modal = ctx.memory(|m| m.top_modal_layer().is_some());
-                menu.set_gate(craft_menu::Gate::default().modal(modal));
-                let bar = mac_menu::bar(fig);
-                let _ = menu.sync_with(&bar, || mac_menu::layout(&bar));
-                for cmd in menu.take_clicks(ctx) {
-                    figcraft_ui_egui::windows::guard(fig, ctx, |fig| mac_menu::run(fig, &cmd));
+                use figcraft_ui_egui::{menus, windows};
+                // A menu opening has the recent files looked at again, off this thread.
+                if menu.take_opened() {
+                    windows::guard(fig, ctx, |fig| menus::read_recent_files(fig, ctx));
                 }
+                menus::poll_recent_files(fig, ctx);
+                let modal = ctx.memory(|m| m.top_modal_layer().is_some());
+                // As the window with the focus, whose document the menus act on and show, and in
+                // the guard, under the file roots the in-window menu reads with.
+                windows::guard(fig, ctx, |fig| {
+                    let _ = windows::as_focused(fig, |fig| {
+                        // A text field or a text being edited takes Edit's Cut, Copy, Paste, Select
+                        // all, Undo and Redo as their keys, clicked or pressed.
+                        let editing = ctx.egui_wants_keyboard_input() || mac_menu::editing_text(fig);
+                        menu.set_gate(craft_menu::Gate::default().modal(modal).text_editing(editing));
+                        for cmd in menu.take_clicks(ctx) {
+                            mac_menu::run(fig, &cmd);
+                        }
+                        let bar = mac_menu::bar(fig);
+                        let _ = menu.sync_with(&bar, || mac_menu::layout(&bar));
+                    });
+                });
             }
             // Phase-safe background work: control queues, autosave/recovery deadlines, live polling.
             // It runs on logic-only callbacks too, so it never reads UI input.
@@ -853,7 +868,10 @@ fn window_chrome(viewport: egui::ViewportBuilder, title_bar: figcraft_ui_egui::T
 /// to the app-only menu on failure.
 #[cfg(target_os = "macos")]
 fn install_macos_menu(ctx: &egui::Context) -> Option<craft_menu::NativeMenu> {
-    let layout = with_app(|fig| mac_menu::layout(&mac_menu::bar(fig)))?;
+    // In the guard, as the bar is refreshed: under the file roots the in-window menu reads with.
+    let mut layout = None;
+    with_app(|fig| figcraft_ui_egui::windows::guard(fig, ctx, |fig| layout = Some(mac_menu::layout(&mac_menu::bar(fig)))));
+    let layout = layout.unwrap_or_else(|| mac_menu::layout(&craft_menu::MenuBar::default()));
     if let Some(menu) = craft_menu::mac::install(ctx, &layout.bar) {
         return Some(menu);
     }

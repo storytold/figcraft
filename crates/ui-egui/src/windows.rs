@@ -973,6 +973,13 @@ pub(crate) fn as_window<R>(app: &mut FigApp, id: u64, f: impl FnOnce(&mut FigApp
     Some(r)
 }
 
+/// Run `f` as the window that last had the focus, outside its frame: what a menu outside the
+/// windows (the macOS menu bar) acts on and shows.
+pub fn as_focused<R>(app: &mut FigApp, f: impl FnOnce(&mut FigApp) -> R) -> Option<R> {
+    let id = if app.windows.exists(app.windows.focused) { app.windows.focused } else { 0 };
+    as_window(app, id, f)
+}
+
 /// One frame of window `id`, with its state swapped in.
 pub(crate) fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
