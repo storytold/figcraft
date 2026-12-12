@@ -369,6 +369,7 @@ impl FigApp {
         // presenter), before the panels, the canvas (an open comment thread closes on Escape) and the
         // dialogs: Escape during a drag in that window ends the drag, and nothing else.
         crate::variables_panel::keys(self, &ctx);
+        crate::plugins_ui::console_keys(self, &ctx);
         if self.ui.present.is_some() || (view_only && !embed_canvas) {
             // Leaving the editor ends the way back from a main component to its instance.
             self.leave_return_to_instance();

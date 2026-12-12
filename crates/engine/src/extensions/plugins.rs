@@ -92,17 +92,29 @@ pub struct Runtime {
 
 impl Runtime {
     fn record(&mut self, plugin: &str, error: bool, message: &str) {
-        if self.console.len() == CONSOLE_LINES {
-            self.console.pop_front();
-        }
-        self.sequence += 1;
-        self.console.push_back(ConsoleLine {
-            sequence: self.sequence,
+        self.push(ConsoleLine {
+            sequence: 0,
             time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             plugin: bounded_text(plugin, 256),
             error,
             message: bounded_text(message, figcraft_plugin::CONSOLE_MESSAGE_BYTES),
         });
+    }
+
+    fn push(&mut self, mut line: ConsoleLine) {
+        if self.console.len() == CONSOLE_LINES {
+            self.console.pop_front();
+        }
+        self.sequence += 1;
+        line.sequence = self.sequence;
+        self.console.push_back(line);
+    }
+
+    /// Take `other`'s console lines (a scratch session's, in order) as this console's newest.
+    pub(crate) fn adopt_console(&mut self, other: &mut Runtime) {
+        for line in std::mem::take(&mut other.console) {
+            self.push(line);
+        }
     }
 
     /// Plugin `id`'s open panel.

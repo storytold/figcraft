@@ -30,11 +30,16 @@ pub struct ConsoleWindow {
     focus: bool,
     /// Earlier errors are readable history when the window opens.
     opened_after: u64,
+    /// Navigation keys [`console_keys`] took for the history ahead of the editor's shortcuts.
+    scroll: Vec<egui::Key>,
 }
+
+/// The console's focusable log history.
+const HISTORY: &str = "plugin_console_history";
 
 pub(crate) fn open_console(app: &mut FigApp) {
     let opened_after = app.session.plugins.console.back().map_or(0, |line| line.sequence);
-    app.ui.plugin_console = Some(ConsoleWindow { focus: true, opened_after });
+    app.ui.plugin_console = Some(ConsoleWindow { focus: true, opened_after, scroll: Vec::new() });
 }
 
 fn console_window(app: &mut FigApp, ctx: &Context) {
@@ -45,7 +50,7 @@ fn console_window(app: &mut FigApp, ctx: &Context) {
     let lines = &app.session.plugins.console;
     floating(tr("Plugin console"), ctx).id(Id::unique("plugin_console")).open(&mut open).show(ctx, |ui| {
         ui.set_width(420.0_f32.min(ctx.content_rect().width() * 0.8));
-        let history_id = ui.make_persistent_id("history");
+        let history_id = Id::unique(HISTORY);
         let history = egui::ScrollArea::vertical().max_height(300.0).animated(false).stick_to_bottom(true).show_viewport(ui, |ui, viewport| {
             if lines.is_empty() {
                 ui.label(tr("No plugin messages yet"));
@@ -61,9 +66,7 @@ fn console_window(app: &mut FigApp, ctx: &Context) {
                     }
                 });
             }
-            if ui.memory(|m| m.has_focus(history_id)) {
-                scroll_history(ui, viewport);
-            }
+            scroll_history(ui, viewport, &std::mem::take(&mut state.scroll));
         });
         let target = ui.interact(history.inner_rect, history_id, egui::Sense::focusable_noninteractive());
         crate::a11y::scroll_view(&target, tr("Plugin log history"));
@@ -87,7 +90,7 @@ fn console_window(app: &mut FigApp, ctx: &Context) {
     }
 }
 
-fn scroll_history(ui: &Ui, viewport: egui::Rect) {
+fn scroll_history(ui: &Ui, viewport: egui::Rect, keys: &[egui::Key]) {
     use egui::Key;
     let row = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
     let end = (ui.min_size().y - viewport.max.y).max(0.0);
@@ -100,8 +103,23 @@ fn scroll_history(ui: &Ui, viewport: egui::Rect) {
         (Key::End, -end),
     ];
     for (key, delta) in steps {
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+        if keys.contains(&key) {
             ui.scroll_with_delta(egui::vec2(0.0, delta));
+        }
+    }
+}
+
+/// Before the editor's shortcuts: while the history has focus its navigation keys scroll it, and
+/// never nudge the selection or pan the canvas.
+pub(crate) fn console_keys(app: &mut FigApp, ctx: &Context) {
+    let Some(state) = &mut app.ui.plugin_console else { return };
+    if !ctx.memory(|m| m.has_focus(Id::unique(HISTORY))) {
+        return;
+    }
+    use egui::Key;
+    for key in [Key::ArrowUp, Key::ArrowDown, Key::PageUp, Key::PageDown, Key::Home, Key::End] {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+            state.scroll.push(key);
         }
     }
 }

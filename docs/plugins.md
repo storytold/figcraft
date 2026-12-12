@@ -39,7 +39,7 @@ permissions its manifest asks for, and nothing more.
 Open **Plugins ▸ Development ▸ Console** or search for **Console** in the Actions palette.
 The console keeps the latest 256 messages from plugins in this session, oldest first.
 Each entry shows the UTC time, plugin name, and log message or error. Messages logged before
-a failed run stay available. The panel opens with keyboard focus on the history. Use the arrow keys,
+a failed run stay available, and so do those from widget callbacks while a prototype is presented. The panel opens with keyboard focus on the history. Use the arrow keys,
 Page Up or Page Down to scroll, and Home or End to reach the first or last entry. Tab reaches
 **Close** and **Clear**. Clearing removes the history for every plugin in the session.
 

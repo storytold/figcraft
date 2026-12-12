@@ -551,7 +551,7 @@ fn finish(app: &mut FigApp, ctx: &egui::Context, p: &mut Presenter) {
             p.press = None;
         }
     }
-    let run = p.click_widgets(&app.session);
+    let run = p.click_widgets(&mut app.session);
     if let Some(e) = run.error {
         app.toast(e);
     }

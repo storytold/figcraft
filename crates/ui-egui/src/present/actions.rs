@@ -106,7 +106,7 @@ impl Presenter {
     /// state of the widget), as on the canvas but without touching the file. Then the widget
     /// timers on the copy that are due fire (only those that asked to fire while presenting are
     /// kept).
-    pub fn click_widgets(&mut self, s: &figcraft_engine::Session) -> WidgetRun {
+    pub fn click_widgets(&mut self, s: &mut figcraft_engine::Session) -> WidgetRun {
         let mut run = WidgetRun::default();
         for ev in std::mem::take(&mut self.widget_events) {
             let Some(doc) = self.design.clone() else { break };

@@ -171,6 +171,29 @@ fn plugin_console_announces_errors_and_clears_the_headless_history_by_keyboard()
 }
 
 #[test]
+fn scrolling_the_plugin_console_by_keyboard_leaves_the_selected_layer_in_place() {
+    use crate::component_swap_search_tests::key;
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 30})).unwrap();
+    let a = figcraft_doc::NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let mut u = Ui::new(s);
+    let y = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().transform.translation().y;
+    // Without the console the key nudges the layer.
+    let start = y(&u);
+    key(&mut u, egui::Key::ArrowDown);
+    let nudged = y(&u);
+    assert!(nudged > start);
+    u.app.run("plugins.console", json!({}));
+    u.frame(vec![]);
+    assert!(u.ctx.memory(|m| m.has_focus(egui::Id::unique("plugin_console_history"))));
+    key(&mut u, egui::Key::ArrowDown);
+    key(&mut u, egui::Key::ArrowUp);
+    key(&mut u, egui::Key::ArrowDown);
+    assert_eq!(y(&u), nudged, "the history took the arrows");
+}
+
+#[test]
 fn an_open_plugin_panel_draws_no_frames_while_idle() {
     Harness::new(session()).assert_idle("a plugin panel");
 }
