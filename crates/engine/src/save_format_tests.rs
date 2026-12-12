@@ -272,7 +272,9 @@ fn fig_copy_write_failure_keeps_save_state() {
     let mut files = SaveFiles::new();
     let blocked = files.path("blocked.fig");
     std::fs::create_dir(&blocked).unwrap();
-    let missing = files.path("missing/copy.fig");
+    // A destination under a missing parent is not a failure case: the shared write
+    // helper creates missing parents before writing (see `file_access::write`), so
+    // only the directory-blocked destination still fails — and keeps the save state.
     let mut s = Session::new();
     rect(&mut s, "Kept rectangle");
     s.execute("file.saveVersion", &json!({"name": "Kept version"})).unwrap();
@@ -280,7 +282,7 @@ fn fig_copy_write_failure_keeps_save_state() {
     s.execute("version.preview", &json!({"index": 0})).unwrap();
     let before = s.ds().unwrap().clone();
     for command in ["file.save", "file.saveAs"] {
-        for path in [&blocked, &missing] {
+        for path in [&blocked] {
             assert!(s.execute(command, &json!({"path": path.to_string_lossy()})).is_err());
             assert_save_state_unchanged(&s, &before, &[]);
             assert!(!PathBuf::from(format!("{}.tmp-figcraft", path.display())).exists());
