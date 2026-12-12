@@ -302,7 +302,13 @@ fn saving_legacy_fig_paths_keeps_the_success_toast_and_original_source_bytes() {
 fn failed_writes_surface_the_engine_error_and_keep_the_document_dirty() {
     let temp = Temp::new();
     for extension in ["figcraft", "fig"] {
-        let path = temp.path(&format!("missing/copy.{extension}"));
+        // A missing parent is no longer a failure case: the shared write helper
+        // creates missing parents before writing. A regular file where a directory
+        // component must go cannot be created as one — on every platform, root
+        // included — so the write still fails here.
+        let blocker = temp.path(&format!("blocker-{extension}.tmp"));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join(format!("copy.{extension}"));
         let (mut app, _) = app(Some(path.clone()));
         let before = app.session.doc().unwrap().clone();
         app.save_as_dialog();

@@ -36,11 +36,43 @@ pub enum Access {
 }
 
 /// The folders automation may read (read and write roots) and write (write roots), resolved.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Roots {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    /// Handles to the write roots, opened once when the roots are made and kept beside their
+    /// paths (same order): confined creation and writes operate through these, so the folder
+    /// they act in is the folder that was authorized, never a same-named replacement opened
+    /// by path later (#3559). Not part of equality: two `Roots` are the same roots when their
+    /// folders are.
+    #[cfg(not(target_arch = "wasm32"))]
+    write_dirs: Vec<Arc<cap_std::fs::Dir>>,
     allowed_servers: Vec<String>,
+}
+
+impl PartialEq for Roots {
+    fn eq(&self, other: &Self) -> bool {
+        self.read == other.read && self.write == other.write && self.allowed_servers == other.allowed_servers
+    }
+}
+
+impl Eq for Roots {}
+
+/// Whether `p` is on another computer (a UNC path: verbatim `\\?\UNC\...` as
+/// canonicalization produces it, or plain `\\server\share\...`). cap-primitives
+/// cannot build paths under such a root: winx retrieves the directory's final
+/// path with `GetFinalPathNameByHandleW` (always an extended path), the prefix
+/// is stripped, and the result (`\UNC\server\...`) is a path Windows rejects —
+/// so its directory creation, rename and removal fail on shares and can leave
+/// staging files behind. Its handle-relative opens (`open_dir`, `open_with`)
+/// do work, so UNC roots use [`write_anchored_unc`] / [`ensure_dir_anchored`]:
+/// anchored traversal throughout, with `std` (which handles verbatim paths)
+/// only for the `mkdir` syscall and the final rename, each gated by an
+/// identity check against the anchored handle.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_unc_root(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\"))
 }
 
 impl Roots {
@@ -56,12 +88,36 @@ impl Roots {
                 })
                 .collect::<std::result::Result<Vec<_>, String>>()
         };
-        Ok(Self { read: resolve("--automation-read-root", read)?, write: resolve("--automation-write-root", write)?, allowed_servers: Vec::new() })
+        let write = resolve("--automation-write-root", write)?;
+        // Open each write root's handle now, while its path is being authorized: later
+        // operations reuse these handles instead of opening the pathname again.
+        #[cfg(not(target_arch = "wasm32"))]
+        let write_dirs = write
+            .iter()
+            .map(|p| {
+                cap_std::fs::Dir::open_ambient_dir(p, cap_std::ambient_authority())
+                    .map(Arc::new)
+                    .map_err(|e| format!("--automation-write-root {}: {e}", p.display()))
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        Ok(Self {
+            read: resolve("--automation-read-root", read)?,
+            write,
+            #[cfg(not(target_arch = "wasm32"))]
+            write_dirs,
+            allowed_servers: Vec::new(),
+        })
     }
 
     /// Roots that let nothing be read or written: for agents whose folders couldn't be opened.
     pub fn none() -> Self {
-        Self { read: Vec::new(), write: Vec::new(), allowed_servers: Vec::new() }
+        Self {
+            read: Vec::new(),
+            write: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            write_dirs: Vec::new(),
+            allowed_servers: Vec::new(),
+        }
     }
 
     /// Also allow headless collaboration joins to explicitly approved servers.
@@ -794,11 +850,266 @@ pub fn save_native_file<Held>(
     refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
 }
 
+/// Which write root `resolved` lies in (the longest match), as an index into `roots.write`
+/// (and the parallel `roots.write_dirs`).
+#[cfg(not(target_arch = "wasm32"))]
+fn write_root_index(roots: &Roots, resolved: &Path) -> Option<usize> {
+    roots
+        .write
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| resolved.starts_with(r.as_path()))
+        .max_by_key(|(i, r)| (r.components().count(), *i))
+        .map(|(i, _)| i)
+}
+
+/// Write `bytes` to `resolved` (already authorized, inside `root`) with every step anchored
+/// at a handle to `root` or a folder under it: the missing parents are created through the
+/// root handle, the staging file is created exclusively in the parent handle, and the rename
+/// happens between two names in that same handle. A component swapped for a link mid-write
+/// can therefore not redirect the creation or the file outside the root, which pathname
+/// checks alone could not guarantee (#3559). Mirrors
+/// [`figcraft_format::write_file_atomic`]'s staging discipline.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static STAGING: AtomicU64 = AtomicU64::new(0);
+    let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, why.to_string());
+    let rel = resolved.strip_prefix(root).map_err(|_| refused("resolved path is outside its write root"))?;
+    let file_name = rel.file_name().ok_or_else(|| refused("the destination has no file name"))?;
+    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+    if !parent_rel.as_os_str().is_empty() {
+        root_dir.create_dir_all(parent_rel)?;
+    }
+    // The parent handle is opened from (or cloned from) the authorized root's handle:
+    // the pathname is never opened again.
+    let parent_dir = if parent_rel.as_os_str().is_empty() { root_dir.try_clone()? } else { root_dir.open_dir(parent_rel)? };
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    for _ in 0..3 {
+        let mut tmp = file_name.to_os_string();
+        tmp.push(format!(".tmp-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
+        let tmp = PathBuf::from(tmp);
+        match parent_dir.open_with(&tmp, &options) {
+            Ok(mut file) => {
+                // The replacement keeps the destination's permissions from the start, as in
+                // `write_file_atomic`, so a private file is never readable under default ones.
+                if let Ok(old) = parent_dir.metadata(file_name) {
+                    let _ = file.set_permissions(old.permissions());
+                }
+                if let Err(e) = file.write_all(bytes) {
+                    let _ = parent_dir.remove_file(&tmp);
+                    return Err(e);
+                }
+                return match parent_dir.rename(&tmp, &parent_dir, file_name) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = parent_dir.remove_file(&tmp);
+                        Err(e)
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free staging name next to the file"))
+}
+
+/// Whether the retained handle `dir` and the pathname `root` still identify the
+/// authorized write root: the folder is there, its pathname still resolves to
+/// the authorized path, and both name the same folder. Runs before every
+/// confined creation/write, so a root that was removed or relocated (with a
+/// different folder at its pathname) is refused instead of silently writing
+/// to the original folder away from the reported destination.
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_root_itself(dir: &cap_std::fs::Dir, root: &Path, asked: &Path) -> Result<()> {
+    let meta = dir.metadata(".").map_err(io(asked))?;
+    if !meta.is_dir() {
+        return Err(EngineError::Other(format!("{}: not a folder", shown(asked))));
+    }
+    let at_path = std::fs::metadata(root).map_err(io(asked))?;
+    if !at_path.is_dir() {
+        return Err(EngineError::Other(format!("{}: not a folder", shown(asked))));
+    }
+    if std::fs::canonicalize(root).map_err(io(asked))? != root {
+        return Err(EngineError::Other(format!("automation path rejected: {} is no longer the authorized write root", shown(asked))));
+    }
+    let handle_file = dir.try_clone().map_err(io(asked))?.into_std_file();
+    let handle_id = same_file::Handle::from_file(handle_file).map_err(io(asked))?;
+    let path_id = same_file::Handle::from_path(root).map_err(io(asked))?;
+    if handle_id != path_id {
+        return Err(EngineError::Other(format!("automation path rejected: {} is a different folder than the authorized write root", shown(asked))));
+    }
+    Ok(())
+}
+
+/// Remove the staging file `name` in the anchored `parent` directory through its
+/// handle (cap-primitives' `remove_file` builds the broken UNC path, see
+/// [`is_unc_root`]): on Windows the file is opened relative to the handle with
+/// `DELETE_ON_CLOSE` and deleted when that handle drops; the caller must have
+/// closed its own handle to the file first.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        // FILE_FLAG_DELETE_ON_CLOSE: delete the file when the last handle closes.
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        let file = parent.open_with(name, &options)?;
+        drop(file);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        parent.remove_file(name)
+    }
+}
+
+/// Whether the anchored directory `dir` and the pathname `at` are the same folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_folder(dir: &cap_std::fs::Dir, at: &Path) -> bool {
+    let anchored = dir.try_clone().and_then(|d| same_file::Handle::from_file(d.into_std_file()));
+    let by_path = same_file::Handle::from_path(at);
+    matches!((anchored, by_path), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Walk (creating as needed) `rel` under the anchored `root_dir`, returning the
+/// handle to the deepest folder. Each component is opened relative to the
+/// current anchored handle — cap-std's sandboxed open refuses a link out of the
+/// root — and verified by identity against its pathname before descending, so
+/// nothing is ever created through an unverified component. The single missing
+/// component's `mkdir` is `std`'s on the verbatim path: cap-primitives' own
+/// relative creation is the broken one (see [`is_unc_root`]), and the workspace
+/// forbids `unsafe`, so no direct `NtCreateFile` either. That `mkdir` runs only
+/// for a name the anchored parent just reported missing, and the result is
+/// immediately re-opened anchored and identity-checked; on any mismatch the
+/// folder that `mkdir` just made is removed again and the operation refused —
+/// a swap raced against that one syscall can create at most one empty folder
+/// outside, which is detected and removed, and no descendant or file is ever
+/// created through it.
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> std::io::Result<cap_std::fs::Dir> {
+    let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("automation path rejected: {why}"));
+    let mut cur = root_dir.try_clone()?;
+    let mut at = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return Err(refused("a folder on the way is not a plain name"));
+        };
+        at.push(name);
+        cur = match cur.open_dir(name) {
+            Ok(next) => next,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&at)?;
+                match cur.open_dir(name) {
+                    Ok(next) => next,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir(&at);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if !same_folder(&cur, &at) {
+            return Err(refused("a folder on the way changed while it was being created"));
+        }
+        // Opening a directory must never accept a regular file as a folder
+        // component (backup-semantics opens can otherwise succeed on files).
+        if !cur.metadata(".")?.is_dir() {
+            return Err(refused("a folder on the way is not a folder"));
+        }
+    }
+    Ok(cur)
+}
+
+/// The [`write_anchored`] counterpart for a root on another computer, where
+/// cap-primitives' path-building operations (create-dir, rename, remove) are
+/// broken (see [`is_unc_root`]). Parents are ensured by anchored traversal
+/// ([`ensure_dir_anchored`]), the staging file is created exclusively in the
+/// anchored parent handle, and only the final rename goes by pathname — after
+/// the parent pathname is verified to still be the anchored folder, so a swap
+/// in between refuses instead of moving the file outside the root.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static STAGING: AtomicU64 = AtomicU64::new(0);
+    let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("automation path rejected: {why}"));
+    let rel = resolved.strip_prefix(root).map_err(|_| refused("resolved path is outside its write root"))?;
+    let file_name = rel.file_name().ok_or_else(|| refused("the destination has no file name"))?;
+    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+    let parent_dir = ensure_dir_anchored(root_dir, root, parent_rel)?;
+    let parent_path = resolved.parent().unwrap_or(root);
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    for _ in 0..3 {
+        let mut tmp = file_name.to_os_string();
+        tmp.push(format!(".tmp-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
+        let tmp = PathBuf::from(&tmp);
+        let staging_path = parent_path.join(&tmp);
+        match parent_dir.open_with(&tmp, &options) {
+            Ok(mut file) => {
+                if let Ok(old) = parent_dir.metadata(file_name) {
+                    let _ = file.set_permissions(old.permissions());
+                }
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    return Err(e);
+                }
+                if !same_folder(&parent_dir, parent_path) {
+                    drop(file);
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    return Err(refused("the destination folder changed while it was being written"));
+                }
+                return match std::fs::rename(&staging_path, resolved) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        drop(file);
+                        let _ = remove_anchored(&parent_dir, &tmp);
+                        Err(e)
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free staging name next to the file"))
+}
+
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see
 /// [`figcraft_format::write_file_atomic`]).
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
-    write_atomic(&allow(path, Access::Write)?, bytes).map_err(io(path))
+    // Authorize and resolve the complete destination first (so an existing
+    // link into a write root is allowed even when the link itself sits
+    // outside it), then create its resolved parent when missing.
+    let resolved = allow(path, Access::Write)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(roots) = current()
+        && let Some(index) = write_root_index(&roots, &resolved)
+    {
+        verify_root_itself(roots.write_dirs[index].as_ref(), &roots.write[index], path)?;
+        if is_unc_root(&roots.write[index]) {
+            return write_anchored_unc(&roots.write[index], roots.write_dirs[index].as_ref(), &resolved, bytes).map_err(io(path));
+        }
+        return write_anchored(&roots.write[index], roots.write_dirs[index].as_ref(), &resolved, bytes).map_err(io(path));
+    }
+    // Unconfined or in the browser: no root to anchor at, parents by path as before.
+    if let Some(parent) = resolved.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_dir_all(parent)?;
+    }
+    write_atomic(&resolved, bytes).map_err(io(path))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -875,7 +1186,33 @@ pub fn stamp(path: impl AsRef<Path>) -> Result<Stamp> {
 /// Create folder `path` and the folders above it that are missing.
 pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    std::fs::create_dir_all(allow(path, Access::Write)?).map_err(io(path))
+    let resolved = allow(path, Access::Write)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(roots) = current()
+        && let Some(index) = write_root_index(&roots, &resolved)
+    {
+        // Confined: the root must still be the folder its retained handle was
+        // opened for, then folders are created through that handle (or, on
+        // another computer, by anchored traversal — see `is_unc_root`), so a
+        // component swapped for a link while they are being made cannot
+        // redirect creation outside the root (#3559).
+        let root = &roots.write[index];
+        let dir = &roots.write_dirs[index];
+        verify_root_itself(dir.as_ref(), root, path)?;
+        let rel = resolved
+            .strip_prefix(root)
+            .map_err(|_| EngineError::Other(format!("automation path rejected: {} is outside its write root", shown(path))))?;
+        if rel.as_os_str().is_empty() {
+            return Ok(());
+        }
+        if is_unc_root(root) {
+            ensure_dir_anchored(dir.as_ref(), root, rel).map_err(io(path))?;
+            return Ok(());
+        }
+        return dir.create_dir_all(rel).map_err(io(path));
+    }
+    // Unconfined or in the browser.
+    std::fs::create_dir_all(&resolved).map_err(io(path))
 }
 
 /// Remove folder `path` and everything in it.

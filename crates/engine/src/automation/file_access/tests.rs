@@ -197,6 +197,163 @@ fn links_that_lead_out_of_a_root_are_outside() {
     assert!(r.check(Path::new(&f.p("root/alias/x.png")), Access::Write).is_ok());
 }
 
+#[test]
+fn writing_creates_the_missing_parents_inside_a_root() {
+    let f = Fixture::new("make-parents");
+    confined(Some(&Arc::new(f.rw())), || {
+        super::write(f.p("root/a/b/c.png"), b"png").unwrap();
+        assert_eq!(std::fs::read(f.p("root/a/b/c.png")).unwrap(), b"png");
+        // Writing the same confined file again replaces it whole.
+        super::write(f.p("root/a/b/c.png"), b"png2").unwrap();
+        assert_eq!(std::fs::read(f.p("root/a/b/c.png")).unwrap(), b"png2");
+        super::create_dir_all(f.p("root/x/y")).unwrap();
+        assert!(f.0.join("root/x/y").is_dir());
+        // The root itself needs no creation, and its retained handle confirms it.
+        super::create_dir_all(f.p("root")).unwrap();
+        // A file in the way of a folder stays an error, and nothing is created past it.
+        std::fs::write(f.0.join("root/blocker"), b"file").unwrap();
+        assert!(super::create_dir_all(f.p("root/blocker/sub")).is_err());
+        assert!(super::write(f.p("root/blocker/x.png"), b"x").is_err());
+        assert!(!f.0.join("root/blocker/sub").exists());
+    });
+}
+
+#[test]
+fn writing_through_a_link_that_stays_inside_the_root_still_works() {
+    let f = Fixture::new("alias-write");
+    if !symlink_dir(&f.0.join("root/sub"), &f.0.join("root/alias")) {
+        eprintln!("skipped: this system doesn't let tests make symbolic links");
+        return;
+    }
+    confined(Some(&Arc::new(f.rw())), || {
+        // The link sits between the root and missing folders: resolution lands
+        // inside the root, the folders are made there, and no link component
+        // is created through.
+        super::write(f.p("root/alias/new/deep.png"), b"png").unwrap();
+        assert_eq!(std::fs::read(f.p("root/sub/new/deep.png")).unwrap(), b"png");
+    });
+}
+
+#[test]
+fn writing_through_a_file_link_outside_the_root_to_a_target_inside_it() {
+    // The regression behind #3559's first review: an existing output-file link
+    // that sits *outside* the write root but points to a file *inside* it must
+    // be allowed (the complete destination is authorized first), and the write
+    // must land on the target — not be refused for its parent being outside,
+    // and not touch anything outside.
+    let f = Fixture::new("file-link-in");
+    std::fs::write(f.p("root/target.png"), b"old").unwrap();
+    if !symlink_file(&f.0.join("root/target.png"), &f.0.join("outside/link.png")) {
+        eprintln!("skipped: this system doesn't let tests make symbolic links");
+        return;
+    }
+    confined(Some(&Arc::new(f.rw())), || {
+        super::write(f.p("outside/link.png"), b"new").unwrap();
+        assert_eq!(std::fs::read(f.p("root/target.png")).unwrap(), b"new");
+        // Nothing but the link itself exists outside.
+        assert_eq!(std::fs::read_dir(f.p("outside")).unwrap().count(), 2, "secret.txt and the link");
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unc_roots_are_detected_for_the_path_fallback() {
+    use super::is_unc_root;
+    // cap-std cannot operate under a UNC root (its final-path lookup always
+    // returns an extended path that cap-primitives then mishandles), so those
+    // roots keep the path-based operations; local roots use the handles.
+    assert!(is_unc_root(Path::new(r"\\?\UNC\server\share\out")));
+    assert!(is_unc_root(Path::new(r"\\server\share\out")));
+    assert!(!is_unc_root(Path::new(r"\\?\C:\work\out")));
+    assert!(!is_unc_root(Path::new(r"C:\work\out")));
+    assert!(!is_unc_root(Path::new("/work/out")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_root_removed_after_roots_new_is_refused() {
+    // Removed outright: the retained handle still describes the folder, but
+    // the pathname is gone, so creating the root itself must fail. (On
+    // Windows an open handle keeps the folder from being removed at all.)
+    let f = Fixture::new("root-gone");
+    std::fs::create_dir_all(f.0.join("empty")).unwrap();
+    let gone = f.p("empty");
+    let roots = Roots::new(&[], std::slice::from_ref(&gone)).unwrap();
+    std::fs::remove_dir(f.0.join("empty")).unwrap();
+    confined(Some(&Arc::new(roots)), || {
+        assert!(super::create_dir_all(&gone).is_err(), "the removed root must not report success");
+    });
+}
+
+#[test]
+fn a_root_relocated_after_roots_new_is_refused() {
+    // Relocated: a different folder now sits at the authorized pathname. It
+    // exists and canonicalizes to itself, but it is not the folder the
+    // retained handle was opened for (file identity).
+    let f = Fixture::new("root-moved");
+    std::fs::create_dir_all(f.0.join("moved")).unwrap();
+    let path = f.p("moved");
+    let roots = Roots::new(&[], std::slice::from_ref(&path)).unwrap();
+    if std::fs::rename(f.0.join("moved"), f.0.join("moved-away")).is_err() {
+        eprintln!("skipped: this system won't rename a folder with an open handle");
+        return;
+    }
+    std::fs::create_dir(f.0.join("moved")).unwrap();
+    confined(Some(&Arc::new(roots)), || {
+        assert!(super::create_dir_all(&path).is_err(), "a different folder at the pathname is not the authorized root");
+        // The same refusal covers the descendant-creation and file-write paths:
+        // nothing may be created in (or written through) the replacement folder.
+        let descendant = format!("{path}/sub");
+        assert!(super::create_dir_all(&descendant).is_err(), "descendant creation under a relocated root is refused");
+        let file = format!("{path}/sub/file.txt");
+        assert!(super::write(&file, b"x").is_err(), "writing under a relocated root is refused");
+        assert!(!f.0.join("moved/sub").exists(), "nothing was created in the replacement folder");
+        assert!(!f.0.join("moved-away/sub").exists(), "nothing was created in the original folder either");
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_unc_anchored_write_creates_deep_parents_and_refuses_escape() {
+    // The UNC variant cannot be exercised against a real share here, but it is
+    // the same anchored traversal the share path uses; run it on a local root.
+    let f = Fixture::new("unc-anchored");
+    let roots = f.rw();
+    let root = std::fs::canonicalize(f.p("root")).unwrap();
+    let dir = &roots.write_dirs[0];
+    let deep = root.join("a/b/c.txt");
+    super::write_anchored_unc(&root, dir, &deep, b"data").unwrap();
+    assert_eq!(std::fs::read(&deep).unwrap(), b"data");
+    // Through it again: replacing the file whole works.
+    super::write_anchored_unc(&root, dir, &deep, b"data2").unwrap();
+    assert_eq!(std::fs::read(&deep).unwrap(), b"data2");
+    // A component that is a link out of the root: anchored traversal refuses
+    // and nothing is created outside.
+    if symlink_dir(&f.0.join("outside"), &f.0.join("root/escape")) {
+        let through = root.join("escape/sub/file.txt");
+        assert!(super::write_anchored_unc(&root, dir, &through, b"x").is_err());
+        assert!(!f.0.join("outside/sub").exists(), "nothing was created outside the root");
+    }
+    // And folder creation by the same traversal refuses the same escape.
+    if symlink_dir(&f.0.join("outside"), &f.0.join("root/escape2")) {
+        assert!(super::ensure_dir_anchored(dir, &root, Path::new("escape2/sub")).is_err());
+        assert!(!f.0.join("outside/sub").exists());
+    }
+    // Replacement failure path: the destination is an existing folder, so the
+    // rename must fail and the staging file be cleaned up through the handle.
+    let as_dir = root.join("x/y/z.txt");
+    std::fs::create_dir_all(&as_dir).unwrap();
+    assert!(super::write_anchored_unc(&root, dir, &as_dir, b"x").is_err());
+    let leftovers: Vec<_> =
+        std::fs::read_dir(root.join("x/y")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft")).collect();
+    assert!(leftovers.is_empty(), "staging file was cleaned up after the failed replacement: {leftovers:?}");
+    assert!(as_dir.is_dir());
+    // A regular file on the way is not a folder component, however it is opened.
+    std::fs::write(root.join("afile"), b"x").unwrap();
+    assert!(super::ensure_dir_anchored(dir, &root, Path::new("afile/sub")).is_err());
+    assert!(!root.join("afile").is_dir());
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_case_devices_and_streams() {
