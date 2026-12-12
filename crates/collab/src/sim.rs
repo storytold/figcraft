@@ -234,6 +234,15 @@ impl Sim {
         }
     }
 
+    /// Server messages down: the compat decoder, which also reads welcomes from before the
+    /// token-capability field (serialized only when true).
+    fn unwire_server(&self, w: &Wire) -> Result<ServerMsg, Error> {
+        match w {
+            Wire::Binary(b) => message::decode_server(b, self.limits.max_message_bytes),
+            Wire::Json(t) => message::decode_json(t, self.limits.max_message_bytes),
+        }
+    }
+
     fn send(&mut self, up: bool, i: usize, w: Wire) {
         let delay = 1 + self.rng.next_u64() % self.max_delay;
         let now = self.now;
@@ -407,7 +416,7 @@ impl Sim {
             self.route(out)?;
         } else {
             let Some((_, w)) = self.down.get_mut(i).and_then(|l| l.queue.pop_front()) else { return Ok(false) };
-            let msg: ServerMsg = self.unwire(&w)?;
+            let msg: ServerMsg = self.unwire_server(&w)?;
             self.rejected += usize::from(matches!(msg, ServerMsg::Reject { .. }));
             let replies = match self.clients.get_mut(i) {
                 Some(c) => c.receive(msg, recompute)?,

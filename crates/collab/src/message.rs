@@ -1910,6 +1910,13 @@ pub enum ServerMsg {
         access: Access,
         #[serde(default)]
         secret: u64,
+        /// This server reads layer tokens, so this client's batches may carry token properties
+        /// from the first flush on (no separate signal round-trip). Only serialized when true:
+        /// an older client's welcome decode sees exactly the shape it always did, and this
+        /// client's decode of an older welcome (no field) falls back through
+        /// [`decode_server`]'s older shapes to `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guid_capable: bool,
     },
     /// Accepted changes, in order, to everyone (the author's own come back as confirmation).
     Changes(Accepted),
@@ -1982,6 +1989,11 @@ pub enum ServerMsg {
         missing: Vec<String>,
         done: bool,
     },
+    /// Like [`Hosting`](Self::Hosting), from an open-hosting connection whose hello announced
+    /// [`NODE_GUID`]: this server also reads layer tokens, so a publish upload on it may carry
+    /// token properties. Sent only to clients that announce it (older clients get plain
+    /// `Hosting`, older servers answer plain `Hosting` to everyone).
+    HostingGuid(Box<HostInfo>),
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock
@@ -2055,6 +2067,22 @@ pub fn decode_server(bytes: &[u8], max_bytes: usize) -> Result<ServerMsg, Error>
     if bytes.len() > max_bytes {
         return Err(error);
     }
+    // The welcome as it was before the token-capability flag joined it (the flag is skipped
+    // when false, so a current server's incapable welcome has exactly this shape too).
+    #[derive(Deserialize)]
+    struct WelcomeBeforeGuid {
+        session: u64,
+        client_id: u32,
+        seq: u64,
+        catch_up: CatchUp,
+        processed: Processed,
+        peers: Vec<Peer>,
+        access: Access,
+        secret: u64,
+    }
+    if let Ok(WelcomeBeforeGuid { session, client_id, seq, catch_up, processed, peers, access, secret }) = from_postcard(body) {
+        return Ok(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable: false });
+    }
     #[derive(Deserialize)]
     struct LegacyWelcome {
         session: u64,
@@ -2069,7 +2097,7 @@ pub fn decode_server(bytes: &[u8], max_bytes: usize) -> Result<ServerMsg, Error>
         return Err(error);
     };
     // Zero is the existing sentinel for a host that supplied no reconnect credential.
-    Ok(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret: 0 })
+    Ok(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret: 0, guid_capable: false })
 }
 
 /// One postcard value that fills `body` (no trailing bytes).

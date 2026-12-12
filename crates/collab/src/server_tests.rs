@@ -578,9 +578,19 @@ fn a_layer_moved_into_a_deleted_subtree_keeps_its_token_in_the_tombstone() {
 fn a_client_strips_tokens_until_the_server_says_it_reads_them() {
     let (d, _, frame) = doc();
     let mut s = Server::new(d, "tok", Limits::default());
-    // `join` drops everything after the welcome (the ready_for signals included): this client
-    // is exactly as informed as one talking to a server from before tokens existed.
-    let mut c = join(&mut s);
+    // A welcome that carries no token capability (the hello never announced node-guid), and no
+    // signals delivered after it: this client is exactly as informed as one talking to a
+    // server from before tokens existed.
+    let old_version = client_version().replace(" node-guid", "");
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut c = Client::join(welcome).unwrap();
     let carries_guid = |changes: &[Change]| {
         changes.iter().any(|ch| match ch {
             Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
@@ -624,7 +634,18 @@ fn a_tokenless_restoration_rejoins_the_deleted_layers_token() {
     let (d, _, frame) = doc();
     let mut s = Server::new(d, "tok", Limits::default());
     let mut capable = join(&mut s);
-    let mut legacy = join(&mut s);
+    // The legacy peer joins with a hello that never announced tokens (its welcome carries no
+    // capability, and no signals are delivered to it here): its sends strip, its receipts strip.
+    let old_version = client_version().replace(" node-guid", "");
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut legacy = Client::join(welcome).unwrap();
     let deliver = |c: &mut Client, out: &[Outgoing]| {
         for m in for_client(out, c.id()) {
             c.receive(m, &NoRecompute).unwrap();

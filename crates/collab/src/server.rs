@@ -606,7 +606,20 @@ impl Server {
         let branch_versions = branches && reads_branch_versions(&hello.client_version);
         let peer = Peer { client_id: id, name: hello.name, color: hello.color };
         let others = self.peers.values().filter(|p| p.client_id != id).cloned().collect();
-        let welcome = ServerMsg::Welcome { session: self.session, client_id: id, seq: self.seq, catch_up, processed, peers: others, access, secret };
+        // The welcome itself carries the token capability (only serialized when true, so
+        // older clients decode this exactly as before): the client applies it before its
+        // first flush on this connection, with no signal round-trip to race against.
+        let welcome = ServerMsg::Welcome {
+            session: self.session,
+            client_id: id,
+            seq: self.seq,
+            catch_up,
+            processed,
+            peers: others,
+            access,
+            secret,
+            guid_capable: reads.node_guid,
+        };
         self.peers.insert(id, peer.clone());
         if access == Access::Edit {
             self.limited.remove(&id);
@@ -1352,7 +1365,10 @@ impl Server {
         let Some(entries) = self.branch_entries_ok(from, branch.head.document(), changes, next.document(), &existing, Some(&branch.removed)) else {
             return self.branch_reject(from, id, "branch edit uses an entry id outside your id space");
         };
-        let Ok(applied) = diff(&branch.head, next.document()) else {
+        // The committed edit's diff is what broadcasts and journals: serialize it restoring-style
+        // (explicit tokens, zero included) like snapshots, so a tokenless layer in the head keeps
+        // its identity on every peer and on replay instead of deriving a fresh one there.
+        let Ok(applied) = diff_restoring(&branch.head, next.document()) else {
             return self.branch_reject(from, id, "branch edit couldn't be diffed");
         };
         if applied.changes.is_empty() {

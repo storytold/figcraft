@@ -84,6 +84,48 @@ fn a_zero_token_branch_survives_state_and_restore() {
     assert_eq!(restored.state().unwrap(), saved, "branch serialization round-trips identity-exactly (zero tokens included)");
 }
 
+/// A branch edit committing a tokenless (explicit zero) layer broadcasts and journals that zero
+/// explicitly — the committed diff is serialized restoring-style like snapshots, so peers and
+/// replay keep the zero instead of deriving a nonzero token for it.
+#[test]
+fn a_branch_edit_commits_an_explicit_zero_token() {
+    let (mut d, _, frame, _) = doc();
+    for id in d.ids().collect::<Vec<_>>() {
+        d.node_mut(id).unwrap().guid = NodeGuid::ZERO;
+    }
+    let mut s = Server::new(d.clone(), "tok", Limits::default());
+    let editor = join_editor(&mut s, "Ada");
+    s.receive(editor, create_req("b1", "B", s.seq(), Vec::new(), Vec::new()));
+    let mut head_doc = d.clone();
+    head_doc.set_client_id(editor);
+    let added = head_doc.create(frame, NodeKind::Rectangle, "BranchRect", 0.0, 0.0, 10.0, 10.0).unwrap();
+    head_doc.node_mut(added).unwrap().guid = NodeGuid::ZERO;
+    let mut change = make_rect_change(added, frame, "BranchRect");
+    if let Change::Create { props, .. } = &mut change {
+        props.push((Prop::Guid, Json::of(&NodeGuid::ZERO).unwrap()));
+    }
+    let out = s.receive(editor, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![change] })));
+    let edited: Vec<&Change> = out
+        .iter()
+        .filter_map(|o| match o {
+            Outgoing::All(ServerMsg::Branch(ev)) | Outgoing::To(_, ServerMsg::Branch(ev)) | Outgoing::Others(_, ServerMsg::Branch(ev)) => match &**ev
+            {
+                BranchEvent::Edited { changes, .. } => Some(changes.iter().collect::<Vec<_>>()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        edited.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == added && props.iter().any(|(p, v)| *p == Prop::Guid && *v == Json::of(&NodeGuid::ZERO).unwrap()))),
+        "the broadcast creation carries the explicit zero: {out:?}"
+    );
+    let saved = s.state().unwrap();
+    let restored = Server::restore(saved.clone(), "tok", Limits::default()).unwrap();
+    assert_eq!(restored.state().unwrap(), saved, "and the journal/state round-trip keeps it");
+}
+
 fn put_style(id: String) -> Change {
     let style = Style {
         id: id.clone(),

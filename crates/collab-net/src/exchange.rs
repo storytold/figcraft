@@ -160,6 +160,11 @@ impl Exchange {
                 self.ready = true;
                 self.answers.hosting = Some(*info);
             }
+            ServerMsg::HostingGuid(info) if !self.ready && matches!(self.open, ClientMsg::OpenHosting(_)) => {
+                self.ready = true;
+                self.guid_capable = true;
+                self.answers.hosting = Some(*info);
+            }
             ServerMsg::Library(r) if self.asked => self.answers.library = Some(*r),
             ServerMsg::Library(r) if !self.ready => match *r {
                 LibraryReply::Ready { .. } => self.ready = true,

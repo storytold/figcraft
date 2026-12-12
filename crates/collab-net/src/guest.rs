@@ -192,8 +192,9 @@ pub(crate) fn upload_file(
             (manage::request_capable(server, key, |guid_capable| Ok(vec![requests::upload(name, doc, guid_capable)?]), limits, timeout)?.0, None)
         }
         None => {
-            let publish = vec![requests::upload(name, doc, false)?];
-            let (info, replies) = manage::hosting(server, "", "", publish, limits, timeout)?;
+            // Open hosting: the upload is built once the hosting answer is known (token
+            // properties ride along exactly when the server proved it reads them).
+            let (info, replies, _) = manage::hosting_capable(server, "", "", |cap| Ok(vec![requests::upload(name, doc, cap)?]), limits, timeout)?;
             (replies, Some(info))
         }
     };

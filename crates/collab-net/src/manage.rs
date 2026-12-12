@@ -34,7 +34,7 @@ pub fn request(server: &Endpoint, key: &str, requests: Vec<Admin>, limits: &NetL
 /// with whether it reads layer tokens (its `ReadyGuid` answer instead of plain `Ready`, which
 /// an older server sends): a publish upload can then carry tokens exactly when the server that
 /// receives it can decode them. Returns the replies and that capability.
-pub(crate) fn request_capable(
+pub fn request_capable(
     server: &Endpoint,
     key: &str,
     make_requests: impl FnOnce(bool) -> Result<Vec<Admin>, String>,
@@ -81,6 +81,22 @@ pub fn hosting(
     limits: &NetLimits,
     timeout: Duration,
 ) -> Result<(HostInfo, Vec<AdminReply>), String> {
+    hosting_capable(server, file, owner, |_| Ok(requests), limits, timeout).map(|(info, replies, _)| (info, replies))
+}
+
+/// Like [`hosting`], but the requests are built only once the server's hosting answer is known —
+/// with whether it reads layer tokens (its `HostingGuid` answer instead of plain `Hosting`,
+/// which an older server also sends): a publish upload can then carry tokens exactly when the
+/// server that receives it can decode them. Returns the hosting info, the replies, and that
+/// capability.
+pub(crate) fn hosting_capable(
+    server: &Endpoint,
+    file: &str,
+    owner: &str,
+    make_requests: impl FnOnce(bool) -> Result<Vec<Admin>, String>,
+    limits: &NetLimits,
+    timeout: Duration,
+) -> Result<(HostInfo, Vec<AdminReply>, bool), String> {
     let admin = |m: ServerMsg| match m {
         ServerMsg::Admin(r) => Some(r.read()),
         _ => None,
@@ -88,18 +104,20 @@ pub fn hosting(
     let open = OpenHosting { protocol: PROTOCOL, client_version: message::client_version(), file: file.to_string(), owner: owner.to_string() };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenHosting(open))?;
-    let info = reply(&mut ws, limits, |m| match m {
-        ServerMsg::Hosting(i) => Some(*i),
+    let (info, guid_capable) = reply(&mut ws, limits, |m| match m {
+        ServerMsg::Hosting(i) => Some((*i, false)),
+        ServerMsg::HostingGuid(i) => Some((*i, true)),
         _ => None,
     })
     .map_err(|e| hosting_error(server, e))?;
+    let requests = make_requests(guid_capable)?;
     let mut replies = Vec::with_capacity(requests.len());
     for r in requests {
         send(&mut ws, &ClientMsg::Admin(r))?;
         replies.push(reply(&mut ws, limits, admin)?);
     }
     close(ws);
-    Ok((info, replies))
+    Ok((info, replies, guid_capable))
 }
 
 /// Ask `invite`'s server what `lookup` stands for: which file a join code opens, or the team link

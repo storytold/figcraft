@@ -36,7 +36,20 @@ fn hostile_welcome(seq: u64, last_batch: u64) -> ServerMsg {
 /// the announcement they ride along.
 #[test]
 fn outgoing_strips_tokens_until_the_server_says_it_reads_them() {
-    let mut c = Client::join(hostile_welcome(0, 0)).unwrap();
+    // A welcome from a server whose client never announced tokens (its welcome carries no
+    // capability): the client starts out stripping.
+    let mut s = Server::new(base(), "tok", Limits::default());
+    let mut h = hello();
+    h.client_version = crate::message::client_version().replace(" node-guid", "");
+    let (_, out) = s.join(h).unwrap();
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut c = Client::join(welcome).unwrap();
     let create = Change::Create {
         id: NodeId(7),
         kind: Json::of(&NodeKind::Rectangle).unwrap(),
@@ -95,9 +108,12 @@ fn a_rollback_server_does_not_inherit_the_old_connections_readiness() {
     assert!(carries_guid(&changes), "capable connection sends tokens: {changes:?}");
 
     c.disconnect();
-    // A fresh server (new session) that never announces tokens welcomes this same client back.
+    // A fresh server (new session) that never announces tokens welcomes this same client back:
+    // joined with a hello that doesn't announce node-guid, its welcome carries no capability.
     let mut s2 = Server::new(base(), "tok", Limits::default());
-    let (_, out) = s2.join(hello()).unwrap();
+    let mut h2 = hello();
+    h2.client_version = crate::message::client_version().replace(" node-guid", "");
+    let (_, out) = s2.join(h2).unwrap();
     let welcome = out
         .into_iter()
         .find_map(|o| match o {

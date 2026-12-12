@@ -286,6 +286,7 @@ fn forged_declared_length_cannot_bypass_unpack_limit() {
         peers: Vec::new(),
         access: message::Access::Edit,
         secret: 1,
+        guid_capable: false,
     };
     message::unpack(&mut welcome, 1 << 20).unwrap();
     let err = Client::join(welcome).unwrap_err();

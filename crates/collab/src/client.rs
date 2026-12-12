@@ -154,7 +154,7 @@ impl Client {
 
     /// Start from the server's `Welcome` (which must carry a snapshot).
     pub fn join(welcome: ServerMsg) -> Result<Client, Error> {
-        let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } = welcome else {
+        let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable } = welcome else {
             return Err(Error::Protocol("expected a welcome with the document".into()));
         };
         let Some(mut confirmed) = whole(catch_up)? else {
@@ -183,7 +183,9 @@ impl Client {
             history_limit: HISTORY_LIMIT,
             notices: Vec::new(),
             access,
-            server_reads_guid: false,
+            // The welcome itself carries the capability: applied atomically at join, before
+            // any flush on this connection can race a separate signal.
+            server_reads_guid: guid_capable,
         })
     }
 
@@ -654,6 +656,7 @@ impl Client {
             | ServerMsg::Images { .. }
             | ServerMsg::Signal { .. }
             | ServerMsg::Hosting(_)
+            | ServerMsg::HostingGuid(_)
             | ServerMsg::Reported { .. }
             | ServerMsg::Resolved { .. }
             | ServerMsg::Branches(_)
@@ -661,10 +664,12 @@ impl Client {
             | ServerMsg::LibraryPublished { .. }
             | ServerMsg::BranchVersion(_) => Ok(Vec::new()),
             ServerMsg::Welcome { .. } if self.online => Err(Error::Protocol("already joined".into())),
-            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } => {
+            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable } => {
                 if session != self.session || client_id != self.id {
-                    return self.restart(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret });
+                    return self.restart(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable });
                 }
+                // The welcome's own capability applies before the rejoin flushes queued batches.
+                self.server_reads_guid = guid_capable;
                 self.secret = secret;
                 self.access = access;
                 self.rejoin(seq, catch_up, &processed, peers, recompute)
@@ -844,11 +849,10 @@ impl Client {
         let lost = self.pending.iter().filter(|p| p.kind != BatchKind::FollowUp).count();
         let notices = std::mem::take(&mut self.notices);
         let limit = self.history_limit;
-        // The capability is the server's, not the session's: a restart against the same server
-        // keeps what it announced (its fresh join signals would only repeat it).
-        let reads_guid = self.server_reads_guid;
+        // No flag preservation here: the welcome itself carries this connection's capability
+        // (applied by `join` before anything flushes), and a disconnect already cleared the
+        // old connection's, so a rolled-back server's welcome read as incapable stands.
         *self = Client::join(welcome)?;
-        self.server_reads_guid = reads_guid;
         self.notices = notices;
         self.history_limit = limit;
         if lost > 0 {

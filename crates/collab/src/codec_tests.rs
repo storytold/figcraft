@@ -169,6 +169,7 @@ fn legacy_welcome_without_secret_preserves_access_and_snapshot() {
             peers: vec![],
             access,
             secret: 0,
+            guid_capable: false,
         };
         let mut legacy = encode(&welcome).unwrap();
         assert_eq!(legacy.pop(), Some(0), "omit only the final reconnect secret");
@@ -303,6 +304,7 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
             peers: vec![peer.clone()],
             access: Access::Edit,
             secret: 0x5EC2E7,
+            guid_capable: true,
         },
         ServerMsg::Welcome {
             session: 77,
@@ -313,6 +315,7 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
             peers: vec![],
             access: Access::View,
             secret: 1,
+            guid_capable: true,
         },
         ServerMsg::Changes(Accepted { seq: 11, author: 4, batch_id: 2, changes: vec![set.clone(), Change::Delete { id: NodeId(5) }] }),
         ServerMsg::Reject { batch_id: 3, reason: "no".into(), fixes: vec![set] },
