@@ -27,6 +27,7 @@ fn listed(s: &mut Session) -> Value {
 #[test]
 fn attached_images_are_listed_and_saved_with_the_file() {
     let mut s = Session::new();
+    let version = s.execute("file.saveVersion", &json!({"name": "Before the review"})).unwrap();
     let png = encoded(30, 20, image::ImageFormat::Png);
     let c = s.execute("comment.add", &json!({"x": 0, "y": 0, "text": "Like this?", "attachments": [item(&png, "idea.png")]})).unwrap();
     let id = c["id"].as_u64().unwrap();
@@ -49,6 +50,7 @@ fn attached_images_are_listed_and_saved_with_the_file() {
     let keys: Vec<String> = [first, &reply["attachments"][0]].iter().map(|a| a["image"].as_str().unwrap().to_string()).collect();
     assert!(keys.iter().all(|k| s.doc().unwrap().images.contains_key(k)), "kept as the file's images");
 
+    s.execute("version.restore", &json!({"id":version["id"]})).unwrap();
     let saved = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
     let (back, _) = figcraft_format::load_bytes(&saved).unwrap();
     let c = back.comment(id).unwrap();

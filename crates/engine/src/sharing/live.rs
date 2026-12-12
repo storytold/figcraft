@@ -137,6 +137,8 @@ pub struct Live {
     /// What the server of the file you're in says about its hosting (operator, terms, expiry);
     /// a server that says it takes reports (`collab.report`).
     pub hosting: Option<HostInfo>,
+    /// Encoded client-message limit advertised by this connection.
+    upload_limit: Option<u64>,
     /// The host passes cursor chat and spotlights on (it said so after the welcome).
     pub signals: bool,
     /// Others' open cursor chat messages.

@@ -163,6 +163,8 @@ pub struct Session {
     /// Nesting depth of [`Session::grouped`]; tabs closed while it is above zero are kept in
     /// `closed_in_group` so a failed group can bring them back.
     group_depth: usize,
+    /// Live tabs with attachment posts to size again before the outer group commits.
+    group_comment_uploads: Vec<u64>,
     /// Nesting depth of [`Session::execute`] (a batch runs its steps inside it).
     exec_depth: usize,
     /// A change of the font stand-ins made by the commands running now: settled when the outermost

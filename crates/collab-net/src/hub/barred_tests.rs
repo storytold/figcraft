@@ -35,6 +35,7 @@ fn a_closed_file_forgets_whom_it_barred() {
     let mut doc = Document::new("File");
     doc.repair();
     let mut hub = Hub {
+        max_client_message: 64 << 20,
         in_flight: InFlight(Default::default()),
         backend: Closes,
         rooms: HashMap::from([("f".to_string(), Room::new(Server::new(doc, "", Limits::default())))]),
@@ -84,6 +85,7 @@ fn a_kicked_connection_with_a_full_queue_is_shut() {
     };
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut hub = Hub {
+        max_client_message: 64 << 20,
         in_flight: InFlight(Default::default()),
         backend: Closes,
         rooms: HashMap::new(),

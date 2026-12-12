@@ -210,6 +210,11 @@ pub(super) fn restore_version(s: &mut Session, p: &Value) -> Result<Value> {
     // Comments are a conversation about the file, kept apart from its design history: they stay,
     // and those on layers the version doesn't have stay where they were.
     d.comments = ds.doc.comments.clone();
+    for key in ds.doc.comment_image_keys() {
+        if let Some(image) = ds.doc.images.get(key) {
+            d.images.insert(key.to_owned(), image.clone());
+        }
+    }
     crate::cmd::comment::follow_anchors(d, &ds.doc);
     // The snapshot is already consistent: nothing to re-normalise.
     d.take_dirty();

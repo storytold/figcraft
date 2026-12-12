@@ -32,6 +32,8 @@ pub const COMMENTS: &str = "comments";
 
 /// The peer retains attachment lists when it writes back a comment thread.
 pub const COMMENT_ATTACHMENTS: &str = "comment-attachments";
+/// The peer reads the transport receive limit sent after its welcome.
+pub const UPLOAD_LIMIT: &str = "upload-limit";
 
 /// The word a client puts in its [`Hello::client_version`] when it reads [`CatchUp::Packed`]: a
 /// server compresses the document in a welcome only for clients that say so (older ones couldn't
@@ -123,7 +125,7 @@ pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {COMMENT_ATTACHMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {COMMENT_ATTACHMENTS} {UPLOAD_LIMIT} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -136,6 +138,11 @@ pub fn with_image_cache(client_version: &str) -> String {
 /// A [`Hello::client_version`] that announces [`IMAGE_CACHE`].
 pub fn reads_image_cache(client_version: &str) -> bool {
     announces(client_version, IMAGE_CACHE)
+}
+
+/// Whether the peer reads [`ServerMsg::UploadLimit`].
+pub fn reads_upload_limit(client_version: &str) -> bool {
+    announces(client_version, UPLOAD_LIMIT)
 }
 
 /// Whether `client_version` announces `word`.
@@ -1963,6 +1970,9 @@ pub enum ServerMsg {
         missing: Vec<String>,
         done: bool,
     },
+    /// Maximum encoded bytes the session transport accepts in one client message.
+    /// Sent after the welcome only to clients announcing [`UPLOAD_LIMIT`].
+    UploadLimit(u64),
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock

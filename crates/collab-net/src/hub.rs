@@ -157,6 +157,7 @@ const UNSAVED: &str = "The server couldn't save the latest changes; reconnecting
 
 /// Owns the open files' servers and routes their messages.
 struct Hub<B> {
+    max_client_message: usize,
     in_flight: InFlight,
     backend: B,
     rooms: HashMap<String, Room>,
@@ -403,6 +404,7 @@ impl<B: Backend> Hub<B> {
             log::info!("event=refused ip={} reason=removed", c.ip);
             return refuse(&c.out, BARRED);
         }
+        let upload_limit = message::reads_upload_limit(&hello.client_version);
         let hosting = reads_hosting(&hello.client_version);
         let notices = message::reads_library_notices(&hello.client_version);
         let packed = message::reads_packed(&hello.client_version);
@@ -438,6 +440,9 @@ impl<B: Backend> Hub<B> {
                 self.backend.changed(&file, &mut room.server);
                 // The newcomer learns how it is shown, then where everyone is.
                 let mut more = if packed { packed_welcome(outs) } else { outs };
+                if upload_limit {
+                    more.push(Outgoing::To(id, ServerMsg::UploadLimit(self.max_client_message as u64)));
+                }
                 if let Some(me) = room.server.peers().find(|p| p.client_id == id) {
                     more.push(Outgoing::To(id, ServerMsg::PeerJoined(me.clone())));
                 }

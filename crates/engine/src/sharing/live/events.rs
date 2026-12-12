@@ -246,6 +246,7 @@ impl Session {
                 }
             }
             Event::Signal(peer, sig) => self.live_signal_in(id, peer, sig),
+            Event::Sync(ServerMsg::UploadLimit(bytes)) => live.upload_limit = Some(bytes),
             Event::Sync(welcome @ ServerMsg::Welcome { .. }) if live.client.is_none() => self.live_welcome(id, welcome),
             // Batches, and the welcome back after a dropped connection: the client catches up in
             // order.

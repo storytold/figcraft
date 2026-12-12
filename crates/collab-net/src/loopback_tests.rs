@@ -540,6 +540,16 @@ fn too_many_connections_are_turned_away() {
 }
 
 #[test]
+fn comment_upload_limit_reaches_the_host_and_guest() {
+    let (mut host, mut hp, invite) = start_with(NetLimits { max_client_message: 4096, ..fast_limits() }, Limits::default());
+    let (_guest, mut gp) = join(&invite, "Ada");
+    let advertised = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Sync(ServerMsg::UploadLimit(4096))));
+    gp.wait("the transport upload limit", advertised);
+    hp.wait("the transport upload limit", advertised);
+    host.stop();
+}
+
+#[test]
 fn oversized_messages_end_the_connection() {
     let (mut host, mut hp, invite) = start_with(NetLimits { max_client_message: 4096, ..fast_limits() }, Limits::default());
     let addr: SocketAddr = invite.server.host.parse().unwrap();

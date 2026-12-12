@@ -354,6 +354,7 @@ impl Session {
     /// Without a label, only roll back failures: leave successful steps' history to the outer group.
     /// A checkpoint also works between closing the last tab and opening another one.
     fn checkpointed<T>(&mut self, label: Option<&str>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let upload_mark = self.group_comment_uploads.len();
         let before = self.group_checkpoint(label.is_some());
         let stand_ins_mark = crate::fonts::stand_ins_mark(self);
         // A panic in `f` ends the group like a failure, then goes on to the caller's guard (#1085);
@@ -362,8 +363,21 @@ impl Session {
             Ok(result) => (result, None),
             Err(payload) => (Err(EngineError::Other("the group panicked".into())), Some(payload)),
         };
+        let result = result.and_then(|value| {
+            if self.group_depth == 1 {
+                for uid in &self.group_comment_uploads {
+                    if let Some(ds) = self.docs.iter().find(|ds| ds.uid == *uid) {
+                        self.check_comment_upload_in("command.batch", ds)?;
+                    }
+                }
+            }
+            Ok(value)
+        });
         self.group_depth -= 1;
         let at_root = self.group_depth == 0;
+        if at_root || result.is_err() {
+            self.group_comment_uploads.truncate(upload_mark);
+        }
         for ds in &before.docs {
             self.live_hold(ds.uid, false);
         }

@@ -61,6 +61,7 @@ impl Hosting {
         listener.set_nonblocking(true)?;
         let in_flight = InFlight(Arc::default());
         let mut hub = Hub {
+            max_client_message: limits.max_client_message,
             backend,
             rooms: HashMap::new(),
             conns: HashMap::new(),

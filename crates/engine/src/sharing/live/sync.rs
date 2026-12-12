@@ -39,9 +39,18 @@ impl Session {
     }
 
     /// Check the outgoing post before the command commits its document or queues a live edit.
-    pub(crate) fn check_comment_upload(&self, cmd: &str) -> Result<()> {
-        use figcraft_collab::message::{BranchReq, ClientMsg, encoded_size};
+    pub(crate) fn check_comment_upload(&mut self, cmd: &str) -> Result<()> {
         let ds = self.ds()?;
+        self.check_comment_upload_in(cmd, ds)?;
+        let uid = ds.uid;
+        if self.group_depth > 0 && self.live_doc(ds.branch_of.as_ref().map_or(uid, |(main, _)| *main)) && !self.group_comment_uploads.contains(&uid) {
+            self.group_comment_uploads.push(uid);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_comment_upload_in(&self, cmd: &str, ds: &crate::DocState) -> Result<()> {
+        use figcraft_collab::message::{BranchReq, ClientMsg, encoded_size};
         let uid = ds.branch_of.as_ref().map_or(ds.uid, |(main, _)| *main);
         let Some(live) = self.live.doc(uid) else { return Ok(()) };
         let Some(client) = &live.client else { return Ok(()) };
@@ -56,13 +65,15 @@ impl Session {
         // Public servers allow the advertised file size plus a MiB for its envelope. Until
         // hosting info arrives, a guest uses the default public file budget.
         let private_limit = figcraft_collab::Limits::default().max_message_bytes as u64;
-        let limit = live.hosting.as_ref().map_or_else(
-            || if live.role() == Some(super::Role::Host) { private_limit } else { 17 << 20 },
-            |host| {
-                let limit = host.max_file_mb.saturating_add(1).saturating_mul(1 << 20);
-                if host.open { limit } else { limit.max(private_limit) }
-            },
-        );
+        let limit = live.upload_limit.unwrap_or_else(|| {
+            live.hosting.as_ref().map_or_else(
+                || if live.role() == Some(super::Role::Host) { private_limit } else { 17 << 20 },
+                |host| {
+                    let limit = host.max_file_mb.saturating_add(1).saturating_mul(1 << 20);
+                    if host.open { limit } else { limit.max(private_limit) }
+                },
+            )
+        });
         if size as u64 > limit {
             return Err(bad(cmd, format!("this post exceeds the {} MiB live upload limit after encoding; use smaller images", limit >> 20)));
         }

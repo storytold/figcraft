@@ -307,6 +307,11 @@ pub fn mentions<'p>(text: &str, people: &[&'p str]) -> Vec<(Range<usize>, Option
 }
 
 impl Document {
+    /// Images referenced by the file's conversation, including replies.
+    pub fn comment_image_keys(&self) -> impl Iterator<Item = &str> {
+        self.comments.iter().flat_map(Comment::messages).flat_map(|m| &m.attachments).map(|a| a.image.as_str())
+    }
+
     pub fn comment(&self, id: u64) -> Option<&Comment> {
         self.comments.iter().find(|c| c.id == id)
     }
