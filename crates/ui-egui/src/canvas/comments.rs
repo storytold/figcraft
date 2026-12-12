@@ -136,20 +136,7 @@ struct PinDrag {
 // ---------------------------------------------------------------------------------------------
 // Pure helpers (tested in `comments_tests.rs`).
 
-/// The `@query` being typed just before the cursor (`cursor` in chars): its byte range, from the
-/// `@` to the cursor. None when the cursor isn't in one (a mention starts the text or follows a
-/// non-alphanumeric character, stays on one line and doesn't end in a space).
-pub fn mention_query(text: &str, cursor: usize) -> Option<(usize, usize)> {
-    let end = text.char_indices().nth(cursor).map_or(text.len(), |(b, _)| b);
-    let before = text.get(..end)?;
-    let at = before.rfind('@')?;
-    let q = before.get(at + 1..)?;
-    if q.contains('\n') || q.chars().count() > 40 || q.ends_with(char::is_whitespace) {
-        return None;
-    }
-    let starts = before.get(..at)?.chars().next_back().is_none_or(|c| !c.is_alphanumeric());
-    starts.then_some((at, end))
-}
+pub use figcraft_doc::mention_query;
 
 /// The people (not `me`) whose name, or a word in it, starts with `query` (any case).
 pub fn mention_matches(people: &[String], query: &str, me: &str) -> Vec<String> {
@@ -662,19 +649,7 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
     }
     if pick.field == Some(id) && pick.active() {
         ui.add_space(4.0);
-        let mut chosen = None;
-        for (k, name) in pick.names.iter().enumerate() {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-            if k == pick.sel || resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(5), if k == pick.sel { t.selected_row } else { t.hover });
-            }
-            avatar(ui.painter(), pos2(r.min.x + 14.0, r.center().y), 9.0, name);
-            ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, name, regular(12.0), t.text);
-            if resp.clicked() {
-                chosen = Some(name.clone());
-            }
-        }
-        if let Some(name) = chosen {
+        if let Some(name) = mention_rows(ui, &pick.names, pick.sel) {
             let at = insert_mention(text, pick.range, &name);
             set_cursor(&ctx, id, at);
             ctx.memory_mut(|m| m.request_focus(id));
@@ -682,6 +657,25 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
         }
     }
     submit && !text.trim().is_empty()
+}
+
+/// The @mention picker's rows, an avatar and a name each, row `sel` lit: the name clicked.
+pub(crate) fn mention_rows(ui: &mut Ui, names: &[String], sel: usize) -> Option<String> {
+    let t = Tokens::get(ui.ctx());
+    let mut chosen = None;
+    for (k, name) in names.iter().enumerate() {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+        crate::a11y::list_item(&resp, name, k == sel);
+        if k == sel || resp.hovered() {
+            ui.painter().rect_filled(r, CornerRadius::same(5), if k == sel { t.selected_row } else { t.hover });
+        }
+        avatar(ui.painter(), pos2(r.min.x + 14.0, r.center().y), 9.0, name);
+        ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, name, regular(12.0), t.text);
+        if resp.clicked() {
+            chosen = Some(name.clone());
+        }
+    }
+    chosen
 }
 
 /// What the thread popover asked for.
@@ -900,7 +894,7 @@ pub(crate) fn popover_bounds(player: Rect, window: Rect) -> Rect {
     if player.width() >= POPOVER_W + 16.0 { player } else { window }
 }
 
-fn popover_frame(t: &Tokens) -> egui::Frame {
+pub(crate) fn popover_frame(t: &Tokens) -> egui::Frame {
     egui::Frame::NONE
         .fill(t.panel)
         .stroke(Stroke::new(1.0, t.border))

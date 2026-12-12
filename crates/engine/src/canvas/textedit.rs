@@ -411,6 +411,28 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
     Ok(outcome)
 }
 
+/// Type an @mention of `name` in place of the selection, or of the `@query` typed just before the
+/// caret: `@name` as one mention run styled by `look`, then a space (the caret goes after it).
+pub fn insert_mention(s: &mut Session, name: &str, look: impl Fn(&mut figcraft_doc::TextStyle)) -> Result<()> {
+    edit(s, |t, te| {
+        let (mut a, b) = range(te);
+        if a == b
+            && let Some((at, _)) = figcraft_doc::mention_query(&t.characters, a)
+        {
+            a = t.characters.get(..at).map_or(a, |p| p.chars().count());
+        }
+        let typed = format!("@{name}");
+        let end = a + typed.chars().count();
+        t.replace_range(a, b, &typed);
+        t.mark_mention(a, end, name, &look);
+        if t.characters.chars().nth(end) != Some(' ') {
+            t.replace_range(end, end, " ");
+        }
+        te.caret = end + 1;
+        te.anchor = te.caret;
+    })
+}
+
 /// The largest number a typed `N. ` can start a numbered list at.
 const MAX_TYPED_LIST_START: u32 = 9999;
 

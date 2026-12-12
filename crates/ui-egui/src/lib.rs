@@ -66,6 +66,8 @@ mod board_fit_tests;
 #[cfg(test)]
 mod board_line_tests;
 #[cfg(test)]
+mod board_mention_ui_tests;
+#[cfg(test)]
 mod board_mind_layout_ui_tests;
 #[cfg(test)]
 mod board_mind_outline_ui_tests;
@@ -542,6 +544,7 @@ pub use canvas::board_bar;
 pub use canvas::board_connect;
 pub use canvas::board_facilitate;
 pub use canvas::board_fit;
+pub use canvas::board_mention;
 pub use canvas::comments;
 pub use canvas::cursors;
 pub use canvas::frame_add;
@@ -905,6 +908,8 @@ pub struct UiState {
     /// on the right, the Design panel on the left, popovers beside it on its right.
     pub mirrored: bool,
     pub comments: comments::CommentUi,
+    /// The @mention picker while typing in board text.
+    pub board_mention: board_mention::BoardMentionPick,
     pub versions: versions::VersionUi,
     /// The branch review dialog, while open.
     pub branch_review: Option<branch_ui::ReviewView>,
@@ -1105,6 +1110,7 @@ impl Default for UiState {
             narrow: false,
             mirrored: false,
             comments: comments::CommentUi::default(),
+            board_mention: board_mention::BoardMentionPick::default(),
             versions: versions::VersionUi::default(),
             branch_review: None,
             version_compare: None,
