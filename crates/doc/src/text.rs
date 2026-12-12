@@ -372,7 +372,7 @@ pub struct TextStyle {
     /// The person these chars @mention (board text): they read `@` and the name, and stop being a
     /// mention when edited to read anything else ([`TextData::normalize`]).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mention: Option<String>,
+    pub mention: Option<Box<Mention>>,
     /// Variable font axis values in user space, keyed by 4-char OpenType axis tag (e.g. `wght`:
     /// 550, `wdth`: 85). Empty = what the style name implies; axes the face lacks are ignored.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -382,6 +382,33 @@ pub struct TextStyle {
     /// ([`TextStyle::text_style_changes`]), and the style still sets the rest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style_id: Option<String>,
+}
+
+/// An @mention on chars of a text ([`TextStyle::mention`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Mention {
+    pub name: String,
+    /// Tells this mention from another beside it with the same name (unique in its text).
+    #[serde(skip_serializing_if = "crate::node::is_default")]
+    pub key: u32,
+    /// What the mention's look replaced on its chars, given back when it stops being a mention, so
+    /// the rest of their formatting stays as it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fills: Option<Vec<Paint>>,
+    pub font_style: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub variations: std::collections::BTreeMap<String, f64>,
+}
+
+impl TextStyle {
+    /// These chars as they were before their mention: its look given back, the mention gone.
+    pub fn unmention(&mut self) {
+        if let Some(m) = self.mention.take() {
+            let m = *m;
+            (self.fills, self.font_style, self.variations) = (m.fills, m.font_style, m.variations);
+        }
+    }
 }
 
 /// What a text style sets at the paragraph and layer level, beside its character style
@@ -973,30 +1000,49 @@ impl TextData {
     /// Make chars `start..end` an @mention of `name`, styled by `look` (the base style is left as
     /// it is, so a text that is only the mention keeps its own style around it).
     pub fn mark_mention(&mut self, start: usize, end: usize, name: &str, look: impl Fn(&mut TextStyle)) {
+        let key = self.next_mention_key();
         self.restyle_chars(start, end, |s| {
+            let m =
+                Mention { name: name.to_string(), key, fills: s.fills.clone(), font_style: s.font_style.clone(), variations: s.variations.clone() };
             look(s);
-            s.mention = Some(name.to_string());
+            s.mention = Some(Box::new(m));
         });
+    }
+
+    /// A mention key no mention in this text has.
+    pub fn next_mention_key(&self) -> u32 {
+        let keys = self.runs.iter().map(|r| &r.style).chain([&self.style]).filter_map(|s| s.mention.as_ref().map(|m| m.key));
+        keys.max().map_or(0, |k| k.saturating_add(1))
+    }
+
+    /// Give chars `start..end` the style `f` makes of theirs, as runs: unlike [`Self::restyle`], never
+    /// the base style, even when the range is the whole text (what a mention needs).
+    pub fn restyle_runs(&mut self, start: usize, end: usize, f: impl Fn(&mut TextStyle)) {
+        self.restyle_chars(start, end, f);
     }
 
     /// The @mentions in this text: each one's char range and the name it mentions, in order.
     pub fn mentions(&self) -> Vec<(Range<usize>, &str)> {
-        let mut out: Vec<(Range<usize>, &str)> = Vec::new();
+        let mut out: Vec<(Range<usize>, &Mention)> = Vec::new();
         for (a, b, s) in self.spans() {
-            let Some(name) = s.mention.as_deref() else { continue };
+            let Some(m) = s.mention.as_deref() else { continue };
             match out.last_mut() {
-                // A mention restyled in part is split into runs: they are still one mention.
-                Some((r, prev)) if r.end == a && *prev == name => r.end = b,
-                _ => out.push((a..b, name)),
+                // A mention restyled in part is split into runs: they are still one mention. One
+                // beside it with the same name has a key of its own.
+                Some((r, prev)) if r.end == a && prev.name == m.name && prev.key == m.key => r.end = b,
+                _ => out.push((a..b, m)),
             }
         }
-        out
+        out.into_iter().map(|(r, m)| (r, m.name.as_str())).collect()
     }
 
     /// Drop empty/out-of-range runs and runs equal to the base style, and merge touching equal runs.
-    /// An @mention whose chars no longer read `@` and its name takes the base style again.
+    /// An @mention whose chars no longer read `@` and its name stops being one: its look goes, the
+    /// rest of its chars' formatting stays.
     pub fn normalize(&mut self) {
         let n = self.char_count();
+        // The base style covers whatever no run does, which is never one whole mention.
+        self.style.unmention();
         let base = self.style.clone();
         if self.runs.iter().any(|r| r.style.mention.is_some()) {
             let chars: Vec<char> = self.characters.chars().collect();
@@ -1008,7 +1054,7 @@ impl TextData {
                 .collect();
             for r in &mut self.runs {
                 if broken.iter().any(|b| b.contains(&r.start)) {
-                    r.style = base.clone();
+                    r.style.unmention();
                 }
             }
         }

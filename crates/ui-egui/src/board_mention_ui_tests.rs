@@ -58,4 +58,45 @@ fn escape_closes_the_picker_and_keeps_typing() {
     assert!(u.app.session.ds().unwrap().text_edit.is_some(), "Escape closed only the picker");
     press(&mut u, Key::Enter);
     assert_eq!(text(&u, t).characters, "Ask @a\n", "with the picker closed Enter types a new line");
+
+    // The dismissed `@` deleted and typed again at the same place offers names again.
+    for _ in 0..3 {
+        press(&mut u, Key::Backspace);
+    }
+    u.frame(vec![]);
+    assert_eq!(text(&u, t).characters, "Ask ");
+    u.frame(vec![Event::Text("@a".into())]);
+    u.frame(vec![]);
+    assert!(u.app.ui.board_mention.active(), "a new @ is not the dismissed one");
+}
+
+#[test]
+fn enter_right_after_a_mention_types_a_new_line() {
+    let (mut u, t) = typing();
+    u.app.session.execute("board.mention", &json!({"name": "Ann Lee"})).unwrap();
+    let after = "Ask @Ann Lee".chars().count();
+    figcraft_engine::textedit::set_caret(&mut u.app.session, after, false).unwrap();
+    u.frame(vec![]);
+    assert!(!u.app.ui.board_mention.active(), "a mention's @ starts no query");
+    press(&mut u, Key::Enter);
+    let td = text(&u, t);
+    assert_eq!(td.characters, "Ask @Ann Lee\n ");
+    assert_eq!(td.mentions().into_iter().map(|(_, n)| n).collect::<Vec<_>>(), ["Ann Lee"], "the mention is left as it was");
+}
+
+#[test]
+fn a_peer_renamed_while_the_picker_is_open_is_offered_by_the_new_name() {
+    let (mut h, _) = crate::live_tests::Harness::new();
+    h.app.session.execute("file.newBoard", &json!({})).unwrap();
+    h.joined();
+    h.sync();
+    let s = &mut h.app.session;
+    let t = NodeId(s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": ""})).unwrap()["text"].as_u64().unwrap());
+    figcraft_engine::textedit::begin(s, t, Some(0), false).unwrap();
+    figcraft_engine::textedit::insert(s, "@ha").unwrap();
+    h.frames(2);
+    assert_eq!(h.app.ui.board_mention.names(), ["Hana"], "the person in the live session");
+    h.app.session.live_mut().unwrap().peers.get_mut(&1).unwrap().name = "Hanako".into();
+    h.frames(2);
+    assert_eq!(h.app.ui.board_mention.names(), ["Hanako"]);
 }

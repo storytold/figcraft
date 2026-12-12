@@ -153,3 +153,84 @@ fn the_people_offered_are_those_in_comments_and_the_names_already_mentioned() {
     }
     assert!(!names.contains(&"ADA"), "once each in any case: {names:?}");
 }
+
+#[test]
+fn pasting_a_whole_mention_keeps_it_one_and_a_part_of_one_is_plain_text() {
+    let mut s = board();
+    let (_, from) = sticky(&mut s, "");
+    s.execute("board.mention", &json!({"id": from, "name": "Ada"})).unwrap();
+    let copy = |s: &mut Session, a: usize, b: usize| {
+        textedit::begin(s, from, Some(a), false).unwrap();
+        textedit::set_caret(s, b, true).unwrap();
+        let rich = textedit::selected_rich_text(s).unwrap();
+        textedit::end(s).unwrap();
+        rich
+    };
+    let paste = |s: &mut Session, rich: &textedit::RichText| {
+        let (_, t) = sticky(s, "");
+        textedit::begin(s, t, Some(0), false).unwrap();
+        textedit::insert_rich(s, rich).unwrap();
+        textedit::insert(s, "!").unwrap();
+        textedit::end(s).unwrap();
+        t
+    };
+    // The whole mention, alone in an empty sticky: still a mention, and what is typed after it isn't.
+    let whole = copy(&mut s, 0, 4);
+    let t = paste(&mut s, &whole);
+    let td = text(&s, t);
+    assert_eq!((td.characters.as_str(), td.mentions()), ("@Ada!", vec![(0..4, "Ada")]));
+    assert_eq!(td.style_at(4), &td.style, "the ! is plain");
+    assert!(td.style.mention.is_none(), "the mention is a run, not the text's own style");
+    // A part of it is plain text.
+    let part = copy(&mut s, 0, 3);
+    let t = paste(&mut s, &part);
+    let td = text(&s, t);
+    assert_eq!((td.characters.as_str(), td.mentions().len()), ("@Ad!", 0));
+    assert!(td.style_at(0).weight() == td.style.weight(), "with no mention's look");
+}
+
+#[test]
+fn two_mentions_of_one_name_side_by_side_stay_two() {
+    let mut s = board();
+    let (note, t) = sticky(&mut s, "");
+    s.execute("board.mention", &json!({"id": note, "name": "Ada"})).unwrap();
+    s.execute("board.mention", &json!({"id": note, "name": "Ada"})).unwrap();
+    textedit::begin(&mut s, t, Some(5), false).unwrap();
+    textedit::key(&mut s, "Backspace", false, false, false).unwrap();
+    let td = text(&s, t);
+    assert_eq!((td.characters.as_str(), td.mentions()), ("@Ada@Ada", vec![(0..4, "Ada"), (4..8, "Ada")]));
+}
+
+#[test]
+fn a_mention_edited_away_keeps_the_rest_of_its_formatting() {
+    let mut td = TextData::new("@Ada");
+    let plain = td.style.clone();
+    td.mark_mention(0, 4, "Ada", |st| {
+        st.fills = Some(vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)]);
+        st.set_font_style("Bold");
+    });
+    td.restyle(1, 3, |st| st.font_size = 40.0);
+    td.replace_range(2, 3, "x");
+    assert_eq!((td.characters.as_str(), td.mentions().len()), ("@Axa", 0));
+    let (a, b) = (td.style_at(0), td.style_at(1));
+    assert_eq!((&a.fills, &a.font_style, a.font_size), (&plain.fills, &plain.font_style, plain.font_size), "the look went");
+    assert_eq!((&b.fills, &b.font_style, b.font_size), (&plain.fills, &plain.font_style, 40.0), "the size set on part of it stays");
+}
+
+#[test]
+fn a_connectors_label_being_typed_in_takes_the_mention_and_a_lone_at_stays() {
+    let mut s = board();
+    let a = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0})).unwrap(), "id");
+    let b = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 400, "y": 0})).unwrap(), "id");
+    let c = id(&s.execute("board.connector", &json!({"from": a, "to": b, "label": "for "})).unwrap(), "id");
+    let label = crate::board::label_of(s.doc().unwrap(), c).and_then(|l| text_of(s.doc().unwrap(), l)).unwrap();
+    textedit::begin(&mut s, label, Some(4), false).unwrap();
+    textedit::insert(&mut s, "@an").unwrap();
+    s.execute("board.mention", &json!({"id": c, "name": "Ann"})).unwrap();
+    textedit::end(&mut s).unwrap();
+    assert_eq!(text(&s, label).characters, "for @Ann ", "in place of the @ typed, not at the end");
+
+    let (note, t) = sticky(&mut s, "@");
+    s.execute("board.mention", &json!({"id": note, "name": "Bo"})).unwrap();
+    assert_eq!(text(&s, t).characters, "@ @Bo", "the @ the sticky held stays");
+}

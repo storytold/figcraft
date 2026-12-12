@@ -46,6 +46,17 @@ fn object_of(doc: &Document, text: NodeId) -> NodeId {
     }
 }
 
+/// The text layer of `id`: itself when it is one, a connector's label's text, else a board
+/// object's text.
+fn text_target(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let n = doc.node(id)?;
+    match (&n.kind, &n.board) {
+        (NodeKind::Text(_), _) => Some(id),
+        (_, Some(BoardItem::Connector(_))) => label_of(doc, id).and_then(|l| text_of(doc, l)),
+        _ => text_of(doc, id),
+    }
+}
+
 /// `board.mention`: while typing, the mention goes in place of the selection or the `@query` before
 /// the caret; otherwise at the end of `id`'s text (a connector without a label gets one).
 pub(super) fn mention_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -54,7 +65,7 @@ pub(super) fn mention_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let name = name_param(cmd, p)?;
     let id = opt_id(cmd, p, "id")?;
     let edited = s.ds()?.text_edit.as_ref().map(|t| t.id);
-    let editing = edited.filter(|t| id.is_none_or(|i| i == *t || s.doc().ok().and_then(|d| text_of(d, i)) == Some(*t)));
+    let editing = edited.filter(|t| id.is_none_or(|i| s.doc().is_ok_and(|d| text_target(d, i) == Some(*t))));
     let code = |doc: &Document, t: NodeId| if is_code_text(doc, t) { Err(bad(cmd, "code blocks take no mentions")) } else { Ok(t) };
     if let Some(t) = editing {
         code(s.doc()?, t)?;
@@ -69,23 +80,21 @@ pub(super) fn mention_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     let doc = s.doc_mut()?;
-    let node = doc.get(target)?;
-    let text = match (&node.kind, &node.board) {
-        (NodeKind::Text(_), _) => target,
-        (_, Some(BoardItem::Connector(_))) => match label_of(doc, target).and_then(|l| text_of(doc, l)) {
-            Some(t) => t,
-            None => {
-                let label = set_label(doc, target, "@")?;
-                label.and_then(|l| text_of(doc, l)).ok_or_else(|| bad(cmd, "the connector's label couldn't be made"))?
-            }
-        },
-        _ => text_of(doc, target).ok_or_else(|| bad(cmd, "`id` is a sticky, shape, text or connector"))?,
+    let is_connector = matches!(doc.get(target)?.board, Some(BoardItem::Connector(_)));
+    let (text, made) = match text_target(doc, target) {
+        Some(t) => (t, false),
+        // A connector without a label gets one, holding a bare `@` the mention then replaces.
+        None if is_connector => {
+            let label = set_label(doc, target, "@")?;
+            (label.and_then(|l| text_of(doc, l)).ok_or_else(|| bad(cmd, "the connector's label couldn't be made"))?, true)
+        }
+        None => return Err(bad(cmd, "`id` is a sticky, shape, text or connector")),
     };
     code(doc, text)?;
     let NodeKind::Text(t) = &mut doc.get_mut(text)?.kind else { return Err(bad(cmd, "that has no text")) };
-    // A new label holds the bare `@` the mention replaces.
-    if t.characters == "@" {
-        t.replace_range(0, 1, "");
+    if made {
+        let n = t.char_count();
+        t.replace_range(0, n, "");
     }
     let mut at = t.char_count();
     if t.characters.chars().next_back().is_some_and(|c| !c.is_whitespace()) {
