@@ -1629,6 +1629,13 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   isn't the last still asks, and so does a quit when the app can't keep recovery copies
   (Preferences then says so). The message at the next start says the files are from the app's
   last run, whether it quit or stopped unexpectedly.
+- `pref.followSpotlight {on?}`: someone starting a spotlight in a live session takes your view and
+  page along (on by default). Off, your view and page stay where they are; the spotlight still
+  shows (`spotlight` in `collab.peers`, the canvas banner) and `collab.follow {client}` or the
+  banner's Follow follows it by hand (that follow ends with the spotlight, or when someone else's
+  spotlight takes over); a follow of the presenter you had before their spotlight started outlasts
+  it. A value of `on` that isn't on or off is refused and changes nothing. The
+  browser keeps the setting across reloads.
 - `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
   `session` it restores the last run's session when this run started without it (else the one kept
   with the preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?,
@@ -2757,7 +2764,8 @@ only: a host stops hosting it, a guest leaves it.
   `collab.peers`.
 - `collab.spotlight {on?}` (no `on`: switch) asks everyone in the session to follow your view and
   page; people who join later follow too, and anyone who pans or zooms stops following (the
-  spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
+  spotlight goes on; they can follow again). People with `pref.followSpotlight` off stay where they
+  are and can follow by hand. Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
 - `collab.highFive {peer}` → `{peer, name, answers}` raises your hand at your cursor to `peer`

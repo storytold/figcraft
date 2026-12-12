@@ -970,6 +970,15 @@ pub fn status(resp: &Response, label: &str, description: &str) {
     });
 }
 
+/// A message screen readers speak when it appears or changes (a polite live region), without
+/// taking the keyboard: a toast.
+pub fn announce(resp: &Response, text: &str) {
+    node(resp, text, |n| {
+        n.set_role(Role::Status);
+        n.set_live(accesskit::Live::Polite);
+    });
+}
+
 /// A tab, selected when it's the one shown.
 pub fn tab(resp: &Response, label: &str, selected: bool) {
     node(resp, label, |n| {

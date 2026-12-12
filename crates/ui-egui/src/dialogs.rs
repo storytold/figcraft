@@ -296,6 +296,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
                     (tr("Scroll wheel changes number fields"), prefs.wheel_steps_fields, "pref.wheelStepsFields"),
                     (tr("Reduce motion"), prefs.reduce_motion, "pref.reduceMotion"),
+                    (tr("Follow when someone spotlights"), prefs.follow_spotlight, "pref.followSpotlight"),
                 ] {
                     if crate::widgets::checkbox(ui, val, label) {
                         toggles.push(cmd);

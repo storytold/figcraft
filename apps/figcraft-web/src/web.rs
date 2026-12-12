@@ -16,6 +16,9 @@ const MUSIC_KEY: &str = "figcraft.timerMusic";
 /// The local storage key your own keyboard shortcuts are kept under ([`crate::kept`]): a shortcuts
 /// file, as Save… in the Keyboard shortcuts panel writes it.
 const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
+/// The local storage key whether a spotlight takes your view along is kept under
+/// ([`crate::kept`]): `"true"` or `"false"`.
+const FOLLOW_SPOTLIGHT_KEY: &str = "figcraft.followSpotlight";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
 /// base64 `.figcraft` files.
 const RECOVERY_KEY: &str = "figcraft.recovery";
@@ -107,6 +110,10 @@ pub fn start() {
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
                     crate::kept::restore_timer_music(&mut session, local_storage().and_then(|s| s.get_item(MUSIC_KEY).ok().flatten()));
+                    crate::kept::restore_follow_spotlight(
+                        &mut session,
+                        local_storage().and_then(|s| s.get_item(FOLLOW_SPOTLIGHT_KEY).ok().flatten()),
+                    );
                     // Before the app is made, so the menus and the canvas start with your keys.
                     let shortcuts_left_out =
                         crate::kept::restore_shortcuts(&mut session, local_storage().and_then(|s| s.get_item(SHORTCUTS_KEY).ok().flatten()));
@@ -121,6 +128,7 @@ pub fn start() {
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
                     let music = crate::kept::KeptTimerMusic::new(&session.prefs);
+                    let follow_spotlight = session.prefs.follow_spotlight;
                     let mut fig = FigApp::new(
                         session,
                         Box::new(WebServices {
@@ -129,6 +137,7 @@ pub fn start() {
                             host: app_bridge.clone(),
                             shortcuts,
                             music,
+                            follow_spotlight,
                             sound: crate::sound::WebSound::new(),
                         }),
                     );
@@ -382,6 +391,9 @@ struct WebServices {
     shortcuts: crate::kept::KeptShortcuts,
     /// The timer music the storage holds as far as this page knows: only a change here is written.
     music: crate::kept::KeptTimerMusic,
+    /// Whether a spotlight takes your view along, as the storage holds it as far as this page
+    /// knows: only a change here is written.
+    follow_spotlight: bool,
     /// The board timer's music ([`crate::sound`]).
     sound: crate::sound::WebSound,
 }
@@ -484,15 +496,21 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name, your timer music and your own shortcuts are kept ([`crate::kept`]): the rest
-    /// starts afresh with each page.
+    /// Only your name, your timer music, your own shortcuts and whether you follow spotlights are
+    /// kept ([`crate::kept`]): the rest starts afresh with each page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
         let Some(storage) = local_storage() else { return };
         if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
         }
-        // The music and the shortcuts only when they changed in this page: another tab may have
-        // kept newer ones.
+        // The music, the spotlight choice and the shortcuts only when they changed in this page:
+        // another tab may have kept newer ones.
+        if prefs.follow_spotlight != self.follow_spotlight {
+            match storage.set_item(FOLLOW_SPOTLIGHT_KEY, &prefs.follow_spotlight.to_string()) {
+                Ok(()) => self.follow_spotlight = prefs.follow_spotlight,
+                Err(e) => log::warn!("couldn't keep whether you follow spotlights: {e:?}"),
+            }
+        }
         if let Some(music) = self.music.changed(prefs) {
             match storage.set_item(MUSIC_KEY, &music) {
                 Ok(()) => self.music.written(music),
