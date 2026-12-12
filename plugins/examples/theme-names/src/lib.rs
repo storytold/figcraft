@@ -1449,34 +1449,30 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                 // A selected root on the page itself has the page as its parent: the
                 // sweep lists descendants only, so it never appears as anyone's child
                 // there — consult the page's own children directly for the leftovers.
-                // The list cached above is reused when the first read earned it; only
-                // a capture whose first read failed/malformed fetches here (with the
-                // page's name, cached alongside for the descent seeding below).
+                // Only when the page-first read failed/malformed (no cache) does that
+                // consultation fetch here (with the page's name, cached alongside for
+                // the descent seeding below). When the first read succeeded, pass 1
+                // already scanned the whole list: every root still unresolved is by
+                // construction not in it, and the sweep only removes roots — a second
+                // clone-and-scan of the list could only re-prove that, so it is
+                // skipped outright and the leftovers go straight to the descent.
                 if !unresolved.is_empty()
+                    && page_children.is_none()
                     && let Some(page) = page
+                    && let Ok(node) = engine("node.get", &json!({"id": page, "fields": ["name", "children"]}))
                 {
-                    let page_list = match page_children.clone() {
-                        Some(list) => Some(list),
-                        None => engine("node.get", &json!({"id": page, "fields": ["name", "children"]})).ok().map(|node| {
-                            let name = node["name"].as_str().unwrap_or_default().to_string();
-                            let kids: Vec<u64> =
-                                node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
-                            swept_names.insert(page, name.clone());
-                            page_children = Some((name.clone(), kids.clone()));
-                            (name, kids)
-                        }),
-                    };
-                    if let Some((_, kids)) = page_list {
-                        let mut resolved_any = false;
-                        for kid in &kids {
-                            if unresolved.remove(kid) {
-                                parents.insert(*kid, page);
-                                resolved_any = true;
-                            }
+                    swept_names.insert(page, node["name"].as_str().unwrap_or_default().to_string());
+                    let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+                    page_children = Some((node["name"].as_str().unwrap_or_default().to_string(), kids.clone()));
+                    let mut resolved_any = false;
+                    for kid in &kids {
+                        if unresolved.remove(kid) {
+                            parents.insert(*kid, page);
+                            resolved_any = true;
                         }
-                        if resolved_any {
-                            children_lists.push((page, kids));
-                        }
+                    }
+                    if resolved_any {
+                        children_lists.push((page, kids));
                     }
                 }
                 // Still unresolved (past the sweep's fetch limit): descend from the
