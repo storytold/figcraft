@@ -308,14 +308,18 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
     }
 }
 
-/// Stamp `id`, sorted into a section or group and let go on object `on` in another layer, goes
-/// just above it there, where it shows (it keeps its place on the board).
+/// Stamp `id`, sorted into a section or group and let go on object `on` in another layer, or in
+/// its own one but painted over it, goes just above it there, where it shows (it keeps its place
+/// on the board).
 fn lift_above(doc: &mut Document, id: NodeId, on: NodeId) {
     let (Some(from), Some(to)) = (doc.node(id).and_then(|n| n.parent), doc.node(on).and_then(|n| n.parent)) else { return };
-    if from == to || on == from || figcraft_doc::stamp_search_root(doc, from) == from {
+    if on == from || figcraft_doc::stamp_search_root(doc, from) == from {
         return;
     }
-    let Some(at) = doc.index_in_parent(on) else { return };
+    let (Some(at), Some(own)) = (doc.index_in_parent(on), doc.index_in_parent(id)) else { return };
+    if from == to && own > at {
+        return;
+    }
     if doc.reparent(id, to, Some(at + 1)).is_err() {
         return;
     }
