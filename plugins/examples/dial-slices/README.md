@@ -84,7 +84,13 @@ Notes on the mapping:
 - At most 10,000 layers are listed per run, and page discovery returns at most
   10,000 FRAMEs (`truncated` says when either budget was hit, so the manifest
   never claims completeness it did not earn); each layer is read with one
-  targeted `node.get`, never one whole-frame read.
+  targeted `node.get`, never one whole-frame read. Root discovery reads are
+  light (name/type/bounds only, no paint fields), so a wide frame's immediate
+  children cannot inflate the discovery reply. One residual: a very wide
+  container's *own* targeted read still serializes its immediate children's
+  requested fields at depth 1 — an extremely wide, paint-heavy container can
+  hit the host's 16 MiB reply limit and abort the run with a host error (no
+  manifest is saved) even under the layer cap.
 - Local bounds are frame-relative by world-coordinate difference and describe
   the local box, not the painted area (see the mapping note above); rotated
   layers report their world axis-aligned bounds, so offsets for rotated pieces

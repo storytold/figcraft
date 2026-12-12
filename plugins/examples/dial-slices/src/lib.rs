@@ -91,10 +91,22 @@ fn corner_supported(ty: &str) -> bool {
     matches!(ty, "RECTANGLE" | "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE" | "SECTION")
 }
 
+/// A light read for discovery/root nodes: name, type, local bounds and child
+/// ids only — no paint fields, so a wide frame's many immediate children cannot
+/// inflate this reply with per-child paint detail (each child is re-read
+/// targetedly, with its own paint inputs, when the walk reaches it).
+fn read_light(engine: EngineCall, id: u64) -> Result<(String, String, Option<Bounds>, Vec<u64>)> {
+    let node = engine("node.get", &json!({"id": id, "fields": ["name", "type", "absoluteBounds"]}))?;
+    let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+    Ok((node["name"].as_str().unwrap_or_default().to_string(), node["type"].as_str().unwrap_or_default().to_string(), bounds_of(&node), kids))
+}
+
 /// One targeted read: name, type, local bounds and the stroke/effect inputs of
 /// the tight-estimate ride along in a single `node.get`, whose children ids
 /// (always serialized at this depth) drive the walk — no single devouring read
-/// of a whole frame.
+/// of a whole frame. (A very wide container's own read still serializes its
+/// immediate children's requested fields at depth 1; root discovery avoids
+/// that via `read_light`, and the README documents the residual limit.)
 fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
     let node = engine(
         "node.get",
@@ -374,7 +386,7 @@ fn discover_roots(engine: EngineCall, selection: &[u64]) -> Result<(Vec<RootInfo
         let mut roots = Vec::new();
         let mut skipped_non_frame = 0;
         for &id in selection {
-            let (name, ty, bounds, kids, ..) = read_node(engine, id)?;
+            let (name, ty, bounds, kids) = read_light(engine, id)?;
             if ty == "FRAME" {
                 roots.push(RootInfo { id, name, bounds, kids });
             } else {
@@ -388,7 +400,7 @@ fn discover_roots(engine: EngineCall, selection: &[u64]) -> Result<(Vec<RootInfo
     let discovery_truncated = found["total"].as_u64().is_some_and(|total| total > ids.len() as u64);
     let mut roots = Vec::new();
     for id in ids {
-        let (name, ty, bounds, kids, ..) = read_node(engine, id)?;
+        let (name, ty, bounds, kids) = read_light(engine, id)?;
         if ty == "FRAME" && is_dial_frame_name(&name) {
             roots.push(RootInfo { id, name, bounds, kids });
         }
@@ -739,6 +751,23 @@ mod tests {
     /// Extra `node.get` reply fields per layer (stroke/effects fixtures), merged
     /// into that layer's reply object.
     static FAKE_EXTRAS: std::sync::LazyLock<Mutex<HashMap<u64, Value>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    /// How many fake `node.get` calls asked for paint fields (`effects`): discovery
+    /// reads must be light, so only walked layers may count here.
+    static FAKE_FULL_READS: Mutex<usize> = Mutex::new(0);
+
+    fn reset_full_reads() {
+        match FAKE_FULL_READS.lock() {
+            Ok(mut guard) => *guard = 0,
+            Err(poisoned) => *poisoned.into_inner() = 0,
+        }
+    }
+
+    fn full_read_count() -> usize {
+        match FAKE_FULL_READS.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
     static SAVED: Mutex<Option<(String, String, Vec<u8>)>> = Mutex::new(None);
 
     fn fake_seed(mode: u8) {
@@ -1084,6 +1113,7 @@ mod tests {
         if let Ok(mut guard) = FAKE_EXTRAS.lock() {
             *guard = extras
         }
+        reset_full_reads();
         if let Ok(mut guard) = SAVED.lock() {
             *guard = None
         }
@@ -1115,6 +1145,12 @@ mod tests {
             }
             "node.get" => {
                 let id = params["id"].as_u64().unwrap_or_default();
+                if params["fields"].as_array().is_some_and(|f| f.iter().any(|v| v.as_str() == Some("effects"))) {
+                    match FAKE_FULL_READS.lock() {
+                        Ok(mut guard) => *guard += 1,
+                        Err(poisoned) => *poisoned.into_inner() += 1,
+                    }
+                }
                 // Single-node lookups only (no whole-map clone per read — the
                 // overflow fixtures read ~10,000 nodes through here).
                 let found = FAKE_NODES.lock().map(|g| g.get(&id).cloned()).unwrap_or_default();
@@ -1169,6 +1205,7 @@ mod tests {
         let result = run_fake(fake_engine, fake_save, &[60], true);
         assert_eq!(result["frames"].as_u64(), Some(1));
         assert_eq!(result["layers"].as_u64(), Some(4));
+        assert_eq!(full_read_count(), 4, "root discovery stayed light: only the 4 walked layers paid a paint read");
         let manifest = saved_json();
         let frame = &manifest["frames"][0];
         assert_eq!(frame["name"], "S01_ACTIVE");
