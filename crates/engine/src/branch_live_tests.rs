@@ -1542,6 +1542,60 @@ fn a_download_while_a_merge_waits_leaves_the_merge_unsaved() {
 }
 
 #[test]
+fn a_download_acknowledged_after_the_merge_is_accepted_leaves_the_merge_unsaved() {
+    let (mut s, script, mut server, peer, _, frame, rect) = merge_waiting();
+    ok(&mut s, "file.saveAs", json!({"data":true}));
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal", "accepted");
+    ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"Later"}}));
+    ok(&mut s, "file.markSaved", json!({}));
+    let ds = s.ds().unwrap();
+    assert!(ds.is_dirty(), "the download held neither the merge nor the later edit");
+    assert_ne!(ds.saved_doc.node(rect).unwrap().name, "Proposal");
+}
+
+#[test]
+fn a_session_ending_during_a_gesture_leaves_no_way_back_to_the_merge() {
+    let (mut s, script, _server, _peer, _, frame, rect) = merge_waiting();
+    s.begin_interaction("Move").unwrap();
+    let props = serde_json::Map::from_iter([("x".to_string(), json!(40.0))]);
+    s.preview(|d, _| crate::cmd::props::apply("node.set", d, frame, &props)).unwrap();
+    push(&script, vec![Event::Status(crate::live::Status::Off)]);
+    s.live_poll();
+    s.cancel_interaction().unwrap();
+    assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
+    let path = temp_file("ended-in-gesture");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert_ne!(saved_name(&path, rect), "Proposal");
+}
+
+#[test]
+fn a_batch_that_leaves_and_fails_keeps_the_undecided_merge_out() {
+    let (mut s, _script, _server, _peer, id, _, rect) = merge_waiting();
+    let batch = |merge: Value| json!({"commands": [{"command": "collab.leave"}, {"command": "branch.merge", "params": {"id": merge}}]});
+    let err = s.execute("command.batch", &batch(id)).unwrap_err().to_string();
+    assert!(err.contains("after the batch"), "{err}");
+    assert!(s.execute("command.batch", &batch(json!("missing"))).is_err());
+    let path = temp_file("batch-left");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
+    assert_ne!(saved_name(&path, rect), "Proposal");
+}
+
+#[test]
+fn leaving_keeps_unacknowledged_review_notes_as_drafts() {
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":"Pat","note":"Check the spacing"}));
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "collab.leave", json!({}));
+    let drafts = ok(&mut s, "branch.reviewDrafts", json!({"id":id}));
+    assert_eq!(drafts[0][1]["note"], "Check the spacing");
+}
+
+#[test]
 fn a_peers_review_decision_is_unsaved_work_in_a_local_file() {
     use figcraft_collab::{BranchEvent, ServerMsg};
     use figcraft_doc::branch_review::{BranchReview, Decision};

@@ -478,7 +478,11 @@ impl Lives {
     /// End session `id` (stop hosting or leave) and forget it.
     pub(crate) fn end(&mut self, id: SessionId) -> Option<Live> {
         self.leave(id);
-        self.sessions.remove(&id)
+        let mut live = self.sessions.remove(&id);
+        if let Some(l) = live.as_mut() {
+            self.keep_unacknowledged_reviews(l);
+        }
+        live
     }
 
     /// Tell the link session `id` is over.

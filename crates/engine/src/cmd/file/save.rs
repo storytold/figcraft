@@ -50,6 +50,7 @@ pub fn file_bytes_at(ds: &DocState, path: &str) -> Result<Vec<u8>> {
 /// A document's file as it is at one moment, so the slow part of saving it (the thumbnail and the
 /// encoding) can run on another thread while editing goes on: [`encode`](Self::encode) there, then
 /// [`save`](Self::save) the bytes back on the session's thread.
+#[derive(Clone, Debug)]
 pub struct FileSnapshot {
     uid: u64,
     path: Option<String>,
@@ -245,11 +246,9 @@ fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Val
         let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
         let snapshot = FileSnapshot::of(ds);
         let bytes = snapshot.encode()?;
-        // Its delivery marks the design downloaded, not the tab's at that time (`file.markSaved`).
-        if let Some(p) = &mut ds.pending_merge {
-            p.downloaded = Some(snapshot.doc);
-        }
-        // The download can still be refused: the caller marks the file saved once it was delivered.
+        // The download can still be refused: the caller marks the file saved once it was delivered,
+        // as it was then, not as the tab is by that time (`file.markSaved`).
+        ds.download = Some(snapshot);
         let name = format!("{}.figcraft", ds.doc.name);
         let out = json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
         return Ok(with_font_warning(&ds.doc, out));
@@ -273,17 +272,15 @@ fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Res
     let bytes = snapshot.encode_at(Some(&path))?;
     write(&path, &bytes)?;
     let snapshot_doc = snapshot.doc.clone();
-    if let Some(p) = &mut ds.pending_merge {
-        // The tab keeps showing the undecided merge, which stays unsaved: the written design is
-        // what `mark_saved` marks.
-        p.downloaded = Some(snapshot.doc);
+    if ds.pending_merge.is_some() {
+        // The tab keeps showing the undecided merge, which stays unsaved.
         Arc::make_mut(&mut ds.doc).name.clone_from(&snapshot_doc.name);
     } else {
         ds.doc = snapshot.doc;
     }
     ds.path = Some(path.clone());
     ds.note_on_disk();
-    mark_saved(s, &json!({}))?;
+    mark_tab_saved(s, i)?;
     remember(s, &path);
     Ok(with_font_warning(&snapshot_doc, json!({"path": path, "bytes": bytes.len()})))
 }
@@ -302,19 +299,25 @@ fn with_font_warning(doc: &Document, mut out: Value) -> Value {
 pub(super) fn mark_saved(s: &mut Session, _: &Value) -> Result<Value> {
     let i = crate::branches::file_tab(s);
     let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
-    // While a merge waits for the server, the delivered file is the download's own design, which
-    // left the merge out: the tab still shows it unsaved. Nothing downloaded since: nothing to mark.
-    if let Some(p) = &mut ds.pending_merge {
-        let Some(delivered) = p.downloaded.take() else { return Ok(json!({"saved": false})) };
-        ds.mark_saved();
-        ds.saved_doc = delivered;
-    } else {
-        ds.mark_saved();
+    // A download is saved as it was taken: edits, server decisions and checkpoints since stay
+    // unsaved; nothing is when the tab was saved, reverted or given another path meanwhile.
+    if let Some(download) = ds.download.take() {
+        return Ok(json!({"saved": download.delivered(s)}));
     }
+    Ok(json!({"saved": mark_tab_saved(s, i)?}))
+}
+
+/// Tab `i`'s file as it is now was written. While a merge waits for the server that is only the
+/// design without it ([`DocState::saved_design`]); none (false) while an edit needs the merge.
+fn mark_tab_saved(s: &mut Session, i: usize) -> Result<bool> {
+    let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
+    let Ok(saved) = ds.saved_design() else { return Ok(false) };
+    ds.mark_saved();
+    ds.saved_doc = saved;
     ds.revision += 1;
     let uid = ds.uid;
     branch_tabs_saved(s, uid);
-    Ok(json!({"saved": true}))
+    Ok(true)
 }
 
 /// A native save's checks and snapshot, taken on the session's thread so the slow part (the

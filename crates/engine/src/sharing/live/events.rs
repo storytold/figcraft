@@ -630,16 +630,11 @@ impl Session {
     pub(super) fn live_fail(&mut self, id: SessionId, reason: String) {
         log::warn!("live session: {reason}");
         self.live.leave(id);
-        if let Some(live) = self.live.sessions.get_mut(&id) {
-            let main = live.doc_uid;
-            let pending = std::mem::take(&mut live.pending_reviews);
+        if let Some(mut live) = self.live.sessions.remove(&id) {
+            self.live.keep_unacknowledged_reviews(&mut live);
             live.strand();
             live.status = Status::Failed { reason: reason.clone() };
-            if let Some(main) = main {
-                for (branch, reviews) in pending {
-                    self.keep_review_drafts(main, &branch, reviews);
-                }
-            }
+            self.live.sessions.insert(id, live);
         }
         self.message = Some(reason);
     }

@@ -73,6 +73,23 @@ fn from_status(s: BranchStatus) -> BranchState {
     }
 }
 
+impl super::Lives {
+    fn keep_review_drafts(&mut self, main: u64, id: &str, pending: impl IntoIterator<Item = PendingReview>) {
+        for p in pending {
+            self.review_drafts.entry((main, id.to_owned())).or_default().push((p.reviewer, p.review));
+        }
+    }
+
+    /// A session that is over (left, or failed for good) keeps the notes the server never
+    /// acknowledged as drafts.
+    pub(super) fn keep_unacknowledged_reviews(&mut self, live: &mut super::Live) {
+        let Some(main) = live.doc_uid else { return };
+        for (id, pending) in std::mem::take(&mut live.pending_reviews) {
+            self.keep_review_drafts(main, &id, pending);
+        }
+    }
+}
+
 impl Session {
     /// Whether branch `id` of document `uid` is synced with the live session's server.
     pub(crate) fn live_branch_shared(&self, uid: u64, id: &str) -> bool {
@@ -93,9 +110,7 @@ impl Session {
     }
 
     pub(super) fn keep_review_drafts(&mut self, main: u64, id: &str, pending: impl IntoIterator<Item = PendingReview>) {
-        for p in pending {
-            self.live.review_drafts.entry((main, id.to_owned())).or_default().push((p.reviewer, p.review));
-        }
+        self.live.keep_review_drafts(main, id, pending);
     }
 
     /// Shared decisions become visible on server confirmation, in the same order for all peers.
@@ -257,10 +272,20 @@ impl Session {
         }
     }
 
+    /// Document `uid` shows a merge whose session is gone and that wasn't undone yet.
+    pub(crate) fn live_merge_left_undecided(&self, uid: u64) -> bool {
+        self.docs.iter().any(|d| d.uid == uid && d.pending_merge.is_some()) && self.live.doc(uid).is_none()
+    }
+
     /// Tab `i` left its session while the server still had its merge to decide.
     fn merge_left_undecided(&mut self, i: usize) {
         let ds = &mut self.docs[i];
-        // The merge is rolled back in the design itself: previews shown over it end first.
+        // The merge is rolled back in the design itself: a gesture under way is cancelled (its
+        // start still holds the merge) and previews shown over it end first.
+        if let Some(gesture) = ds.interaction.take() {
+            ds.doc = gesture.doc;
+            ds.selection = gesture.selection;
+        }
         if let Some(base) = ds.text_preview.take() {
             ds.doc = base;
         }

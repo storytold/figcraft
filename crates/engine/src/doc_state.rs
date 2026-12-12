@@ -11,8 +11,6 @@ pub(crate) struct PendingMerge {
     pub(crate) before: Arc<Document>,
     /// The main file as the merge showed it.
     pub(crate) merged: Arc<Document>,
-    /// The design of the last download (`file.saveAs {data: true}`): what `file.markSaved` marks.
-    pub(crate) downloaded: Option<Arc<Document>>,
 }
 
 /// One undo step.
@@ -252,6 +250,9 @@ pub struct DocState {
     pub(crate) versions_changed: bool,
     /// A shared branch merge shown here that the session's server hasn't decided yet.
     pub(crate) pending_merge: Option<PendingMerge>,
+    /// The file of the last download (`file.saveAs {data: true}`): what `file.markSaved` marks
+    /// once the caller delivered it.
+    pub(crate) download: Option<cmd::file::FileSnapshot>,
     /// A version shown in place of the document (read-only).
     pub preview: Option<VersionPreview>,
     /// The document under a live text preview (a hovered font family or style, text style or
@@ -351,6 +352,7 @@ impl DocState {
             branch_of: None,
             versions_changed: false,
             pending_merge: None,
+            download: None,
             preview: None,
             text_preview: None,
             focus: None,

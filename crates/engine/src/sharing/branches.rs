@@ -185,8 +185,11 @@ pub struct ConflictRow {
 /// state) covers the branch. Runs before every command.
 pub(crate) fn sync(s: &mut Session) {
     // A merge a session since left never decided goes before anything acts on the file (every
-    // command syncs first, outside its rollback).
-    s.live_merges_decided();
+    // command syncs first, outside its rollback). Not inside a batch or group: its own checkpoint
+    // could bring the merge back without its record.
+    if s.exec_depth <= 1 && s.group_depth == 0 {
+        s.live_merges_decided();
+    }
     if !s.docs.iter().any(|d| d.branch_of.is_some()) {
         return;
     }
@@ -522,6 +525,10 @@ fn resolutions(cmd: &str, p: &Value) -> Result<BTreeMap<String, Side>> {
 fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     let cmd = if from == Side::Branch { "branch.merge" } else { "branch.updateFromMain" };
     let (mi, bi) = locate(s, cmd, string(p, "id").as_deref())?;
+    // A session left inside this batch or group: its undecided merge is undone once that ends.
+    if s.docs.get(mi).is_some_and(|m| s.live_merge_left_undecided(m.uid)) {
+        return Err(disabled(cmd, "the live session was left before the server decided a merge: run this again after the batch"));
+    }
     let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
     let main_uid = m.uid;
     let (id, state) = m.branches.get(bi).map(|b| (b.id.clone(), b.state)).ok_or(EngineError::NoDocument)?;
@@ -622,7 +629,7 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         let before = m.doc.clone();
         show(m, doc);
         if guarded {
-            m.pending_merge = Some(crate::doc_state::PendingMerge { branch: id.clone(), before, merged: m.doc.clone(), downloaded: None });
+            m.pending_merge = Some(crate::doc_state::PendingMerge { branch: id.clone(), before, merged: m.doc.clone() });
         } else {
             let name = &m.branches[bi].name;
             crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
