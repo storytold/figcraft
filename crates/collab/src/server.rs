@@ -261,6 +261,12 @@ pub struct SessionState {
     /// Absent in states saved before deleted layers' tokens were tracked.
     #[serde(default)]
     pub deleted_guids: BTreeMap<NodeId, NodeGuid>,
+    /// Branch id → the generation tokens of that branch's deleted layers: a layer created and
+    /// deleted on a branch leaves no trace in either wire diff, so without this its token (and
+    /// its deleted-id allowance for a restoration) would not survive a save/restore.
+    /// Absent (empty) in states saved before branch tombstones were tracked.
+    #[serde(default)]
+    pub branch_deleted_guids: BTreeMap<String, BTreeMap<NodeId, NodeGuid>>,
 }
 
 impl Server {
@@ -317,6 +323,12 @@ impl Server {
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
             branch_versions: self.branches.iter().map(|b| BranchHistory { branch: b.id.clone(), versions: wire_versions(b) }).collect(),
+            branch_deleted_guids: self
+                .branches
+                .iter()
+                .filter(|b| !b.deleted_guids.is_empty())
+                .map(|b| (b.id.clone(), b.deleted_guids.clone()))
+                .collect(),
         })
     }
 
@@ -369,6 +381,14 @@ impl Server {
                     // A version that no longer applies is left out, not the rest of the state.
                     let _ = b.add_version(v);
                 }
+            }
+        }
+        // Branch tombstones saved alongside the diffs: their ids also rejoin the deleted set
+        // (a layer created and deleted on the branch is in neither diff after compaction).
+        for (id, guids) in state.branch_deleted_guids {
+            if let Some(b) = server.branches.iter_mut().find(|b| b.id == id) {
+                b.deleted.extend(guids.keys().copied());
+                b.deleted_guids.extend(guids);
             }
         }
         Ok(server)
@@ -1281,6 +1301,22 @@ impl Server {
         Some(entries)
     }
 
+    /// Give tokenless restoration creations their tombstone tokens (see `deleted_guids` on the
+    /// main session and on [`BranchData`]): the identity a deleted layer had is rejoined before
+    /// the creation applies, so replicas keep it instead of deriving a new one. Creations that
+    /// carry their token are untouched.
+    fn inject_tombstone_guids(changes: &mut [Change], tombstones: &BTreeMap<NodeId, NodeGuid>) {
+        for c in changes.iter_mut() {
+            if let Change::Create { id, props, .. } = c
+                && !props.iter().any(|(p, _)| *p == Prop::Guid)
+                && let Some(g) = tombstones.get(id).copied()
+                && let Ok(v) = Json::of(&g)
+            {
+                props.push((Prop::Guid, v));
+            }
+        }
+    }
+
     fn apply_branch(&self, replica: &Replica, changes: &[Change]) -> Option<(Replica, Vec<NodeId>, BTreeMap<NodeId, NodeGuid>)> {
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
@@ -1315,7 +1351,7 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let Some((base, _, base_guids)) = self.apply_branch(&self.state, &base_diff) else {
+        let Some((base, base_deleted, base_guids)) = self.apply_branch(&self.state, &base_diff) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
@@ -1323,7 +1359,7 @@ impl Server {
         {
             return self.branch_reject(from, &id, "branch uses an id outside your id space");
         }
-        let Some((head, _, head_guids)) = self.apply_branch(&base, &head_diff) else {
+        let Some((head, head_deleted, head_guids)) = self.apply_branch(&base, &head_diff) else {
             return self.branch_reject(from, &id, "branch edits couldn't be applied");
         };
         if self.branch_entries_ok(from, base.document(), &head_diff, head.document(), &[self.state.document()], None).is_none() {
@@ -1339,7 +1375,10 @@ impl Server {
             base,
             base_rev: 0,
             head,
-            deleted: BTreeSet::new(),
+            // Deleted ids from both diffs start the tombstone set (a base layer the head diff
+            // deletes included): starting empty would let the next unrelated edit's prune drop
+            // its captured token before any restoration could rejoin it.
+            deleted: base_deleted.into_iter().chain(head_deleted).collect(),
             deleted_guids: base_guids.into_iter().chain(head_guids).collect(),
             removed: BTreeSet::new(),
             versions: Vec::new(),
@@ -1374,15 +1413,7 @@ impl Server {
         // broadcast and the journal all keep the deleted layer's identity; relays to peers
         // that can't decode the property strip it again (broadcast_branch filters per peer).
         let mut changes = changes.to_vec();
-        for c in &mut changes {
-            if let Change::Create { id, props, .. } = c
-                && !props.iter().any(|(p, _)| *p == Prop::Guid)
-                && let Some(g) = branch.deleted_guids.get(id).copied()
-                && let Ok(v) = Json::of(&g)
-            {
-                props.push((Prop::Guid, v));
-            }
-        }
+        Self::inject_tombstone_guids(&mut changes, &branch.deleted_guids);
         let Some((next, deleted, deleted_guids)) = self.apply_branch(&branch.head, &changes) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
@@ -1451,17 +1482,24 @@ impl Server {
         {
             return self.branch_reject(from, id, "branch update uses a node id outside your id space");
         }
-        let Some((next_base, _, base_guids)) = self.apply_branch(&branch.base, base_changes) else {
+        // As in `branch_edit`: a merge that resurrects a branch-deleted layer (conflict picked
+        // from main) arrives tokenless from an ordinary diff (a zero token is omitted there) —
+        // rejoin its tombstone token before applying, on base and head alike.
+        let mut base_changes = base_changes.to_vec();
+        let mut head_changes = head_changes.to_vec();
+        Self::inject_tombstone_guids(&mut base_changes, &branch.deleted_guids);
+        Self::inject_tombstone_guids(&mut head_changes, &branch.deleted_guids);
+        let Some((next_base, _, base_guids)) = self.apply_branch(&branch.base, &base_changes) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
-        let Some((next_head, deleted, head_guids)) = self.apply_branch(&branch.head, head_changes) else {
+        let Some((next_head, deleted, head_guids)) = self.apply_branch(&branch.head, &head_changes) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
         if self
             .branch_entries_ok(
                 from,
                 branch.base.document(),
-                base_changes,
+                &base_changes,
                 next_base.document(),
                 &[self.state.document(), branch.head.document()],
                 Some(&branch.removed),
@@ -1473,7 +1511,7 @@ impl Server {
         let Some(entries) = self.branch_entries_ok(
             from,
             branch.head.document(),
-            head_changes,
+            &head_changes,
             next_head.document(),
             &[self.state.document(), branch.base.document(), next_base.document()],
             Some(&branch.removed),
