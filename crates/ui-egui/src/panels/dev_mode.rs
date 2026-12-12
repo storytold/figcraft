@@ -133,8 +133,9 @@ pub struct DevUi {
     held_in: Option<u64>,
     /// The file as what the canvas holds was last checked against it (or last edited from here).
     doc_seen: std::sync::Weak<Document>,
-    /// The file the callouts and labels kept for the pointer were drawn from.
-    painted: Option<Arc<Document>>,
+    /// The document (its uid) and the file the callouts and labels kept for the pointer were
+    /// drawn from.
+    painted: Option<(u64, Arc<Document>)>,
     /// The selection a pick that an edit elsewhere removed was made with: while it stands, the next
     /// Delete, Backspace or Escape is still the canvas's, so it never reaches the layer instead.
     gone: Option<Vec<NodeId>>,
@@ -321,7 +322,7 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     follow(app);
     app.ui.dev.callouts.clear();
     if let Ok(ds) = app.session.ds() {
-        app.ui.dev.painted = Some(ds.doc.clone());
+        app.ui.dev.painted = Some((ds.uid, ds.doc.clone()));
     }
     highlight_picked_measurement(app, painter);
     if !shows_annotations(app) {
@@ -534,10 +535,10 @@ fn hit(app: &FigApp, pos: Pos2) -> Option<(LineOf, Pos2)> {
 /// Whether the callout or label a press at `pos` would land on (the topmost, as [`hit`] finds it)
 /// is stale: drawn before an edit to its layer's notes or measurements, or no longer showing (its
 /// layer or a frame around it hidden, another page, its View toggle, the category filter) and not
-/// drawn again since.
+/// drawn again since; or drawn for another document (another tab, whose ids may be the same).
 fn stale_under(app: &FigApp, pos: Pos2) -> bool {
     let dev = &app.ui.dev;
-    let (Some(then), Ok(ds)) = (&dev.painted, app.session.ds()) else { return false };
+    let (Some((uid, then)), Ok(ds)) = (&dev.painted, app.session.ds()) else { return false };
     // The same file: its lists are as drawn, but the page, a toggle or a filter may have changed.
     let same = Arc::ptr_eq(then, &ds.doc);
     let shows = (shows_annotations(app), shows_measurements(app));
@@ -547,11 +548,12 @@ fn stale_under(app: &FigApp, pos: Pos2) -> bool {
                 Picked::Annotation(id, ..) => then.node(id).map(|n| &n.annotations) != ds.doc.node(id).map(|n| &n.annotations),
                 Picked::Measurement(id, ..) => then.node(id).map(|n| &n.measurements) != ds.doc.node(id).map(|n| &n.measurements),
             };
-        changed || !shows_now(ds, &dev.categories, &dev.measured, shows, false, w)
+        *uid != ds.uid || changed || !shows_now(ds, &dev.categories, &dev.measured, shows, false, w)
     };
+    // A label still drawn after View ▸ Measurements went off is stale too (`shows_now` says so).
     match dev.callouts.iter().rev().find(|(r, _)| r.contains(pos)) {
         Some((_, w)) => stale(*w),
-        None => shows.1 && dev.labels.borrow().iter().rev().find(|(r, _)| r.contains(pos)).is_some_and(|(_, l)| stale(l.what)),
+        None => dev.labels.borrow().iter().rev().find(|(r, _)| r.contains(pos)).is_some_and(|(_, l)| stale(l.what)),
     }
 }
 
@@ -654,6 +656,12 @@ pub fn pressing(app: &FigApp) -> bool {
 #[cfg(test)]
 pub fn callouts_at(app: &FigApp, pos: Pos2) -> usize {
     app.ui.dev.callouts.iter().filter(|(r, _)| r.contains(pos)).count()
+}
+
+/// The middle of the first measurement label drawn last.
+#[cfg(test)]
+pub fn first_label(app: &FigApp) -> Option<Pos2> {
+    app.ui.dev.labels.borrow().first().map(|(r, _)| r.center())
 }
 
 /// Which line's label the canvas label field is over, while one is open.

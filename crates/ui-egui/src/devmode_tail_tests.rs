@@ -613,6 +613,62 @@ fn a_press_on_a_callout_of_the_page_just_left_goes_nowhere() {
 }
 
 #[test]
+fn a_press_on_a_label_just_hidden_never_reaches_the_layer_under_it() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    // A layer filling the frame, under the measured ones and the label.
+    let under = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 400, "parent": f})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 120, "height": 40, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 150, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": a, "to": b}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let label = crate::dev_mode::first_label(&u.app).expect("a label drawn");
+    // View ▸ Measurements goes off, and the press on the label still on screen comes before the
+    // canvas is drawn again: it selects nothing, and Delete deletes nothing.
+    u.app.session.execute("view.measurements", &json!({"on": false})).unwrap();
+    u.button(label, true);
+    u.button(label, false);
+    assert!(u.app.session.selection().is_empty());
+    u.key(label, egui::Key::Delete);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(under), "the layer under the label stays");
+    assert_eq!(doc.node(a).unwrap().measurements.len(), 1);
+}
+
+#[test]
+fn a_press_on_a_callout_of_the_tab_just_left_goes_nowhere() {
+    // Two files built the same way: the same page, layer and note ids.
+    let mut s = Session::empty();
+    let mut made = Vec::new();
+    for name in ["A", "B"] {
+        s.execute("file.new", &json!({"name": name})).unwrap();
+        let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+        let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+        s.execute("annotation.add", &json!({"id": b, "label": "Note", "position": {"x": 40.0, "y": 0.0}})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        made.push((s.ds().unwrap().page, b));
+    }
+    assert_eq!(made[0], made[1], "the same ids in both files");
+    let b = made[0].1;
+    let mut u = Ui::new(s);
+    u.run("doc.switch", json!({"index": 0}));
+    u.frames(2, Vec::new);
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let callout = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
+    // The other tab shows, and the press on A's callout comes before the canvas is drawn again:
+    // it picks nothing in B, and Delete removes nothing there.
+    u.app.session.execute("doc.switch", &json!({"index": 1})).unwrap();
+    u.button(callout, true);
+    u.button(callout, false);
+    assert_eq!(u.app.session.doc().unwrap().name, "B");
+    assert!(u.app.session.selection().is_empty());
+    u.key(callout, egui::Key::Delete);
+    assert!(u.app.session.docs.iter().all(|d| d.doc.node(b).is_some_and(|n| n.annotations.len() == 1)));
+}
+
+#[test]
 fn a_callout_on_top_takes_the_press_when_one_under_it_just_hid() {
     let mut s = Session::new();
     let mut layer = |x: f64| {
