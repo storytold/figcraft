@@ -492,10 +492,7 @@ fn a_capable_peers_tokens_reach_only_peers_that_read_them() {
     let out = s.receive(capable.id(), msg);
     let for_old = for_client(&out, old.id());
     assert!(accepted_changes(&for_old).is_empty(), "nothing readable in a token-only batch: {for_old:?}");
-    assert!(
-        for_old.iter().any(|m| matches!(m, ServerMsg::Changes(_))),
-        "the old peer still takes the sequence step: {for_old:?}"
-    );
+    assert!(for_old.iter().any(|m| matches!(m, ServerMsg::Changes(_))), "the old peer still takes the sequence step: {for_old:?}");
 
     // A newcomer that doesn't announce the token catches up with a snapshot (never the cached
     // delta snapshot), with no token property anywhere and the layer itself present.

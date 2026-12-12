@@ -377,10 +377,14 @@ impl Sim {
             let mut recorded = false;
             for o in &out {
                 let acc = match o {
-                    Outgoing::All(ServerMsg::Changes(acc)) | Outgoing::To(_, ServerMsg::Changes(acc)) | Outgoing::Others(_, ServerMsg::Changes(acc)) => Some(acc),
+                    Outgoing::All(ServerMsg::Changes(acc))
+                    | Outgoing::To(_, ServerMsg::Changes(acc))
+                    | Outgoing::Others(_, ServerMsg::Changes(acc)) => Some(acc),
                     _ => None,
                 };
-                if let Some(acc) = acc && !recorded {
+                if let Some(acc) = acc
+                    && !recorded
+                {
                     self.record(acc, travel);
                     recorded = true;
                 }

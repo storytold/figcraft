@@ -290,6 +290,30 @@ fn a_tokenless_creation_replays_to_the_same_guid_everywhere() {
     assert_eq!(back1, back2);
 }
 
+/// A legacy document's layers carry no token (`ZERO`): their snapshot creations carry no `Guid`
+/// property either, so replaying derives a real token per layer — nonzero, the same on every
+/// replay, and different across layers — instead of pinning them all to the shared zero.
+#[test]
+fn a_tokenless_snapshot_replays_to_derived_nonzero_tokens() {
+    let (a, _, _, _) = setup();
+    let mut legacy = a.document().clone();
+    for id in legacy.ids().collect::<Vec<_>>() {
+        legacy.node_mut(id).unwrap().guid = figcraft_doc::NodeGuid::ZERO;
+    }
+    let snap = Replica::new(legacy).snapshot().unwrap();
+    assert!(
+        snap.iter().all(|c| !matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "no token property rides along: {snap:?}"
+    );
+    let one = Replica::from_snapshot(snap.clone()).unwrap();
+    let two = Replica::from_snapshot(snap).unwrap();
+    assert_eq!(one, two, "replaying the same tokenless snapshot agrees with itself");
+    let guids: Vec<_> = one.document().nodes().map(|n| n.guid).collect();
+    assert!(guids.iter().all(|g| !g.is_zero()), "derived, not the shared zero: {guids:?}");
+    let distinct: std::collections::BTreeSet<_> = guids.iter().collect();
+    assert_eq!(distinct.len(), guids.len(), "each layer derives its own token: {guids:?}");
+}
+
 #[test]
 fn snapshots_rebuild_the_same_state() {
     let (a, page, frame, _) = setup();

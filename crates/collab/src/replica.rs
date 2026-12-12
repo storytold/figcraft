@@ -369,7 +369,13 @@ impl Replica {
 /// The change that creates node `n` as it is, at position `key`: its kind, place and the
 /// properties that differ from a new node of its kind.
 pub(crate) fn create_change(n: &Node, key: &str) -> Result<Change, Error> {
-    let blank = Node::new(n.id, n.kind.clone(), "", 0.0, 0.0);
+    // The blank's token is zeroed like a file from before tokens existed: a tokenless layer's
+    // creation then carries no `Guid` property at all, so replaying it derives a token (see
+    // `replay_guid`) instead of pinning every legacy layer to the shared zero token. A layer
+    // that has a token (minted, or derived on an earlier replay) differs from the blank and
+    // carries it.
+    let mut blank = Node::new(n.id, n.kind.clone(), "", 0.0, 0.0);
+    blank.guid = NodeGuid::ZERO;
     let mut props = Vec::new();
     for p in Prop::FIELDS {
         if *p != Prop::Kind && p.differs(&blank, n) {
@@ -382,9 +388,12 @@ pub(crate) fn create_change(n: &Node, key: &str) -> Result<Change, Error> {
 /// The token for a creation that carries no [`Prop::Guid`]: derived from the change itself (the
 /// node's id, kind, place and properties, in the order sent), so every replica applying the same
 /// change derives the same token, and replaying a pre-token snapshot after a restart changes no
-/// token. A genuinely new creation by a token-aware peer never comes through here: its change
-/// carries the author's randomly minted token as a property, which also keeps a recreated layer
-/// (same id, same content) from reusing the token of the layer it replaces.
+/// token. Derivation is only the fallback for tokenless input: once derived (or minted by an
+/// author), a token travels as a property in later snapshots ([`create_change`]) and is never
+/// re-derived from content that may since have changed. A genuinely new creation by a
+/// token-aware peer never comes through here: its change carries the author's randomly minted
+/// token as a property, which also keeps a recreated layer (same id, same content) from reusing
+/// the token of the layer it replaces.
 fn replay_guid(id: &NodeId, kind: &Json, parent: &Option<NodeId>, position: &str, props: &[(Prop, Json)]) -> NodeGuid {
     // One canonical byte string for the change (JSON texts are key-sorted, so the same change
     // serializes the same everywhere), hashed twice with FNV-1a variants and splitmix-mixed.

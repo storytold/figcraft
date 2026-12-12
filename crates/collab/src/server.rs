@@ -729,11 +729,7 @@ impl Server {
                         // The fixes are built from the server's state, so they can carry what the
                         // author can't decode (a restored node's token property, from a change a
                         // pre-token author never sent): only what the author reads goes back.
-                        let fixes = if denied {
-                            Vec::new()
-                        } else {
-                            self.reads(from).keep(self.fixes(&changes).unwrap_or_default())
-                        };
+                        let fixes = if denied { Vec::new() } else { self.reads(from).keep(self.fixes(&changes).unwrap_or_default()) };
                         vec![Outgoing::To(from, ServerMsg::Reject { batch_id, reason: reason(&e), fixes })]
                     }
                 }

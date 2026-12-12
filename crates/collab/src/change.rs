@@ -418,11 +418,7 @@ impl Reads {
 
     /// What the peer reads of `changes` (a batch, a catch-up delta or snapshot), order kept.
     pub(crate) fn keep(self, changes: Vec<Change>) -> Vec<Change> {
-        if self == Self::ALL {
-            changes
-        } else {
-            changes.into_iter().filter_map(|c| self.without_guid(c)).filter(|c| self.reads(c)).collect()
-        }
+        if self == Self::ALL { changes } else { changes.into_iter().filter_map(|c| self.without_guid(c)).filter(|c| self.reads(c)).collect() }
     }
 }
 
