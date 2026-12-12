@@ -198,7 +198,27 @@ pub fn penpot_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
 
 /// `doc` as a `.fig` file (with a thumbnail) and the warnings about what was left out.
 pub fn fig_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
-    figcraft_format::fig::export(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))
+    let (bytes, mut warnings) = figcraft_format::fig::export(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))?;
+    warnings.extend(fallback_font_warning(doc));
+    Ok((bytes, warnings))
+}
+
+/// What to say about characters drawn here with a fallback font (#2524). The file names only the
+/// text's own font, and the app that opens it chooses its own fallback for the characters that
+/// font lacks, whose face and widths we can't tell: a line may break differently there. Only text
+/// on the pages is looked at, the file has no other.
+fn fallback_font_warning(doc: &Document) -> Option<String> {
+    let families: std::collections::BTreeSet<String> = doc
+        .pages
+        .iter()
+        .flat_map(|page| doc.subtree(*page))
+        .filter_map(|id| doc.node(id)?.kind.text())
+        .flat_map(figcraft_text::fallback_families)
+        .collect();
+    let list = families.into_iter().collect::<Vec<_>>().join(", ");
+    (!list.is_empty()).then(|| {
+        format!("characters a text's font lacks are drawn here with {list}; the app that opens the file picks its own font for them, so lines can break differently there")
+    })
 }
 
 /// The scale that gives `ids` (their export area together) `setting`'s export size.

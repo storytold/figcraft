@@ -1,7 +1,7 @@
 //! Text layout: shaping styled spans, fallback fonts, bidirectional text, line breaking,
 //! alignment and decorations.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use figcraft_doc::{
@@ -168,6 +168,14 @@ const LINE_SEPARATOR: char = '\u{2028}';
 /// A char that ends its line: a newline (which also ends the paragraph) or a line separator.
 fn is_line_break(c: char) -> bool {
     c == '\n' || c == LINE_SEPARATOR
+}
+
+/// The fallback Arabic letters are drawn with.
+const ARABIC_FALLBACK: &str = "Noto Sans Arabic";
+
+/// The Arabic blocks, presentation forms included.
+fn is_arabic(c: char) -> bool {
+    matches!(c, '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' | '\u{08A0}'..='\u{08FF}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
 }
 
 /// Opening punctuation, which hangs outside a line's start.
@@ -393,6 +401,8 @@ struct ShapedText {
     word_breaks: Vec<bool>,
     /// Whether a style's own family isn't installed and a stand-in draws it.
     stand_in: bool,
+    /// For each style, whether its own font is installed (`faces` then holds it, not a stand-in).
+    installed: Vec<bool>,
 }
 
 /// Zero-sized; only its address is used: a per-process seed for style fingerprints, so
@@ -520,9 +530,11 @@ fn shape_text(text: &TextData) -> ShapedText {
     let mut faces: Vec<Option<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut style_fallbacks: Vec<Vec<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut stand_in = false;
+    let mut installed = Vec::with_capacity(styles.len());
     for s in &styles {
         let own = dbw.find(&s.font_family, &s.font_style);
         stand_in |= own.is_none();
+        installed.push(own.is_some());
         faces.push(own.or_else(|| dbw.stand_in(&s.font_family, &s.font_style)));
         style_fallbacks.push(dbw.fallbacks_for(&s.font_style));
     }
@@ -577,10 +589,20 @@ fn shape_text(text: &TextData) -> ShapedText {
                 order
             });
         }
+        // Arabic letters come from the Arabic face the app ships with, ahead of the system's own, so
+        // they are as wide on every system and in the files exported from here (#2524).
+        let arabic_order = span_fallbacks.iter().position(|f| f.family == ARABIC_FALLBACK).map(|i| {
+            let mut order = span_fallbacks.to_vec();
+            order.get_mut(..=i).into_iter().for_each(|s| s.rotate_right(1));
+            order
+        });
         // The face for the grapheme cluster starting at `i` (clipped to the span).
         let face_at = |i: usize| {
             let to = (i + 1..*end).find(|&j| cluster_start.get(j).copied().unwrap_or(true)).unwrap_or(*end);
-            let order = first_face.get(i - start).copied().flatten().and_then(|k| orders.get(&k)).map_or(span_fallbacks, Vec::as_slice);
+            let order = match &arabic_order {
+                Some(order) if chars.get(i).copied().is_some_and(is_arabic) => order.as_slice(),
+                _ => first_face.get(i - start).copied().flatten().and_then(|k| orders.get(&k)).map_or(span_fallbacks, Vec::as_slice),
+            };
             cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, order)
         };
         // Segment by face.
@@ -625,7 +647,23 @@ fn shape_text(text: &TextData) -> ShapedText {
     }
 
     let word_breaks = crate::breaks::word_breaks(&chars);
-    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in }
+    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in, installed }
+}
+
+/// The families [`layout`] takes characters of `text` from because the text's own font lacks them.
+/// Colour emoji are left out, as is text whose own family is missing altogether (a stand-in draws
+/// all of it).
+pub fn fallback_families(text: &TextData) -> BTreeSet<String> {
+    let shaped = shape_text(text);
+    let mut families = BTreeSet::new();
+    for item in &shaped.items {
+        let Some(Some(own)) = shaped.faces.get(item.style) else { continue };
+        let missing = !shaped.installed.get(item.style).copied().unwrap_or(false);
+        if !missing && !is_line_break(item.ch) && item.face.family != own.family && !item.face.has_color() && !families.contains(&item.face.family) {
+            families.insert(item.face.family.clone());
+        }
+    }
+    families
 }
 
 /// The face a grapheme cluster `cl` is shaped with. A letter and its marks come from one face that
@@ -1487,7 +1525,7 @@ fn condense_glyphs(glyphs: &mut [Glyph], x0: f64, k: f64) {
 /// Lay out `text` for a box of `box_width` (used when the text wraps or aligns; for auto width
 /// pass `None`). `box_height` is used for truncation only.
 pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) -> TextLayout {
-    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in } = shape_text(text);
+    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in, installed: _ } = shape_text(text);
     let rtl_para_at = |i: usize| bidi.as_ref().and_then(|b| b.rtl_para.get(i)).copied().unwrap_or(false);
 
     // List markers sit in a gutter (one more per nesting level) and wrapped lines hang at the
