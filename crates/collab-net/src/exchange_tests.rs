@@ -11,6 +11,7 @@ use figcraft_collab::message::{
     self, Access, Admin, AdminReply, ClientMsg, Detached, FileInfo, HostInfo, LibraryReply, LibraryReq, LinkInfo, NewLink, PluginEntry, PluginReply,
     PluginReq, Presence, ServerMsg,
 };
+use figcraft_collab::{Change, Json, Prop};
 use figcraft_doc::{Document, NodeId};
 use figcraft_engine::live::{Event, NetReply, NetRequest, Shared, Status};
 
@@ -160,6 +161,12 @@ fn publishing_without_the_key_uploads_shares_then_joins() {
     d.presence(Presence { cursor: Some((NodeId(1), 1.0, 2.0)), ..Presence::default() }, t0);
     say(&mut d, &hosting(), t0);
     assert!(matches!(last(&d), ClientMsg::Admin(Admin::Publish { name, .. }) if name == "Poster"));
+    // A plain Hosting answer proves nothing about tokens: the upload carries none.
+    let ClientMsg::Admin(Admin::Publish { snapshot, .. }) = last(&d) else { panic!("{:?}", last(&d)) };
+    assert!(
+        snapshot.iter().all(|c| !matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "plain hosting strips token properties: {snapshot:?}"
+    );
     say(&mut d, &hosted(), t0);
     make_links(&mut d, t0);
     let events = inbox.drain();
@@ -183,6 +190,24 @@ fn publishing_without_the_key_uploads_shares_then_joins() {
     assert!(matches!(last(&d), ClientMsg::Presence(_)), "the presence that waited goes out with the welcome");
     assert!(matches!(inbox.drain().first(), Some(Event::Welcome { .. })));
     assert!(!d.done());
+}
+
+/// The hosting counterpart of `ReadyGuid`: a capable host's answer lets the keyless publish
+/// upload carry the document's exact tokens (here the page's minted token, value for value).
+#[test]
+fn publishing_to_a_capable_host_preserves_the_exact_tokens() {
+    let t0 = Instant::now();
+    let job = job(None, false);
+    let page = job.doc.first_page().unwrap();
+    let expected = job.doc.node(page).unwrap().guid;
+    let (mut d, _inbox) = publish(job, t0);
+    d.opened(t0);
+    say(&mut d, &ServerMsg::HostingGuid(Box::new(HostInfo { open: true, operator: "ops@example.com".into(), ..HostInfo::default() })), t0);
+    let ClientMsg::Admin(Admin::Publish { snapshot, .. }) = last(&d) else { panic!("{:?}", last(&d)) };
+    assert!(
+        snapshot.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == page && props.iter().any(|(p, v)| *p == Prop::Guid && *v == Json::of(&expected).unwrap()))),
+        "the capable hosting answer preserves the exact token: {snapshot:?}"
+    );
 }
 
 #[test]

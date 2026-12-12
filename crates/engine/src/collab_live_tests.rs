@@ -515,9 +515,10 @@ fn a_server_that_forgot_you_keeps_your_offline_edits() {
     assert_eq!(room.s(0).live().status, Status::Live);
 }
 
-/// Offline work merged on reconnect goes out through the fresh client: if this connection's
-/// readiness signal lands in the same poll as the welcome (after it, in batch order), the merge
-/// upload must still carry the layer's token — and the ack must not swap it for a derived one.
+/// Offline work merged on reconnect goes out through the fresh client: the welcome itself
+/// carries this connection's token capability, so the merge upload carries the layer's token
+/// even though no readiness signal ever arrives on this connection — and the ack must not swap
+/// it for a derived one.
 #[test]
 fn offline_work_keeps_its_token_when_the_host_reads_tokens() {
     let mut room = Room::new(base(), 1, 11);
@@ -537,12 +538,9 @@ fn offline_work_keeps_its_token_when_the_host_reads_tokens() {
     room.people[0].id = id;
     room.people[0].online = true;
     let w = welcome_of(&out, id);
-    let mut events = vec![Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, Event::Sync(w)];
-    for o in &out {
-        if let Outgoing::To(_, ServerMsg::Signal { client_id, signal }) = o {
-            events.push(Event::Signal(*client_id, signal.clone()));
-        }
-    }
+    // No readiness signal at all in this poll (or any later one): the welcome's own capability
+    // bit is the only proof, and it must be enough for the merge flush below.
+    let events = vec![Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, Event::Sync(w)];
     room.people[0].script.lock().unwrap().events.extend(events);
     room.s(0).live_poll();
     room.settle();
