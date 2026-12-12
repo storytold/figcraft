@@ -417,9 +417,9 @@ pub fn insert_mention(s: &mut Session, name: &str, look: impl Fn(&mut figcraft_d
     edit(s, |t, te| {
         let (mut a, b) = range(te);
         if a == b
-            && let Some((at, _)) = figcraft_doc::mention_query(&t.characters, a)
+            && let Some((at, _)) = t.mention_trigger(a)
         {
-            a = t.characters.get(..at).map_or(a, |p| p.chars().count());
+            a = at;
         }
         let typed = format!("@{name}");
         let end = a + typed.chars().count();

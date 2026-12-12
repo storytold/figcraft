@@ -11,9 +11,19 @@ use crate::FigApp;
 use crate::comments::{mention_matches, mention_rows, popover_frame};
 use crate::theme::Tokens;
 
-/// What `board.people` was read for: the document (uid), its revision and a hash of who is in the
-/// live session under which name.
-type PeopleKey = (u64, u64, u64);
+/// What `board.people` was read for: the `@` typed (the names already mentioned in the file are
+/// read once for it, not on every key typed after it) and a hash of who is in the live session
+/// under which name. The comments it was read with are kept beside it.
+type PeopleKey = (At, u64);
+
+/// `board.people` and your name as last read, with what they were read for.
+#[derive(Clone, Debug)]
+struct People {
+    key: PeopleKey,
+    comments: Vec<figcraft_doc::Comment>,
+    names: Vec<String>,
+    you: String,
+}
 
 /// Where an `@` is typed: the document (uid), the editing session, the text layer and the `@`'s
 /// char index.
@@ -26,10 +36,10 @@ pub struct BoardMentionPick {
     at: Option<At>,
     names: Vec<String>,
     pub sel: usize,
-    /// The `@` dismissed with Escape, while it is still the one being typed after.
+    /// The `@` dismissed with Escape, while it is still there in the same editing session (the caret
+    /// may leave it and come back).
     dismissed: Option<At>,
-    /// `board.people` and your name, as last read.
-    people: Option<(PeopleKey, Vec<String>, String)>,
+    people: Option<People>,
 }
 
 impl BoardMentionPick {
@@ -54,13 +64,15 @@ fn query(app: &FigApp) -> Option<(At, String)> {
     if figcraft_engine::board::is_code_text(&ds.doc, te.id) {
         return None;
     }
-    let td = ds.doc.node(te.id)?.kind.text()?;
-    let (a, b) = figcraft_doc::mention_query(&td.characters, te.caret)?;
-    let at = td.characters.get(..a)?.chars().count();
-    if td.style_at(at).mention.is_some() {
-        return None;
-    }
-    Some(((ds.uid, te.editing_session, te.id, at), td.characters.get(a + 1..b)?.to_string()))
+    let (at, q) = ds.doc.node(te.id)?.kind.text()?.mention_trigger(te.caret)?;
+    Some(((ds.uid, te.editing_session, te.id, at), q.to_string()))
+}
+
+/// Whether the `@` at `at` is still there, in the edit it was typed in.
+fn still_there(app: &FigApp, (uid, session, id, at): At) -> bool {
+    let Ok(ds) = app.session.ds() else { return false };
+    let editing = ds.text_edit.as_ref().is_some_and(|te| te.editing_session == session && te.id == id);
+    ds.uid == uid && editing && ds.doc.node(id).and_then(|n| n.kind.text()).is_some_and(|t| t.characters.chars().nth(at) == Some('@'))
 }
 
 /// Who is in the live session under which name, as a hash (a rename changes it).
@@ -75,24 +87,24 @@ fn roster(app: &FigApp) -> u64 {
 
 /// Bring the picker up to date with the edit.
 fn update(app: &mut FigApp) {
-    let found = query(app);
-    // A dismissal lasts while its `@` is the one typed after: once it is gone, a new `@` there offers
-    // names again.
-    let pick = &mut app.ui.board_mention;
-    if pick.dismissed.is_some() && found.as_ref().map(|f| f.0) != pick.dismissed {
-        pick.dismissed = None;
+    // A dismissal lasts while its `@` is there in that edit: once it is gone (or the edit ended), a new
+    // `@` there offers names again.
+    if let Some(d) = app.ui.board_mention.dismissed
+        && !still_there(app, d)
+    {
+        app.ui.board_mention.dismissed = None;
     }
-    let found = found.filter(|(at, _)| pick.dismissed != Some(*at));
+    let found = query(app).filter(|(at, _)| app.ui.board_mention.dismissed != Some(*at));
     let names = match &found {
-        Some((_, q)) => {
-            let key = app.session.ds().map(|d| (d.uid, d.revision, roster(app))).ok();
-            let pick = &mut app.ui.board_mention;
-            if pick.people.as_ref().map(|p| p.0) != key
-                && let (Some(key), Ok((people, you))) = (key, figcraft_engine::board::mention_people(&app.session))
-            {
-                pick.people = Some((key, people, you));
+        Some((at, q)) => {
+            let key = (*at, roster(app));
+            let comments = app.session.doc().map(|d| &d.comments).ok();
+            let fresh = app.ui.board_mention.people.as_ref().is_some_and(|p| p.key == key && Some(&p.comments) == comments);
+            if !fresh && let Ok((names, you)) = figcraft_engine::board::mention_people(&app.session) {
+                let comments = comments.cloned().unwrap_or_default();
+                app.ui.board_mention.people = Some(People { key, comments, names, you });
             }
-            pick.people.as_ref().map(|(_, people, you)| mention_matches(people, q, you)).unwrap_or_default()
+            app.ui.board_mention.people.as_ref().map(|p| mention_matches(&p.names, q, &p.you)).unwrap_or_default()
         }
         None => Vec::new(),
     };

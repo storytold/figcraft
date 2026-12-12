@@ -56,6 +56,13 @@ fn escape_closes_the_picker_and_keeps_typing() {
     u.frame(vec![]);
     assert!(!u.app.ui.board_mention.active(), "dismissed for this @");
     assert!(u.app.session.ds().unwrap().text_edit.is_some(), "Escape closed only the picker");
+    // The caret leaving the query and coming back keeps it dismissed.
+    for k in [Key::ArrowLeft, Key::ArrowLeft, Key::ArrowLeft, Key::ArrowRight, Key::ArrowRight, Key::ArrowRight] {
+        press(&mut u, k);
+        u.frame(vec![]);
+    }
+    assert_eq!(u.app.session.ds().unwrap().text_edit.as_ref().unwrap().caret, 6);
+    assert!(!u.app.ui.board_mention.active(), "still dismissed after the caret left and came back");
     press(&mut u, Key::Enter);
     assert_eq!(text(&u, t).characters, "Ask @a\n", "with the picker closed Enter types a new line");
 

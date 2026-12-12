@@ -957,6 +957,25 @@ impl TextData {
     /// Apply `f` to the style of chars `start..end` (all text when the range is the whole text or
     /// empty text), splitting runs as needed and merging equal neighbours.
     pub fn restyle(&mut self, start: usize, end: usize, f: impl Fn(&mut TextStyle)) {
+        // Formatting reaches what a mention's look covers too, so its chars keep it when it stops
+        // being a mention ([`TextStyle::unmention`]).
+        let f = |s: &mut TextStyle| {
+            let under = s.mention.as_deref().map(|m| {
+                let mut u = TextStyle {
+                    fills: m.fills.clone(),
+                    font_style: m.font_style.clone(),
+                    variations: m.variations.clone(),
+                    mention: None,
+                    ..s.clone()
+                };
+                f(&mut u);
+                u
+            });
+            f(s);
+            if let (Some(u), Some(m)) = (under, s.mention.as_deref_mut()) {
+                (m.fills, m.font_style, m.variations) = (u.fills, u.font_style, u.variations);
+            }
+        };
         let n = self.char_count();
         let (start, end) = (start.min(n), end.min(n));
         if n == 0 || (start == 0 && end >= n) {
@@ -1009,6 +1028,17 @@ impl TextData {
         });
     }
 
+    /// The `@query` typed just before char `caret` that can become a mention: the `@`'s char index
+    /// and what follows it. None when there is none, or its `@` already starts a mention.
+    pub fn mention_trigger(&self, caret: usize) -> Option<(usize, &str)> {
+        let (a, b) = crate::mention_query(&self.characters, caret)?;
+        let at = self.characters.get(..a)?.chars().count();
+        if self.style_at(at).mention.is_some() {
+            return None;
+        }
+        Some((at, self.characters.get(a + 1..b)?))
+    }
+
     /// A mention key no mention in this text has.
     pub fn next_mention_key(&self) -> u32 {
         let keys = self.runs.iter().map(|r| &r.style).chain([&self.style]).filter_map(|s| s.mention.as_ref().map(|m| m.key));
@@ -1023,6 +1053,9 @@ impl TextData {
 
     /// The @mentions in this text: each one's char range and the name it mentions, in order.
     pub fn mentions(&self) -> Vec<(Range<usize>, &str)> {
+        if self.runs.iter().all(|r| r.style.mention.is_none()) {
+            return Vec::new();
+        }
         let mut out: Vec<(Range<usize>, &Mention)> = Vec::new();
         for (a, b, s) in self.spans() {
             let Some(m) = s.mention.as_deref() else { continue };

@@ -218,6 +218,36 @@ fn a_mention_edited_away_keeps_the_rest_of_its_formatting() {
 }
 
 #[test]
+fn italic_set_on_part_of_a_mention_stays_when_it_is_edited_away() {
+    let mut s = board();
+    let (note, t) = sticky(&mut s, "");
+    s.execute("board.mention", &json!({"id": note, "name": "Ada"})).unwrap();
+    textedit::begin(&mut s, t, Some(1), false).unwrap();
+    textedit::set_caret(&mut s, 3, true).unwrap();
+    s.execute("text.italic", &json!({})).unwrap();
+    assert!(text(&s, t).style_at(1).italic());
+    textedit::set_caret(&mut s, 3, false).unwrap();
+    textedit::key(&mut s, "Backspace", false, false, false).unwrap();
+    let td = text(&s, t);
+    assert_eq!((td.characters.as_str(), td.mentions().len()), ("@Aa", 0));
+    assert!(!td.style_at(0).italic(), "the @ wasn't made italic");
+    assert!(td.style_at(1).italic(), "the italic set on part of the mention stays");
+}
+
+#[test]
+fn the_mention_command_right_after_a_mention_leaves_it_and_adds_another() {
+    let mut s = board();
+    let (_, t) = sticky(&mut s, "");
+    textedit::begin(&mut s, t, Some(0), false).unwrap();
+    s.execute("board.mention", &json!({"name": "Ada"})).unwrap();
+    textedit::set_caret(&mut s, 4, false).unwrap();
+    s.execute("board.mention", &json!({"name": "Bo"})).unwrap();
+    let td = text(&s, t);
+    assert_eq!(names(&td), ["Ada", "Bo"], "the first mention was not taken for an @ being typed");
+    assert!(td.characters.starts_with("@Ada"));
+}
+
+#[test]
 fn a_connectors_label_being_typed_in_takes_the_mention_and_a_lone_at_stays() {
     let mut s = board();
     let a = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0})).unwrap(), "id");
