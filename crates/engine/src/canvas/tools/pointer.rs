@@ -110,11 +110,12 @@ impl Session {
     pub fn set_tool(&mut self, t: ToolId) {
         // A held stroke's shape (#2641) goes with the stroke it belonged to.
         self.tool.ink_hold = Default::default();
+        // A path refused where it was drawn (an instance's slot) says why.
         if self.tool.tool == ToolId::Pen
             && t != ToolId::Pen
             && let Err(e) = self.pen_finish()
         {
-            log::warn!("finishing the pen path on tool switch: {e}");
+            self.message = Some(e.to_string());
         }
         if !matches!(t, ToolId::Move | ToolId::Scale | ToolId::Hand) && self.ds().is_ok_and(|d| d.vector_edit.is_some()) {
             let _ = crate::vectoredit::end(self);
@@ -236,6 +237,7 @@ impl Session {
                 }
                 ToolId::Text => self.text_down(ev),
                 ToolId::TextOnPath => self.text_on_path_down(ev),
+                ToolId::Document => self.document_down(ev),
                 ToolId::Pen => self.pen_down(ev),
                 ToolId::Pencil => {
                     // The preview draws in the colour the stroke will have (#1741).
@@ -345,7 +347,9 @@ impl Session {
                 cursor = resize_cursor(&doc, &sel, h);
             } else {
                 let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
-                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some() {
+                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some()
+                    || leaf.and_then(|l| crate::markdown_doc::link_at(&doc, l, ev.p())).is_some()
+                {
                     cursor = Cursor::Pointer;
                 }
                 widget_hover = leaf.map(|l| crate::widgets::hovered_at(&doc, l, ev.p())).unwrap_or_default();
@@ -437,6 +441,15 @@ impl Session {
                 (moved && !crate::components::move_allowed(&it.doc, &ds.doc, *m))
                     || crate::components::refused_override(&it.doc, &ds.doc, *m).is_some()
             })
-        })
+        }) || (moved && self.slot_refused(ids).is_some())
+    }
+
+    /// Why moving layers `ids` so far puts into, or takes out of, an instance's slot what its
+    /// settings don't allow ([`crate::components::slot_refusal`] of their new and old parents).
+    pub(super) fn slot_refused(&self, ids: &[NodeId]) -> Option<String> {
+        let ds = self.ds().ok()?;
+        let it = ds.interaction.as_ref()?;
+        let parent = |d: &Document, m: &NodeId| d.node(*m).and_then(|n| n.parent);
+        ids.iter().flat_map(|m| [parent(&ds.doc, m), parent(&it.doc, m)]).flatten().find_map(|p| crate::components::slot_refusal(&it.doc, &ds.doc, p))
     }
 }

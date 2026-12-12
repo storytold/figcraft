@@ -44,7 +44,7 @@ fn links(n: usize, codes: Option<(&str, &str)>) -> SharedLinks {
         link: format!("figcraft://join?server=wss://share.example:443/&file=f1&token=Share{what}Share{what}0{n}"),
         code: code.map(str::to_string),
     };
-    SharedLinks { edit: link("edit", codes.map(|c| c.0)), view: Some(link("view", codes.map(|c| c.1))), comment: None }
+    SharedLinks { edit: link("edit", codes.map(|c| c.0)), view: Some(link("view", codes.map(|c| c.1))), comment: None, expires: None }
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -106,12 +106,12 @@ impl LiveLink for Link {
         s.published.push(opts);
         Ok(())
     }
-    fn share(&mut self, _: &str, _: &str, _: &str, revoke: &[String], create: bool) -> Result<Option<SharedLinks>, String> {
+    fn share(&mut self, _: &str, _: &str, _: &str, revoke: &[String], create: bool, expires: Option<u64>) -> Result<Option<SharedLinks>, String> {
         let mut s = self.0.lock().unwrap();
         s.revoked.extend(revoke.iter().cloned());
         s.shares += usize::from(create);
         let n = s.shares;
-        Ok(create.then(|| links(n, Some((&format!("NEWED1T0{n}"), &format!("NEWV1EW0{n}"))))))
+        Ok(create.then(|| SharedLinks { expires, ..links(n, Some((&format!("NEWED1T0{n}"), &format!("NEWV1EW0{n}")))) }))
     }
     fn hosting(
         &mut self,
@@ -121,8 +121,10 @@ impl LiveLink for Link {
         req: Option<figcraft_engine::figcraft_collab::message::Admin>,
     ) -> Result<(figcraft_engine::live::HostInfo, Option<figcraft_engine::figcraft_collab::message::AdminReply>), String> {
         use figcraft_engine::figcraft_collab::message::{Admin, AdminReply};
-        if matches!(req, Some(Admin::Remove { .. })) {
-            self.0.lock().unwrap().removed.push(file.to_string());
+        match req {
+            Some(Admin::Remove { .. }) => self.0.lock().unwrap().removed.push(file.to_string()),
+            Some(Admin::Web) => return Ok((Default::default(), Some(AdminReply::Web { web: "https://share.example/app/".into() }))),
+            _ => {}
         }
         Ok((Default::default(), Some(AdminReply::Done)))
     }
@@ -255,6 +257,29 @@ fn not_sharing_the_popover_offers_one_way_to_start_and_one_to_join() {
     assert_eq!(h.app.session.live().status, Status::Off);
 }
 
+/// Online, the links and codes others get can stop working after a time picked before sharing
+/// (never, by default); the share then says when. The local network offers no such choice.
+#[test]
+fn an_online_share_stops_working_after_the_time_picked() {
+    let (mut h, script) = harness();
+    let shapes = open(&mut h);
+    for t in ["Links and codes stop working after", "Never", "1 day", "7 days", "30 days"] {
+        assert!(has_text(&shapes, t), "the popover shows {t:?}");
+    }
+    let shapes = click(&mut h, &shapes, "Local network");
+    assert!(!has_text(&shapes, "Links and codes stop working after"));
+    let shapes = click(&mut h, &shapes, "Online");
+    let shapes = click(&mut h, &shapes, "7 days");
+    click(&mut h, &shapes, "Start sharing");
+    let asked = script.lock().unwrap().published[0].expires.expect("asked with an expiry");
+    let week = figcraft_engine::cmd::comment::now_secs() + 7 * 86_400;
+    assert!(asked <= week && asked + 60 > week, "a week from when it was shared");
+    // The server's links carry it, and the share shows it.
+    let shapes = shared_on_the_server(&mut h, &script, SharedLinks { expires: Some(asked), ..links(0, Some(("K7M2QX9TD", "4FHJ8R2WN"))) });
+    let date = figcraft_engine::live::utc_date(asked);
+    assert!(has_text(&shapes, &format!("These codes and links stop working on {date}.")));
+}
+
 #[test]
 fn the_server_key_shows_as_dots_while_shown_and_typed() {
     let (mut h, _) = harness();
@@ -336,6 +361,25 @@ fn sharing_online_shows_the_code_copies_it_and_stops() {
     assert!(has_text(&shapes, "NEW-ED1-T01") && has_text(&shapes, "Stop sharing") && !has_text(&shapes, "K7M-2QX-9TD"));
     let s = script.lock().unwrap();
     assert_eq!((s.published.len(), s.shares), (1, 1));
+}
+
+#[test]
+fn copy_embed_code_offers_the_file_a_frame_or_the_prototype_and_copies_an_iframe() {
+    let (mut h, script) = harness();
+    let shapes = open(&mut h);
+    click(&mut h, &shapes, "Start sharing");
+    let shapes = on_the_server(&mut h, &script, Some(("K7M2QX9TD", "4FHJ8R2WN")));
+    let shapes = click(&mut h, &shapes, "Copy embed code");
+    for t in ["Whole file", "Selected frame", "Prototype"] {
+        assert!(has_text(&shapes, t), "it offers {t:?}");
+    }
+    assert!(has_text(&shapes, "K7M-2QX-9TD"), "inside the Share popover");
+    click(&mut h, &shapes, "Whole file");
+    h.frames(3);
+    let copied = script.lock().unwrap().copied.clone();
+    let [code] = copied.as_slice() else { panic!("copied {copied:?}") };
+    assert!(code.starts_with("<iframe ") && code.contains("src=\"https://share.example/app/embed#join="), "{code}");
+    assert!(code.contains("ShareviewShareview00") && !code.contains("Shareedit"), "the view link, never the edit link: {code}");
 }
 
 #[test]

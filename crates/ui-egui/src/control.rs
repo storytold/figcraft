@@ -16,7 +16,7 @@
 //!   for the frames that follow (all false: released); `gamepad` presses a controller button in the
 //!   prototype playing (presenter or preview pane)
 //! - `ui.menu.invoke {id}` — a menu item exactly like clicking it (may open a dialog)
-//! - `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
+//! - `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
 //! - `ui.screenshot {path?}` — PNG of the window, written to `path` or returned as base64 `data`;
 //!   a hidden window is asked to paint (`RequestPaintWhileHidden`) and the request expires once at
 //!   its deadline (native; the shared web runner does not implement hidden paint yet)
@@ -1293,6 +1293,19 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
     if let Some(query) = p.get("homeSearch").and_then(Value::as_str) {
         app.ui.home_view.file_query = query.chars().take(256).collect();
     }
+    // A folder of the project library: its page shows.
+    if let Some(id) = p.get("homeFolder").and_then(Value::as_str).filter(|id| app.session.projects.folder(id).is_some()) {
+        crate::home_projects::open_folder(app, id);
+    }
+    if let Some(kind) = p.get("homeProjectsKind").and_then(Value::as_str).and_then(crate::home_projects::KindFilter::parse) {
+        app.ui.home_view.projects.kind = kind;
+    }
+    if let Some(filter) = p.get("homeProjectsFilter").and_then(Value::as_str) {
+        app.ui.home_view.projects.filter = filter.chars().take(256).collect();
+    }
+    if let Some(view) = p.get("homeProjectsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
+        view.store_section(&mut app.session.prefs, "projects");
+    }
     if let Some(view) = p.get("homeRecentsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
         view.store(&mut app.session.prefs);
     }
@@ -1595,6 +1608,31 @@ fn document_of(p: &Value) -> Option<&Value> {
 
 /// Run `f` with the request's `document` in front and the user's tab back afterwards, else on the
 /// tab in front (the same swap a command run in the background makes).
+/// What `ui.render` asks for: its scale, the file to write, and the layers to draw as
+/// `file.export` picks them (the ids given, else the selection, else the page).
+pub(crate) fn render_request(p: &Value) -> (f64, Option<String>, Value) {
+    let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.01, figcraft_doc::ExportSize::MAX_SCALE);
+    let path = p.get("path").and_then(Value::as_str).map(str::to_owned);
+    let ids: Vec<figcraft_doc::NodeId> =
+        p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
+    let targets = if ids.is_empty() { json!({}) } else { json!({"ids": ids}) };
+    (scale, path, targets)
+}
+
+/// `ids` as a PNG drawn as the canvas draws them (a render shows the design: fills hidden from
+/// exports included), written to `path` or answered as base64 `data`.
+pub(crate) fn render_png(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId], scale: f64, path: Option<String>) -> Result<Value, String> {
+    use base64::Engine as _;
+    let bytes = figcraft_engine::cmd::file::design_bytes(doc, ids, figcraft_doc::ExportFormat::Png, scale).map_err(|e| e.to_string())?;
+    match path {
+        Some(path) => {
+            figcraft_engine::file_access::write(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(json!({"path": path, "bytes": bytes.len(), "format": "png"}))
+        }
+        None => Ok(json!({"format": "png", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
+    }
+}
+
 pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let Some(target) = document_of(p) else { return f(&mut app.session) };
     let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
@@ -1751,17 +1789,11 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             Ok(app.inspect())
         }
         "ui.render" => {
-            let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
-            let ids: Vec<figcraft_doc::NodeId> =
-                p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
-            let mut params = json!({"format": "png", "scale": scale});
-            if let Some(path) = p.get("path").and_then(Value::as_str) {
-                params["path"] = json!(path);
-            }
-            if !ids.is_empty() {
-                params["ids"] = json!(ids);
-            }
-            in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
+            let (scale, path, targets) = render_request(p);
+            in_document(app, p, |s| {
+                let ids = figcraft_engine::cmd::file::export_ids(s, &targets).map_err(|e| e.to_string())?;
+                render_png(s.doc().map_err(|e| e.to_string())?, &ids, scale, path)
+            })
         }
         "app.quit" => {
             // With Keep unsaved files when quitting on, unsaved files are kept for the next start

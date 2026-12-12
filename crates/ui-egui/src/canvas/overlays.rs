@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::builder::{builder_overlay, hatched, region_hatch};
+use super::grid_clip::{ClipArea, area, band_mesh};
 use super::outline::{TextOnScreen, draw_outline, node_quad, outline_colour, outline_shapes, quad, slot_badges, stroke, swap_highlight};
 use super::rulers::{boards, fmt, rulers};
 use super::{
@@ -28,7 +29,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     let focus = ds.focused();
     let shown = boards(&doc, page).into_iter().filter(|c| focus.is_none_or(|f| f == *c)).collect::<Vec<_>>();
     if view.layout_grids {
-        all_layout_grids(app, painter, &doc, &shown);
+        all_layout_grids(app, painter, &doc, &shown, zoom);
     }
     for c in &shown {
         let Some(n) = doc.node(*c) else { continue };
@@ -57,6 +58,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
         draw_outline(app, painter, &doc, h, stroke(outline_colour(&doc, h, accent(painter)), 1.5));
     }
     pick_outline(app, painter, &doc);
+    match_outlines(app, painter, &doc, page, &sel);
     // Inside a boolean group (an operand selected or in vector edit mode): every operand's outline,
     // so the shapes making the live result stay visible while one of them changes.
     let editing = ds.vector_edit.as_ref().map(|ve| ve.id);
@@ -169,7 +171,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     // Guides (under the rulers).
     crate::guides::draw(app, painter);
     // Rulers.
-    if view.rulers {
+    if view.rulers_shown() {
         rulers(app, painter, t, &doc, &sel);
     }
     labels
@@ -222,36 +224,103 @@ pub(crate) fn grid_frames(doc: &Document, boards: &[NodeId]) -> Vec<NodeId> {
     out
 }
 
-/// The layout grids of every visible frame in `boards`, nested ones too (#3259); off-screen
-/// frames and frames turned off 0° draw none.
-fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, boards: &[NodeId]) {
+/// The layout grids of every visible frame in `boards`, nested ones too (#3259), each cut to the
+/// outlines of the frames that clip it (rounded corners and all); off-screen frames, frames
+/// turned off 0° and frames clipped away entirely draw none.
+fn all_layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, boards: &[NodeId], zoom: f64) {
+    // Outlines are followed to within a quarter of a screen point.
+    let tolerance = if zoom.is_finite() && zoom > 0.0 { (0.25 / zoom).max(1e-6) } else { 0.25 };
     for c in grid_frames(doc, boards) {
         let Some(n) = doc.node(c) else { continue };
         let Some(b) = doc.world_bounds(c) else { continue };
         let on_screen = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
-        if on_screen.intersects(app.canvas.rect) && figcraft_layout::grids_shown(doc, c) {
-            layout_grids(app, painter, doc, c, n);
+        if !on_screen.intersects(app.canvas.rect) || !figcraft_layout::grids_shown(doc, c) {
+            continue;
+        }
+        if let Some(areas) = clip_areas(doc, c, tolerance) {
+            layout_grids(app, painter, doc, c, n, &areas);
         }
     }
 }
 
-/// The layout grids of frame `c` (`n`).
-fn layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, c: NodeId, n: &figcraft_doc::Node) {
+/// The outlines of the frames above layer `c` that clip its content and cut into what its grids
+/// cover (one that holds it whole changes nothing and is left out); `None` when one leaves it
+/// nothing. What the grids cover is the frame's box and every visible band, since fixed-size
+/// columns and rows can reach past the frame.
+fn clip_areas(doc: &Document, c: NodeId, tolerance: f64) -> Option<Vec<ClipArea>> {
+    let n = doc.node(c)?;
     let w = doc.world_transform(c);
+    let covered = n
+        .grids
+        .iter()
+        .filter(|g| g.visible)
+        .flat_map(|g| figcraft_layout::grid_lines(g, n.width, n.height))
+        .fold(figcraft_geom::Rect::new(0.0, 0.0, n.width, n.height), |b, r| b.union(r.abs()));
+    let quad: Vec<Point> = [(covered.x0, covered.y0), (covered.x1, covered.y0), (covered.x1, covered.y1), (covered.x0, covered.y1)]
+        .iter()
+        .map(|(x, y)| w * Point::new(*x, *y))
+        .collect();
+    let whole = area(&quad);
+    let mut out = Vec::new();
+    for a in doc.ancestors(c).into_iter().filter_map(|a| doc.node(a)).filter(|a| a.clip && a.kind.is_frame_like()) {
+        let Some(mut p) = figcraft_doc::geometry::shape_path(a) else { continue };
+        p.apply_affine(doc.world_transform(a.id));
+        let outline = ClipArea::of(&p, tolerance);
+        let kept: f64 = outline.polygon(&quad).iter().map(|q| area(q)).sum();
+        if whole > 0.0 && kept <= 0.0 {
+            return None;
+        }
+        if kept < whole * (1.0 - 1e-9) {
+            out.push(outline);
+        }
+    }
+    Some(out)
+}
+
+/// The layout grids of frame `c` (`n`), cut to every area in `clip`.
+fn layout_grids(app: &FigApp, painter: &egui::Painter, doc: &Document, c: NodeId, n: &figcraft_doc::Node, clip: &[ClipArea]) {
+    let w = doc.world_transform(c);
+    let on_screen = |p: Point| app.to_screen(p.x, p.y);
+    // A line in the frame's coordinates, cut to every clip area.
+    let draw_line = |a: Point, b: Point, col: Color32| {
+        let mut parts = vec![(w * a, w * b)];
+        for area in clip {
+            parts = parts.into_iter().flat_map(|(a, b)| area.segment(a, b)).collect();
+        }
+        for (a, b) in parts {
+            painter.line_segment([on_screen(a), on_screen(b)], stroke(col, 1.0));
+        }
+    };
+    let band_corners = |r: figcraft_geom::Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| Point::new(x, y));
     for g in n.grids.iter().filter(|g| g.visible) {
         let col = doc_c32(painter.ctx(), g.color);
         let outlined = figcraft_layout::grid_outlined(g);
         for r in figcraft_layout::grid_lines(g, n.width, n.height) {
-            let a = w * Point::new(r.x0, r.y0);
-            let b = w * Point::new(r.x1, r.y1);
-            let (sa, sb) = (app.to_screen(a.x, a.y), app.to_screen(b.x, b.y));
             if g.kind == figcraft_doc::GridKind::Grid {
-                painter.line_segment([sa, sb], stroke(col, 1.0));
+                draw_line(Point::new(r.x0, r.y0), Point::new(r.x1, r.y1), col);
+            } else if clip.is_empty() {
+                let band = Rect::from_two_pos(on_screen(w * Point::new(r.x0, r.y0)), on_screen(w * Point::new(r.x1, r.y1)));
+                if outlined {
+                    // Opaque columns and rows: their edges only, so the artwork stays visible.
+                    painter.rect_stroke(band, CornerRadius::ZERO, stroke(col, 1.0), egui::StrokeKind::Inside);
+                } else {
+                    painter.rect_filled(band, CornerRadius::ZERO, col);
+                }
             } else if outlined {
-                // Opaque columns and rows: their edges only, so the artwork stays visible.
-                painter.rect_stroke(Rect::from_two_pos(sa, sb), CornerRadius::ZERO, stroke(col, 1.0), egui::StrokeKind::Inside);
+                let c = band_corners(r);
+                for i in 0..4 {
+                    draw_line(c[i], c[(i + 1) % 4], col);
+                }
             } else {
-                painter.rect_filled(Rect::from_two_pos(sa, sb), CornerRadius::ZERO, col);
+                let mut parts = vec![band_corners(r).iter().map(|p| w * *p).collect::<Vec<_>>()];
+                for area in clip {
+                    parts = parts.iter().flat_map(|p| area.polygon(p)).collect();
+                }
+                // One mesh for the band, smoothed along its outside only (no seams between pieces).
+                let pieces: Vec<Vec<Pos2>> = parts.into_iter().map(|p| p.into_iter().map(on_screen).collect()).collect();
+                if !pieces.is_empty() {
+                    painter.add(Shape::mesh(band_mesh(&pieces, col, 1.0 / painter.pixels_per_point())));
+                }
             }
         }
     }
@@ -959,6 +1028,23 @@ pub(super) fn accent(p: &egui::Painter) -> Color32 {
 fn pick_outline(app: &FigApp, painter: &egui::Painter, doc: &Document) {
     if let Some(p) = app.picked().filter(|p| doc.node(*p).is_some()) {
         draw_outline(app, painter, doc, p, stroke(crate::handles::PINK, 2.0));
+    }
+}
+
+/// Shift held on Select matching: the layers it would select, outlined as a hovered layer is; so
+/// are the variants with the property value hovered in the Design panel.
+fn match_outlines(app: &FigApp, painter: &egui::Painter, doc: &Arc<Document>, page: NodeId, sel: &[NodeId]) {
+    for id in &app.ui.variant_preview {
+        draw_outline(app, painter, doc, *id, stroke(outline_colour(doc, *id, accent(painter)), 1.5));
+    }
+    if app.ui.match_preview {
+        // Kept while the document, page and selection stay the same: the match walks the whole page.
+        let ids = crate::selection_cache::cached(painter.ctx(), "matching", doc, sel, &[page.0], || {
+            figcraft_engine::cmd::edit::matching_layers(doc, page, sel)
+        });
+        for id in ids {
+            draw_outline(app, painter, doc, id, stroke(outline_colour(doc, id, accent(painter)), 1.5));
+        }
     }
 }
 

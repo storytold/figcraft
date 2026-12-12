@@ -4,11 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, ImageData, NodeId};
 
-use crate::change::{Change, Prop};
+use crate::change::{Change, Prop, strip_guid_changes};
 use crate::history::{BACK, BatchKind, FWD, Notice, Step, Touches};
-use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg};
+use crate::message::{
+    Accepted, Access, BranchReq, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageRef, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg,
+    Signal,
+};
 use crate::replica::{Mode, Replica};
 use crate::{Diff, Error, NoRecompute, Recompute, diff};
 
@@ -65,6 +68,69 @@ pub struct Client {
     notices: Vec<Notice>,
     /// What the server lets this client do (a viewer's edits are refused).
     access: Access,
+    /// Whether the server said it reads layer tokens ([`Signal::NODE_GUID`]): until it does
+    /// (an older server never does, a restart resets it), outgoing batches leave the token
+    /// properties out, as the server leaves them out for peers that don't announce `node-guid`.
+    server_reads_guid: bool,
+}
+
+/// The document a catch-up with the whole document carries (a snapshot, a delta snapshot, or a lean
+/// one whose images its transport filled in); `None` for missed batches or a packed document (the
+/// transport unpacks it first).
+fn whole(catch_up: CatchUp) -> Result<Option<Replica>, Error> {
+    Ok(Some(match catch_up {
+        CatchUp::Snapshot(snapshot) => Replica::from_snapshot(snapshot)?,
+        CatchUp::DeltaSnapshot(bytes) => {
+            let limits = crate::Limits::default();
+            crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?
+        }
+        CatchUp::Lean { base, images } => lean(*base, images)?,
+        CatchUp::Delta(_) | CatchUp::Packed(_) => return Ok(None),
+    }))
+}
+
+/// The document of a lean welcome: `base` with the `images` left out of it. A delta snapshot's
+/// reader has one ceiling for all it builds, the images it carries included; the ones left out of
+/// it count against that ceiling all the same, so a document doesn't get bigger than a whole
+/// welcome could make it by coming in two parts.
+fn lean(base: CatchUp, images: Vec<ImageRef>) -> Result<Replica, Error> {
+    use crate::delta_snapshot::{DEFAULT_MAX_MATERIALIZED_BYTES, decode_delta_snapshot_with_budget};
+    let limits = crate::Limits::default();
+    let not_whole = || Error::Protocol("a lean welcome must carry a whole document".into());
+    if images.len() > limits.max_nodes {
+        return Err(not_whole());
+    }
+    let replica = match base {
+        CatchUp::Snapshot(snapshot) => Replica::from_snapshot(snapshot)?,
+        CatchUp::DeltaSnapshot(bytes) => {
+            let ceiling = DEFAULT_MAX_MATERIALIZED_BYTES;
+            let left = ceiling.checked_sub(crate::message::left_out_bytes(&images)).ok_or(Error::TooLarge(ceiling))?;
+            decode_delta_snapshot_with_budget(&bytes, 1 << 30, limits.max_nodes, left)?
+        }
+        CatchUp::Delta(_) | CatchUp::Packed(_) | CatchUp::Lean { .. } => return Err(not_whole()),
+    };
+    with_images(replica, images)
+}
+
+/// `replica` with the images a lean welcome left out. Their bytes come from this client's
+/// transport, never from the wire ([`ImageRef::bytes`]), which keeps only bytes that hash to their
+/// key, so only the server's claims about them are checked here: the length among them, since the
+/// limits on the document count with it. An image without bytes is one the server no longer
+/// holds: a batch after the welcome removes it, so it is left out.
+fn with_images(mut replica: Replica, images: Vec<ImageRef>) -> Result<Replica, Error> {
+    for img in images {
+        let Some(bytes) = img.bytes else { continue };
+        if !ImageData::claims_content_hash(&img.key)
+            || img.width > crate::docprops::MAX_IMAGE_SIDE
+            || img.height > crate::docprops::MAX_IMAGE_SIDE
+            || img.len > ImageData::MAX_BYTES
+            || u64::try_from(bytes.len()).ok() != Some(img.len)
+        {
+            return Err(Error::Invalid(format!("image: {} isn't an image a welcome can leave out", img.key)));
+        }
+        replica.document_mut().images.insert(img.key, ImageData::new(bytes, img.width, img.height));
+    }
+    Ok(replica)
 }
 
 /// The step with id `id` in either stack.
@@ -88,18 +154,11 @@ impl Client {
 
     /// Start from the server's `Welcome` (which must carry a snapshot).
     pub fn join(welcome: ServerMsg) -> Result<Client, Error> {
-        let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } = welcome else {
+        let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable } = welcome else {
             return Err(Error::Protocol("expected a welcome with the document".into()));
         };
-        let mut confirmed = match catch_up {
-            CatchUp::Snapshot(snapshot) => Replica::from_snapshot(snapshot)?,
-            CatchUp::DeltaSnapshot(bytes) => {
-                let limits = crate::Limits::default();
-                crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?
-            }
-            CatchUp::Delta(_) | CatchUp::Packed(_) => {
-                return Err(Error::Protocol("expected a welcome with the document".into()));
-            }
+        let Some(mut confirmed) = whole(catch_up)? else {
+            return Err(Error::Protocol("expected a welcome with the document".into()));
         };
         confirmed.document_mut().set_client_id(client_id);
         let next_id = confirmed.document().next_id();
@@ -124,6 +183,9 @@ impl Client {
             history_limit: HISTORY_LIMIT,
             notices: Vec::new(),
             access,
+            // The welcome itself carries the capability: applied atomically at join, before
+            // any flush on this connection can race a separate signal.
+            server_reads_guid: guid_capable,
         })
     }
 
@@ -280,47 +342,100 @@ impl Client {
         !self.redo.is_empty()
     }
 
+    /// The pages in `doc` that each undo step (`redo`: redo step) changed, oldest first.
+    pub fn history_pages(&self, redo: bool, doc: &Document) -> Vec<BTreeSet<NodeId>> {
+        let steps = if redo { &self.redo } else { &self.undo };
+        steps.iter().map(|s| s.pages(doc)).collect()
+    }
+
+    /// For each undo step (`redo`: redo step), oldest first, the pages it belongs to, the first of
+    /// them that is left, when none of its [`history_pages`](Self::history_pages) is: those
+    /// shown when it was made and right after it ([`note_step_pages`](Self::note_step_pages));
+    /// none for one that changed no layer.
+    pub fn history_fallback_pages(&self, redo: bool) -> Vec<Vec<NodeId>> {
+        let steps = if redo { &self.redo } else { &self.undo };
+        steps.iter().map(|s| s.fallback_pages().to_vec()).collect()
+    }
+
+    /// The user's last edit, if it became an undo step that has no pages yet, was made with
+    /// `made_on` shown and left `landed_on` shown.
+    pub fn note_step_pages(&mut self, made_on: NodeId, landed_on: NodeId) {
+        if let Some(step) = self.undo.last_mut().filter(|s| s.origin.is_empty()) {
+            step.origin = vec![made_on, landed_on];
+        }
+    }
+
+    /// Whether undo steps (`redo`: redo steps) `i` and `j` changed nothing in common, so either
+    /// can go back (or again) on its own.
+    pub fn history_independent(&self, redo: bool, i: usize, j: usize) -> bool {
+        let steps = if redo { &self.redo } else { &self.undo };
+        matches!((steps.get(i), steps.get(j)), (Some(a), Some(b)) if a.independent_of(b))
+    }
+
+    /// [`undo`](Self::undo) of undo step `i` (oldest first) out of turn: only what it changed
+    /// goes back. The caller makes sure the later steps changed other things
+    /// ([`history_independent`](Self::history_independent)). A step that no longer changes
+    /// anything leaves the history and nothing is sent.
+    pub fn undo_at(&mut self, i: usize, recompute: &dyn Recompute) -> Result<Vec<ClientMsg>, Error> {
+        Ok(self.travel_at(BACK, i, recompute)?.unwrap_or_default())
+    }
+
+    /// [`redo`](Self::redo) of redo step `i` out of turn (as [`undo_at`](Self::undo_at)).
+    pub fn redo_at(&mut self, i: usize, recompute: &dyn Recompute) -> Result<Vec<ClientMsg>, Error> {
+        Ok(self.travel_at(FWD, i, recompute)?.unwrap_or_default())
+    }
+
     fn travel(&mut self, side: usize, recompute: &dyn Recompute) -> Result<Vec<ClientMsg>, Error> {
         loop {
-            let popped = if side == BACK { self.undo.pop() } else { self.redo.pop() };
-            let Some(mut step) = popped else { return Ok(Vec::new()) };
-            let changes = match step.toward(side, self.view()) {
-                Ok(c) => c,
-                Err(e) => {
-                    // Put it back: nothing was done.
-                    if side == BACK {
-                        self.undo.push(step)
-                    } else {
-                        self.redo.push(step)
-                    }
-                    return Err(e);
-                }
-            };
-            if changes.is_empty() {
-                // Everything it changed was changed again by others (or is gone): skip it.
-                continue;
+            let len = if side == BACK { self.undo.len() } else { self.redo.len() };
+            let Some(last) = len.checked_sub(1) else { return Ok(Vec::new()) };
+            if let Some(msgs) = self.travel_at(side, last, recompute)? {
+                return Ok(msgs);
             }
-            let before = self.view().clone();
-            let applied = self.view_mut().apply(&changes, Mode::Lenient)?;
-            self.keep_ids();
-            step.batch = self.next_batch;
-            let kind = if side == BACK { BatchKind::Undo } else { BatchKind::Redo };
-            self.queue(changes, kind, Some(step.id));
-            // The derived data that follows, as its own batch (possibly empty: it is made again
-            // with the undo when that goes out).
-            let follow = self.recomputed(self.view(), before.document(), &applied.touched, recompute)?;
-            if !follow.changes.is_empty() {
-                self.view = Some(follow.replica);
-                self.keep_ids();
-            }
-            self.queue(follow.changes, BatchKind::FollowUp, Some(step.id));
-            if side == BACK {
-                self.redo.push(step)
-            } else {
-                self.undo.push(step)
-            }
-            return Ok(self.flush(recompute));
         }
+    }
+
+    /// Take step `i` of one side's list towards `side`; `None` when it no longer changes
+    /// anything (it leaves the list).
+    fn travel_at(&mut self, side: usize, i: usize, recompute: &dyn Recompute) -> Result<Option<Vec<ClientMsg>>, Error> {
+        let list = if side == BACK { &mut self.undo } else { &mut self.redo };
+        if i >= list.len() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut step = list.remove(i);
+        let changes = match step.toward(side, self.view()) {
+            Ok(c) => c,
+            Err(e) => {
+                // Put it back: nothing was done.
+                let list = if side == BACK { &mut self.undo } else { &mut self.redo };
+                list.insert(i, step);
+                return Err(e);
+            }
+        };
+        if changes.is_empty() {
+            // Everything it changed was changed again by others (or is gone): skip it.
+            return Ok(None);
+        }
+        let before = self.view().clone();
+        let applied = self.view_mut().apply(&changes, Mode::Lenient)?;
+        self.keep_ids();
+        step.batch = self.next_batch;
+        let kind = if side == BACK { BatchKind::Undo } else { BatchKind::Redo };
+        self.queue(changes, kind, Some(step.id));
+        // The derived data that follows, as its own batch (possibly empty: it is made again
+        // with the undo when that goes out).
+        let follow = self.recomputed(self.view(), before.document(), &applied.touched, recompute)?;
+        if !follow.changes.is_empty() {
+            self.view = Some(follow.replica);
+            self.keep_ids();
+        }
+        self.queue(follow.changes, BatchKind::FollowUp, Some(step.id));
+        if side == BACK {
+            self.redo.push(step)
+        } else {
+            self.undo.push(step)
+        }
+        Ok(Some(self.flush(recompute)))
     }
 
     fn trim_history(&mut self) {
@@ -334,6 +449,49 @@ impl Client {
         // `next_batch` starts from the welcome's `last_batch`, the host's word: saturate.
         self.next_batch = self.next_batch.saturating_add(1);
         self.pending.push_back(Pending { batch_id, base_seq: self.seq, changes, kind, step, rebased: false, sent: false });
+    }
+
+    /// The server said it reads layer tokens ([`Signal::NODE_GUID`]): batches may carry token
+    /// properties again. Transport paths that never hand signals to [`receive`](Self::receive)
+    /// (the engine's live events) report it here.
+    pub fn note_server_reads_guid(&mut self) {
+        self.server_reads_guid = true;
+    }
+
+    /// `msg` as this client may send it to its server: until the server said it reads layer
+    /// tokens, token properties are stripped from every change-carrying message — document
+    /// batches ([`flush`](Self::flush) included), branch create/edit/update diffs and
+    /// branch-version saves alike — as the server strips them for peers that don't announce
+    /// `node-guid`. Everything else goes whole.
+    pub fn outgoing(&self, msg: ClientMsg) -> ClientMsg {
+        if self.server_reads_guid {
+            return msg;
+        }
+        match msg {
+            ClientMsg::Changes { base_seq, batch_id, changes } => ClientMsg::Changes { base_seq, batch_id, changes: strip_guid_changes(changes) },
+            ClientMsg::Branch(mut req) => {
+                match &mut *req {
+                    BranchReq::Create { base_diff, head_diff, .. } => {
+                        *base_diff = strip_guid_changes(std::mem::take(base_diff));
+                        *head_diff = strip_guid_changes(std::mem::take(head_diff));
+                    }
+                    BranchReq::Edit { changes, .. } => *changes = strip_guid_changes(std::mem::take(changes)),
+                    BranchReq::UpdateFromMain { base_changes, head_changes, .. } => {
+                        *base_changes = strip_guid_changes(std::mem::take(base_changes));
+                        *head_changes = strip_guid_changes(std::mem::take(head_changes));
+                    }
+                    BranchReq::SetState { .. } => {}
+                }
+                ClientMsg::Branch(req)
+            }
+            ClientMsg::BranchVersion(mut req) => {
+                if let BranchVersionReq::Save { version, .. } = &mut *req {
+                    version.diff = strip_guid_changes(std::mem::take(&mut version.diff));
+                }
+                ClientMsg::BranchVersion(req)
+            }
+            other => other,
+        }
     }
 
     /// The waiting batches that can go now, in order (see [`Pending::sent`]).
@@ -357,14 +515,17 @@ impl Client {
                     continue;
                 }
             }
-            let Some(p) = self.pending.get_mut(i) else { break };
-            if p.changes.is_empty() {
-                // A follow-up with nothing to bring up to date.
-                self.pending.remove(i);
-                continue;
-            }
-            p.sent = true;
-            out.push(ClientMsg::Changes { base_seq: p.base_seq, batch_id: p.batch_id, changes: p.changes.clone() });
+            let (base_seq, batch_id, changes) = {
+                let Some(p) = self.pending.get_mut(i) else { break };
+                if p.changes.is_empty() {
+                    // A follow-up with nothing to bring up to date.
+                    self.pending.remove(i);
+                    continue;
+                }
+                p.sent = true;
+                (p.base_seq, p.batch_id, p.changes.clone())
+            };
+            out.push(self.outgoing(ClientMsg::Changes { base_seq, batch_id, changes }));
             i += 1;
         }
         out
@@ -426,8 +587,14 @@ impl Client {
     }
 
     /// The connection dropped: keep editing; batches wait for [`reconnect`](Self::reconnect).
+    /// The server's token readiness belonged to that connection: it is forgotten here, so a
+    /// reconnect (even to a rolled-back build at the same address) starts strip-first until the
+    /// new connection says otherwise. A welcome that replaces this client *within* a live
+    /// connection (a session restart, [`restart`](Self::restart)) is not a disconnect and
+    /// keeps it.
     pub fn disconnect(&mut self) {
         self.online = false;
+        self.server_reads_guid = false;
     }
 
     /// The first message of a new connection after [`disconnect`](Self::disconnect): `hello`
@@ -477,11 +644,19 @@ impl Client {
                 self.presence.remove(&client_id);
                 Ok(Vec::new())
             }
+            // The server saying it reads layer tokens: from here on they ride along in batches.
+            ServerMsg::Signal { signal, .. } if signal.kind == Signal::READY && signal.text == Signal::NODE_GUID => {
+                self.server_reads_guid = true;
+                Ok(Vec::new())
+            }
             // Cursor chat, spotlights, what a server says about its hosting and library notices
             // are the app's (the transport hands them over).
+            // Images are the transport's: it fills them into a lean welcome.
             ServerMsg::Pong
+            | ServerMsg::Images { .. }
             | ServerMsg::Signal { .. }
             | ServerMsg::Hosting(_)
+            | ServerMsg::HostingGuid(_)
             | ServerMsg::Reported { .. }
             | ServerMsg::Resolved { .. }
             | ServerMsg::Branches(_)
@@ -489,10 +664,12 @@ impl Client {
             | ServerMsg::LibraryPublished { .. }
             | ServerMsg::BranchVersion(_) => Ok(Vec::new()),
             ServerMsg::Welcome { .. } if self.online => Err(Error::Protocol("already joined".into())),
-            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } => {
+            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable } => {
                 if session != self.session || client_id != self.id {
-                    return self.restart(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret });
+                    return self.restart(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable });
                 }
+                // The welcome's own capability applies before the rejoin flushes queued batches.
+                self.server_reads_guid = guid_capable;
                 self.secret = secret;
                 self.access = access;
                 self.rejoin(seq, catch_up, &processed, peers, recompute)
@@ -616,14 +793,10 @@ impl Client {
                     self.accepted(acc, recompute)?;
                 }
             }
-            CatchUp::Snapshot(snapshot) => {
-                let mut confirmed = Replica::from_snapshot(snapshot)?;
-                confirmed.document_mut().set_client_id(self.id);
-                self.rejoin_with_confirmed(confirmed, seq, last_batch, processed)?;
-            }
-            CatchUp::DeltaSnapshot(bytes) => {
-                let limits = crate::Limits::default();
-                let mut confirmed = crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?;
+            whole_document => {
+                let Some(mut confirmed) = whole(whole_document)? else {
+                    return Err(Error::Protocol("expected the document unpacked".into()));
+                };
                 confirmed.document_mut().set_client_id(self.id);
                 self.rejoin_with_confirmed(confirmed, seq, last_batch, processed)?;
             }
@@ -676,6 +849,9 @@ impl Client {
         let lost = self.pending.iter().filter(|p| p.kind != BatchKind::FollowUp).count();
         let notices = std::mem::take(&mut self.notices);
         let limit = self.history_limit;
+        // No flag preservation here: the welcome itself carries this connection's capability
+        // (applied by `join` before anything flushes), and a disconnect already cleared the
+        // old connection's, so a rolled-back server's welcome read as incapable stands.
         *self = Client::join(welcome)?;
         self.notices = notices;
         self.history_limit = limit;

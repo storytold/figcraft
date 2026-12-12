@@ -555,14 +555,15 @@ pub(crate) fn forget_variables(doc: &mut Document, gone: &BTreeSet<VariableId>) 
         }
     }
     doc.variables.variables.retain(|v| !gone.contains(&v.id));
-    let region_uses = |n: &figcraft_doc::Node| n.linked_regions().any(|(_, r)| r.bound.values().any(|v| gone.contains(v)));
-    let users: Vec<NodeId> = doc.nodes().filter(|n| n.bound.values().any(|v| gone.contains(v)) || region_uses(n)).map(|n| n.id).collect();
+    let users: Vec<NodeId> = doc.nodes().filter(|n| n.bound_variables().any(|v| gone.contains(v))).map(|n| n.id).collect();
     for id in users {
         let n = doc.get_mut(id)?;
         for (field, _) in n.bound.iter().filter(|(_, v)| gone.contains(*v)) {
             super::styles::rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, false);
         }
         n.bound.retain(|_, v| !gone.contains(v));
+        // Interactions keep the timing the variables gave them.
+        n.map_interaction_variables(|v| (!gone.contains(v)).then(|| v.to_string()));
         // Region paints keep the colours the variables gave them.
         if let figcraft_doc::NodeKind::Vector { network } = &mut n.kind {
             for region in network.regions.iter_mut().filter(|r| r.bound.values().any(|v| gone.contains(v))) {

@@ -1,7 +1,8 @@
 //! Image paints: adjustment presets, built in and saved in the file, and Crop image.
 
 use figcraft_color::{ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind};
-use figcraft_doc::{Document, ImagePreset, Node, NodeId};
+use figcraft_doc::{Document, ImagePreset, Node, NodeId, NodeKind, Sizing};
+use figcraft_geom::Affine;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
@@ -15,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.adjust",
             "Adjust image",
-            "{ids?, target? (fill|stroke, default fill), index? (default every image paint), preset? (vivid|muted|warm|cool|blackAndWhite|fade|reset, or the name of a preset saved in the file), filters? ({exposure, contrast, saturation, temperature, tint, highlights, shadows}: each -1..1, applied over the preset)}  sets the adjustments of the layers' image paints; returns {changed}",
+            "{ids?, target? (fill|stroke, default fill), index? (default every image paint), preset? (vivid|muted|warm|cool|blackAndWhite|fade|reset, or the name of a preset saved in the file), filters? ({exposure, contrast, saturation, temperature, tint, highlights, shadows}: each -1..1, applied over the preset; optional model uses the stored contrast units of a returned preset)}  sets the adjustments of the layers' image paints; returns {changed}",
             true,
             adjust
         ),
@@ -43,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.savePreset",
             "Save image preset",
-            "{name, filters? (default the adjustments of the first image paint of `ids`/the selection), ids?, target?, index?}  saved in the file; a preset with the same name is replaced",
+            "{name, filters? (accepts a filters object returned by image.presets, including its model; default the adjustments of the first image paint of `ids`/the selection), ids?, target?, index?}  saved in the file; a preset with the same name is replaced",
             true,
             save_preset
         ),
@@ -65,6 +66,27 @@ pub fn specs() -> Vec<CommandSpec> {
             crop
         ),
         spec!(
+            "image.cropRatio",
+            "Crop to aspect ratio",
+            "{ids? (one layer), index? (an image fill; default its top visible one), ratio (original: the image's own | \"w:h\", such as \"16:9\" | a number, width over height)} → {width, height}: the layer's box, the crop, takes the ratio at about its area, centred where it was and kept on the image, which stays where it is on the page",
+            true,
+            crop_ratio
+        ),
+        spec!(
+            "image.cropZoom",
+            "Zoom image in crop",
+            "{ids? (one layer), index? (an image fill; default its top visible one), zoom (1–5: 1 is the image just covering the layer's box)} → {zoom}: scales the image about the middle of the layer's box, moved only as far as it takes to keep covering the box",
+            true,
+            crop_zoom
+        ),
+        spec!(
+            "image.resizeToFit",
+            "Resize to fit image",
+            "{ids? (one layer), index? (an image fill; default its top visible one)} → {width, height}: the layer's box takes the image's whole rectangle as it is scaled and placed in the crop, so nothing of it is cropped away and the picture stays where it is on the page",
+            true,
+            resize_to_fit
+        ),
+        spec!(
             "image.vectorize",
             "Vectorize",
             "{ids?, colors? (1–32, default 8), detail? (0–1, default 0.5: more pixels traced, smaller specks kept, outlines closer to them), keepOriginal? (default false: the layer is replaced; true hides it under the result)} → {ids}: each layer's visible image fills, as they draw in its box, traced into a group of filled vector layers in its place, one per colour, the largest area at the bottom and each reaching under the ones above it; transparent areas get none. Layers without an image fill are refused",
@@ -78,6 +100,13 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             data
         ),
+        spec!(
+            "image.altText",
+            "Image alt text",
+            "{ids?, index? (an image fill; default every image fill), alt? (what the image shows, read by screen readers as its name in a presented prototype; \"\": none, the image is decoration)}  sets the alt text of the layers' image fills (each layer needs one; GIFs and videos are image fills too), or without `alt` reads the first one's → {alt}",
+            true,
+            alt_text
+        ),
         spec!("image.presets", "Image presets", "{} → {builtIn: [{id, label, filters}], saved: [{name, filters}]}", false, |s, _| {
             let built_in: Vec<Value> = ImageFilters::PRESETS.iter().map(|(id, label, f)| json!({"id": id, "label": label, "filters": f})).collect();
             Ok(json!({"builtIn": built_in, "saved": s.doc()?.image_presets}))
@@ -89,6 +118,67 @@ pub fn specs() -> Vec<CommandSpec> {
 const MAX_NAME: usize = 100;
 /// The most presets a file keeps.
 const MAX_PRESETS: usize = 500;
+
+/// The most characters an alt text keeps.
+const MAX_ALT: usize = 1000;
+
+fn alt_text(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.altText";
+    let ids = req_targets(cmd, s, p)?;
+    let index = match get(p, "index") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(req_index(cmd, p, "index")?),
+    };
+    let alt = match get(p, "alt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(a)) => Some(a.trim().chars().take(MAX_ALT).collect::<String>()),
+        Some(_) => return Err(bad(cmd, "alt: text")),
+    };
+    // Where each layer's image fills the edit goes to are (all of them, or the one at `index`).
+    let images = |fills: &[Paint]| -> Vec<usize> {
+        fills.iter().enumerate().filter(|(i, f)| index.is_none_or(|k| k == *i) && matches!(f.kind, PaintKind::Image(_))).map(|(i, _)| i).collect()
+    };
+    let doc = s.doc()?;
+    let mut targets = Vec::with_capacity(ids.len());
+    for id in ids {
+        // A text's fills are what its characters show, as the Fill section lists them.
+        let fills = crate::cmd::lists::character_fills(doc.get(id)?)
+            .ok_or_else(|| bad(cmd, format!("the characters of layer {id} have different fills: give them one fill first")))?;
+        let at = images(&fills);
+        let Some(&first) = at.first() else {
+            return Err(bad(
+                cmd,
+                match index {
+                    Some(k) if k < fills.len() => format!("fill {k} of layer {id} isn't an image fill"),
+                    Some(k) => format!("layer {id} has no fill {k}"),
+                    None => format!("layer {id} has no image fill"),
+                },
+            ));
+        };
+        // Without `alt` it only reads: the document stays as it is (no undo step).
+        let Some(alt) = &alt else {
+            let read = fills.get(first).and_then(|f| match &f.kind {
+                PaintKind::Image(img) => Some(img.alt.as_str()),
+                _ => None,
+            });
+            return Ok(json!({"alt": read.unwrap_or_default()}));
+        };
+        targets.push((id, at, alt.clone()));
+    }
+    let doc = s.doc_mut()?;
+    for (id, at, alt) in targets {
+        let n = doc.get_mut(id)?;
+        // The list the characters shared becomes the layer's, in the same order (as `image.adjust`).
+        crate::cmd::lists::take_character_fills(n);
+        let fills = &mut n.fills;
+        for k in at {
+            if let Some(PaintKind::Image(img)) = fills.get_mut(k).map(|f| &mut f.kind) {
+                img.alt.clone_from(&alt);
+            }
+        }
+    }
+    Ok(json!({"alt": alt.unwrap_or_default()}))
+}
 
 /// Whether `p` asks for strokes (`target: stroke`) rather than fills.
 fn strokes(cmd: &str, p: &Value) -> Result<bool> {
@@ -107,9 +197,15 @@ pub fn find_preset(doc: &Document, name: &str) -> Option<ImageFilters> {
 /// `base` with the adjustments `v` names (an object of -1..1 numbers) set.
 fn with_values(cmd: &str, base: ImageFilters, v: &Value) -> Result<ImageFilters> {
     let Value::Object(m) = v else { return Err(bad(cmd, "filters: an object of adjustments")) };
-    let mut f = base;
+    let model =
+        m.get("model").map(|v| serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "filters.model: unknown adjustment model"))).transpose()?;
+    let mut f = model.map_or(base, |model| base.in_model(model));
     for (k, val) in m {
+        if k == "model" {
+            continue;
+        }
         let x = f64_of(val).ok_or_else(|| bad(cmd, format!("filters.{k}: a number")))? as f32;
+        let x = if k == "contrast" && model.is_none() { f.model.from_panel_contrast(x.clamp(-1., 1.)) } else { x };
         let slot = match k.as_str() {
             "exposure" => &mut f.exposure,
             "contrast" => &mut f.contrast,
@@ -168,7 +264,7 @@ fn adjust(s: &mut Session, p: &Value) -> Result<Value> {
             if index.is_some_and(|k| k != i) {
                 continue;
             }
-            let base = preset.unwrap_or(img.filters);
+            let base = preset.map(|v| v.in_model(img.filters.model)).unwrap_or(img.filters);
             img.filters = match values {
                 Some(v) => with_values(cmd, base, v)?,
                 None => base,
@@ -272,7 +368,12 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
 /// isn't an image becomes one, filling its layer.
 fn set_image(paint: &mut Paint, image: &str) {
     match &mut paint.kind {
-        PaintKind::Image(img) => img.image = image.to_string(),
+        PaintKind::Image(img) => {
+            if img.image != image {
+                img.image = image.to_string();
+                img.rendition = None;
+            }
+        }
         kind => *kind = Paint::image(image.to_string(), ImageScaleMode::Fill).kind,
     }
 }
@@ -669,14 +770,7 @@ fn crop(s: &mut Session, p: &Value) -> Result<Value> {
         let data = doc.images.get(&img.image).ok_or_else(|| bad(cmd, "the image's data is missing"))?;
         img.crop = Some(img.placement_crop(f64::from(data.width), f64::from(data.height), n.width, n.height));
         img.scale_mode = ImageScaleMode::Crop;
-        let n = s.doc_mut()?.get_mut(id)?;
-        // The characters' shared list becomes the layer's, so the crop shows on every one of them.
-        crate::cmd::lists::take_character_fills(n);
-        if let Some(f) = n.fills.get_mut(index) {
-            *f = paint;
-        }
-        // Like any paint edit, the layer leaves its paint style.
-        n.styles.fill = None;
+        put_fill(s.doc_mut()?, id, index, paint)?;
     }
     if s.ds()?.vector_edit.is_some() {
         crate::vectoredit::end(s)?;
@@ -684,6 +778,170 @@ fn crop(s: &mut Session, p: &Value) -> Result<Value> {
     let picker = get(p, "picker").and_then(Value::as_bool).unwrap_or(false);
     s.request_ui(cmd, if picker { json!({"id": id, "index": index, "picker": true}) } else { json!({"id": id, "index": index}) });
     Ok(json!({"id": id, "index": index}))
+}
+
+/// Puts `paint` at fill `index` of layer `id`. The characters' shared list becomes the layer's, so
+/// the crop shows on every one of them.
+fn put_fill(doc: &mut Document, id: NodeId, index: usize, paint: Paint) -> Result<()> {
+    let n = doc.get_mut(id)?;
+    crate::cmd::lists::take_character_fills(n);
+    if let Some(f) = n.fills.get_mut(index) {
+        *f = paint;
+    }
+    // Like any paint edit, the layer leaves its paint style.
+    n.styles.fill = None;
+    Ok(())
+}
+
+/// The most crop mode's zoom (`image.cropZoom`) scales an image, against it just covering its layer.
+pub const CROP_ZOOM_MAX: f64 = 5.0;
+
+/// How far crop mode zooms an image whose rectangle in its layer's unit box is `r`: 1 when it just
+/// covers the box, less when it leaves part of the box uncovered.
+pub fn crop_zoom_of(r: (f64, f64, f64, f64)) -> f64 {
+    (r.2 - r.0).abs().min((r.3 - r.1).abs())
+}
+
+/// The image fill crop mode's controls edit.
+struct CropFill {
+    id: NodeId,
+    index: usize,
+    paint: Paint,
+    /// The image's rectangle in the layer's unit box `(x0, y0, x1, y1)`.
+    rect: (f64, f64, f64, f64),
+    /// The image's own size, turned as the fill turns it.
+    image: (f64, f64),
+}
+
+/// The one layer `p` names and its image fill at `index` (default its top visible one), as
+/// `image.crop` finds it; refused as it refuses a turned or mirrored image, and a tiled one.
+fn crop_fill(cmd: &str, s: &Session, p: &Value) -> Result<CropFill> {
+    let refuse = |why: &str| EngineError::Disabled(cmd.into(), why.into());
+    let [id] = req_targets(cmd, s, p)?[..] else { return Err(refuse("select one layer with an image fill")) };
+    let doc = s.doc()?;
+    let n = doc.get(id)?;
+    let shown =
+        crate::cmd::lists::character_fills(n).ok_or_else(|| refuse("the characters have different fills, so there is no one fill to crop"))?;
+    let index = match get(p, "index") {
+        None | Some(Value::Null) => top_image_fill(n).ok_or_else(|| refuse("the layer has no image fill to crop"))?,
+        Some(_) => req_index(cmd, p, "index")?,
+    };
+    let paint = shown.get(index).cloned().ok_or_else(|| bad(cmd, "no fill at that index"))?;
+    let PaintKind::Image(img) = &paint.kind else { return Err(bad(cmd, "that fill is not an image")) };
+    if img.scale_mode == ImageScaleMode::Tile {
+        return Err(refuse("the image repeats as tiles, so it has no crop"));
+    }
+    let data = doc.images.get(&img.image).ok_or_else(|| bad(cmd, "the image's data is missing"))?;
+    let (iw, ih) = (f64::from(data.width), f64::from(data.height));
+    let crop = img.placement_crop(iw, ih, n.width, n.height);
+    if !ImagePaint::is_upright(crop) {
+        return Err(refuse("the image is turned at an angle or mirrored in its layer, and crop mode only edits an upright image"));
+    }
+    let image = img.rotated_size(iw, ih);
+    Ok(CropFill { id, index, paint, rect: ImagePaint::crop_rect(crop), image })
+}
+
+/// [`crop_fill`] for a command that changes the layer's box, with the box's size: a text's box
+/// follows its text, so a text is refused.
+fn crop_box(cmd: &str, s: &Session, p: &Value) -> Result<(CropFill, f64, f64)> {
+    let f = crop_fill(cmd, s, p)?;
+    let n = s.doc()?.get(f.id)?;
+    if matches!(n.kind, NodeKind::Text(_)) {
+        return Err(EngineError::Disabled(cmd.into(), "a text's box follows its text, so cropping doesn't resize it".into()));
+    }
+    let (w, h) = (n.width, n.height);
+    Ok((f, w, h))
+}
+
+/// The thinnest side crop mode's box edits make, as a resize does.
+const MIN_SIDE: f64 = 0.01;
+
+/// Layer `id`'s box moved to `(x, y)` in its own axes and sized `w` × `h`, its image fills left
+/// where they are on the page and what's in it where it is: crop mode's box edits. Its size becomes
+/// fixed and lets go of a variable it was bound to, as a resize does. A box that can't be drawn,
+/// or that the layer's auto layout won't let it take (a minimum or maximum size), is refused and
+/// nothing changes; otherwise the size it took.
+fn reframe(cmd: &str, doc: &mut Document, id: NodeId, (x, y, w, h): (f64, f64, f64, f64)) -> Result<Value> {
+    if ![x, y, w, h].iter().all(|v| v.is_finite()) || w < MIN_SIDE || h < MIN_SIDE {
+        return Err(bad(cmd, "the box would be too thin or too large to draw"));
+    }
+    let before = doc.clone();
+    let bound = crate::cmd::styles::bound_before(doc, &[id]);
+    let world = doc.world_transform(id);
+    let t = world * Affine::translate((x, y));
+    let n = doc.get(id)?;
+    let fills = crate::tools::cropped_image_fills(doc, n, world, t, (w, h));
+    let keep = n.kind.is_frame_like();
+    doc.get_mut(id)?.fills = fills;
+    crate::tools::place_box(doc, id, t, (w, h), keep)?;
+    let n = doc.get_mut(id)?;
+    n.child_layout.sizing_h = Sizing::Fixed;
+    n.child_layout.sizing_v = Sizing::Fixed;
+    n.styles.fill = None;
+    crate::cmd::styles::detach_edited(doc, &bound);
+    // Laid out on a copy: the document keeps the layers it changed marked for the checks every
+    // command's edit goes through (instances, library copies), and for its own layout pass.
+    let mut laid_out = doc.clone();
+    crate::normalize(&mut laid_out, &before);
+    let n = laid_out.get(id)?;
+    let (fw, fh) = (n.width, n.height);
+    if (fw - w).abs() > 1e-6 || (fh - h).abs() > 1e-6 {
+        *doc = before;
+        return Err(EngineError::Disabled(cmd.into(), "the layer's auto layout keeps it from taking that size".into()));
+    }
+    Ok(json!({"width": fw, "height": fh}))
+}
+
+fn crop_ratio(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.cropRatio";
+    let (f, w, h) = crop_box(cmd, s, p)?;
+    let ratio = match get(p, "ratio") {
+        Some(Value::String(r)) if r == "original" => f.image.0 / f.image.1,
+        Some(Value::String(r)) => {
+            let side = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+            r.split_once(':').and_then(|(a, b)| Some(side(a)? / side(b)?)).unwrap_or(f64::NAN)
+        }
+        v => v.and_then(f64_of).unwrap_or(f64::NAN),
+    };
+    if !(ratio.is_finite() && ratio > 0.0) {
+        return Err(bad(cmd, "ratio: original, \"w:h\" or a number above 0"));
+    }
+    // About the box's area, no larger than the image, centred where the box was and kept on the image.
+    // Square roots taken apart, so a far-out ratio can't overflow the area.
+    let (x0, y0, x1, y1) = f.rect;
+    let (side, k) = ((w * h).sqrt(), ratio.sqrt());
+    let (nw, nh) = (side * k, side / k);
+    let fit = (((x1 - x0) * w) / nw).min(((y1 - y0) * h) / nh).min(1.0);
+    let (nw, nh) = (nw * fit, nh * fit);
+    let at = |mid: f64, len: f64, lo: f64, hi: f64| (mid - len / 2.0).min(hi - len).max(lo);
+    reframe(cmd, s.doc_mut()?, f.id, (at(w / 2.0, nw, x0 * w, x1 * w), at(h / 2.0, nh, y0 * h, y1 * h), nw, nh))
+}
+
+fn crop_zoom(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.cropZoom";
+    let zoom = get(p, "zoom").and_then(f64_of).filter(|z| z.is_finite()).ok_or_else(|| bad(cmd, "zoom: a number"))?.clamp(1.0, CROP_ZOOM_MAX);
+    let CropFill { id, index, mut paint, rect, .. } = crop_fill(cmd, s, p)?;
+    let k = zoom / crop_zoom_of(rect).max(1e-9);
+    // Scaled about the middle of the box, then slid back over a side it left uncovered.
+    let axis = |a: f64, b: f64| {
+        let (a, b) = (0.5 + (a - 0.5) * k, 0.5 + (b - 0.5) * k);
+        let slide = if a > 0.0 { -a } else { (1.0 - b).max(0.0) };
+        (a + slide, b + slide)
+    };
+    let ((x0, x1), (y0, y1)) = (axis(rect.0, rect.2), axis(rect.1, rect.3));
+    if let PaintKind::Image(img) = &mut paint.kind {
+        img.crop = Some(ImagePaint::crop_from_rect(x0, y0, x1, y1));
+        img.scale_mode = ImageScaleMode::Crop;
+    }
+    put_fill(s.doc_mut()?, id, index, paint)?;
+    Ok(json!({"zoom": zoom}))
+}
+
+fn resize_to_fit(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.resizeToFit";
+    let (f, w, h) = crop_box(cmd, s, p)?;
+    let (x0, y0, x1, y1) = f.rect;
+    reframe(cmd, s.doc_mut()?, f.id, (x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h))
 }
 
 fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {

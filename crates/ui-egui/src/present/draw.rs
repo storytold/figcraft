@@ -9,6 +9,10 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
     let ppp = f64::from(ctx.pixels_per_point());
     let px = l.scale * ppp;
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    p.pointers = ctx
+        .input(|i| i.pointer.hover_pos())
+        .map(|q| std::iter::once((p.current, l.place.page(q))).chain(l.overlays.iter().map(|(id, place, _)| (*id, place.page(q)))).collect())
+        .unwrap_or_default();
     // While Smart Animate plays every frame is rendered from both screens, so the screen it lands
     // on is only rendered once it is shown: rendered up front, it would hold up the transition's
     // first frames.
@@ -35,13 +39,20 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
                 // Without a device a dissolve shows both frames whole; on one, the screen clips.
                 let dissolve_both = l.device.is_none() && matches!(a.transition, Transition::Dissolve);
                 let clip = painter.with_clip_rect(if dissolve_both { l.screen.union(from_frame_rect) } else { l.screen });
+                let from_rect = from_rect.translate(off(from_frame_rect, f.from_off));
+                let to_rect = to_rect.translate(off(l.screen, f.to_off));
+                let tint = Color32::WHITE.gamma_multiply(f.to_alpha);
+                let visible = clip.clip_rect().intersect(to_rect);
+                if tint.a() > 0 && visible.is_positive() && !(f.from_on_top && from_rect.contains_rect(visible)) {
+                    p.visible_frame = Some(p.current);
+                }
                 let draw_from = |p: &egui::Painter| {
                     if f.from_alpha > 0.0 {
-                        p.image(ft.tex.id(), from_rect.translate(off(from_frame_rect, f.from_off)), uv, Color32::WHITE.gamma_multiply(f.from_alpha));
+                        p.image(ft.tex.id(), from_rect, uv, Color32::WHITE.gamma_multiply(f.from_alpha));
                     }
                 };
                 let draw_to = |p: &egui::Painter| {
-                    p.image(to.tex.id(), to_rect.translate(off(l.screen, f.to_off)), uv, Color32::WHITE.gamma_multiply(f.to_alpha));
+                    p.image(to.tex.id(), to_rect, uv, tint);
                 };
                 if f.from_on_top {
                     draw_to(&clip);
@@ -82,6 +93,9 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
         let detail = detail.map(|d| (sized(l.place.rect(d.bounds).translate(shift), &d.tex, ppp), d));
         let hole = detail.as_ref().map(|(r, _)| l.clip.intersect(*r));
         let whole = sized(base.translate(shift), &to.tex, ppp);
+        if on_clip.clip_rect().intersect(whole).is_positive() {
+            p.visible_frame = Some(p.current);
+        }
         for part in base_parts(l.clip, hole) {
             painter.with_clip_rect(part).image(to.tex.id(), whole, uv, Color32::WHITE);
         }
@@ -151,9 +165,11 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
     // second) would show only a frame or two of it. The in-between frames come at the resolution
     // that renders in time; the screen it lands on is drawn sharp.
     let detail = p.anim_detail;
+    // Its code shaders play on through the transition, as on the screen it lands on.
+    let (live, _) = p.frame_clock(ctx, &tmp, p.current, now);
     let mut drawn = false;
     if let Some(b) = bounds
-        && let Some(pix) = figcraft_render::render_node(&tmp, p.current, texture_scale(ctx, b, px) * detail)
+        && let Some(pix) = figcraft_render::render_node_at(&tmp, p.current, texture_scale(ctx, b, px) * detail, live)
     {
         let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
         #[cfg(test)]
@@ -170,7 +186,12 @@ fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, 
             }
         };
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        painter.with_clip_rect(l.screen).image(tex.id(), l.place.rect(b), uv, Color32::WHITE);
+        let clip = painter.with_clip_rect(l.screen);
+        let rect = l.place.rect(b);
+        clip.image(tex.id(), rect, uv, Color32::WHITE);
+        if e > 0.0 && clip.clip_rect().intersect(rect).is_positive() {
+            p.visible_frame = Some(p.current);
+        }
         drawn = true;
     }
     #[cfg(not(target_arch = "wasm32"))]

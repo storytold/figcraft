@@ -54,7 +54,7 @@ pub(super) fn edit_selection(s: &Session) -> Option<EditSelection> {
 
 /// The part of `net` that is the segments `segments` and those touching a point of `vertices`,
 /// with the points they join; `None` when there are none (a lone point with no segment draws
-/// nothing). The regions whose every segment is kept stay regions.
+/// nothing). Each region keeps the loops whose every segment is kept.
 fn sub_network(net: &VectorNetwork, vertices: &[usize], segments: &[usize]) -> Option<VectorNetwork> {
     let picked: BTreeSet<usize> = vertices.iter().copied().collect();
     let mut keep: BTreeSet<usize> = segments.iter().copied().filter(|i| *i < net.segments.len()).collect();
@@ -84,8 +84,11 @@ fn sub_network(net: &VectorNetwork, vertices: &[usize], segments: &[usize]) -> O
         return None;
     }
     for r in &net.regions {
-        let loops: Option<Vec<Vec<usize>>> = r.loops.iter().map(|l| l.iter().map(|i| smap.get(i).copied()).collect::<Option<Vec<usize>>>()).collect();
-        if let Some(loops) = loops.filter(|l| !l.is_empty()) {
+        // A loop copied whole stays filled even when the rest of its region stays behind: a
+        // hole cut out of a shape pastes as a solid shape.
+        let loops: Vec<Vec<usize>> =
+            r.loops.iter().filter_map(|l| l.iter().map(|i| smap.get(i).copied()).collect::<Option<Vec<usize>>>()).filter(|l| !l.is_empty()).collect();
+        if !loops.is_empty() {
             out.regions.push(Region { loops, ..r.clone() });
         }
     }
@@ -169,8 +172,7 @@ pub fn clipboard_svg(s: &Session) -> Option<String> {
         let map: BTreeMap<NodeId, NodeId> = nodes.iter().map(|n| (n.id, scratch.alloc_id())).collect();
         ids.push(scratch.paste_nodes(nodes, &map, *root, page, None).ok()?);
     }
-    let bytes = crate::cmd::file::export_bytes(&scratch, &ids, figcraft_doc::ExportFormat::Svg, 1.0).ok()?;
-    String::from_utf8(bytes).ok()
+    crate::cmd::file::copy_svg(&scratch, &ids)
 }
 
 /// The network of the outline of copied layer `n` in its own coordinates: a vector's segments, a

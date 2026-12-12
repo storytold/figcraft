@@ -22,7 +22,7 @@ use std::sync::Arc;
 use figcraft_color::{Paint, PaintKind};
 use serde::{Deserialize, Serialize};
 
-use crate::{CollectionId, Document, Node, NodeId, NodeKind, StyleKind, VariableId};
+use crate::{CollectionId, Document, Node, NodeGuid, NodeId, NodeKind, StyleKind, VariableId};
 
 /// Name of the library store's root (never shown; older readers list it as a page).
 pub const STORE_NAME: &str = "Library components";
@@ -179,6 +179,14 @@ pub struct ImportedComponent {
     /// Library node id → local node id for every layer of the copy (kept across updates).
     #[serde(default)]
     pub ids: BTreeMap<NodeId, NodeId>,
+    /// The upstream generation token of each copied layer at the last import, by library node
+    /// id: an update keeps a local layer's own token only while its upstream layer kept the
+    /// same token (same generation); a layer whose upstream token changed (recreated in the
+    /// library) starts a new local token instead of silently inheriting the old identity.
+    /// Absent on records from files saved before tokens were tracked (their first update
+    /// re-mints and starts tracking).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guids: BTreeMap<NodeId, NodeGuid>,
 }
 
 /// A library style, variable or variable collection copied into the document (a linked,
@@ -346,7 +354,13 @@ impl Document {
         let id = self.alloc_id();
         let node = Node::new(
             id,
-            NodeKind::Page { background: figcraft_color::Color::DEFAULT_PAGE, flows: Vec::new(), prototype: Default::default(), opening: false },
+            NodeKind::Page {
+                background: figcraft_color::Color::DEFAULT_PAGE,
+                flows: Vec::new(),
+                prototype: Default::default(),
+                opening: false,
+                audio: Default::default(),
+            },
             STORE_NAME,
             0.0,
             0.0,
@@ -360,6 +374,20 @@ impl Document {
     /// Whether `id` is a remote (library) layer kept in the library store.
     pub fn is_remote(&self, id: NodeId) -> bool {
         self.library_store().is_some_and(|s| self.page_of(id) == Some(s))
+    }
+
+    /// Effective pixels and filters for display or export. Resolution and placement remain those of the original.
+    pub fn rendered_image<'a>(&self, img: &'a crate::color::ImagePaint) -> (&'a str, &'a crate::color::ImageFilters) {
+        if let Some(r) = &img.rendition
+            && r.original == img.image
+            && r.filters == img.filters
+            && let Some(original) = self.images.get(&img.image)
+            && self.images.get(&r.image).is_some_and(|data| (data.width, data.height) == (original.width, original.height) && data.bytes_available())
+        {
+            (&r.image, &crate::color::ImageFilters::NONE)
+        } else {
+            (&img.image, &img.filters)
+        }
     }
 
     /// Mutable library data (copy-on-write).
@@ -378,14 +406,16 @@ impl Document {
 pub fn paint_images<'a>(paints: impl IntoIterator<Item = &'a Paint>, out: &mut BTreeSet<String>) {
     for p in paints {
         if let PaintKind::Image(img) = &p.kind {
-            out.insert(img.image.clone());
+            out.extend(img.assets().map(str::to_owned));
         }
     }
 }
 
-/// Image hashes a node paints (fills, strokes, text and text run fills).
+/// Image hashes a node paints (fills, strokes, text and text run fills), and the audio files a
+/// page's timeline plays, which the same store keeps.
 pub fn node_images(n: &Node, out: &mut BTreeSet<String>) {
     paint_images(n.fills.iter().chain(&n.strokes), out);
+    out.extend(crate::anim::motion::audio_of(n).iter().map(|a| a.source.clone()));
     if let NodeKind::Vector { network } = &n.kind {
         for r in &network.regions {
             paint_images(r.fills.iter().flatten(), out);
@@ -406,8 +436,10 @@ pub fn used_images(doc: &Document) -> BTreeSet<String> {
         node_images(n, &mut out);
     }
     for s in &doc.styles {
-        if let StyleKind::Paint { paints } = &s.kind {
-            paint_images(paints, &mut out);
+        match &s.kind {
+            StyleKind::Paint { paints } => paint_images(paints, &mut out),
+            StyleKind::Text { style, .. } => paint_images(style.fills.iter().flatten(), &mut out),
+            _ => {}
         }
     }
     out

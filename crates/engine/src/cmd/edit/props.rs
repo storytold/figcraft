@@ -30,34 +30,111 @@ fn find_ci(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
         .find(|&i| hay.get(i..i + needle.len()).is_some_and(|w| w.iter().zip(needle).all(|(a, b)| a == b || a.to_lowercase().eq(b.to_lowercase()))))
 }
 
+/// The layer types `edit.findReplace {type}` filters by.
+const FIND_TYPES: &[&str] = &["text", "frame", "group", "section", "component", "instance", "image", "shape", "vector"];
+
+/// Whether `n` is a layer of the find type `t`: components include component sets, an image is any
+/// layer with an image fill, shapes are rectangles, ellipses, polygons, stars and lines, and vectors
+/// include boolean groups.
+fn is_find_type(n: &Node, t: &str) -> bool {
+    match t {
+        "text" => matches!(n.kind, NodeKind::Text(_)),
+        "frame" => matches!(n.kind, NodeKind::Frame),
+        "group" => matches!(n.kind, NodeKind::Group),
+        "section" => matches!(n.kind, NodeKind::Section { .. }),
+        "component" => matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }),
+        "instance" => matches!(n.kind, NodeKind::Instance { .. }),
+        "image" => n.fills.iter().any(|f| matches!(f.kind, figcraft_color::PaintKind::Image(_))),
+        "shape" => {
+            matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Line)
+        }
+        "vector" => matches!(n.kind, NodeKind::Vector { .. } | NodeKind::BooleanOp { .. }),
+        _ => false,
+    }
+}
+
+/// The first match in `hay` with a little context on each side, on one line, for a results list,
+/// and the char index where the match starts in it.
+fn match_excerpt(hay: &[char], at: usize, len: usize) -> (String, usize) {
+    let start = at.saturating_sub(16);
+    let end = (at + len + 32).min(hay.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(hay.get(start..end).unwrap_or_default().iter().map(|c| if c.is_whitespace() { ' ' } else { *c }));
+    if end < hay.len() {
+        out.push('…');
+    }
+    (out, at - start + usize::from(start > 0))
+}
+
 pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
-    let find = req_string("edit.findReplace", p, "find")?;
+    let cmd = "edit.findReplace";
+    let find = req_string(cmd, p, "find")?;
     if find.is_empty() {
-        return Err(bad("edit.findReplace", "`find` is empty"));
+        return Err(bad(cmd, "`find` is empty"));
     }
     // Line breaks stored as the editor stores them (CRLF, CR, U+2028 and U+2029 become LF).
     let replace = string(p, "replace").map(|r| crate::cmd::props::normalize_line_endings(&r));
     let names = boolean(p, "layerNames").unwrap_or(false);
-    let page = s.page()?;
-    let doc = s.doc_mut()?;
-    let mut hits = Vec::new();
+    // `parse` refuses a `type` or `scope` that is not a string, so a malformed filter never widens the search.
+    let kind = parse::<String>(cmd, p, "type")?.filter(|t| !t.is_empty() && t != "all");
+    if let Some(t) = &kind
+        && !FIND_TYPES.contains(&t.as_str())
+    {
+        return Err(bad(cmd, format!("unknown `type` {t:?}: one of {}", FIND_TYPES.join(", "))));
+    }
+    let pages = match parse::<String>(cmd, p, "scope")?.as_deref() {
+        None | Some("page") => vec![s.page()?],
+        Some("all") => s.doc()?.pages.clone(),
+        Some(o) => return Err(bad(cmd, format!("unknown `scope` {o:?}: page or all"))),
+    };
+    let doc = s.doc()?;
     let needle: Vec<char> = find.chars().collect();
     let r_chars: Vec<char> = replace.as_deref().map(|r| r.chars().collect()).unwrap_or_default();
-    for i in doc.subtree(page) {
+    // Every match first (layer, its text when it is a text layer, whether its name matched), so a
+    // bad `picked` id refuses the command before anything changes.
+    let mut found = Vec::new();
+    let mut results = Vec::new();
+    for (page, i) in pages.into_iter().flat_map(|page| doc.subtree(page).into_iter().map(move |i| (page, i))) {
+        let page_name = doc.node(page).map(|n| n.name.as_str()).unwrap_or_default();
         let Some(n) = doc.node(i) else { continue };
+        if kind.as_deref().is_some_and(|t| !is_find_type(n, t)) {
+            continue;
+        }
         let text: Option<Vec<char>> = match &n.kind {
             NodeKind::Text(t) => Some(t.characters.chars().collect()),
             _ => None,
         };
-        let text_hit = text.as_deref().is_some_and(|c| find_ci(c, &needle, 0).is_some());
-        let name_hit = names && find_ci(&n.name.chars().collect::<Vec<_>>(), &needle, 0).is_some();
-        if !(text_hit || name_hit) || n.is_page() {
+        let name: Vec<char> = n.name.chars().collect();
+        let text_at = text.as_deref().and_then(|c| find_ci(c, &needle, 0));
+        let name_at = if names { find_ci(&name, &needle, 0) } else { None };
+        if (text_at.is_none() && name_at.is_none()) || n.is_page() {
             continue;
         }
-        hits.push(i);
-        if let Some(r) = &replace {
+        let (field, (excerpt, at)) = match (text_at, &text) {
+            (Some(at), Some(c)) => ("text", match_excerpt(c, at, needle.len())),
+            _ => ("name", match_excerpt(&name, name_at.unwrap_or_default(), needle.len())),
+        };
+        results.push(json!({"id": i, "name": n.name, "page": page, "pageName": page_name, "field": field, "text": excerpt, "at": at}));
+        found.push((i, text, name_at.is_some()));
+    }
+    let hits: Vec<NodeId> = found.iter().map(|(i, ..)| *i).collect();
+    let picked: Option<Vec<NodeId>> = match get(p, "picked") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`picked` is a list of result ids"))?),
+    };
+    if let Some(unknown) = picked.iter().flatten().find(|i| !hits.contains(i)) {
+        return Err(bad(cmd, format!("{unknown} is not a result of this search")));
+    }
+    found.retain(|(i, ..)| picked.as_ref().is_none_or(|ids| ids.contains(i)));
+    // Only a replacement takes the document for writing: a search alone is no undo step.
+    if let Some(r) = replace.as_ref().filter(|_| !found.is_empty()) {
+        let doc = s.doc_mut()?;
+        for (i, text, name_hit) in found {
             let n = doc.get_mut(i)?;
-            if names && name_hit {
+            if name_hit {
                 let chars: Vec<char> = n.name.chars().collect();
                 let mut out = String::new();
                 let mut at = 0;
@@ -84,9 +161,9 @@ pub(super) fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if boolean(p, "select").unwrap_or(true) {
-        s.set_selection(hits.clone());
+        s.set_selection(picked.clone().unwrap_or_else(|| hits.clone()));
     }
-    Ok(json!({"matches": hits}))
+    Ok(json!({"matches": hits, "results": results}))
 }
 
 /// Keys only some layer types take, the test for those layers, and why the others skip them.
@@ -128,7 +205,7 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
             .collect(),
         None => Vec::new(),
     };
-    let mut warnings = font_warnings(&s.ds()?.doc, &ids, &props);
+    let mut warnings = Vec::new();
     // Type-specific keys go to the layers that take them and are skipped, with a warning, on the
     // others: auto layout keys to frame-like layers, `path` to vectors. With none among the targets
     // that take them, the first refuses them (`props::layout_mut`, `props::apply`).
@@ -197,6 +274,8 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The canvas shows the notice; a script reads the same side effects in `warnings` (#2178).
     let doc = &s.ds()?.doc;
+    // The fonts the layers are now set in, first (a `fontWeight` names a style, #3447).
+    warnings.splice(0..0, font_warnings(doc, &targets, &props));
     let parents = crate::cmd::props::turned_fixed(doc, &hugging);
     let children = crate::cmd::props::turned_fixed(doc, &filling);
     for ((n, horizontal), (was, why)) in parents
@@ -208,6 +287,10 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
         warnings.push(format!("{} “{}” ({}): `{key}` {was} → Fixed, because {why}", n.id, n.name, n.kind.type_name()));
     }
     warnings.extend(clipped_variants(doc, &targets));
+    if props.contains_key("effects") {
+        // Shader code that can't be drawn is kept, as `effect.set` keeps it: say why it draws nothing.
+        warnings.extend(targets.iter().filter_map(|i| doc.node(*i)).flat_map(Node::shader_problems));
+    }
     let notice = crate::cmd::props::fixed_notice(&[parents, children].concat());
     if let Some(notice) = notice {
         s.message = Some(notice);
@@ -236,11 +319,24 @@ fn clipped_variants(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<String>
         .collect()
 }
 
-/// A `fontFamily` that isn't installed draws in a fallback font: say so, and where to get it
+/// Once `props` are applied to `ids`: a family that isn't installed draws in a fallback font, so
+/// when the call set `fontFamily`, `fontStyle` or `fontWeight`, say so once per missing family the
+/// layers' text is now set in, where to get it, and which of its styles the fallback can't keep
 /// ([`crate::fonts::missing_warning`]). Then the `fontStyle` warnings.
 pub(crate) fn font_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &serde_json::Map<String, Value>) -> Vec<String> {
-    let missing = props.get("fontFamily").and_then(Value::as_str).and_then(crate::fonts::missing_warning);
-    missing.into_iter().chain(font_style_warnings(doc, ids, props)).collect()
+    let mut families: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if ["fontFamily", "fontStyle", "fontWeight"].iter().any(|k| props.contains_key(*k)) {
+        for t in ids.iter().filter_map(|i| doc.node(*i)).filter_map(|n| n.kind.text()) {
+            for (_, _, st) in t.spans() {
+                let styles = families.entry(st.font_family.trim().to_string()).or_default();
+                if !styles.contains(&st.font_style) {
+                    styles.push(st.font_style.clone());
+                }
+            }
+        }
+    }
+    let missing = families.iter().filter_map(|(family, styles)| crate::fonts::missing_warning(family, styles));
+    missing.chain(font_style_warnings(doc, ids, props)).collect()
 }
 
 /// A `fontStyle` draws in the family's face nearest to it, as a text layer resolves it. When that
@@ -261,7 +357,6 @@ fn font_style_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &ser
     families.sort();
     families.dedup();
     let norm = |s: &str| s.to_lowercase().replace([' ', '-', '_'], "");
-    let (want_w, want_i) = (i32::from(figcraft_doc::style_weight(style)), style.to_lowercase().contains("italic"));
     families
         .into_iter()
         .filter_map(|family| {
@@ -270,8 +365,7 @@ fn font_style_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &ser
                 return None;
             }
             let face = figcraft_text::find_face(&family, style).filter(|f| f.family.eq_ignore_ascii_case(&family))?;
-            let w = face.axis("wght").map_or(i32::from(face.weight), |a| a.clamp(f64::from(want_w)).round() as i32);
-            if face.instance(style).is_some() || (w == want_w && face.italic == want_i) {
+            if face.draws_style(style) {
                 return None;
             }
             Some(format!("{family} has no `{style}` style: it draws in {}, the nearest (it has: {})", face.style, styles.join(", ")))
@@ -314,6 +408,9 @@ pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) 
     let parent = req_id(cmd, p, "parent")?;
     let index = opt_index(cmd, p, "index")?;
     let doc = s.doc_mut()?;
+    if doc.node(parent).is_some_and(|n| n.markdown.is_some()) {
+        return Err(bad(cmd, crate::markdown_doc::NO_LAYERS_IN));
+    }
     let roots = roots(doc, &ids);
     let ids = if keep_order { roots } else { z_sorted(doc, &roots) };
     // `index` is where the first moved layer ends up among the parent's children (bottom first),
@@ -501,6 +598,9 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
         if let Some(v) = boolean(p, "visible") {
             slot.visible = v;
         }
+        if let Some(v) = boolean(p, "showInExport") {
+            slot.show_in_export = v;
+        }
         if let Some(b) = blend(p, "blend") {
             slot.blend = b;
         }
@@ -612,7 +712,7 @@ pub(super) fn paint_copy(s: &mut Session, p: &Value, fills: bool) -> Result<Valu
     let ids = targets(s, p);
     let id = ids.first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
     let at = opt_index(cmd, p, "index")?;
-    let (paint, stroke) = {
+    let (mut paint, stroke) = {
         let doc = s.doc()?;
         let n = doc.get(id)?;
         // Regions selected in vector edit mode (in any of the edited layers): their own fills, as
@@ -631,11 +731,18 @@ pub(super) fn paint_copy(s: &mut Session, p: &Value, fills: bool) -> Result<Valu
     // An image paint names its data by key: take the data along, so a paste into another file has
     // it too. A pattern names a layer in this file, so the file is recorded with the copy.
     let mut images = std::collections::BTreeMap::new();
-    if let figcraft_color::PaintKind::Image(img) = &paint.kind
-        && let Some(d) = s.doc()?.images.get(&img.image)
-    {
-        let pinned = d.materialize().ok_or_else(|| bad(cmd, "copied image data is unavailable"))?;
-        images.insert(img.image.clone(), pinned);
+    if let figcraft_color::PaintKind::Image(img) = &mut paint.kind {
+        let doc = s.doc()?;
+        if let Some(data) = doc.images.get(&img.image) {
+            images.insert(img.image.clone(), data.materialize().ok_or_else(|| bad(cmd, "copied image data is unavailable"))?);
+        }
+        if let Some(r) = &img.rendition {
+            if let Some(data) = doc.images.get(&r.image).and_then(|d| d.materialize()) {
+                images.insert(r.image.clone(), data);
+            } else {
+                img.rendition = None;
+            }
+        }
     }
     s.clipboard.paint_images = images;
     s.clipboard.paint_source_doc = s.ds()?.uid;
@@ -670,30 +777,40 @@ pub(super) fn paint_paste(s: &mut Session, p: &Value, fills: bool) -> Result<Val
     }
     // An image paint names its data by key; a copy from another file brings the data with it.
     if let figcraft_color::PaintKind::Image(img) = &mut paint.kind {
-        let copied = img.image.clone();
-        if let Some(d) = s.clipboard.paint_images.get(&copied).cloned() {
-            let Some(raw) = d.bytes() else {
-                return Err(bad(cmd, "copied image data is unavailable"));
-            };
-            let d = figcraft_doc::ImageData::new(raw.clone(), d.width, d.height);
-            let doc = s.doc_mut()?;
-            // The destination may already use that key for different data (other layers keep
-            // that image): the pasted paint takes the copied data's content hash instead. That key
-            // can be taken too — images are usually keyed by their hash, so the copied key often
-            // is that hash — and then a numbered variant of it. Image keys become archive member
-            // names, which keep only letters and digits, so the number is appended plainly.
-            let base = if doc.images.get(&copied).is_some_and(|existing| existing != &d) { figcraft_format::image_hash(&raw) } else { copied };
-            let mut key = base.clone();
-            let mut n = 0u32;
-            while doc.images.get(&key).is_some_and(|existing| existing != &d) {
-                n = n.saturating_add(1);
-                if n > 999 {
-                    return Err(bad(cmd, "no free image key for the copied image"));
+        let mut place = |copied: String| -> Result<String> {
+            if let Some(d) = s.clipboard.paint_images.get(&copied).cloned() {
+                let Some(raw) = d.bytes() else {
+                    return Err(bad(cmd, "copied image data is unavailable"));
+                };
+                let d = figcraft_doc::ImageData::new(raw.clone(), d.width, d.height);
+                let doc = s.doc_mut()?;
+                // The destination may already use that key for different data (other layers keep
+                // that image): the pasted paint takes the copied data's content hash instead. That key
+                // can be taken too — images are usually keyed by their hash, so the copied key often
+                // is that hash — and then a numbered variant of it. Image keys become archive member
+                // names, which keep only letters and digits, so the number is appended plainly.
+                let base = if doc.images.get(&copied).is_some_and(|existing| existing != &d) { figcraft_format::image_hash(&raw) } else { copied };
+                let mut key = base.clone();
+                let mut n = 0u32;
+                while doc.images.get(&key).is_some_and(|existing| existing != &d) {
+                    n = n.saturating_add(1);
+                    if n > 999 {
+                        return Err(bad(cmd, "no free image key for the copied image"));
+                    }
+                    key = format!("{base}{n}");
                 }
-                key = format!("{base}{n}");
+                doc.images.entry(key.clone()).or_insert(d);
+                return Ok(key);
             }
-            doc.images.entry(key.clone()).or_insert(d);
-            img.image = key;
+            Ok(copied)
+        };
+        let previous = img.image.clone();
+        img.image = place(previous.clone())?;
+        if let Some(r) = &mut img.rendition {
+            if r.original == previous {
+                r.original = img.image.clone();
+            }
+            r.image = place(r.image.clone())?;
         }
     }
     let mut q = json!({"ids": ids, "paint": serde_json::to_value(paint).map_err(|e| bad(cmd, e.to_string()))?});
@@ -749,7 +866,16 @@ pub(super) fn effect_add(s: &mut Session, p: &Value) -> Result<Value> {
     for i in req_targets("effect.add", s, p)? {
         s.doc_mut()?.get_mut(i)?.effects.push(e.clone());
     }
-    ok()
+    effect_result(&e)
+}
+
+/// The reply to placing effect `e`: `ok`, with a warning when it is a code shader whose code
+/// can't be drawn (it is kept, and draws nothing), saying what is wrong and where.
+pub(super) fn effect_result(e: &Effect) -> Result<Value> {
+    match e.code_problem() {
+        Some(warning) => Ok(json!({"ok": true, "warnings": [warning]})),
+        None => ok(),
+    }
 }
 
 /// Copy effect `index` (the top one by default) of the first target into the clipboard.

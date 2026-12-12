@@ -707,6 +707,7 @@ fn prototype_interactions_and_flows_round_trip() {
             duration_ms: 300,
             easing: Easing::EaseOut,
             delay_ms: 0,
+            bound: Default::default(),
         },
         Interaction {
             trigger: Trigger::MouseEnter,
@@ -722,6 +723,7 @@ fn prototype_interactions_and_flows_round_trip() {
             duration_ms: 200,
             easing: Easing::Linear,
             delay_ms: 0,
+            bound: Default::default(),
         },
         Interaction {
             trigger: Trigger::AfterDelay { ms: 1500 },
@@ -730,6 +732,7 @@ fn prototype_interactions_and_flows_round_trip() {
             duration_ms: 0,
             easing: Easing::Linear,
             delay_ms: 0,
+            bound: Default::default(),
         },
     ];
     if let NodeKind::Page { flows, .. } = &mut doc.node_mut(p).unwrap().kind {
@@ -759,6 +762,19 @@ fn prototype_interactions_and_flows_round_trip() {
     }
     let (_, warnings) = export(&doc).unwrap();
     assert!(warnings.iter().any(|warning| warning.contains("Overlay anchor") && warning.contains("screen")), "{warnings:?}");
+    // Timing from variables: each field says whether its value went out as it is, approximated or not at all.
+    let its = &mut doc.node_mut(button).unwrap().interactions;
+    its[0].easing = Easing::Bouncy;
+    for field in ["duration", "delay", "easing"] {
+        its[0].bound.insert(field.into(), "VariableID:1".into());
+    }
+    its[2].bound.insert("duration".into(), "VariableID:1".into());
+    let (_, warnings) = export(&doc).unwrap();
+    let said = |field: &str, what: &str| warnings.iter().filter(|w| w.contains(&format!("interaction {field} on 'Go'")) && w.contains(what)).count();
+    assert_eq!(said("duration", "current value"), 1, "{warnings:?}");
+    assert_eq!(said("easing", "approximated"), 1, "{warnings:?}");
+    assert_eq!(said("delay", "left out"), 1, "{warnings:?}");
+    assert_eq!(said("duration", "left out"), 1, "a back action writes no animation: {warnings:?}");
 }
 
 #[test]
@@ -808,6 +824,64 @@ fn unsupported_paints_and_effects_are_reported() {
     doc.node_mut(id).unwrap().fills = vec![hidden];
     let (_, warnings) = export(&doc).unwrap();
     assert!(warnings.iter().any(|w| w.contains("Hidden fills")));
+}
+
+#[test]
+fn a_dynamic_stroke_is_reported() {
+    let mut doc = Document::new("Lossy");
+    let p = page(&doc);
+    let id = add(&mut doc, p, NodeKind::Rectangle, "Wobbly", 0.0, 0.0, 10.0, 10.0);
+    let n = doc.node_mut(id).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.dynamic = Some(Box::default());
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("Dynamic strokes")), "{warnings:?}");
+}
+
+#[test]
+fn a_fill_hidden_from_exports_is_reported() {
+    let mut doc = Document::new("Lossy");
+    let p = page(&doc);
+    let id = add(&mut doc, p, NodeKind::Rectangle, "Lossy", 0.0, 0.0, 10.0, 10.0);
+    let mut fill = Paint::solid(Color::BLACK);
+    doc.node_mut(id).unwrap().fills = vec![fill.clone()];
+    assert!(!export(&doc).unwrap().1.iter().any(|w| w.contains("hidden from exports")), "an ordinary fill is no loss");
+    fill.show_in_export = false;
+    doc.node_mut(id).unwrap().fills = vec![fill];
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+}
+
+#[test]
+fn a_frame_whose_fills_are_hidden_from_exports_keeps_them_hidden() {
+    let mut doc = Document::new("Board");
+    let p = page(&doc);
+    let board = add(&mut doc, p, NodeKind::Frame, "Board", 0.0, 0.0, 10.0, 10.0);
+    doc.node_mut(board).unwrap().fills = vec![Paint { show_in_export: false, ..Paint::solid(Color::BLACK) }];
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+    assert_eq!(shape(&entries(&bytes), "Board")["hideFillOnExport"], json!(true));
+    let (back, _) = import(&bytes).unwrap();
+    let fills = &back.node(named(&back, "Board")).unwrap().fills;
+    assert!(!fills.is_empty() && fills.iter().all(|f| !f.show_in_export), "{fills:?}");
+
+    let mixed = vec![Paint::solid(Color::WHITE), Paint { show_in_export: false, ..Paint::solid(Color::BLACK) }];
+    doc.node_mut(board).unwrap().fills = mixed;
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "a frame with only some fills hidden cannot be represented");
+    assert_eq!(shape(&entries(&bytes), "Board")["hideFillOnExport"], json!(false));
+}
+
+#[test]
+fn a_region_fill_hidden_from_exports_is_reported() {
+    let mut doc = Document::new("Vector");
+    let p = page(&doc);
+    let fill = Paint { show_in_export: false, ..Paint::solid(Color::BLACK) };
+    let mut network = VectorNetwork::default();
+    network.regions.push(figcraft_doc::Region { fills: Some(vec![fill]), ..Default::default() });
+    add(&mut doc, p, NodeKind::Vector { network: network.into() }, "Shape", 0.0, 0.0, 10.0, 10.0);
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
 }
 
 #[test]

@@ -4,7 +4,7 @@ use super::layout::{Layout, Place, hotspots};
 use super::navigate::next_delay;
 use super::scroll::{COAST_MIN, DECAY_DRAG, DECAY_WHEEL, RUBBER_PTS, clamp_scroll, page_settings, rubber_band, scrollers_at, units_per_point};
 use super::transition::{direction_vec, lerp};
-use super::{Document, Easing, FLASH_SECS, Fling, Held, KeyEvent, KeyMods, NodeId, Pos2, Presenter, Rect, Scroller, Transition, Trigger, Vec2, vec2};
+use super::{Document, FLASH_SECS, Fling, Held, KeyEvent, KeyMods, NodeId, Pos2, Presenter, Rect, Scroller, Trigger, Vec2, vec2};
 use figcraft_doc::proto::Interaction;
 
 /// Keep a key the prototype used from reaching the editor's shortcuts.
@@ -199,17 +199,10 @@ fn step_frames(p: &mut Presenter, ctx: &egui::Context, key: &egui::Key, mods: &e
     };
     if let Some(forward) = forward
         && p.overlays.is_empty()
-        && let Some(base) = p.doc.as_ref()
+        && p.step_frame(forward, now)
     {
-        let frames = base.top_frames(base.page_of(p.current).unwrap_or(p.current));
-        if let Some(i) = frames.iter().position(|f| *f == p.current) {
-            let next = if forward { frames.get(i + 1) } else { i.checked_sub(1).and_then(|j| frames.get(j)) };
-            if let Some(n) = next.copied() {
-                p.go(n, Transition::Instant, 0.0, Easing::Linear, now, true, false);
-                consume_key(ctx, *key);
-                return true;
-            }
-        }
+        consume_key(ctx, *key);
+        return true;
     }
     false
 }
@@ -393,6 +386,32 @@ fn play_keys(p: &mut Presenter, ctx: &egui::Context, l: &Layout, root: NodeId, p
         }
     }
     fire_due_hold(p, doc, root, now, now)
+}
+
+/// A click at `q` on a widget: its clickable part calls its plugin back (after the frame, with the
+/// session), and its editable field takes typing in a box over it. Whether a widget took it.
+fn widget_click(p: &mut Presenter, doc: &Document, root: NodeId, place: &Place, q: Pos2) -> bool {
+    let Some(hit) = layer_at(doc, root, place, q) else { return false };
+    let at = place.page(q);
+    if let Some((w, target)) = figcraft_engine::widgets::target_at(doc, hit, at) {
+        // A field typed in hands its value on first: the click's callback sees it in the state.
+        p.end_field_edit();
+        p.widget_events.push(super::WidgetEvent::Click(w, target));
+        return true;
+    }
+    let Some(f) = figcraft_engine::widgets::field_at(doc, hit, at) else { return false };
+    // The field already typed in keeps its typing; another one's value is handed on first.
+    // Behind values still to reach their widgets, it opens once they did: their redraw may replace
+    // the field's layer.
+    if p.field_edit.as_ref().is_none_or(|e| e.layer != f) {
+        p.end_field_edit();
+        if p.widget_events.is_empty() {
+            p.field_edit = Some(super::FieldEdit::new(doc, f));
+        } else if let Some((w, field, nth)) = figcraft_engine::widgets::field_place(doc, f) {
+            p.widget_events.push(super::WidgetEvent::Edit(w, field, nth));
+        }
+    }
+    true
 }
 
 /// Pointer, wheel, keys and timers. `over_area`: the pointer is over the player; `keys_on`: the
@@ -598,11 +617,7 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
             {
                 return;
             }
-            // A widget's clickable part calls its plugin back (after the frame, with the session).
-            if let Some(q) = pos
-                && let Some(t) = layer_at(doc, root, &place, q).and_then(|hit| figcraft_engine::widgets::target_at(doc, hit, place.page(q)))
-            {
-                p.widget_clicks.push(t);
+            if pos.is_some_and(|q| widget_click(p, doc, root, &place, q)) {
                 return;
             }
             // Clicking where nothing reacts flashes the hotspots.

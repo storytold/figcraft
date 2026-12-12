@@ -108,6 +108,8 @@ impl Expr {
             ExprOp::Add if ts.contains(&T::String) => {
                 if ts.contains(&T::Color) {
                     Err("Colours can't be joined to text".into())
+                } else if ts.contains(&T::Easing) {
+                    Err("Easings can't be joined to text".into())
                 } else {
                     Ok(T::String)
                 }
@@ -159,6 +161,7 @@ pub fn noun(t: VariableType) -> &'static str {
         VariableType::String => "text",
         VariableType::Boolean => "true or false",
         VariableType::Color => "a colour",
+        VariableType::Easing => "an easing",
     }
 }
 

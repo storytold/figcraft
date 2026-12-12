@@ -698,7 +698,8 @@ pub(super) const STASH: (&str, &str) = ("figcraft", "stroke");
 /// An image's name in the file: the SHA-1 of its bytes (lowercase hex). Paints refer to images by
 /// these 20 bytes, and readers reject other hash lengths (the document's own SHA-256 key is not
 /// used here).
-pub(super) fn sha1_hex(bytes: &[u8]) -> String {
+/// SHA-1 image member name used by the design archive.
+pub fn sha1_hex(bytes: &[u8]) -> String {
     sha1::Sha1::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 

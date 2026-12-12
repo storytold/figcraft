@@ -140,11 +140,11 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
         // comes with no position: the file then lands in the middle of the view, not at 0, 0.
         let pt = app.to_page(hover_pos.unwrap_or_else(|| app.canvas.rect.center()));
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped.png".into());
-        let picture = std::path::Path::new(&name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| crate::colorpicker::IMAGE_FILES.contains(&e.to_ascii_lowercase().as_str()));
-        let (command, mut params) = match (well.take(), node.filter(|_| picture)) {
+        let ext = std::path::Path::new(&name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+        let picture = crate::colorpicker::IMAGE_FILES.contains(&ext.as_str());
+        // A CSV becomes a table, never a picker's image.
+        let to_well = if ext == "csv" { None } else { well.take() };
+        let (command, mut params) = match (to_well, node.filter(|_| picture)) {
             (Some(params), _) => ("image.replace", params),
             (None, Some(n)) => {
                 node = None;
@@ -185,6 +185,47 @@ fn end_keyboard_box(app: &mut FigApp, ctx: &egui::Context) {
     if ctx.input(|i| i.pointer.any_pressed()) {
         app.ui.key_box = None;
         app.ui.pick = None;
+    }
+}
+
+/// Zoom (pinch, Cmd/Ctrl+scroll; a plain mouse wheel with Scroll wheel zoom) about the pointer at
+/// `pos`; other scrolls pan.
+fn zoom_or_scroll(app: &mut FigApp, pos: Pos2, zoom_delta: f32, scroll: egui::Vec2, shift: bool) {
+    if (zoom_delta - 1.0).abs() > 1e-4 {
+        let anchor = app.to_page(pos);
+        if let Ok(ds) = app.session.ds_mut() {
+            let z = ds.view.zoom * f64::from(zoom_delta);
+            ds.view.set_zoom_at(z, (anchor.x, anchor.y));
+            ds.revision += 1;
+        }
+    } else if scroll != egui::Vec2::ZERO
+        && let Ok(ds) = app.session.ds_mut()
+    {
+        ds.view.scroll(f64::from(scroll.x), f64::from(scroll.y), shift);
+        ds.revision += 1;
+    }
+}
+
+/// The canvas of an embed ([`crate::view_only`]): only looking around. The wheel, pinches and
+/// scrolls zoom and pan as on any canvas, and a drag with any button pans; nothing reaches the
+/// tools, so nothing is selected, edited or opens a menu.
+pub(super) fn navigate(app: &mut FigApp, ui: &Ui, resp: &egui::Response) {
+    let ctx = ui.ctx().clone();
+    let (mods, pan, zoom_delta, hover_pos) =
+        ctx.input(|i| (i.modifiers, i.multi_touch().map_or(egui::Vec2::ZERO, |m| m.translation_delta), i.zoom_delta(), i.pointer.hover_pos()));
+    let (wheel, zoom_delta) = wheel_zoom(app, &ctx, zoom_delta, mods.shift);
+    let down = ctx.input(|i| pan_button_down(i) || i.pointer.primary_down());
+    let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
+        if !down {
+            app.canvas.middle_pan = None;
+        }
+        return;
+    };
+    if resp.hovered() {
+        zoom_or_scroll(app, pos, zoom_delta, wheel + pan, mods.shift);
+    }
+    if (down && resp.hovered()) || app.canvas.middle_pan.is_some() {
+        pan_view(app, &ctx, pos, &mods, down);
     }
 }
 
@@ -338,22 +379,8 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         app.ui.key_box = None;
         app.ui.pick = None;
     }
-    // Zoom (pinch, Cmd/Ctrl+scroll; a plain mouse wheel with Scroll wheel zoom) about the pointer;
-    // other scrolls pan.
     if resp.hovered() {
-        if (zoom_delta - 1.0).abs() > 1e-4 {
-            let anchor = app.to_page(pos);
-            if let Ok(ds) = app.session.ds_mut() {
-                let z = ds.view.zoom * f64::from(zoom_delta);
-                ds.view.set_zoom_at(z, (anchor.x, anchor.y));
-                ds.revision += 1;
-            }
-        } else if scroll != egui::Vec2::ZERO
-            && let Ok(ds) = app.session.ds_mut()
-        {
-            ds.view.scroll(f64::from(scroll.x), f64::from(scroll.y), mods.shift);
-            ds.revision += 1;
-        }
+        zoom_or_scroll(app, pos, zoom_delta, scroll, mods.shift);
     }
     if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
         return true;
@@ -362,6 +389,10 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let middle_down = ctx.input(pan_button_down);
     if (middle_down || (app.canvas.space_pan && ctx.input(|i| i.pointer.primary_down()))) && resp.hovered() || app.canvas.middle_pan.is_some() {
         pan_view(app, &ctx, pos, &mods, middle_down);
+        return true;
+    }
+    // Images waiting to be placed take the pointer from the tools.
+    if crate::place_queue::input(app, &ctx, resp, pos) {
         return true;
     }
     // A handle drag whose button went up ends first, wherever on the canvas the pointer is: over a

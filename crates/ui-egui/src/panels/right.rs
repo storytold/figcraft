@@ -39,7 +39,7 @@ pub use menu::{
     blend_menu, context_popup, context_popup_or_keys, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup,
     menu_row,
 };
-pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_rect};
+pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_menu, row_rect, submenu};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
 #[cfg(test)]
 pub(crate) use stroke::open_settings as open_stroke_settings;
@@ -140,6 +140,23 @@ impl FigApp {
     }
 }
 
+/// The Share button's width: as wide as its label needs (longer in some languages).
+pub(crate) fn share_width(ui: &Ui) -> f32 {
+    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), Color32::WHITE);
+    (label.size().x + 24.0).max(56.0)
+}
+
+/// The Share button in `at` (the right panel's top bar, or a board's top-right pill while its
+/// panel is hidden), with the share popover under it.
+pub(crate) fn share_button(app: &mut FigApp, ui: &mut Ui, at: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), t.accent_on);
+    let resp = ui.interact(at, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
+    ui.painter().rect_filled(at, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
+    ui.painter().galley(at.center() - label.size() / 2.0, label, t.accent_on);
+    crate::live::share_popover(app, &resp);
+}
+
 /// Draw the right panel: people, present and share controls, Design/Prototype tabs and zoom
 /// menu, then route the scroll area to comments, frame presets, design, prototype or inspect.
 pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
@@ -160,13 +177,9 @@ pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     // Top bar: people (you and the others in a live session), present, share.
     let (top, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
     // As wide as its label needs (longer in some languages).
-    let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), t.accent_on);
-    let sw = (label.size().x + 24.0).max(56.0);
+    let sw = share_width(ui);
     let share = Rect::from_min_size(pos2(top.max.x - 14.0 - sw, top.center().y - 16.0), vec2(sw, 32.0));
-    let sresp = ui.interact(share, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
-    ui.painter().rect_filled(share, CornerRadius::same(6), if sresp.hovered() { t.accent_hover } else { t.accent });
-    ui.painter().galley(share.center() - label.size() / 2.0, label, t.accent_on);
-    crate::live::share_popover(app, &sresp);
+    share_button(app, ui, share);
     // Play presents; its chevron opens the play menu (present, or preview in a pane).
     let play = Rect::from_min_size(pos2(share.min.x - 50.0, top.center().y - 14.0), vec2(42.0, 28.0));
     let (tri_r, chev_r) =
@@ -332,6 +345,9 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
     if crate::mind_outline::section(app, ui, &shown, &sel) {
         widgets::separator(ui);
     }
+    if crate::markdown_panel::section(app, ui, &shown, &sel) {
+        widgets::separator(ui);
+    }
     // Editing a vector with points selected, the points' fields stand in for the layer's position
     // and dimensions.
     let points_selected = vector_edit.as_ref().is_some_and(|ve| !ve.vertices.is_empty() || !ve.segments.is_empty());
@@ -473,6 +489,13 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     widgets::separator(ui);
     widgets::section_header(ui, tr("Local styles"), &[], figcraft_engine::library::local_styles(doc).next().is_none());
     crate::style_picker::local_styles(app, ui, doc);
+    widgets::separator(ui);
+    widgets::section_header(ui, tr("Check designs"), &[], false);
+    row(ui, 32.0, |ui| {
+        if widgets::button(ui, tr("Find hard-coded values"), false, true).clicked() {
+            crate::check_designs::open(app);
+        }
+    });
     widgets::separator(ui);
     crate::export_panel::page_section(app, ui, doc, page);
 }
@@ -907,7 +930,12 @@ pub fn align_row(app: &mut FigApp, ui: &mut Ui, target: AlignTarget, can_align: 
         };
         picked.response.on_disabled_hover_text(why);
         if let Some(i) = picked.inner {
-            app.run(cmds[i], params());
+            // Shift aligns each layer to its own parent frame.
+            let mut p = params();
+            if !points && ui.input(|i| i.modifiers.shift) {
+                p["perParent"] = json!(true);
+            }
+            app.run(cmds[i], p);
         }
         if count > 2 {
             let more = icons::button(ui, Icon::DistributeH, 24.0, false, tr("Distribute and tidy"));

@@ -50,6 +50,10 @@
 
 #[cfg(target_arch = "wasm32")]
 mod api;
+#[cfg(test)]
+mod embed_entry_tests;
+#[cfg(any(target_arch = "wasm32", test))]
+mod embed_messages;
 #[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -82,6 +86,8 @@ mod recovery;
 mod recovery_tests;
 #[cfg(any(target_arch = "wasm32", test))]
 mod saved_files;
+#[cfg(target_arch = "wasm32")]
+mod sound;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(any(target_arch = "wasm32", test))]

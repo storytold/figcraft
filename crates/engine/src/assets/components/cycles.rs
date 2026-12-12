@@ -93,7 +93,10 @@ pub fn would_contain_itself(doc: &Document, component: NodeId, parent: NodeId) -
     if hosts.is_empty() {
         return false;
     }
-    let g = graph(doc);
+    reachable_host(&graph(doc), component, &hosts)
+}
+
+fn reachable_host(g: &Graph, component: NodeId, hosts: &BTreeSet<NodeId>) -> bool {
     let mut seen = BTreeSet::new();
     let mut todo = vec![component];
     while let Some(u) = todo.pop() {
@@ -105,6 +108,35 @@ pub fn would_contain_itself(doc: &Document, component: NodeId, parent: NodeId) -
         }
     }
     false
+}
+
+/// Tracks dependencies as unresolved frames become instances during one relink operation.
+#[derive(Default)]
+pub(crate) struct RelinkGraph(Option<Graph>);
+
+impl RelinkGraph {
+    pub(crate) fn accept(&mut self, doc: &Document, frame: NodeId, main: NodeId, props: &BTreeMap<String, serde_json::Value>) -> bool {
+        let hosts = hosts(doc, frame);
+        if hosts.is_empty() {
+            return true;
+        }
+        let mut shown = vec![main];
+        if let Some(NodeKind::Component { props: defs, .. }) = doc.node(main).map(|n| &n.kind) {
+            shown.extend(
+                defs.iter()
+                    .filter(|(_, d)| matches!(d, PropDef::InstanceSwap { .. }))
+                    .filter_map(|(k, _)| props.get(k).and_then(crate::params::id_of)),
+            );
+        }
+        let g = self.0.get_or_insert_with(|| graph(doc));
+        if shown.iter().any(|m| reachable_host(g, *m, &hosts)) {
+            return false;
+        }
+        for host in hosts {
+            g.entry(host).or_default().extend(shown.iter().copied());
+        }
+        true
+    }
 }
 
 /// Why an instance of `component` can't go where it would contain itself.
@@ -154,12 +186,13 @@ fn cut_point(doc: &Document, from: NodeId, to: NodeId) -> Option<NodeId> {
 fn detach_all(doc: &mut Document, top: NodeId) {
     for d in doc.subtree(top) {
         let modes = match doc.node(d).map(|n| &n.kind) {
-            Some(NodeKind::Instance { component, .. }) => doc.node(*component).map(|m| m.var_modes.clone()),
+            Some(NodeKind::Instance { component, .. }) => Some(doc.node(*component).map(|m| m.var_modes.clone()).unwrap_or_default()),
             _ => None,
         };
         let Some(n) = doc.node_mut(d) else { continue };
         if let Some(modes) = modes {
             n.kind = NodeKind::Frame;
+            super::forget_pasted_main(n);
             n.bound.retain(|k, _| !k.starts_with(PROP_BINDING));
             for (c, m) in modes {
                 n.var_modes.entry(c).or_insert(m);

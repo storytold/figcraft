@@ -41,7 +41,10 @@ impl egui::DroppedFile for Dropped {
 
 /// A rectangle with an image fill in Fit mode, or a solid one.
 fn layer(with_image: bool) -> (Ui, NodeId) {
-    let mut s = Session::new();
+    layer_in(Session::new(), with_image)
+}
+
+fn layer_in(mut s: Session, with_image: bool) -> (Ui, NodeId) {
     let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80, "props": {"fill": "#00ff00"}})).unwrap();
     let id = crate::present_tests::id(&r);
     if with_image {
@@ -62,9 +65,13 @@ fn open_picker(u: &mut Ui, id: NodeId, index: usize) -> PickerTarget {
 
 /// Drop a PNG with the pointer at `at` (`None`: the platform doesn't say), and let it go through.
 fn drop_png(u: &mut Ui, at: Option<Pos2>, bytes: Vec<u8>) {
+    drop_file(u, at, "new.png", bytes);
+}
+
+fn drop_file(u: &mut Ui, at: Option<Pos2>, name: &str, bytes: Vec<u8>) {
     let events: Vec<Event> = at.map_or(vec![Event::PointerGone], |p| vec![Event::PointerMoved(p)]);
     u.frame_raw(RawInput { events: events.clone(), ..Default::default() });
-    let file = Arc::new(Dropped(Path::new("figcraft-picker-drop").join("new.png"), bytes)) as egui::DroppedFileHandle;
+    let file = Arc::new(Dropped(Path::new("figcraft-picker-drop").join(name), bytes)) as egui::DroppedFileHandle;
     u.frame_raw(RawInput { events, dropped_files: vec![file], ..Default::default() });
     for _ in 0..6 {
         u.frame(vec![]);
@@ -143,6 +150,19 @@ fn a_drop_goes_to_the_canvas_when_the_picker_shows_no_image_or_the_pointer_is_el
     drop_png(&mut u, Some(at), png(5));
     assert_eq!(layers(&u), count + 1);
     assert_eq!(top_image(&u, id, 1).image, before);
+}
+
+#[test]
+fn a_csv_dropped_while_the_picker_shows_an_image_becomes_a_table_on_the_board() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let (mut u, id) = layer_in(s, true);
+    open_picker(&mut u, id, 1);
+    let (before, count) = (top_image(&u, id, 1).image, layers(&u));
+    // No pointer position: the picker would take a picture, but not a CSV.
+    drop_file(&mut u, None, "people.csv", b"name,role\nAda,lead\n".to_vec());
+    assert_eq!(top_image(&u, id, 1).image, before, "the image stays");
+    assert_eq!(layers(&u), count + 1, "the table is on the board");
 }
 
 /// What the platform's picker does with Upload from computer, counting the times it is asked.

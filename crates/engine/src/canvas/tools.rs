@@ -27,7 +27,7 @@ mod keys;
 mod pen;
 mod pointer;
 
-pub(crate) use drag::cropped_image_fills;
+pub(crate) use drag::{cropped_image_fills, place_box};
 pub(crate) use handles::DRAG_SLOP_PX;
 #[cfg(test)]
 pub(crate) use handles::scale_factor;
@@ -35,7 +35,7 @@ pub use handles::{
     PENCIL_STROKE, SMALL_BOX_PX, anchor_name, anchor_of, box_sides_px, handle_at, handle_at_corners, label_at, locked_in, scale_anchor_point,
     selection_box, selection_frame, shared_rotation_degrees,
 };
-pub(crate) use handles::{SNAP_PX, UNMEASURED_SNAP_PX, handle_cursor, readable_text_fills, resized_box};
+pub(crate) use handles::{SNAP_PX, UNMEASURED_SNAP_PX, colours_along, fills_show_on, handle_cursor, readable_text_fills, resized_box};
 #[cfg(test)]
 pub(crate) use pen::pressure_profile;
 
@@ -74,10 +74,12 @@ pub enum ToolId {
     CodeBlock,
     InkLasso,
     Tape,
+    /// Places a Markdown document (a design file's tool).
+    Document,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 31] = [
+    pub const ALL: [ToolId; 32] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -109,6 +111,7 @@ impl ToolId {
         ToolId::CodeBlock,
         ToolId::InkLasso,
         ToolId::Tape,
+        ToolId::Document,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -143,6 +146,7 @@ impl ToolId {
             ToolId::CodeBlock => "codeBlock",
             ToolId::InkLasso => "inkLasso",
             ToolId::Tape => "tape",
+            ToolId::Document => "document",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -186,6 +190,7 @@ impl ToolId {
             ToolId::CodeBlock => "Code block",
             ToolId::InkLasso => "Lasso select",
             ToolId::Tape => "Washi tape",
+            ToolId::Document => "Document",
         }
     }
 

@@ -1,0 +1,22 @@
+{
+  "id": "org.figcraft.examples.dial-slices",
+  "name": "Dial slices",
+  "version": "1.0.0",
+  "description": "Writes a slice manifest (MANIFEST.json) for the selected dial frame(s) — or every S*_ACTIVE/S*_AOD frame on the page — listing each layer's intended A100 slice file, role, frame-relative bounds and center offset. Read-only: it exports no PNGs and renames nothing.",
+  "main": "dial_slices.wasm",
+  "api": 4,
+  "permissions": {
+    "access": "read",
+    "commands": ["node.get", "node.find"],
+    "saveFile": true
+  },
+  "commands": [
+    {
+      "id": "export",
+      "label": "Export slice manifest…",
+      "params": [
+        { "name": "children", "label": "Include layers inside", "type": "boolean", "default": true }
+      ]
+    }
+  ]
+}

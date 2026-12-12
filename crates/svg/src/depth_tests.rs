@@ -50,6 +50,8 @@ fn export_depth_ignores_hidden_subtrees_and_checks_masks_and_raster_fallbacks() 
     let inner = doc.node(root).unwrap().children[0];
     doc.get_mut(inner).unwrap().visible = false;
     assert!(try_export_svg(&doc, &[root], &SvgOptions::default()).is_ok());
+    let clipboard = SvgOptions { clipboard_name: Some("Selection".into()), ..Default::default() };
+    assert!(matches!(try_export_svg(&doc, &[root], &clipboard), Err(SvgError::Depth(_))));
     doc.get_mut(inner).unwrap().visible = true;
     doc.get_mut(inner).unwrap().is_mask = true;
     assert!(matches!(try_export_svg(&doc, &[root], &SvgOptions::default()), Err(SvgError::Depth(_))));

@@ -182,12 +182,39 @@ impl FigApp {
             &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "figcraft", "fig", "jam", "sketch", "xd"]
         };
         // Camera raw files place as the image they develop to; videos as a layer with a video fill.
-        let exts: Vec<&str> =
+        let mut exts: Vec<&str> =
             exts.iter().chain(figcraft_format::raw::openable_extensions()).chain(&figcraft_format::video::EXTENSIONS).copied().collect();
-        let title = if place { i18n::tr("Place image") } else { i18n::tr("Import") };
-        self.pick_file(title, &exts, true, |app, file| {
-            app.run_user("file.import", file);
-        });
+        if !place {
+            if self.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+                exts.push("csv");
+            }
+            self.pick_file(i18n::tr("Import"), &exts, true, |app, file| {
+                app.run_user("file.import", file);
+            });
+            return;
+        }
+        // Several images picked wait in the placement queue, to be placed one at a time.
+        self.start_pick(
+            |services| -> PickFuture {
+                let title = i18n::tr("Place image");
+                match services.pick_open_contents_many(title, &exts) {
+                    Some(read) => Box::pin(async move { read.await.map(Picked::Several) }),
+                    None => {
+                        let pick = services.pick_open_many(title, &exts);
+                        Box::pin(async move { pick.await.map(Picked::Paths) })
+                    }
+                }
+            },
+            true,
+            |app, picked| {
+                // Those that could be read are placed; the user is told about the others.
+                let (files, unread) = picked.files();
+                if !unread.is_empty() {
+                    app.show_error(unread.join("\n"));
+                }
+                crate::place_queue::start(app, files);
+            },
+        );
     }
 
     /// Pick a file to open or import; `done` gets it as `file.open` and `file.import` take it (a
@@ -197,9 +224,7 @@ impl FigApp {
         self.start_pick(
             |services| -> PickFuture {
                 match services.pick_open_contents(title, exts) {
-                    Some(read) => {
-                        Box::pin(async move { read.await.map(|r| r.map_or_else(Picked::Unreadable, |(name, bytes)| Picked::Contents(name, bytes))) })
-                    }
+                    Some(read) => picked_contents(read),
                     None => {
                         let pick = services.pick_open(title, exts);
                         Box::pin(async move { pick.await.map(Picked::Path) })
@@ -225,11 +250,13 @@ impl FigApp {
         self.start_dialog(|services| services.pick_save(title, name, exts), true, done);
     }
 
-    /// Hand a command result's base64 `data` over as a download named `name`, where the platform
-    /// saves by downloads rather than save dialogs (the browser, #969). Says so when nothing arrived.
+    /// Hand a command result's base64 `data` (or a text export's `text`) over as a download named
+    /// `name`, where the platform saves by downloads rather than save dialogs (the browser, #969).
+    /// Says so when nothing arrived.
     pub(crate) fn download(&mut self, name: &str, result: &Value) -> bool {
         use base64::Engine as _;
-        let bytes = result["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok());
+        let data = result["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok());
+        let bytes = data.or_else(|| result["text"].as_str().map(|t| t.as_bytes().to_vec()));
         if bytes.is_some_and(|b| self.services.download(name, &b)) {
             return true;
         }
@@ -344,7 +371,14 @@ impl FigApp {
     /// With auto-save on, files that have a path are saved [`AUTO_SAVE_SECS`] after they last
     /// changed (not during a gesture, a live preview or while a version is shown). The file is
     /// encoded on a thread of its own, so a big one doesn't hold up the window, and written here.
-    pub(super) fn auto_save_tick(&mut self, ctx: &egui::Context, now: f64) {
+    pub(crate) fn auto_save_tick(&mut self, ctx: &egui::Context, now: f64) {
+        // A Save (the menu's, or an agent's `file.save`) is writing a file on another thread:
+        // writing here too would make one of the two refuse, as if another app had changed the
+        // file. Wait until it is committed; the window looks again shortly while it is in flight.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.async_control.has_in_flight() {
+            return;
+        }
         let mut failed = self.auto_save_done();
         // The browser has no files to save to.
         let on = !cfg!(target_arch = "wasm32") && self.session.prefs.auto_save;
@@ -428,6 +462,11 @@ impl FigApp {
         }
         failed
     }
+}
+
+/// A file the platform picked and read ([`Services::pick_open_contents`]) as a pick.
+fn picked_contents(read: crate::ContentsFuture) -> PickFuture {
+    Box::pin(async move { read.await.map(|r| r.map_or_else(Picked::Unreadable, |(name, bytes)| Picked::Contents(name, bytes))) })
 }
 
 /// A `.figcraft` file name: the document format a Save writes (a `.fig` is an export copy).

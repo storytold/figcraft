@@ -22,8 +22,10 @@ fn a_misspelt_parameter_is_refused_and_named() {
     let e = err(&mut s, "comment.list", json!({"filterr": "open"}));
     assert!(e.contains("unknown parameter `filterr`") && e.contains("it takes page, filter, sort"), "{e}");
     assert_eq!(s.execute("comment.list", &json!({"filter": "open"})).unwrap()["comments"].as_array().map(Vec::len), Some(0));
-    let e = err(&mut s, "edit.undo", json!({"steps": 2, "stepz": 1}));
+    let e = err(&mut s, "page.list", json!({"steps": 2, "stepz": 1}));
     assert!(e.contains("unknown parameters `steps`, `stepz` (it takes none)"), "{e}");
+    let e = err(&mut s, "edit.undo", json!({"steps": 2}));
+    assert!(e.contains("unknown parameter `steps` (it takes scope)"), "{e}");
 }
 
 /// `ids` and `id` name the layers a command acts on, documented or not (`params::targets` reads
@@ -32,7 +34,7 @@ fn a_misspelt_parameter_is_refused_and_named() {
 fn ids_and_id_are_always_taken() {
     let mut s = Session::new();
     let r = crate::params::id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"]).unwrap();
-    assert_eq!(param_names("align.left"), Some(&["ids"][..]));
+    assert_eq!(param_names("align.left"), Some(&["ids", "perParent"][..]));
     s.execute("align.left", &json!({"id": r})).unwrap();
     s.execute("edit.undo", &json!({"ids": []})).unwrap();
 }

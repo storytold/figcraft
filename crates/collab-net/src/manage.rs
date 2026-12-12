@@ -17,7 +17,9 @@ use crate::invite::{Endpoint, Invite, Lookup};
 use crate::join::ask;
 use crate::net::{Duplex, NetLimits, config, open};
 pub(crate) use crate::requests::REFUSED;
-use crate::requests::{code_requests, comment_request, directory_error, hosting_error, link_requests, made_comment, made_links, shared};
+use crate::requests::{
+    code_requests, comment_request, directory_error, expiry_error, hosting_error, link_requests, made_comment, made_links, shared,
+};
 
 type Ws = WebSocket<Duplex>;
 
@@ -25,24 +27,45 @@ type Ws = WebSocket<Duplex>;
 /// server can't be reached, refuses the key or closes the connection (a request it can't do is a
 /// [`AdminReply::Failed`] reply, not an error). Never echoes the key.
 pub fn request(server: &Endpoint, key: &str, requests: Vec<Admin>, limits: &NetLimits, timeout: Duration) -> Result<Vec<AdminReply>, String> {
+    request_capable(server, key, |_| Ok(requests), limits, timeout).map(|(replies, _)| replies)
+}
+
+/// Like [`request`], but the requests are built only once the server let this connection in —
+/// with whether it reads layer tokens (its `ReadyGuid` answer instead of plain `Ready`, which
+/// an older server sends): a publish upload can then carry tokens exactly when the server that
+/// receives it can decode them. Returns the replies and that capability.
+pub fn request_capable(
+    server: &Endpoint,
+    key: &str,
+    make_requests: impl FnOnce(bool) -> Result<Vec<Admin>, String>,
+    limits: &NetLimits,
+    timeout: Duration,
+) -> Result<(Vec<AdminReply>, bool), String> {
     let admin = |m: ServerMsg| match m {
-        ServerMsg::Admin(r) => Some(*r),
+        ServerMsg::Admin(r) => Some(r.read()),
         _ => None,
     };
     let manage = Manage { protocol: PROTOCOL, key: key.to_string(), client_version: message::client_version() };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::Manage(manage))?;
-    match reply(&mut ws, limits, admin)? {
-        AdminReply::Ready => {}
+    // Read the ready answer raw (before `read()` folds ReadyGuid into Ready) to learn whether
+    // this server reads layer tokens.
+    let guid_capable = match reply(&mut ws, limits, |m| match m {
+        ServerMsg::Admin(r) => Some(*r),
+        _ => None,
+    })? {
+        AdminReply::Ready => false,
+        AdminReply::ReadyGuid => true,
         other => return Err(format!("the server answered {other:?} instead of letting this connection manage files")),
-    }
+    };
+    let requests = make_requests(guid_capable)?;
     let mut replies = Vec::with_capacity(requests.len());
     for r in requests {
         send(&mut ws, &ClientMsg::Admin(r))?;
         replies.push(reply(&mut ws, limits, admin)?);
     }
     close(ws);
-    Ok(replies)
+    Ok((replies, guid_capable))
 }
 
 /// Ask the server at `server` about its hosting, with a file's owner token when `file` and `owner`
@@ -58,25 +81,43 @@ pub fn hosting(
     limits: &NetLimits,
     timeout: Duration,
 ) -> Result<(HostInfo, Vec<AdminReply>), String> {
+    hosting_capable(server, file, owner, |_| Ok(requests), limits, timeout).map(|(info, replies, _)| (info, replies))
+}
+
+/// Like [`hosting`], but the requests are built only once the server's hosting answer is known —
+/// with whether it reads layer tokens (its `HostingGuid` answer instead of plain `Hosting`,
+/// which an older server also sends): a publish upload can then carry tokens exactly when the
+/// server that receives it can decode them. Returns the hosting info, the replies, and that
+/// capability.
+pub(crate) fn hosting_capable(
+    server: &Endpoint,
+    file: &str,
+    owner: &str,
+    make_requests: impl FnOnce(bool) -> Result<Vec<Admin>, String>,
+    limits: &NetLimits,
+    timeout: Duration,
+) -> Result<(HostInfo, Vec<AdminReply>, bool), String> {
     let admin = |m: ServerMsg| match m {
-        ServerMsg::Admin(r) => Some(*r),
+        ServerMsg::Admin(r) => Some(r.read()),
         _ => None,
     };
     let open = OpenHosting { protocol: PROTOCOL, client_version: message::client_version(), file: file.to_string(), owner: owner.to_string() };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenHosting(open))?;
-    let info = reply(&mut ws, limits, |m| match m {
-        ServerMsg::Hosting(i) => Some(*i),
+    let (info, guid_capable) = reply(&mut ws, limits, |m| match m {
+        ServerMsg::Hosting(i) => Some((*i, false)),
+        ServerMsg::HostingGuid(i) => Some((*i, true)),
         _ => None,
     })
     .map_err(|e| hosting_error(server, e))?;
+    let requests = make_requests(guid_capable)?;
     let mut replies = Vec::with_capacity(requests.len());
     for r in requests {
         send(&mut ws, &ClientMsg::Admin(r))?;
         replies.push(reply(&mut ws, limits, admin)?);
     }
     close(ws);
-    Ok((info, replies))
+    Ok((info, replies, guid_capable))
 }
 
 /// Ask `invite`'s server what `lookup` stands for: which file a join code opens, or the team link
@@ -101,7 +142,8 @@ pub fn resolve(invite: &Invite, lookup: &Lookup, limits: &NetLimits, timeout: Du
 /// disconnected, and their join codes stop working; one already gone is fine), then, to `create`,
 /// make a new edit link, a new view link and a new comment link and ask for their join codes: what
 /// others join with. A server older than join codes makes the links without codes, and one older
-/// than comment links makes no comment link.
+/// than comment links makes no comment link. The new links stop opening at `expires` (`None`:
+/// never), which a server older than link expiry refuses.
 pub fn share(
     server: &Endpoint,
     key: Option<&str>,
@@ -109,6 +151,7 @@ pub fn share(
     owner: &str,
     revoke: &[String],
     create: bool,
+    expires: Option<u64>,
     limits: &NetLimits,
     timeout: Duration,
 ) -> Result<Option<Shared>, String> {
@@ -116,10 +159,11 @@ pub fn share(
         Some(key) => request(server, key, requests, limits, timeout),
         None => hosting(server, file, owner, requests, limits, timeout).map(|(_, replies)| replies),
     };
-    let Some(mut links) = made_links(ask(link_requests(file, revoke, create))?, create)? else { return Ok(None) };
+    let made = ask(link_requests(file, revoke, create, expires)).map_err(|e| expiry_error(expires, e))?;
+    let Some(mut links) = made_links(made, create)? else { return Ok(None) };
     // The comment link on a connection of its own: a server from before comment links can't read
     // the request and closes it (the file is shared without one then).
-    let comment = ask(comment_request(file)).map_err(|e| log::info!("live session: no comment link from {}: {e}", server.display()));
+    let comment = ask(comment_request(file, expires)).map_err(|e| log::info!("live session: no comment link from {}: {e}", server.display()));
     links.comment = made_comment(comment.unwrap_or_default());
     // Their codes, on a connection of its own: a server from before join codes can't read the
     // request and closes it (the links are shared without codes then).

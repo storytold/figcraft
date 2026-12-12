@@ -20,3 +20,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 imbl = { workspace = true }
 unicode-segmentation = { workspace = true }
+
+# Token seeding on the web only (see `seed_material` in node.rs): the browser's crypto and clock,
+# so two tabs don't mint the same token sequence. Native builds use the system clock and pid.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Crypto", "Window"] }

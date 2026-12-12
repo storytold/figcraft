@@ -52,11 +52,9 @@ impl Session {
         let page = self.page()?;
         // Edit ▸ Set default properties: what new shapes take (not frames, sections, slices, lines
         // or arrows, which keep their own look).
-        let defaults = if matches!(tool, ToolId::Rectangle | ToolId::Ellipse | ToolId::Polygon | ToolId::Star) {
-            self.default_props.shape.clone()
-        } else {
-            None
-        };
+        let shape = matches!(tool, ToolId::Rectangle | ToolId::Ellipse | ToolId::Polygon | ToolId::Star);
+        let defaults = if shape { self.default_props.shape.clone() } else { None };
+        let selection_color = shape && self.prefs.shape_color_from_selection;
         self.preview(|doc, sel| {
             let (mut a, b) = (start, p);
             if pixel {
@@ -116,6 +114,17 @@ impl Session {
                     log::warn!("default properties not applied to a new shape: {e}");
                 }
             }
+            // `sel` is still the selection from before the shape: its colour wins over the defaults,
+            // so the default fill's style link and variable bindings go with the default fill.
+            if selection_color
+                && let Some(paint) = selected_color(doc, sel)
+                && let Some(n) = doc.node_mut(nid)
+            {
+                use crate::cmd::lists::{BoundList, list_binding};
+                n.fills = vec![paint];
+                n.styles.fill = None;
+                n.bound.retain(|k, _| !list_binding(k).is_some_and(|(l, ..)| l == BoundList::Fills));
+            }
             *sel = vec![nid];
             created = Some(nid);
             let _ = page;
@@ -124,6 +133,21 @@ impl Session {
         self.tool.overlay.guides = guides;
         self.tool.gesture = Gesture::Draw { start, id: created, parent, targets: targets.clone() };
         Ok(())
+    }
+
+    /// Commit what was drawn, unless it went into an instance's slot (or is a frame drawn around
+    /// some of its layers) whose settings refuse it, like a drop: then it is undone and the reason
+    /// returned.
+    fn commit_drawn(&mut self) -> Result<Option<String>> {
+        let drawn = self.selection();
+        let enclosed: Vec<NodeId> = drawn.iter().filter_map(|d| self.doc().ok()?.node(*d)).flat_map(|n| n.children.clone()).collect();
+        let refusal = self.slot_refused(&[drawn, enclosed].concat());
+        if refusal.is_some() {
+            self.cancel_interaction()?;
+        } else {
+            self.commit_interaction()?;
+        }
+        Ok(refusal)
     }
 
     /// A mind map node's drag shows the node where it is let go, which may be past the last move:
@@ -160,6 +184,8 @@ impl Session {
         self.tool.overlay.drop_cell = None;
         self.tool.overlay.stamp_target = None;
         let drop_target = self.tool.overlay.drop_target.take();
+        // Why a drop was undone, when the user should hear it (a slot's settings refused it).
+        let mut refusal = None;
         match g {
             Gesture::Move { ids, moved, duplicate, start, deselect, keep, keep_parent, .. } => {
                 if moved {
@@ -180,9 +206,7 @@ impl Session {
                         let before = ds.doc.clone();
                         let d = ds.doc_mut();
                         for m in &moving {
-                            // Group, boolean group and instance layers stay put: they only move.
-                            let from = d.node(*m).and_then(|n| n.parent);
-                            if from.is_some_and(|f| crate::drop::keeps_layers(d, f)) || crate::components::structure_locked(d, target) {
+                            if stays_in_parent(d, *m, target) {
                                 continue;
                             }
                             // A layer can't go into itself; it stays where it is.
@@ -196,11 +220,13 @@ impl Session {
                         crate::normalize(ds.doc_mut(), &before);
                     }
                     // Reordering or dragging layers out of an instance (outside its slots), or
-                    // moving layers inside one, are edits only its main can make: the gesture is
-                    // undone.
+                    // moving layers inside one, are edits only its main can make, and a slot takes
+                    // only what its settings allow: the gesture is undone.
                     if self.refused(&moving, true) {
+                        refusal = self.slot_refused(&moving);
                         self.cancel_interaction()?;
                     } else {
+                        self.select_dropped_stacks();
                         self.commit_interaction()?;
                         // Duplicate repeats a free Alt-drag's step (an auto layout places its own).
                         if duplicate && !in_al && moving.len() == sources.len() {
@@ -223,6 +249,7 @@ impl Session {
                     }
                     if deselect.is_none() && !(ev.shift || ev.cmd || duplicate) {
                         self.widget_click(start, ev.tol() * 2.0)?;
+                        self.document_link_click(start, ev.tol() * 2.0)?;
                     }
                 }
             }
@@ -260,7 +287,7 @@ impl Session {
                     take_enclosed(ds.doc_mut(), drawn)?;
                     crate::normalize(ds.doc_mut(), &before);
                 }
-                self.commit_interaction()?;
+                refusal = self.commit_drawn()?;
                 // A placement by the pointer takes the placement crosshair with it, as Enter does.
                 self.tool.place_at = None;
                 if !self.prefs.keep_tool {
@@ -289,7 +316,7 @@ impl Session {
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
         }
-        Ok(())
+        refusal.map_or(Ok(()), |m| Err(crate::EngineError::Disabled(self.tool.tool.label().into(), m)))
     }
 
     /// A Pencil, Marker or Highlighter stroke let go: made as drawn, or as the clean shape a
@@ -307,4 +334,32 @@ impl Session {
         pencil_add(&mut points, &mut pressure, ev);
         self.pencil_finish(&points, &pressure, ev.zoom)
     }
+
+    /// After a move gesture: a sticky the drop put in a sticky stack stands for its stack, which is
+    /// what is selected now.
+    fn select_dropped_stacks(&mut self) {
+        let stacked = self.ds().ok().and_then(|ds| {
+            let it = ds.interaction.as_ref()?;
+            Some(crate::board::select_stacks(&it.doc, &ds.doc, &ds.selection))
+        });
+        if let Some(sel) = stacked.filter(|sel| *sel != self.selection()) {
+            self.set_selection(sel);
+        }
+    }
+}
+
+/// Whether layer `m`, dropped into `target`, stays in its parent. Group, boolean group and
+/// instance layers stay put (they only move), as does what can't change an instance's structure;
+/// a sticky in a sticky stack stays in it too: the drag stacked it, or kept it in its own stack,
+/// and only stickies moved off a stack leave it.
+fn stays_in_parent(d: &figcraft_doc::Document, m: NodeId, target: NodeId) -> bool {
+    let from = d.node(m).and_then(|n| n.parent);
+    from.is_some_and(|f| crate::drop::keeps_layers(d, f) || crate::board::is_stack(d, f)) || crate::components::structure_locked(d, target)
+}
+
+/// The colour a new shape takes with Preferences ▸ New shapes use the selected layer's colour: the
+/// top visible solid fill of the first selected layer that has one. Gradients and images aren't a
+/// colour: without a solid fill the shape keeps its default.
+fn selected_color(doc: &figcraft_doc::Document, sel: &[NodeId]) -> Option<figcraft_color::Paint> {
+    sel.iter().filter_map(|id| doc.node(*id)).find_map(|n| n.fills.iter().rev().find(|p| p.visible && p.solid_color().is_some())).cloned()
 }

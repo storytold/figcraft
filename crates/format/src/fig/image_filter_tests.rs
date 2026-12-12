@@ -76,15 +76,16 @@ fn image_filters_import_from_current_container_and_skip_ambiguous_data() {
     assert!((current.filters.shadows - 0.7).abs() < 1e-6);
     assert!((get("Negative tint").filters.tint - 1.0).abs() < 1e-6);
     assert!((get("Negative tint").filters.contrast + 0.3).abs() < 1e-6);
-    assert_eq!(get("Neutral").filters, Default::default());
-    assert_eq!(get("Explicit neutral").filters, Default::default());
+    assert!(get("Neutral").filters.is_identity());
+    assert!(get("Explicit neutral").filters.is_identity());
     assert_eq!(doc.images.get(&current.image).and_then(|image| image.bytes()).as_deref().map(Vec::as_slice), Some(png().as_slice()));
     assert!(warnings.iter().any(|w| w.contains("legacy image filter container is unsupported")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("both filter containers are present")), "{warnings:?}");
     for field in ["brightness", "detail", "vignette", "mystery"] {
         assert!(warnings.iter().any(|w| w.contains(field)), "missing {field} warning: {warnings:?}");
     }
-    assert_eq!(warnings.iter().filter(|w| w.contains("approximate renderer")).count(), 1, "deduplicated approximation warning: {warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("approximate renderer")), "{warnings:?}");
+    assert_eq!(current.filters.model, figcraft_doc::color::ImageFilterModel::DesignArchive);
 }
 
 #[test]

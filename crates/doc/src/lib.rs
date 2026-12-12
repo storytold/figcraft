@@ -25,10 +25,13 @@ pub mod handoff;
 pub mod ids;
 mod image_data;
 pub mod library;
+mod markdown;
 pub mod node;
+pub mod plugin_store;
 pub mod props;
 pub mod proto;
 mod section_tone;
+pub mod shader_code;
 pub mod shared;
 pub mod styles;
 #[cfg(feature = "test-support")]
@@ -36,6 +39,7 @@ pub mod test_support;
 pub mod text;
 pub mod vector;
 pub mod vector_faces;
+pub mod vector_islands;
 pub mod vector_regions;
 
 pub use board::*;
@@ -56,9 +60,12 @@ pub use font_record::FontRecord;
 pub use handoff::*;
 pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
+pub use markdown::*;
 pub use node::*;
+pub use plugin_store::PluginStore;
 pub use props::*;
 pub use section_tone::{SECTION_COLORS, section_dark_tone};
+pub use shader_code::*;
 pub use shared::Shared;
 pub use styles::*;
 pub use text::*;
@@ -312,6 +319,9 @@ pub struct Document {
     /// [`font_record`]); written when the file is saved, by family and style.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fonts: Vec<FontRecord>,
+    /// Data plugins keep on the document, by plugin id (see [`plugin_store`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_data: PluginStore,
 }
 
 impl Default for Document {
@@ -358,6 +368,7 @@ impl Document {
             vote_history: Vec::new(),
             timelines: BTreeMap::new(),
             fonts: Vec::new(),
+            plugin_data: PluginStore::new(),
         }
     }
 
@@ -509,6 +520,59 @@ impl Document {
         Some(out)
     }
 
+    /// Make the nodes `ids` what they are in `src`: its node (shared, not copied), or none where
+    /// `src` has none. For taking back one edit out of several (undo of one page among others);
+    /// the caller keeps the tree whole by passing every node the edit changed.
+    pub fn take_nodes_from(&mut self, src: &Document, ids: &[NodeId]) {
+        for &id in ids {
+            match src.nodes.get(&id) {
+                Some(n) => {
+                    self.nodes.insert(id, n.clone());
+                    self.next_id.reserve(id);
+                }
+                None => {
+                    self.nodes.remove(&id);
+                }
+            }
+            self.dirty.touch(id);
+        }
+    }
+
+    /// Whether everything of the file but its nodes, page order, id counter, image store and the
+    /// pages' own settings (styles, variables, comments, file settings…) is the same in `other`.
+    pub fn same_file_data(&self, other: &Document) -> bool {
+        self.file_data() == other.file_data()
+    }
+
+    /// Take everything of the file but its nodes, page order, id counter, image store and the
+    /// pages' own settings from `src` (see [`same_file_data`](Self::same_file_data)).
+    pub fn take_file_data_from(&mut self, src: &Document) {
+        *self = Document {
+            pages: std::mem::take(&mut self.pages),
+            nodes: std::mem::take(&mut self.nodes),
+            dirty: std::mem::take(&mut self.dirty),
+            next_id: self.next_id,
+            images: std::mem::take(&mut self.images),
+            timelines: std::mem::take(&mut self.timelines),
+            ..src.file_data()
+        };
+    }
+
+    /// The file without its nodes, page order, image store and the pages' own settings (motion
+    /// timelines): what [`same_file_data`](Self::same_file_data) compares. The node map and
+    /// images are shared, so the copy is cheap, and a field added to the file is part of it
+    /// without listing it here.
+    fn file_data(&self) -> Document {
+        Document {
+            pages: Vec::new(),
+            nodes: imbl::OrdMap::new(),
+            dirty: Dirty::default(),
+            images: BTreeMap::new(),
+            timelines: BTreeMap::new(),
+            ..self.clone()
+        }
+    }
+
     /// Every node id (pages included), ascending.
     pub fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.nodes.keys().copied()
@@ -523,7 +587,13 @@ impl Document {
         let id = self.alloc_id();
         let node = Node::new(
             id,
-            NodeKind::Page { background: Color::DEFAULT_PAGE, flows: Vec::new(), prototype: Default::default(), opening: false },
+            NodeKind::Page {
+                background: Color::DEFAULT_PAGE,
+                flows: Vec::new(),
+                prototype: Default::default(),
+                opening: false,
+                audio: Default::default(),
+            },
             name,
             0.0,
             0.0,
@@ -942,7 +1012,8 @@ impl Document {
         // Children bounds in the group's current local space (a mask stands for what it masks).
         let mut local: Option<Rect> = None;
         for (c, cn) in self.box_children(n) {
-            let r = figcraft_geom::transform_rect_bbox(inv * self.world_transform(c), cn.local_rect());
+            let xf = inv * self.world_transform(c);
+            let r = cn.fit_box(xf);
             local = Some(local.map_or(r, |l| l.union(r)));
         }
         let Some(local) = local else { return Ok(()) };
@@ -1027,7 +1098,8 @@ impl Document {
 
     /// Insert copies of `nodes` (a subtree rooted at `root`, from this or another document) with ids
     /// remapped by `map`. Interactions, instance references and pattern sources pointing inside the
-    /// subtree are remapped too.
+    /// subtree are remapped too. Each copy is a new layer and gets a fresh generation token (see
+    /// [`paste_nodes_preserving_guids`](Self::paste_nodes_preserving_guids) for the exception).
     pub fn paste_nodes(
         &mut self,
         nodes: &[Node],
@@ -1035,6 +1107,38 @@ impl Document {
         root: NodeId,
         parent: NodeId,
         index: Option<usize>,
+    ) -> DocResult<NodeId> {
+        self.paste_nodes_inner(nodes, map, root, parent, index, None)
+    }
+
+    /// [`paste_nodes`](Self::paste_nodes), but a copy whose source layer's id is in `tokens` gets
+    /// the mapped token instead of a fresh one (a mapped [`NodeGuid::ZERO`] stays zero); copies
+    /// of unmapped layers mint fresh tokens as usual. For rewriting the same layers in place
+    /// under the same ids — a library component refreshed from a newer library version (see
+    /// `figcraft_engine::library::import`): a layer that reuses its local id keeps the token
+    /// readers already hold for it, while a genuinely new layer still mints its own. Callers
+    /// keep at most one copy of each source layer in the document, which is what makes keeping
+    /// a token sound.
+    pub fn paste_nodes_preserving_guids(
+        &mut self,
+        nodes: &[Node],
+        map: &BTreeMap<NodeId, NodeId>,
+        root: NodeId,
+        parent: NodeId,
+        index: Option<usize>,
+        tokens: &BTreeMap<NodeId, NodeGuid>,
+    ) -> DocResult<NodeId> {
+        self.paste_nodes_inner(nodes, map, root, parent, index, Some(tokens))
+    }
+
+    fn paste_nodes_inner(
+        &mut self,
+        nodes: &[Node],
+        map: &BTreeMap<NodeId, NodeId>,
+        root: NodeId,
+        parent: NodeId,
+        index: Option<usize>,
+        keep: Option<&BTreeMap<NodeId, NodeGuid>>,
     ) -> DocResult<NodeId> {
         let p = self.get(parent)?;
         if !p.kind.is_container() {
@@ -1050,6 +1154,9 @@ impl Document {
             let Some(new_id) = map.get(&n.id) else { continue };
             let mut c = n.clone();
             c.id = *new_id;
+            // A copy is a new layer and mints a fresh token (see `NodeGuid`), unless the caller
+            // is rewriting this same layer in place and named the token it keeps.
+            c.guid = keep.and_then(|k| k.get(&n.id).copied()).unwrap_or_else(NodeGuid::fresh);
             c.children = n.children.iter().filter_map(|k| map.get(k).copied()).collect();
             c.parent = if n.id == root { Some(parent) } else { n.parent.and_then(|p| map.get(&p).copied()) };
             for it in &mut c.interactions {
@@ -1286,6 +1393,12 @@ impl Document {
         issues
     }
 
+    /// The layers' code shaders whose code can't be drawn, each with its layer and why (the
+    /// first hundred): they are kept as written, and draw nothing.
+    pub fn shader_issues(&self) -> Vec<String> {
+        self.nodes.values().flat_map(|n| n.shader_problems()).take(100).collect()
+    }
+
     /// Every node reachable from a page through reciprocal parent/child links, each once (cycles
     /// and repeated children are walked once, so this is linear in the node count).
     fn reachable(&self) -> std::collections::BTreeSet<NodeId> {
@@ -1470,6 +1583,8 @@ mod diff_tests;
 #[cfg(test)]
 mod effects_tests;
 #[cfg(test)]
+mod guid_tests;
+#[cfg(test)]
 mod guides_tests;
 #[cfg(test)]
 mod handoff_tests;
@@ -1477,6 +1592,8 @@ mod handoff_tests;
 mod ids_tests;
 #[cfg(test)]
 mod image_data_tests;
+#[cfg(test)]
+mod markdown_tests;
 #[cfg(test)]
 mod print_tests;
 #[cfg(test)]
@@ -1490,11 +1607,15 @@ mod proto_overlay_anchor_tests;
 #[cfg(test)]
 mod section_tone_tests;
 #[cfg(test)]
+mod shader_code_tests;
+#[cfg(test)]
 mod shared_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod text_style_follow_tests;
+#[cfg(test)]
+mod vector_islands_tests;
 #[cfg(test)]
 mod vector_radius_tests;
 #[cfg(test)]

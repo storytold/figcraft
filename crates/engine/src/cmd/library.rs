@@ -12,9 +12,10 @@ use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryRe
 
 use super::CommandSpec;
 use crate::library::{
-    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, import, import_styles, import_variables,
-    is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
+    Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, guideline_documents, import, import_styles,
+    import_variables, is_remote_variable, listed_links, pending, prune, publish, publishable, published_collections, published_variables,
 };
+use crate::library_builtin::is_builtin_link;
 use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_mode_key, is_server_link, mode_key, read_archive, shown_path};
 use crate::live::{NetReply, NetRequest, PublishOptions};
@@ -33,14 +34,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.publish",
             "Publish library",
-            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version; save the file so other files see it",
+            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version, with the file's Markdown documents as its guidelines (but those whose name starts with . or _); save the file so other files see it",
             true,
             publish_cmd
         ),
         spec!(
             "library.list",
             "List libraries",
-            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish)}  → enabled libraries (version, updates, errors) and this file's published library",
+            "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish), documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), and this file's published library",
             false,
             list
         ),
@@ -54,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.add",
             "Add library",
-            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough; or the file's team-list link, figcraft://join?…&team=1, which keeps no token in the document)}",
+            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough; or the file's team-list link, figcraft://join?…&team=1, which keeps no token in the document; or a built-in library's `builtin:` path from library.list)}",
             true,
             add
         ),
@@ -141,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.applyStyle",
             "Apply library style",
-            "{library, style (id or name of a published style), ids?, target? (fill|stroke)}  copies the style in (linked, read-only) and applies it",
+            "{library, style (id or name of a published style), ids?, target? (fill|stroke), clip? (animation styles: this clip id; default every clip of the layers)}  copies the style in (linked, read-only) and applies it",
             true,
             apply_style
         ),
@@ -201,7 +202,7 @@ fn with(p: &Value, keys: &[&str], mut base: Value) -> Value {
     base
 }
 
-/// An enabled library of the active document (`library` param), read from its file.
+/// An enabled (or built-in) library of the active document (`library` param), read from its file.
 pub(crate) fn library(s: &mut Session, cmd: &str, p: &Value) -> Result<(LibraryLink, Arc<PublishedLibrary>)> {
     let key = req_string(cmd, p, "library")?;
     let link = find_link(s.doc()?, &key)
@@ -412,7 +413,7 @@ fn publish_to_server(s: &mut Session, p: &Value) -> Result<Value> {
     let link = match server {
         // The server's address with its key: the file is kept there first.
         Some(server) if key.is_some() || (server.contains("key=") && !server.contains("token=")) => {
-            let opts = PublishOptions { server, key, name: doc.name.clone(), me: String::new(), doc: doc.clone(), share: false };
+            let opts = PublishOptions { server, key, name: doc.name.clone(), me: String::new(), doc: doc.clone(), share: false, expires: None };
             let file = match s.net(NetRequest::Upload(opts))?.0 {
                 NetReply::Upload(r) => r.map_err(|e| bad(cmd, e))?,
                 _ => return Err(EngineError::Other("the server answered something else".into())),
@@ -729,10 +730,11 @@ fn assets_json(lib: &PublishedLibrary) -> Value {
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let with_assets = boolean(p, "assets").unwrap_or(false);
-    let links = s.doc()?.libraries.enabled.clone();
+    let with_documents = boolean(p, "documents").unwrap_or(false);
+    let links: Vec<LibraryLink> = listed_links(s.doc()?).cloned().collect();
     let mut out = Vec::new();
     for l in links {
-        let mut e = json!({"id": l.id, "name": l.name, "path": l.path, "server": is_server_link(&l.path), "seenVersion": l.version});
+        let mut e = json!({"id": l.id, "name": l.name, "path": l.path, "server": is_server_link(&l.path), "builtin": is_builtin_link(&l.path), "seenVersion": l.version});
         match s.fetch_library(&l.path, true) {
             Ok(lib) if lib.manifest.id == l.id => {
                 e["version"] = json!(lib.manifest.version);
@@ -744,6 +746,14 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Ok(lib) => e["error"] = json!(format!("the file now holds another library (\"{}\")", lib.manifest.name)),
             Err(err) => e["error"] = json!(err.to_string()),
+        }
+        // From the version this file already has when its server can't be asked for a newer one
+        // (confined to automation roots, offline).
+        if with_documents
+            && let Ok(lib) = s.load_library(&l.path)
+            && lib.manifest.id == l.id
+        {
+            e["documents"] = guideline_documents(&lib.doc).map(|(n, md)| json!({"name": n.name, "markdown": md})).collect();
         }
         out.push(e);
     }
@@ -773,7 +783,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.add";
     let raw = req_string(cmd, p, "path")?;
-    let path = if is_server_link(&raw) { raw.trim().to_string() } else { absolute_path(raw.trim()) };
+    let path = if is_server_link(&raw) || is_builtin_link(raw.trim()) { raw.trim().to_string() } else { absolute_path(raw.trim()) };
     let lib = s.load_library(&path)?;
     if is_server_link(&path) {
         // Added by you: its server may be checked for updates from now on (#1097).
@@ -812,9 +822,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `library.check`: the user lets this file's team libraries (or one) be checked; they are asked now.
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
+    let links = check_targets(s.doc()?, p)?;
+    check_links(s, &links, false)
+}
+
+/// The share links `library.check {library?}` checks in `doc`: that enabled team library, or all of them.
+pub(crate) fn check_targets(doc: &Document, p: &Value) -> Result<Vec<String>> {
     let cmd = "library.check";
-    let doc = s.doc()?;
-    let links: Vec<String> = match string(p, "library") {
+    Ok(match string(p, "library") {
         Some(key) => {
             let l = find_link(doc, &key).ok_or_else(|| bad(cmd, format!("no enabled library `{key}` (library.list shows them)")))?;
             if !is_server_link(&l.path) {
@@ -823,16 +838,22 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             vec![l.path.clone()]
         }
         None => doc.libraries.enabled.iter().filter(|l| is_server_link(&l.path)).map(|l| l.path.clone()).collect(),
-    };
+    })
+}
+
+/// Lets team libraries `links` be checked from now on and asks their servers now (with `only`,
+/// those alone; else every library checked before too) → `{checking}`.
+pub(crate) fn check_links(s: &mut Session, links: &[String], only: bool) -> Result<Value> {
+    let cmd = "library.check";
     // Confined to automation roots, nothing is checked (#1095): say so, and don't remember the
     // libraries as yours either.
     if let (false, Some(why)) = (links.is_empty(), crate::file_access::network_refused()) {
         return Err(EngineError::Disabled(cmd.to_string(), why));
     }
-    for l in &links {
+    for l in links {
         s.allow_library(l);
     }
-    s.refresh_server_libraries();
+    s.refresh_libraries(only.then_some(links));
     Ok(json!({"checking": links.len()}))
 }
 
@@ -986,7 +1007,7 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
         .into_values()
         .next()
         .ok_or_else(|| EngineError::Other("the style didn't import".into()))?;
-    super::styles::apply(s, &with(p, &["ids", "id", "target"], json!({"style": local})))?;
+    super::styles::apply(s, &with(p, &["ids", "id", "target", "clip"], json!({"style": local})))?;
     Ok(json!({"style": local}))
 }
 

@@ -303,7 +303,7 @@ pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: 
     // The layer's top-left pixel is `pad` pixels into what lies beneath.
     let at = i32::try_from(pad).ok()?;
     let under = Under::new(&back, (at, at), None);
-    crate::nodes_into(&tmp, &[id], view, &mut pix, 0.0, Some(&under), in_mask);
+    crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(&under), in_mask);
     Some(pix)
 }
 

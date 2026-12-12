@@ -17,7 +17,7 @@ use crate::{DocState, EngineError, Result, Session, bad, spec};
 mod app_layout;
 mod export;
 mod export_html;
-mod import_ids;
+pub(crate) mod import_ids;
 mod load;
 mod open;
 mod save;
@@ -28,8 +28,9 @@ pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 use export::add_member;
 pub(super) use export::export_setting;
 pub use export::{
-    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs, export_scale,
-    exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes, safe_file_name,
+    ExportJob, backdrop_layers, clipboard_selection_name, copy_png, copy_svg, design_bytes, drawn_layers, export_area, export_bytes,
+    export_bytes_with, export_ids, export_jobs, export_scale, exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes,
+    safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use export_html::export_prototype_html;
@@ -166,9 +167,16 @@ pub fn specs() -> Vec<CommandSpec> {
             export_prototype_html
         ),
         spec!(
+            "file.exportMarkdown",
+            "Export document as Markdown",
+            "{id? (a document, or a layer in one; default the selected one), path?}  its Markdown source exactly as written, as a .md file; returns {path, bytes}, or base64 `data` without a path",
+            false,
+            export::export_markdown
+        ),
+        spec!(
             "file.import",
             "Import",
-            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path)}  SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
+            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), drag? ([x, y], an image: where a drag from x, y ended; the image takes the box the drag spans at its proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  CSV becomes a board table (warnings when truncated to 50 rows or 20 columns), SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
             true,
             import
         ),
@@ -211,19 +219,9 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.recover",
             "Recover file",
-            "{path | data (base64: the copy's bytes, as the browser keeps them)}  open a recovery copy (written while the app runs, read back after a crash) as a document with unsaved changes and no path: saving asks where → {index}",
+            "{path | data (base64: the copy's bytes, as the browser keeps them), file? (the file the copy is of: saving writes there; a tab that shows it with nothing unsaved takes the copy in its place), stamp? (with `file`: the file as the copy's document last read or wrote it, as kept beside the copy; a save refuses to replace what was written to the file since. Default: the file as it is now)}  open a recovery copy (written while the app runs, read back after a crash) as a document with unsaved changes; without `file`, no path: saving asks where → {index}",
             false,
-            |s, p| {
-                let ds = match string(p, "data") {
-                    Some(d) => recovered_from(
-                        &base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.recover", format!("`data`: {e}")))?,
-                    )?,
-                    None => recovered(&req_string("file.recover", p, "path")?)?,
-                };
-                s.docs.push(ds);
-                s.active = s.docs.len() - 1;
-                Ok(json!({"index": s.active}))
-            }
+            recover
         ),
         spec!("file.rename", "Rename file", "{name}", true, |s, p| {
             let name = req_string("file.rename", p, "name")?;
@@ -391,8 +389,14 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// [`export_bytes_with`] and what the export changed or left out (Android Vector Drawable only;
-/// empty for the other formats).
+/// empty for the other formats). Fills hidden from exports are left out.
 pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
+    encode_file(&doc.for_export(), ids, setting, scale)
+}
+
+/// [`export_file`] with every fill drawn as the canvas draws it, fills hidden from exports
+/// included: for what shows the design rather than exporting it (an offline prototype's screens).
+fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
     let nothing = || EngineError::Disabled("file.export".into(), "nothing to export".into());
     if ids.is_empty() {
         return Err(nothing());
@@ -412,6 +416,7 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
         ExportFormat::Svg => {
             let opts = figcraft_svg::SvgOptions {
                 include_ids: setting.svg_id_attribute,
+                clipboard_name: None,
                 outline_text: setting.svg_outline_text,
                 simplify_stroke: setting.svg_simplify_stroke,
                 bounds: Some(area),
@@ -495,6 +500,47 @@ fn vd_compat_param(cmd: &str, p: &Value) -> Result<Option<VdCompat>> {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_str().and_then(VdCompat::from_key).map(Some).ok_or_else(|| bad(cmd, "vdCompat: bestEffort|exact|ignore")),
     }
+}
+
+/// `file.recover`: a recovery copy as a document with unsaved changes, of the file `file` when
+/// given, so saving writes back there and a restored tab of that file is this one (#3470).
+fn recover(s: &mut Session, p: &Value) -> Result<Value> {
+    let (mut ds, left_out) = match string(p, "data") {
+        Some(d) => {
+            recovered_from(&base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.recover", format!("`data`: {e}")))?)?
+        }
+        None => recovered(&req_string("file.recover", p, "path")?)?,
+    };
+    if let Some(file) = string(p, "file") {
+        let stamp = match string(p, "stamp") {
+            Some(t) => Some(crate::file_access::Stamp::parse(&t).ok_or_else(|| bad("file.recover", "`stamp` isn't a file stamp kept with a copy"))?),
+            None => None,
+        };
+        let open = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &file)));
+        // Two tabs never write one file: a tab with unsaved changes of its own keeps it.
+        if open.is_none_or(|i| !s.docs[i].is_dirty()) {
+            ds.path = Some(file.clone());
+            ds.note_on_disk();
+            // The file the copy's changes were made on: a save then refuses to replace what
+            // another app wrote to it since, as it would have in the run that made the copy.
+            if stamp.is_some() {
+                ds.on_disk = stamp;
+            }
+            // Images past what is read from one file aren't in the document: saving over the
+            // file would delete them there, so it is refused, as for the file opened itself.
+            ds = ds.with_images_left_in_file(&file, left_out);
+        }
+        // A tab showing the file as saved (opened from the command line, say) takes the copy.
+        if let Some(i) = open.filter(|_| ds.path.is_some()) {
+            ds.uid = s.docs[i].uid;
+            s.docs[i] = ds;
+            s.active = i;
+            return Ok(json!({"index": i}));
+        }
+    }
+    s.docs.push(ds);
+    s.active = s.docs.len() - 1;
+    Ok(json!({"index": s.active}))
 }
 
 fn close(s: &mut Session, p: &Value) -> Result<Value> {

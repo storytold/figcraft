@@ -22,6 +22,8 @@ pub struct Publish {
     /// Share the file once it is there: links and join codes for others
     /// ([`Event::Shared`](figcraft_engine::live::Event::Shared)).
     pub share: bool,
+    /// When the links for others stop opening (seconds since 1970; `None`: never).
+    pub expires: Option<u64>,
 }
 
 /// How an error starts when the server said no (then its reason), rather than not answering.
@@ -63,9 +65,14 @@ pub(crate) fn hosting_error(server: &Endpoint, e: String) -> String {
     }
 }
 
-/// The request that keeps `doc` on a server as a new file named `name`.
-pub(crate) fn upload(name: &str, doc: &Document) -> Result<Admin, String> {
+/// The request that keeps `doc` on a server as a new file named `name`. The upload goes out
+/// before any session exists to negotiate on: unless the admin handshake proved the server reads
+/// layer tokens (`preserve_guids`, from its `ReadyGuid` answer), token properties are stripped —
+/// a server from before tokens couldn't decode the property at all, and a current one derives
+/// tokens for the tokenless creations on apply.
+pub(crate) fn upload(name: &str, doc: &Document, preserve_guids: bool) -> Result<Admin, String> {
     let snapshot = Replica::new(doc.clone()).snapshot().map_err(|e| e.to_string())?;
+    let snapshot = if preserve_guids { snapshot } else { figcraft_collab::change::strip_guid_changes(snapshot) };
     Ok(Admin::Publish { name: name.to_string(), snapshot })
 }
 
@@ -92,24 +99,36 @@ pub(crate) struct Links {
     pub comment: Option<NewLink>,
 }
 
-/// The request for a new link of `access` to `file`, for others.
-fn link_request(file: &str, access: Access) -> Admin {
-    Admin::CreateLink { file: file.to_string(), access, label: format!("Shared ({})", access.id()) }
+/// The request for a new link of `access` to `file`, for others, that stops opening at `expires`.
+fn shared_link_request(file: &str, access: Access, expires: Option<u64>) -> Admin {
+    Admin::create_link(file, access, format!("Shared ({})", access.id()), expires)
 }
 
 /// The requests that revoke `file`'s links with the ids in `revoke`, then, to `create`, make a new
-/// edit link and a new view link.
-pub(crate) fn link_requests(file: &str, revoke: &[String], create: bool) -> Vec<Admin> {
+/// edit link and a new view link, which stop opening at `expires`.
+pub(crate) fn link_requests(file: &str, revoke: &[String], create: bool, expires: Option<u64>) -> Vec<Admin> {
     let mut requests: Vec<Admin> = revoke.iter().map(|id| Admin::Revoke { file: file.to_string(), link: id.clone() }).collect();
-    requests.extend(create.then(|| [link_request(file, Access::Edit), link_request(file, Access::View)]).into_iter().flatten());
+    requests.extend(
+        create.then(|| [shared_link_request(file, Access::Edit, expires), shared_link_request(file, Access::View, expires)]).into_iter().flatten(),
+    );
     requests
 }
 
-/// The request for a comment link to `file`, asked on a connection of its own once
-/// [`made_links`] gave the others: a server from before comment links can't read it and closes
-/// the connection (the file is shared without one then).
-pub(crate) fn comment_request(file: &str) -> Vec<Admin> {
-    vec![link_request(file, Access::Comment)]
+/// Why asking for links that stop opening at `expires` failed with `e`: a server older than link
+/// expiry can't read the request.
+pub(crate) fn expiry_error(expires: Option<u64>, e: String) -> String {
+    if expires.is_some() && e.contains("couldn't be read") {
+        "this server can't make links that expire (it is older than this app): share without an expiry, or update the server".into()
+    } else {
+        e
+    }
+}
+
+/// The request for a comment link to `file` (stopping at `expires`), asked on a connection of its
+/// own once [`made_links`] gave the others: a server from before comment links can't read it and
+/// closes the connection (the file is shared without one then).
+pub(crate) fn comment_request(file: &str, expires: Option<u64>) -> Vec<Admin> {
+    vec![shared_link_request(file, Access::Comment, expires)]
 }
 
 /// The comment link the answers to [`comment_request`] made, if any.
@@ -152,8 +171,9 @@ pub(crate) fn shared(server: &Endpoint, file: &str, Links { edit, view, comment 
         id: l.link.id,
         code: codes.next().flatten(),
     };
+    let expires = edit.link.expires;
     let (edit, view) = (link(edit), Some(link(view)));
-    Shared { edit, view, comment: comment.map(link) }
+    Shared { edit, view, comment: comment.map(link), expires }
 }
 
 /// A hosting answer as the app shows it: a new link whole, in place of its token.
@@ -182,5 +202,42 @@ mod key_tests {
         // Browsing or publishing as anyone sends no key, so plain is fine.
         assert!(key_over_tls(&at("ws://share.example:9000/"), None).is_ok());
         assert!(key_over_tls(&at("ws://share.example:9000/"), Some(" ")).is_ok());
+    }
+
+    /// Publishing goes out before any session (and its negotiation) exists: unless the server
+    /// proved it reads layer tokens (its `ReadyGuid` answer), the upload snapshot carries no
+    /// token properties — a server from before tokens couldn't decode the property, and a
+    /// current one derives tokens for the tokenless creations. Proven capable, they ride along.
+    #[test]
+    fn an_upload_carries_no_token_properties() {
+        use figcraft_collab::change::Prop;
+        use figcraft_doc::NodeKind;
+        let mut doc = Document::new("Up");
+        let page = doc.first_page().unwrap();
+        doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, false).unwrap() else { panic!("publish") };
+        assert!(
+            snapshot.iter().all(|c| match c {
+                figcraft_collab::Change::Create { props, .. } => props.iter().all(|(p, _)| *p != Prop::Guid),
+                figcraft_collab::Change::Set { prop, .. } => *prop != Prop::Guid,
+                _ => true,
+            }),
+            "no token property in the upload: {snapshot:?}"
+        );
+        assert!(snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { .. })), "the layers still upload: {snapshot:?}");
+        // Proven capable (the ReadyGuid answer): the exact tokens ride along untouched — the
+        // page's minted token, and an explicit zero stays zero (never reminted or derived).
+        let page_guid = doc.node(page).unwrap().guid;
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, true).unwrap() else { panic!("publish") };
+        assert!(
+            snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { id, props, .. } if *id == page && props.iter().any(|(p, v)| *p == Prop::Guid && *v == figcraft_collab::Json::of(&page_guid).unwrap()))),
+            "the exact minted token for a capable server: {snapshot:?}"
+        );
+        doc.node_mut(page).unwrap().guid = figcraft_doc::NodeGuid::ZERO;
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, true).unwrap() else { panic!("publish") };
+        assert!(
+            snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { id, props, .. } if *id == page && props.iter().any(|(p, v)| *p == Prop::Guid && *v == figcraft_collab::Json::of(&figcraft_doc::NodeGuid::ZERO).unwrap()))),
+            "an explicit zero stays zero: {snapshot:?}"
+        );
     }
 }

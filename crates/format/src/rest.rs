@@ -38,6 +38,8 @@ mod library_key_tests;
 #[cfg(test)]
 mod pattern_tests;
 pub(crate) mod props;
+mod renditions;
+pub use renditions::SourceRenditions;
 pub(crate) mod proto;
 #[cfg(test)]
 mod proto_variable_tests;
@@ -55,7 +57,7 @@ mod video_tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use figcraft_doc::color::{Paint, PaintKind};
+use figcraft_doc::color::{ImageFilterModel, Paint, PaintKind};
 use figcraft_doc::geom::{Affine, BezPath, Rect, Shape};
 use figcraft_doc::proto::Flow;
 use figcraft_doc::{
@@ -182,7 +184,7 @@ pub fn import(v: &Value, images: ImageResolver) -> Result<(Document, Vec<String>
 /// in the file JSON (a `meta` with `variableCollections`, or `variableCollections` and
 /// `variables` at the top level) are read too; the first definition of an id wins.
 pub fn import_with(v: &Value, variables: Option<&Value>, images: ImageResolver) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, variables, images, Vec::new(), MAX_NODES, false, false)
+    import_parts(v, variables, images, Vec::new(), MAX_NODES, ImageFilterModel::DesignApi, None)
 }
 
 /// Internal .fig JSON path: GUID provenance is not part of the public REST import contract.
@@ -201,7 +203,7 @@ pub(crate) fn import_with_networks(
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, true, false)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, None)
 }
 
 /// [`import_with_networks`] that also records each main's Figma identity in its plugin data
@@ -209,11 +211,12 @@ pub(crate) fn import_with_networks(
 /// for it: a file that is opened carries no identity.
 pub(crate) fn import_with_identity(
     v: &Value,
+    renditions: &SourceRenditions,
     images: ImageResolver,
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, true, true)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::DesignArchive, Some(renditions))
 }
 
 /// [`import_with_networks`] for imports other than `.fig` (no `.fig` source identities): the
@@ -224,7 +227,7 @@ pub(crate) fn import_with_networks_plain(
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
 ) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(v, None, images, networks, max_nodes, false, false)
+    import_parts(v, None, images, networks, max_nodes, ImageFilterModel::Native, None)
 }
 
 fn import_parts(
@@ -233,8 +236,8 @@ fn import_parts(
     images: ImageResolver,
     networks: Vec<Option<VectorNetwork>>,
     max_nodes: usize,
-    fig_sources: bool,
-    identity: bool,
+    filter_model: ImageFilterModel,
+    pasted: Option<&SourceRenditions>,
 ) -> Result<(Document, Vec<String>), FormatError> {
     let entries: Vec<&Value> = if is_document(v) { vec![v] } else { nodes_entries(v).collect() };
     if entries.is_empty() {
@@ -242,8 +245,11 @@ fn import_parts(
     }
     let name = text(v, "name").filter(|n| !n.trim().is_empty()).map_or("Imported file", clip_str);
     let mut cx = Ctx::new(Document::new(name), images);
+    let fig_sources = filter_model == ImageFilterModel::DesignArchive;
+    cx.filter_model = filter_model;
     cx.fig_sources = fig_sources.then(|| fig_sources::Sources::new(max_nodes));
-    cx.keep_identity = identity;
+    cx.keep_identity = pasted.is_some();
+    cx.renditions = pasted;
     let blank = cx.doc.first_page();
     let mut loose: Option<NodeId> = None;
     for e in &entries {
@@ -347,6 +353,7 @@ fn restore_stroke(n: &mut Node, original: &Value) -> bool {
     sp.weight = sp.weight.clamp(0.0, props::MAX_SIZE);
     sp.width_profile = sp.width_profile.take().map(|p| p.sanitized());
     sp.brush = sp.brush.take().map(|b| b.sanitized());
+    sp.dynamic = sp.dynamic.take().map(|d| Box::new(d.sanitized()));
     sp.dashes.truncate(64);
     o.fills.truncate(64);
     o.strokes.truncate(64);
@@ -414,18 +421,24 @@ pub(crate) struct Ctx<'a> {
     images: ImageResolver<'a>,
     /// `imageRef` → key in `doc.images`.
     image_keys: BTreeMap<String, String>,
+    renditions: Option<&'a SourceRenditions>,
+    verified_rendition_sources: BTreeSet<String>,
     missing_images: usize,
     warnings: Warnings,
     count: usize,
     /// REST node id → imported node.
     ids: BTreeMap<String, NodeId>,
     fig_sources: Option<fig_sources::Sources<'a>>,
+    filter_model: ImageFilterModel,
     component_meta: BTreeMap<&'a str, &'a Value>,
     set_meta: BTreeMap<&'a str, &'a Value>,
     style_meta: BTreeMap<&'a str, &'a Value>,
     /// The ids of the styles imported so far (`doc.styles` is a Vec: a lookup per reference
     /// would be quadratic in a document with many distinct references).
     style_ids: BTreeSet<String>,
+    /// The ids of the styles the file's own style nodes built (`styleDefinitions`): they hold what
+    /// the file saved for them and never take bindings from the layers that use them.
+    defined_styles: BTreeSet<String>,
     /// Instances (imported as frames until their main is resolved) with their JSON.
     instances: Vec<(NodeId, &'a Value)>,
     /// `SLOT` layers (imported as frames until their slot property is resolved) with their JSON.
@@ -466,15 +479,19 @@ impl<'a> Ctx<'a> {
             doc,
             images,
             image_keys: BTreeMap::new(),
+            renditions: None,
+            verified_rendition_sources: BTreeSet::new(),
             missing_images: 0,
             warnings: Warnings::default(),
             count: 0,
             ids: BTreeMap::new(),
             fig_sources: None,
+            filter_model: ImageFilterModel::Native,
             component_meta: BTreeMap::new(),
             set_meta: BTreeMap::new(),
             style_meta: BTreeMap::new(),
             style_ids: BTreeSet::new(),
+            defined_styles: BTreeSet::new(),
             instances: Vec::new(),
             slots: Vec::new(),
             slot_defaults: BTreeMap::new(),
@@ -1011,7 +1028,15 @@ impl<'a> Ctx<'a> {
         };
         if let Some(net) = net {
             match net {
-                Some(network) => {
+                Some(mut network) => {
+                    if self.fig_sources.is_some()
+                        && n.is_mask
+                        && network.regions.is_empty()
+                        && (n.mask_type == figcraft_doc::MaskType::Vector || n.fills.iter().any(|p| p.visible))
+                        && let Some(contour) = closed_mask_contour(&network)
+                    {
+                        network.regions.push(figcraft_doc::Region { loops: vec![contour], ..Default::default() });
+                    }
                     n.kind = NodeKind::Vector { network: network.into() };
                     return false;
                 }
@@ -1080,7 +1105,7 @@ impl<'a> Ctx<'a> {
                         self.slot_defaults.insert((owner, name.clone()), d);
                     }
                     self.slot_notes(d);
-                    PropDef::Slot { preferred: Vec::new() }
+                    PropDef::Slot { preferred: Vec::new(), settings: Default::default() }
                 }
                 _ => {
                     self.warn("unknown component property types were skipped");
@@ -1148,10 +1173,12 @@ impl<'a> Ctx<'a> {
                     sample.kind = NodeKind::Text(text::text_data(self, node).into());
                     "text"
                 }
+                StyleKind::Animation { .. } => continue,
             };
             self.bindings(&mut sample, node);
             let bound = sample.bound.iter().filter_map(|(k, v)| Some((style_binding(slot, k)?, v.clone()))).collect();
             self.style_ids.insert(id.to_string());
+            self.defined_styles.insert(id.to_string());
             self.doc.styles.push(Style { id: id.to_string(), name, description, kind, bound });
         }
     }
@@ -1188,7 +1215,9 @@ impl<'a> Ctx<'a> {
 
     /// Variables bound to what a layer takes from a shared style belong to the style: a style
     /// without bindings of its own takes them from the first layer that has some, and the layers
-    /// keep none on those fields (the style gives them their values, each in its own modes).
+    /// keep none on those fields (the style gives them their values, each in its own modes). A
+    /// style the file's own style node built (`styleDefinitions`) is authoritative: it never takes
+    /// a layer's bindings, and the layer keeps them.
     fn styles_take_bindings(&mut self) {
         let ids: Vec<NodeId> = self.doc.nodes().filter(|n| !n.styles.is_empty() && !n.bound.is_empty()).map(|n| n.id).collect();
         for id in ids {
@@ -1201,9 +1230,10 @@ impl<'a> Ctx<'a> {
                 if found.is_empty() {
                     continue;
                 }
-                // A style that has bindings already keeps them: only what agrees leaves the layer.
+                // A style the file's own style node built never takes a layer's binding. A style
+                // that has bindings already keeps them: only what agrees leaves the layer.
                 let Some(st) = self.doc.styles.iter_mut().find(|s| s.id == sid) else { continue };
-                let takes = st.bound.is_empty();
+                let takes = st.bound.is_empty() && !self.defined_styles.contains(sid.as_str());
                 for (key, style_key, var) in found {
                     if takes {
                         st.bound.insert(style_key, var);
@@ -1231,6 +1261,11 @@ impl<'a> Ctx<'a> {
             return k.clone();
         }
         let resolved = if image_ref.is_empty() { None } else { (self.images)(image_ref) };
+        if self.renditions.is_some_and(|rs| rs.contains_source(image_ref))
+            && resolved.as_deref().is_some_and(|b| crate::fig::image_reference(b) == image_ref && ImageData::is_still_png_or_jpeg(b))
+        {
+            self.verified_rendition_sources.insert(image_ref.to_owned());
+        }
         let key = match resolved.and_then(|b| crate::add_image(&mut self.doc, b).ok()) {
             Some((hash, _, _)) => hash,
             None => {
@@ -1374,20 +1409,29 @@ impl<'a> Ctx<'a> {
     /// ([`figcraft_doc::FIGMA_MAIN_PROPS`]), so `library.relink` can make it an instance again.
     /// Whether the response gave the main a key.
     fn keep_main_key(&mut self, frame: NodeId, main: Option<&str>, j: &Value) -> bool {
-        if self.fig_sources.is_some() {
+        if self.fig_sources.is_some() && !self.keep_identity {
             return false;
         }
-        let Some(key) = main.and_then(|m| library_key(&self.component_meta, m)).map(str::to_string) else { return false };
+        let key = main.and_then(|m| library_key(&self.component_meta, m)).map(str::to_string);
+        let pasted_main = main.filter(|m| self.keep_identity && !m.is_empty() && m.len() <= 41);
+        if key.is_none() && pasted_main.is_none() {
+            return false;
+        }
         // Text and boolean values only: an instance swap value names a layer by its id in this
         // document, which a copy of the frame into another file would carry along unchanged.
         let props: serde_json::Map<String, Value> =
             self.instance_props(j).into_iter().filter(|(_, v)| matches!(v, Value::String(_) | Value::Bool(_))).collect();
         let Some(n) = self.doc.node_mut(frame) else { return false };
-        n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key);
+        if let Some(m) = pasted_main {
+            n.plugin_data.insert("fig.main".into(), m.into());
+        }
+        if let Some(key) = &key {
+            n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key.clone());
+        }
         if !props.is_empty() {
             n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_PROPS.into(), Value::Object(props).to_string());
         }
-        true
+        key.is_some()
     }
 
     /// Point each pattern paint at the layer it tiles ([`props::pattern`]); one whose layer
@@ -1502,7 +1546,11 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let props = self.instance_props(j);
+            let main_key = self.keep_identity.then(|| self.doc.node(c)?.plugin_data.get("fig.key").cloned()).flatten();
             if let Some(n) = self.doc.node_mut(inst) {
+                if let Some(k) = main_key {
+                    n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), k);
+                }
                 n.kind = NodeKind::Instance { component: c, props };
                 linked.push((inst, j));
             }
@@ -1805,6 +1853,29 @@ fn unrotated_size(b: Rect, rot: f64) -> (f64, f64) {
 fn local(parent: Affine, world: Affine) -> Affine {
     let l = if parent.determinant().abs() > 1e-12 { parent.inverse() * world } else { Affine::translate(world.translation() - parent.translation()) };
     if l.as_coeffs().iter().all(|c| c.is_finite()) { l } else { Affine::IDENTITY }
+}
+
+/// A native design mask can carry a single closed outline without declaring its interior as
+/// a region. Walk the original segment indices so curves and editable anchors survive. Open
+/// paths, branches and disconnected contours provide no unambiguous single region.
+fn closed_mask_contour(network: &VectorNetwork) -> Option<Vec<usize>> {
+    let first = network.segments.first()?;
+    let mut incident = vec![[None; 2]; network.vertices.len()];
+    for (i, edge) in network.segments.iter().enumerate() {
+        for vertex in [edge.a, edge.b] {
+            *incident.get_mut(vertex)?.iter_mut().find(|slot| slot.is_none())? = Some(i);
+        }
+    }
+    let mut contour = vec![0];
+    let (mut vertex, mut last) = (first.b, 0);
+    while vertex != first.a {
+        let [Some(a), Some(b)] = *incident.get(vertex)? else { return None };
+        last = if a == last { b } else { a };
+        let edge = network.segments.get(last)?;
+        vertex = if edge.a == vertex { edge.b } else { edge.a };
+        contour.push(last);
+    }
+    (contour.len() == network.segments.len()).then_some(contour)
 }
 
 /// Finite path data within the coordinate cap.

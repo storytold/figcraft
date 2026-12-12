@@ -17,6 +17,7 @@ use crate::theme::{Tokens, regular, semibold};
 mod batch_rename;
 mod color_profile;
 mod export;
+mod find;
 mod menu_input;
 
 pub use batch_rename::BatchRenameUi;
@@ -27,9 +28,14 @@ pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
 pub(crate) use export::{fig_exported, file_saved};
+use find::find_dialog;
+pub use find::{FindResult, FindUi};
+#[cfg(test)]
+pub(crate) use find::{replace_picked, search, step_to};
 use menu_input::menu_input_dialog;
 pub use menu_input::{MenuInput, SIMPLIFY_DEFAULT, simplify_tolerance};
 pub mod branch_ui;
+pub mod check_designs;
 pub mod credits;
 pub mod import_report;
 pub mod missing_fonts;
@@ -253,6 +259,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::import_report::show(app, ctx);
     crate::missing_fonts::show(app, ctx);
     crate::sampled_color::show(app, ctx);
+    crate::check_designs::show(app, ctx);
     let t = Tokens::get(ctx);
     if app.ui.about {
         let mut open = true;
@@ -279,6 +286,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 let mut toggles = vec![];
                 for (label, val, cmd) in [
                     (tr("Keep tool selected after use"), prefs.keep_tool, "pref.keepTool"),
+                    (tr("New shapes use the selected layer's color"), prefs.shape_color_from_selection, "pref.shapeColorFromSelection"),
                     (tr("Highlight layers on hover"), prefs.highlight_on_hover, "pref.highlightHover"),
                     (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
                     (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
@@ -288,6 +296,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
                     (tr("Scroll wheel changes number fields"), prefs.wheel_steps_fields, "pref.wheelStepsFields"),
                     (tr("Reduce motion"), prefs.reduce_motion, "pref.reduceMotion"),
+                    (tr("Follow when someone spotlights"), prefs.follow_spotlight, "pref.followSpotlight"),
                 ] {
                     if crate::widgets::checkbox(ui, val, label) {
                         toggles.push(cmd);
@@ -364,6 +373,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     }
                 });
                 ui.add_space(8.0);
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::design_paste::preferences(app, ui);
                 interface_size(app, ui, prefs.ui_scale);
                 ui.add_space(8.0);
                 crate::board_bar::grid_settings(app, ui);
@@ -429,44 +440,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     #[cfg(not(target_arch = "wasm32"))]
     agent_settings(app, ctx);
     crate::shortcuts_panel::show(app, ctx);
-    if let Some((mut find, mut replace)) = app.ui.find.clone() {
-        let mut open = true;
-        let mut action = None;
-        egui::Window::new(tr("Find and replace"))
-            .id(egui::Id::unique("Find and replace"))
-            .open(&mut open)
-            .anchor(Align2::LEFT_TOP, vec2(260.0, 120.0))
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.set_width(280.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut find).hint_text(tr("Find")).desired_width(260.0));
-                crate::widgets::select_all_on_focus(ui, &r, &find);
-                let r = ui.add(egui::TextEdit::singleline(&mut replace).hint_text(tr("Replace with")).desired_width(260.0));
-                crate::widgets::select_all_on_focus(ui, &r, &replace);
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Find")).clicked() {
-                        action = Some(false);
-                    }
-                    if ui.button(tr("Replace all")).clicked() {
-                        action = Some(true);
-                    }
-                });
-            });
-        if let Some(rep) = action
-            && !find.is_empty()
-        {
-            let r = if rep {
-                app.run("edit.findReplace", json!({"find": find, "replace": replace, "layerNames": false}))
-            } else {
-                app.run("edit.findReplace", json!({"find": find, "layerNames": true}))
-            };
-            if let Some(v) = r {
-                let n = v["matches"].as_array().map(|a| a.len()).unwrap_or(0);
-                app.toast(trn("{n} matches", n, &[]));
-            }
-        }
-        app.ui.find = if open { Some((find, replace)) } else { None };
-    }
+    find_dialog(app, ctx);
     batch_rename_dialog(app, ctx);
     menu_input_dialog(app, ctx);
     crate::variables_panel::show(app, ctx);
@@ -481,6 +455,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::live::join_dialog(app, ctx);
     crate::live::publish_dialog(app, ctx);
     crate::online::dialogs(app, ctx);
+    crate::home_projects::dialogs(app, ctx);
     crate::windows::confirm_close(app, ctx);
     crate::windows::confirm_close_tab(app, ctx);
     crate::import_report::show_retry(app, ctx);
@@ -635,5 +610,66 @@ fn interface_size(app: &mut FigApp, ui: &mut egui::Ui, chosen: f64) {
             &[("size", &crate::ui_scale::percent(chosen as f32)), ("drawn", &crate::ui_scale::percent(app.ui.ui_scale.zoom))],
         );
         crate::widgets::label(ui, &note, t.text_secondary);
+    }
+}
+
+#[cfg(test)]
+mod find_window_tests {
+    use egui::accesskit::Role;
+    use egui::pos2;
+    use figcraft_doc::NodeId;
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    use crate::layers_drag_tests::Ui;
+
+    fn create(s: &mut Session, cmd: &str, p: serde_json::Value) -> NodeId {
+        NodeId(s.execute(cmd, &p).unwrap()["id"].as_u64().unwrap())
+    }
+
+    /// Clicks the button named `label`, found in the AccessKit tree.
+    fn click(u: &mut Ui, label: &str) {
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let b = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Button && n.label() == Some(label)).and_then(|n| n.bounds()).expect(label);
+        let p = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        u.button(p, true);
+        u.button(p, false);
+        u.frame(vec![]);
+    }
+
+    /// With a frame filter, Replace all renames the frames Find shows and leaves text layers alone.
+    #[test]
+    fn replace_all_changes_the_filtered_layers_find_shows() {
+        let mut s = Session::new();
+        let t = create(&mut s, "text.create", json!({"text": "Card", "x": 0, "y": 0}));
+        let f = create(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 50, "height": 50, "name": "Card"}));
+        let mut u = Ui::new(s);
+        u.app.ui.find = Some(super::FindUi { find: "card".into(), replace: "Tile".into(), kind: "frame", ..Default::default() });
+        click(&mut u, "Find");
+        assert_eq!(u.app.session.ds().unwrap().selection, vec![f], "Find shows the frame");
+        click(&mut u, "Replace all");
+        let doc = u.app.session.doc().unwrap();
+        assert_eq!(doc.node(f).unwrap().name, "Tile", "Replace all renames what Find showed");
+        assert_eq!(doc.node(t).unwrap().kind.text().unwrap().characters, "Card", "the filter keeps text layers out");
+    }
+
+    /// With All pages the list holds the matches of every page, and stepping to one goes to its page.
+    #[test]
+    fn all_pages_results_step_across_pages() {
+        let mut s = Session::new();
+        let a = create(&mut s, "text.create", json!({"text": "cat", "x": 0, "y": 0}));
+        s.execute("page.add", &json!({"name": "Two"})).unwrap();
+        let b = create(&mut s, "text.create", json!({"text": "a cat", "x": 0, "y": 0}));
+        let mut u = Ui::new(s);
+        let mut f = super::FindUi { find: "cat".into(), all_pages: true, ..Default::default() };
+        super::search(&mut u.app, &mut f, false);
+        assert_eq!(f.results.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a, b]);
+        for (k, i) in [a, b].into_iter().enumerate() {
+            super::step_to(&mut u.app, &mut f, k);
+            assert_eq!(u.app.session.ds().unwrap().selection, vec![i], "step {k} goes to its page and selects it");
+            assert_eq!(f.results.len(), 2, "the list outlives the page change");
+        }
     }
 }

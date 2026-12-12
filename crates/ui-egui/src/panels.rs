@@ -1,5 +1,6 @@
 pub mod assets_panel;
 pub mod component_panel;
+pub mod design_map;
 pub mod dev_compare;
 pub mod dev_mode;
 pub mod export_panel;
@@ -9,6 +10,7 @@ pub mod icons_panel;
 pub mod layers;
 pub mod layout_panel;
 pub mod list_drag;
+pub mod markdown_panel;
 pub mod mind_outline;
 pub mod proto_editor;
 pub mod proto_media;

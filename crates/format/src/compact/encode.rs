@@ -207,7 +207,7 @@ impl std::io::Write for ByteCounter {
 impl Serialize for CompactDocument<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let d = self.doc;
-        let mut st = serializer.serialize_struct("Document", 23)?;
+        let mut st = serializer.serialize_struct("Document", 24)?;
         st.serialize_field("name", &d.name)?;
         if !d.kind.is_design() {
             st.serialize_field("kind", &d.kind)?;
@@ -258,6 +258,9 @@ impl Serialize for CompactDocument<'_> {
         }
         if !d.fonts.is_empty() {
             st.serialize_field("fonts", &d.fonts)?;
+        }
+        if !d.plugin_data.is_empty() {
+            st.serialize_field("plugin_data", &d.plugin_data)?;
         }
         st.end()
     }
@@ -400,6 +403,7 @@ fn serialize_paint_and_layout_fields<S: SerializeMap>(map: &mut S, n: &Node) -> 
 }
 
 fn serialize_component_and_meta_fields<S: SerializeMap>(map: &mut S, n: &Node) -> Result<(), S::Error> {
+    emit_if(map, "guid", !n.guid.is_zero(), &n.guid)?;
     emit_if(map, "bound", !n.bound.is_empty(), &n.bound)?;
     emit_if(map, "var_modes", !n.var_modes.is_empty(), &n.var_modes)?;
     emit_if(map, "scale_factor", n.scale_factor != 1.0, &n.scale_factor)?;
@@ -415,7 +419,9 @@ fn serialize_component_and_meta_fields<S: SerializeMap>(map: &mut S, n: &Node) -
     emit_if(map, "plugin_data", !n.plugin_data.is_empty(), &n.plugin_data)?;
     emit_if(map, "annotations", !n.annotations.is_empty(), &n.annotations)?;
     emit_if(map, "code_links", !n.code_links.is_empty(), &n.code_links)?;
+    emit_if(map, "docs_url", n.docs_url.is_some(), &n.docs_url)?;
     emit_if(map, "dev_resources", !n.dev_resources.is_empty(), &n.dev_resources)?;
     emit_if(map, "measurements", !n.measurements.is_empty(), &n.measurements)?;
-    emit_if(map, "board", n.board.is_some(), &n.board)
+    emit_if(map, "board", n.board.is_some(), &n.board)?;
+    emit_if(map, "markdown", n.markdown.is_some(), &n.markdown)
 }

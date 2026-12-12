@@ -111,7 +111,7 @@ pub fn from_layer(n: &Node, field: &str, kind: &StyleKind) -> BTreeMap<String, V
 }
 
 /// `st`'s value with its bound fields resolved in `modes`.
-fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
+pub(crate) fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
     let mut kind = st.kind.clone();
     // `bound` is a BTreeMap, so `fontStyle` applies before `fontWeight` and a weight wins when a file carries both
     // (pinned by `font_weight_wins_over_font_style_when_a_file_carries_both`).
@@ -188,6 +188,8 @@ pub fn settle(doc: &mut Document) {
 /// A document just read from a file: styles with bindings hold their default-mode values and the
 /// layers using them show their own modes' (files give a styled layer the style's stored value).
 pub fn after_load(doc: &mut Document) {
+    // Importers link text layers, not their chars, and the chars are what follows a style.
+    doc.link_layer_text_styles();
     // Layers first, while the styles still hold the stored values their chars were written with.
     refresh(doc, None, None);
     settle(doc);

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use figcraft_doc::proto::{Action, ConditionalBlock, Expr, ExprOp, Interaction, Trigger};
+use figcraft_doc::proto::{Action, ConditionalBlock, Easing, Expr, ExprOp, Interaction, Trigger};
 use figcraft_doc::{Document, NodeId, VariableValue};
 use figcraft_engine::Session;
 use figcraft_engine::params::id_of;
@@ -27,8 +27,15 @@ fn setup() -> (Document, NodeId, NodeId, NodeId) {
 }
 
 fn on_click(doc: &mut Document, node: NodeId, actions: Vec<Action>) {
-    let it =
-        Interaction { trigger: Trigger::OnClick, actions, transition: Default::default(), duration_ms: 0, easing: Default::default(), delay_ms: 0 };
+    let it = Interaction {
+        trigger: Trigger::OnClick,
+        actions,
+        transition: Default::default(),
+        duration_ms: 0,
+        easing: Default::default(),
+        delay_ms: 0,
+        bound: Default::default(),
+    };
     doc.get_mut(node).unwrap().interactions.push(it);
 }
 
@@ -92,6 +99,42 @@ fn set_variable_mode_recolours_bound_layers() {
     let mut p2 = Presenter::new(a);
     p2.sync(&Arc::new(d2), 0.0);
     assert!(!p2.fire(button, 1, None, 1.0));
+}
+
+#[test]
+fn set_variable_mode_retimes_bound_animations() {
+    let mut s = Session::new();
+    let mut make = |cmd: &str, p: serde_json::Value| id_of(&s.execute(cmd, &p).unwrap()["id"]).unwrap();
+    let a = make("frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "A"}));
+    let b = make("frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100, "name": "B"}));
+    let dark_button = make("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20, "parent": a}));
+    let go = make("shape.rectangle", json!({"x": 50, "y": 10, "width": 30, "height": 20, "parent": a}));
+    s.execute("variable.createCollection", &json!({"name": "Motion", "modes": ["Calm", "Lively"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Motion", "name": "speed", "type": "number", "values": {"Calm": 200, "Lively": 900}}))
+        .unwrap();
+    s.execute(
+        "variable.create",
+        &json!({"collection": "Motion", "name": "curve", "type": "easing", "values": {"Calm": "linear", "Lively": "easeIn"}}),
+    )
+    .unwrap();
+    let lively = json!({"type": "setVariableMode", "collection": "Motion", "mode": "Lively"});
+    s.execute("proto.interaction.add", &json!({"id": dark_button, "action": lively})).unwrap();
+    s.execute("proto.interaction.add", &json!({"id": go, "dest": b, "transition": {"type": "dissolve"}})).unwrap();
+    s.execute("proto.interaction.bind", &json!({"id": go, "index": 0, "field": "duration", "variable": "speed"})).unwrap();
+    s.execute("proto.interaction.bind", &json!({"id": go, "index": 0, "field": "easing", "variable": "curve"})).unwrap();
+    let timing = |p: &Presenter| p.anim.as_ref().map(|an| (an.dur, an.easing));
+    let mut p = Presenter::new(a);
+    p.sync(&Arc::new(s.doc().unwrap().clone()), 0.0);
+    assert!(p.fire(go, 0, None, 1.0));
+    let calm = timing(&p).expect("the dissolve animates");
+    assert_eq!(calm.1, Easing::Linear);
+    // Switched to the other mode while playing, the same interaction plays longer with its curve.
+    p.restart(a, 2.0);
+    assert!(p.fire(dark_button, 0, None, 3.0));
+    assert!(p.fire(go, 0, None, 4.0));
+    let lively = timing(&p).expect("the dissolve animates");
+    assert!(lively.0 > calm.0, "{lively:?} after {calm:?}");
+    assert_eq!(lively.1, Easing::EaseIn);
 }
 
 #[test]
