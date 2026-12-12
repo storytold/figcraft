@@ -1675,76 +1675,110 @@ fn is_component_type(ty: Option<&str>) -> bool {
     matches!(ty, Some("COMPONENT" | "COMPONENT_SET"))
 }
 
-/// Fix-time ownership, freshly verified — the capture flag ([`inside_component_main`]
-/// at Check) is only the first defense, because two cases escape it: the layer
-/// *itself* is a top-level main (no strict ancestor carries the mark, yet renaming
-/// it propagates through instance rebuilds), and a frame checked as ordinary was
-/// converted into a component after the Check (the recorded flag is stale). So for
-/// every rename candidate, in order: the capture flag (cheap, already trusted),
-/// the layer's own current type (cached read — free), the recorded ancestry chain
-/// re-read at Fix (each ancestor read once through the shared cache, so a flipped
-/// ancestor type is seen), and finally a targeted descent on the current tree for
-/// chains the recorded views do not cover. Any component main found along the way
-/// owns the layer. Bounds: ancestry steps capped as elsewhere; the descent shares
-/// one budget/cache across the whole Fix run.
-fn fresh_component_owned(
+/// The outcome of the Fix-time ownership verification for one rename candidate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ownership {
+    /// A component main owns the layer (capture flag, own type, or a live ancestor).
+    Owned,
+    /// The live ancestry was verified end-to-end and no main is on it.
+    NotOwned,
+    /// Ownership could not be proven either way (live lookup failed/capped, or no
+    /// page to descend from): the rename is skipped — fail-closed, never guessed.
+    Unverified,
+}
+
+/// Fix-time ownership, freshly verified against the *current* tree — the capture
+/// flag ([`inside_component_main`] at Check) is only the first defense, because
+/// cases escape it: the layer *itself* is a top-level main (no strict ancestor
+/// carries the mark, yet renaming it propagates through instance rebuilds), a
+/// frame checked as ordinary was converted into a component after the Check (the
+/// recorded flag is stale), and a whole frame — children untouched — was
+/// reparented under a main (recorded links below the moved frame still hold, but
+/// the frame's own link upward is new). So for every rename candidate, in order:
+/// the capture flag (cheap, already trusted), the layer's own current type
+/// (cached read — free), then the recorded ancestry chain with **every link
+/// verified live** (each ancestor's current children list must still contain the
+/// next link down, and each ancestor's type is re-read through the shared cache),
+/// and finally — for chains the recorded views do not cover, or whose links no
+/// longer verify — a targeted descent on the current tree, whose branch types and
+/// links are all live reads. Only a chain verified live end-to-end (recorded
+/// links all holding up to the page, or a descent reaching the page) proves
+/// `NotOwned`; anything undecidable is `Unverified` and the caller skips the
+/// rename. Bounds: ancestry steps capped as elsewhere; the descent shares one
+/// budget/cache across the whole Fix run, and exact-children reads are cached per
+/// distinct parent.
+fn fresh_component_ownership(
     engine: EngineCall,
     cache: &mut NameCache,
+    kids_cache: &mut HashMap<u64, Option<KidsIndex>>,
     descent: &mut DescentState,
     view: &View,
     parents_of: &HashMap<u64, Option<u64>>,
-) -> bool {
+) -> Ownership {
     if view.10 {
-        return true;
+        return Ownership::Owned;
     }
     let id = view.0;
     if let Read::Found(_, ty, _, _) = cache.read(id)
         && is_component_type(ty.as_deref())
     {
-        return true;
+        return Ownership::Owned;
     }
-    let mut reached_page = false;
+    // Recorded chain, link by link, verified live.
+    let mut child = id;
     let mut cur = parents_of.get(&id).copied().flatten();
     let mut steps = 0;
     while let Some(parent) = cur {
         if Some(parent) == view.5 {
-            reached_page = true;
+            // The page link itself: the page's current children must hold `child`.
+            // Holding proves the whole recorded chain live up to the page; a
+            // broken/unreadable page link falls through to the live descent.
+            if matches!(parent_kids(engine, kids_cache, parent), Some((_, index)) if index.contains_key(&child)) {
+                return Ownership::NotOwned;
+            }
             break;
+        }
+        match parent_kids(engine, kids_cache, parent) {
+            Some((_, index)) if index.contains_key(&child) => {}
+            // Broken or unreadable recorded link: only a live descent can decide.
+            _ => break,
         }
         if let Read::Found(_, ty, _, _) = cache.read(parent)
             && is_component_type(ty.as_deref())
         {
-            return true;
+            return Ownership::Owned;
         }
+        child = parent;
         cur = parents_of.get(&parent).copied().flatten();
         steps += 1;
         if steps > parents_of.len() + 4096 {
-            break;
+            return Ownership::Unverified;
         }
     }
-    if reached_page {
-        return false;
-    }
-    let (Some(page),) = (view.5,) else {
-        return false;
+    // Live descent on the current tree.
+    let Some(page) = view.5 else {
+        return Ownership::Unverified;
     };
     let Some((mut branch, _, _)) = resolve_parent_descent_with(engine, descent, page, id, &view.1) else {
-        return false;
+        return Ownership::Unverified;
     };
     let mut steps = 0;
     loop {
         if let Some(Some((_, ty, _))) = descent.branches.get(&branch)
             && is_component_type(Some(ty.as_str()))
         {
-            return true;
+            return Ownership::Owned;
+        }
+        if branch == page {
+            return Ownership::NotOwned;
         }
         match descent.parents.get(&branch) {
             Some(&next) => branch = next,
-            None => return false,
+            None => return Ownership::Unverified,
         }
         steps += 1;
         if steps > descent.parents.len() + 4096 {
-            return false;
+            return Ownership::Unverified;
         }
     }
 }
@@ -2228,23 +2262,36 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
     // Check never saw, so those renames are skipped and reported, never silently
     // propagated. (Instance discovery within the page would not change the call:
     // out-of-scope instances stay untouched either way.) Ownership is verified
-    // freshly per candidate (`fresh_component_owned`): the capture flag is only
+    // freshly per candidate (`fresh_component_ownership`): the capture flag is only
     // the first defense — a top-level main carries no strict ancestor to mark,
     // and a frame converted into a component since the Check flips its type
     // under the recorded flag.
     let views_by_id: HashMap<u64, &View> = scan.views.iter().map(|view| (view.0, view)).collect();
     let parents_of: HashMap<u64, Option<u64>> = scope.views.iter().map(|view| (view.0, view.6)).collect();
     let mut descent = DescentState::new();
+    let mut kids_cache: HashMap<u64, Option<KidsIndex>> = HashMap::new();
     let mut renamed = 0;
     let mut skipped_component_main = 0;
     let mut skipped_component_names: Vec<String> = Vec::new();
+    let mut ownership_unverified = 0;
+    let mut unverified_names: Vec<String> = Vec::new();
     for finding in &scan.findings {
         if let Some(suggested) = &finding.suggested {
-            let owned = views_by_id.get(&finding.id).is_some_and(|view| fresh_component_owned(engine, &mut cache, &mut descent, view, &parents_of));
-            if owned {
-                skipped_component_main += 1;
-                skipped_component_names.push(short(&finding.name));
-                continue;
+            let ownership = views_by_id.get(&finding.id).map_or(Ownership::Unverified, |view| {
+                fresh_component_ownership(engine, &mut cache, &mut kids_cache, &mut descent, view, &parents_of)
+            });
+            match ownership {
+                Ownership::Owned => {
+                    skipped_component_main += 1;
+                    skipped_component_names.push(short(&finding.name));
+                    continue;
+                }
+                Ownership::Unverified => {
+                    ownership_unverified += 1;
+                    unverified_names.push(short(&finding.name));
+                    continue;
+                }
+                Ownership::NotOwned => {}
             }
             engine("object.rename", &json!({"ids": [finding.id], "name": suggested}))?;
             renamed += 1;
@@ -2258,6 +2305,13 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
             "theme-names: skipped {} rename(s) inside component mains ({}): out of scope — component sync would propagate them to instances, including pages never checked",
             skipped_component_main,
             skipped_component_names.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if ownership_unverified > 0 {
+        budget.emit(&format!(
+            "theme-names: skipped {} rename(s) with unverified component ownership ({}): live ancestry could not be proven, so no rename was risked",
+            ownership_unverified,
+            unverified_names.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
     if renamed > MAX_REPORTED {
@@ -2283,8 +2337,13 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
     } else {
         String::new()
     };
+    let unverified_note = if ownership_unverified > 0 {
+        format!("; {ownership_unverified} rename(s) skipped with unverified component ownership")
+    } else {
+        String::new()
+    };
     notify(&format!(
-        "Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{stale_note}{missing_note}{unreadable_note}{unknown_note}{component_note}{incomplete}"
+        "Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{stale_note}{missing_note}{unreadable_note}{unknown_note}{component_note}{unverified_note}{incomplete}"
     ));
     Ok(json!({
         "checked": scan.checked,
@@ -2295,6 +2354,7 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
         "unreadable": unreadable,
         "membershipUnknown": unknown,
         "componentMainSkipped": skipped_component_main,
+        "ownershipUnverified": ownership_unverified,
         "staleRoots": stale_roots,
         "staleFingerprint": stale_roots > 0,
         "truncated": scan.truncated,
@@ -2378,7 +2438,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                 "Nothing renamed: checked in another document — run Check again in this document.".to_string()
             } else {
                 format!(
-                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}{}{}",
+                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}{}{}{}",
                     result["renamed"].as_u64().unwrap_or(0),
                     result["unresolved"].as_u64().unwrap_or(0),
                     if result["staleRoots"].as_u64().unwrap_or(0) > 0 {
@@ -2417,6 +2477,11 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                             " {} rename(s) inside component mains skipped (would sync to instances).",
                             result["componentMainSkipped"].as_u64().unwrap_or(0)
                         )
+                    } else {
+                        String::new()
+                    },
+                    if result["ownershipUnverified"].as_u64().unwrap_or(0) > 0 {
+                        format!(" {} rename(s) skipped with unverified component ownership.", result["ownershipUnverified"].as_u64().unwrap_or(0))
                     } else {
                         String::new()
                     },
@@ -3212,6 +3277,27 @@ mod tests {
                 nodes.insert(10, ("frame_main".to_string(), "COMPONENT".to_string(), (0.0, 0.0, 100.0, 100.0)));
                 nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
                 parents.insert(12, 10);
+            }
+            36 => {
+                // Reparenting sequel (from mode 33's capture): frame 10 — same id,
+                // children and geometry — now sits under component main 60 instead
+                // of directly on the page.
+                nodes.insert(60, ("comp_main".to_string(), "COMPONENT".to_string(), (300.0, 0.0, 100.0, 100.0)));
+                parents.insert(60, 77);
+                parents.insert(10, 60);
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+            }
+            37 => {
+                // Fail-closed fixture: 10,001 `steps` fillers under frame 10 push
+                // the checked `steps` (91000, last) past every targeted name query,
+                // so a live descent from the page cannot reach it at Fix time.
+                for id in 200..=10200u64 {
+                    nodes.insert(id, ("steps".to_string(), "RECTANGLE".to_string(), (500.0, 500.0, 10.0, 10.0)));
+                    parents.insert(id, 10);
+                }
+                nodes.insert(91000, ("steps".to_string(), "RECTANGLE".to_string(), (5.0, 5.0, 10.0, 10.0)));
+                parents.insert(91000, 10);
             }
             8 => {
                 // The preceding sibling (11) was deleted: heart (12) is now first.
@@ -4605,6 +4691,54 @@ mod tests {
         assert_eq!(result["renamed"].as_u64(), Some(2), "instance-internal and ordinary layers both rename");
         assert_eq!(result["componentMainSkipped"].as_u64(), Some(0));
         assert_eq!(recorded_renames(), [71, 11]);
+    }
+
+    #[test]
+    fn a_frame_reparented_under_a_main_blocks_its_child_at_fix() {
+        // Mode 33 captured frame 10 + steps on the page; mode 36 moves the same
+        // frame (same ids, children, geometry) under component main 60. Every
+        // recorded link below the frame still holds live, but its page link is
+        // broken — the fresh live descent finds the main on the current chain.
+        let _guard = scope_lock();
+        fake_seed(33);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10, 11], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let steps = scanned.views.iter().find(|v| v.0 == 11).expect("steps was checked");
+        assert!(!steps.10, "at capture nothing was component-owned");
+        fake_seed(36);
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(0), "the reparented child must not rename into the instances");
+        assert_eq!(result["componentMainSkipped"].as_u64(), Some(1));
+        assert_eq!(result["ownershipUnverified"].as_u64(), Some(0), "the live descent proved ownership");
+        assert!(recorded_renames().is_empty());
+    }
+
+    #[test]
+    fn unverifiable_ownership_skips_the_rename_fail_closed() {
+        // Mode 37: the checked `steps` sits past every targeted name query's cap,
+        // so at Fix the recorded chain ends at its unviewed frame and the live
+        // descent cannot reach it either. Ownership is unproven — the rename is
+        // skipped as unverified, never risked.
+        let _guard = scope_lock();
+        fake_seed(37);
+        let Ok(scanned) = super::scan_with(fake_engine, &[91000], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let steps = scanned.views.iter().find(|v| v.0 == 91000).expect("steps was checked");
+        assert!(!steps.10);
+        assert_eq!(steps.6, Some(10), "capture resolved its immediate parent");
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(0), "unproven ownership never renames");
+        assert_eq!(result["ownershipUnverified"].as_u64(), Some(1), "reported as unverified, separately from proven mains");
+        assert_eq!(result["componentMainSkipped"].as_u64(), Some(0));
+        assert!(recorded_renames().is_empty());
     }
 
     #[test]
