@@ -949,6 +949,7 @@ impl AdminReply {
         match self {
             AdminReply::LinksWithExpiry(links) => AdminReply::Links(links),
             AdminReply::LinkWithExpiry(l) => AdminReply::Link(l),
+            AdminReply::ReadyGuid => AdminReply::Ready,
             other => other,
         }
     }
@@ -1014,6 +1015,10 @@ pub enum AdminReply {
     Web {
         web: String,
     },
+    /// Like [`Ready`](Self::Ready), and the server reads layer tokens (`node-guid`): sent only to
+    /// clients that announce [`NODE_GUID`], so a publish upload from one may carry token
+    /// properties (an older client never triggers it, and an older server answers plain `Ready`).
+    ReadyGuid,
 }
 
 /// A file with what its operator moderates by.

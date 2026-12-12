@@ -184,10 +184,15 @@ pub(crate) fn upload_file(
     limits: &NetLimits,
     timeout: Duration,
 ) -> Result<(Invite, Published, Option<HostInfo>), String> {
-    let publish = vec![requests::upload(name, doc)?];
+    // With the key, the upload is built once the server's ready answer is known (token
+    // properties ride along exactly when it proved it reads them); without one (open hosting)
+    // there is no such answer, so the upload strips them.
     let (replies, hosting) = match key {
-        Some(key) => (manage::request(server, key, publish, limits, timeout)?, None),
+        Some(key) => {
+            (manage::request_capable(server, key, |guid_capable| Ok(vec![requests::upload(name, doc, guid_capable)?]), limits, timeout)?.0, None)
+        }
         None => {
+            let publish = vec![requests::upload(name, doc, false)?];
             let (info, replies) = manage::hosting(server, "", "", publish, limits, timeout)?;
             (replies, Some(info))
         }

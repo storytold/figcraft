@@ -894,29 +894,9 @@ impl Server {
                 return Err(Error::Invalid(format!("new node {id} isn't in client {from}'s id space")));
             }
         }
-        // Remember the tokens of what this batch deletes, read before it applies (see
-        // `deleted_guids`): a restoration that arrives tokenless rejoins this identity. One
-        // visited-set walk over every delete root: each deleted node is visited once whatever
-        // order the batch lists the deletes in (root-first walks stay linear, and leaf-first
-        // ones don't re-walk every ancestor's subtree).
-        let mut tombstones: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
-        {
-            let doc = self.state.document();
-            let mut stack: Vec<NodeId> = changes
-                .iter()
-                .filter_map(|c| match c {
-                    Change::Delete { id } => Some(*id),
-                    _ => None,
-                })
-                .collect();
-            while let Some(id) = stack.pop() {
-                let Some(n) = doc.node(id) else { continue };
-                if tombstones.insert(id, n.guid).is_some() {
-                    continue;
-                }
-                stack.extend(n.children.iter().copied());
-            }
-        }
+        // Tokens of deleted layers are captured by the apply itself (`Applied::deleted_guids`),
+        // at the moment each delete lands — batch-internal moves and creations included, at no
+        // extra traversal cost even for a batch that ends up refused (it applies to a clone).
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
         if next.document().node_count() > self.limits.max_nodes {
@@ -929,9 +909,13 @@ impl Server {
                 self.deleted_guids.remove(id);
             }
         }
-        self.deleted.extend(applied.deleted);
-        self.deleted_guids.extend(tombstones);
-        self.forget_deleted();
+        self.deleted.extend(applied.deleted.iter().copied());
+        self.deleted_guids.extend(applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+        // Pruning walks the tombstone map: only pay it when this batch changed the deleted set
+        // (a deletion, or a creation resurrecting a remembered id), never on ordinary edits.
+        if !applied.deleted.is_empty() || changes.iter().any(|c| matches!(c, Change::Create { .. })) {
+            self.forget_deleted();
+        }
         for (entry, now) in entries {
             if now {
                 self.removed.remove(&entry);

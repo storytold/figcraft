@@ -66,12 +66,13 @@ pub(crate) fn hosting_error(server: &Endpoint, e: String) -> String {
 }
 
 /// The request that keeps `doc` on a server as a new file named `name`. The upload goes out
-/// before any session exists to negotiate on (the admin handshake carries no capability), so
-/// token properties are always stripped: a server from before tokens couldn't decode the
-/// property at all, and a current one derives tokens for the tokenless creations on apply.
-pub(crate) fn upload(name: &str, doc: &Document) -> Result<Admin, String> {
+/// before any session exists to negotiate on: unless the admin handshake proved the server reads
+/// layer tokens (`preserve_guids`, from its `ReadyGuid` answer), token properties are stripped —
+/// a server from before tokens couldn't decode the property at all, and a current one derives
+/// tokens for the tokenless creations on apply.
+pub(crate) fn upload(name: &str, doc: &Document, preserve_guids: bool) -> Result<Admin, String> {
     let snapshot = Replica::new(doc.clone()).snapshot().map_err(|e| e.to_string())?;
-    let snapshot = figcraft_collab::change::strip_guid_changes(snapshot);
+    let snapshot = if preserve_guids { snapshot } else { figcraft_collab::change::strip_guid_changes(snapshot) };
     Ok(Admin::Publish { name: name.to_string(), snapshot })
 }
 
@@ -203,9 +204,10 @@ mod key_tests {
         assert!(key_over_tls(&at("ws://share.example:9000/"), Some(" ")).is_ok());
     }
 
-    /// Publishing goes out before any session (and its negotiation) exists, so the upload
-    /// snapshot never carries token properties — a server from before tokens couldn't decode
-    /// the property, and a current one derives tokens for the tokenless creations.
+    /// Publishing goes out before any session (and its negotiation) exists: unless the server
+    /// proved it reads layer tokens (its `ReadyGuid` answer), the upload snapshot carries no
+    /// token properties — a server from before tokens couldn't decode the property, and a
+    /// current one derives tokens for the tokenless creations. Proven capable, they ride along.
     #[test]
     fn an_upload_carries_no_token_properties() {
         use figcraft_collab::change::Prop;
@@ -213,7 +215,7 @@ mod key_tests {
         let mut doc = Document::new("Up");
         let page = doc.first_page().unwrap();
         doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
-        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc).unwrap() else { panic!("publish") };
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, false).unwrap() else { panic!("publish") };
         assert!(
             snapshot.iter().all(|c| match c {
                 figcraft_collab::Change::Create { props, .. } => props.iter().all(|(p, _)| *p != Prop::Guid),
@@ -223,5 +225,11 @@ mod key_tests {
             "no token property in the upload: {snapshot:?}"
         );
         assert!(snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { .. })), "the layers still upload: {snapshot:?}");
+        // Proven capable (the ReadyGuid answer): the tokens ride along untouched.
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, true).unwrap() else { panic!("publish") };
+        assert!(
+            snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+            "tokens preserved for a capable server: {snapshot:?}"
+        );
     }
 }

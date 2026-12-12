@@ -42,6 +42,10 @@ pub struct Applied {
     pub touched: BTreeSet<NodeId>,
     /// Nodes deleted (subtrees included).
     pub deleted: Vec<NodeId>,
+    /// The generation token of each deleted node as it was when the delete applied — including
+    /// nodes moved into, or created inside, a subtree this same batch then deletes (a pre-batch
+    /// walk of the delete roots would miss both).
+    pub deleted_guids: std::collections::BTreeMap<NodeId, figcraft_doc::NodeGuid>,
     /// Changes skipped in [`Mode::Lenient`].
     pub skipped: usize,
 }
@@ -317,6 +321,14 @@ impl Replica {
                 let Some(n) = self.doc.node(*id) else { return Ok(Relist::No) };
                 let page = n.is_page();
                 let gone = self.doc.subtree(*id);
+                // Capture tokens as the subtree stands *now* (batch-internal moves and creations
+                // included): this is the walk the delete itself already pays, so it stays linear
+                // whatever order the batch lists deletions in.
+                for g in &gone {
+                    if let Some(n) = self.doc.node(*g) {
+                        out.deleted_guids.insert(*g, n.guid);
+                    }
+                }
                 self.doc.remove(*id).map_err(doc_err)?;
                 for g in &gone {
                     self.positions.remove(g);

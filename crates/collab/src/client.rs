@@ -838,7 +838,11 @@ impl Client {
         let lost = self.pending.iter().filter(|p| p.kind != BatchKind::FollowUp).count();
         let notices = std::mem::take(&mut self.notices);
         let limit = self.history_limit;
+        // The capability is the server's, not the session's: a restart against the same server
+        // keeps what it announced (its fresh join signals would only repeat it).
+        let reads_guid = self.server_reads_guid;
         *self = Client::join(welcome)?;
+        self.server_reads_guid = reads_guid;
         self.notices = notices;
         self.history_limit = limit;
         if lost > 0 {

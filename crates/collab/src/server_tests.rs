@@ -527,6 +527,49 @@ fn a_capable_peers_tokens_reach_only_peers_that_read_them() {
     assert_eq!(joined.document().node(made).unwrap().guid, s.document().node(made).unwrap().guid);
 }
 
+/// Tokens are captured as each delete lands, not from the pre-batch tree: a layer moved into a
+/// subtree this same batch deletes (or created inside it) is tombstoned with its token too, and
+/// a tokenless restoration of it rejoins that identity.
+#[test]
+fn a_layer_moved_into_a_deleted_subtree_keeps_its_token_in_the_tombstone() {
+    let (mut d, page, frame) = doc();
+    let x = d.create(page, NodeKind::Rectangle, "X", 50.0, 0.0, 10.0, 10.0).unwrap();
+    let x_guid = d.node(x).unwrap().guid;
+    let mut s = Server::new(d, "tok", Limits::default());
+    let a = join(&mut s);
+    let y = NodeId((u64::from(a.id()) << 32) | 77);
+    let batch = vec![
+        Change::Create {
+            id: y,
+            kind: Json::of(&NodeKind::Rectangle).unwrap(),
+            parent: Some(frame),
+            position: "a0".into(),
+            props: vec![(Prop::Name, Json::of("Y").unwrap())],
+        },
+        Change::Set { id: x, prop: Prop::Parent, value: Json::of(&Some(frame)).unwrap() },
+        Change::Delete { id: frame },
+    ];
+    let out = s.receive(a.id(), ClientMsg::Changes { base_seq: 0, batch_id: 1, changes: batch });
+    assert!(out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Refused { .. }))), "accepted: {out:?}");
+    assert!(!s.document().contains(x) && !s.document().contains(y) && !s.document().contains(frame));
+    let tombstones = &s.state().unwrap().deleted_guids;
+    assert_eq!(tombstones.get(&x), Some(&x_guid), "moved-in layer tombstoned with its token");
+    let y_guid = tombstones.get(&y).copied().expect("created-in-batch layer tombstoned too");
+    assert!(!y_guid.is_zero());
+
+    // A tokenless restoration of the moved-in layer rejoins its token.
+    let restore = Change::Create {
+        id: x,
+        kind: Json::of(&NodeKind::Rectangle).unwrap(),
+        parent: Some(page),
+        position: "a0".into(),
+        props: vec![(Prop::Name, Json::of("X").unwrap())],
+    };
+    let out = s.receive(a.id(), ClientMsg::Changes { base_seq: 1, batch_id: 2, changes: vec![restore] });
+    assert!(out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Refused { .. }))), "restoration accepted: {out:?}");
+    assert_eq!(s.document().node(x).unwrap().guid, x_guid, "restoration kept the moved-in layer's token");
+}
+
 /// The other direction of the same negotiation: a client doesn't know the server reads layer
 /// tokens until the server says so (a `ready_for(nodeGuid)` signal after the welcome). Until
 /// then its batches leave the token properties out — an older server couldn't decode them at
