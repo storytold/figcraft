@@ -218,6 +218,56 @@ fn enhanced_contrast_edges_the_share_button() {
     assert!(hovered.is_some_and(|e| c(e).contrast(c(t.panel)) >= 3.0), "edged under the pointer too");
 }
 
+/// With enhanced contrast in either theme, every control filled with the accent in the window (the
+/// toolbar's chosen tool, the Share button, the Actions button while its panel is open) has an
+/// edge that stands 3:1 apart from the panel and toolbar surfaces.
+#[test]
+fn enhanced_contrast_edges_every_accent_filled_control() {
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    for theme in ["view.themeLight", "view.themeDark"] {
+        let mut u = crate::layers_drag_tests::Ui::new(Session::new());
+        u.app.session.execute(theme, &json!({})).unwrap();
+        u.app.session.prefs.enhanced_contrast = true;
+        for actions_open in [false, true] {
+            if actions_open {
+                crate::menus::invoke(&mut u.app, "app.actions");
+                assert!(u.app.ui.palette.is_some(), "{theme}: the Actions panel is open");
+            }
+            for _ in 0..3 {
+                u.frame(vec![]);
+            }
+            let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+            let t = Tokens::get(&u.ctx);
+            assert!(t.contrast);
+            let rects: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) => Some(r.clone()),
+                    _ => None,
+                })
+                .collect();
+            let filled: Vec<_> = rects.iter().filter(|r| r.fill == t.accent && r.rect.width() >= 20.0 && r.rect.height() >= 20.0).collect();
+            // The chosen Move tool and Share at least, and Actions while open.
+            assert!(filled.len() >= if actions_open { 3 } else { 2 }, "{theme}: accent-filled controls drawn: {}", filled.len());
+            if actions_open {
+                let actions = u.app.ui.actions_rect.expect("the Actions button");
+                assert!(filled.iter().any(|r| r.rect == actions), "{theme}: the open Actions button is filled");
+            }
+            for f in filled {
+                let edge = rects
+                    .iter()
+                    .find(|r| r.rect == f.rect && r.stroke.width > 0.0)
+                    .map(|r| r.stroke.color)
+                    .unwrap_or_else(|| panic!("{theme}: the accent-filled control at {:?} is edged", f.rect));
+                for bg in [t.panel, t.bg] {
+                    let ratio = c(edge).contrast(c(bg));
+                    assert!(ratio >= 3.0, "{theme}: the edge {edge:?} at {:?} on {bg:?} is {ratio:.2}:1", f.rect);
+                }
+            }
+        }
+    }
+}
+
 /// Whether one of the next few frames (the toast's area sizes itself, unseen, on its first) gives
 /// screen readers `text` in a polite live region.
 fn announced(ctx: &Context, app: &mut FigApp, text: &str) -> bool {

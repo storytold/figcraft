@@ -903,10 +903,11 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
                         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
                     }
                     let chevron = Rect::from_center_size(pos2(widgets::flip_x(rtl, r, r.min.x + 10.0), r.center().y), vec2(10.0, 10.0));
-                    icons::paint(ui.painter(), chevron, widgets::disclosure_icon(!closed, rtl), t.menu_dim);
+                    let dim = t.menu_dim_on(resp.hovered());
+                    icons::paint(ui.painter(), chevron, widgets::disclosure_icon(!closed, rtl), dim);
                     let label = f.split('/').map(str::trim).collect::<Vec<_>>().join(" / ");
                     let at = pos2(widgets::flip_x(rtl, r, r.min.x + 22.0), r.center().y);
-                    crate::bidi::paint_name_from(ui.painter(), at, rtl, &label, regular(11.0), t.menu_dim, W - 26.0);
+                    crate::bidi::paint_name_from(ui.painter(), at, rtl, &label, regular(11.0), dim, W - 26.0);
                     if resp.clicked() && q.is_empty() {
                         out.act = Some(Act::ToggleFolder(fold.clone()));
                     }
@@ -1007,7 +1008,12 @@ fn binding_cell(ui: &mut Ui, doc: &Document, style: &Style, field: &str, kind: f
         ui.interact(chip, id, Sense::click()).on_hover_text(crate::i18n::trf("Bound to {name}. Click to detach the variable.", &[("name", &name)]));
     ui.painter().rect_filled(chip, CornerRadius::same(4), if resp.hovered() { t.menu_hover } else { t.menu });
     ui.painter().rect_stroke(chip, CornerRadius::same(4), Stroke::new(1.0, t.menu_dim.gamma_multiply(0.4)), egui::StrokeKind::Inside);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(chip.min.x + 9.0, chip.center().y), vec2(11.0, 11.0)), Icon::Variable, t.menu_dim);
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(pos2(chip.min.x + 9.0, chip.center().y), vec2(11.0, 11.0)),
+        Icon::Variable,
+        t.menu_dim_on(resp.hovered()),
+    );
     ui.painter().text(pos2(chip.min.x + 18.0, chip.center().y), Align2::LEFT_CENTER, shown, regular(10.0), t.menu_text);
     if resp.clicked() {
         out.act = Some(Act::Unbind(style.id.clone(), field.to_string()));

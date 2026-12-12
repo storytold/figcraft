@@ -610,7 +610,7 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             |s, p| {
                 // Omitted, it toggles; anything but true or false is refused before it changes or keeps anything.
-                if p.get("on").is_some_and(|v| !v.is_null()) && boolean(p, "on").is_none() {
+                if p.get("on").is_some() && boolean(p, "on").is_none() {
                     return Err(bad("pref.enhancedContrast", "`on` is true or false"));
                 }
                 s.prefs_unsaved = true;

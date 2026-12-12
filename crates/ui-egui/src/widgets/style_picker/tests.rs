@@ -997,3 +997,71 @@ fn the_applied_colour_style_is_checked_in_the_list_and_the_grid() {
     assert!(list_on > list_off, "the list checks the applied row: {list_on} marks, {list_off} after detaching");
     assert!(grid_on > grid_off + 1, "the badge carries a check: {grid_on} marks, {grid_off} after detaching");
 }
+
+/// With enhanced contrast in either theme, a style folder's row under the pointer keeps its name
+/// readable (4.5:1) and its disclosure chevron visible (3:1) on the highlight.
+#[test]
+fn a_hovered_style_folder_stays_readable_with_enhanced_contrast() {
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    for theme in ["view.themeLight", "view.themeDark"] {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("style.create", &json!({"type": "paint", "name": "Brand/Primary", "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+        s.execute("select.set", &json!({"ids": [r]})).unwrap();
+        s.execute(theme, &json!({})).unwrap();
+        s.prefs.enhanced_contrast = true;
+        let mut app = FigApp::new(s, Box::new(NoServices));
+        let ctx = crate::framework::headless_context();
+        let mut time = 0.0;
+        open_for_selection(&mut app, StyleSlot::Fill, None);
+        app.ui.style_grid = false;
+        let mut draw = |app: &mut FigApp, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let input =
+                RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(time), events, ..Default::default() };
+            app.before_input(&ctx);
+            let mut out = ctx.run_ui(input, |ui| app.ui(ui));
+            out.textures_delta.clear();
+            crate::live_tests::flat(&out.shapes)
+        };
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let folder = crate::live_tests::text_center(&draw(&mut app, vec![]), "Brand");
+        let mut shapes = Vec::new();
+        for _ in 0..30 {
+            shapes = draw(&mut app, vec![egui::Event::PointerMoved(folder)]);
+        }
+        let t = crate::theme::Tokens::get(&ctx);
+        assert!(t.contrast);
+        let row = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill == t.menu_hover && r.rect.contains(folder) => Some(r.rect),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{theme}: the folder row is highlighted"));
+        let (mut label, mut chevron) = (false, false);
+        for s in &shapes {
+            let (what, color, min) = match s {
+                egui::Shape::Text(text) if row.contains(text.visual_bounding_rect().center()) => {
+                    label |= text.galley.text() == "Brand";
+                    (text.galley.text().to_string(), text.galley.job.sections.first().map_or(text.fallback_color, |s| s.format.color), 4.5)
+                }
+                // The chevron's strokes, at the row's start.
+                egui::Shape::Path(p) if !p.points.is_empty() && p.points.iter().all(|q| row.contains(*q)) => match p.stroke.color {
+                    egui::epaint::ColorMode::Solid(color) if p.stroke.width > 0.0 => ("the chevron".to_string(), color, 3.0),
+                    _ => continue,
+                },
+                egui::Shape::LineSegment { points, stroke } if points.iter().all(|q| row.contains(*q)) => {
+                    ("the chevron".to_string(), stroke.color, 3.0)
+                }
+                _ => continue,
+            };
+            chevron |= what == "the chevron";
+            let ratio = c(color).contrast(c(t.menu_hover));
+            assert!(ratio >= min, "{theme}: {what:?} in {color:?} on the highlight is {ratio:.2}:1");
+        }
+        assert!(label && chevron, "{theme}: the folder's name and chevron are drawn on the highlight");
+    }
+}

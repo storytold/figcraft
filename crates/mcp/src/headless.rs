@@ -48,6 +48,18 @@ fn ids_of(p: &Value) -> Vec<NodeId> {
     p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default()
 }
 
+/// The command whose setting a headless session keeps ([`Headless::with_prefs_file`]).
+const CONTRAST: &str = "pref.enhancedContrast";
+
+/// Whether the request `p` runs `command` (as its command or one inside a batch).
+fn names_command(p: &Value, command: &str) -> bool {
+    match p {
+        Value::Object(o) => o.get("command").and_then(Value::as_str) == Some(command) || o.values().any(|v| names_command(v, command)),
+        Value::Array(a) => a.iter().any(|v| names_command(v, command)),
+        _ => false,
+    }
+}
+
 impl Headless {
     /// A session with one new, empty document.
     pub fn new() -> Self {
@@ -77,13 +89,15 @@ impl Headless {
         self
     }
 
-    /// Write the kept settings when a command changed them in this session. Other commands that
-    /// keep preferences at once (`prefs_unsaved`) leave the file alone. Each write goes through a
+    /// Write the kept settings when a call set them (`set`: it ran `pref.enhancedContrast`, also
+    /// inside a batch, so an explicit value is kept even when this session already had it) or
+    /// changed them. Other commands that keep preferences at once (`prefs_unsaved`) leave the file
+    /// alone, so a session opened earlier never puts back its stale value. Each write goes through a
     /// temporary file of its own, so sessions saving at the same moment don't mix their writes.
-    fn keep_prefs(&mut self) {
+    fn keep_prefs(&mut self, set: bool) {
         self.session.prefs_unsaved = false;
         let on = self.session.prefs.enhanced_contrast;
-        if on == self.kept_contrast {
+        if !set && on == self.kept_contrast {
             return;
         }
         let Some(path) = &self.prefs_file else { return };
@@ -359,6 +373,7 @@ impl Backend for Headless {
     /// With `document` (an `id` from `doc.list`, or an open file's path) the call acts on that
     /// file, and the file in front stays in front.
     fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        let sets_contrast = method == "engine.execute" && names_command(&p, CONTRAST);
         let r = match p.get("document").filter(|d| !d.is_null()) {
             None => self.dispatch(method, p),
             Some(target) => {
@@ -368,7 +383,7 @@ impl Backend for Headless {
                 r
             }
         };
-        self.keep_prefs();
+        self.keep_prefs(sets_contrast && r.is_ok());
         r
     }
 
@@ -507,6 +522,13 @@ mod prefs_tests {
         second.call("engine.execute", json!({"command": "view.autoHideNavBar", "params": {}})).unwrap();
         assert!(!second.session.prefs_unsaved, "the other preference was taken care of");
         assert!(Headless::new().with_prefs_file(file.clone()).session.prefs.enhanced_contrast, "the first session's on is kept");
+        // The second session (still "off" as far as it knows) explicitly sets off, inside a batch:
+        // that is kept, and a refused value keeps nothing.
+        assert!(second.call("engine.execute", json!({"command": "pref.enhancedContrast", "params": {"on": null}})).is_err());
+        assert!(Headless::new().with_prefs_file(file.clone()).session.prefs.enhanced_contrast, "a refused value keeps nothing");
+        let off = json!({"commands": [{"command": "pref.enhancedContrast", "params": {"on": false}}]});
+        second.call("engine.execute", json!({"command": "command.batch", "params": off})).unwrap();
+        assert!(!Headless::new().with_prefs_file(file.clone()).session.prefs.enhanced_contrast, "an explicit off from the older session is kept");
         let leftovers = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|e| e.path() != file).count();
         assert_eq!(leftovers, 0, "no temporary files left behind");
         let _ = std::fs::remove_dir_all(&dir);

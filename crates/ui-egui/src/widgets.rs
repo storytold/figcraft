@@ -916,6 +916,14 @@ pub(crate) fn field_edge(t: &Tokens, editing: bool, hovered: bool) -> Option<Col
     }
 }
 
+/// Edge `rect`, a control filled with the accent (a chosen tool, an open button, Done), with
+/// [`Tokens::filled_edge`]: nothing without enhanced contrast.
+pub(crate) fn paint_filled_edge(ui: &Ui, rect: Rect, radius: u8, t: &Tokens) {
+    if let Some(edge) = t.filled_edge() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0, edge), StrokeKind::Inside);
+    }
+}
+
 /// Outline `rect`, a shared field or dropdown, with its [`field_edge`].
 pub(crate) fn paint_field_edge(ui: &Ui, rect: Rect, t: &Tokens, editing: bool, hovered: bool) {
     if let Some(c) = field_edge(t, editing, hovered) {
