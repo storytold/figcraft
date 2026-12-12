@@ -949,6 +949,7 @@ pub struct UiState {
     pub design_map: bool,
     /// Keyboard navigation: the region with the keyboard, keyboard mode (F6, Tab).
     pub nav: a11y::Nav,
+    pub plugin_console: Option<plugins_ui::ConsoleWindow>,
     /// The Manage plugins window is open.
     pub plugins_window: bool,
     /// The Manage plugins window's tab, directory fields and pending install.
@@ -1123,6 +1124,7 @@ impl Default for UiState {
             libraries: false,
             design_map: false,
             nav: a11y::Nav::default(),
+            plugin_console: None,
             plugins_window: false,
             plugins_manage: plugins_ui::PluginsWindow::default(),
             plugin_form: None,

@@ -109,6 +109,34 @@ fn the_panel_names_its_controls_and_its_button_calls_the_plugin_back() {
 }
 
 #[test]
+fn plugin_console_announces_errors_and_clears_the_headless_history_by_keyboard() {
+    use crate::component_swap_search_tests::key;
+    let mut u = Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+    u.app.run("plugins.console", json!({}));
+    u.frame(vec![]);
+    let wasm = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+        (func (export "figcraft_run") (param i32) (result i32) unreachable))"#,
+    )
+    .unwrap();
+    let id = "org.test.crash";
+    let manifest = json!({"id": id, "name": "Crash test", "main": "p.wasm"});
+    u.app.session.execute("plugin.import", &json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(wasm)})).unwrap();
+    assert!(u.app.session.execute("plugin.run", &json!({"id": id})).is_err());
+    u.frame(vec![]);
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    assert!(
+        tree.iter()
+            .any(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite)
+                && n.label().is_some_and(|s| s.contains("Crash test") && s.contains("Error")))
+    );
+    key(&mut u, egui::Key::Tab);
+    key(&mut u, egui::Key::Enter);
+    assert_eq!(u.app.session.execute("plugin.console", &json!({})).unwrap()["lines"], json!([]));
+}
+
+#[test]
 fn an_open_plugin_panel_draws_no_frames_while_idle() {
     Harness::new(session()).assert_idle("a plugin panel");
 }

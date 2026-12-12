@@ -448,6 +448,7 @@ impl FigApp {
                         self.ui.close_tab = Some(crate::windows::TabClose::Ask(d.uid));
                     }
                 }
+                "dialog.pluginConsole" => plugins_ui::open_console(self),
                 "dialog.plugins" => self.ui.plugins_window = true,
                 "dialog.pluginSave" => plugins_ui::save_file(self, &r.data),
                 "dialog.cursorChat" => live::open_chat(self),

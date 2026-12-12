@@ -25,6 +25,58 @@ pub struct PluginForm {
     pub values: Map<String, Value>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConsoleWindow {
+    focus: bool,
+    /// Earlier errors are readable history when the window opens.
+    opened_after: u64,
+}
+
+pub(crate) fn open_console(app: &mut FigApp) {
+    let opened_after = app.session.plugins.console.back().map_or(0, |line| line.sequence);
+    app.ui.plugin_console = Some(ConsoleWindow { focus: true, opened_after });
+}
+
+fn console_window(app: &mut FigApp, ctx: &Context) {
+    let Some(state) = &mut app.ui.plugin_console else { return };
+    let mut open = true;
+    let mut close = false;
+    let mut clear = false;
+    let lines = &app.session.plugins.console;
+    floating(tr("Plugin console"), ctx).id(Id::unique("plugin_console")).open(&mut open).show(ctx, |ui| {
+        ui.set_width(420.0_f32.min(ctx.content_rect().width() * 0.8));
+        egui::ScrollArea::vertical().max_height(300.0).stick_to_bottom(true).show(ui, |ui| {
+            if lines.is_empty() {
+                ui.label(tr("No plugin messages yet"));
+            }
+            for line in lines {
+                ui.push_id(line.sequence, |ui| {
+                    let level = if line.error { tr("Error") } else { tr("Log") };
+                    let text = format!("{}  {}  {level}\n{}", line.time, line.plugin, line.message);
+                    let response = ui.add(egui::Label::new(&text).wrap());
+                    if line.error && line.sequence > state.opened_after {
+                        crate::a11y::announce(&response, &text);
+                    }
+                });
+            }
+        });
+        ui.horizontal(|ui| {
+            let dismiss = widgets::button(ui, tr("Close"), false, true);
+            if std::mem::take(&mut state.focus) {
+                dismiss.request_focus();
+            }
+            close = dismiss.clicked();
+            clear = widgets::button(ui, tr("Clear"), false, !lines.is_empty()).clicked();
+        });
+    });
+    if clear {
+        app.run("plugin.console.clear", json!({}));
+    }
+    if close || !open {
+        app.ui.plugin_console = None;
+    }
+}
+
 /// The Manage plugins window's tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PluginsTab {
@@ -311,6 +363,7 @@ pub fn menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
 
 /// The plugin windows (Manage plugins, a command's parameters, the plugins' panels).
 pub fn show(app: &mut FigApp, ctx: &Context) {
+    console_window(app, ctx);
     if app.ui.plugins_window {
         manage_window(app, ctx);
     }

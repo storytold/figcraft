@@ -142,6 +142,8 @@ pub trait Host {
     /// An admitted line of the run's log (also in [`RunOutput::logs`]). Log limits apply before
     /// this is called, including on runs that later fail.
     fn log(&mut self, _line: &str) {}
+    /// A host call failed, even if the plugin handles the error and continues.
+    fn error(&mut self, _message: &str) {}
     /// The plugin's setting `key` (JSON text).
     fn setting(&mut self, _key: &str) -> Option<String> {
         None
@@ -192,6 +194,7 @@ pub struct RunOutput {
 /// [`Instance::call`]), so the store never borrows the host and can outlive one call.
 enum Request {
     Call(String, String),
+    Refused(String),
     Selection,
     Log(String),
     Notify(String),
@@ -217,19 +220,21 @@ struct State {
 #[cfg(not(target_arch = "wasm32"))]
 impl State {
     /// Make `message` the reply and return status 1 (refused).
-    fn refuse(&mut self, message: String) -> i32 {
+    fn refuse(&mut self, host: &mut dyn Host, message: String) -> i32 {
+        host.error(&message);
         self.set_reply(message.into_bytes());
         1
     }
 
     /// Make a host answer the reply: 0 with its result, 1 with why it was refused.
-    fn status(&mut self, answer: Result<String, String>) -> i32 {
-        let (status, reply) = match answer {
-            Ok(v) => (0, v),
-            Err(m) => (1, m),
-        };
-        self.set_reply(reply.into_bytes());
-        status
+    fn status(&mut self, answer: Result<String, String>, host: &mut dyn Host) -> i32 {
+        match answer {
+            Ok(reply) => {
+                self.set_reply(reply.into_bytes());
+                0
+            }
+            Err(message) => self.refuse(host, message),
+        }
     }
 
     /// Make `bytes` the reply; returns its length.
@@ -244,8 +249,9 @@ impl State {
     /// Answer a paused host call; the host function's result, if it has one.
     fn answer(&mut self, host: &mut dyn Host, request: Request) -> Option<i32> {
         match request {
-            Request::Call(cmd, params) => Some(self.status(host.call(&cmd, &params))),
-            Request::Http(req) => Some(self.status(host.http(&req))),
+            Request::Call(cmd, params) => Some(self.status(host.call(&cmd, &params), host)),
+            Request::Refused(m) => Some(self.refuse(host, m)),
+            Request::Http(req) => Some(self.status(host.http(&req), host)),
             Request::Selection => Some(self.set_reply(host.selection().into_bytes())),
             Request::Log(line) => {
                 host.log(&line);
@@ -268,21 +274,17 @@ impl State {
             }),
             Request::SettingSet(key, value) => Some(match host.set_setting(&key, Some(&value)) {
                 Ok(()) => 0,
-                Err(m) => {
-                    self.set_reply(m.into_bytes());
-                    1
-                }
+                Err(m) => self.refuse(host, m),
             }),
             Request::SettingDelete(key) => {
-                let _ = host.set_setting(&key, None);
+                if let Err(m) = host.set_setting(&key, None) {
+                    host.error(&m);
+                }
                 None
             }
             Request::SaveFile(name, mime, data) => Some(match host.save_file(&name, &mime, &data) {
                 Ok(()) => 0,
-                Err(m) => {
-                    self.set_reply(m.into_bytes());
-                    1
-                }
+                Err(m) => self.refuse(host, m),
             }),
         }
     }
@@ -587,32 +589,26 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
         charge(&mut c)?;
         let spec = read_str(&mut c, ptr, len)?;
         let st = c.data_mut();
-        Ok(match Panel::parse(&spec) {
+        match Panel::parse(&spec) {
             Ok(panel) => {
                 st.out.ui = Some(UiChange::Show(panel));
-                0
+                Ok(0)
             }
-            Err(why) => {
-                st.set_reply(why.into_bytes());
-                1
-            }
-        })
+            Err(why) => Err(ask(&mut c, Request::Refused(why))),
+        }
     })
     .map_err(err)?;
     l.func_wrap(IMPORT_MODULE, "widget_render", |mut c: Ctx<'_>, ptr: i32, len: i32| -> Result<i32, wasmi::Error> {
         charge(&mut c)?;
         let spec = read_str(&mut c, ptr, len)?;
         let st = c.data_mut();
-        Ok(match WidgetRender::parse(&spec) {
+        match WidgetRender::parse(&spec) {
             Ok(w) => {
                 st.out.widget = Some(w);
-                0
+                Ok(0)
             }
-            Err(why) => {
-                st.set_reply(why.into_bytes());
-                1
-            }
-        })
+            Err(why) => Err(ask(&mut c, Request::Refused(why))),
+        }
     })
     .map_err(err)?;
     l.func_wrap(IMPORT_MODULE, "widget_timer", |mut c: Ctx<'_>, ptr: i32, len: i32| -> Result<i32, wasmi::Error> {
@@ -630,10 +626,10 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
             }
             Ok(())
         });
-        Ok(match added {
-            Ok(()) => 0,
-            Err(why) => st.refuse(why),
-        })
+        match added {
+            Ok(()) => Ok(0),
+            Err(why) => Err(ask(&mut c, Request::Refused(why))),
+        }
     })
     .map_err(err)?;
     l.func_wrap(IMPORT_MODULE, "ui_close", |mut c: Ctx<'_>| -> Result<(), wasmi::Error> {
@@ -668,7 +664,7 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
         // Too much data is a refusal the plugin can handle, not a limit that fails the run.
         let (len, max) = (dl as u32 as usize, c.data().limits.max_message);
         if len > max {
-            return Ok(c.data_mut().refuse(format!("a file to save is limited to {max} bytes, this one has {len}")));
+            return Err(ask(&mut c, Request::Refused(format!("a file to save is limited to {max} bytes, this one has {len}"))));
         }
         let data = read_bytes(&mut c, dp, dl)?;
         Err(ask(&mut c, Request::SaveFile(name, mime, data)))

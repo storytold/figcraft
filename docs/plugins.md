@@ -34,6 +34,18 @@ permissions its manifest asks for, and nothing more.
   updated when a newer version is published (see [Plugin directories](#plugin-directories)). No
   third-party service is involved.
 
+## Plugin console
+
+Open **Plugins ▸ Development ▸ Console** or search for **Console** in the Actions palette.
+The console keeps the latest 256 messages from plugins in this session, oldest first.
+Each entry shows the UTC time, plugin name, and log message or error. Messages logged before
+a failed run stay available. **Clear** removes the history for every plugin in the session.
+
+Headless, run `plugin.console {}` in the same session to read the entries under `lines`,
+or `plugin.console.clear {}` to clear them. To try it with the Swatch grid SDK example,
+run **From hex colours…** with `#ff0000, blue` as the palette. The console and command
+both show the message about skipping `blue`.
+
 ## Logging limits
 
 Logs have separate limits from the plugin's WebAssembly memory and general message limits. By
