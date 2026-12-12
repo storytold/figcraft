@@ -4,6 +4,27 @@ use super::{
 };
 
 impl Presenter {
+    /// The last frame the renderer showed, which can precede the navigation destination.
+    pub fn shown_frame(&self) -> Option<NodeId> {
+        self.visible_frame
+    }
+
+    /// Move to the adjacent top-level frame on this page, remembering the frame being left.
+    pub fn step_frame(&mut self, forward: bool, now: f64) -> bool {
+        let Some(doc) = &self.doc else { return false };
+        let frames = doc.top_frames(doc.page_of(self.current).unwrap_or(self.current));
+        let Some(index) = frames.iter().position(|id| *id == self.current) else { return false };
+        let next = if forward { frames.get(index + 1) } else { index.checked_sub(1).and_then(|i| frames.get(i)) };
+        let Some(&frame) = next else { return false };
+        self.go(frame, Transition::Instant, 0.0, Easing::Linear, now, true, false);
+        true
+    }
+
+    /// Follow the prototype's Back action, including its overlay and history handling.
+    pub fn back(&mut self, now: f64) {
+        self.perform(&Action::Back, self.current, Transition::Instant, 0.0, Easing::Linear, None, now);
+    }
+
     /// Close the top overlay; it animates out with its opening transition reversed.
     pub(super) fn close_overlay(&mut self, now: f64) -> bool {
         let Some(o) = self.overlays.pop() else { return false };

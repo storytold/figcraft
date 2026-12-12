@@ -280,6 +280,32 @@ get the same code from `collab.embedCode {target: "file" | "frame" | "prototype"
 - **Who is shown.** Each open embed is in the file as a viewer, under the name its browser has in
   Preferences, as anyone who joins with the view link is.
 
+### Controlling a prototype from its host page
+
+A prototype iframe sends its immediate parent a `message` when the first frame appears and each
+time the shown frame changes, including changes made inside the player. The data is an object
+such as `{ type: "figcraft:prototype-frame-change", frameId: "12" }`. The frame ID is a decimal
+string so JavaScript can represent every layer ID exactly.
+
+Listen before loading the iframe. Check both `event.source === iframe.contentWindow` and
+`event.origin === new URL(iframe.src).origin` before reading the event. After the first event,
+send a command with `iframe.contentWindow.postMessage({ type }, new URL(iframe.src).origin)`.
+
+| Command type | Effect |
+| --- | --- |
+| `figcraft:prototype-next` | Show the next top-level frame on this page, if there is one. |
+| `figcraft:prototype-back` | Close the top overlay, or return to the last visited frame if history is available. |
+| `figcraft:prototype-restart` | Clear playback history and return to the prototype's starting frame. |
+
+Commands take only the `type` field. A command that leaves the same frame on screen produces no
+frame-change event. The iframe checks the sender window and the HTTP(S) origin supplied by the
+browser in the iframe's referrer. Use `referrerpolicy="origin"` on the iframe if your page would
+otherwise suppress this referrer. File and frame embeds have no player message interface.
+
+To try the [test host page](prototype-host.html), serve it over HTTP(S) and paste the prototype
+iframe's `src` URL. Use a starting frame with a following frame and no automatic transitions.
+The page checks the initial event, Next, Back, and Restart in sequence.
+
 ## Joining
 
 A [join code](#sharing-with-a-join-code) is the short way in. Share links look like the desktop

@@ -162,8 +162,12 @@ pub fn start() {
                     }
                     // An embed joins its view link at once; `#present=`: open the file and present it;
                     // `#join=<link>`: join that session, as opening an invite link does on the desktop.
+                    let mut prototype = None;
                     if let Some(embed) = embed {
                         let (link, play, start) = embed.map_or((None, false, None), |(link, play, start)| (Some(link), play, start));
+                        if play {
+                            prototype = crate::embed_messages::Bridge::connect(cc.egui_ctx.clone());
+                        }
                         figcraft_ui_egui::view_only::embed(&mut fig, link.as_deref(), play, start);
                     } else if let Some((file, start)) = present {
                         let (name, read) = fetch_prototype(&file);
@@ -183,7 +187,7 @@ pub fn start() {
                     if let Some(bridge) = &app_bridge {
                         bridge.listen(cc.egui_ctx.clone());
                     }
-                    Ok(Box::new(WebShell { fig, host: app_bridge, workspace }))
+                    Ok(Box::new(WebShell { fig, host: app_bridge, prototype, workspace }))
                 }),
             )
             .await;
@@ -311,6 +315,7 @@ struct WebShell {
     fig: FigApp,
     /// The host bridge, when the page hosts the app (`?host=parent` or `data-host="page"`).
     host: Option<crate::host::Bridge>,
+    prototype: Option<crate::embed_messages::Bridge>,
     /// Workspace mode: new files go to the page's server (`crate::workspace`).
     workspace: Option<crate::workspace::Workspace>,
 }
@@ -366,7 +371,17 @@ impl eframe::App for WebShell {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.fig.control_queue.extend(crate::api::take_requests());
+        if ui.ctx().current_pass_index() == 0
+            && let Some(bridge) = &self.prototype
+        {
+            bridge.navigate(self.fig.ui.present.as_mut(), ui.ctx());
+        }
         self.fig.ui(ui);
+        if !ui.ctx().will_discard()
+            && let Some(bridge) = &mut self.prototype
+        {
+            bridge.shown(self.fig.ui.present.as_ref());
+        }
         // The fonts on this computer that text asked for this frame are read; once one is in,
         // auto-sizing text measured in a fallback fits it.
         crate::local_fonts::load_wanted(ui.ctx());

@@ -4,7 +4,7 @@ use super::layout::{Layout, Place, hotspots};
 use super::navigate::next_delay;
 use super::scroll::{COAST_MIN, DECAY_DRAG, DECAY_WHEEL, RUBBER_PTS, clamp_scroll, page_settings, rubber_band, scrollers_at, units_per_point};
 use super::transition::{direction_vec, lerp};
-use super::{Document, Easing, FLASH_SECS, Fling, Held, KeyEvent, KeyMods, NodeId, Pos2, Presenter, Rect, Scroller, Transition, Trigger, Vec2, vec2};
+use super::{Document, FLASH_SECS, Fling, Held, KeyEvent, KeyMods, NodeId, Pos2, Presenter, Rect, Scroller, Trigger, Vec2, vec2};
 use figcraft_doc::proto::Interaction;
 
 /// Keep a key the prototype used from reaching the editor's shortcuts.
@@ -199,17 +199,10 @@ fn step_frames(p: &mut Presenter, ctx: &egui::Context, key: &egui::Key, mods: &e
     };
     if let Some(forward) = forward
         && p.overlays.is_empty()
-        && let Some(base) = p.doc.as_ref()
+        && p.step_frame(forward, now)
     {
-        let frames = base.top_frames(base.page_of(p.current).unwrap_or(p.current));
-        if let Some(i) = frames.iter().position(|f| *f == p.current) {
-            let next = if forward { frames.get(i + 1) } else { i.checked_sub(1).and_then(|j| frames.get(j)) };
-            if let Some(n) = next.copied() {
-                p.go(n, Transition::Instant, 0.0, Easing::Linear, now, true, false);
-                consume_key(ctx, *key);
-                return true;
-            }
-        }
+        consume_key(ctx, *key);
+        return true;
     }
     false
 }
