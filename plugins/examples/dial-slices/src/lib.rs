@@ -98,16 +98,20 @@ fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
     ))
 }
 
-/// A conservative tight-crop estimate from the local box: grown by the outside
-/// stroke (full weight outside, half at centre alignment, none inside) and by
-/// visible effects (drop shadows translated by their offset and grown by
-/// 1.5×radius + spread — mirroring the doc model's export framing, generously;
-/// layer blurs grown by their radius). The host exposes no painted/export
-/// bounds field to plugins, so this estimate is deliberately approximate: sharp
-/// mitered corners and unknown effect kinds can paint past it, which the
-/// returned reliability flag reports (`false` when any visible effect could not
-/// be accounted for). Inner shadows paint inside and never grow the box.
-fn tight_estimate(local: Bounds, stroke_weight: Option<f64>, stroke_align: Option<&str>, effects: &Value) -> (Bounds, bool) {
+/// The tight-crop estimate, mirroring the exporter's own framing
+/// (`Node::grow_by_export_effects` in crates/doc, applied by
+/// `figcraft_render::export_bounds`): the local box grown by the stroke's
+/// outside reach (full weight outside, half at centre, none inside), then by
+/// the combined layer-blur/texture reach (blurs add in quadrature at
+/// 1.5×radius each, texture by its radius when unclipped), then unioned with
+/// each visible drop shadow translated by its offset and grown by
+/// 1.0×radius + spread (plus the spread-miter term for shapes whose spread
+/// does not grow the box exactly). The host exposes no painted/export bounds
+/// field to plugins, so this is still an estimate: sharp mitered stroke
+/// corners, width profiles and unknown effect kinds can paint past it — the
+/// reliability flag reports the last of those (`false` when a visible effect
+/// could not be accounted for). Inner shadows paint inside and never grow.
+fn tight_estimate(local: Bounds, ty: &str, stroke_weight: Option<f64>, stroke_align: Option<&str>, effects: &Value) -> (Bounds, bool) {
     let inflate = |b: Bounds, g: f64| (b.0 - g, b.1 - g, b.2 + 2.0 * g, b.3 + 2.0 * g);
     let union = |a: Bounds, b: Bounds| {
         let x0 = a.0.min(b.0);
@@ -116,6 +120,7 @@ fn tight_estimate(local: Bounds, stroke_weight: Option<f64>, stroke_align: Optio
         let y1 = (a.1 + a.3).max(b.1 + b.3);
         (x0, y0, x1 - x0, y1 - y0)
     };
+    let reach = |r: f64| if r.is_finite() { r.clamp(0.0, 1e100) } else { 0.0 };
     let mut reliable = true;
     let w = stroke_weight.map_or(0.0, |w| w.max(0.0));
     let stroke_grow = match stroke_align {
@@ -127,7 +132,12 @@ fn tight_estimate(local: Bounds, stroke_weight: Option<f64>, stroke_align: Optio
             w
         }
     };
-    let mut rect = inflate(local, stroke_grow);
+    let base = inflate(local, stroke_grow);
+    // First pass: combined layer-blur/texture reach and the shadow list, so
+    // shadows are cast from the blurred layer exactly as the exporter does.
+    let mut blur_sq = 0.0;
+    let mut texture = 0.0;
+    let mut shadows: Vec<(f64, f64, f64, f64)> = Vec::new();
     if let Some(list) = effects.as_array() {
         for effect in list {
             if effect["visible"].as_bool() == Some(false) {
@@ -141,23 +151,52 @@ fn tight_estimate(local: Bounds, stroke_weight: Option<f64>, stroke_align: Optio
                     };
                     match (offset, effect["radius"].as_f64()) {
                         (Some((dx, dy)), Some(radius)) if dx.is_finite() && dy.is_finite() && radius.is_finite() => {
-                            let g = radius.abs() * 1.5 + effect["spread"].as_f64().unwrap_or(0.0).max(0.0);
-                            let grown = inflate(local, g);
-                            rect = union(rect, (grown.0 + dx, grown.1 + dy, grown.2, grown.3));
+                            shadows.push((dx, dy, radius, effect["spread"].as_f64().unwrap_or(0.0)));
                         }
                         _ => reliable = false,
                     }
                 }
-                Some("layerBlur") => match effect["radius"].as_f64().filter(|r| r.is_finite()) {
-                    Some(radius) => rect = inflate(rect, radius.abs()),
-                    None => reliable = false,
-                },
-                Some("innerShadow") => {}
+                Some("layerBlur") => {
+                    let radius = effect["radius"].as_f64().filter(|r| r.is_finite());
+                    let max_radius = match radius {
+                        Some(radius) => {
+                            if effect["blurType"].as_str() == Some("progressive") {
+                                radius.max(effect["startRadius"].as_f64().unwrap_or(0.0))
+                            } else {
+                                radius
+                            }
+                        }
+                        None => {
+                            reliable = false;
+                            0.0
+                        }
+                    };
+                    blur_sq += reach(max_radius.abs() * 1.5).powi(2);
+                }
+                Some("texture") => {
+                    if effect["clipToShape"].as_bool() != Some(true) {
+                        match effect["radius"].as_f64().filter(|r| r.is_finite()) {
+                            Some(radius) => texture += reach(radius.abs()),
+                            None => reliable = false,
+                        }
+                    }
+                }
+                Some("innerShadow" | "backgroundBlur" | "noise" | "glass" | "shader") => {}
                 _ => reliable = false,
             }
         }
     } else if !effects.is_null() {
         reliable = false;
+    }
+    let layer_reach = blur_sq.sqrt() + texture;
+    let moved = if layer_reach > 0.0 { inflate(base, layer_reach) } else { base };
+    let exact_spread = matches!(ty, "RECTANGLE" | "FRAME" | "ELLIPSE");
+    let miter = if exact_spread { 0.0 } else { shadows.iter().map(|s| s.3.max(0.0) * 3.0).fold(0.0, f64::max) };
+    let mut rect = moved;
+    for (dx, dy, radius, spread) in shadows {
+        let g = radius.abs() * 1.0 + spread.max(0.0) + miter;
+        let grown = inflate(moved, g);
+        rect = union(rect, (grown.0 + dx, grown.1 + dy, grown.2, grown.3));
     }
     (rect, reliable)
 }
@@ -283,7 +322,7 @@ fn collect_layers(
         };
         let (tight, placement_reliable) = match rel {
             Some(local) => {
-                let (tight, reliable) = tight_estimate(local, stroke_weight, stroke_align.as_deref(), &effects);
+                let (tight, reliable) = tight_estimate(local, &ty, stroke_weight, stroke_align.as_deref(), &effects);
                 (Some(tight), reliable)
             }
             None => (None, false),
@@ -682,8 +721,8 @@ mod tests {
     #[test]
     fn a_shadowed_hand_gets_a_tight_estimate_and_offset_from_it() {
         // Mode 5: outside stroke 4 + asymmetric drop shadow (6,10) r8 spread2 on
-        // a (200,150,20,100) local box. Estimate: stroke -> (196,146,28,108);
-        // shadow grown by 1.5*8+2=14, translated -> (192,146,48,128); union wins.
+        // a (200,150,20,100) local box. Exporter framing: stroke -> (196,146,28,108);
+        // shadow grown by 1.0*8+2=10 around that box, translated -> (192,146,48,128).
         let _guard = test_lock();
         fake_seed(5);
         let result = run_fake(fake_engine, fake_save, &[60], true);
@@ -699,6 +738,17 @@ mod tests {
         assert_eq!(layer["placementReliable"], true);
         assert_eq!(layer["pivotCandidate"]["x"], 210.0, "pivot stays at the local-box centre");
         assert_eq!(layer["pivotCandidate"]["y"], 200.0);
+    }
+
+    #[test]
+    fn the_exporter_shadow_example_crops_at_zero_to_thirty_eight() {
+        // The reviewer's example, verbatim: unrotated filled rect 20 wide at the
+        // origin, drop shadow blur 8 offset +10x, spread 0. The exporter frames
+        // the crop at 1.0x radius — x = 0..38 — and so must the estimate.
+        let effects = figcraft_plugin_sdk::json!([{"type": "dropShadow", "visible": true, "offset": [10, 0], "radius": 8, "spread": 0}]);
+        let (tight, reliable) = super::tight_estimate((0.0, 0.0, 20.0, 20.0), "RECTANGLE", None, None, &effects);
+        assert_eq!(tight, (0.0, -8.0, 38.0, 36.0));
+        assert!(reliable, "the exporter formula accounts for this shadow exactly");
     }
 
     #[test]

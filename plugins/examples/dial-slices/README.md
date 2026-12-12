@@ -54,15 +54,18 @@ Notes on the mapping:
   fall back to plain `A100_xxx.png` and work from the manifest mapping — the
   `file` field is the only place the name lives.
 - `localBounds` is the layer's local box (the host exposes no tight/export
-  bounds to plugins). `tightBoundsEstimate` is this plugin's conservative
-  estimate of the tight-crop area: the local box grown by the outside stroke
-  (full weight outside, half at centre alignment) and by visible drop-shadow
-  (offset-translated, 1.5×radius + spread) / layer-blur reach. It is still an
-  estimate — sharp mitered corners and unknown effect kinds can paint past
-  it, which `placementReliable: false` flags — and `offsetFromCenter` is
-  computed from the estimate, while `pivotCandidate` stays at the local-box
-  centre. Verify placements against the actual exports; tight-crop placement
-  cannot be derived exactly from this data alone.
+  bounds to plugins). `tightBoundsEstimate` mirrors the exporter's own
+  framing (`grow_by_export_effects`): the local box grown by the outside
+  stroke (full weight outside, half at centre alignment), then the combined
+  layer-blur/texture reach (blurs at 1.5×radius, quadrature), then unioned
+  with each visible drop shadow grown by 1.0×radius + spread around the
+  blurred box and translated by its offset. It is still an estimate — sharp
+  mitered stroke corners, width profiles and unknown effect kinds can paint
+  past it, which `placementReliable: false` flags for the last of those — and
+  `offsetFromCenter` is computed from the estimate, while `pivotCandidate`
+  stays at the local-box centre. Verify placements against the actual
+  exports; tight-crop placement cannot be derived exactly from this data
+  alone (text glyphs and corner mitres are the known gaps).
 - `pivotCandidate` is the local-bounds centre only. The slice-internal Rotate
   Point is entered separately in Theme Studio (it cannot be derived here); the
   (233,233) canvas centre is a Position value, not a copy-paste pivot.
