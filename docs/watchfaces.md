@@ -12,7 +12,12 @@ to the conventional 10:08:36 preview time and preview values on the
 complications (7,645 steps · 97 BPM · 80% battery). Agents get the same
 template with `file.newFromTemplate {template: "watch-face"}` — see
 [Starter templates](mcp.md#starter-templates). Everything in the template is
-ordinary editable layers, not a locked picture.
+ordinary editable layers, not a locked picture. The starter frames are named
+`Watch face` and `Watch face AOD`: rename them to the `S*_ACTIVE`/`S*_AOD`
+pattern below (e.g. `S01_ACTIVE` / `S01_AOD`) before exporting without a
+selection — the page scan only discovers that pattern, so an unrenamed
+starter pair is missed entirely, and exported by selection it reports
+`variant: "other"` with `aodTwin: false`.
 
 The canvas contract the rest of this page assumes:
 
@@ -37,7 +42,11 @@ every slice-candidate layer by role:
 | `aod_`    | AOD-only elements          | Grey, reduced set for the twin frame. |
 | `label_`  | static labels              | |
 
-Ticks and batons conventionally use `mtick_*` / `idx_*` names. Static decoration
+Ticks and batons conventionally use `mtick_*` / `idx_*` names — note that the
+dial-slices role map has no tick/baton role: `mtick_*` and `idx_*` layers list
+as `unclassified` in the manifest, deliberately so (they are dial furniture,
+not Theme Studio widget roles), and they stay `unclassified` after any naming
+pass. Static decoration
 (rings, markers, fumé) belongs *inside* the background slice, not in its own
 layer: every variable element is its own slice, static ornament is baked in.
 Unprefixed layers still export — they list as `unclassified` in the manifest —
@@ -84,9 +93,11 @@ visible shadow/blur reach the way the exporter frames the crop, and
 not start at (0,0) — `tightBoundsEstimate` is its canvas position inside the
 frame. For hands, `pivotCandidate` is the local-box centre; the slice-internal
 Rotate Point is entered separately in Theme Studio, and (233, 233) is the
-canvas centre/Position, not a copy-paste pivot. Where
-`placementReliable` is `false`, verify the placement against the actual
-export.
+canvas centre/Position, not a copy-paste pivot. The estimate is always an
+estimate, even where `placementReliable` is `true` — a sharp-mitered star, for
+instance, can paint past the estimate's corners while the flag stays true —
+so verify placements against the actual exports in every case, not only where
+the flag is `false`.
 
 ## The AOD twin rule
 
