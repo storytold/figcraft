@@ -384,12 +384,19 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
             let rect = match at {
                 Some(p) => Rect::from_min_size(p, size),
                 None => {
-                    let rect = stack_below(&placed, Rect::from_min_size(pos2(x, y), size));
+                    let rect = stack_below(&placed, Rect::from_min_size(pos2(x, y), size), clip.max.y);
                     y = rect.max.y + 6.0;
+                    // Pushed below the view: neither it nor this layer's next ones show.
+                    if rect.min.y > clip.max.y {
+                        continue;
+                    }
                     rect
                 }
             };
-            placed.push(rect);
+            // Only one that could push a later one into view (they only move down) is kept for that.
+            if rect.min.y <= clip.max.y {
+                placed.push(rect);
+            }
             let rect = rect.translate(dragged.filter(|d| d.what == what).map_or(Vec2::ZERO, |d| d.at - d.from));
             if away(k, a) {
                 // Away from its layer: a line from the layer's nearest point to the callout.
@@ -413,10 +420,13 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     app.ui.dev.callouts = hits;
 }
 
-/// Callout `rect` moved down below every callout `placed` that it would overlap. Far off screen,
-/// where a step can round away in `f32`, it stops where it can't move further.
-pub(crate) fn stack_below(placed: &[Rect], mut rect: Rect) -> Rect {
-    while let Some(below) = placed.iter().filter(|p| p.intersects(rect.expand(3.0))).map(|p| p.max.y).reduce(f32::max) {
+/// Callout `rect` moved down below every callout `placed` that it would overlap, until it is past
+/// `floor` (the bottom of the view: it won't show, wherever below it lands). Far off screen, where
+/// a step can round away in `f32`, it stops where it can't move further.
+pub(crate) fn stack_below(placed: &[Rect], mut rect: Rect, floor: f32) -> Rect {
+    while rect.min.y <= floor
+        && let Some(below) = placed.iter().filter(|p| p.intersects(rect.expand(3.0))).map(|p| p.max.y).reduce(f32::max)
+    {
         let next = rect.translate(vec2(0.0, below + 6.0 - rect.min.y));
         if next.min.y <= rect.min.y {
             break;
@@ -528,13 +538,12 @@ fn hit(app: &FigApp, pos: Pos2) -> Option<(LineOf, Pos2)> {
     Some((LineOf { what: l.what.find(&ds.doc)?, ..l }, pos))
 }
 
-/// Where a primary or secondary button went down this frame, if one did: a press lands there,
-/// wherever the pointer went in the same frame.
-fn pressed_at(ctx: &egui::Context) -> Option<Pos2> {
-    use egui::PointerButton::{Primary, Secondary};
+/// Where `button` last went down this frame, if it did: a press lands there, wherever the pointer
+/// went in the same frame (the last one, as the canvas has a primary press).
+fn pressed_at(ctx: &egui::Context, button: egui::PointerButton) -> Option<Pos2> {
     ctx.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { pos, button: Primary | Secondary, pressed: true, .. } => Some(*pos),
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: b, pressed: true, .. } if *b == button => Some(*pos),
             _ => None,
         })
     })
@@ -632,12 +641,26 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
         }
         return true;
     }
+    // Only the Move tool takes them: every other tool (a shape, the pen, a new measurement, the
+    // hand) keeps its press, even over a callout or a kept measurement. A press lets go of the
+    // picked one all the same.
+    if app.session.tool.tool != figcraft_engine::ToolId::Move {
+        if pressed || secondary {
+            (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
+        }
+        return false;
+    }
     // A press on a callout or label drawn from the file before an edit that just landed waits for
     // them to be drawn again, rather than pick what may now be another one in its place. It lets
     // go of what was picked, and the next Delete, Backspace or Escape is still the canvas's while
     // the selection stands, so it reaches neither a layer nor another overlay. A press is tested
     // where its button went down, as the canvas tests it, even if the pointer moved on since.
-    let pos = if pressed || secondary { pressed_at(ctx).unwrap_or(pos) } else { pos };
+    // A primary press is what picks or drags (with a secondary one in the same frame too).
+    let pos = match (pressed, secondary) {
+        (true, _) => pressed_at(ctx, egui::PointerButton::Primary).unwrap_or(pos),
+        (false, true) => pressed_at(ctx, egui::PointerButton::Secondary).unwrap_or(pos),
+        _ => pos,
+    };
     if (pressed || secondary) && stale_under(app, pos) {
         (app.ui.dev.picked, app.ui.dev.gone) = (None, Some(app.session.selection()));
         return true;

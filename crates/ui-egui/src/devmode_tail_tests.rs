@@ -852,10 +852,96 @@ fn a_drag_let_go_over_a_spacing_handle_lands_there() {
 fn callouts_far_off_screen_stack_without_stalling() {
     let card = |y: f32| egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(220.0, 30.0));
     // So far up that a card's height and the gap round away.
-    let r = crate::dev_mode::stack_below(&[card(-9.0e8)], card(-9.0e8));
+    let r = crate::dev_mode::stack_below(&[card(-9.0e8)], card(-9.0e8), f32::INFINITY);
     assert!(r.min.y >= -9.0e8);
     // Near the view it still moves below.
-    assert!(crate::dev_mode::stack_below(&[card(0.0)], card(0.0)).min.y > 30.0);
+    assert!(crate::dev_mode::stack_below(&[card(0.0)], card(0.0), f32::INFINITY).min.y > 30.0);
+}
+
+#[test]
+fn a_dense_stack_of_callouts_stops_below_the_view() {
+    let card = |y: f32| egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(220.0, 30.0));
+    // Callouts filling the view (down to 600) and far on below it.
+    let placed: Vec<_> = (0..2000).map(|i| card(i as f32 * 36.0)).collect();
+    let r = crate::dev_mode::stack_below(&placed, card(0.0), 600.0);
+    assert!(r.min.y > 600.0, "below the view");
+    assert!(r.min.y < placed[100].min.y, "not below the whole stack");
+}
+
+#[test]
+fn a_secondary_press_elsewhere_lends_no_position_to_a_primary_one() {
+    let (mut u, under, a, on_line) = line_over_a_layer();
+    // A right press away from the line, then a left press on it, sent in one frame (egui may hand
+    // the second to the next): the left one picks the measurement, not the layer under it.
+    let away = on_line + egui::vec2(60.0, 0.0);
+    let press = |pos, button| egui::Event::PointerButton { pos, button, pressed: true, modifiers: Default::default() };
+    u.frame(vec![
+        egui::Event::PointerMoved(away),
+        press(away, egui::PointerButton::Secondary),
+        egui::Event::PointerMoved(on_line),
+        press(on_line, egui::PointerButton::Primary),
+    ]);
+    u.frame(vec![
+        egui::Event::PointerButton { pos: on_line, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() },
+        egui::Event::PointerButton { pos: on_line, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+    ]);
+    let picked = u.app.ui.dev.picked.as_ref().map(|p| p.0);
+    assert!(matches!(picked, Some(crate::dev_mode::Picked::Measurement(from, _, _)) if from == a), "the line is picked");
+    assert!(u.app.session.selection().is_empty(), "no layer is selected");
+    u.key(on_line, egui::Key::Delete);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(under), "the layer under the line stays");
+}
+
+#[test]
+fn the_measurement_tool_starts_a_new_one_on_an_edge_already_measured() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 240, "y": 220, "width": 80, "height": 80, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    // A's width, kept along its top edge.
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "top"}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let kept = u.app.session.doc().unwrap().node(a).unwrap().measurements[0].clone();
+    let line = kept_line(&u, |_| true);
+    assert!(crate::dev_mode::saved_lines(&u.app).count() > 0);
+    // With the Measurement tool, a drag from that edge to b measures anew.
+    u.run("tool.measure", json!({}));
+    u.frames(2, Vec::new);
+    let to = u.app.to_screen(280.0, 260.0);
+    u.button(line, true);
+    assert!(!crate::dev_mode::pressing(&u.app), "the kept one is not grabbed");
+    u.frame(vec![egui::Event::PointerMoved(line + egui::vec2(20.0, 0.0))]);
+    u.frame(vec![egui::Event::PointerMoved(to)]);
+    u.button(to, false);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    let all = &doc.node(a).unwrap().measurements;
+    assert_eq!(all[0], kept, "the kept one is unchanged");
+    assert!(all.len() + doc.node(b).unwrap().measurements.len() > 1, "a new one is kept");
+}
+
+#[test]
+fn a_shape_tool_draws_over_a_callout() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Design;
+    u.run("annotation.add", json!({"id": b, "label": "Note", "position": {"x": 40.0, "y": 0.0}}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let callout = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
+    assert_eq!(crate::dev_mode::callouts_at(&u.app, callout), 1, "the callout is there");
+    let count = |u: &Ui| u.app.session.doc().unwrap().nodes().count();
+    let before = count(&u);
+    u.run("tool.rectangle", json!({}));
+    drag(&mut u, callout, callout + egui::vec2(60.0, 60.0));
+    assert_eq!(count(&u), before + 1, "a rectangle is drawn");
+    assert!(u.app.session.doc().unwrap().node(b).unwrap().annotations[0].position == Some([40.0, 0.0]), "the callout stays");
 }
 
 #[test]
