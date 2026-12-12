@@ -29,10 +29,10 @@ pub fn diff(from: &Replica, to: &Document) -> Result<Diff, Error> {
 }
 
 /// [`diff`] for serializing a replica state (branch and version diffs in saved state and on the
-/// wire): creations carry their tokens explicitly, zero included, so restoring them reproduces
-/// identity exactly — derivation on replay is only for creations that arrive genuinely tokenless.
-/// Live edits go through [`diff`].
-pub(crate) fn diff_restoring(from: &Replica, to: &Document) -> Result<Diff, Error> {
+/// wire) and for branch merges and update-from-main sends: creations carry their tokens
+/// explicitly, zero included, so restoring them reproduces identity exactly — derivation on
+/// replay is only for creations that arrive genuinely tokenless. Live edits go through [`diff`].
+pub fn diff_restoring(from: &Replica, to: &Document) -> Result<Diff, Error> {
     diff_inner(from, to, true)
 }
 

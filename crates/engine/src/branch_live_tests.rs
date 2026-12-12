@@ -8,7 +8,7 @@
 
 use figcraft_collab::sim::Rng;
 use figcraft_doc::ids::{COLLECTION_ID_PREFIX, STYLE_ID_PREFIX, VARIABLE_ID_PREFIX, id_number, id_space, space_of};
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, NodeGuid, NodeId};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -118,6 +118,41 @@ fn update_from_main_takes_in_peers_edits_and_shows_in_the_branch_history() {
     room.check();
     let doc = room.server.document();
     assert_eq!((doc.node(f).unwrap().name.as_str(), doc.node(r).unwrap().name.as_str()), ("Peer 2", "Branch"));
+}
+
+/// Layers main deleted before the branch was made and restored after (branch never held them,
+/// so no branch tombstone knows their tokens): updating the branch from main brings them in
+/// with their source tokens — the explicit zero stays zero and the minted token is exact — in
+/// the author's branch, on the server's copy a peer opens, and not derived anywhere on the way.
+#[test]
+fn update_from_main_keeps_tokens_of_layers_the_branch_never_held() {
+    let mut initial = base();
+    let (f, zero_layer) = frame_and_rect(&initial);
+    let minted_layer = initial.node(f).unwrap().children[1];
+    initial.node_mut(zero_layer).unwrap().guid = NodeGuid::ZERO;
+    let minted = initial.node(minted_layer).unwrap().guid;
+    assert!(!minted.is_zero(), "two known tokens to track");
+    let mut room = Room::new(initial, 2, 37);
+    room.settle();
+    ok(room.s(0), "edit.delete", json!({"ids": [zero_layer, minted_layer]}));
+    room.settle();
+    let main0 = room.s(0).active;
+    let id = ok(room.s(0), "branch.create", json!({}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    // Main restores both layers; the branch (made without them) updates from main.
+    assert_eq!(ok(room.s(0), "edit.undo", json!({}))["undone"], true);
+    room.settle();
+    assert_eq!(room.server.document().node(zero_layer).unwrap().guid, NodeGuid::ZERO, "main restored the zero");
+    assert_eq!(room.server.document().node(minted_layer).unwrap().guid, minted, "main restored the minted token");
+    assert_eq!(ok(room.s(0), "branch.updateFromMain", json!({"id": id}))["updated"], true);
+    room.settle();
+    room.check();
+    ok(room.s(0), "branch.open", json!({"id": id}));
+    assert_eq!(room.s(0).doc().unwrap().node(zero_layer).unwrap().guid, NodeGuid::ZERO, "the author's branch head kept the explicit zero");
+    assert_eq!(room.s(0).doc().unwrap().node(minted_layer).unwrap().guid, minted, "and the minted token");
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    assert_eq!(room.s(1).doc().unwrap().node(zero_layer).unwrap().guid, NodeGuid::ZERO, "the server's branch copy kept the zero");
+    assert_eq!(room.s(1).doc().unwrap().node(minted_layer).unwrap().guid, minted, "and the minted token");
 }
 
 #[test]

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use figcraft_collab::message::{BranchEvent, BranchReq, BranchStatus, ClientMsg, SharedBranch};
-use figcraft_collab::{Access, Change, Mode, Replica, diff};
+use figcraft_collab::{Access, Change, Mode, Replica, diff, diff_restoring};
 use figcraft_doc::Document;
 use figcraft_format::{Branch, BranchState};
 
@@ -158,8 +158,12 @@ impl Session {
         }
         let session_id = live.id;
         let Some(sb) = live.branch_replicas.get_mut(branch_id) else { return };
-        let Ok(bd) = diff(&sb.base, new_base) else { return };
-        let Ok(hd) = diff(&sb.view, new_head) else { return };
+        // Restoring diffs: a layer main brings into this branch for the first time carries its
+        // token explicitly (zero included) — an ordinary diff omits a zero, and the branch has
+        // no tombstone for a layer it never held, so the server would derive a fresh identity
+        // for it. (For a server not yet proven token-capable, `Lives::send` strips again.)
+        let Ok(bd) = diff_restoring(&sb.base, new_base) else { return };
+        let Ok(hd) = diff_restoring(&sb.view, new_head) else { return };
         sb.base = bd.replica;
         sb.view = hd.replica;
         sb.synced = new_head.clone();

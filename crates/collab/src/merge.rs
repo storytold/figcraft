@@ -24,9 +24,10 @@ use figcraft_doc::{Document, Node, NodeId, NodeKind, Sizing, TextAutoResize};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::Error;
 use crate::change::{Change, DocProp, Entry, Json, Prop};
+use crate::diff::diff_restoring;
 use crate::replica::{Mode, Positions, Replica, create_change_restoring};
-use crate::{Error, diff};
 
 /// One side of a merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,8 +391,12 @@ fn touching(gone: &BTreeSet<NodeId>, changes: &[Change]) -> Vec<usize> {
 /// last updated), and their conflicts.
 pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan, Error> {
     let base_r = Replica::new(base.clone());
-    let b = diff(&base_r, branch)?;
-    let m = diff(&base_r, main)?;
+    // Restoring diffs: a creation merged from the other side carries its source token
+    // explicitly (zero included), so applying it here reproduces the layer's identity instead
+    // of deriving a fresh one — a branch that never held the layer has no tombstone to rejoin
+    // the token from on the server either. Derivation stays for genuinely tokenless input.
+    let b = diff_restoring(&base_r, branch)?;
+    let m = diff_restoring(&base_r, main)?;
     let mut bc: Vec<Change> = b.changes.into_iter().filter(merges).collect();
     let mut mc: Vec<Change> = m.changes.into_iter().filter(merges).collect();
     let mut conflicts = Vec::new();

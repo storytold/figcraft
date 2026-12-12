@@ -7,6 +7,7 @@ use figcraft_doc::{Document, NodeGuid, NodeId, NodeKind, Style, StyleKind};
 
 use crate::change::{Change, Entry, Json, Prop};
 use crate::message::{Access, BranchEvent, BranchReq, BranchStatus, ClientMsg, Hello, MAX_SHARED_BRANCHES, ServerMsg, SharedBranch};
+use crate::server::MAX_DELETED;
 use crate::{Client, Journal, Limits, Outgoing, Replica, Server};
 
 fn doc() -> (Document, NodeId, NodeId, NodeId) {
@@ -346,6 +347,311 @@ fn update_from_main_restores_a_zero_token_layer_as_zero() {
     );
     let restored = Server::restore(saved.clone(), "tok", Limits::default()).unwrap();
     assert_eq!(restored.state().unwrap(), saved, "and the round-trip keeps it zero");
+}
+
+/// Journal replay follows the same tombstone rule as the live paths: a layer recreated by a
+/// replayed branch edit — and again by a replayed update-from-main — leaves the deleted set
+/// and the guid map, exactly as it did live, so replayed state equals the source state.
+#[test]
+fn journal_replay_forgets_tombstones_for_recreated_branch_layers() {
+    let (d, _, frame, _) = doc();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut server, "Ada");
+    let initial = server.state().unwrap();
+    server.journaling(true);
+    server.receive(a, create_req("b1", "Replay", server.seq(), Vec::new(), Vec::new()));
+    let added = NodeId((u64::from(a) << 32) | 10);
+    let edit = |server: &mut Server, changes: Vec<Change>| {
+        server.receive(a, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes })));
+    };
+    edit(&mut server, vec![make_rect_change(added, frame, "Card")]);
+    edit(&mut server, vec![Change::Delete { id: added }]);
+    // Restored by a branch edit, deleted again, restored by an update-from-main.
+    edit(&mut server, vec![make_rect_change(added, frame, "Card")]);
+    edit(&mut server, vec![Change::Delete { id: added }]);
+    server.receive(
+        a,
+        ClientMsg::Branch(Box::new(BranchReq::UpdateFromMain {
+            id: "b1".into(),
+            base_changes: Vec::new(),
+            head_changes: vec![make_rect_change(added, frame, "Card")],
+        })),
+    );
+    let source = server.state().unwrap();
+    assert!(
+        source.branch_deleted_guids.get("b1").is_none_or(|m| !m.contains_key(&added)),
+        "live paths forgot the recreated layer: {:?}",
+        source.branch_deleted_guids
+    );
+    let journal = server.take_journal();
+    let mut replayed = Server::restore(initial, "tok", Limits::default()).unwrap();
+    for entry in journal {
+        replayed.replay(entry).unwrap();
+    }
+    assert_eq!(replayed.state().unwrap(), source, "replay forgot it too (edit and update-from-main alike)");
+}
+
+/// A saved state whose branch tombstones name a layer the head has again (written before the
+/// prune rule, or by a path that missed it) restores without that stale entry — while the
+/// genuinely deleted layer keeps its token and restores through the usual tokenless undo.
+#[test]
+fn a_restored_state_forgets_tombstones_for_layers_the_head_has() {
+    let (d, _, frame, _) = doc();
+    let mut s = Server::new(d.clone(), "tok", Limits::default());
+    let editor = join_editor(&mut s, "Ada");
+    s.receive(editor, create_req("b1", "B", s.seq(), Vec::new(), Vec::new()));
+    let mut head_doc = d.clone();
+    head_doc.set_client_id(editor);
+    let deleted_layer = head_doc.create(frame, NodeKind::Rectangle, "Gone", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let guid = head_doc.node(deleted_layer).unwrap().guid;
+    assert!(!guid.is_zero());
+    let mut create = make_rect_change(deleted_layer, frame, "Gone");
+    if let Change::Create { props, .. } = &mut create {
+        props.push((Prop::Guid, Json::of(&guid).unwrap()));
+    }
+    s.receive(editor, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![create] })));
+    s.receive(editor, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![Change::Delete { id: deleted_layer }] })));
+    // A layer still present in the head.
+    let present = NodeId((u64::from(editor) << 32) | 11);
+    s.receive(editor, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![make_rect_change(present, frame, "Here")] })));
+    let mut saved = s.state().unwrap();
+    saved.branch_deleted_guids.get_mut("b1").unwrap().insert(present, NodeGuid(99));
+    let mut restored = Server::restore(saved, "tok", Limits::default()).unwrap();
+    let after = restored.state().unwrap();
+    assert!(!after.branch_deleted_guids["b1"].contains_key(&present), "stale tombstone for a head layer dropped: {:?}", after.branch_deleted_guids);
+    assert_eq!(after.branch_deleted_guids["b1"].get(&deleted_layer), Some(&guid), "the real tombstone stays");
+    // Its tokenless restoration still rejoins the original token after the restart.
+    let mut h = hello("Legacy");
+    h.client_version = crate::message::client_version().replace(" node-guid", "");
+    let (legacy_id, _) = restored.join(h).unwrap();
+    let out = restored.receive(
+        legacy_id,
+        ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![make_rect_change(deleted_layer, frame, "Gone")] })),
+    );
+    assert!(
+        out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Branch(ev)) if matches!(&**ev, BranchEvent::Rejected { .. }))),
+        "restoration accepted: {out:?}"
+    );
+    let saved2 = restored.state().unwrap();
+    assert!(
+        saved2.branches[0]
+            .head_diff
+            .iter()
+            .any(|c| matches!(c, Change::Create { id, props, .. } if *id == deleted_layer && props.iter().any(|(p, v)| *p == Prop::Guid && *v == Json::of(&guid).unwrap()))),
+        "restored with its token: {:?}",
+        saved2.branches[0].head_diff
+    );
+}
+
+/// Branch tombstones stay capped on every path that grows them: a saved state over the cap
+/// restores capped (lowest first), and an update-from-main deleting another layer past the cap
+/// keeps it capped instead of persisting the excess past the next compaction.
+#[test]
+fn branch_tombstones_stay_capped_through_restore_and_update_from_main() {
+    let (d, _, frame, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let editor = join_editor(&mut s, "Ada");
+    s.receive(editor, create_req("b1", "B", s.seq(), Vec::new(), Vec::new()));
+    let layer = NodeId((u64::from(editor) << 32) | 10);
+    s.receive(editor, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![make_rect_change(layer, frame, "Card")] })));
+    let mut saved = s.state().unwrap();
+    let base_id = 1_000_000u64;
+    saved
+        .branch_deleted_guids
+        .insert("b1".into(), (0..MAX_DELETED as u64 + 10).map(|i| (NodeId(base_id + i), NodeGuid(u128::from(i) + 1000))).collect());
+    let mut restored = Server::restore(saved, "tok", Limits::default()).unwrap();
+    let ids = |srv: &Server| -> Vec<NodeId> { srv.state().unwrap().branch_deleted_guids["b1"].keys().copied().collect() };
+    let kept = ids(&restored);
+    assert_eq!(kept.len(), MAX_DELETED, "restore caps the saved tombstones");
+    assert_eq!(kept[0], NodeId(base_id + 10), "the lowest went first");
+    let editor2 = join_editor(&mut restored, "Bo");
+    let out = restored.receive(
+        editor2,
+        ClientMsg::Branch(Box::new(BranchReq::UpdateFromMain {
+            id: "b1".into(),
+            base_changes: Vec::new(),
+            head_changes: vec![Change::Delete { id: layer }],
+        })),
+    );
+    assert!(
+        out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Branch(ev)) if matches!(&**ev, BranchEvent::Rejected { .. }))),
+        "update accepted: {out:?}"
+    );
+    let kept = ids(&restored);
+    assert_eq!(kept.len(), MAX_DELETED, "update-from-main stays capped");
+    assert!(kept.contains(&layer), "the newly deleted layer is remembered");
+    assert!(!kept.contains(&NodeId(base_id + 10)), "the next lowest went instead");
+}
+
+/// Base and head tombstones stay apart: main's layer X(g1) is replaced on the branch by
+/// X(g2), the branch layer is deleted (head tombstone g2), main deletes its X(g1) and the
+/// branch updates from main with only a base deletion. The base capture must not overwrite
+/// the head tombstone — a later tokenless branch undo rejoins g2 (the head layer's token),
+/// never g1 (the base layer's).
+#[test]
+fn update_from_main_keeps_base_and_head_tombstone_tokens_apart() {
+    let (d, _, frame, rect) = doc();
+    let g1 = d.node(rect).unwrap().guid;
+    let g2 = NodeGuid(43_000_002);
+    assert!(!g1.is_zero() && g1 != g2);
+    let mut s = Server::new(d.clone(), "tok", Limits::default());
+    let (editor, out) = join_as(&mut s, hello("Ada"), Access::Edit);
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut client = Client::join(welcome).unwrap();
+    s.receive(editor, create_req("b1", "B", s.seq(), Vec::new(), Vec::new()));
+    // Branch replaces X(g1) with X(g2), then deletes it.
+    let mut replacement = make_rect_change(rect, frame, "Rect");
+    if let Change::Create { props, .. } = &mut replacement {
+        props.push((Prop::Guid, Json::of(&g2).unwrap()));
+    }
+    s.receive(editor, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![Change::Delete { id: rect }, replacement] })));
+    s.receive(editor, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![Change::Delete { id: rect }] })));
+    // Main deletes its X(g1).
+    let mut main_doc = client.document().clone();
+    main_doc.remove(rect).unwrap();
+    let msg = client.edit(&main_doc).unwrap().expect("the main deletion");
+    s.receive(editor, msg);
+    // Update from main: the deletion lands on the base only (the head already deleted X).
+    let out = s.receive(
+        editor,
+        ClientMsg::Branch(Box::new(BranchReq::UpdateFromMain {
+            id: "b1".into(),
+            base_changes: vec![Change::Delete { id: rect }],
+            head_changes: Vec::new(),
+        })),
+    );
+    assert!(
+        out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Branch(ev)) if matches!(&**ev, BranchEvent::Rejected { .. }))),
+        "update accepted: {out:?}"
+    );
+    let saved = s.state().unwrap();
+    assert_eq!(saved.branch_deleted_guids["b1"].get(&rect), Some(&g2), "head tombstone is the replacement's token");
+    assert_eq!(saved.branch_base_deleted_guids["b1"].get(&rect), Some(&g1), "base tombstone is main's token");
+    let restored = Server::restore(saved.clone(), "tok", Limits::default()).unwrap();
+    assert_eq!(restored.state().unwrap(), saved, "the split tombstones persist through save/restore");
+    // A legacy peer's tokenless undo on the branch rejoins the head token, g2 — not g1.
+    let mut h = hello("Legacy");
+    h.client_version = crate::message::client_version().replace(" node-guid", "");
+    let (legacy_id, _) = s.join(h).unwrap();
+    let out =
+        s.receive(legacy_id, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![make_rect_change(rect, frame, "Rect")] })));
+    let carries = |g: &NodeGuid| {
+        out.iter().any(|o| matches!(o, Outgoing::To(to, ServerMsg::Branch(ev)) if *to == editor && matches!(&**ev, BranchEvent::Edited { changes, .. } if changes.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == rect && props.iter().any(|(p, v)| *p == Prop::Guid && *v == Json::of(g).unwrap()))))))
+    };
+    assert!(carries(&g2), "the restoration rejoins the head token g2: {out:?}");
+    assert!(!carries(&g1), "and never the base token g1: {out:?}");
+}
+
+/// A delete-create-delete branch edit nets to deleting the original layer in the canonical
+/// diff, but its tombstone is the recreated layer's token: that delta rides in the journal
+/// entry, so replaying it restores the same tombstone (and a tokenless restoration after
+/// recovery rejoins the same token as before the restart).
+#[test]
+fn a_delete_create_delete_edit_keeps_its_tombstone_token_through_journal_replay() {
+    let (d, _, frame, rect) = doc();
+    let g1 = d.node(rect).unwrap().guid;
+    let g2 = NodeGuid(43_000_003);
+    assert!(!g1.is_zero() && g1 != g2);
+    let mut s = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut s, "Ada");
+    let initial = s.state().unwrap();
+    s.journaling(true);
+    s.receive(a, create_req("b1", "B", s.seq(), Vec::new(), Vec::new()));
+    let mut replacement = make_rect_change(rect, frame, "Rect");
+    if let Change::Create { props, .. } = &mut replacement {
+        props.push((Prop::Guid, Json::of(&g2).unwrap()));
+    }
+    s.receive(
+        a,
+        ClientMsg::Branch(Box::new(BranchReq::Edit {
+            id: "b1".into(),
+            changes: vec![Change::Delete { id: rect }, replacement, Change::Delete { id: rect }],
+        })),
+    );
+    let source = s.state().unwrap();
+    assert_eq!(source.branch_deleted_guids["b1"].get(&rect), Some(&g2), "live tombstone is the recreated token");
+    let journal = s.take_journal();
+    assert!(
+        journal.iter().any(|j| matches!(j, Journal::BranchEdit { deleted_guids, .. } if deleted_guids.get(&rect) == Some(&g2))),
+        "the journal entry carries the tombstone delta: {journal:?}"
+    );
+    let mut replayed = Server::restore(initial, "tok", Limits::default()).unwrap();
+    for entry in journal {
+        replayed.replay(entry).unwrap();
+    }
+    let replayed_state = replayed.state().unwrap();
+    assert_eq!(replayed_state.branch_deleted_guids["b1"].get(&rect), Some(&g2), "after replay the tombstone is still g2, not g1");
+    assert_eq!(replayed_state, source, "and the whole state matches the unrestarted server");
+    // Tokenless restoration after recovery rejoins g2, exactly as it would have without one.
+    let mut h = hello("Legacy");
+    h.client_version = crate::message::client_version().replace(" node-guid", "");
+    let (legacy_id, _) = replayed.join(h).unwrap();
+    let out = replayed
+        .receive(legacy_id, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![make_rect_change(rect, frame, "Rect")] })));
+    // The legacy author's own ack has the token stripped (it can't decode the property);
+    // acceptance is the Edited echo, and the server head below proves which token rejoined.
+    assert!(
+        out.iter().any(|o| matches!(o, Outgoing::To(_, ServerMsg::Branch(ev)) if matches!(&**ev, BranchEvent::Edited { changes, .. } if changes.iter().any(|c| matches!(c, Change::Create { id, .. } if *id == rect))))),
+        "restoration accepted after recovery: {out:?}"
+    );
+    let saved = replayed.state().unwrap();
+    assert!(
+        saved.branches[0]
+            .head_diff
+            .iter()
+            .any(|c| matches!(c, Change::Set { id, prop: Prop::Guid, value } if *id == rect && *value == Json::of(&g2).unwrap())),
+        "restored with g2 after recovery: {:?}",
+        saved.branches[0].head_diff
+    );
+}
+
+/// The same netting on an update-from-main's head changes: the head delta in the journal
+/// entry carries the recreated-then-deleted layer's token through replay.
+#[test]
+fn a_delete_create_delete_update_keeps_its_tombstone_token_through_journal_replay() {
+    let (d, _, frame, rect) = doc();
+    let g1 = d.node(rect).unwrap().guid;
+    let g2 = NodeGuid(43_000_004);
+    assert!(!g1.is_zero() && g1 != g2);
+    let mut s = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut s, "Ada");
+    let initial = s.state().unwrap();
+    s.journaling(true);
+    s.receive(a, create_req("b1", "B", s.seq(), Vec::new(), Vec::new()));
+    let mut replacement = make_rect_change(rect, frame, "Rect");
+    if let Change::Create { props, .. } = &mut replacement {
+        props.push((Prop::Guid, Json::of(&g2).unwrap()));
+    }
+    let out = s.receive(
+        a,
+        ClientMsg::Branch(Box::new(BranchReq::UpdateFromMain {
+            id: "b1".into(),
+            base_changes: Vec::new(),
+            head_changes: vec![Change::Delete { id: rect }, replacement, Change::Delete { id: rect }],
+        })),
+    );
+    assert!(
+        out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Branch(ev)) if matches!(&**ev, BranchEvent::Rejected { .. }))),
+        "update accepted: {out:?}"
+    );
+    let source = s.state().unwrap();
+    assert_eq!(source.branch_deleted_guids["b1"].get(&rect), Some(&g2), "live head tombstone is g2");
+    let journal = s.take_journal();
+    assert!(
+        journal.iter().any(|j| matches!(j, Journal::BranchUpdateFromMain { head_deleted_guids, .. } if head_deleted_guids.get(&rect) == Some(&g2))),
+        "the journal entry carries the head delta: {journal:?}"
+    );
+    let mut replayed = Server::restore(initial, "tok", Limits::default()).unwrap();
+    for entry in journal {
+        replayed.replay(entry).unwrap();
+    }
+    assert_eq!(replayed.state().unwrap(), source, "replay keeps g2 and the whole state");
 }
 
 fn put_style(id: String) -> Change {
