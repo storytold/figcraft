@@ -66,7 +66,7 @@ pub const LIBRARY_NOTICES: &str = "library-notices";
 pub const BRANCH_VERSIONS: &str = "branch-versions";
 
 /// A peer reads review decisions and submits shared merges with their confirmation.
-pub const BRANCH_REVIEWS: &str = "branch-reviews-v1";
+pub const BRANCH_REVIEWS: &str = "branch-reviews-v2";
 
 /// The word a client puts in its managing or hosting connection's `client_version` when it reads
 /// [`AdminReply::LinksWithExpiry`] and [`AdminReply::LinkWithExpiry`]: a server tells a link's
@@ -1688,6 +1688,7 @@ pub enum BranchEvent {
         reviewers: figcraft_doc::branch_review::Reviewers,
     },
     Reviewed {
+        rev: u64,
         id: String,
         author: u32,
         reviewer: String,
@@ -1902,6 +1903,7 @@ pub enum ClientMsg {
     },
     /// Merge a shared branch in the same transaction as its main document edits.
     Merge {
+        rev: u64,
         id: String,
         confirmed: bool,
         base_seq: u64,

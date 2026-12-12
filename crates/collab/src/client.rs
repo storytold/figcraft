@@ -23,7 +23,7 @@ struct Pending {
     base_seq: u64,
     changes: Vec<Change>,
     kind: BatchKind,
-    merge: Option<(String, bool)>,
+    merge: Option<(String, u64, bool)>,
     /// The undo step this batch applies (its edit, undo or redo).
     step: Option<u64>,
     /// Someone else's batch was ordered before this one: its derived data may be stale.
@@ -253,7 +253,7 @@ impl Client {
     }
 
     pub fn merging(&self, id: &str) -> bool {
-        self.pending.iter().any(|p| p.merge.as_ref().is_some_and(|(branch, _)| branch == id))
+        self.pending.iter().any(|p| p.merge.as_ref().is_some_and(|(branch, ..)| branch == id))
     }
 
     /// The most undo steps kept (at least one).
@@ -286,14 +286,14 @@ impl Client {
     }
 
     /// Queue a merge with the decision the user made about outstanding reviews.
-    pub fn merge_branch(&mut self, doc: &Document, id: &str, confirmed: bool) -> Result<Option<ClientMsg>, Error> {
+    pub fn merge_branch(&mut self, doc: &Document, id: &str, rev: u64, confirmed: bool) -> Result<Option<ClientMsg>, Error> {
         if self.merging(id) {
             return Err(Error::Invalid("waiting for the server to confirm the merge".into()));
         }
-        self.edit_batch(doc, Some("Merge branch"), Some((id.to_owned(), confirmed)))
+        self.edit_batch(doc, Some("Merge branch"), Some((id.to_owned(), rev, confirmed)))
     }
 
-    fn edit_batch(&mut self, doc: &Document, undo_label: Option<&str>, merge: Option<(String, bool)>) -> Result<Option<ClientMsg>, Error> {
+    fn edit_batch(&mut self, doc: &Document, undo_label: Option<&str>, merge: Option<(String, u64, bool)>) -> Result<Option<ClientMsg>, Error> {
         let d = diff(self.view(), doc)?;
         if d.changes.is_empty() && merge.is_none() {
             return Ok(None);
@@ -497,9 +497,14 @@ impl Client {
             }
             p.sent = true;
             out.push(match &p.merge {
-                Some((id, confirmed)) => {
-                    ClientMsg::Merge { id: id.clone(), confirmed: *confirmed, base_seq: p.base_seq, batch_id: p.batch_id, changes: p.changes.clone() }
-                }
+                Some((id, rev, confirmed)) => ClientMsg::Merge {
+                    rev: *rev,
+                    id: id.clone(),
+                    confirmed: *confirmed,
+                    base_seq: p.base_seq,
+                    batch_id: p.batch_id,
+                    changes: p.changes.clone(),
+                },
                 None => ClientMsg::Changes { base_seq: p.base_seq, batch_id: p.batch_id, changes: p.changes.clone() },
             });
             i += 1;
@@ -681,7 +686,7 @@ impl Client {
         let before = self.confirmed.clone();
         let applied = self.confirmed.apply(&acc.changes, Mode::Strict)?;
         self.seq = acc.seq;
-        if let Some((id, _)) = mine.merge {
+        if let Some((id, ..)) = mine.merge {
             self.merged.push((id, self.confirmed.document().clone()));
         }
         if mine.kind != BatchKind::FollowUp
@@ -794,7 +799,7 @@ impl Client {
             let mut checkpoint = self.confirmed.clone();
             for p in self.pending.iter().take_while(|p| p.batch_id <= last_merge.batch_id).filter(|p| !processed.refused.contains(&p.batch_id)) {
                 checkpoint.apply(&p.changes, Mode::Lenient)?;
-                if let Some((id, _)) = &p.merge {
+                if let Some((id, ..)) = &p.merge {
                     self.merged.push((id.clone(), checkpoint.document().clone()));
                 }
             }

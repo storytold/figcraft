@@ -357,11 +357,12 @@ impl<B: Backend> Hub<B> {
         // A batch the file has no room for is refused before the session takes it (the client
         // rolls it back with the reason).
         if let (ClientMsg::Changes { batch_id, .. } | ClientMsg::Merge { batch_id, .. }, Some(n)) = (&msg, bytes)
-            && let Some(room) = self.rooms.get(file)
+            && let Some(room) = self.rooms.get_mut(file)
             && let Err(reason) = self.backend.room(file, &room.server, n)
         {
-            let reject = ServerMsg::Reject { batch_id: *batch_id, reason, fixes: Vec::new() };
-            return self.queue(file, vec![Outgoing::To(id, reject)]);
+            let out = room.server.refuse_batch(id, *batch_id, reason, Vec::new());
+            self.backend.changed(file, &mut room.server);
+            return self.queue(file, out);
         }
         if let (ClientMsg::Branch(req), Some(n)) = (&msg, bytes)
             && let Some(room) = self.rooms.get(file)

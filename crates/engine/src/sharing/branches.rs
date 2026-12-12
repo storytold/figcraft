@@ -622,11 +622,7 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
             crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
             m.branches_mut()[bi].state = BranchState::Merged;
         }
-        let before_batch = s.live_last_batch(main_uid);
         s.record(main_uid, Some("Merge branch"), main, selection, page);
-        if !guarded {
-            s.live_branch_merge(main_uid, &id, before_batch);
-        }
         close_tabs(s, main_uid, Some(&id));
         // The branch keeps what it added under the ids it merged with, and the highest id the
         // merge gave: later branches and merges in your space start above it ([`live_window`]),

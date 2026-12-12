@@ -461,7 +461,17 @@ fn review_responses_belong_to_the_invited_editor() {
     assert_eq!(restored.state().unwrap().reviews["b"]["Lee"].decision, Decision::Approved);
 
     // Main and branch state also recover together when the server has only its journal.
-    server.receive(owner, ClientMsg::Merge { id: "b".into(), confirmed: false, base_seq: server.seq(), batch_id: 3, changes: vec![] });
+    server.receive(
+        owner,
+        ClientMsg::Merge {
+            id: "b".into(),
+            rev: server.state().unwrap().branches[0].rev,
+            confirmed: false,
+            base_seq: server.seq(),
+            batch_id: 3,
+            changes: vec![],
+        },
+    );
     let entries = server.take_journal();
     assert!(matches!(&entries[..], [Journal::BranchMerge { .. }]));
     for entry in entries {
@@ -487,4 +497,34 @@ fn legacy_resume_requires_a_known_main_only_connection() {
     assert!(matches!(restarted.join(legacy.clone()), Err(ServerMsg::Refused { .. })));
     legacy.resume = None;
     assert!(restarted.join(legacy).is_ok());
+}
+
+#[test]
+fn capacity_refused_branch_merge_leaves_no_checkpoint_on_snapshot_resume() {
+    let (doc, _, frame, rect) = doc();
+    let mut server = Server::new(doc, "tok", Limits { max_log_batches: 0, ..Default::default() });
+    let (peer, out) = server.join(hello("Ada")).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    let mut c = Client::join(welcome).unwrap();
+    server.receive(peer, create_req("b", "Draft", 0, vec![], vec![]));
+    let rev = server.state().unwrap().branches[0].rev;
+    let mut doc = c.document().clone();
+    doc.node_mut(rect).unwrap().name = "Branch edit".into();
+    let Some(ClientMsg::Merge { batch_id, .. }) = c.merge_branch(&doc, "b", rev, false).unwrap() else { panic!() };
+    // Capacity is checked by the hub before the merge is admitted. Its reply is lost.
+    server.journaling(true);
+    let out = server.refuse_batch(peer, batch_id, "File capacity reached".into(), vec![]);
+    assert!(matches!(out.as_slice(), [Outgoing::To(_, ServerMsg::Reject { .. })]));
+    assert!(matches!(server.take_journal().as_slice(), [Journal::Refused { .. }]));
+    doc.node_mut(frame).unwrap().name = "Smaller edit".into();
+    server.receive(peer, c.edit(&doc).unwrap().unwrap());
+    server.leave(peer);
+    let ClientMsg::Hello(h) = c.reconnect(hello("Ada")) else { panic!() };
+    let (_, out) = server.join(h).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    c.receive(welcome, &crate::NoRecompute).unwrap();
+    assert!(c.take_merges().is_empty());
+    assert_eq!(c.document().node(frame).unwrap().name, "Smaller edit");
+    assert_ne!(c.document().node(rect).unwrap().name, "Branch edit");
+    assert_eq!(server.state().unwrap().branches[0].status, BranchStatus::Active);
 }

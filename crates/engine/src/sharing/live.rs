@@ -165,11 +165,6 @@ pub struct Live {
     pub shared_versions: bool,
     /// What this client knows of each shared branch's history on the server.
     branch_histories: BTreeMap<String, branch_versions::KnownHistory>,
-    /// Shared-branch merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be
-    /// accepted by the server before marking the branch `Merged` (`batch_id` -> `branch_id`).
-    pending_merges: BTreeMap<u64, String>,
-    /// Batch id of the most recent main-document `ClientMsg::Changes` sent in this session.
-    last_batch: Option<u64>,
     /// You were in this session and aren't now: what joining it again takes (`collab.reconnect`).
     stranded: Option<Stranded>,
     /// Bytes the connection has sent of what it was handed ([`Event::Upload`]).

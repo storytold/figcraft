@@ -825,8 +825,8 @@ impl Server {
         match msg {
             ClientMsg::Hello(_) => vec![Outgoing::To(from, ServerMsg::Refused { reason: "already joined".into() })],
             ClientMsg::Changes { base_seq, batch_id, changes } => self.receive_batch(from, base_seq, batch_id, changes, None),
-            ClientMsg::Merge { id, confirmed, base_seq, batch_id, changes } => {
-                self.receive_batch(from, base_seq, batch_id, changes, Some((id, confirmed)))
+            ClientMsg::Merge { id, rev, confirmed, base_seq, batch_id, changes } => {
+                self.receive_batch(from, base_seq, batch_id, changes, Some((id, rev, confirmed)))
             }
             ClientMsg::Presence(p) => {
                 self.presence.insert(from, p.clone());
@@ -941,16 +941,18 @@ impl Server {
         self.reviews.get(id).is_some_and(|rows| rows.values().any(|r| r.decision == Decision::ChangesRequested))
     }
 
-    fn receive_batch(&mut self, from: u32, base_seq: u64, batch_id: u64, changes: Vec<Change>, merge: Option<(String, bool)>) -> Vec<Outgoing> {
+    fn receive_batch(&mut self, from: u32, base_seq: u64, batch_id: u64, changes: Vec<Change>, merge: Option<(String, u64, bool)>) -> Vec<Outgoing> {
         if self.issued.get(&from).is_some_and(|p| batch_id <= p.last_batch) {
             return Vec::new();
         }
-        let target = merge.as_ref().and_then(|(id, _)| self.branches.iter().position(|b| b.id == *id && b.status == BranchStatus::Active));
-        let review_error = if let Some((id, confirmed)) = &merge {
+        let target = merge.as_ref().and_then(|(id, ..)| self.branches.iter().position(|b| b.id == *id && b.status == BranchStatus::Active));
+        let review_error = if let Some((id, rev, confirmed)) = &merge {
             if !self.branches_capable.contains(&from) || target.is_none() {
                 Some("the shared branch is no longer available for merge")
             } else if !confirmed && self.changes_requested(id) {
                 Some("changes have been requested. Confirm to merge anyway")
+            } else if target.is_some_and(|i| self.branches[i].rev != *rev) {
+                Some("the branch has changed. Review the updated branch before merging")
             } else if base_seq < self.seq
                 && (self.log.front().is_none_or(|a| a.seq > base_seq.saturating_add(1))
                     || self.log.iter().rev().take_while(|a| a.seq > base_seq).any(|a| a.author != from))
@@ -972,11 +974,11 @@ impl Server {
                 self.accept(from, base_seq, &changes)
             }
         };
-        if let Some(p) = self.issued.get_mut(&from) {
-            p.note(batch_id, result.is_err());
-        }
         match result {
             Ok(()) => {
+                if let Some(p) = self.issued.get_mut(&from) {
+                    p.note(batch_id, false);
+                }
                 let acc = Accepted { seq: self.seq, author: from, batch_id, changes };
                 self.remember(acc.clone());
                 let mut out = self.relay_changes(acc.clone());
@@ -993,13 +995,22 @@ impl Server {
                 out
             }
             Err(e) => {
-                self.note(Journal::Refused { client: from, batch_id });
                 // A refusal for lack of permission costs no repair: the client's confirmed copy
                 // already is the server's state, so the fixes would only repeat it.
                 let fixes = if denied { Vec::new() } else { self.fixes(&changes).unwrap_or_default() };
-                vec![Outgoing::To(from, ServerMsg::Reject { batch_id, reason: reason(&e), fixes })]
+                self.refuse_batch(from, batch_id, reason(&e), fixes)
             }
         }
+    }
+
+    /// Record refusals from admission limits and validation alike so reconnect sees the outcome.
+    pub fn refuse_batch(&mut self, from: u32, batch_id: u64, reason: String, fixes: Vec<Change>) -> Vec<Outgoing> {
+        let Some(p) = self.issued.get_mut(&from).filter(|p| batch_id > p.last_batch) else {
+            return Vec::new();
+        };
+        p.note(batch_id, true);
+        self.note(Journal::Refused { client: from, batch_id });
+        vec![Outgoing::To(from, ServerMsg::Reject { batch_id, reason, fixes })]
     }
 
     /// Validate and apply a batch; on success it has the next sequence number.
@@ -1375,7 +1386,7 @@ impl Server {
         branch.rev = branch.rev.saturating_add(1);
         let rev = branch.rev;
         self.note(Journal::Reviewed { id: id.clone(), rev, reviewer: reviewer.clone(), review: review.clone() });
-        let event = ServerMsg::Branch(Box::new(BranchEvent::Reviewed { id, author: from, reviewer, review }));
+        let event = ServerMsg::Branch(Box::new(BranchEvent::Reviewed { id, rev, author: from, reviewer, review }));
         self.branches_capable.iter().map(|peer| Outgoing::To(*peer, event.clone())).collect()
     }
 

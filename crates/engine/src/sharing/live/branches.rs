@@ -16,6 +16,8 @@ use crate::branches;
 
 /// Synced state of one shared branch on this client.
 pub(super) struct SyncedBranch {
+    /// Server revision of the branch state used for a merge.
+    rev: u64,
     /// Confirmed base on the server.
     pub(super) base: Replica,
     /// Confirmed head on the server (updated only from server events).
@@ -90,7 +92,7 @@ impl Session {
         self.live.review_drafts.remove(&(main, id));
     }
 
-    fn keep_review_drafts(&mut self, main: u64, id: &str, pending: impl IntoIterator<Item = PendingReview>) {
+    pub(super) fn keep_review_drafts(&mut self, main: u64, id: &str, pending: impl IntoIterator<Item = PendingReview>) {
         for p in pending {
             self.live.review_drafts.entry((main, id.to_owned())).or_default().push((p.reviewer, p.review));
         }
@@ -160,6 +162,7 @@ impl Session {
                     view: head_rep,
                     pending: Vec::new(),
                     synced,
+                    rev: 0,
                     confirmed_on_server: false,
                     reviews_ready: false,
                     pending_create: Some(req.clone()),
@@ -241,57 +244,26 @@ impl Session {
 
     /// Queue the merge as a single server decision, including when its document diff is empty.
     pub(crate) fn submit_reviewed_merge(&mut self, uid: u64, branch: &str, doc: &Arc<Document>, confirmed: bool) -> Result<bool, String> {
-        let Some(live) = self.live.doc_mut(uid).filter(|l| l.branch_replicas.contains_key(branch)) else { return Ok(false) };
+        let Some(live) = self.live.doc_mut(uid) else { return Ok(false) };
+        let Some(replica) = live.branch_replicas.get(branch) else { return Ok(false) };
         if !live.shared_branches || live.disconnected() {
             return Err("reconnect before merging a shared branch".into());
         }
         if !live.reviewed_merges {
-            return Ok(false);
+            return Err("upgrade the session server to merge a shared branch atomically".into());
+        }
+        if !replica.confirmed_on_server || !replica.pending.is_empty() {
+            return Err("waiting for the server to confirm branch edits before merging".into());
         }
         if live.hold > 0 {
             return Err("finish the command group before merging a shared branch".into());
         }
         let client = live.client.as_mut().ok_or("waiting for the session")?;
-        let msg = client.merge_branch(doc, branch, confirmed).map_err(|e| e.to_string())?;
+        let msg = client.merge_branch(doc, branch, replica.rev, confirmed).map_err(|e| e.to_string())?;
         live.synced = Some(doc.clone());
         let id = live.id;
         self.live.send(id, msg);
         Ok(true)
-    }
-
-    /// Most recent main-document `ClientMsg::Changes` batch id sent for live document `main_uid`.
-    pub(crate) fn live_last_batch(&self, main_uid: u64) -> Option<u64> {
-        self.live.doc(main_uid).and_then(|l| l.last_batch)
-    }
-
-    /// Flush the main-document merge batch for shared branch `branch_id` and defer
-    /// `SetState(Merged)` until the server confirms that batch (`before_batch`: the last batch id
-    /// sent before the merge was recorded).
-    pub(crate) fn live_branch_merge(&mut self, main_uid: u64, branch_id: &str, before_batch: Option<u64>) {
-        if !self.live_branch_shared(main_uid, branch_id) {
-            return;
-        }
-        let _ = self.live_edit_batch(main_uid, Some("Merge branch"));
-        let sent = self.live_last_batch(main_uid).filter(|b| Some(*b) != before_batch);
-        if let Some(batch_id) = sent {
-            if let Some(live) = self.live.doc_mut(main_uid) {
-                live.pending_merges.insert(batch_id, branch_id.to_string());
-            }
-        } else {
-            self.live_branch_set_state(main_uid, branch_id, BranchState::Merged);
-        }
-    }
-
-    /// Complete or roll back a deferred shared-branch merge once the server accepts or rejects its
-    /// main-document batch.
-    pub(super) fn live_branch_merge_finished(&mut self, main_uid: u64, branch_id: &str, accepted: bool) {
-        if accepted {
-            self.live_branch_set_state(main_uid, branch_id, BranchState::Merged);
-        } else if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
-            && let Some(b) = m.branches.iter_mut().find(|b| b.id == branch_id && b.state == BranchState::Merged)
-        {
-            b.state = BranchState::Active;
-        }
     }
 
     /// Tell the server that shared branch `branch_id` was merged or archived.
@@ -414,6 +386,7 @@ impl Session {
                     view: view_rep,
                     pending,
                     synced: head_doc.clone(),
+                    rev: wb.rev,
                     confirmed_on_server: true,
                     reviews_ready: false,
                     pending_create: None,
@@ -465,7 +438,10 @@ impl Session {
                 });
                 self.keep_review_drafts(main_uid, &id, pending);
             }
-            BranchEvent::Reviewed { id, author, reviewer, review } => {
+            BranchEvent::Reviewed { id, rev, author, reviewer, review } => {
+                if let Some(b) = self.live.doc_mut(main_uid).and_then(|l| l.branch_replicas.get_mut(&id)) {
+                    b.rev = rev;
+                }
                 let invited = author != me && review.decision == Decision::Requested && reviewer == self.branch_reviewer_name(main_uid);
                 if author == me {
                     self.finish_branch_review(main_uid, &id);
@@ -528,12 +504,12 @@ impl Session {
                     self.message = Some(format!("{who} created branch “{name}”"));
                 }
             }
-            BranchEvent::Edited { id, author, changes, .. } => {
-                self.apply_remote_branch_edit(session_id, main_uid, &id, author == me, &changes);
+            BranchEvent::Edited { id, author, rev, changes } => {
+                self.apply_remote_branch_edit(session_id, main_uid, &id, rev, author == me, &changes);
             }
             BranchEvent::UpdatedFromMain { id, author, rev, base_changes, head_changes } => {
                 self.live_branch_history_rebase(session_id, &id, rev, &base_changes);
-                self.apply_remote_branch_update(session_id, main_uid, &id, author == me, &base_changes, &head_changes);
+                self.apply_remote_branch_update(session_id, main_uid, &id, rev, author == me, &base_changes, &head_changes);
             }
             BranchEvent::State { id, author, status, .. } => {
                 let state = from_status(status);
@@ -621,6 +597,7 @@ impl Session {
             let head_doc = if let Some(live) = self.live.sessions.get_mut(&session_id)
                 && let Some(sb) = live.branch_replicas.get_mut(&id)
             {
+                sb.rev = wb.rev;
                 sb.confirmed_on_server = true;
                 sb.pending_create = None;
                 sb.base = base_rep;
@@ -653,6 +630,7 @@ impl Session {
                     view: head_rep,
                     pending: Vec::new(),
                     synced: head_doc.clone(),
+                    rev: wb.rev,
                     confirmed_on_server: true,
                     reviews_ready: false,
                     pending_create: None,
@@ -683,12 +661,13 @@ impl Session {
         self.update_open_branch_tab(session_id, main_uid, &id, head_doc);
     }
 
-    fn apply_remote_branch_edit(&mut self, session_id: SessionId, main_uid: u64, id: &str, own_echo: bool, changes: &[Change]) {
+    fn apply_remote_branch_edit(&mut self, session_id: SessionId, main_uid: u64, id: &str, rev: u64, own_echo: bool, changes: &[Change]) {
         let Some(live) = self.live.sessions.get_mut(&session_id) else { return };
         let Some(sb) = live.branch_replicas.get_mut(id) else { return };
         if !changes.is_empty() && sb.confirmed.apply(changes, Mode::Lenient).is_err() {
             return;
         }
+        sb.rev = rev;
         if own_echo && !sb.pending.is_empty() {
             sb.pending.remove(0);
         }
@@ -708,6 +687,7 @@ impl Session {
         session_id: SessionId,
         main_uid: u64,
         id: &str,
+        rev: u64,
         own_echo: bool,
         base_changes: &[Change],
         head_changes: &[Change],
@@ -717,6 +697,7 @@ impl Session {
         if sb.base.apply(base_changes, Mode::Lenient).is_err() || sb.confirmed.apply(head_changes, Mode::Lenient).is_err() {
             return;
         }
+        sb.rev = rev;
         if own_echo && !sb.pending.is_empty() {
             sb.pending.remove(0);
         }

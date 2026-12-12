@@ -1182,3 +1182,99 @@ fn branch_merge_checkpoint_keeps_only_the_accepted_design() {
         assert_eq!(room.server.document().node(r).unwrap().name, "Landed");
     }
 }
+
+#[test]
+fn shared_branch_merge_rechecks_the_head_after_a_peer_edit() {
+    let mut room = Room::new(base(), 2, 73);
+    room.settle();
+    let (_, rect) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({}))["id"].clone();
+    room.settle();
+    ok(room.s(0), "node.set", json!({"id":rect,"props":{"name":"Original proposal"}}));
+    assert!(room.s(0).execute("branch.merge", &json!({"id":id})).is_err(), "own branch edits await confirmation");
+    room.settle();
+    ok(room.s(1), "branch.open", json!({"id":id}));
+    ok(room.s(1), "node.set", json!({"id":rect,"props":{"name":"Peer change"}}));
+    assert_eq!(ok(room.s(0), "branch.merge", json!({"id":id}))["pending"], true);
+    room.send_up(1);
+    room.send_up(0);
+    room.settle();
+    assert_eq!(ok(room.s(0), "branch.list", json!({}))[0]["state"], "active");
+    assert_ne!(room.server.document().node(rect).unwrap().name, "Original proposal");
+    ok(room.s(0), "branch.merge", json!({"id":id}));
+    room.settle();
+    assert_eq!(room.server.document().node(rect).unwrap().name, "Peer change");
+}
+
+#[test]
+fn shared_branch_on_an_older_server_cannot_queue_a_split_merge() {
+    use crate::live::Status;
+    use figcraft_collab::{Client, ClientMsg, Outgoing, ServerMsg};
+    let (mut s, script) = session();
+    let doc = base();
+    let (frame, rect) = frame_and_rect(&doc);
+    ok(&mut s, "collab.join", json!({"link":"figcraft://join?host=a:1&file=f&token=t"}));
+    let (mut server, peer, welcome) = serve_as(&doc, Access::Edit);
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, peer), peers: vec![] }, welcome, Event::Sync(ServerMsg::Branches(vec![]))]);
+    s.live_poll();
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Branch only"}}));
+    s.live_sync();
+    push(&script, relay(&script, &mut server, peer));
+    s.live_poll();
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"Ordinary main edit"}}));
+    assert!(s.execute("branch.merge", &json!({"id":id})).is_err());
+    // The transport loses everything sent since the last acknowledgement.
+    script.lock().unwrap().msgs.clear();
+    push(&script, vec![Event::Status(Status::Reconnecting { attempt: 1 })]);
+    s.live_poll();
+    server = figcraft_collab::Server::restore(server.state().unwrap(), "", Default::default()).unwrap();
+    let ClientMsg::Hello(mut h) = Client::hello("f", "", "Me", "") else { panic!() };
+    h.resume = s.live().client().map(Client::resume);
+    let (resumed, events) = server.join(h).unwrap();
+    assert_eq!(resumed, peer);
+    let mut incoming = vec![Event::Welcome { info: info(Role::Guest, peer), peers: vec![] }];
+    incoming.extend(events.into_iter().filter_map(|o| match o {
+        Outgoing::To(to, m) if to == peer => Some(Event::Sync(m)),
+        _ => None,
+    }));
+    push(&script, incoming);
+    s.live_poll();
+    push(&script, relay(&script, &mut server, peer));
+    s.live_poll();
+    assert_eq!(server.document().node(frame).unwrap().name, "Ordinary main edit");
+    assert_ne!(server.document().node(rect).unwrap().name, "Branch only");
+    assert_eq!(server.state().unwrap().branches[0].status, figcraft_collab::BranchStatus::Active);
+}
+
+#[test]
+fn terminal_branch_session_failure_keeps_each_unacknowledged_review() {
+    use figcraft_collab::{BranchEvent, ServerMsg};
+    let (mut s, script) = session();
+    ok(&mut s, "collab.join", json!({"link":"figcraft://join?host=a:1&file=f&token=t"}));
+    let (mut server, peer, welcome) = serve_as(&base(), Access::Edit);
+    push(
+        &script,
+        vec![
+            Event::Welcome { info: info(Role::Guest, peer), peers: vec![] },
+            welcome,
+            Event::Sync(ServerMsg::Branch(Box::new(BranchEvent::ReviewsReady))),
+            Event::Sync(ServerMsg::Branches(vec![])),
+        ],
+    );
+    s.live_poll();
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    push(&script, relay(&script, &mut server, peer));
+    s.live_poll();
+    for name in ["Pat", "Lee"] {
+        ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":name,"note":format!("For {name}")}));
+    }
+    push(&script, vec![Event::Status(crate::live::Status::Failed { reason: "Connection ended".into() })]);
+    s.live_poll();
+    let drafts = ok(&mut s, "branch.reviewDrafts", json!({"id":id}));
+    assert_eq!(drafts.as_array().unwrap().len(), 2);
+    assert_eq!(drafts[0][1]["note"], "For Pat");
+    assert_eq!(drafts[1][1]["note"], "For Lee");
+}

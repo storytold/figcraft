@@ -117,15 +117,16 @@ fit FigCraft's architecture:
   Merging an offline or earlier-session branch whose new layers, styles, variables or comments lie
   in another id space is still refused by the app before anything is sent (see
   `crates/engine/src/sharing/branches.rs` and `crates/engine/src/sharing/live/branches.rs`).
-- **Branch reviews** sync for peers that announce both `branches` and `branch-reviews-v1`. The server announces support with `ReviewsReady`.
+- **Branch reviews** sync for peers that announce both `branches` and `branch-reviews-v2`. The server announces support with `ReviewsReady`.
   After the branch list or a branch creation, `BranchEvent::Reviews` carries that branch's
   reviewer names, decisions and notes. Editors send `BranchReq::Review` to invite a name or
   respond under their own session display name. The server broadcasts accepted decisions as
   `Reviewed` and sends `ReviewRejected` to the sender on refusal. Each branch keeps up to
   64 reviewers. Confirmed decisions survive reconnects and server restarts. After reconnecting,
   clients compare pending submissions with the server's snapshot before resending.
-  A shared merge carries the branch ID, document batch and explicit confirmation together.
-  The server checks current decisions before applying the batch and closing the branch.
+  A shared merge carries the branch ID, confirmed branch revision, document batch and explicit
+  confirmation together. The server checks the revision and current decisions before applying
+  the batch and closing the branch.
   Clients that cannot submit an atomic merge join the main document only. They can edit main
   throughout a review. The server withholds shared branches and ignores their branch requests.
   A legacy editor whose previous main-only connection cannot be verified must join fresh.
