@@ -838,6 +838,25 @@ again from each call back.
   listing each layer's intended slice file, its Theme Studio role by naming prefix, frame-relative
   bounds, centre offset and a pivot candidate for hands. Read-only: it exports no PNGs and renames
   nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
+- **Watchface layer names** (`theme-names`, API 2): checks the selected layers' names (or the
+  whole page's) against our team's naming convention for a Theme Studio handoff — the
+  `bg_`/`time_`/`date_`/`comp_`/`hand_`/`aod_`/`label_` prefixes. Check logs the findings and
+  remembers the checked scope with each layer's name for this panel/session only; the panel's
+  Fix button (there is no standalone Fix command) applies to the last Check in this
+  panel/session and renames only the suggested layers in that scope still carrying that name,
+  in one undo step. Where a layer's guid token was recorded at the Check, Fix renames it only
+  if today's token is the same one — a missing or different token counts as changed, so a
+  recreated layer reusing the id cannot rename; where no token was recorded (a legacy layer
+  or engine), the token gate is off and the name/type/geometry/membership checks decide
+  exactly as before. The `guid` field is a string hex value; a reply of any other type is
+  treated as no token, which fails closed (a recorded token then counts as changed). The
+  legacy retry is tied to the engine's exact `unknown field \`guid\`` error format: if that
+  format ever changes, the plugin does not silently degrade — Check fails and Fix counts the
+  affected layers unreadable, so nothing is wrongly renamed. At most 200 findings are logged and returned in
+  detail (the rest are counted as omitted, in the log and the result); Fix can still rename
+  omitted ones — narrow the scope and Check again to see the rest. A single finding whose own details exceed the
+  256 KiB byte budget stays omitted even then — narrowing the scope cannot display it, only
+  the counts still show it.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and
