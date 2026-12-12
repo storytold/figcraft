@@ -162,6 +162,33 @@ fn a_run_reads_the_selection_and_its_edits_are_one_undo_step() {
 }
 
 #[test]
+fn plugin_console_keeps_logs_before_traps_and_refusals_handled_by_the_guest() {
+    let mut s = Session::new();
+    let id = "org.test.console";
+    let wasm = script(&[], OnRefusal::Fail, "(call $log (i32.const 60000) (local.get $sel)) unreachable");
+    install(&mut s, manifest(id, "read", &[]), &wasm);
+    let trap = run_err(&mut s, id);
+    let other = "org.test.other";
+    let wasm = script(&[("plugin.console", json!({}))], OnRefusal::Report, "");
+    install(&mut s, manifest(other, "read", &[]), &wasm);
+    let handled = ex(&mut s, "plugin.run", json!({"id": other}));
+    let history = ex(&mut s, "plugin.console", json!({}));
+    let lines = history["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["message"], "[]");
+    assert_eq!(lines[0]["error"], false);
+    assert_eq!(lines[0]["plugin"], "Plugin org.test.console");
+    assert!(chrono::DateTime::parse_from_rfc3339(lines[0]["time"].as_str().unwrap()).is_ok());
+    assert_eq!(lines[1]["error"], true);
+    assert!(trap.contains(lines[1]["message"].as_str().unwrap()));
+    assert_eq!(lines[2]["plugin"], "Plugin org.test.other");
+    assert_eq!(lines[2]["error"], true);
+    assert_eq!(lines[2]["message"], handled["output"]);
+    ex(&mut s, "plugin.console.clear", json!({}));
+    assert_eq!(ex(&mut s, "plugin.console", json!({}))["lines"], json!([]));
+}
+
+#[test]
 fn read_only_plugins_and_allowlists_are_enforced() {
     let mut s = Session::new();
     let a = rect(&mut s, 0.0);
@@ -258,6 +285,21 @@ fn files_dialogs_history_and_plugins_are_off_limits() {
 }
 
 #[test]
+fn plugin_console_reports_a_handled_memory_growth_refusal() {
+    let mut s = Session::new();
+    let id = "org.test.grow";
+    let tail = "(call $log (i32.const 0) (i32.const 0))
+        (if (i32.ne (memory.grow (i32.const 2000)) (i32.const -1)) (then unreachable))
+        (call $log (i32.const 0) (i32.const 0))";
+    install(&mut s, manifest(id, "read", &[]), &script(&[], OnRefusal::Fail, tail));
+    ex(&mut s, "plugin.run", json!({"id": id}));
+    let history = ex(&mut s, "plugin.console", json!({}));
+    let lines = history["lines"].as_array().unwrap();
+    assert_eq!(lines.iter().map(|line| line["error"].as_bool().unwrap()).collect::<Vec<_>>(), [false, true, false]);
+    assert!(lines[1]["message"].as_str().unwrap().contains("memory limit"));
+}
+
+#[test]
 fn traps_endless_loops_and_memory_hogs_roll_back() {
     let mut s = Session::new();
     let a = rect(&mut s, 0.0);
@@ -276,6 +318,7 @@ fn traps_endless_loops_and_memory_hogs_roll_back() {
         let started = web_time::Instant::now();
         let e = run_err(&mut s, id);
         assert!(e.contains(want), "{id}: {e}");
+        assert!(s.plugins.console.back().is_some_and(|line| line.error && line.message.contains(want)));
         assert!(started.elapsed().as_secs() < 20, "{id} was stopped promptly");
         assert_eq!((layer_count(&s), undo_len(&s), s.selection()), (layers, undo, sel), "{id} rolled back");
         assert_eq!(node(&s, a).name, "Rectangle");
@@ -285,6 +328,7 @@ fn traps_endless_loops_and_memory_hogs_roll_back() {
         wat::parse_str(r#"(module (memory (export "memory") 3000) (func (export "figcraft_run") (param i32) (result i32) (i32.const 0)))"#).unwrap();
     install(&mut s, manifest("org.test.hog", "write", &[]), &hog);
     assert!(run_err(&mut s, "org.test.hog").contains("memory limit"));
+    assert!(s.plugins.console.back().is_some_and(|line| line.error && line.message.contains("memory limit")));
 }
 
 #[test]

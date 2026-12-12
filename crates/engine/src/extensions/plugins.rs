@@ -6,7 +6,7 @@
 //! layers on the canvas) are in [`crate::widgets`], installing from a server's plugin directory in
 //! [`crate::plugin_directory`]. See `docs/plugins.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use figcraft_plugin::{Instance, Limits, PluginError, RunOutput, UiChange};
@@ -16,6 +16,8 @@ use serde_json::{Map, Value, json};
 use crate::cmd::{CommandSpec, find_command};
 use crate::params::{get, num, string};
 use crate::{EngineError, Result, Session, bad, spec};
+
+use figcraft_plugin::{CONSOLE_LINES, bounded_text};
 
 pub use figcraft_plugin::{Access, MANIFEST_FILE, Manifest, Panel, Param, ParamKind, Placement};
 
@@ -41,9 +43,24 @@ pub(crate) fn persisted<S: Serializer>(list: &[InstalledPlugin], s: S) -> std::r
     s.collect_seq(list.iter().filter(|p| p.path.is_some()))
 }
 
+/// One entry in the session's plugin console, in insertion order.
+#[derive(Debug, Serialize)]
+pub struct ConsoleLine {
+    #[serde(skip)]
+    pub sequence: u64,
+    pub time: String,
+    pub plugin: String,
+    pub error: bool,
+    pub message: String,
+}
+
 /// Per-session plugin state.
 #[derive(Debug, Default)]
 pub struct Runtime {
+    pub console: VecDeque<ConsoleLine>,
+    sequence: u64,
+    /// How many times the console was cleared ([`Runtime::console_revision`]).
+    clears: u64,
     /// Modules of plugins imported without a manifest file, by plugin id.
     pub(crate) modules: HashMap<String, Arc<Vec<u8>>>,
     /// The last run (plugin id, command id, params): "Run last plugin".
@@ -76,6 +93,37 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    fn record(&mut self, plugin: &str, error: bool, message: &str) {
+        self.push(ConsoleLine {
+            sequence: 0,
+            time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            plugin: bounded_text(plugin, 256),
+            error,
+            message: bounded_text(message, figcraft_plugin::CONSOLE_MESSAGE_BYTES),
+        });
+    }
+
+    fn push(&mut self, mut line: ConsoleLine) {
+        if self.console.len() == CONSOLE_LINES {
+            self.console.pop_front();
+        }
+        self.sequence += 1;
+        line.sequence = self.sequence;
+        self.console.push_back(line);
+    }
+
+    /// Changes whenever a line is added or the console is cleared: a UI showing it redraws then.
+    pub fn console_revision(&self) -> u64 {
+        self.sequence + self.clears
+    }
+
+    /// Take `other`'s console lines (a scratch session's, in order) as this console's newest.
+    pub(crate) fn adopt_console(&mut self, other: &mut Runtime) {
+        for line in std::mem::take(&mut other.console) {
+            self.push(line);
+        }
+    }
+
     /// Plugin `id`'s open panel.
     pub fn panel(&self, id: &str) -> Option<&OpenPanel> {
         self.panels.iter().find(|o| o.manifest.id == id)
@@ -507,6 +555,11 @@ impl figcraft_plugin::Host for EngineHost<'_> {
 
     fn log(&mut self, line: &str) {
         log::info!("plugin {}: {line}", self.manifest.id);
+        self.s.plugins.record(&self.manifest.name, false, line);
+    }
+
+    fn error(&mut self, message: &str) {
+        self.s.plugins.record(&self.manifest.name, true, message);
     }
 
     fn setting(&mut self, key: &str) -> Option<String> {
@@ -710,8 +763,15 @@ pub(crate) fn limits(fuel: Option<f64>) -> Limits {
     limits
 }
 
-pub(crate) fn plugin_error(name: &str, e: PluginError) -> EngineError {
+pub(crate) fn plugin_error(s: &mut Session, name: &str, e: PluginError) -> EngineError {
+    s.plugins.record(name, true, &e.to_string());
     EngineError::Other(format!("{name}: {e}"))
+}
+
+/// Record `e`, the engine refusing what plugin `name` handed back after it returned, in the console.
+pub(crate) fn output_error(s: &mut Session, name: &str, e: EngineError) -> EngineError {
+    s.plugins.record(name, true, &e.to_string());
+    e
 }
 
 /// A plugin as `plugin.list` reports it.
@@ -752,7 +812,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, None) => return Err(bad(cmd, "pass `path` (a figcraft-plugin.json or its folder), or `manifest` and `wasm`")),
     };
-    figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| plugin_error(&manifest.name, e))?;
+    figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| plugin_error(s, &manifest.name, e))?;
     crate::plugin_team::check_manifest(&manifest).map_err(|e| bad(cmd, format!("manifest: {e}")))?;
     let mut out = describe(s, &InstalledPlugin { manifest: manifest.clone(), path: path.clone(), source: None });
     if let Some(shown) = approval(&manifest) {
@@ -870,7 +930,7 @@ pub fn run(s: &mut Session, id: &str, command: Option<&str>, params: &Value, fue
     let input = with_clock(m.api, json!({"api": m.api, "command": c.id, "params": params, "selection": s.selection()})).to_string();
     s.plugins.last = Some((m.id.clone(), c.id.clone(), params.clone()));
     let label = if m.commands.len() > 1 { format!("{}: {}", m.name, c.label.trim_end_matches(['…', '.'])) } else { m.name.clone() };
-    let mut instance = Instance::new(&wasm, &limits).map_err(|e| plugin_error(&m.name, e))?;
+    let mut instance = Instance::new(&wasm, &limits).map_err(|e| plugin_error(s, &m.name, e))?;
     let mut out = call_plugin(s, m, &label, &mut instance, &input).map_err(|(e, _)| e)?;
     match out.ui.take() {
         Some(UiChange::Show(panel)) => open_panel(s, m, (&c.id, params, label), panel, instance, None),
@@ -910,7 +970,7 @@ pub(crate) fn call_plugin(
             let mut host = EngineHost { s, manifest: m, saves: 0, requests: 0 };
             instance.call(input, &mut host).map_err(|e| {
                 usable = matches!(e, PluginError::Failed(_));
-                plugin_error(&m.name, e)
+                plugin_error(s, &m.name, e)
             })
         })
         .map_err(|e| (e, usable));
@@ -1027,6 +1087,21 @@ fn manage(s: &mut Session, p: &Value) -> Result<Value> {
     list(s, p)
 }
 
+fn console(s: &mut Session, _: &Value) -> Result<Value> {
+    Ok(json!({"lines": s.plugins.console}))
+}
+
+fn clear_console(s: &mut Session, _: &Value) -> Result<Value> {
+    s.plugins.console.clear();
+    s.plugins.clears += 1;
+    Ok(Value::Null)
+}
+
+fn open_console(s: &mut Session, _: &Value) -> Result<Value> {
+    s.request_ui("dialog.pluginConsole", Value::Null);
+    Ok(Value::Null)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         spec!(
@@ -1067,6 +1142,9 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("plugin.close", "Close plugin panel", "{id} → {closed}", false, close),
         spec!("plugins.runLast", "Run last plugin", "{}", false, run_last),
+        spec!("plugin.console", "Read plugin console", "{} → {lines: [{time, plugin, error, message}]}", false, console),
+        spec!("plugin.console.clear", "Clear plugin console", "{}", false, clear_console),
+        spec!("plugins.console", "Plugin console", "{}  opens the plugin console", false, open_console),
         spec!("plugins.manage", "Manage plugins…", "{}  opens the plugins window; returns the list like `plugin.list`", false, manage),
     ]
 }
@@ -1181,6 +1259,19 @@ mod refusal_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_console_evicts_old_entries_and_bounds_utf8_text() {
+        let mut runtime = Runtime::default();
+        let long = "界".repeat(8192);
+        runtime.record("first", false, "old");
+        for _ in 0..CONSOLE_LINES {
+            runtime.record(&long, true, &long);
+        }
+        assert_eq!(runtime.console.len(), CONSOLE_LINES);
+        assert!(runtime.console.iter().all(|line| line.error && line.plugin.len() <= 256 && line.message.len() <= 8192));
+        assert!(runtime.console.back().unwrap().message.ends_with('…'));
+    }
 
     #[test]
     fn widget_data_is_found_at_any_depth_serde_accepts() {

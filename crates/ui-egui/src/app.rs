@@ -80,6 +80,7 @@ impl FigApp {
             capture: crate::control::CaptureState::default(),
             logic_ticked: false,
             ui_frame_stamp: None,
+            console_seen: 0,
             ime: egui::ime_context::ImeContextTracker::new(),
             updates_rt: updates_ui::Runtime::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
@@ -229,6 +230,24 @@ impl FigApp {
         }
     }
 
+    /// After a window's frame: when the session's plugin console changed (a plugin ran or it was
+    /// cleared, in any window or headless), every window with the console open draws again, so an
+    /// idle one shows and announces it at once.
+    pub(crate) fn wake_consoles(&mut self, ctx: &egui::Context) {
+        let revision = self.session.plugins.console_revision();
+        if std::mem::replace(&mut self.console_seen, revision) == revision {
+            return;
+        }
+        // As in `presented_files`: the app holds the drawing window's state, its place the swapped-out one.
+        let current = self.windows.current;
+        let open = std::iter::once((current, &self.ui))
+            .chain(self.windows.list.iter().map(|w| (if w.id == current { 0 } else { w.id }, &w.pane.ui)))
+            .filter(|(_, ui)| ui.plugin_console.is_some());
+        for (window, _) in open {
+            ctx.request_repaint_of(windows::viewport(window));
+        }
+    }
+
     /// Draw the whole UI: the main window (the other windows draw themselves).
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -266,6 +285,7 @@ impl FigApp {
             windows::repaint_others(self, &ctx);
         }
         windows::show(self, &ctx);
+        self.wake_consoles(&ctx);
         // After every window drew: the music follows the timers as they stand now.
         crate::timer_music::sync(self, &ctx);
         crate::restore::keep(self, &ctx);
@@ -369,6 +389,7 @@ impl FigApp {
         // presenter), before the panels, the canvas (an open comment thread closes on Escape) and the
         // dialogs: Escape during a drag in that window ends the drag, and nothing else.
         crate::variables_panel::keys(self, &ctx);
+        crate::plugins_ui::console_keys(self, &ctx);
         if self.ui.present.is_some() || (view_only && !embed_canvas) {
             // Leaving the editor ends the way back from a main component to its instance.
             self.leave_return_to_instance();

@@ -949,6 +949,7 @@ pub struct UiState {
     pub design_map: bool,
     /// Keyboard navigation: the region with the keyboard, keyboard mode (F6, Tab).
     pub nav: a11y::Nav,
+    pub plugin_console: Option<plugins_ui::ConsoleWindow>,
     /// The Manage plugins window is open.
     pub plugins_window: bool,
     /// The Manage plugins window's tab, directory fields and pending install.
@@ -1123,6 +1124,7 @@ impl Default for UiState {
             libraries: false,
             design_map: false,
             nav: a11y::Nav::default(),
+            plugin_console: None,
             plugins_window: false,
             plugins_manage: plugins_ui::PluginsWindow::default(),
             plugin_form: None,
@@ -1249,6 +1251,8 @@ pub struct FigApp {
     logic_ticked: bool,
     /// The last frame whose UI setup ran (multi-pass frames set up once).
     ui_frame_stamp: Option<(egui::ViewportId, u64)>,
+    /// The plugin console revision the open consoles were last woken for ([`Self::wake_consoles`]).
+    console_seen: u64,
     /// IME owner/generation/change-cause state for the on-canvas text editor, per viewport.
     pub(crate) ime: egui::ime_context::ImeContextTracker,
     /// The check for a newer release and its prompt (desktop; [`updates_ui`]).

@@ -253,16 +253,17 @@ fn a_presented_prototype_shows_the_placeholder_on_its_own_copy() {
     let undo = undo_len(&s);
     // The click redraws the prototype's copy with the field empty: it shows the placeholder there.
     let mut t = crate::widgets::CopyTimers::default();
-    let (copy, _) = click_on(&s, s.doc().unwrap().clone(), w, "inc", &mut t).unwrap();
+    let shown = s.doc().unwrap().clone();
+    let (copy, _) = click_on(&mut s, shown, w, "inc", &mut t).unwrap();
     assert_eq!(field_in(&copy, w, 0), shows_placeholder());
     assert_eq!((label(&s, w), undo_len(&s)), (shows("Hi"), undo), "the file stays as it was");
     // A field typed in there takes its value on the copy alone, within its settings.
     let field = copy.node(w).unwrap().children[0];
-    assert!(set_text_on(&s, copy.clone(), field, "toolong", &mut t).unwrap_err().to_string().contains("longer than 5"));
-    let (copy, out) = set_text_on(&s, copy, field, "a\nb", &mut t).unwrap();
+    assert!(set_text_on(&mut s, copy.clone(), field, "toolong", &mut t).unwrap_err().to_string().contains("longer than 5"));
+    let (copy, out) = set_text_on(&mut s, copy, field, "a\nb", &mut t).unwrap();
     assert_eq!((out["state"]["label"].clone(), field_in(&copy, w, 0)), (json!("a b"), shows("a b")));
-    let (copy, _) = set_text_on(&s, copy, field, "", &mut t).unwrap();
+    let (copy, _) = set_text_on(&mut s, copy, field, "", &mut t).unwrap();
     assert_eq!(field_in(&copy, w, 0), shows_placeholder());
     assert_eq!((label(&s, w), state(&mut s, w), undo_len(&s)), (shows("Hi"), json!({"label": "Hi"}), undo));
-    assert!(set_text_on(&s, copy, w, "x", &mut t).is_err(), "only a field takes text");
+    assert!(set_text_on(&mut s, copy, w, "x", &mut t).is_err(), "only a field takes text");
 }

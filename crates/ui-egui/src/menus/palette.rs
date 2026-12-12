@@ -354,7 +354,7 @@ const MAX_HITS: usize = 60;
 
 /// Commands that only return data, which a palette row would drop, for automation alone; each
 /// has a command that shows the same in the app (`component.map`: `designSystem.open`).
-const DATA_ONLY: &[&str] = &["component.map"];
+const DATA_ONLY: &[&str] = &["component.map", "plugin.console"];
 
 /// Commands grouped by top-level menu, filtered by the query. Without one, the menus' items in
 /// catalog order; a search covers every command (the engine's and the UI's own, "Other" for those

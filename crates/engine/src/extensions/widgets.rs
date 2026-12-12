@@ -30,7 +30,7 @@ use web_time::Instant;
 
 use crate::cmd::CommandSpec;
 use crate::params::{id, num, string};
-use crate::plugins::{InstalledPlugin, call_plugin, close_panel, installed, limits, module_of, open_panel, plugin_error};
+use crate::plugins::{InstalledPlugin, call_plugin, close_panel, installed, limits, module_of, open_panel, output_error, plugin_error};
 use crate::{Result, Session, bad, spec};
 
 /// Layer data FigCraft keeps for widgets starts with this; plugins can't write it.
@@ -304,19 +304,19 @@ fn callback(s: &mut Session, p: &InstalledPlugin, w: NodeId, event: Option<Value
         m.api,
         json!({"api": m.api, "command": "widget", "params": {}, "selection": s.selection(), "widget": {"id": w, "state": state, "event": event}}),
     );
-    let mut instance = Instance::new(&wasm, &limits(fuel)).map_err(|e| plugin_error(&m.name, e))?;
+    let mut instance = Instance::new(&wasm, &limits(fuel)).map_err(|e| plugin_error(s, &m.name, e))?;
     let mut out = call_plugin(s, m, &m.name, &mut instance, &input.to_string()).map_err(|(e, _)| e)?;
-    match out.widget.take() {
-        Some(r) if m.api < 4 && r.uses_api_4() => return Err(bad("widget.render", format!("{}: fields and menus need plugin API 4", m.name))),
-        Some(r) if m.api < 6 && r.uses_api_6() => return Err(bad("widget.render", format!("{}: lines and SVG need plugin API 6", m.name))),
+    let drawn = match out.widget.take() {
+        Some(r) if m.api < 4 && r.uses_api_4() => Err(bad("widget.render", format!("{}: fields and menus need plugin API 4", m.name))),
+        Some(r) if m.api < 6 && r.uses_api_6() => Err(bad("widget.render", format!("{}: lines and SVG need plugin API 6", m.name))),
         Some(r) if m.api < 14 && r.uses_api_14() => {
-            return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)));
+            Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)))
         }
-        Some(r) => build(s, &m.id, w, &r)?,
-        None if inserting => return Err(bad("widget.insert", format!("{} drew no widget", m.name))),
-        None => {}
-    }
-    schedule(s, m, w, std::mem::take(&mut out.timers))?;
+        Some(r) => build(s, &m.id, w, &r),
+        None if inserting => Err(bad("widget.insert", format!("{} drew no widget", m.name))),
+        None => Ok(()),
+    };
+    drawn.and_then(|()| schedule(s, m, w, std::mem::take(&mut out.timers))).map_err(|e| output_error(s, &m.name, e))?;
     // API 5: a widget can open its plugin's panel (an older one's `ui_show` is ignored, as before);
     // the module stays loaded for the panel's callbacks, which can redraw this widget.
     match out.ui.take() {
@@ -347,13 +347,14 @@ pub(crate) fn panel_callback(
             usable = u;
             e
         })?;
-        if let Some(r) = out.widget.take() {
-            if m.api < 14 && r.uses_api_14() {
-                return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)));
+        let drawn = match out.widget.take() {
+            Some(r) if m.api < 14 && r.uses_api_14() => {
+                Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)))
             }
-            build(s, &m.id, w, &r)?;
-        }
-        schedule(s, m, w, std::mem::take(&mut out.timers))?;
+            Some(r) => build(s, &m.id, w, &r),
+            None => Ok(()),
+        };
+        drawn.and_then(|()| schedule(s, m, w, std::mem::take(&mut out.timers))).map_err(|e| output_error(s, &m.name, e))?;
         Ok(out)
     })
     .map_err(|e| (e, usable))
@@ -680,6 +681,15 @@ fn copy_session(s: &Session, doc: Document, timers: &CopyTimers) -> Session {
     scratch
 }
 
+/// Run `f` on a [`copy_session`] of `doc`. What its plugin logged or failed with joins `s`'s
+/// console whether or not it succeeded; the copy's edits stay in the returned scratch session.
+fn on_copy<T>(s: &mut Session, doc: Document, timers: &CopyTimers, f: impl FnOnce(&mut Session) -> Result<T>) -> (Session, Result<T>) {
+    let mut scratch = copy_session(s, doc, timers);
+    let out = f(&mut scratch);
+    s.plugins.adopt_console(&mut scratch.plugins);
+    (scratch, out)
+}
+
 /// The copy back from `scratch`, and in `timers` its timers that fire while presenting.
 fn copy_back(mut scratch: Session, timers: &mut CopyTimers) -> Result<Document> {
     prune_timers(&mut scratch);
@@ -691,9 +701,9 @@ fn copy_back(mut scratch: Session, timers: &mut CopyTimers) -> Result<Document> 
 /// Fire the due timers of a prototype's copy `doc` (`timers`, as [`click_on`] left them), as
 /// `widget.fireTimers` does while presenting, on the copy only. Returns the copy and what fired
 /// (`[{id, timer, state…} | {id, timer, error}]`).
-pub fn fire_on(s: &Session, doc: Document, timers: &mut CopyTimers) -> Result<(Document, Vec<Value>)> {
-    let mut scratch = copy_session(s, doc, timers);
-    let r = fire_timers(&mut scratch, &json!({"presenting": true})).inspect_err(|_| {
+pub fn fire_on(s: &mut Session, doc: Document, timers: &mut CopyTimers) -> Result<(Document, Vec<Value>)> {
+    let (scratch, r) = on_copy(s, doc, timers, |scratch| fire_timers(scratch, &json!({"presenting": true})));
+    let r = r.inspect_err(|_| {
         // One call back each, even when it couldn't be made.
         let now = Instant::now();
         timers.0.retain(|t| t.due > now);
@@ -932,9 +942,9 @@ fn menu(s: &mut Session, p: &Value) -> Result<Value> {
 /// document as the callback left it (on failure the caller keeps its copy as it was) and what
 /// `widget.click` returns. `timers` are the copy's: the timers the callback asks for that fire
 /// while presenting join them, for [`fire_on`] (on failure they stay as they were).
-pub fn click_on(s: &Session, doc: Document, id: NodeId, target: &str, timers: &mut CopyTimers) -> Result<(Document, Value)> {
-    let mut scratch = copy_session(s, doc, timers);
-    let out = click(&mut scratch, &json!({"id": id, "target": target}))?;
+pub fn click_on(s: &mut Session, doc: Document, id: NodeId, target: &str, timers: &mut CopyTimers) -> Result<(Document, Value)> {
+    let (scratch, out) = on_copy(s, doc, timers, |scratch| click(scratch, &json!({"id": id, "target": target})));
+    let out = out?;
     Ok((copy_back(scratch, timers)?, out))
 }
 
@@ -943,10 +953,10 @@ pub fn click_on(s: &Session, doc: Document, id: NodeId, target: &str, timers: &m
 /// `widget.setText` (the value is checked against the field's settings and the plugin is called
 /// back), but nothing reaches the session's documents and there is no undo step. `timers` are the
 /// copy's, as for [`click_on`].
-pub fn set_text_on(s: &Session, doc: Document, id: NodeId, value: &str, timers: &mut CopyTimers) -> Result<(Document, Value)> {
+pub fn set_text_on(s: &mut Session, doc: Document, id: NodeId, value: &str, timers: &mut CopyTimers) -> Result<(Document, Value)> {
     let (w, field) = field_of(&doc, id).ok_or_else(|| bad("widget.setText", format!("{id} isn't a widget's field")))?;
-    let mut scratch = copy_session(s, doc, timers);
-    let out = set_text(&mut scratch, &json!({"id": w, "field": field, "value": value}))?;
+    let (scratch, out) = on_copy(s, doc, timers, |scratch| set_text(scratch, &json!({"id": w, "field": field, "value": value})));
+    let out = out?;
     Ok((copy_back(scratch, timers)?, out))
 }
 
