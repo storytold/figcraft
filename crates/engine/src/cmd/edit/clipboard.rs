@@ -354,9 +354,9 @@ pub fn paste_into(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>) -> Re
 
 /// [`paste_into`]. With `as_variants`, copied variants pasted into `parent`, their own set, are
 /// deep copies (new variants, as Duplicate makes) and the set grows to hold them. Only a plain
-/// paste with that set, or a layer in it, selected asks for this; every other paste of a copied
-/// main, into another set too, still makes an instance. With `mains_as_instances`, mains copied
-/// inside the layers also paste as instances of the originals, within the file they were copied in.
+/// paste with that set itself selected asks for this; every other paste of a copied main, into
+/// another set too, still makes an instance. With `mains_as_instances`, mains copied inside the
+/// layers also paste as instances of the originals, within the file they were copied in.
 fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_variants: bool, mains_as_instances: bool) -> Result<Vec<NodeId>> {
     let clip = s.clipboard.clone();
     if clip.nodes.is_empty() {
@@ -520,10 +520,7 @@ fn paste_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let placed = id(p, "parent").is_some() || num(p, "x").is_some() || num(p, "y").is_some();
     let Some(list) = get(p, "targets") else {
         let sel = s.selection();
-        let many = !placed
-            && sel.len() > 1
-            && variants_target(s, doc, p, &sel, copy_local).is_none()
-            && sel.iter().all(|i| pastes_into(s, doc, *i, copy_local));
+        let many = !placed && sel.len() > 1 && sel.iter().all(|i| pastes_into(s, doc, *i, copy_local));
         return Ok(if many { sel } else { Vec::new() });
     };
     if placed {
@@ -587,12 +584,6 @@ fn pastes_into(s: &Session, doc: &Document, i: NodeId, copy_local: bool) -> bool
         && (!copy_local || !s.clipboard.copied_components.iter().any(|root| doc.is_ancestor(*root, i)))
 }
 
-/// The set copied variants paste into as new variants: a plain paste with the selection inside it.
-fn variants_target(s: &Session, doc: &Document, p: &Value, sel: &[NodeId], copy_local: bool) -> Option<NodeId> {
-    copied_variants_set(doc, &s.clipboard.nodes)
-        .filter(|set| copy_local && id(p, "parent").is_none() && !sel.is_empty() && sel.iter().all(|i| doc.is_ancestor(*set, *i)))
-}
-
 /// One paste: into `parent`, else the selected frame, else next to the one selected layer or on the page.
 fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
     let page = s.page()?;
@@ -601,7 +592,10 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
     let sel = s.selection();
     let doc = s.doc()?;
     let copy_local = s.ds()?.uid == s.clipboard.source_doc;
-    let variants_set = variants_target(s, doc, p, &sel, copy_local);
+    let copied_set = copy_local.then(|| copied_variants_set(doc, &s.clipboard.nodes)).flatten();
+    let has_point = num(p, "x").is_some() || num(p, "y").is_some();
+    let variants_set = copied_set.filter(|set| id(p, "parent").is_none() && !has_point && sel == [*set]);
+    let variant_at_point = copied_set.is_some_and(|set| id(p, "parent").is_none() && has_point && sel == [set]);
     // Where the copied variants are now, not where they were copied: the set may have moved since.
     let below_the_variants = variants_set.and_then(|set| {
         let copied: Vec<NodeId> = s.clipboard.nodes.iter().map(|(root, _)| *root).collect();
@@ -609,9 +603,11 @@ fn paste_once(s: &mut Session, p: &Value) -> Result<Vec<NodeId>> {
         let bottom = doc.node(set)?.children.iter().filter_map(|c| doc.world_bounds(*c)).map(|r| r.y1).reduce(f64::max)?;
         Some((left, bottom + 20.0))
     });
-    let target = id(p, "parent").or(variants_set).or_else(|| sel.first().copied().filter(|i| sel.len() == 1 && pastes_into(s, doc, *i, copy_local)));
+    let target = id(p, "parent")
+        .or(variants_set)
+        .or_else(|| (!variant_at_point).then(|| sel.first().copied().filter(|i| sel.len() == 1 && pastes_into(s, doc, *i, copy_local))).flatten());
     // One layer selected that isn't a frame target: the copy joins its parent, just above it (#2355).
-    let sibling_of = if target.is_none() && id(p, "parent").is_none() { sibling_anchor(s, &sel, copy_local) } else { None };
+    let sibling_of = if !variant_at_point && target.is_none() && id(p, "parent").is_none() { sibling_anchor(s, &sel, copy_local) } else { None };
     let target = target.or_else(|| sibling_of.and_then(|i| doc.node(i).and_then(|n| n.parent)));
     let parent = target.unwrap_or(page);
     let at = match (num(p, "x"), num(p, "y")) {
