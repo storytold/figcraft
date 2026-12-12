@@ -176,6 +176,7 @@ fn a_locked_containers_objects_say_locked_and_clipped_ones_are_not_read() {
     ex(&mut s, "board.sticky", json!({"x": 40, "y": 40, "text": "Inside", "parent": f}));
     let out = ex(&mut s, "board.sticky", json!({"x": 40, "y": 40, "text": "Outside", "parent": f}))["id"].clone();
     ex(&mut s, "node.set", json!({"id": out, "props": {"x": 1000, "y": 1000}}));
+    ex(&mut s, "board.connector", json!({"from": {"x": 2000, "y": 0}, "to": out, "style": "straight", "label": "Link"}));
     ex(&mut s, "node.set", json!({"ids": [f], "props": {"clip": true, "locked": true}}));
 
     let mut u = Ui::new(s);
@@ -184,4 +185,21 @@ fn a_locked_containers_objects_say_locked_and_clipped_ones_are_not_read() {
     let said = named(&t, "Inside").1.description().unwrap_or_default();
     assert!(said.contains("locked"), "a locked frame's sticky is locked too: {said:?}");
     assert!(!t.iter().any(|(_, n)| n.label() == Some("Outside") && n.role() == Role::Note), "a sticky clipped away isn't read");
+    let ends = named(&t, "Link").1.description().unwrap_or_default();
+    assert!(!ends.contains("Outside"), "a connector doesn't read a clipped-away end's text: {ends:?}");
+}
+
+#[test]
+fn level_connectors_read_left_to_right() {
+    let mut s = Session::new();
+    ex(&mut s, "file.newBoard", json!({"name": "Ideas"}));
+    // The right one first, so creation order alone would read it first.
+    ex(&mut s, "board.connector", json!({"from": {"x": 600, "y": 100}, "to": {"x": 900, "y": 100}, "style": "straight", "label": "East"}));
+    ex(&mut s, "board.connector", json!({"from": {"x": 0, "y": 100}, "to": {"x": 300, "y": 100}, "style": "straight", "label": "West"}));
+
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let t = tree(&mut u);
+    let top = parent_of(&t, named(&t, "West").0);
+    assert_eq!(order(&t, top, &["West", "East"]), ["West", "East"]);
 }

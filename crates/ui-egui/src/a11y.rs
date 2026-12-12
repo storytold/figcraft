@@ -1197,7 +1197,7 @@ fn board_object(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, n: &figc
         (Some(BoardItem::CodeBlock { language }), _) => (Role::Code, tr("Code block"), tr(language.label()).to_string()),
         (Some(BoardItem::Connector(c)), _) => {
             let end = |e: &End| match e {
-                End::Node { node, .. } if !is_shown(doc, *node) => tr("a hidden object").to_string(),
+                End::Node { node, .. } if !is_shown(doc, *node) || shown_bounds(doc, *node).is_none() => tr("a hidden object").to_string(),
                 End::Node { node, .. } => {
                     Some(shown_text(doc, *node)).filter(|t| !t.is_empty()).or_else(|| doc.node(*node).map(|n| n.name.clone())).unwrap_or_default()
                 }
@@ -1242,7 +1242,7 @@ fn is_shown(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> bool {
 }
 
 /// `items` in reading order: rows top to bottom, each left to right. An item whose top is above the
-/// middle of every item already in its row reads in that row, so a sticky a little lower than the
+/// middle of (or level with the top of) every item already in its row reads in that row, so a sticky a little lower than the
 /// one beside it still reads after it, while two stickies one above the other stay in separate rows
 /// even when a tall object beside them spans both.
 fn reading_order<T>(mut items: Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)>) -> Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)> {
@@ -1250,7 +1250,10 @@ fn reading_order<T>(mut items: Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect
     let mut rows: Vec<Vec<_>> = vec![];
     for item in items {
         match rows.last_mut() {
-            Some(row) if row.iter().all(|f: &(_, _, figcraft_geom::Rect)| item.2.y0 < (f.2.y0 + f.2.y1) / 2.0) => row.push(item),
+            // Same top: same row, even with no height (a straight connector).
+            Some(row) if row.iter().all(|f: &(_, _, figcraft_geom::Rect)| item.2.y0 < (f.2.y0 + f.2.y1) / 2.0 || item.2.y0 == f.2.y0) => {
+                row.push(item)
+            }
             _ => rows.push(vec![item]),
         }
     }
