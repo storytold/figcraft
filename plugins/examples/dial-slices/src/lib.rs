@@ -25,8 +25,8 @@ type Bounds = (f64, f64, f64, f64);
 
 /// One `node.get` as this plugin reads it: (name, type, local bounds, child ids,
 /// stroke weight, stroke align, effects, stroke sides, clip, visible, is-mask,
-/// show-mask, draws-nothing).
-type NodeRead = (String, String, Option<Bounds>, Vec<u64>, Option<f64>, Option<String>, Value, Value, Option<bool>, bool, bool, bool, bool);
+/// show-mask, draws-nothing, paint-unknown).
+type NodeRead = (String, String, Option<Bounds>, Vec<u64>, Option<f64>, Option<String>, Value, Value, Option<bool>, bool, bool, bool, bool, bool);
 
 /// One engine command call, as a function: the real host call in production, a
 /// fake in tests.
@@ -100,7 +100,12 @@ fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
     let sides_positive = node["strokeSides"].as_array().is_some_and(|a| a.iter().any(|v| v.as_f64().is_some_and(|w| w > 0.0)));
     let stroke_shows = paints("strokes") && (stroke_weight.is_some_and(|w| w > 0.0) || sides_positive);
     let effects_show = node["effects"].as_array().is_some_and(|a| a.iter().any(|e| e["visible"].as_bool() != Some(false)));
-    let draws_nothing = kids.is_empty() && !paints("fills") && !stroke_shows && !effects_show;
+    // Region-/run-painted kinds can paint without any node-level fill paint
+    // (the host serializes only the node's own paints into `fills`): their
+    // paint cannot be ruled out from plugin-readable fields, so they are never
+    // classified paintless — they stay in unions, flagged unreliable.
+    let paint_unknown = matches!(node["type"].as_str(), Some("VECTOR" | "TEXT" | "BOOLEAN_OPERATION")) && !paints("fills");
+    let draws_nothing = kids.is_empty() && !paint_unknown && !paints("fills") && !stroke_shows && !effects_show;
     Ok((
         node["name"].as_str().unwrap_or_default().to_string(),
         node["type"].as_str().unwrap_or_default().to_string(),
@@ -115,6 +120,7 @@ fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
         node["isMask"].as_bool().unwrap_or(false),
         node["showMask"].as_bool().unwrap_or(false),
         draws_nothing,
+        paint_unknown,
     ))
 }
 
@@ -412,7 +418,7 @@ fn collect_layers(
             break;
         }
         *budget -= 1;
-        let (name, ty, bounds, kids, stroke_weight, stroke_align, effects, sides, clip, visible, is_mask, show_mask, draws_nothing) =
+        let (name, ty, bounds, kids, stroke_weight, stroke_align, effects, sides, clip, visible, is_mask, show_mask, draws_nothing, paint_unknown) =
             read_node(engine, id)?;
         let rel = match (root.bounds, bounds) {
             (Some((fx, fy, _, _)), Some((x, y, w, h))) => Some((x - fx, y - fy, w, h)),
@@ -421,7 +427,7 @@ fn collect_layers(
         let (tight, placement_reliable) = match rel {
             Some(local) => {
                 let (tight, reliable) = tight_estimate(local, &ty, stroke_weight, stroke_align.as_deref(), &sides, clip, &effects);
-                (Some(tight), reliable)
+                (Some(tight), reliable && !paint_unknown)
             }
             None => (None, false),
         };
@@ -469,6 +475,12 @@ fn collect_layers(
     for i in (0..layers.len()).rev() {
         let kid_idxs: &[usize] = children_of.get(&i).map_or(&[], Vec::as_slice);
         complete[i] = !incomplete.contains(&i) && kid_idxs.iter().all(|&j| complete[j]);
+        // Completeness applies before every early exit below (empty union,
+        // clipped frame): a cut-short container is unreliable even when the
+        // children that did arrive contribute nothing visible.
+        if !complete[i] {
+            layers[i].placement_reliable = false;
+        }
         if kid_idxs.is_empty() {
             if !complete[i] {
                 layers[i].placement_reliable = false;
@@ -489,6 +501,14 @@ fn collect_layers(
         let mut mask_reliable = true;
         let mut contributors_reliable = true;
         for &j in kid_idxs {
+            if is_masks[j] && !visibles[j] {
+                // An invisible mask still ends the run (exporter paint_runs:
+                // a run reaches up to the next mask, visible or not) — the
+                // following siblings are unmasked again.
+                mask_rect = None;
+                mask_shown = false;
+                continue;
+            }
             if !visibles[j] {
                 continue;
             }
@@ -499,7 +519,10 @@ fn collect_layers(
                 // still stands as an approximation).
                 mask_shown = show_masks[j];
                 mask_rect = layers[j].tight;
-                if !matches!(layers[j].ty.as_str(), "RECTANGLE" | "FRAME") {
+                // The mask's own reliability propagates: a container consumed
+                // as a mask (e.g. an unclipped frame made unreliable by an
+                // ellipse mask inside it) cannot lend reliability upstream.
+                if !matches!(layers[j].ty.as_str(), "RECTANGLE" | "FRAME") || !layers[j].placement_reliable {
                     mask_reliable = false;
                 }
                 if mask_shown && let Some(mask_bounds) = mask_rect {
@@ -845,6 +868,67 @@ mod tests {
                 kids.insert(70, vec![71, 72]);
                 extras.insert(71, figcraft_plugin_sdk::json!({"isMask": true, "showMask": false}));
             }
+            14 => {
+                // Region-painted vector beside a filled rect: the vector has no
+                // node-level fills, so paint cannot be ruled out.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(70, ("cluster".to_string(), "GROUP".to_string(), (100.0, 200.0, 120.0, 10.0)));
+                nodes.insert(71, ("comp_a".to_string(), "RECTANGLE".to_string(), (100.0, 200.0, 10.0, 10.0)));
+                nodes.insert(72, ("vec_art".to_string(), "VECTOR".to_string(), (200.0, 200.0, 20.0, 10.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![70]);
+                kids.insert(70, vec![71, 72]);
+                extras.insert(72, figcraft_plugin_sdk::json!({"fills": []}));
+            }
+            15 => {
+                // Visible mask, invisible mask, then a 60px rect: the invisible
+                // mask ends the first run, so the rect contributes unclipped.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(70, ("cluster".to_string(), "GROUP".to_string(), (110.0, 210.0, 100.0, 100.0)));
+                nodes.insert(71, ("mask_a".to_string(), "RECTANGLE".to_string(), (115.0, 215.0, 20.0, 20.0)));
+                nodes.insert(72, ("mask_b".to_string(), "RECTANGLE".to_string(), (115.0, 215.0, 20.0, 20.0)));
+                nodes.insert(73, ("comp_steps".to_string(), "RECTANGLE".to_string(), (115.0, 215.0, 60.0, 60.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![70]);
+                kids.insert(70, vec![71, 72, 73]);
+                extras.insert(71, figcraft_plugin_sdk::json!({"isMask": true, "showMask": false}));
+                extras.insert(72, figcraft_plugin_sdk::json!({"isMask": true, "showMask": false, "visible": false}));
+            }
+            16 => {
+                // Outer group 80 consumed under frame-mask 70, which itself holds
+                // an ellipse mask (71) over rect 72 — 70 ends unreliable, and the
+                // group must inherit that through the mask reliability.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(80, ("outer".to_string(), "GROUP".to_string(), (110.0, 210.0, 100.0, 100.0)));
+                nodes.insert(70, ("mask_frame".to_string(), "FRAME".to_string(), (115.0, 215.0, 50.0, 50.0)));
+                nodes.insert(71, ("mask_oval".to_string(), "ELLIPSE".to_string(), (120.0, 220.0, 20.0, 20.0)));
+                nodes.insert(72, ("comp_a".to_string(), "RECTANGLE".to_string(), (120.0, 220.0, 40.0, 40.0)));
+                nodes.insert(73, ("comp_b".to_string(), "RECTANGLE".to_string(), (115.0, 215.0, 60.0, 60.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![80]);
+                kids.insert(80, vec![70, 73]);
+                kids.insert(70, vec![71, 72]);
+                extras.insert(70, figcraft_plugin_sdk::json!({"isMask": true, "showMask": false}));
+                extras.insert(71, figcraft_plugin_sdk::json!({"isMask": true, "showMask": false}));
+            }
+            17 => {
+                // Cap cut after an invisible child: 9,998 fillers, group 70, its
+                // invisible child 71 (the 10,000th layer), then rect 72 unvisited.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(70, ("cluster".to_string(), "GROUP".to_string(), (110.0, 210.0, 50.0, 50.0)));
+                nodes.insert(71, ("ghost".to_string(), "RECTANGLE".to_string(), (115.0, 215.0, 10.0, 10.0)));
+                nodes.insert(72, ("comp_steps".to_string(), "RECTANGLE".to_string(), (130.0, 230.0, 10.0, 10.0)));
+                let mut top: Vec<u64> = Vec::new();
+                for id in 1000..10998u64 {
+                    nodes.insert(id, (format!("r{id}"), "RECTANGLE".to_string(), (0.0, 0.0, 5.0, 5.0)));
+                    top.push(id);
+                }
+                top.push(70);
+                kids.insert(77, vec![60]);
+                kids.insert(60, top);
+                kids.insert(70, vec![71, 72]);
+                extras.insert(71, figcraft_plugin_sdk::json!({"visible": false}));
+            }
             _ => {
                 // The selected dial frame (mode 0).
                 nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
@@ -1153,6 +1237,51 @@ mod tests {
             let layer = layers.iter().find(|l| l["layer"] == name).expect("container layer");
             assert_eq!(layer["placementReliable"], false, "{name} was cut short by the cap");
         }
+    }
+
+    #[test]
+    fn a_region_painted_vector_stays_in_the_union_unreliable() {
+        let _guard = test_lock();
+        fake_seed(14);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layers = saved_json()["frames"][0]["layers"].as_array().expect("layers array").clone();
+        let group = layers.iter().find(|l| l["layer"] == "cluster").expect("group layer");
+        assert_eq!(group["tightBoundsEstimate"]["x"], 0.0);
+        assert_eq!(group["tightBoundsEstimate"]["width"], 120.0, "the vector paints to x=120");
+        assert_eq!(group["placementReliable"], false, "region paint cannot be ruled out from node fills");
+    }
+
+    #[test]
+    fn an_invisible_mask_ends_the_run() {
+        let _guard = test_lock();
+        fake_seed(15);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layers = saved_json()["frames"][0]["layers"].as_array().expect("layers array").clone();
+        let group = layers.iter().find(|l| l["layer"] == "cluster").expect("group layer");
+        assert_eq!(group["tightBoundsEstimate"]["width"], 60.0, "the rect after the invisible mask contributes unclipped");
+        assert_eq!(group["placementReliable"], true);
+    }
+
+    #[test]
+    fn a_masks_reliability_propagates_to_its_container() {
+        let _guard = test_lock();
+        fake_seed(16);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layers = saved_json()["frames"][0]["layers"].as_array().expect("layers array").clone();
+        let outer = layers.iter().find(|l| l["layer"] == "outer").expect("outer group");
+        assert_eq!(outer["tightBoundsEstimate"]["width"], 50.0);
+        assert_eq!(outer["placementReliable"], false, "the unreliable ellipse-masked frame lends no reliability");
+    }
+
+    #[test]
+    fn a_cap_cut_after_an_invisible_child_marks_the_group_unreliable() {
+        let _guard = test_lock();
+        fake_seed(17);
+        let result = run_fake(fake_engine, fake_save, &[60], true);
+        assert_eq!(result["truncated"].as_bool(), Some(true));
+        let layers = saved_json()["frames"][0]["layers"].as_array().expect("layers array").clone();
+        let group = layers.iter().find(|l| l["layer"] == "cluster").expect("group layer");
+        assert_eq!(group["placementReliable"], false, "the unvisited rect makes the group incomplete");
     }
 
     #[test]
