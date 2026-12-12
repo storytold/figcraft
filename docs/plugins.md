@@ -831,11 +831,11 @@ The host calls the usual entry point with `command: "codegen"`, one id in `selec
 layer's `node.get` data in `params.layer`. Return the snippet as a JSON string (in the Rust SDK,
 `Ok(json!(text))`). Each callback starts with fresh memory and an instruction budget. The
 generator can read its input and return text. Engine commands, settings, files and network
-requests are unavailable during generation. The panel shows a generation error if the call fails.
+requests are unavailable during generation. The panel shows a generation error if the call fails. Long snippets end with an ellipsis in the preview. Copy and `inspect.code` return the full snippet.
 
 For automation, `inspect.code {"listLanguages": true}` returns language ids and labels, including
 each generator's extension. Pass its id as `language`, for example
-`{"language": "plugin:org.figcraft.examples.export-names"}`. A unique language label also works if it does not name a built-in language. Supply `id` to inspect a specific layer.
+`{"language": "plugin:org.figcraft.examples.export-names"}`. A unique language label also works unless it names a built-in language or begins with `plugin:`. For either case, use the generator’s listed ID. Supply `id` to inspect a specific layer.
 
 ### Writing your own plugin
 

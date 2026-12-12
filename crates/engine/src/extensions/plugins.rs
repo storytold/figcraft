@@ -295,7 +295,7 @@ fn own_asset(s: &Session, m: &Manifest, name: &str) -> std::result::Result<(std:
     };
     let assets = folder.join(crate::plugin_directory::ASSETS);
     let file = assets.join(name);
-    let own = app_installed(s, p, &file);
+    let own = app_installed(s.plugins.install_dir.as_deref(), p, &file);
     let linked = |path: &std::path::Path| crate::file_access::link_metadata(path).is_ok_and(|m| m.is_symlink());
     if as_app(own, || linked(&assets) || linked(&file)) {
         return Err(format!("`{name}` is a link: {} can only use files in its own folder", m.name));
@@ -329,8 +329,8 @@ pub fn icon(s: &Session, id: &str) -> Option<PluginIcon> {
 
 /// Whether `file` of plugin `p` lies in the app's own install folder (a plugin installed from a
 /// directory), not among the files automation roots confine.
-fn app_installed(s: &Session, p: &InstalledPlugin, file: &std::path::Path) -> bool {
-    p.source.is_some() && s.plugins.install_dir.as_deref().is_some_and(|d| crate::file_access::within_app_folder(file, d))
+fn app_installed(install_dir: Option<&std::path::Path>, p: &InstalledPlugin, file: &std::path::Path) -> bool {
+    p.source.is_some() && install_dir.is_some_and(|d| crate::file_access::within_app_folder(file, d))
 }
 
 /// Run `f` past automation roots when `own` (the app's own files), else confined as usual.
@@ -676,23 +676,28 @@ pub(crate) fn module_file(manifest_file: &std::path::Path, m: &Manifest) -> Resu
 /// The module of an installed plugin: from the session, else read again from disk (so a rebuilt
 /// development plugin runs its new code).
 pub(crate) fn module_of(s: &Session, p: &InstalledPlugin) -> Result<Arc<Vec<u8>>> {
-    if let Some(m) = s.plugins.modules.get(&p.manifest.id) {
-        return Ok(m.clone());
+    load_module(s.plugins.modules.get(&p.manifest.id).cloned(), s.plugins.install_dir.as_deref(), p)
+}
+
+/// Load from a snapshot of the install, including when a generator runs on a worker.
+pub(crate) fn load_module(memory: Option<Arc<Vec<u8>>>, install_dir: Option<&std::path::Path>, p: &InstalledPlugin) -> Result<Arc<Vec<u8>>> {
+    if let Some(m) = memory {
+        return Ok(m);
     }
     let Some(path) = &p.path else {
         return Err(EngineError::Other(format!("{} was imported without a manifest file: import it again", p.manifest.name)));
     };
-    module_from_disk(s, p, path)
+    module_from_disk(install_dir, p, path)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn module_from_disk(s: &Session, p: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
+fn module_from_disk(install_dir: Option<&std::path::Path>, p: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
     let file = std::path::Path::new(path);
-    as_app(app_installed(s, p, file), || module_file(file, &p.manifest).map(Arc::new))
+    as_app(app_installed(install_dir, p, file), || module_file(file, &p.manifest).map(Arc::new))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn module_from_disk(_: &Session, _: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
+fn module_from_disk(_: Option<&std::path::Path>, _: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
     Err(EngineError::Other(format!("{path}: there are no files in the browser")))
 }
 

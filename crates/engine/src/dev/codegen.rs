@@ -58,16 +58,27 @@ pub fn plugin_languages(s: &crate::Session) -> impl Iterator<Item = (&str, &figc
 /// A short budget keeps an automatic callback responsive when a generator loops.
 const CODEGEN_FUEL: u64 = 10_000_000;
 
-/// Generate code for one inspected layer and return its file extension alongside the text.
-pub fn plugin_code(s: &crate::Session, id: NodeId, plugin_id: &str) -> crate::Result<(String, String)> {
+/// Snapshot the document and installation. Loading the module, inspecting the layer and
+/// creating its metered sandbox all happen when the caller runs the job.
+pub fn plugin_code_job(
+    s: &crate::Session,
+    id: NodeId,
+    plugin_id: &str,
+) -> crate::Result<impl FnOnce() -> crate::Result<(String, String)> + Send + 'static + use<>> {
     let cmd = "inspect.code";
     let plugin = crate::plugins::validated_install(s, cmd, plugin_id)?;
-    let generator = plugin.manifest.codegen.as_ref().ok_or_else(|| bad(cmd, "plugin has no code generator"))?;
-    let bytes = crate::plugins::module_of(s, &plugin)?;
-    let layer = crate::inspect::node_json(s.doc()?, id, 0);
-    let limits = figcraft_plugin::Limits { fuel: CODEGEN_FUEL, ..Default::default() };
-    let code = figcraft_plugin::generate_code(&bytes, layer, &limits).map_err(|e| crate::plugins::plugin_error(&plugin.manifest.name, e))?;
-    Ok((code, generator.extension.clone()))
+    let doc = s.ds()?.doc.clone();
+    let memory = s.plugins.modules.get(plugin_id).cloned();
+    let install_dir = s.plugins.install_dir.clone();
+    let roots = crate::file_access::current();
+    Ok(move || {
+        let generator = plugin.manifest.codegen.as_ref().ok_or_else(|| bad(cmd, "plugin has no code generator"))?;
+        let bytes = crate::file_access::confined(roots.as_ref(), || crate::plugins::load_module(memory, install_dir.as_deref(), &plugin))?;
+        let layer = crate::inspect::node_json(&doc, id, 0);
+        let limits = figcraft_plugin::Limits { fuel: CODEGEN_FUEL, ..Default::default() };
+        let code = figcraft_plugin::generate_code(&bytes, layer, &limits).map_err(|e| crate::plugins::plugin_error(&plugin.manifest.name, e))?;
+        Ok((code, generator.extension.clone()))
+    })
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -112,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         id
                     }
                 };
-                let (code, extension) = plugin_code(s, id, plugin_id)?;
+                let (code, extension) = plugin_code_job(s, id, plugin_id)?()?;
                 return Ok(json!({"code": code, "language": format!("plugin:{plugin_id}"), "extension": extension, "connected": false}));
             };
             let connected = crate::code_connect::link(doc, id, lang).is_some();

@@ -1,8 +1,19 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use super::menu::{menu_item, menu_popup, row};
 use super::{
     Align2, Color32, CornerRadius, Document, ExportFormat, ExportSetting, FigApp, Icon, Id, NodeId, PAD, Paint, Rect, Sense, Stroke, Tip, Tokens, Ui,
     a11y, icons, pos2, regular, semibold, tr, trf, vec2, widgets,
 };
+
+/// Limit layout work while keeping the original text available to copy.
+fn snippet_preview(text: &str, max_bytes: usize) -> Cow<'_, str> {
+    if text.len() <= max_bytes {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(format!("{}…", &text[..text.floor_char_boundary(max_bytes)]))
+}
 
 /// One group of inspected properties: label, value (with a swatch for colours) and the style or
 /// variable it comes from. Clicking a row copies its value.
@@ -283,10 +294,11 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     });
     let label = plugin.as_ref().map_or(lang.label(), |(_, label)| label.as_str());
     let played = if plugin.is_none() { crate::dev_mode::playground_section(app, ui, &doc, first, lang) } else { None };
-    let generated = plugin.as_ref().map(|(id, _)| crate::dev_mode::plugin_code(app, first, id)).transpose();
+    let generated = plugin.as_ref().and_then(|(id, _)| crate::dev_mode::plugin_code(app, ui.ctx(), first, id));
     widgets::separator(ui);
     let actions = [(Icon::Export, tr("Copy"))];
-    let copy = widgets::section_header(ui, tr("Code"), if generated.is_ok() { &actions } else { &[] }, false).is_some();
+    let copy =
+        widgets::section_header(ui, tr("Code"), if plugin.is_none() || matches!(generated, Some(Ok(_))) { &actions } else { &[] }, false).is_some();
     // Pixels or rem (of a 16 px root) for the web languages.
     let rem_id = Id::unique("inspect_rem");
     let web = plugin.is_none() && lang.is_web();
@@ -321,24 +333,29 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         }
     });
     // A component tried with other values isn't what the folder export writes.
-    let generated = match generated {
-        Ok(code) => code,
-        Err(message) => {
-            widgets::note(ui, &message, t.text);
+    let exportable = plugin.is_none() && lang == CodeLang::Uno && played.is_none();
+    let code = match generated {
+        Some(Ok(code)) => code,
+        None if plugin.is_none() => {
+            let code = played.unwrap_or_else(|| crate::dev_mode::code(app, ui, first, lang));
+            Arc::new(if rem { figcraft_engine::codegen::px_to_rem(&code, 16.0) } else { code })
+        }
+        pending_or_failed => {
+            let error = pending_or_failed.and_then(Result::err);
+            let message = error.as_ref().map_or(tr("Generating code…"), |message| message.as_str());
+            widgets::note(ui, &snippet_preview(message, 1024), t.text);
             crate::dev_mode::plugins_section(app, ui);
             return;
         }
     };
-    let exportable = plugin.is_none() && lang == CodeLang::Uno && played.is_none();
-    let code = generated.or(played).unwrap_or_else(|| crate::dev_mode::code(app, ui, first, lang));
-    let code = if rem { figcraft_engine::codegen::px_to_rem(&code, 16.0) } else { code };
+    let preview = if plugin.is_some() { snippet_preview(&code, 8192) } else { Cow::Borrowed(code.as_str()) };
     egui::Frame::NONE
         .fill(t.field)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(10))
         .outer_margin(egui::Margin::symmetric(16, 0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(&code).monospace().color(t.text));
+            ui.label(egui::RichText::new(preview.as_ref()).monospace().color(t.text));
         });
     ui.add_space(8.0);
     let mut copy_clicked = copy;

@@ -6,6 +6,8 @@
 //! (links for developers), measurements kept on the canvas and the plugins that only read the
 //! document.
 
+use std::sync::{Arc, mpsc};
+
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::{Annotation, AnnotationCategory, CodeLink, DevStatus, Document, NodeId};
 use figcraft_engine::annotations::{self, PINNABLE, Pinnable};
@@ -110,7 +112,8 @@ pub struct DevUi {
     focus_key: Option<(u64, u64)>,
     code: Option<((u64, u64, NodeId, CodeLang), String)>,
     pub code_plugin: Option<String>,
-    plugin_snippet: Option<PluginSnippet>,
+    plugin_snippet: Option<(SnippetKey, Snippet)>,
+    generating: Option<(SnippetKey, mpsc::Receiver<Snippet>)>,
     playground: Playground,
 }
 
@@ -294,25 +297,64 @@ impl Callout {
 
 // ------------------------------------------------------------------ Inspect panel
 
-struct PluginSnippet {
-    key: (u64, u64, NodeId, u64),
-    plugin: String,
-    result: Result<String, String>,
-}
+type SnippetKey = (u64, u64, NodeId, u64, String);
+type Snippet = Result<Arc<String>, Arc<String>>;
 
-/// Cache errors as well as snippets so a failed generator runs only once per change.
-pub fn plugin_code(app: &mut FigApp, id: NodeId, plugin: &str) -> Result<String, String> {
-    let ds = app.session.ds().map_err(|e| e.to_string())?;
-    let key = (ds.uid, ds.revision, id, app.session.plugins.installs);
-    if let Some(cache) = &app.ui.dev.plugin_snippet
-        && cache.key == key
-        && cache.plugin == plugin
+/// Keep at most one job in flight. When it finishes, discard obsolete work and
+/// generate only for the currently inspected layer. A completed job wakes the UI.
+pub fn plugin_code(app: &mut FigApp, ctx: &egui::Context, id: NodeId, plugin: &str) -> Option<Snippet> {
+    let ds = app.session.ds().ok()?;
+    let key = (ds.uid, ds.revision, id, app.session.plugins.installs, plugin.to_owned());
+    let dev = &mut app.ui.dev;
+    if let Some((cached, result)) = &dev.plugin_snippet
+        && cached == &key
     {
-        return cache.result.clone();
+        return Some(result.clone());
     }
-    let result = figcraft_engine::codegen::plugin_code(&app.session, id, plugin).map(|(code, _)| code).map_err(|e| e.to_string());
-    app.ui.dev.plugin_snippet = Some(PluginSnippet { key, plugin: plugin.to_owned(), result: result.clone() });
-    result
+    if let Some((running, receiver)) = &dev.generating {
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err(Arc::new(tr("Code generator stopped").to_owned())),
+        };
+        let current = running == &key;
+        dev.generating = None;
+        if current {
+            dev.plugin_snippet = Some((key, result.clone()));
+            return Some(result);
+        }
+    }
+
+    let start = || -> Result<_, String> {
+        if cfg!(target_arch = "wasm32") {
+            return Err(tr("Code generators run in the desktop app").to_owned());
+        }
+        let job = figcraft_engine::codegen::plugin_code_job(&app.session, id, plugin).map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let repaint = ctx.clone();
+        let run = move || {
+            let result = figcraft_engine::guard::run("inspect.code", job).map(|(code, _)| Arc::new(code)).map_err(|e| Arc::new(e.to_string()));
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        };
+        std::thread::Builder::new()
+            .name("figcraft-codegen".into())
+            .stack_size(figcraft_render::RENDER_STACK)
+            .spawn(run)
+            .map_err(|e| e.to_string())?;
+        Ok(rx)
+    };
+    match start() {
+        Ok(rx) => {
+            dev.generating = Some((key, rx));
+            None
+        }
+        Err(message) => {
+            let result = Err(Arc::new(message));
+            dev.plugin_snippet = Some((key, result.clone()));
+            Some(result)
+        }
+    }
 }
 
 /// Where the template being edited in Connect to code keeps its draft.
