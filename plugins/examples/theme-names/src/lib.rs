@@ -121,14 +121,15 @@ type CurrentRef<'a> = (&'a str, Option<&'a str>, Option<Geometry>, bool, Option<
 
 /// One checked layer's remembered view: (id, name at the Check, scope root id, type
 /// then, absolute geometry then, page id then, parent id where the scan saw one,
-/// sibling context then, parent's name then, engine guid token then). Name, type,
+/// sibling context then, parent's name then, engine guid token then, inside a
+/// component main then). Name, type,
 /// geometry and guid ride in the same `node.get` reads the scan already makes; page
 /// and parent/siblings come from `page.list` and the scan's own parent/children
 /// lists, so recording them costs no extra calls either (a directly selected leaf's
 /// parent is resolved from a bounded page sweep at capture — see `scan`). The guid
 /// is `None` where the engine reported none (legacy layer, or an engine without
 /// the field — the token gate then stays off, see `partition_current`).
-type View = (u64, String, u64, Option<String>, Option<Geometry>, Option<u64>, Option<u64>, Option<Siblings>, Option<String>, Option<String>);
+type View = (u64, String, u64, Option<String>, Option<Geometry>, Option<u64>, Option<u64>, Option<Siblings>, Option<String>, Option<String>, bool);
 
 /// A layer's place among its parent's children: (index, previous sibling id, next
 /// sibling id, parent's child count). The gate is the surviving-neighbour order, not
@@ -964,13 +965,16 @@ const DESCENT_CALL_BUDGET: usize = 10_000;
 struct DescentState {
     limit: usize,
     calls: usize,
-    branches: HashMap<u64, Option<(String, Vec<u64>)>>,
+    branches: HashMap<u64, Option<(String, String, Vec<u64>)>>,
     finds: HashMap<(u64, String), Option<Vec<u64>>>,
+    /// Child -> parent links for the branches the descent chose to enter (the
+    /// ancestry chain above a resolved parent, for component-ownership walks).
+    parents: HashMap<u64, u64>,
 }
 
 impl DescentState {
     fn new() -> Self {
-        DescentState { limit: DESCENT_CALL_BUDGET, calls: 0, branches: HashMap::new(), finds: HashMap::new() }
+        DescentState { limit: DESCENT_CALL_BUDGET, calls: 0, branches: HashMap::new(), finds: HashMap::new(), parents: HashMap::new() }
     }
 
     /// Spends one descent call, or reports the budget exhausted (`false`).
@@ -987,17 +991,17 @@ impl DescentState {
     }
 }
 
-/// `branch`'s (name, ordered children) for the descent, cached across roots in
-/// `state` and counted against its budget on a miss only. `None` when the read
+/// `branch`'s (name, type, ordered children) for the descent, cached across roots
+/// in `state` and counted against its budget on a miss only. `None` when the read
 /// fails, answers malformed, or the budget is spent.
-fn descent_branch(engine: EngineCall, state: &mut DescentState, branch: u64) -> Option<(String, Vec<u64>)> {
+fn descent_branch(engine: EngineCall, state: &mut DescentState, branch: u64) -> Option<(String, String, Vec<u64>)> {
     if let Some(cached) = state.branches.get(&branch) {
         return cached.clone();
     }
     let read = if state.spend() {
-        engine("node.get", &json!({"id": branch, "fields": ["name", "children"]})).ok().and_then(|node| {
+        engine("node.get", &json!({"id": branch, "fields": ["name", "children", "type"]})).ok().and_then(|node| {
             let kids = strict_children_ids(&node, branch)?;
-            Some((node["name"].as_str().unwrap_or_default().to_string(), kids))
+            Some((node["name"].as_str().unwrap_or_default().to_string(), node["type"].as_str().unwrap_or_default().to_string(), kids))
         })
     } else {
         None
@@ -1044,13 +1048,14 @@ fn resolve_parent_descent_with(
 ) -> Option<(u64, String, Vec<u64>)> {
     let mut branch = page;
     for _ in 0..64 {
-        let (branch_name, kids) = descent_branch(engine, state, branch)?;
+        let (branch_name, _, kids) = descent_branch(engine, state, branch)?;
         if kids.contains(&target) {
             return Some((branch, branch_name, kids));
         }
         let mut next = None;
         for kid in &kids {
             if descent_find(engine, state, *kid, target_name).is_some_and(|ids| ids.contains(&target)) {
+                state.parents.entry(*kid).or_insert(branch);
                 next = Some(*kid);
                 break;
             }
@@ -1091,7 +1096,7 @@ fn membership_state(sets: &HashMap<u64, Membership>, root: u64, id: u64) -> Memb
 /// that cannot be measured keeps no total, so it matches nothing checked, and its
 /// membership is `Failed`.
 fn measure_scope_fingerprint(scope: &Scope, cache: &mut NameCache) -> (Fingerprint, HashMap<u64, Membership>) {
-    let known: HashMap<u64, &str> = scope.views.iter().map(|(id, name, _, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
+    let known: HashMap<u64, &str> = scope.views.iter().map(|(id, name, _, _, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
     let mut budget = SENTINEL_READ_BUDGET;
     let mut prints = Vec::new();
     let mut sets: HashMap<u64, Membership> = HashMap::new();
@@ -1297,6 +1302,9 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
     let mut parents: HashMap<u64, u64> = HashMap::new();
     // Names of parents found only by the selection sweep below (never visited layers).
     let mut swept_names: HashMap<u64, String> = HashMap::new();
+    // Types of those swept/descent-read ancestors, for the component-ownership
+    // walk at view building (a COMPONENT/COMPONENT_SET ancestor marks the layer).
+    let mut swept_types: HashMap<u64, String> = HashMap::new();
     // Ordered children per visited parent, for each layer's sibling context.
     let mut children_lists: Vec<(u64, Vec<u64>)> = Vec::new();
     let mut truncated = false;
@@ -1428,12 +1436,20 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                         let Some(pid) = entry.as_u64() else {
                             continue;
                         };
-                        let Ok(node) = engine("node.get", &json!({"id": pid, "fields": ["name", "children"]})) else {
+                        let Ok(node) = engine("node.get", &json!({"id": pid, "fields": ["name", "children", "type"]})) else {
                             continue;
                         };
                         let kids: Vec<u64> =
                             node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
                         swept_names.insert(pid, node["name"].as_str().unwrap_or_default().to_string());
+                        swept_types.insert(pid, node["type"].as_str().unwrap_or_default().to_string());
+                        // Record every swept link, not only unresolved resolutions:
+                        // the ancestry walk for component ownership needs the chain
+                        // above a resolved parent, whose links were read earlier in
+                        // this same sweep (ancestors precede descendants in a find).
+                        for kid in &kids {
+                            parents.entry(*kid).or_insert(pid);
+                        }
                         let mut resolved_any = false;
                         for kid in &kids {
                             if unresolved.remove(kid) {
@@ -1459,9 +1475,10 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                 if !unresolved.is_empty()
                     && page_children.is_none()
                     && let Some(page) = page
-                    && let Ok(node) = engine("node.get", &json!({"id": page, "fields": ["name", "children"]}))
+                    && let Ok(node) = engine("node.get", &json!({"id": page, "fields": ["name", "children", "type"]}))
                 {
                     swept_names.insert(page, node["name"].as_str().unwrap_or_default().to_string());
+                    swept_types.insert(page, node["type"].as_str().unwrap_or_default().to_string());
                     let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
                     page_children = Some((node["name"].as_str().unwrap_or_default().to_string(), kids.clone()));
                     let mut resolved_any = false;
@@ -1491,7 +1508,7 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                     // harmless: a target on that list was already resolved above,
                     // so the descent never returns the page as a parent from it.)
                     if let Some((page_name, page_kids)) = &page_children {
-                        descent.branches.insert(page, Some((page_name.clone(), page_kids.clone())));
+                        descent.branches.insert(page, Some((page_name.clone(), String::new(), page_kids.clone())));
                     }
                     for root in unresolved.clone() {
                         if descent.exhausted() {
@@ -1502,6 +1519,16 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                         };
                         if let Some((pid, pname, kids)) = resolve_parent_descent_with(engine, &mut descent, page, root, name) {
                             swept_names.insert(pid, pname);
+                            // Merge the descent's ancestry trail (branch types and
+                            // chosen-branch parent links) for the ownership walk.
+                            for (branch_id, reading) in &descent.branches {
+                                if let Some((_, branch_type, _)) = reading {
+                                    swept_types.entry(*branch_id).or_insert_with(|| branch_type.clone());
+                                }
+                            }
+                            for (kid, parent_id) in &descent.parents {
+                                parents.entry(*kid).or_insert(*parent_id);
+                            }
                             children_lists.push((pid, kids.clone()));
                             // Every unresolved sibling in the returned children list
                             // has this parent too — register them all now, not only
@@ -1533,6 +1560,17 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
                 siblings_of.insert(*kid, (i, prev, kids.get(i + 1).copied(), kids.len()));
             }
         }
+        // One id -> name index for the whole build: parent names are O(1) lookups
+        // here instead of a fresh scan of every checked layer per view. The page
+        // itself is not in `layers`, so its name still comes only from
+        // `swept_names` when a named read of it happened — exactly as before.
+        let name_by_id: HashMap<u64, &String> = layers.iter().map(|(id, name)| (*id, name)).collect();
+        let mut type_by_id: HashMap<u64, String> = swept_types.clone();
+        for ((id, _), ty) in layers.iter().zip(&layer_types) {
+            if let Some(ty) = ty {
+                type_by_id.insert(*id, ty.clone());
+            }
+        }
         layers
             .iter()
             .zip(&entry_roots)
@@ -1541,16 +1579,16 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
             .zip(&layer_guids)
             .map(|(((((id, name), root), ty), geo), guid)| {
                 let parent = parents.get(id).copied().or(if whole_page { page } else { None });
-                let parent_name =
-                    parent.and_then(|p| layers.iter().find(|(lid, _)| lid == &p).map(|(_, n)| n.clone()).or_else(|| swept_names.get(&p).cloned()));
-                (*id, name.clone(), *root, ty.clone(), *geo, page, parent, siblings_of.get(id).copied(), parent_name, guid.clone())
+                let parent_name = parent.and_then(|p| name_by_id.get(&p).map(|n| (*n).clone()).or_else(|| swept_names.get(&p).cloned()));
+                let in_component = inside_component_main(*id, &parents, &type_by_id);
+                (*id, name.clone(), *root, ty.clone(), *geo, page, parent, siblings_of.get(id).copied(), parent_name, guid.clone(), in_component)
             })
             .collect()
     } else {
         Vec::new()
     };
     let fingerprint = if capture {
-        let known: HashMap<u64, &str> = views.iter().map(|(id, name, _, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
+        let known: HashMap<u64, &str> = views.iter().map(|(id, name, _, _, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
         capture_fingerprint(engine, &views, &known, children, &parents)
     } else {
         Fingerprint::default()
@@ -1580,7 +1618,7 @@ fn partition_current(views: &[View], current: &[Current]) -> (Vec<View>, usize, 
     let current: HashMap<u64, CurrentRef<'_>> =
         current.iter().map(|(id, name, ty, geo, sib, guid)| (*id, (name.as_str(), ty.as_deref(), *geo, *sib, guid.as_deref()))).collect();
     let (mut kept, mut missing, mut changed) = (Vec::new(), 0, 0);
-    for (id, expected, root, expected_ty, expected_geo, page, parent, expected_sib, parent_name, guid) in views {
+    for (id, expected, root, expected_ty, expected_geo, page, parent, expected_sib, parent_name, guid, in_component) in views {
         match current.get(id) {
             None => missing += 1,
             Some(&(name, ty, geo, order_ok, current_guid))
@@ -1601,12 +1639,35 @@ fn partition_current(views: &[View], current: &[Current]) -> (Vec<View>, usize, 
                     *expected_sib,
                     parent_name.clone(),
                     guid.clone(),
+                    *in_component,
                 ))
             }
             Some(_) => changed += 1,
         }
     }
     (kept, missing, changed)
+}
+
+/// Whether any strict ancestor of `id` in the capture's parent chain is a
+/// component main (`COMPONENT`/`COMPONENT_SET` by engine type name): renaming such
+/// a layer would sync to every instance of the main — including on pages the Check
+/// never saw — so Fix skips those renames (scope honesty, see `do_fix_with`). The
+/// chain walk is capped like the other ancestry walks; an unreadable ancestor
+/// simply ends the walk at `false` (no evidence of ownership in what was read).
+fn inside_component_main(id: u64, parents: &HashMap<u64, u64>, types: &HashMap<u64, String>) -> bool {
+    let mut cur = id;
+    let mut steps = 0;
+    while let Some(&parent) = parents.get(&cur) {
+        if matches!(types.get(&parent).map(String::as_str), Some("COMPONENT" | "COMPONENT_SET")) {
+            return true;
+        }
+        cur = parent;
+        steps += 1;
+        if steps > parents.len() + 4096 {
+            break;
+        }
+    }
+    false
 }
 
 /// The retained fingerprint root a view's membership is checked against: its own
@@ -1728,7 +1789,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
         }
         for (name, members) in &name_groups {
             for entry in members {
-                let (id, expected, root, _, _, _, parent, _, _, _) = entry;
+                let (id, expected, root, _, _, _, parent, _, _, _, _) = entry;
                 // Fail closed on a partial capture: sibling context recorded but no
                 // parent resolved (one sibling's descent failed where another's
                 // succeeded) leaves nothing to order-check against — the layer is
@@ -1818,7 +1879,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
     let checked = views.len();
     let findings = views
         .iter()
-        .filter_map(|(id, name, _, _, _, _, _, _, _, _)| {
+        .filter_map(|(id, name, _, _, _, _, _, _, _, _, _)| {
             analyze(name).map(|(problem, suggested)| Finding { id: *id, name: name.clone(), problem, suggested })
         })
         .collect();
@@ -2083,15 +2144,35 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
             large_scope_advice(scope.whole_page)
         ));
     }
+    // Scope honesty for component mains: renaming a layer inside a main syncs to
+    // every instance of that component — on pages this Check never saw — so those
+    // renames are skipped and reported, never silently propagated. (Instance
+    // discovery within the page would not change the call: out-of-scope instances
+    // stay untouched either way.)
+    let in_component_main: HashSet<u64> = scan.views.iter().filter(|view| view.10).map(|view| view.0).collect();
     let mut renamed = 0;
+    let mut skipped_component_main = 0;
+    let mut skipped_component_names: Vec<String> = Vec::new();
     for finding in &scan.findings {
         if let Some(suggested) = &finding.suggested {
+            if in_component_main.contains(&finding.id) {
+                skipped_component_main += 1;
+                skipped_component_names.push(short(&finding.name));
+                continue;
+            }
             engine("object.rename", &json!({"ids": [finding.id], "name": suggested}))?;
             renamed += 1;
             if renamed <= MAX_REPORTED {
                 budget.emit(&format!("theme-names: renamed id {} {:?} -> {:?}", finding.id, short(&finding.name), short(suggested)));
             }
         }
+    }
+    if skipped_component_main > 0 {
+        budget.emit(&format!(
+            "theme-names: skipped {} rename(s) inside component mains ({}): out of scope — component sync would propagate them to instances, including pages never checked",
+            skipped_component_main,
+            skipped_component_names.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
+        ));
     }
     if renamed > MAX_REPORTED {
         budget.emit(&format!("theme-names: …and {} more rename(s) not shown ({MAX_REPORTED} shown)", renamed - MAX_REPORTED));
@@ -2111,8 +2192,13 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
     let unreadable_note = if unreadable > 0 { format!("; {unreadable} layer(s) could not be read and were skipped") } else { String::new() };
     let unknown_note =
         if unknown > 0 { format!("; {unknown} layer(s) could not be verified under their root and were skipped") } else { String::new() };
+    let component_note = if skipped_component_main > 0 {
+        format!("; {skipped_component_main} rename(s) inside component mains skipped (would sync to instances)")
+    } else {
+        String::new()
+    };
     notify(&format!(
-        "Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{stale_note}{missing_note}{unreadable_note}{unknown_note}{incomplete}"
+        "Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{stale_note}{missing_note}{unreadable_note}{unknown_note}{component_note}{incomplete}"
     ));
     Ok(json!({
         "checked": scan.checked,
@@ -2122,6 +2208,7 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
         "changed": changed,
         "unreadable": unreadable,
         "membershipUnknown": unknown,
+        "componentMainSkipped": skipped_component_main,
         "staleRoots": stale_roots,
         "staleFingerprint": stale_roots > 0,
         "truncated": scan.truncated,
@@ -2205,7 +2292,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                 "Nothing renamed: checked in another document — run Check again in this document.".to_string()
             } else {
                 format!(
-                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}{}",
+                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}{}{}",
                     result["renamed"].as_u64().unwrap_or(0),
                     result["unresolved"].as_u64().unwrap_or(0),
                     if result["staleRoots"].as_u64().unwrap_or(0) > 0 {
@@ -2235,6 +2322,14 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                         format!(
                             " {} layer(s) could not be verified under their root and were skipped.",
                             result["membershipUnknown"].as_u64().unwrap_or(0)
+                        )
+                    } else {
+                        String::new()
+                    },
+                    if result["componentMainSkipped"].as_u64().unwrap_or(0) > 0 {
+                        format!(
+                            " {} rename(s) inside component mains skipped (would sync to instances).",
+                            result["componentMainSkipped"].as_u64().unwrap_or(0)
                         )
                     } else {
                         String::new()
@@ -2434,8 +2529,8 @@ mod tests {
             truncated: true,
             whole_page: true,
             views: vec![
-                (7, "steps".into(), 7, Some("RECTANGLE".into()), None, None, None, None, None, None),
-                (9, "heart".into(), 7, Some("RECTANGLE".into()), None, None, None, None, None, None),
+                (7, "steps".into(), 7, Some("RECTANGLE".into()), None, None, None, None, None, None, false),
+                (9, "heart".into(), 7, Some("RECTANGLE".into()), None, None, None, None, None, None, false),
             ],
             document: Some(7),
             document_name: Some("watch.figcraft".into()),
@@ -2456,9 +2551,9 @@ mod tests {
     fn a_layer_whose_name_changed_since_the_check_is_skipped() {
         let scope = Scope {
             views: vec![
-                (1, "steps".into(), 1, None, None, None, None, None, None, None),
-                (2, "BG Dial".into(), 2, None, None, None, None, None, None, None),
-                (3, "heart".into(), 3, None, None, None, None, None, None, None),
+                (1, "steps".into(), 1, None, None, None, None, None, None, None, false),
+                (2, "BG Dial".into(), 2, None, None, None, None, None, None, None, false),
+                (3, "heart".into(), 3, None, None, None, None, None, None, None, false),
             ],
             whole_page: false,
             truncated: false,
@@ -2470,7 +2565,7 @@ mod tests {
         // Id 1 unchanged, id 2 now carries another layer's name (another document?), id 3 gone.
         let current = vec![(1, "steps".into(), None, None, true, None), (2, "comp_weather".into(), None, None, true, None)];
         let (kept, missing, changed) = partition_current(&scope.views, &current);
-        assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None)]);
+        assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None, false)]);
         assert_eq!(missing, 1);
         assert_eq!(changed, 1);
     }
@@ -2482,7 +2577,7 @@ mod tests {
             findings: (0..300).map(|i| Finding { id: i, name: "x".into(), problem: "p".into(), suggested: None }).collect(),
             truncated: false,
             whole_page: true,
-            views: (0..300).map(|i| (i, "x".into(), i, None, None, None, None, None, None, None)).collect(),
+            views: (0..300).map(|i| (i, "x".into(), i, None, None, None, None, None, None, None, false)).collect(),
             document: None,
             document_name: None,
             children: true,
@@ -2503,7 +2598,7 @@ mod tests {
             findings: (0..5).map(|i| Finding { id: i, name: "x".repeat(100_000), problem: "p".into(), suggested: None }).collect(),
             truncated: false,
             whole_page: true,
-            views: (0..5).map(|i| (i, "x".into(), i, None, None, None, None, None, None, None)).collect(),
+            views: (0..5).map(|i| (i, "x".into(), i, None, None, None, None, None, None, None, false)).collect(),
             document: None,
             document_name: None,
             children: true,
@@ -2521,7 +2616,7 @@ mod tests {
     #[test]
     fn a_scope_from_another_document_blocks_fix() {
         let scope = Scope {
-            views: vec![(1, "steps".into(), 1, None, None, None, None, None, None, None)],
+            views: vec![(1, "steps".into(), 1, None, None, None, None, None, None, None, false)],
             whole_page: false,
             truncated: false,
             document: Some(7),
@@ -2576,7 +2671,7 @@ mod tests {
             findings: vec![Finding { id: 1, name: "\\".repeat(200_000), problem: "p".into(), suggested: None }],
             truncated: false,
             whole_page: true,
-            views: vec![(1, "x".into(), 1, None, None, None, None, None, None, None)],
+            views: vec![(1, "x".into(), 1, None, None, None, None, None, None, None, false)],
             document: None,
             document_name: None,
             children: true,
@@ -2624,7 +2719,7 @@ mod tests {
         // it), so the strict measurement answers `None` and Fix refuses: off-wasm every
         // host call fails, which is exactly that path.
         let scope = Scope {
-            views: vec![(1, "steps".into(), 10, None, None, None, None, None, None, None)],
+            views: vec![(1, "steps".into(), 10, None, None, None, None, None, None, None, false)],
             whole_page: false,
             truncated: false,
             document: Some(7),
@@ -2632,7 +2727,8 @@ mod tests {
             children: true,
             fingerprint: expected.clone(),
         };
-        let known: std::collections::HashMap<u64, &str> = scope.views.iter().map(|(id, name, _, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
+        let known: std::collections::HashMap<u64, &str> =
+            scope.views.iter().map(|(id, name, _, _, _, _, _, _, _, _, _)| (*id, name.as_str())).collect();
         assert!(
             fingerprint_for_roots(&[10], &known, true, true, true, &mut NameCache::new(engine_call)).is_none(),
             "an unmeasurable root measures as nothing: stale, its layers then judged by name"
@@ -2670,11 +2766,13 @@ mod tests {
             fingerprint(vec![root_print(1, Some("steps".into()), None, Vec::new()), root_print(2, Some("heart_manual".into()), None, Vec::new())]);
         let matching = matching_roots(&expected, &now);
         assert!(matching.contains(&1) && !matching.contains(&2), "only the renamed leaf's root is stale");
-        let views =
-            vec![(1, "steps".into(), 1, None, None, None, None, None, None, None), (2, "heart".into(), 2, None, None, None, None, None, None, None)];
+        let views = vec![
+            (1, "steps".into(), 1, None, None, None, None, None, None, None, false),
+            (2, "heart".into(), 2, None, None, None, None, None, None, None, false),
+        ];
         let current = vec![(1, "steps".into(), None, None, true, None), (2, "heart_manual".into(), None, None, true, None)];
         let (kept, missing, changed) = partition_current(&views, &current);
-        assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None)], "the unchanged leaf still renames");
+        assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None, false)], "the unchanged leaf still renames");
         assert_eq!(missing, 0);
         assert_eq!(changed, 1, "the renamed leaf counts as changed, not as a batch failure");
     }
@@ -2703,6 +2801,7 @@ mod tests {
                     Some((0, None, None, 1)),
                     None,
                     None,
+                    false,
                 ),
                 (
                     11,
@@ -2715,6 +2814,7 @@ mod tests {
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
                 (
                     12,
@@ -2727,6 +2827,7 @@ mod tests {
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
             ],
             whole_page: false,
@@ -2993,6 +3094,19 @@ mod tests {
                 guids.insert(10, "ffffffffffffffffffffffffffffffff".to_string());
                 guids.insert(11, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
                 guids.insert(12, "cccccccccccccccccccccccccccccccc".to_string());
+            }
+            31 => {
+                // Component main 60 holding `steps` (61), plus a same-page instance
+                // 70 of it holding its own `steps` copy (71). The base frame 10 /
+                // steps 11 pair rides along as the ordinary, renamable control.
+                nodes.insert(60, ("comp_main".to_string(), "COMPONENT".to_string(), (300.0, 0.0, 100.0, 100.0)));
+                parents.insert(60, 77);
+                nodes.insert(61, ("steps".to_string(), "RECTANGLE".to_string(), (305.0, 5.0, 10.0, 10.0)));
+                parents.insert(61, 60);
+                nodes.insert(70, ("comp_main".to_string(), "INSTANCE".to_string(), (500.0, 0.0, 100.0, 100.0)));
+                parents.insert(70, 77);
+                nodes.insert(71, ("steps".to_string(), "RECTANGLE".to_string(), (505.0, 5.0, 10.0, 10.0)));
+                parents.insert(71, 70);
             }
             8 => {
                 // The preceding sibling (11) was deleted: heart (12) is now first.
@@ -3379,6 +3493,7 @@ mod tests {
                     Some((0, None, None, 1)),
                     None,
                     None,
+                    false,
                 ),
                 (
                     11,
@@ -3391,6 +3506,7 @@ mod tests {
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
                 (
                     12,
@@ -3403,6 +3519,7 @@ mod tests {
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
             ],
             whole_page: false,
@@ -3447,6 +3564,7 @@ mod tests {
                     Some((0, None, None, 1)),
                     None,
                     None,
+                    false,
                 ),
                 (
                     11,
@@ -3459,6 +3577,7 @@ mod tests {
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
                 (
                     12,
@@ -3471,6 +3590,7 @@ mod tests {
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
             ],
             whole_page: false,
@@ -3505,7 +3625,7 @@ mod tests {
     #[test]
     fn a_recreated_layer_at_another_place_is_changed() {
         // Own-root (children=false) impostor geometry: same id, name and type, moved.
-        let views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None)];
+        let views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None, false)];
         let moved = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((200.0, 200.0, 10.0, 10.0)), true, None)];
         let (kept, missing, changed) = partition_current(&views, &moved);
         assert!(kept.is_empty() && missing == 0 && changed == 1, "geometry moved: changed, never renamed");
@@ -3535,6 +3655,7 @@ mod tests {
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
                 (
                     12,
@@ -3547,6 +3668,7 @@ mod tests {
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
             ],
             whole_page: false,
@@ -3609,6 +3731,7 @@ mod tests {
                     Some((0, None, None, 1)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
                 (
                     11,
@@ -3621,6 +3744,7 @@ mod tests {
                     Some((0, None, Some(12), 2)),
                     Some("frame_inner".into()),
                     None,
+                    false,
                 ),
                 (
                     12,
@@ -3633,6 +3757,7 @@ mod tests {
                     Some((1, Some(11), None, 2)),
                     Some("frame_inner".into()),
                     None,
+                    false,
                 ),
                 (
                     10,
@@ -3645,6 +3770,7 @@ mod tests {
                     Some((0, None, None, 1)),
                     None,
                     None,
+                    false,
                 ),
             ],
             whole_page: false,
@@ -3692,6 +3818,7 @@ mod tests {
                 Some((10001, Some(10100), None, 10002)),
                 Some("frame_main".into()),
                 None,
+                false,
             )],
             whole_page: false,
             truncated: false,
@@ -3725,6 +3852,7 @@ mod tests {
                 Some((0, None, None, 1)),
                 Some("frame_main".into()),
                 None,
+                false,
             )],
             whole_page: false,
             truncated: false,
@@ -3763,6 +3891,7 @@ mod tests {
                     Some((0, None, None, 1)),
                     Some(parent_name),
                     None,
+                    false,
                 )
             })
             .collect();
@@ -3807,6 +3936,7 @@ mod tests {
                     Some((10001, Some(10200), Some(91001), 10003)),
                     Some("steps".into()),
                     None,
+                    false,
                 ),
                 (
                     91001,
@@ -3819,6 +3949,7 @@ mod tests {
                     Some((10002, Some(91000), None, 10003)),
                     Some("steps".into()),
                     None,
+                    false,
                 ),
             ],
             whole_page: false,
@@ -3879,6 +4010,7 @@ mod tests {
                     Some((0, None, None, 1)),
                     None,
                     None,
+                    false,
                 ),
                 (
                     11,
@@ -3891,6 +4023,7 @@ mod tests {
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
             ],
             whole_page: false,
@@ -3982,6 +4115,7 @@ mod tests {
                     Some((9, Some(28), None, 10)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
                 (
                     11,
@@ -3994,6 +4128,7 @@ mod tests {
                     Some((0, None, None, 1)),
                     Some("frame_inner".into()),
                     None,
+                    false,
                 ),
                 (
                     20,
@@ -4006,6 +4141,7 @@ mod tests {
                     Some((0, None, Some(21), 9)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
             ],
             whole_page: false,
@@ -4082,6 +4218,7 @@ mod tests {
                     Some((0, None, Some(12), 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
                 (
                     12,
@@ -4094,6 +4231,7 @@ mod tests {
                     Some((1, Some(11), None, 2)),
                     Some("frame_main".into()),
                     None,
+                    false,
                 ),
             ],
             whole_page: false,
@@ -4252,6 +4390,7 @@ mod tests {
             None,
             None,
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+            false,
         )];
         let gone = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, None)];
         let (kept, missing, changed) = partition_current(&views, &gone);
@@ -4260,7 +4399,7 @@ mod tests {
             vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, Some("cccccccccccccccccccccccccccccccc".into()))];
         let (kept, _, changed) = partition_current(&views, &different);
         assert!(kept.is_empty() && changed == 1, "a different token is changed");
-        let legacy_views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None)];
+        let legacy_views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None, false)];
         let (kept, _, changed) = partition_current(&legacy_views, &different);
         assert_eq!(kept.len(), 1, "no recorded token: the gate is off and today's token is ignored");
         assert_eq!(changed, 0);
@@ -4270,6 +4409,31 @@ mod tests {
             guid_token(&figcraft_plugin_sdk::json!({"guid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})).as_deref(),
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
+    }
+
+    #[test]
+    fn a_layer_inside_a_component_main_is_not_renamed() {
+        // Mode 31: `steps` (61) directly selected inside component main 60 (an
+        // instance 70 of it sits on the same page), beside ordinary `steps` (11).
+        // Capture marks 61 as inside the main; Fix must not call object.rename on
+        // it (sync would propagate to every instance, checked or not) and must
+        // report the skip, while the ordinary layer renames exactly as before.
+        let _guard = scope_lock();
+        fake_seed(31);
+        let Ok(scanned) = super::scan_with(fake_engine, &[61, 11], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let inside = scanned.views.iter().find(|v| v.0 == 61).expect("the main's steps was checked");
+        assert!(inside.10, "capture marked the in-main layer as component-owned");
+        let ordinary = scanned.views.iter().find(|v| v.0 == 11).expect("the ordinary steps was checked");
+        assert!(!ordinary.10, "the ordinary layer is not component-owned");
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(1), "only the ordinary layer renames");
+        assert_eq!(result["componentMainSkipped"].as_u64(), Some(1), "the in-main rename is reported as skipped");
+        assert_eq!(recorded_renames(), [11], "object.rename never reached the in-main layer");
     }
 
     #[test]
@@ -4389,6 +4553,7 @@ mod tests {
                 Some((0, None, Some(12), 2)),
                 Some("frame_main".into()),
                 None,
+                false,
             )],
             whole_page: false,
             truncated: false,
