@@ -103,9 +103,9 @@ pub fn sticky_or_shape_at(doc: &Document, page: NodeId, p: Point, except: Option
     }
     find(doc, page, p, except, 0)
 }
-pub use edit::label_of;
 pub(crate) use edit::{copied_items, copy_map, rejoin};
 use edit::{fit_shapes, label_cmd, set_color, set_style};
+pub use edit::{label_of, label_size};
 pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
