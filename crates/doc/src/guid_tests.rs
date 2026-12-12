@@ -86,6 +86,27 @@ fn a_layer_from_a_file_without_tokens_reads_as_none_and_copies_get_one() {
 }
 
 #[test]
+fn the_seed_mixes_runtime_randomness_and_clock() {
+    // The combiner is pure and deterministic...
+    let a = mix_seed(Some([1; 8]), 42);
+    assert_eq!(a, mix_seed(Some([1; 8]), 42));
+    // ...but every input changes the seed: another runtime's random bytes, no random source at
+    // all, or another clock reading each give a different stream.
+    assert_ne!(a, mix_seed(Some([2; 8]), 42));
+    assert_ne!(a, mix_seed(None, 42));
+    assert_ne!(a, mix_seed(Some([1; 8]), 43));
+}
+
+#[test]
+fn seed_material_reads_the_runtime_clock() {
+    // The material a runtime actually seeds from is not a constant: a later reading differs, so
+    // two tabs/processes starting at different moments don't mint the same token sequence.
+    let a = seed_material();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_ne!(a, seed_material());
+}
+
+#[test]
 fn a_token_round_trips_through_json_as_hex_text() {
     let g = NodeGuid::fresh();
     assert_eq!(g.to_string().len(), 32);

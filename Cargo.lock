@@ -3164,10 +3164,12 @@ dependencies = [
  "figcraft-color",
  "figcraft-geom",
  "imbl",
+ "js-sys",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "unicode-segmentation",
+ "web-sys",
 ]
 
 [[package]]

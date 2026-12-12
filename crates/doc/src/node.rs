@@ -514,23 +514,12 @@ impl NodeGuid {
 
     /// A token no earlier call in this process returned. The counter lives outside the document,
     /// so restoring an undo snapshot (which rewinds the document's own id counter) cannot rewind
-    /// it; mixing it keeps tokens unguessable enough that a different process's sequence does not
-    /// line up with this one's. No dependency is used: this crate builds for wasm, where the time
-    /// seed is unavailable and the sequence is only process-unique, which is where the undo that
-    /// reuses ids happens.
+    /// it. The seed is per-runtime entropy (see `seed_material`), so another process's (or tab's)
+    /// sequence does not line up with this one's either.
     pub fn fresh() -> NodeGuid {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let seed = *SEED.get_or_init(|| {
-            #[cfg(target_arch = "wasm32")]
-            let (now, pid) = (0u64, 0u64);
-            #[cfg(not(target_arch = "wasm32"))]
-            let (now, pid) = (
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64),
-                u64::from(std::process::id()),
-            );
-            mix64(now ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03)
-        });
+        let seed = *SEED.get_or_init(seed_material);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Both halves are bijections of `n` for a fixed seed, so distinct counters never collide.
         let lo = mix64(n ^ seed);
@@ -538,6 +527,55 @@ impl NodeGuid {
         let v = ((u128::from(hi)) << 64) | u128::from(lo);
         NodeGuid(if v == 0 { 1 } else { v })
     }
+}
+
+/// This runtime's seed for [`NodeGuid::fresh`]: its random bytes (where it has any) mixed with
+/// its clock. Two runtimes must not share a seed — on the web every tab would otherwise mint the
+/// same tokens in the same order, and saved-and-synced files would carry the duplicates.
+pub(crate) fn seed_material() -> u64 {
+    mix_seed(random_bytes(), clock_bits())
+}
+
+/// Mix a runtime's random bytes (when it has any) with its clock reading into a seed. Pure, so
+/// the mixing is testable on every platform; which inputs a platform supplies is `random_bytes`
+/// and `clock_bits` below.
+pub(crate) fn mix_seed(random: Option<[u8; 8]>, clock: u64) -> u64 {
+    let random = random.map_or(0x9E37_79B9_7F4A_7C15, u64::from_le_bytes);
+    mix64(clock ^ random.rotate_left(32) ^ 0xD1B5_4A32_D192_ED03)
+}
+
+/// Eight bytes from the platform's random source, where it has one: the browser's
+/// `crypto.getRandomValues` on wasm (eight bytes make two tabs' token sequences unrelated, where
+/// a clock alone could still collide within the same millisecond). Native builds have none here
+/// and rely on the clock below (system time and pid), which no other process shares either.
+#[cfg(target_arch = "wasm32")]
+fn random_bytes() -> Option<[u8; 8]> {
+    let window = web_sys::window()?;
+    let crypto = window.crypto().ok()?;
+    let mut bytes = [0u8; 8];
+    crypto.get_random_values_with_u8_array(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn random_bytes() -> Option<[u8; 8]> {
+    None
+}
+
+/// The runtime clock as seed bits: system time (and pid) natively; the browser's `Date.now`
+/// mixed with the standard library's per-process hash keys on wasm — the fallback when `crypto`
+/// is unavailable (a non-secure context), and still per-runtime through the load-time clock.
+#[cfg(not(target_arch = "wasm32"))]
+fn clock_bits() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    now ^ u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn clock_bits() -> u64 {
+    use std::hash::BuildHasher as _;
+    let keys = std::collections::hash_map::RandomState::new().hash_one(0u8);
+    js_sys::Date::now().to_bits() ^ keys
 }
 
 /// SplitMix64's finalizer: a bijection on `u64` that avalanches the counter's bits.
