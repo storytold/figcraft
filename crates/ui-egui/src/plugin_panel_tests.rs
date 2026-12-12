@@ -75,12 +75,16 @@ fn session() -> Session {
 }
 
 fn session_with_api(api: u32) -> Session {
+    let mut s = Session::new();
+    open_panel(&mut s, api);
+    s
+}
+
+fn open_panel(s: &mut Session, api: u32) {
     let wasm = panel_module();
     let manifest = json!({"id": "org.test.panel", "name": "Panel test", "main": "p.wasm", "api": api, "permissions": {"access": "write"}});
-    let mut s = Session::new();
     s.execute("plugin.import", &json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(wasm)})).unwrap();
     s.execute("plugin.run", &json!({"id": "org.test.panel"})).unwrap();
-    s
 }
 
 fn layers(u: &Ui) -> usize {
@@ -146,6 +150,31 @@ fn closing_the_opening_tab_ends_its_panel_in_a_detached_window() {
     assert_eq!(u.app.windows.of(other), win);
     assert!(u.app.session.plugins.panel("org.test.panel").is_none());
     assert_eq!(layers(&u), 0);
+}
+
+#[test]
+fn a_remote_archive_closes_the_branch_panel_before_the_next_frame() {
+    use figcraft_engine::figcraft_collab::message::{BranchEvent, BranchStatus, ServerMsg};
+    use figcraft_engine::live::Event;
+
+    let (mut h, _) = crate::live_tests::Harness::new();
+    h.joined();
+    h.sync();
+    let branch = h.app.run("branch.create", json!({"name": "Draft"})).unwrap();
+    let opening = h.app.session.ds().unwrap().uid;
+    open_panel(&mut h.app.session, 15);
+    h.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut h.app, &h.ctx, None, None, None).unwrap();
+    let other = h.app.session.ds().unwrap().uid;
+    crate::windows::take_tabs(&mut h.app, win, &[opening, other], Some(opening));
+
+    let archived = BranchEvent::State { id: branch["id"].as_str().unwrap().into(), author: 1, rev: 1, status: BranchStatus::Archived };
+    h.send(vec![Event::Sync(ServerMsg::Branch(Box::new(archived)))]);
+    h.app.session.live_poll();
+    assert!(!h.app.session.docs.iter().any(|d| d.uid == opening));
+    assert!(h.app.session.plugins.panel("org.test.panel").is_none());
+    h.frames(2);
+    assert_eq!(h.app.windows.of(other), win);
 }
 
 #[test]

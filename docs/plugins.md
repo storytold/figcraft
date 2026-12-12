@@ -593,8 +593,10 @@ settles before delivery, and temporary previews defer delivery until editing res
 edits from a change handler receives the next user edit, but undo, redo and another handler finishing
 the same notification cycle do not replay its edit. Callbacks that observe undo, redo or edits
 received from collaborators can refresh the panel, including panels that have edited the document before.
-These callbacks stay read-only when selection or page changes join the same batch. The editor
-rolls back any edits they attempt. A server acknowledgement of identical content does not trigger a document event. Read `selection` and `values` from the input as in a control callback.
+The read-only restriction follows the affected file across tab switches and still applies when
+selection or page changes join its batch. The plugin host enforces read access for these callbacks,
+including branch commands. A server acknowledgement of identical content does not trigger a document
+event. Read `selection` and `values` from the input as in a control callback.
 For example, renaming the selected layer sends `{"changes":["document"]}` even though its selection
 ID stays the same. Older manifests receive only their existing callbacks.
 

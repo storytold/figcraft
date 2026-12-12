@@ -348,6 +348,8 @@ impl Session {
         self.docs = keep;
         if self.group_depth > 0 {
             self.closed_in_group.extend(gone);
+        } else if self.at_outermost() && !gone.is_empty() {
+            self.plugins.prune_panels(&self.docs);
         }
     }
 

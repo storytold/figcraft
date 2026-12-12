@@ -185,13 +185,13 @@ fn writing_panels_settle_and_history_keeps_observers_informed() {
     assert!(crate::plugins::pending_panel_events(&s).is_empty());
     ex(&mut s, "edit.undo", json!({}));
     assert_eq!(notify(&mut s, "first")["panel"]["title"], "Refresh 1");
-    assert!(event_err(&mut s, json!({"id": "second", "changes": true})).contains("read-only"));
+    assert!(event_err(&mut s, json!({"id": "second", "changes": true})).contains("may only read"));
     notify(&mut s, "observer");
     assert_eq!(layer_count(&s), 2);
     assert!(s.redo().unwrap());
     assert_eq!(layer_count(&s), 3);
     assert_eq!(notify(&mut s, "first")["panel"]["title"], "Refresh 2");
-    assert!(event_err(&mut s, json!({"id": "second", "changes": true})).contains("read-only"));
+    assert!(event_err(&mut s, json!({"id": "second", "changes": true})).contains("may only read"));
     rect(&mut s, 30.0);
     assert_eq!(crate::plugins::pending_panel_events(&s), ["first", "observer", "second"]);
 }
@@ -202,12 +202,21 @@ fn a_first_history_notification_cannot_replace_the_redo_step() {
     let survivor = rect(&mut s, 0.0);
     s.set_selection(Vec::new());
     rect(&mut s, 1.0);
+    ex(&mut s, "file.new", json!({}));
     watch(&mut s, "writer", 4);
     watch(&mut s, "observer", 0);
+    ex(&mut s, "doc.switch", json!({"index": 0}));
     for (command, count) in [("edit.undo", 1), ("edit.redo", 2)] {
         ex(&mut s, command, json!({}));
+        if command == "edit.redo" {
+            ex(&mut s, "doc.switch", json!({"index": 1}));
+            rect(&mut s, 0.0);
+            ex(&mut s, "plugin.event", json!({"id": "writer", "changes": true}));
+            assert_eq!(layer_count(&s), 2, "a local change in the other tab is still writable");
+            ex(&mut s, "doc.switch", json!({"index": 0}));
+        }
         s.set_selection(vec![survivor]);
-        assert!(event_err(&mut s, json!({"id": "writer", "changes": true})).contains("read-only"));
+        assert!(event_err(&mut s, json!({"id": "writer", "changes": true})).contains("may only read"));
         let seen = ex(&mut s, "plugin.event", json!({"id": "observer", "changes": true}));
         assert!(seen["output"]["event"]["changes"].as_array().unwrap().contains(&json!("document")));
         assert_eq!(layer_count(&s), count);
@@ -218,6 +227,8 @@ fn a_first_history_notification_cannot_replace_the_redo_step() {
 #[test]
 fn live_confirmations_and_peer_notifications_settle() {
     let mut room = crate::collab_live_tests::Room::new(figcraft_doc::Document::new("Shared"), 2, 35);
+    let shared = room.s(1).active;
+    ex(room.s(1), "file.new", json!({}));
     for peer in 0..2 {
         watch(room.s(peer), "writer", if peer == 0 { 1 } else { 4 });
         watch(room.s(peer), "observer", 0);
@@ -230,9 +241,12 @@ fn live_confirmations_and_peer_notifications_settle() {
         notify(room.s(author), "observer");
         room.settle();
         assert!(crate::plugins::pending_panel_events(room.s(author)).is_empty(), "acknowledging the local edit is silent");
+        if author == 0 {
+            ex(room.s(other), "doc.switch", json!({"index": shared}));
+        }
         room.s(other).set_selection(vec![layer]);
         if author == 0 {
-            assert!(event_err(room.s(other), json!({"id": "writer", "changes": true})).contains("read-only"));
+            assert!(event_err(room.s(other), json!({"id": "writer", "changes": true})).contains("may only read"));
         } else {
             assert_eq!(notify(room.s(other), "writer")["panel"]["title"], "Refresh 1");
         }
@@ -245,6 +259,40 @@ fn live_confirmations_and_peer_notifications_settle() {
             assert_eq!(layer_count(room.s(peer)), 2 * (author + 1));
         }
     }
+}
+
+#[test]
+fn rolling_back_a_tab_close_keeps_its_open_panel() {
+    let mut s = Session::new();
+    watch(&mut s, "observer", 0);
+    let result = s.grouped("Close tab", |s| {
+        s.execute("file.close", &json!({}))?;
+        Err::<(), _>(EngineError::Other("rollback".into()))
+    });
+    assert!(matches!(result, Err(EngineError::Other(reason)) if reason == "rollback"));
+    rect(&mut s, 0.0);
+    let seen = ex(&mut s, "plugin.event", json!({"id": "observer", "changes": true}));
+    assert_eq!(seen["panel"]["title"], "Refresh 0");
+}
+
+#[test]
+fn a_history_callback_cannot_archive_a_branch() {
+    let mut s = Session::new();
+    let branch = ex(&mut s, "branch.create", json!({"name": "Draft"}));
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    rect(&mut s, 0.0);
+    let mut m = v2("writer");
+    m["api"] = json!(15);
+    let mut w = Wat::default();
+    let show = w.show(&panel("Watching"));
+    let archive = w.call("branch.archive", &json!({"id": branch["id"]}));
+    install(&mut s, m, &w.build(&[show, archive]));
+    ex(&mut s, "plugin.run", json!({"id": "writer"}));
+    ex(&mut s, "edit.undo", json!({}));
+    assert!(event_err(&mut s, json!({"id": "writer", "changes": true})).contains("changes the file's branches"));
+    assert_eq!(ex(&mut s, "branch.list", json!({}))[0]["state"], "active");
+    assert_eq!(s.docs.len(), 2);
+    assert!(s.redo().unwrap());
 }
 
 #[test]

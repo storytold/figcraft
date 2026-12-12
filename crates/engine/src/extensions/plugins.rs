@@ -6,7 +6,7 @@
 //! layers on the canvas) are in [`crate::widgets`], installing from a server's plugin directory in
 //! [`crate::plugin_directory`]. See `docs/plugins.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use figcraft_plugin::{Instance, Limits, PluginError, RunOutput, UiChange};
@@ -80,7 +80,11 @@ pub struct Runtime {
 impl Runtime {
     /// Close API 15 panels whose opening tab is gone, once a command or group has settled.
     pub(crate) fn prune_panels(&mut self, docs: &[crate::DocState]) {
-        self.panels.retain(|p| p.opening_file.is_none_or(|uid| docs.iter().any(|d| d.uid == uid)));
+        let is_open = |uid| docs.iter().any(|d| d.uid == uid);
+        self.panels.retain_mut(|p| {
+            p.read_only_files.retain(|uid| is_open(*uid));
+            p.opening_file.is_none_or(is_open)
+        });
     }
 
     /// Plugin `id`'s open panel.
@@ -104,8 +108,8 @@ pub struct OpenPanel {
     /// The file whose window owns this API 15 panel.
     pub opening_file: Option<u64>,
     observed: Option<PanelContext>,
-    /// The pending batch includes a history or remote change, even if later local changes join it.
-    pending_read_only: bool,
+    /// Files with a history or remote change pending, including tabs the panel hasn't seen yet.
+    read_only_files: HashSet<u64>,
     /// The panel has changed editor state from an automatic callback.
     edited_on_change: bool,
     /// API 5: the widget whose callback opened the panel; its callbacks can redraw it.
@@ -176,7 +180,7 @@ pub(crate) fn open_panel(
         instance,
         opening_file: observed.as_ref().map(|seen| seen.file),
         observed,
-        pending_read_only: false,
+        read_only_files: HashSet::new(),
         edited_on_change: false,
         widget,
     });
@@ -187,15 +191,20 @@ impl OpenPanel {
         s.ds().is_ok_and(|ds| !defer_panel_events(ds) && self.changes(ds).next().is_some())
     }
 
-    fn changes(&self, ds: &crate::DocState) -> impl Iterator<Item = &'static str> {
+    fn observes_file(&self, uid: u64) -> bool {
         // A widget's node id is local to its file.
-        self.observed.iter().filter(move |seen| self.widget.is_none() || seen.file == ds.uid).flat_map(move |seen| seen.changes(ds))
+        self.opening_file.is_some_and(|opening| self.widget.is_none() || opening == uid)
+    }
+
+    fn changes(&self, ds: &crate::DocState) -> impl Iterator<Item = &'static str> {
+        self.observed.iter().filter(move |_| self.observes_file(ds.uid)).flat_map(move |seen| seen.changes(ds))
     }
 
     fn observe_restored(&mut self, ds: &crate::DocState) {
-        if self.observed.as_ref().is_some_and(|seen| seen.file == ds.uid) {
-            let pending = self.changes(ds).next().is_some();
-            self.pending_read_only = pending;
+        if self.changes(ds).next().is_some() {
+            self.read_only_files.insert(ds.uid);
+        } else {
+            self.read_only_files.remove(&ds.uid);
         }
     }
 
@@ -1057,10 +1066,14 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
         open.manifest.api,
         json!({"api": open.manifest.api, "command": open.command, "params": open.params, "selection": s.selection(), "event": event, "values": open.values}),
     );
-    let observe_only = event.get("changes").is_some() && std::mem::take(&mut open.pending_read_only);
+    let observe_only = event.get("changes").is_some() && open.read_only_files.remove(&s.ds()?.uid);
+    let mut manifest = std::borrow::Cow::Borrowed(&open.manifest);
+    if observe_only && manifest.permissions.access != Access::Read {
+        manifest.to_mut().permissions.access = Access::Read;
+    }
     let invoke = |s: &mut Session| match open.widget {
-        Some(w) => crate::widgets::panel_callback(s, &open.manifest, &open.label, &mut open.instance, input, w),
-        None => call_plugin(s, &open.manifest, &open.label, &mut open.instance, &input.to_string()),
+        Some(w) => crate::widgets::panel_callback(s, &manifest, &open.label, &mut open.instance, input, w),
+        None => call_plugin(s, &manifest, &open.label, &mut open.instance, &input.to_string()),
     };
     let called = if observe_only {
         // Hold live sync and history until both host commands and any widget redraw have finished.
@@ -1134,9 +1147,10 @@ pub(crate) fn settle_panel_history(s: &mut Session) {
 /// content may refresh panels but cannot start a chain of edits between collaborators.
 pub(crate) fn remote_panel_events(panels: &mut [OpenPanel], ds: &crate::DocState, old: &Arc<figcraft_doc::Document>) {
     let mut equal = None;
-    for panel in panels.iter_mut().filter(|p| p.observed.as_ref().is_some_and(|seen| seen.file == ds.uid)) {
+    for panel in panels.iter_mut().filter(|p| p.observes_file(ds.uid)) {
         if *equal.get_or_insert_with(|| old == &ds.doc) {
             if let Some(seen) = &mut panel.observed
+                && seen.file == ds.uid
                 && seen.doc.as_ptr() == Arc::as_ptr(old)
             {
                 seen.doc = Arc::downgrade(&ds.doc);
