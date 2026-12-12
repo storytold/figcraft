@@ -473,6 +473,7 @@ fn a_delivered_download_saves_the_review_it_holds_and_not_one_made_since() {
 fn acknowledging_an_earlier_download_leaves_a_later_ones_edits_unsaved() {
     let (mut s, _, r) = branched();
     s.active = 0;
+    ok(&mut s, "fill.set", json!({"ids": [r[1]], "color": "#0000FF"}));
     let first = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
     ok(&mut s, "fill.set", json!({"ids": [r[0]], "color": "#00FF00"}));
     let second = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
@@ -481,4 +482,23 @@ fn acknowledging_an_earlier_download_leaves_a_later_ones_edits_unsaved() {
     assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], true);
     assert!(s.docs[0].is_dirty(), "the edit was only in the second download");
     assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], false, "acknowledged already");
+    assert!(s.execute("file.markSaved", &json!({})).is_err(), "an acknowledgement names its download");
+    assert!(s.docs[0].is_dirty());
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": second}))["saved"], true);
+    assert!(!s.docs[0].is_dirty(), "the second download held the edit");
+}
+
+#[test]
+fn a_download_is_acknowledged_for_its_own_file_whichever_tab_is_active() {
+    let (mut s, _, _) = branched();
+    s.active = 0;
+    let first = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    ok(&mut s, "file.new", json!({}));
+    ok(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    let other = s.active;
+    assert_ne!(other, 0);
+    ok(&mut s, "file.saveAs", json!({"data": true}));
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], true);
+    assert!(!s.docs[0].is_dirty(), "the first file's download arrived");
+    assert!(s.docs[other].is_dirty(), "the active file's download didn't");
 }

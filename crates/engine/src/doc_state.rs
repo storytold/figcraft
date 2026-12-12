@@ -13,6 +13,22 @@ pub(crate) struct PendingMerge {
     pub(crate) merged: Arc<Document>,
 }
 
+impl PendingMerge {
+    /// `doc`, a design over this merge, without it: what changed since the merge, made to the
+    /// main file as it was before it. An error when such a change is to what the merge changed.
+    pub(crate) fn taken_out_of(&self, doc: &Arc<Document>) -> std::result::Result<Arc<Document>, String> {
+        use figcraft_collab::merge::{self, Side};
+        const WAIT: &str = "an edit changes what the merge waiting for the server changes: save once the server decides the merge";
+        let plan = merge::plan(&self.merged, doc, &self.before).map_err(|_| WAIT.to_owned())?;
+        if !plan.conflicts.is_empty() {
+            return Err(WAIT.to_owned());
+        }
+        let (mut doc, touched) = plan.merge(&self.before, Side::Branch, &|_| None).map_err(|_| WAIT.to_owned())?;
+        doc.mark_dirty(touched);
+        Ok(Arc::new(doc))
+    }
+}
+
 /// One undo step.
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -253,8 +269,6 @@ pub struct DocState {
     /// The files of the latest downloads (`file.saveAs {data: true}`), oldest first, by the id
     /// each returned: what `file.markSaved {download}` marks once the caller delivered it.
     pub(crate) downloads: Vec<(u64, cmd::file::FileSnapshot)>,
-    /// The id of the tab's last download.
-    pub(crate) next_download: u64,
     /// A version shown in place of the document (read-only).
     pub preview: Option<VersionPreview>,
     /// The document under a live text preview (a hovered font family or style, text style or
@@ -355,7 +369,6 @@ impl DocState {
             versions_changed: false,
             pending_merge: None,
             downloads: Vec::new(),
-            next_download: 0,
             preview: None,
             text_preview: None,
             focus: None,
@@ -577,16 +590,8 @@ impl DocState {
     /// before it with only the edits made since on top (the merge isn't the file's until accepted).
     /// An edit made since to what the merge changed has no design without the merge: refused.
     pub(crate) fn saved_design(&self) -> std::result::Result<Arc<Document>, String> {
-        use figcraft_collab::merge::{self, Side};
         let Some(p) = &self.pending_merge else { return Ok(self.doc.clone()) };
-        const WAIT: &str = "an edit changes what the merge waiting for the server changes: save once the server decides the merge";
-        let plan = merge::plan(&p.merged, self.document_itself(), &p.before).map_err(|_| WAIT.to_owned())?;
-        if !plan.conflicts.is_empty() {
-            return Err(WAIT.to_owned());
-        }
-        let (mut doc, touched) = plan.merge(&p.before, Side::Branch, &|_| None).map_err(|_| WAIT.to_owned())?;
-        doc.mark_dirty(touched);
-        Ok(Arc::new(doc))
+        p.taken_out_of(self.document_itself())
     }
 
     pub fn mark_saved(&mut self) {

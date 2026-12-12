@@ -290,7 +290,7 @@ impl Session {
             ds.doc = base;
         }
         ds.end_preview();
-        let Some(p) = &ds.pending_merge else { return };
+        let Some(p) = ds.pending_merge.clone() else { return };
         let (uid, name) = (ds.uid, ds.doc.name.clone());
         let (doc, mine) = match ds.saved_design() {
             Ok(doc) => (doc, None),
@@ -299,11 +299,25 @@ impl Session {
         };
         // As a document from elsewhere: the page shown, the selection and edits stay where they can.
         self.apply_remote(uid, doc);
-        // Every step there now starts from (or leads to) a design that holds the merge, including
-        // a batch's or group's step taken before this ran: undo or redo would bring it back.
+        // The steps since the merge (a batch's or group's taken before this ran too) go back to
+        // designs that hold it: each is taken out of them, so undo and redo keep the edits but
+        // never bring the merge back. A step that can't do without it ends the history there.
         if let Some(ds) = self.docs.get_mut(i) {
-            ds.history.undo.clear();
-            ds.history.redo.clear();
+            for steps in [&mut ds.history.undo, &mut ds.history.redo] {
+                // Newest first: an older step is only reached through the newer ones.
+                let mut kept = steps.len();
+                for (at, step) in steps.iter_mut().enumerate().rev() {
+                    match p.taken_out_of(&step.doc) {
+                        Ok(doc) => step.doc = doc,
+                        Err(_) => {
+                            kept = steps.len() - at - 1;
+                            break;
+                        }
+                    }
+                }
+                let cut = steps.len() - kept;
+                steps.drain(..cut);
+            }
         }
         self.message = Some(format!("The session ended before the server decided the branch merge: {name} is back as it was without it"));
         if let Some(mine) = mine {

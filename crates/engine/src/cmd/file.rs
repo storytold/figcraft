@@ -121,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.markSaved",
             "Mark saved",
-            "{download? (the id `file.saveAs {data: true}` returned; needed while several downloads wait)}  clears the unsaved changes of the active tab's file and its branch tabs as of that download: run it once its file was delivered (a refused download keeps them; edits since stay unsaved) → {saved}",
+            "{download (the id `file.saveAs {data: true}` returned) | current: true (the active tab's file as it is now was written another way)}  clears the unsaved changes of that download's file and its branch tabs as of the download: run it once its file was delivered (a refused download keeps them; edits since stay unsaved) → {saved}",
             false,
             mark_saved
         ),

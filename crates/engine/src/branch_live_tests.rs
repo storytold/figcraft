@@ -1531,24 +1531,24 @@ fn leaving_before_the_merge_is_decided_lets_the_branch_merge_locally() {
 #[test]
 fn a_download_while_a_merge_waits_leaves_the_merge_unsaved() {
     let (mut s, _script, _server, _peer, _, _, rect) = merge_waiting();
-    ok(&mut s, "file.saveAs", json!({"data":true}));
-    ok(&mut s, "file.markSaved", json!({}));
+    let download = ok(&mut s, "file.saveAs", json!({"data":true}))["download"].clone();
+    ok(&mut s, "file.markSaved", json!({"download": download}));
     assert!(s.ds().unwrap().is_dirty(), "the download doesn't hold the merge");
     // Delivery acknowledged after an edit that needs the merge: still only what was downloaded.
-    ok(&mut s, "file.saveAs", json!({"data":true}));
+    let download = ok(&mut s, "file.saveAs", json!({"data":true}))["download"].clone();
     ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Final"}}));
-    ok(&mut s, "file.markSaved", json!({}));
+    ok(&mut s, "file.markSaved", json!({"download": download}));
     assert!(s.ds().unwrap().is_dirty());
 }
 
 #[test]
 fn a_download_acknowledged_after_the_merge_is_accepted_leaves_the_merge_unsaved() {
     let (mut s, script, mut server, peer, _, frame, rect) = merge_waiting();
-    ok(&mut s, "file.saveAs", json!({"data":true}));
+    let download = ok(&mut s, "file.saveAs", json!({"data":true}))["download"].clone();
     exchange(&mut s, &script, &mut server, peer);
     assert_eq!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal", "accepted");
     ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"Later"}}));
-    ok(&mut s, "file.markSaved", json!({}));
+    ok(&mut s, "file.markSaved", json!({"download": download}));
     let ds = s.ds().unwrap();
     assert!(ds.is_dirty(), "the download held neither the merge nor the later edit");
     assert_ne!(ds.saved_doc.node(rect).unwrap().name, "Proposal");
@@ -1630,7 +1630,12 @@ fn undo_after_a_batch_that_left_and_edited_keeps_the_undecided_merge_out() {
     ok(&mut s, "edit.undo", json!({}));
     let ds = s.ds().unwrap();
     assert_ne!(ds.doc.node(rect).unwrap().name, "Proposal");
-    assert_eq!(ds.doc.node(frame).unwrap().name, "Edited", "the batch's edit stays");
+    assert_ne!(ds.doc.node(frame).unwrap().name, "Edited", "the batch's edit can still be undone");
+    ok(&mut s, "edit.redo", json!({}));
+    let ds = s.ds().unwrap();
+    assert_ne!(ds.doc.node(rect).unwrap().name, "Proposal");
+    assert_eq!(ds.doc.node(frame).unwrap().name, "Edited", "and redone");
+    ok(&mut s, "edit.undo", json!({}));
     let path = temp_file("batch-left-undone");
     ok(&mut s, "file.saveAs", json!({"path":path}));
     assert_ne!(saved_name(&path, rect), "Proposal");

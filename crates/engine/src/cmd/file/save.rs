@@ -152,6 +152,14 @@ impl FileSnapshot {
         s.docs.iter_mut().find(|d| self.is_of(d))
     }
 
+    /// Another download of the same tab was delivered and saved it as `now`: taken of the file as
+    /// saved `before` that, this one still is of the tab's own file.
+    fn saved_since(&mut self, before: &Arc<Document>, now: &Arc<Document>) {
+        if Arc::ptr_eq(&self.saved, before) {
+            self.saved = now.clone();
+        }
+    }
+
     /// Taken of tab `d` as it still is: not closed, saved, reverted or given another path since.
     fn is_of(&self, d: &DocState) -> bool {
         d.uid == self.uid && d.path == self.path && Arc::ptr_eq(&d.saved_doc, &self.saved)
@@ -208,6 +216,9 @@ fn same_branches(a: &[figcraft_format::Branch], b: &[figcraft_format::Branch]) -
 
 /// The downloads a tab keeps waiting for `file.markSaved`: older ones are dropped (and stay unsaved).
 const DOWNLOADS_KEPT: usize = 4;
+
+/// The id the next download (`file.saveAs {data: true}`) gets.
+static NEXT_DOWNLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn refuse_dropping_images(ds: &DocState, path: &str) -> Result<()> {
     match ds.images_lost_saving_to(path) {
@@ -280,8 +291,8 @@ fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Val
         // The download can still be refused: the caller marks the file saved once it was delivered,
         // as it was then, not as the tab is by that time (`file.markSaved` with its id). Each
         // download keeps its own snapshot, so acknowledging one never marks a later one's edits.
-        ds.next_download += 1;
-        let id = ds.next_download;
+        // Unique in the session: an acknowledgement finds its tab, whichever is active.
+        let id = NEXT_DOWNLOAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut downloads = std::mem::take(&mut ds.downloads);
         downloads.retain(|(_, d)| d.is_of(ds));
         if downloads.len() >= DOWNLOADS_KEPT {
@@ -335,30 +346,51 @@ fn with_font_warning(doc: &Document, mut out: Value) -> Value {
     out
 }
 
-/// The file of the active tab (with its branch tabs) now matches what was written or delivered.
+/// A download's file (`download`) was delivered, or the active tab's file as it is now
+/// (`current`) was written some other way: it is saved, with its branch tabs, as of then.
 pub(super) fn mark_saved(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.markSaved";
     let id = match p.get("download") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| bad(cmd, "download: the id `file.saveAs {data: true}` returned"))?),
     };
-    let i = crate::branches::file_tab(s);
-    let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
-    let at = match id {
-        // Unknown: acknowledged already, or dropped for later ones; nothing is marked.
-        Some(id) => match ds.downloads.iter().position(|(d, _)| *d == id) {
-            Some(at) => at,
-            None => return Ok(json!({"saved": false})),
-        },
-        None if ds.downloads.is_empty() => return Ok(json!({"saved": mark_tab_saved(s, i)?})),
-        None if ds.downloads.len() == 1 => 0,
-        None => return Err(bad(cmd, "download: several downloads wait to be delivered; name the one that was")),
+    let id = match (id, boolean(p, "current") == Some(true)) {
+        (Some(id), false) => id,
+        (None, true) => {
+            let i = crate::branches::file_tab(s);
+            return Ok(json!({"saved": mark_tab_saved(s, i)?}));
+        }
+        (Some(_), true) => return Err(bad(cmd, "download or current, not both")),
+        (None, false) => {
+            return Err(bad(
+                cmd,
+                "download: the id `file.saveAs {data: true}` returned (or current: true for the file as it is now, written another way)",
+            ));
+        }
     };
+    // The tab the download was taken of, whichever is active now. Unknown: acknowledged already,
+    // or dropped for later ones; nothing is marked.
+    let Some(ds) = s.docs.iter_mut().find(|d| d.downloads.iter().any(|(d, _)| *d == id)) else {
+        return Ok(json!({"saved": false}));
+    };
+    let at = ds.downloads.iter().position(|(d, _)| *d == id).unwrap_or_default();
     // A download is saved as it was taken: edits, server decisions and checkpoints since stay
     // unsaved; nothing is when the tab was saved, reverted or given another path meanwhile. Older
     // downloads go with it; later ones stay to be acknowledged.
     let Some((_, download)) = ds.downloads.drain(..=at).next_back() else { return Ok(json!({"saved": false})) };
-    Ok(json!({"saved": download.delivered(s)}))
+    let (uid, was_saved) = (ds.uid, ds.saved_doc.clone());
+    let saved = download.delivered(s);
+    if saved {
+        // Later downloads were taken of the file as saved before this one; it is still the tab's
+        // own file, so they stay good to acknowledge.
+        if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == uid) {
+            let now = ds.saved_doc.clone();
+            for (_, later) in &mut ds.downloads {
+                later.saved_since(&was_saved, &now);
+            }
+        }
+    }
+    Ok(json!({"saved": saved}))
 }
 
 /// Tab `i`'s file as it is now was written. While a merge waits for the server that is only the
