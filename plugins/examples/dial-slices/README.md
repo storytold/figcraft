@@ -20,7 +20,7 @@ FigCraft by hand, following this manifest (production pipeline Step 4).
 ```jsonc
 {
   "plugin": "dial-slices",
-  "truncated": false,            // layer budget (10,000) was hit
+  "truncated": false,            // incomplete: layer budget (10,000) hit, or the FRAME-filtered discovery total exceeded the returned ids
   "frames": [
     {
       "name": "S01_ACTIVE",      // frame layer name
@@ -35,9 +35,9 @@ FigCraft by hand, following this manifest (production pipeline Step 4).
           "type": "FRAME",
           "role": "background",  // bg_->background time_->time date_->date comp_->complication
                                  // hand_->hand aod_->aod label_->label, else "unclassified"
-          "bounds": { "x": 8, "y": 8, "width": 450, "height": 451 },  // frame-relative; null if unknown
-          "offsetFromCenter": { "dx": -0.5, "dy": -0.5 },             // bounds centre vs frame centre; null is unknown
-          "pivotCandidate": null // hand_* only: bounds centre in frame coordinates
+          "localBounds": { "x": 8, "y": 8, "width": 450, "height": 451 },  // frame-relative local box; null if unknown
+          "offsetFromCenter": { "dx": -0.5, "dy": -0.5 },             // localBounds centre vs frame centre; null is unknown
+          "pivotCandidate": null // hand_* only: localBounds centre in frame coordinates
         }
       ]
     }
@@ -51,20 +51,26 @@ Notes on the mapping:
   continuing across frames). If bulk import ever rejects the suffixed names,
   fall back to plain `A100_xxx.png` and work from the manifest mapping — the
   `file` field is the only place the name lives.
-- `pivotCandidate` is the bounds centre only. The slice-internal Rotate Point
-  is entered separately in Theme Studio (it cannot be derived here); the
+- `localBounds` is the layer's local box (the host exposes no tight/export
+  bounds to plugins), **not** the tight-crop PNG placement: a tight-crop PNG
+  of a layer with outside strokes or shadows paints beyond the local box, so
+  the exported PNG's position can deviate from `localBounds` by that
+  stroke/shadow margin — `offsetFromCenter` and `pivotCandidate` inherit the
+  same approximation. Verify placements against the actual exports.
+- `pivotCandidate` is the local-bounds centre only. The slice-internal Rotate
+  Point is entered separately in Theme Studio (it cannot be derived here); the
   (233,233) canvas centre is a Position value, not a copy-paste pivot.
-- A tight-cropped slice does not start at (0,0): `bounds` is its canvas
-  position inside the frame, and `offsetFromCenter` its centre offset.
 
 ## Limits
 
-- At most 10,000 layers are listed per run (`truncated` says when the budget
-  was hit); each layer is read with one targeted `node.get`, never one
-  whole-frame read.
-- Bounds are frame-relative by world-coordinate difference; rotated layers
-  report their world axis-aligned bounds, so offsets for rotated pieces are
-  approximations to confirm in Theme Studio.
+- At most 10,000 layers are listed per run, and page discovery returns at most
+  10,000 FRAMEs (`truncated` says when either budget was hit, so the manifest
+  never claims completeness it did not earn); each layer is read with one
+  targeted `node.get`, never one whole-frame read.
+- Local bounds are frame-relative by world-coordinate difference and describe
+  the local box, not the painted area (see the mapping note above); rotated
+  layers report their world axis-aligned bounds, so offsets for rotated pieces
+  are approximations to confirm in Theme Studio.
 - `aodTwin` reflects only the frames this run discovered (selection or page
   scan) — a twin that was neither selected nor on the scanned page reads
   `false`.
