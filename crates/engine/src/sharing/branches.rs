@@ -518,6 +518,8 @@ fn resolutions(cmd: &str, p: &Value) -> Result<BTreeMap<String, Side>> {
 /// the branch).
 fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     let cmd = if from == Side::Branch { "branch.merge" } else { "branch.updateFromMain" };
+    // A merge left undecided by a session since left isn't merged on top of.
+    s.live_merges_decided();
     let (mi, bi) = locate(s, cmd, string(p, "id").as_deref())?;
     let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
     let main_uid = m.uid;

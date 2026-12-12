@@ -171,6 +171,8 @@ impl Session {
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {
         self.library_notices_due();
+        // Also with no events: leaving a session sends none.
+        self.live_merges_decided();
         let Some(link) = self.live.link.as_mut() else { return false };
         let events = link.poll();
         // This pass decides afresh whether time runs out with batches left.

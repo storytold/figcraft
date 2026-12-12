@@ -239,17 +239,42 @@ impl Session {
     }
 
     /// A shown merge is the file's to save once its session's client no longer waits on it:
-    /// accepted, refused (and rolled back), or dropped by a rejoin that replaced the design.
-    pub(super) fn live_merges_decided(&mut self) {
+    /// accepted, refused (and rolled back), or dropped by a rejoin that replaced the design. A tab
+    /// whose session is gone (left, or over for good with nothing to rejoin) never hears: it goes
+    /// back to its design without the merge, keeping the edits made since.
+    pub(crate) fn live_merges_decided(&mut self) {
         for i in 0..self.docs.len() {
             let ds = &self.docs[i];
-            let decided = ds
-                .pending_merge
-                .as_ref()
-                .is_some_and(|p| self.live.doc(ds.uid).and_then(|l| l.client.as_ref()).is_some_and(|c| !c.merging(&p.branch)));
-            if decided {
-                self.docs[i].pending_merge = None;
+            let Some(p) = &ds.pending_merge else { continue };
+            let live = self.live.doc(ds.uid);
+            if live.is_some_and(|l| l.client.as_ref().is_none_or(|c| c.merging(&p.branch))) {
+                continue;
             }
+            if live.is_none() {
+                self.merge_left_undecided(i);
+            }
+            self.docs[i].pending_merge = None;
+        }
+    }
+
+    /// Tab `i` left its session while the server still had its merge to decide.
+    fn merge_left_undecided(&mut self, i: usize) {
+        let ds = &mut self.docs[i];
+        let Some(p) = &ds.pending_merge else { return };
+        let name = ds.doc.name.clone();
+        let (doc, mine) = match ds.saved_design() {
+            Ok(doc) => (doc, None),
+            // An edit made since builds on the merge: the whole version opens beside it.
+            Err(_) => (p.before.clone(), Some(ds.doc.clone())),
+        };
+        ds.doc = doc;
+        ds.clean_selection();
+        ds.revision += 1;
+        self.message = Some(format!("The session ended before the server decided the branch merge: {name} is back as it was without it"));
+        if let Some(mine) = mine {
+            let mut copy = crate::DocState::new((*mine).clone(), None);
+            Arc::make_mut(&mut copy.doc).name = format!("{name} (with the undecided merge)");
+            self.docs.push(copy);
         }
     }
 

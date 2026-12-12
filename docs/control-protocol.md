@@ -229,7 +229,9 @@ conflict choices on refusal. Use `branch.reviewDrafts` to retrieve unsubmitted n
 `branch.dismissReviewDrafts` to clear them. Both commands accept the branch ID.
 After a live session is lost, merges and reviews of its shared branches are refused until
 `collab.reconnect` rejoins it. While the server decides a merge, saving the file writes it
-without the merge, keeping later edits; save again once the merge is accepted.
+without the merge, keeping later edits; save again once the merge is accepted. A save is refused
+while a later edit changes what the merge changed, and versions wait for the decision. Leaving the
+session before the decision puts the file back without the merge.
 
 ### `engine.commands {}`
 

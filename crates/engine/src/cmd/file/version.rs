@@ -25,6 +25,9 @@ pub(super) fn autosave(s: &mut Session, _: &Value) -> Result<Value> {
     if ds.preview.is_some() || !edited || !ds.changed_since_checkpoint() {
         return Ok(json!({"saved": false}));
     }
+    if ds.pending_merge.is_some() {
+        return Ok(json!({"saved": false, "deferred": true}));
+    }
     Ok(match add_version(ds, AUTOSAVE, "", true) {
         Some(v) => json!({"saved": true, "version": v}),
         None => json!({"saved": false}),
@@ -36,8 +39,12 @@ const AUTOSAVE: &str = "Autosave";
 
 /// Add a version of `ds`'s document as it is now (`auto`: a checkpoint) and return it. The oldest
 /// autosave makes room when the autosaves or the history are full; versions the user named are
-/// never dropped, so a history full of them takes nothing (None).
+/// never dropped, so a history full of them takes nothing (None). Nothing either while a shared
+/// merge the server hasn't decided shows: the history never keeps it.
 pub(crate) fn add_version(ds: &mut DocState, name: &str, description: &str, auto: bool) -> Option<Value> {
+    if ds.pending_merge.is_some() {
+        return None;
+    }
     add_version_of(ds, ds.doc.clone(), name, description, auto)
 }
 
@@ -127,6 +134,9 @@ pub(crate) fn unique_id(taken: impl Fn(&str) -> bool) -> String {
 /// `file.saveVersion`; on a branch tab the version goes into the branch's own history.
 pub(super) fn save_version(s: &mut Session, p: &Value) -> Result<Value> {
     let ds = s.ds_mut()?;
+    if ds.pending_merge.is_some() {
+        return Err(EngineError::Disabled("file.saveVersion".into(), "wait until the server decides the branch merge".into()));
+    }
     if ds.versions.len() >= figcraft_format::MAX_VERSIONS {
         return Err(EngineError::Disabled(
             "file.saveVersion".into(),

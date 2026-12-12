@@ -568,18 +568,18 @@ impl DocState {
 
     /// The design a save writes: while a shared merge waits for the server, the file as it was
     /// before it with only the edits made since on top (the merge isn't the file's until accepted).
-    pub(crate) fn saved_design(&self) -> Arc<Document> {
+    /// An edit made since to what the merge changed has no design without the merge: refused.
+    pub(crate) fn saved_design(&self) -> std::result::Result<Arc<Document>, String> {
         use figcraft_collab::merge::{self, Side};
-        let Some(p) = &self.pending_merge else { return self.doc.clone() };
-        let later =
-            merge::plan(&p.merged, &self.doc, &p.before).ok().and_then(|plan| plan.merge(&p.before, Side::Branch, &|_| Some(Side::Main)).ok());
-        later.map_or_else(
-            || p.before.clone(),
-            |(mut doc, touched)| {
-                doc.mark_dirty(touched);
-                Arc::new(doc)
-            },
-        )
+        let Some(p) = &self.pending_merge else { return Ok(self.doc.clone()) };
+        const WAIT: &str = "an edit changes what the merge waiting for the server changes: save once the server decides the merge";
+        let plan = merge::plan(&p.merged, &self.doc, &p.before).map_err(|_| WAIT.to_owned())?;
+        if !plan.conflicts.is_empty() {
+            return Err(WAIT.to_owned());
+        }
+        let (mut doc, touched) = plan.merge(&p.before, Side::Branch, &|_| None).map_err(|_| WAIT.to_owned())?;
+        doc.mark_dirty(touched);
+        Ok(Arc::new(doc))
     }
 
     pub fn mark_saved(&mut self) {

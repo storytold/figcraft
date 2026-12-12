@@ -60,19 +60,26 @@ pub struct FileSnapshot {
     page: NodeId,
     versions: Vec<Version>,
     branches: Vec<figcraft_format::Branch>,
+    /// Why the file can't be written now ([`DocState::saved_design`]): encoding it fails.
+    refused: Option<String>,
 }
 
 impl FileSnapshot {
     pub fn of(ds: &DocState) -> Self {
+        let (doc, refused) = match ds.saved_design() {
+            Ok(doc) => (doc, None),
+            Err(why) => (ds.doc.clone(), Some(why)),
+        };
         Self {
             uid: ds.uid,
             path: ds.path.clone(),
             revision: ds.revision,
-            doc: ds.saved_design(),
+            doc,
             saved: ds.saved_doc.clone(),
             page: ds.page,
             versions: ds.versions.clone(),
             branches: ds.branches.clone(),
+            refused,
         }
     }
 
@@ -89,14 +96,17 @@ impl FileSnapshot {
     /// [`encode`](Self::encode) for the file at `path`: library links also say where their
     /// files are from its folder.
     fn encode_at(&self, path: Option<&str>) -> Result<Vec<u8>> {
-        let (doc, thumb) = self.prepared(path);
+        let (doc, thumb) = self.prepared(path)?;
         figcraft_format::save_bytes_with_history(&doc, thumb.as_deref(), &self.versions, &self.branches)
             .map_err(|e| EngineError::Other(e.to_string()))
     }
 
     /// The document as written to the file at `path` (it opens on its opening page, library links
     /// relative to its folder, the faces its text is set in recorded) and its thumbnail.
-    fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
+    fn prepared(&self, path: Option<&str>) -> Result<(Document, Option<Vec<u8>>)> {
+        if let Some(why) = &self.refused {
+            return Err(EngineError::Other(format!("{} wasn't saved: {why}", self.doc.name)));
+        }
         let mut doc = (*self.doc).clone();
         // The same choice a join makes, also when two people chose at once.
         doc.current_page = Some(crate::cmd::page::opening_choice(&doc).unwrap_or(self.page));
@@ -105,7 +115,7 @@ impl FileSnapshot {
         }
         crate::fonts::record(&mut doc);
         let thumb = thumbnail(&doc);
-        (doc, thumb)
+        Ok((doc, thumb))
     }
 
     /// Write `bytes` (this snapshot's [`encode`](Self::encode)) to the document's file: it is saved
@@ -289,7 +299,12 @@ fn with_font_warning(doc: &Document, mut out: Value) -> Value {
 pub(super) fn mark_saved(s: &mut Session, _: &Value) -> Result<Value> {
     let i = crate::branches::file_tab(s);
     let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
+    // The delivered file left out a merge the server hasn't decided: the tab still shows it unsaved.
+    let delivered = ds.pending_merge.as_ref().and_then(|_| ds.saved_design().ok());
     ds.mark_saved();
+    if let Some(doc) = delivered {
+        ds.saved_doc = doc;
+    }
     ds.revision += 1;
     let uid = ds.uid;
     branch_tabs_saved(s, uid);
@@ -356,7 +371,7 @@ impl PreparedNativeSave {
 
     /// Render the thumbnail and write the file atomically (any thread).
     pub fn write(self) -> Result<CompletedNativeSave> {
-        let (doc_to_save, thumb) = self.snapshot.prepared(Some(&self.path));
+        let (doc_to_save, thumb) = self.snapshot.prepared(Some(&self.path))?;
         let written = crate::file_access::save_native_file(
             &self.path,
             &doc_to_save,

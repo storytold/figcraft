@@ -1381,8 +1381,9 @@ fn a_lost_session_refuses_shared_merges_and_reviews_until_it_rejoins() {
     assert_eq!(server.document().node(rect).unwrap().name, "Proposal");
 }
 
-#[test]
-fn a_save_while_a_merge_waits_keeps_the_merge_out_of_the_file() {
+/// A guest whose merge of a branch renaming the rectangle to "Proposal" waits for the server, on
+/// the main tab: (session, script, server, peer, branch id, frame, rectangle).
+fn merge_waiting() -> (Session, Arc<Mutex<Script>>, figcraft_collab::Server, u32, Value, NodeId, NodeId) {
     let doc = base();
     let (frame, rect) = frame_and_rect(&doc);
     let (mut s, script, mut server, peer) = reviewing_guest(&doc);
@@ -1393,19 +1394,103 @@ fn a_save_while_a_merge_waits_keeps_the_merge_out_of_the_file() {
     exchange(&mut s, &script, &mut server, peer);
     assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
     ok(&mut s, "doc.switch", json!({"index":main}));
+    (s, script, server, peer, id, frame, rect)
+}
+
+/// A file path of the system's temporary folder for test `name`.
+fn temp_file(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("figcraft-{name}-{}.figcraft", std::process::id()))
+}
+
+/// The file at `path` opened anew (and then deleted).
+fn reopen(path: &std::path::Path) -> Session {
+    let mut s = Session::new();
+    ok(&mut s, "file.open", json!({"path":path}));
+    let _ = std::fs::remove_file(path);
+    s
+}
+
+#[test]
+fn a_save_while_a_merge_waits_keeps_the_merge_out_of_the_file() {
+    let (mut s, script, mut server, peer, _, frame, rect) = merge_waiting();
     ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"After merge"}}));
-    let path = std::env::temp_dir().join(format!("figcraft-pending-merge-{}.figcraft", std::process::id()));
+    let path = temp_file("pending-merge");
     ok(&mut s, "file.saveAs", json!({"path":path}));
     assert_eq!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal", "the tab still shows the merge");
     assert!(s.ds().unwrap().is_dirty(), "the merge isn't saved yet");
     lose_session(&mut s, &script, &mut server, peer);
-    let mut reopened = Session::new();
-    ok(&mut reopened, "file.open", json!({"path":path}));
-    let _ = std::fs::remove_file(&path);
+    let mut reopened = reopen(&path);
     let saved = reopened.doc().unwrap();
     assert_ne!(saved.node(rect).unwrap().name, "Proposal");
     assert_eq!(saved.node(frame).unwrap().name, "After merge", "edits made since are saved");
     assert_eq!(ok(&mut reopened, "branch.list", json!({}))[0]["state"], "active");
+}
+
+#[test]
+fn an_edit_on_top_of_a_waiting_merge_is_never_saved_without_it() {
+    let (mut s, script, mut server, peer, _, _, rect) = merge_waiting();
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Final"}}));
+    let path = temp_file("edit-on-merge");
+    let err = s.execute("file.saveAs", &json!({"path":path})).unwrap_err().to_string();
+    assert!(err.contains("server decides"), "{err}");
+    assert!(!path.exists());
+    assert!(s.execute("file.saveAs", &json!({"data":true})).is_err(), "nor downloaded");
+    // Once the server takes the merge, the file saves with the later edit.
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert_eq!(reopen(&path).doc().unwrap().node(rect).unwrap().name, "Final");
+}
+
+#[test]
+fn a_refused_merge_leaves_no_version_of_it_in_the_file() {
+    use figcraft_collab::{ClientMsg, Outgoing};
+    let (mut s, script, mut server, peer, _, _, rect) = merge_waiting();
+    assert!(s.execute("file.saveVersion", &json!({"name":"During"})).is_err());
+    assert_eq!(ok(&mut s, "version.autosave", json!({}))["saved"], false);
+    // The server refuses the merge (its file is full, say).
+    s.live_sync();
+    let msgs = std::mem::take(&mut script.lock().unwrap().msgs);
+    let batch = msgs.iter().find_map(|m| if let ClientMsg::Merge { batch_id, .. } = m { Some(*batch_id) } else { None }).unwrap();
+    let out = server.refuse_batch(peer, batch, "File capacity reached".into(), vec![]);
+    push(&script, out.into_iter().filter_map(|o| if let Outgoing::To(_, m) = o { Some(Event::Sync(m)) } else { None }).collect());
+    s.live_poll();
+    assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
+    ok(&mut s, "file.saveVersion", json!({"name":"After"}));
+    let path = temp_file("refused-merge-versions");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    let reopened = reopen(&path);
+    let ds = reopened.ds().unwrap();
+    assert!(!ds.versions.is_empty());
+    for v in &ds.versions {
+        assert_ne!(v.document().unwrap().node(rect).unwrap().name, "Proposal", "version {}", v.name);
+    }
+}
+
+#[test]
+fn leaving_before_the_merge_is_decided_lets_the_branch_merge_locally() {
+    let (mut s, _script, _server, _peer, id, frame, rect) = merge_waiting();
+    ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"After merge"}}));
+    ok(&mut s, "collab.leave", json!({}));
+    s.live_poll();
+    let shown = &s.ds().unwrap().doc;
+    assert_ne!(shown.node(rect).unwrap().name, "Proposal", "back without the undecided merge");
+    assert_eq!(shown.node(frame).unwrap().name, "After merge", "keeping the edits made since");
+    ok(&mut s, "branch.merge", json!({"id":id}));
+    let path = temp_file("left-then-merged");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert!(!s.ds().unwrap().is_dirty());
+    let mut reopened = reopen(&path);
+    let doc = reopened.doc().unwrap();
+    assert_eq!((doc.node(rect).unwrap().name.as_str(), doc.node(frame).unwrap().name.as_str()), ("Proposal", "After merge"));
+    assert_eq!(ok(&mut reopened, "branch.list", json!({}))[0]["state"], "merged");
+}
+
+#[test]
+fn a_download_while_a_merge_waits_leaves_the_merge_unsaved() {
+    let (mut s, ..) = merge_waiting();
+    ok(&mut s, "file.saveAs", json!({"data":true}));
+    ok(&mut s, "file.markSaved", json!({}));
+    assert!(s.ds().unwrap().is_dirty(), "the download doesn't hold the merge");
 }
 
 #[test]
