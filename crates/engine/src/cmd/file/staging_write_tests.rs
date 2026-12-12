@@ -88,9 +88,17 @@ fn a_failed_write_leaves_the_destination_alone_and_cleans_up() {
     assert!(write(&taken.to_string_lossy(), b"payload").is_err());
     assert!(taken.is_dir());
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no staging file left behind");
-    // A missing parent directory fails without creating anything anywhere.
-    assert!(write(&d.join("no").join("such.svg").to_string_lossy(), b"payload").is_err());
-    assert!(!d.join("no").exists());
+    // Missing parent folders are created: exporting into a folder that does not exist yet must
+    // work, and the payload lands in the new folder.
+    let nested = d.join("made").join("deep.svg");
+    write(&nested.to_string_lossy(), b"payload").unwrap();
+    assert_eq!(std::fs::read(&nested).unwrap(), b"payload");
+    // A path whose parent cannot be a folder still fails without creating anything anywhere.
+    let blocked = d.join("blocked");
+    std::fs::write(&blocked, b"file, not a folder").unwrap();
+    assert!(write(&blocked.join("child.svg").to_string_lossy(), b"payload").is_err());
+    assert!(blocked.is_file());
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"file, not a folder");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
