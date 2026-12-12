@@ -44,7 +44,14 @@ fn place_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let name = string(p, "name")
         .or_else(|| string(p, "path"))
         .and_then(|n| std::path::Path::new(&n).file_stem().and_then(|s| s.to_str()).map(str::to_string));
-    place(s, cmd, &bytes, name.as_deref().unwrap_or("PDF"), num(p, "x"), num(p, "y"))
+    place(s, cmd, &bytes, name.as_deref().unwrap_or("PDF"), num(p, "x"), num(p, "y"), MAX_PICTURE_BYTES)
+}
+
+/// How many bytes base64 `b64` decodes to, its final padding left out (for a malformed length,
+/// about as many: the decoder refuses it anyway).
+pub(crate) fn decoded_len(b64: &str) -> usize {
+    let padding = b64.bytes().rev().take(2).take_while(|b| *b == b'=').count();
+    (b64.len() / 4 * 3 + (b64.len() % 4) * 3 / 4).saturating_sub(padding)
 }
 
 /// The PDF `cmd` was given as `data` (base64) or a `path`: one larger than the reader takes is
@@ -56,7 +63,7 @@ pub(crate) fn pdf_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
     } else if let Some(b64) = string(p, "data") {
         use base64::Engine as _;
         let b64 = b64.split_once(',').map_or(b64.as_str(), |(_, d)| d).trim();
-        if b64.len() / 4 * 3 > MAX {
+        if decoded_len(b64) > MAX {
             return Err(bad(cmd, format!("this PDF is larger than the {} MB a PDF may be", MAX >> 20)));
         }
         base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| bad(cmd, format!("`data`: {e}")))
@@ -66,10 +73,21 @@ pub(crate) fn pdf_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
 }
 
 /// Place the pages of PDF `bytes` for `cmd`, the first page's top-left at `x`, `y` (default: the
-/// row centred in the view); their layers are named after `name`.
-pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Option<f64>, y: Option<f64>) -> Result<Value> {
+/// row centred in the view); their layers are named after `name`, their pictures within `budget`
+/// bytes together.
+pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Option<f64>, y: Option<f64>, budget: usize) -> Result<Value> {
     require(s, cmd)?;
-    let got = figcraft_pdf::pages::page_pictures(bytes, MAX_PAGES, MAX_PICTURE_BYTES).map_err(|e| bad(cmd, e.to_string()))?;
+    let got = figcraft_pdf::pages::page_pictures(bytes, MAX_PAGES, budget).map_err(|e| match e {
+        // Files placed with it took part of the budget: say so, not that the page is too large.
+        figcraft_pdf::pages::PagesError::PageTooLarge(_) if budget < MAX_PICTURE_BYTES => bad(
+            cmd,
+            format!(
+                "the files placed with this PDF leave too little of the {} MB placed at once for its pages: place fewer at a time",
+                MAX_PICTURE_BYTES >> 20
+            ),
+        ),
+        e => bad(cmd, e.to_string()),
+    })?;
     let row_w = got.pages.iter().map(|p| p.width + GAP).sum::<f64>() - GAP;
     let row_h = got.pages.iter().map(|p| p.height).fold(0.0, f64::max);
     let view = &s.ds()?.view;

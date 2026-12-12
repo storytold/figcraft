@@ -175,13 +175,13 @@ fn a_file_larger_than_a_pdf_may_be_is_refused_before_it_is_read() {
 
 /// A PDF of `n` pages 1024 points square, each showing a different picture of noise (which no
 /// compression shrinks), so its pages' pictures together pass what one placement adds.
-fn heavy_pdf(n: u64) -> String {
+fn heavy_pdf(n: u64, seed: u64) -> String {
     let mut d = Document::new("scans");
     let page = d.first_page().unwrap();
     let frames: Vec<NodeId> = (0..n)
         .map(|i| {
             let mut p = figcraft_render::Pixmap::new(1024, 1024).unwrap();
-            let mut x = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut x = (seed * 1000 + i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             for px in p.data_mut().chunks_exact_mut(4) {
                 x ^= x << 13;
                 x ^= x >> 7;
@@ -201,7 +201,7 @@ fn heavy_pdf(n: u64) -> String {
 #[test]
 fn an_image_heavy_pdf_places_no_more_than_one_live_message_carries() {
     let mut room = Room::new(board().doc().unwrap().clone(), 2, 32);
-    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(6)})).unwrap();
+    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(6, 0)})).unwrap();
     let placed = ids(&out);
     assert!(!placed.is_empty() && placed.len() < 6, "stopped at the budget: {out}");
     assert!(out["warnings"][0].as_str().unwrap().contains("MB"), "{out}");
@@ -212,4 +212,37 @@ fn an_image_heavy_pdf_places_no_more_than_one_live_message_carries() {
     room.check();
     let doc = room.server.document();
     assert!(placed.iter().all(|id| doc.images.get(&image_of(doc, *id)).and_then(|d| d.bytes()).is_some()), "every page's picture arrived");
+}
+
+#[test]
+fn place_all_shares_one_picture_budget_across_its_pdfs() {
+    // Each page's picture is about 12 MB: the first PDF's one page leaves room for one of the second's three.
+    let mut room = Room::new(board().doc().unwrap().clone(), 2, 33);
+    let files = json!([{"data": heavy_pdf(1, 1), "name": "a.pdf"}, {"data": heavy_pdf(3, 2), "name": "b.pdf"}]);
+    let out = room.s(0).execute("file.import", &json!({"files": files, "x": 0, "y": 0})).unwrap();
+    assert_eq!(ids(&out).len(), 2, "{out}");
+    assert!(out["warnings"][0].as_str().unwrap().contains("1 of 3"), "{out}");
+    let added: usize = room.s(0).doc().unwrap().images.values().filter_map(|d| d.bytes()).map(|b| b.len()).sum();
+    assert!(added <= crate::board_pdf::MAX_PICTURE_BYTES, "{added} bytes of pictures in one edit");
+    let limit = figcraft_collab::Limits::default().max_message_bytes;
+    let largest = room.largest_unsent();
+    assert!(largest > 0 && largest <= limit, "{largest} bytes against a limit of {limit}");
+    room.settle();
+    room.check();
+    // Two pages first leave too little for any page of the next: the whole edit is refused.
+    let before = room.s(0).doc().unwrap().clone();
+    let files = json!([{"data": heavy_pdf(2, 3), "name": "c.pdf"}, {"data": heavy_pdf(1, 4), "name": "d.pdf"}]);
+    let err = room.s(0).execute("file.import", &json!({"files": files, "x": 0, "y": 0})).unwrap_err().to_string();
+    assert!(err.contains("place fewer at a time"), "{err}");
+    assert!(*room.s(0).doc().unwrap() == before, "nothing placed");
+}
+
+#[test]
+fn the_size_limit_counts_what_base64_decodes_to() {
+    use crate::board_pdf::decoded_len;
+    for n in 0..12 {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(vec![7u8; n]);
+        assert_eq!(decoded_len(&b64), n, "{b64}");
+        assert_eq!(decoded_len(b64.trim_end_matches('=')), n, "unpadded {b64}");
+    }
 }

@@ -1288,9 +1288,11 @@ one undo step and returns the ids it made:
   page's size, in a row from left to right in page order 40 apart, the first page's top-left at
   `x`, `y` (the row centred in the view without them), selected, in one undo step. At most 50
   pages, and no more than 32 MB of their pictures (so the edit fits one live-session message),
-  come in: `total` counts them all and `warnings` says how many were left out and why. A damaged
-  or encrypted file (with or without a password), and one with a page that can't be drawn whole
-  (a picture that fails to decode), is refused with the reason; a file over 512 MB is refused
+  come in: `total` counts them all and `warnings` says how many were left out and why. In
+  `file.import {files}` with a PDF among them, the pictures of all the files share those 32 MB,
+  and a list that leaves a PDF no room for a page is refused. A damaged or encrypted file (with
+  or without a password), and one with a page that can't be drawn whole (a picture that fails to
+  decode, or content it names but lacks), is refused with the reason; a file over 512 MB is refused
   before it is read or decoded; a design file refuses it.
   `file.import` of a `.pdf` on a board, dropping one on a board and Place image do the same.
 - `board.table {rows?, columns?, cells?, x?, y?}` → `{id, rows, columns, cells}`: a table (default

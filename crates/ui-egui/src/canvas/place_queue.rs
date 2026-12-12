@@ -291,9 +291,15 @@ fn thumb(app: &mut FigApp, ctx: &egui::Context) -> (Option<egui::TextureHandle>,
     let Some(q) = app.canvas.placing.as_mut() else { return (None, None) };
     if q.thumb.as_ref().is_none_or(|(placed, _)| *placed != q.placed) {
         let Some(file) = q.files.front().cloned() else { return (None, None) };
-        // Its own cache key: a queued file isn't one of the document's images.
-        let key = format!("place-queue/{}/{}", q.serial, q.placed);
-        q.thumb = Some((q.placed, start_thumb(app.services.as_mut(), ctx, file, key)));
+        // A PDF has no picture to read: it shows the placeholder, its file left for the placing.
+        let thumb = if is_pdf(&file) {
+            Thumb::Made { texture: None, aspect: None }
+        } else {
+            // Its own cache key: a queued file isn't one of the document's images.
+            let key = format!("place-queue/{}/{}", q.serial, q.placed);
+            start_thumb(app.services.as_mut(), ctx, file, key)
+        };
+        q.thumb = Some((q.placed, thumb));
     }
     let Some((_, t)) = q.thumb.as_mut() else { return (None, None) };
     if let Thumb::Decoding { picture, size, file, key } = t {

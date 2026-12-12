@@ -71,6 +71,11 @@ pub fn page_pictures(bytes: &[u8], max_pages: usize, max_bytes: usize) -> Result
         if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
             return Err(PagesError::Page(n));
         }
+        // Content the page names but the reader can't find would draw as a blank page; a page
+        // without `/Contents` is blank on purpose.
+        if page.raw().contains_key(b"Contents") && page.page_stream().is_none() {
+            return Err(PagesError::Incomplete(n));
+        }
         let scale = SCALE.min(MAX_SIDE_PX / w.max(h));
         let options = Options { scale: [scale, scale], background: [255; 4], ..Default::default() };
         let r = render(page, &cache, &Default::default(), &options).map_err(|_| PagesError::Page(n))?;

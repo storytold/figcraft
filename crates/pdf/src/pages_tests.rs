@@ -130,6 +130,27 @@ fn a_page_whose_picture_fails_to_decode_is_refused() {
     assert_eq!(page_pictures(&pdf, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
 }
 
+/// A content stream object drawing `content`.
+fn stream(content: &[u8]) -> Vec<u8> {
+    let mut out = format!("<</Length {}>>\nstream\n", content.len()).into_bytes();
+    out.extend(content);
+    out.extend(b"\nendstream");
+    out
+}
+
+#[test]
+fn a_page_whose_content_is_missing_is_refused_and_a_blank_one_placed() {
+    // `/Contents 4 0 R` names an object the file doesn't have.
+    let dangling = pdf_from(&one_page("/Contents 4 0 R", vec![]), "");
+    assert_eq!(page_pictures(&dangling, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
+    // Content in two streams draws whole; a page with no content entry is a blank page.
+    let red = b"1 0 0 rg 0 0 10 10 re f".to_vec();
+    let split = pdf_from(&one_page("/Contents[4 0 R 5 0 R]", vec![stream(b"q"), stream(&[red, b" Q".to_vec()].concat())]), "");
+    assert_eq!(middle(&page_pictures(&split, 5, NO_BUDGET).unwrap().pages[0].png), [255, 0, 0, 255]);
+    let blank = pdf_from(&one_page("", vec![]), "");
+    assert_eq!(middle(&page_pictures(&blank, 5, NO_BUDGET).unwrap().pages[0].png), [255, 255, 255, 255]);
+}
+
 /// RC4 of `data` under `key`.
 fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut s: Vec<u8> = (0..=255).collect();

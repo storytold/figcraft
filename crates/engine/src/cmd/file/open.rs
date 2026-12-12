@@ -398,11 +398,30 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
     let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
+    // A live session sends the whole edit in one message: with a PDF in the list, the pictures
+    // all the files add share one budget, and the PDFs take what the files before them left.
+    const BUDGET: usize = crate::board_pdf::MAX_PICTURE_BYTES;
+    let name_of = |f: &Value| string(f, "path").or_else(|| string(f, "name")).unwrap_or_default();
+    let has_pdf = files.iter().any(|f| ext(&name_of(f)) == "pdf");
+    let known: std::collections::BTreeSet<String> = s.doc()?.images.keys().cloned().collect();
+    let added = |s: &Session| -> Result<usize> {
+        Ok(s.doc()?.images.iter().filter(|(k, _)| !known.contains(*k)).map(|(_, d)| d.bytes().map_or(0, |b| b.len())).sum())
+    };
+    let too_much = || bad(CMD, format!("these files' pictures together pass the {} MB placed at once: place fewer at a time", BUDGET >> 20));
     for f in files {
         let mut one = f.clone();
         one["x"] = json!(x);
         one["y"] = json!(y);
-        let out = import(s, &one)?;
+        let name = name_of(f);
+        let out = if ext(&name) == "pdf" {
+            let left = BUDGET.checked_sub(added(s)?).filter(|l| *l > 0).ok_or_else(too_much)?;
+            import_pdf(s, &one, &name, left)?
+        } else {
+            import(s, &one)?
+        };
+        if has_pdf && added(s)? > BUDGET {
+            return Err(too_much());
+        }
         warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
         // An image places one layer; a PDF one per page.
         let placed = out.get("id").into_iter().chain(out.get("ids").and_then(Value::as_array).into_iter().flatten());
@@ -421,7 +440,7 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
 
 /// `file.import` of PDF `name`: its pages placed on the board from `x`, `y` (default the view's
 /// centre), the file refused before it is read when it's no board or larger than a PDF may be.
-fn import_pdf(s: &mut Session, p: &Value, name: &str) -> Result<Value> {
+fn import_pdf(s: &mut Session, p: &Value, name: &str, budget: usize) -> Result<Value> {
     const CMD: &str = "file.import";
     if ["target", "width"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad(CMD, "a PDF is placed as its pages: `target` and `width` are for images"));
@@ -430,7 +449,7 @@ fn import_pdf(s: &mut Session, p: &Value, name: &str) -> Result<Value> {
     let bytes = crate::board_pdf::pdf_bytes(CMD, p)?;
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
     let (x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
-    crate::board_pdf::place(s, CMD, &bytes, &file_stem(name), Some(x), Some(y))
+    crate::board_pdf::place(s, CMD, &bytes, &file_stem(name), Some(x), Some(y), budget)
 }
 
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
@@ -440,7 +459,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
     if let Some(name) = path.clone().or_else(|| string(p, "name")).filter(|n| ext(n) == "pdf") {
-        return import_pdf(s, p, &name);
+        return import_pdf(s, p, &name, crate::board_pdf::MAX_PICTURE_BYTES);
     }
     let (bytes, name) = if let Some(path) = &path {
         (read(path)?, path.clone())
