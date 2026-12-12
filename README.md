@@ -279,7 +279,7 @@ For the web build, install [trunk](https://trunkrs.dev/) and run `cargo xtask wa
 New contributors and AI agents: start with [`AGENTS.md`](AGENTS.md), then [`docs/`](docs/).
 
 The [latest GitHub release](https://github.com/storytold/figcraft/releases/latest) includes macOS
-(universal, signed and notarized), Windows (x64 and ARM64), Linux (AppImage, Debian, RPM, Flatpak, Arch
+(Apple silicon and Intel, signed and notarized), Windows (x64 and ARM64), Linux (AppImage, Debian, RPM, Flatpak, Arch
 Linux, and tarball), FreeBSD (x86_64 and ARM64), and web builds. For 32-bit Windows,
 [FigCraft v0.16.0](https://github.com/storytold/figcraft/releases/tag/v0.16.0) was the last release
 with both an x86 MSI and portable ZIP. Maintainers can find build, signing, and publication instructions
