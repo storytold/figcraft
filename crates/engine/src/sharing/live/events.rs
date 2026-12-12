@@ -37,6 +37,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.chats.clear();
     live.chat.clear();
     live.high_fives = false;
+    live.server_reads_guid = false;
     live.hands.clear();
     live.spotlight = None;
     // What the dropped connection had waiting goes again once it is back.
@@ -307,6 +308,14 @@ impl Session {
             (Signal::READY, _) if sig.text == Signal::HIGH_FIVE && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.high_fives = true;
             }
+            // The host reads layer tokens: this session's client may send them from now on (and
+            // a client created by a welcome later in this same poll inherits the flag).
+            (Signal::READY, _) if sig.text == Signal::NODE_GUID && live.info.as_ref().is_some_and(|i| i.me == peer) => {
+                live.server_reads_guid = true;
+                if let Some(c) = live.client.as_mut() {
+                    c.note_server_reads_guid();
+                }
+            }
             // The host reads layer tokens: this session's client may send them from now on
             // (it strips them until told, so an older host never chokes on the property).
             (Signal::READY, _) if sig.text == Signal::NODE_GUID && live.info.as_ref().is_some_and(|i| i.me == peer) => {
@@ -542,6 +551,12 @@ impl Session {
         live.doc_uid = Some(uid);
         live.tab = Some(uid);
         live.synced = synced;
+        // A signal that arrived before this welcome (same poll, earlier one) already proved the
+        // server reads tokens on this connection: the replacement client inherits that, so work
+        // recovered from offline goes out with tokens from the first flush.
+        if live.server_reads_guid {
+            client.note_server_reads_guid();
+        }
         live.client = Some(client);
         live.deferred.clear();
         live.stranded = None;

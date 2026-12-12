@@ -150,6 +150,11 @@ pub struct Live {
     /// The host passes high-fives on (it said so after its `ready`; a host that reads signals but
     /// is older than high-fives doesn't).
     pub high_fives: bool,
+    /// The host reads layer tokens (it said so with `ready_for(nodeGuid)`): this session's sync
+    /// client sends token properties from then on. Kept on the session, not just the client, so
+    /// a client replaced by a welcome inherits it for the same connection (and a signal that
+    /// lands before its welcome isn't lost).
+    pub server_reads_guid: bool,
     /// The hands raised for high-fives, yours among them (under your client id).
     pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every
