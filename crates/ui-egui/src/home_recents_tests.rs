@@ -572,3 +572,18 @@ fn files_deleted_while_in_view_show_as_gone() {
     // Well under the regular interval, so only the focus can have caused it.
     assert!(wait_n(&mut h, "art", false, 30), "read again on getting the focus back");
 }
+
+/// Asserts the macOS menu bar's recent files, kept between menu openings so a frame doesn't check
+/// them against the file roots, follow a change of the recent files.
+#[test]
+fn the_menu_bars_recent_files_follow_the_list() {
+    let ctx = crate::framework::headless_context();
+    let mut app = crate::FigApp::new(Session::empty(), Box::new(crate::NoServices));
+    let names = |app: &crate::FigApp| crate::menus::known_recent_files(app).into_iter().map(|f| f.name).collect::<Vec<_>>();
+    app.session.prefs.recent_files = vec!["/tmp/a.figcraft".into()];
+    crate::menus::poll_recent_files(&mut app, &ctx);
+    assert_eq!(names(&app), ["a.figcraft"]);
+    app.session.prefs.recent_files.insert(0, "/tmp/b.figcraft".into());
+    crate::menus::poll_recent_files(&mut app, &ctx);
+    assert_eq!(names(&app), ["b.figcraft", "a.figcraft"], "a file opened since shows");
+}

@@ -427,9 +427,10 @@ pub(crate) fn requests(app: &mut FigApp, ctx: &Context) {
     for r in std::mem::take(&mut app.window_requests) {
         let n = |k: &str| r.data.get(k).and_then(Value::as_u64);
         if r.kind == "window.fullscreen" {
-            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            let to = n("window").map_or_else(|| ctx.viewport_id(), viewport);
+            let full = ctx.input_for(to, |i| i.viewport().fullscreen.unwrap_or(false));
             let on = r.data.get("on").and_then(Value::as_bool).unwrap_or(!full);
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
+            ctx.send_viewport_cmd_to(to, ViewportCommand::Fullscreen(on));
             continue;
         }
         // The main window places restored windows when its frame begins.

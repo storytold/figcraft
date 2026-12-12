@@ -220,6 +220,18 @@ impl FigApp {
         self.ui.focus_markdown = true;
     }
 
+    /// Queue a window request for [`crate::windows::requests`], with the window it was made in:
+    /// the queue is acted on as another window draws (the macOS menu bar runs commands as the
+    /// focused window, between frames), and Full screen is for the window it was asked in.
+    fn push_window_request(&mut self, mut r: figcraft_engine::UiRequest) {
+        if r.kind == "window.fullscreen"
+            && let Some(data) = r.data.as_object_mut()
+        {
+            data.insert("window".into(), json!(self.windows.current));
+        }
+        self.window_requests.push(r);
+    }
+
     /// Act on UI requests queued by commands (dialogs, panels).
     pub fn handle_ui_requests(&mut self) {
         let reqs = std::mem::take(&mut self.session.ui_requests);
@@ -450,7 +462,7 @@ impl FigApp {
                 "dialog.plugins" => self.ui.plugins_window = true,
                 "dialog.pluginSave" => plugins_ui::save_file(self, &r.data),
                 "dialog.cursorChat" => live::open_chat(self),
-                "window.new" | "window.focus" | "window.fullscreen" | "session.restore" => self.window_requests.push(r),
+                "window.new" | "window.focus" | "window.fullscreen" | "session.restore" => self.push_window_request(r),
                 _ => {}
             }
         }

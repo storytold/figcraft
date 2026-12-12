@@ -362,6 +362,10 @@ pub struct Recents {
     /// the window gets the focus back.
     checked: f64,
     focused: bool,
+    /// For the macOS menu bar, rebuilt every frame: the recent files it was worked out from and the
+    /// ones the file roots let it list. Checking the roots can reach the disk, so it is done again
+    /// only when the recent files change or a menu opens.
+    pub(crate) menu_files: (Vec<String>, Vec<String>),
 }
 
 /// How often the dates of the recent files in view are read again (seconds).
@@ -503,14 +507,15 @@ impl Recents {
         }
     }
 
-    /// Have the next [`Recents::refresh`] ask for every file again, however recently it was asked
-    /// (a file still being looked at is not asked twice).
+    /// Have the next [`Recents::refresh`] ask for every file again, however recently it was asked; a
+    /// file still being looked at is asked again once that answer is in ([`Recents::poll`]).
     pub(crate) fn ask_again(&mut self) {
         self.files.values_mut().for_each(|k| k.asked = false);
     }
 
-    /// Take in what the reader found since, without asking it anything (nothing before it was
-    /// first asked). `time`: the input time.
+    /// Take in what the reader found since (nothing before it was first asked), asking again about
+    /// a file asked for again while it was being looked at, since that answer may predate the ask.
+    /// `time`: the input time.
     pub(crate) fn poll(&mut self, ctx: &egui::Context, time: f64) {
         let Some(loader) = self.loader.as_mut() else { return };
         for reply in loader.poll() {
@@ -518,7 +523,12 @@ impl Recents {
                 Reply::Stat(path, stat) => {
                     if let Some(k) = self.files.get_mut(&path) {
                         k.stat = Some(stat);
-                        k.pending = false;
+                        if k.asked {
+                            k.pending = false;
+                        } else {
+                            k.asked = true;
+                            loader.submit(Job::Stat(path));
+                        }
                     }
                 }
                 Reply::Preview(path, modified, preview) => {

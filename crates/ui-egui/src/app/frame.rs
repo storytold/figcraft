@@ -150,8 +150,17 @@ impl FigApp {
     /// Finish the frame that applies an injected batch: acknowledge it once the pass is presented,
     /// and stop fencing the system clipboard. Only the viewport whose batch this frame took acts.
     pub(crate) fn end_input_frame(&mut self, ctx: &egui::Context) {
-        self.ui.keyboard_taken = ctx.egui_wants_keyboard_input();
-        self.ui.modal_up = ctx.memory(|m| m.top_modal_layer().is_some());
+        let held = crate::KeysHeld {
+            text: ctx.egui_wants_keyboard_input() || self.session.ds().is_ok_and(|d| d.text_edit.is_some()),
+            dialog: ctx.memory(|m| m.top_modal_layer().is_some()),
+            recording: self.ui.shortcut_rebind.as_ref().is_some_and(|r| r.recording),
+        };
+        // The main window's logic hands these to the macOS menu bar: it runs now, before a key or
+        // click reaches the bar, not at the main window's next frame.
+        if held != self.ui.keys_held && self.windows.current != 0 {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        self.ui.keys_held = held;
         if self.applied_frame != Some(ctx.viewport_id()) {
             // Only the viewport the click was sent to counts its frames down: another window's
             // frames don't end it early.

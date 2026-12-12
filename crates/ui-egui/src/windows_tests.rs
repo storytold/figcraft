@@ -959,3 +959,29 @@ fn the_main_window_keeps_its_tab_when_another_windows_file_is_chosen() {
     assert_eq!(app.windows.focused, w, "B's window has the focus");
     assert_eq!(app.session.ds().unwrap().uid, a2, "the main window still shows A2");
 }
+
+/// Asserts Full screen run as a focused other window outside its frame (the macOS menu bar)
+/// fills the screen with that window, not the main one that acts on the request.
+#[test]
+fn full_screen_from_another_window_outside_a_frame_goes_to_that_window() {
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 1})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    app.windows.focused = w;
+    crate::windows::as_focused(&mut app, &ctx, |app| app.run("view.fullscreen", json!({"on": true})));
+    app.before_input(&ctx);
+    let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
+    out.textures_delta.clear();
+    let full = |id: ViewportId| {
+        out.viewport_output.get(&id).is_some_and(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Fullscreen(true))))
+    };
+    assert!(full(crate::windows::viewport(w)), "the other window fills the screen");
+    assert!(!full(ViewportId::ROOT), "the main window doesn't");
+}

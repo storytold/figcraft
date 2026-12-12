@@ -485,11 +485,15 @@ pub fn recent_files(app: &FigApp) -> Vec<RecentFile> {
 }
 
 /// [`recent_files`] without touching the disk, for a menu rebuilt every frame (the macOS menu
-/// bar): whether each file is there as the Home screen's reader last found it, a file it hasn't
-/// looked at yet counting as there. [`read_recent_files`] asks the reader again.
+/// bar): the files as [`poll_recent_files`] or [`read_recent_files`] last listed them, and whether
+/// each is there as the Home screen's reader last found it, a file it hasn't looked at yet counting
+/// as there.
 pub fn known_recent_files(app: &FigApp) -> Vec<RecentFile> {
     let recents = &app.ui.home_view.recents;
-    crate::home_recents::listed(&app.session.prefs.recent_files)
+    recents
+        .menu_files
+        .1
+        .iter()
         .map(|p| {
             let path = std::path::Path::new(p);
             let name = path.file_name().map_or_else(|| p.clone(), |f| f.to_string_lossy().into_owned());
@@ -498,16 +502,27 @@ pub fn known_recent_files(app: &FigApp) -> Vec<RecentFile> {
         .collect()
 }
 
+/// List the recent files the file roots let a menu show, as of now.
+fn list_recent_files(app: &mut FigApp) -> Vec<String> {
+    let paths: Vec<String> = crate::home_recents::listed(&app.session.prefs.recent_files).cloned().collect();
+    app.ui.home_view.recents.menu_files = (app.session.prefs.recent_files.clone(), paths.clone());
+    paths
+}
+
 /// Have the Home screen's reader look at the recent files again now, on its own thread.
 pub fn read_recent_files(app: &mut FigApp, ctx: &egui::Context) {
-    let paths: Vec<String> = crate::home_recents::listed(&app.session.prefs.recent_files).cloned().collect();
+    let paths = list_recent_files(app);
     let time = ctx.input(|i| i.time);
     app.ui.home_view.recents.ask_again();
     app.ui.home_view.recents.refresh(ctx, &paths, time);
 }
 
-/// Take in what the recent files' reader found since ([`read_recent_files`]).
+/// Take in what the recent files' reader found since ([`read_recent_files`]), and list the recent
+/// files again when they changed.
 pub fn poll_recent_files(app: &mut FigApp, ctx: &egui::Context) {
+    if app.ui.home_view.recents.menu_files.0 != app.session.prefs.recent_files {
+        list_recent_files(app);
+    }
     let time = ctx.input(|i| i.time);
     app.ui.home_view.recents.poll(ctx, time);
 }

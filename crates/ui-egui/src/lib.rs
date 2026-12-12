@@ -667,6 +667,17 @@ impl UiState {
     }
 }
 
+/// What has a window's keys, for a menu outside the windows ([`UiState::keys_held`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeysHeld {
+    /// A text field, or a text layer being edited on the canvas.
+    pub text: bool,
+    /// A dialog.
+    pub dialog: bool,
+    /// The Keyboard shortcuts panel, recording a new shortcut.
+    pub recording: bool,
+}
+
 /// UI-only state (serialisable for `ui.inspect`).
 pub struct UiState {
     /// The widths asked for the side panels (a drag of their edge; [`fit_panels`] gives what a
@@ -744,11 +755,10 @@ pub struct UiState {
     pub shortcuts_query: String,
     /// The command whose keys the panel is changing.
     pub shortcut_rebind: Option<shortcuts_panel::Rebind>,
-    /// When this window's last frame ended, a widget of it had the keyboard (`keyboard_taken`) and
-    /// a dialog of it was up (`modal_up`): what a menu outside the windows (the macOS menu bar)
-    /// leaves alone. egui keeps both per viewport, and outside a frame reads only the main one's.
-    pub keyboard_taken: bool,
-    pub modal_up: bool,
+    /// What of this window's a menu outside the windows (the macOS menu bar) leaves the keys to,
+    /// as its last frame ended. egui keeps the focus and dialogs per viewport, and outside a frame
+    /// reads only the main one's.
+    pub keys_held: KeysHeld,
     /// An opacity digit just typed and when (a second one soon after makes an exact percentage).
     pub opacity_digit: Option<(u32, f64)>,
     pub home: bool,
@@ -1025,8 +1035,7 @@ impl Default for UiState {
             shortcuts_tab: figcraft_engine::keymap::Group::Essential,
             shortcuts_query: String::new(),
             shortcut_rebind: None,
-            keyboard_taken: false,
-            modal_up: false,
+            keys_held: KeysHeld::default(),
             opacity_digit: None,
             home: false,
             home_view: home::Home::default(),

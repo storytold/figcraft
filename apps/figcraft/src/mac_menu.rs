@@ -62,12 +62,13 @@ fn keymap_keys_only(nodes: &mut [Node]) {
 /// items; while a shortcut is recorded every key goes to the recorder; while a text field of the
 /// window or a text layer on the canvas is edited, the text-editing keys go to the text.
 pub fn gate(app: &FigApp) -> craft_menu::Gate {
-    let recording = app.ui.shortcut_rebind.as_ref().is_some_and(|r| r.recording);
-    craft_menu::Gate::default().modal(app.ui.modal_up).recording_shortcut(recording).text_editing(editing(app))
+    let held = app.ui.keys_held;
+    craft_menu::Gate::default().modal(held.dialog).recording_shortcut(held.recording).text_editing(editing(app))
 }
 
+/// Also a text edit a command of the bar started since the window's last frame.
 fn editing(app: &FigApp) -> bool {
-    app.ui.keyboard_taken || app.session.ds().is_ok_and(|d| d.text_edit.is_some())
+    app.ui.keys_held.text || app.session.ds().is_ok_and(|d| d.text_edit.is_some())
 }
 
 /// The key a text being edited does each of Edit's text commands with.
@@ -144,7 +145,7 @@ fn level(app: &FigApp, prefix: &str) -> Vec<Node> {
 
 fn item(app: &FigApp, id: &str, english: &str) -> Item {
     let mut it = Item::new(id, i18n::menu_item(id, english)).english(english).enabled(menus::available(id));
-    // A bare key (a tool's letter) shows beside the label; craft-menu makes only ⌘ and ⌃ chords key equivalents.
+    // Only ⌘ and ⌃ chords show and act in the bar (craft-menu); a bare key (a tool's letter) shows in the window's menu.
     if let Some(chord) = figcraft_ui_egui::shortcuts::shortcut(id).and_then(|spec| Chord::parse(spec).ok()) {
         it = it.shortcut(chord);
     }
