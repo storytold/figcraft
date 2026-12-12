@@ -184,6 +184,116 @@ pub(crate) fn import_csv(s: &mut Session, bytes: &[u8], p: &Value) -> Result<Val
     Ok(out)
 }
 
+/// The header of a CSV of stickies: a row per sticky under it.
+pub const STICKY_CSV_HEADER: [&str; 4] = ["Text", "Color", "Author", "Stamps"];
+
+/// What `ids` export as CSV: the cells of the one table they are or are in, or a row per sticky
+/// among them (and inside the sections, stacks, groups and frames among them) under
+/// [`STICKY_CSV_HEADER`], in layer order. `Err` says what to select instead.
+pub fn csv_rows(doc: &Document, ids: &[NodeId]) -> std::result::Result<Vec<Vec<String>>, &'static str> {
+    let mut tables: Vec<NodeId> = ids.iter().filter_map(|i| table_of(doc, *i)).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    let mut stickies = Vec::new();
+    let mut stack: Vec<NodeId> = crate::cmd::edit::z_sorted(doc, ids).into_iter().rev().collect();
+    // A layer named twice, or named with a group it is in, gives one row.
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(n) = doc.node(id) else { continue };
+        match &n.board {
+            Some(BoardItem::Sticky { .. }) => stickies.push(id),
+            // A table's cells are never stickies.
+            Some(BoardItem::Table) => {}
+            _ => stack.extend(n.children.iter().rev().copied()),
+        }
+    }
+    let text = |id: NodeId| {
+        let t = doc
+            .node(id)
+            .and_then(|n| n.children.iter().find_map(|c| doc.node(*c).and_then(|k| if let NodeKind::Text(t) = &k.kind { Some(t) } else { None })));
+        t.map(|t| t.characters.clone()).unwrap_or_default()
+    };
+    match (tables.as_slice(), stickies.is_empty()) {
+        ([table], true) => Ok(parts(doc, *table).0.iter().map(|r| cells(doc, *r).into_iter().map(text).collect()).collect()),
+        ([], false) => {
+            let mut stamps = std::collections::HashMap::<NodeId, usize>::new();
+            for n in doc.nodes() {
+                if let Some(BoardItem::Stamp { on: Some(on), .. }) = &n.board {
+                    *stamps.entry(*on).or_default() += 1;
+                }
+            }
+            let mut rows = vec![STICKY_CSV_HEADER.iter().map(|h| h.to_string()).collect::<Vec<_>>()];
+            for id in stickies {
+                let Some(n) = doc.node(id) else { continue };
+                let note = crate::board::text_of(doc, id)
+                    .and_then(|t| doc.node(t))
+                    .and_then(|t| if let NodeKind::Text(t) = &t.kind { Some(t.characters.clone()) } else { None });
+                let color = n.fills.iter().rev().find_map(|f| f.solid_color()).map(|c| {
+                    let hex = c.with_alpha(1.0).to_hex();
+                    figcraft_doc::BOARD_COLORS
+                        .iter()
+                        .find(|(_, b)| b.to_hex() == hex)
+                        .map_or_else(|| format!("#{hex}"), |(name, _)| (*name).to_string())
+                });
+                let author = n.board.as_ref().map_or("", BoardItem::author);
+                rows.push(vec![
+                    note.unwrap_or_default(),
+                    color.unwrap_or_default(),
+                    author.to_string(),
+                    stamps.get(&id).copied().unwrap_or(0).to_string(),
+                ]);
+            }
+            Ok(rows)
+        }
+        _ => Err("select one table, or stickies"),
+    }
+}
+
+/// `rows` as CSV text (RFC 4180): fields separated by commas, a CRLF after each row, and a field
+/// holding a comma, a quote or a line break in quotes, a quote in it doubled. A row of one empty
+/// field is written as an empty line, which [`import_csv`] reads back as that row. A field that
+/// starts with U+FEFF is quoted too, so the first one isn't read back as a byte order mark.
+pub fn csv_text(rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    for row in rows {
+        for (i, field) in row.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if field.contains([',', '"', '\r', '\n']) || field.starts_with('\u{feff}') {
+                out.push('"');
+                out.push_str(&field.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(field);
+            }
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// What an exported CSV of `rows`, `bytes` long, holds that [`import_csv`] can't read back in
+/// full: one note per limit it passes (the file itself keeps everything).
+pub fn csv_import_limits(rows: &[Vec<String>], bytes: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    if bytes as u64 > MAX_CSV_BYTES {
+        notes.push(format!("The file is larger than {} MiB: the CSV import refuses it.", MAX_CSV_BYTES >> 20));
+    }
+    // The import measures only the cells it keeps: a long cell past them is cut, not refused.
+    let kept = rows.iter().take(MAX_ROWS).flat_map(|r| r.iter().take(MAX_COLUMNS));
+    if kept.into_iter().any(|c| c.chars().nth(MAX_CSV_CELL_CHARS).is_some()) {
+        notes.push(format!("A cell is longer than {MAX_CSV_CELL_CHARS} characters: the CSV import refuses the file."));
+    }
+    if rows.len() > MAX_ROWS || rows.iter().any(|r| r.len() > MAX_COLUMNS) {
+        notes.push(format!("The file has {} rows: the CSV import keeps only the first {MAX_ROWS} rows and {MAX_COLUMNS} columns.", rows.len()));
+    }
+    notes
+}
+
 /// The error for a CSV file larger than [`MAX_CSV_BYTES`].
 pub(crate) fn csv_too_large() -> EngineError {
     bad("file.import", format!("the CSV file is larger than {} MiB", MAX_CSV_BYTES >> 20))
