@@ -441,34 +441,40 @@ enum Read {
     Failed,
 }
 
-/// The all-zero guid: how a layer without a token answers where the field exists at
-/// all. Absence and this sentinel both normalize to no token (`None`).
+/// The all-zero guid. The engine never emits it — tokenless layers simply carry no
+/// `guid` key — so this sentinel is a defensive dead branch only: if some engine
+/// ever answered zero, it must still read as no token (`None`), never as a token
+/// every legacy layer would share.
 const ZERO_GUID: &str = "00000000000000000000000000000000";
 
 /// The guid token a `node.get` reply carries, normalized: a present non-zero string
-/// is the token; a missing key, an empty value or the all-zero sentinel is `None`
-/// (legacy layer, or an engine that took the guid-less retry below).
+/// is the token; a missing key or an empty value is `None` (legacy layer, or an
+/// engine that took the guid-less retry below), and so is the zero sentinel above.
 fn guid_token(node: &Value) -> Option<String> {
     let guid = node["guid"].as_str()?.trim();
     if guid.is_empty() || guid == ZERO_GUID { None } else { Some(guid.to_string()) }
 }
 
 /// Whether an engine error is the field rejection of an engine without `guid`
-/// (`unknown field \`guid\`` from inspect's field validation) — the one failure
-/// worth exactly one guid-less retry; anything else propagates as-is.
+/// (`unknown field \`guid\`; valid keys: …` from inspect's field validation) — the
+/// one failure worth exactly one guid-less retry; anything else propagates as-is.
+/// Anchored on the exact ``unknown field `guid` `` form: on a guid-capable engine
+/// a rejection of some *other* field also mentions `guid` (in its valid-keys
+/// list), and matching that would set the unsupported flag on a capable engine.
 fn guid_rejected(error: &str) -> bool {
-    error.contains("unknown field") && error.contains("guid")
+    error.contains("unknown field `guid`")
 }
 
 /// Whether this engine build has already rejected the `guid` field. Set on the
-/// first rejection (see [`node_get`]) and never cleared within the process: guid
-/// support is a property of the running engine build, not of any document, and
-/// this panel's guest instance is long-lived, so remembering it here — instead of
-/// re-paying a rejected read + retry on every layer (10,000 layers would burn
-/// ~30,000 host imports of the 100,000 callback budget) — is both safe and
-/// sufficient. A new process/instance starts unknown again and re-learns once;
-/// nothing is persisted, for the same reason the checked scope is not (see
-/// [`CHECKED`]). `None` tokens on a guid-less engine: the token gate stays off.
+/// first rejection (see [`node_get`]) and never cleared within this panel
+/// instance: guid support is a property of the running engine build, not of any
+/// document, and the panel's guest instance lives for the session, so remembering
+/// it here — instead of re-paying a rejected read + retry on every layer (10,000
+/// layers would burn ~30,000 host imports of the 100,000 callback budget) — is
+/// both safe and sufficient. A new panel instance starts unknown again and
+/// re-learns once; nothing is persisted, for the same reason the checked scope is
+/// not (see [`CHECKED`]). `None` tokens on a guid-less engine: the token gate
+/// stays off.
 static GUID_UNSUPPORTED: Mutex<bool> = Mutex::new(false);
 
 fn guid_unsupported() -> bool {
@@ -3055,6 +3061,10 @@ mod tests {
         set_doc_list_fails(false);
         set_guid_legacy(false);
         reset_guid_requests();
+        // Test isolation lives here, centrally: every seed forgets the learned
+        // guid capability, so a leaked flag (e.g. after a panicking test) can never
+        // poison the next test's first read. Production never clears it.
+        super::clear_guid_unsupported_cache();
     }
 
     fn set_current_page(id: u64) {
@@ -3138,14 +3148,18 @@ mod tests {
                         Err(poisoned) => *poisoned.into_inner() += 1,
                     }
                 }
-                // Legacy engine: `guid` is an unknown field (validation runs before
-                // the lookup, like the real engine's).
+                // Field validation like the real engine (before the lookup): the
+                // valid-keys list carries `guid` only in guid-capable mode, so a
+                // rejection of any other field mentions guid there — exactly the
+                // shape the plugin's anchored rejection check must not trip on.
                 let guid_legacy = match FAKE_GUID_LEGACY.lock() {
                     Ok(guard) => *guard,
                     Err(poisoned) => *poisoned.into_inner(),
                 };
-                if guid_legacy && fields.iter().any(|f| f == "guid") {
-                    return Err("unknown field `guid`; valid keys: id, name, type, children, absoluteBounds".into());
+                let valid_keys =
+                    if guid_legacy { "id, name, type, children, absoluteBounds" } else { "id, name, type, children, absoluteBounds, guid" };
+                if let Some(unknown) = fields.iter().find(|f| !valid_keys.split(", ").any(|k| k == f.as_str())) {
+                    return Err(format!("unknown field `{unknown}`; valid keys: {valid_keys}"));
                 }
                 let found = match FAKE_NODES.lock() {
                     Ok(guard) => guard.get(&id).cloned(),
@@ -4044,7 +4058,6 @@ mod tests {
         // with token c…. Only the guid gate can tell — heart counts changed and
         // never reaches rename, steps (same token) still renames.
         let _guard = scope_lock();
-        super::clear_guid_unsupported_cache();
         fake_seed(29);
         let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
             panic!("the fake capture scan should answer, not fail");
@@ -4070,7 +4083,6 @@ mod tests {
         // the gate stays off, and the same-slot impostor renames — the documented
         // pre-#3604 boundary on engines/layers without a token.
         let _guard = scope_lock();
-        super::clear_guid_unsupported_cache();
         fake_seed(29);
         set_guid_legacy(true);
         let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
@@ -4085,7 +4097,29 @@ mod tests {
         };
         assert_eq!(result["renamed"].as_u64(), Some(2), "without tokens the impostor is indistinguishable and renames");
         assert_eq!(recorded_renames(), [11, 12]);
-        super::clear_guid_unsupported_cache();
+    }
+
+    #[test]
+    fn another_fields_rejection_does_not_set_the_guid_flag() {
+        // Capable engine, rejected for a *different* field: the error's valid-keys
+        // list still mentions `guid`, so an unanchored substring check would trip
+        // and falsely remember the engine as guid-less. The anchored predicate
+        // must not — the error propagates and the flag stays clear.
+        let _guard = scope_lock();
+        fake_seed(29);
+        assert!(super::guid_rejected("unknown field `guid`; valid keys: id, name"));
+        assert!(!super::guid_rejected("unknown field `bogus`; valid keys: id, name, guid"));
+        let Err(error) = super::node_get(fake_engine, 11, &["name", "bogus", "guid"]) else {
+            panic!("the bogus field should be rejected");
+        };
+        assert!(error.contains("unknown field `bogus`"), "{error}");
+        assert!(error.contains("guid"), "the capable valid-keys list mentions guid: {error}");
+        assert!(!super::guid_unsupported(), "another field's rejection never sets the guid flag");
+        let Ok(heart) = super::node_get(fake_engine, 12, &["name", "guid"]) else {
+            panic!("a following guid read should still answer");
+        };
+        assert_eq!(heart["guid"].as_str(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert!(!super::guid_unsupported());
     }
 
     #[test]
@@ -4095,7 +4129,6 @@ mod tests {
         // none asks for `guid` again — at most one wasted pair per instance, not
         // two imports per layer.
         let _guard = scope_lock();
-        super::clear_guid_unsupported_cache();
         fake_seed(29);
         set_guid_legacy(true);
         for id in [10u64, 11, 12, 77, 10, 11, 12, 77] {
@@ -4106,7 +4139,6 @@ mod tests {
         }
         assert_eq!(guid_request_count(), 1, "only the first read asked for guid (and was rejected once)");
         assert!(super::guid_unsupported(), "the rejection is remembered");
-        super::clear_guid_unsupported_cache();
     }
 
     #[test]
@@ -4114,7 +4146,6 @@ mod tests {
         // Guid-capable fake engine: every read asks for the field, tokens come back,
         // and the unsupported flag is never set.
         let _guard = scope_lock();
-        super::clear_guid_unsupported_cache();
         fake_seed(29);
         for id in [10u64, 11, 12, 77, 10, 11, 12, 77] {
             let Ok(_) = super::node_get(fake_engine, id, &["name", "guid"]) else {
@@ -4127,7 +4158,6 @@ mod tests {
             panic!("the guid read should answer");
         };
         assert_eq!(heart["guid"].as_str(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
-        super::clear_guid_unsupported_cache();
     }
 
     #[test]
