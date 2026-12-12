@@ -813,7 +813,7 @@ again from each call back.
 
 `plugins/` in the repository is a workspace of its own: `plugins/sdk` (the crate
 `figcraft-plugin-sdk`, `no_std` with `alloc`) wraps the ABI with serde_json, and
-`plugins/examples` has four plugins:
+`plugins/examples` has five plugins:
 
 - **Tidy names** (`tidy-names`): cleans up the selected layers' names (extra spaces, the "copy" left
   by duplicating) and optionally their letter case, inside the selection too. Two commands: one
@@ -833,6 +833,11 @@ again from each call back.
 - **Export names** (`export-names`, API 15) offers **Rust** in Developer Mode and saves the names of the selected layers (optionally the
   layers inside them too) as `layer-names.txt`. It reads the document and offers the file with
   `save_file`; FigCraft asks where it goes.
+- **Dial slices** (`dial-slices`, API 4): writes a slice manifest (`MANIFEST.json`) for the selected
+  watch-dial frame(s) — or every `S*_ACTIVE`/`S*_AOD` frame on the page when nothing is selected —
+  listing each layer's intended slice file, its Theme Studio role by naming prefix, frame-relative
+  bounds, centre offset and a pivot candidate for hands. Read-only: it exports no PNGs and renames
+  nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and
