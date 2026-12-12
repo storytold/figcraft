@@ -587,6 +587,64 @@ fn a_press_on_a_callout_before_it_is_drawn_again_picks_no_twin() {
 }
 
 #[test]
+fn a_press_on_a_callout_of_the_page_just_left_goes_nowhere() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("annotation.add", json!({"id": b, "label": "Note", "position": {"x": 40.0, "y": 0.0}}));
+    let first = u.app.session.ds().unwrap().page;
+    u.run("page.add", json!({}));
+    let second = u.app.session.ds().unwrap().page;
+    u.run("page.select", json!({"id": first}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let callout = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
+    // The other page shows (the file itself unchanged), and the press on the old callout comes
+    // before the canvas is drawn again: it neither goes back to that page nor picks the note.
+    u.app.session.execute("page.select", &json!({"id": second})).unwrap();
+    u.button(callout, true);
+    u.button(callout, false);
+    assert_eq!(u.app.session.ds().unwrap().page, second);
+    assert!(u.app.session.selection().is_empty());
+    u.key(callout, egui::Key::Delete);
+    assert_eq!(u.app.session.doc().unwrap().node(b).unwrap().annotations.len(), 1);
+}
+
+#[test]
+fn a_callout_on_top_takes_the_press_when_one_under_it_just_hid() {
+    let mut s = Session::new();
+    let mut layer = |x: f64| {
+        let f = id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 150, "height": 400})).unwrap());
+        (f, id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 100, "height": 40, "parent": f})).unwrap()))
+    };
+    let ((fb, b), (fd, d)) = (layer(0.0), layer(160.0));
+    let mut u = Ui::new(s);
+    // Both callouts at page (200, 250), one over the other.
+    u.run("annotation.add", json!({"id": b, "label": "Left", "position": {"x": 80.0, "y": 160.0}}));
+    u.run("annotation.add", json!({"id": d, "label": "Right", "position": {"x": -80.0, "y": 160.0}}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let at = u.app.to_screen(200.0, 250.0) + egui::vec2(10.0, 10.0);
+    assert_eq!(crate::dev_mode::callouts_at(&u.app, at), 2, "they overlap");
+    // A press there picks the one on top (its layer selected).
+    u.button(at, true);
+    u.button(at, false);
+    let top = u.app.session.selection()[0];
+    u.key(at, egui::Key::Escape);
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    // The frame of the one underneath is hidden, and the press comes before the canvas is drawn
+    // again: the one on top, unchanged, still takes it.
+    let under = if top == b { fd } else { fb };
+    u.app.session.execute("node.set", &json!({"id": under, "props": {"visible": false}})).unwrap();
+    u.button(at, true);
+    u.button(at, false);
+    assert_eq!(u.app.session.selection(), [top]);
+}
+
+#[test]
 fn a_press_on_a_callout_its_frame_just_hid_selects_nothing() {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());

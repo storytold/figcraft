@@ -531,24 +531,28 @@ fn hit(app: &FigApp, pos: Pos2) -> Option<(LineOf, Pos2)> {
     })
 }
 
-/// Whether `pos` is over a callout or label drawn before an edit that it hasn't been drawn again
-/// since: one to its layer's notes or measurements, or one that hid it (its layer or a frame
-/// around it hidden, another page, the category filter).
+/// Whether the callout or label a press at `pos` would land on (the topmost, as [`hit`] finds it)
+/// is stale: drawn before an edit to its layer's notes or measurements, or no longer showing (its
+/// layer or a frame around it hidden, another page, its View toggle, the category filter) and not
+/// drawn again since.
 fn stale_under(app: &FigApp, pos: Pos2) -> bool {
     let dev = &app.ui.dev;
     let (Some(then), Ok(ds)) = (&dev.painted, app.session.ds()) else { return false };
-    if Arc::ptr_eq(then, &ds.doc) {
-        return false;
-    }
+    // The same file: its lists are as drawn, but the page, a toggle or a filter may have changed.
+    let same = Arc::ptr_eq(then, &ds.doc);
     let shows = (shows_annotations(app), shows_measurements(app));
     let stale = |w: Picked| {
-        let changed = match w {
-            Picked::Annotation(id, ..) => then.node(id).map(|n| &n.annotations) != ds.doc.node(id).map(|n| &n.annotations),
-            Picked::Measurement(id, ..) => then.node(id).map(|n| &n.measurements) != ds.doc.node(id).map(|n| &n.measurements),
-        };
+        let changed = !same
+            && match w {
+                Picked::Annotation(id, ..) => then.node(id).map(|n| &n.annotations) != ds.doc.node(id).map(|n| &n.annotations),
+                Picked::Measurement(id, ..) => then.node(id).map(|n| &n.measurements) != ds.doc.node(id).map(|n| &n.measurements),
+            };
         changed || !shows_now(ds, &dev.categories, &dev.measured, shows, false, w)
     };
-    dev.callouts.iter().any(|(r, w)| r.contains(pos) && stale(*w)) || dev.labels.borrow().iter().any(|(r, l)| r.contains(pos) && stale(l.what))
+    match dev.callouts.iter().rev().find(|(r, _)| r.contains(pos)) {
+        Some((_, w)) => stale(*w),
+        None => shows.1 && dev.labels.borrow().iter().rev().find(|(r, _)| r.contains(pos)).is_some_and(|(_, l)| stale(l.what)),
+    }
 }
 
 /// Where a primary button went up this frame, if it did.
@@ -644,6 +648,12 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
 /// Whether a callout or measurement is being pressed or dragged (it keeps the pointer).
 pub fn pressing(app: &FigApp) -> bool {
     app.ui.dev.press.is_some()
+}
+
+/// How many callouts drawn last are under `pos`.
+#[cfg(test)]
+pub fn callouts_at(app: &FigApp, pos: Pos2) -> usize {
+    app.ui.dev.callouts.iter().filter(|(r, _)| r.contains(pos)).count()
 }
 
 /// Which line's label the canvas label field is over, while one is open.
