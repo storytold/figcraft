@@ -1389,6 +1389,30 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
         // selected root's parent is found). Unresolvable roots stay tolerantly parentless.
         if capture {
             let mut unresolved: HashSet<u64> = entry_roots.iter().copied().filter(|root| !parents.contains_key(root)).collect();
+            // A top-level root first: one id-only read of the page's own children
+            // (`fields: ["children"]` — ids only, no sibling names to blow the
+            // reply) proves parent = page outright for every unresolved root in
+            // the list, skipping the descendant sweep for them entirely. The
+            // sweep lists descendants only, so it could never resolve them anyway
+            // — it used to burn up to 10,000 unrelated reads before the page's own
+            // list was consulted below. Only roots the page list does not contain
+            // fall through to sweep + descent, exactly as before.
+            if !unresolved.is_empty()
+                && let Some(page) = page
+                && let Ok(node) = engine("node.get", &json!({"id": page, "fields": ["children"]}))
+                && let Some(kids) = strict_children_ids(&node, page)
+            {
+                let mut resolved_any = false;
+                for kid in &kids {
+                    if unresolved.remove(kid) {
+                        parents.insert(*kid, page);
+                        resolved_any = true;
+                    }
+                }
+                if resolved_any {
+                    children_lists.push((page, kids));
+                }
+            }
             if !unresolved.is_empty() {
                 let found = engine("node.find", &json!({"limit": MAX_LAYERS})).unwrap_or(Value::Null);
                 if let Some(ids) = found["ids"].as_array() {
@@ -4221,6 +4245,23 @@ mod tests {
         assert_eq!(result["renamed"].as_u64(), Some(1), "steps renames through the captured scope");
         assert_eq!(result["membershipUnknown"].as_u64(), Some(0));
         assert_eq!(recorded_renames(), [11]);
+    }
+
+    #[test]
+    fn a_top_level_capture_resolves_its_parent_without_the_sweep() {
+        // Frame 10 sits directly on the page: one id-only read of the page's own
+        // children proves parent = page, so capture spends no descendant sweep
+        // (and no descent) at all — the recorded find calls stay at zero.
+        let _guard = scope_lock();
+        fake_seed(3);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10], false, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let frame = scanned.views.iter().find(|v| v.0 == 10).expect("frame 10 was checked");
+        assert_eq!(frame.6, Some(77), "parent = the page, from its own children list");
+        assert_eq!(frame.7, Some((0, None, None, 1)), "sibling context comes from the same page list");
+        assert!(recorded_roots().is_empty(), "no node.find measurement was spent resolving it");
+        assert!(recorded_queries().is_empty(), "no sweep/descent find was spent resolving it");
     }
 
     #[test]
