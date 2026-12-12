@@ -276,20 +276,34 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     use figcraft_engine::codegen::CodeLang;
     let lang_id = Id::unique("inspect_lang");
     let lang = ui.data(|d| d.get_temp::<usize>(lang_id)).and_then(|i| CodeLang::ALL.get(i).copied()).unwrap_or_default();
-    // A component tried with other property values: its code replaces the layer's below.
-    let played = crate::dev_mode::playground_section(app, ui, &doc, first, lang);
+    let plugin = app.ui.dev.code_plugin.as_ref().and_then(|selected| {
+        figcraft_engine::codegen::plugin_languages(&app.session)
+            .find(|(id, _)| *id == selected.as_str())
+            .map(|(id, g)| (id.to_owned(), g.language.clone()))
+    });
+    let label = plugin.as_ref().map_or(lang.label(), |(_, label)| label.as_str());
+    let played = if plugin.is_none() { crate::dev_mode::playground_section(app, ui, &doc, first, lang) } else { None };
+    let generated = plugin.as_ref().map(|(id, _)| crate::dev_mode::plugin_code(app, first, id)).transpose();
     widgets::separator(ui);
-    let copy = widgets::section_header(ui, tr("Code"), &[(Icon::Export, tr("Copy"))], false).is_some();
+    let actions = [(Icon::Export, tr("Copy"))];
+    let copy = widgets::section_header(ui, tr("Code"), if generated.is_ok() { &actions } else { &[] }, false).is_some();
     // Pixels or rem (of a 16 px root) for the web languages.
     let rem_id = Id::unique("inspect_rem");
-    let web = lang.is_web();
+    let web = plugin.is_none() && lang.is_web();
     let rem = web && ui.data(|d| d.get_temp::<bool>(rem_id)).unwrap_or(false);
     row(ui, 32.0, |ui| {
-        let resp = widgets::dropdown(ui, lang.label(), 120.0, Some(Icon::Code));
+        let resp = widgets::dropdown(ui, label, 120.0, Some(Icon::Code));
         menu_popup(&resp).show(|ui| {
             for (i, l) in CodeLang::ALL.iter().enumerate() {
                 if menu_item(ui, l.label(), "") {
+                    app.ui.dev.code_plugin = None;
                     ui.data_mut(|d| d.insert_temp(lang_id, i));
+                    ui.close();
+                }
+            }
+            for (id, g) in figcraft_engine::codegen::plugin_languages(&app.session) {
+                if menu_item(ui, &g.language, id) {
+                    app.ui.dev.code_plugin = Some(id.to_owned());
                     ui.close();
                 }
             }
@@ -307,8 +321,16 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         }
     });
     // A component tried with other values isn't what the folder export writes.
-    let exportable = lang == CodeLang::Uno && played.is_none();
-    let code = played.unwrap_or_else(|| crate::dev_mode::code(app, ui, first, lang));
+    let generated = match generated {
+        Ok(code) => code,
+        Err(message) => {
+            widgets::note(ui, &message, t.text);
+            crate::dev_mode::plugins_section(app, ui);
+            return;
+        }
+    };
+    let exportable = plugin.is_none() && lang == CodeLang::Uno && played.is_none();
+    let code = generated.or(played).unwrap_or_else(|| crate::dev_mode::code(app, ui, first, lang));
     let code = if rem { figcraft_engine::codegen::px_to_rem(&code, 16.0) } else { code };
     egui::Frame::NONE
         .fill(t.field)
@@ -322,7 +344,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     let mut copy_clicked = copy;
     let mut export_clicked = false;
     row(ui, 32.0, |ui| {
-        copy_clicked |= ui.button(trf("Copy {value}", &[("value", &lang.label())])).clicked();
+        copy_clicked |= ui.button(trf("Copy {value}", &[("value", &label)])).clicked();
         // Uno code refers to PNG assets: the folder export writes them beside it.
         if exportable {
             export_clicked = ui.button(tr("Export to folder…")).clicked();
@@ -330,11 +352,13 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     });
     if copy_clicked {
         app.clipboard_set_text(&code);
-        app.toast(trf("Copied {value}", &[("value", &lang.label())]));
+        app.toast(trf("Copied {value}", &[("value", &label)]));
     }
     if export_clicked {
         export_uno(app, first);
     }
-    crate::dev_mode::connect_section(app, ui, &doc, first, lang);
+    if plugin.is_none() {
+        crate::dev_mode::connect_section(app, ui, &doc, first, lang);
+    }
     crate::dev_mode::plugins_section(app, ui);
 }

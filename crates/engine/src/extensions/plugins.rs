@@ -206,6 +206,9 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     if command == "variable.import" && get(params, "variables").and_then(Value::as_str).is_some_and(|t| !t.trim_start().starts_with('{')) {
         return Some("plugins can't read files: pass the variables JSON itself".into());
     }
+    if command == "inspect.code" && string(params, "language").is_some_and(|l| crate::codegen::CodeLang::from_id(&l).is_none()) {
+        return Some("plugins cannot invoke another code generator".into());
+    }
     // A saved version is the file's history, which plugins can't read (`version.` is denied).
     if command == "dev.compare" && get(params, "version").is_some_and(|v| !v.is_null()) {
         return Some("plugins can't read saved versions: leave out `version`".into());
@@ -630,6 +633,13 @@ pub(crate) fn installed<'a>(s: &'a Session, cmd: &str, id: &str) -> Result<&'a I
     s.prefs.plugins.iter().find(|p| p.manifest.id == id).ok_or_else(|| bad(cmd, format!("no plugin `{id}` is installed")))
 }
 
+/// Recheck persisted manifests before loading a module. Preferences can be edited by hand.
+pub(crate) fn validated_install(s: &Session, cmd: &str, id: &str) -> Result<InstalledPlugin> {
+    let mut p = installed(s, cmd, id)?.clone();
+    p.manifest = Manifest::from_value(&json!(p.manifest)).map_err(|e| bad(cmd, e))?;
+    Ok(p)
+}
+
 /// Read a file of at most `max` bytes.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &std::path::Path, max: usize) -> Result<Vec<u8>> {
@@ -845,9 +855,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 /// Run plugin `id`'s `command` with `params` as one undo step.
 pub fn run(s: &mut Session, id: &str, command: Option<&str>, params: &Value, fuel: Option<f64>) -> Result<Value> {
     let cmd = "plugin.run";
-    let mut p = installed(s, cmd, id)?.clone();
-    // Checked again: the preferences file may have been edited by hand.
-    p.manifest = Manifest::from_value(&json!(p.manifest)).map_err(|e| bad(cmd, e))?;
+    let p = validated_install(s, cmd, id)?;
     let m = &p.manifest;
     let c = m.command(command).ok_or_else(|| bad(cmd, format!("{} has no command `{}`", m.name, command.unwrap_or_default())))?;
     let params = c.resolve_params(params).map_err(|e| bad(cmd, e))?;

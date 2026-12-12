@@ -30,6 +30,33 @@ fn fields(lang: CodeLang) -> (bool, f64) {
 }
 
 #[test]
+fn codegen_menu_selects_a_generator_and_shows_its_trap() {
+    use crate::component_swap_default_tests::{centre, click};
+    use base64::Engine as _;
+    let wasm =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) unreachable))"#).unwrap();
+    let manifest = include_str!("../../../plugins/examples/export-names/figcraft-plugin.json");
+    let mut s = Session::new();
+    s.execute("plugin.import", &json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(wasm)})).unwrap();
+    let f = s.execute("frame.create", &json!({"x":0,"y":0,"width":100,"height":100})).unwrap();
+    s.execute("select.set", &json!({"ids":[f["id"]]})).unwrap();
+    let mut u = Ui::new(s);
+    u.screen.y = 2400.0;
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.ctx.enable_accesskit();
+    let nodes = tree(&mut u);
+    let dropdown = nodes.iter().find(|n| n.value() == Some("CSS") && n.bounds().is_some()).unwrap();
+    click(&mut u, centre(dropdown));
+    let nodes = tree(&mut u);
+    let item = nodes.iter().find(|n| n.label() == Some("Rust") && n.bounds().is_some()).unwrap();
+    click(&mut u, centre(item));
+    let nodes = tree(&mut u);
+    assert_eq!(u.app.ui.dev.code_plugin.as_deref(), Some("org.figcraft.examples.export-names"));
+    assert!(nodes.iter().any(|n| [n.label(), n.value()].into_iter().flatten().any(|s| s.contains("the plugin crashed"))));
+    assert!(!nodes.iter().any(|n| n.label() == Some("Copy Rust")));
+}
+
+#[test]
 fn a_raw_link_has_no_import_path_and_a_wider_name() {
     let (react_import, react_name) = fields(CodeLang::React);
     let (raw_import, raw_name) = fields(CodeLang::Raw);

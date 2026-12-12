@@ -109,6 +109,8 @@ pub struct DevUi {
     focus_list: Vec<NodeId>,
     focus_key: Option<(u64, u64)>,
     code: Option<((u64, u64, NodeId, CodeLang), String)>,
+    pub code_plugin: Option<String>,
+    plugin_snippet: Option<PluginSnippet>,
     playground: Playground,
 }
 
@@ -291,6 +293,27 @@ impl Callout {
 }
 
 // ------------------------------------------------------------------ Inspect panel
+
+struct PluginSnippet {
+    key: (u64, u64, NodeId, u64),
+    plugin: String,
+    result: Result<String, String>,
+}
+
+/// Cache errors as well as snippets so a failed generator runs only once per change.
+pub fn plugin_code(app: &mut FigApp, id: NodeId, plugin: &str) -> Result<String, String> {
+    let ds = app.session.ds().map_err(|e| e.to_string())?;
+    let key = (ds.uid, ds.revision, id, app.session.plugins.installs);
+    if let Some(cache) = &app.ui.dev.plugin_snippet
+        && cache.key == key
+        && cache.plugin == plugin
+    {
+        return cache.result.clone();
+    }
+    let result = figcraft_engine::codegen::plugin_code(&app.session, id, plugin).map(|(code, _)| code).map_err(|e| e.to_string());
+    app.ui.dev.plugin_snippet = Some(PluginSnippet { key, plugin: plugin.to_owned(), result: result.clone() });
+    result
+}
 
 /// Where the template being edited in Connect to code keeps its draft.
 fn template_id(owner: NodeId, lang: CodeLang) -> Id {
