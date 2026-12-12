@@ -337,13 +337,33 @@ impl Session {
                 // Only the selected layers moved, each by `d` (see `Interaction::moved_by`).
                 let mut shifted = !dup;
                 self.preview(|doc, sel| {
+                    let p = ev.p();
+                    let home = ids.first().and_then(|i| doc.node(*i)).and_then(|n| n.parent);
+                    // Absolute children of an auto layout frame stay in it, and so do the layers of
+                    // groups, boolean groups and instances ([`crate::drop::keeps_layers`]); the
+                    // rest may change parent, unless Space is held (they keep it and only move).
+                    let flow = ids.iter().all(|i| doc.node(*i).is_some_and(|n| !n.child_layout.absolute))
+                        && !home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
+                    let target = if flow && !ev.space { crate::drop::drag_parent(doc, page, p, &ids) } else { home.unwrap_or(page) };
                     let mut moving = ids.clone();
                     if dup {
                         let mut copies = Vec::new();
                         for i in &ids {
                             let parent = doc.get(*i)?.parent.unwrap_or(page);
-                            let idx = doc.index_in_parent(*i).map(|x| x + 1);
-                            copies.push(crate::components::copy_in_file(doc, *i, parent, idx)?);
+                            let leaving_set = matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Component { .. }))
+                                && doc.node(parent).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. }))
+                                && target != parent;
+                            let copy = if leaving_set {
+                                // Alt-dragging a variant out of its set extracts an instance of it, not a new main.
+                                let world = doc.world_transform(*i);
+                                let inst = crate::components::create_instance_at(doc, *i, page, 0.0, 0.0, None)?;
+                                doc.get_mut(inst)?.transform = world;
+                                inst
+                            } else {
+                                let idx = doc.index_in_parent(*i).map(|x| x + 1);
+                                crate::components::copy_in_file(doc, *i, parent, idx)?
+                            };
+                            copies.push(copy);
                         }
                         crate::library::count_inserted(doc, &copies);
                         // Connectors copied with what they join join the copies.
@@ -352,14 +372,7 @@ impl Session {
                         moving = copies;
                         *sel = moving.clone();
                     }
-                    let p = ev.p();
                     let home = moving.first().and_then(|i| doc.node(*i)).and_then(|n| n.parent);
-                    // Absolute children of an auto layout frame stay in it, and so do the layers of
-                    // groups, boolean groups and instances ([`crate::drop::keeps_layers`]); the
-                    // rest may change parent, unless Space is held (they keep it and only move).
-                    let flow = moving.iter().all(|i| doc.node(*i).is_some_and(|n| !n.child_layout.absolute))
-                        && !home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
-                    let target = if flow && !ev.space { crate::drop::drag_parent(doc, page, p, &moving) } else { home.unwrap_or(page) };
                     // With Space, layers from different parents each keep their own: none is placed
                     // in another's auto layout frame.
                     let one_parent = moving.iter().all(|m| doc.node(*m).is_some_and(|n| n.parent == home));

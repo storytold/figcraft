@@ -589,8 +589,14 @@ fn pastes_into(s: &Session, doc: &Document, i: NodeId, copy_local: bool) -> bool
 
 /// The set copied variants paste into as new variants: a plain paste with the selection inside it.
 fn variants_target(s: &Session, doc: &Document, p: &Value, sel: &[NodeId], copy_local: bool) -> Option<NodeId> {
-    copied_variants_set(doc, &s.clipboard.nodes)
-        .filter(|set| copy_local && id(p, "parent").is_none() && !sel.is_empty() && sel.iter().all(|i| doc.is_ancestor(*set, *i)))
+    copied_variants_set(doc, &s.clipboard.nodes).filter(|set| {
+        copy_local
+            && id(p, "parent").is_none()
+            && num(p, "x").is_none()
+            && num(p, "y").is_none()
+            && !sel.is_empty()
+            && sel.iter().all(|i| doc.is_ancestor(*set, *i))
+    })
 }
 
 /// One paste: into `parent`, else the selected frame, else next to the one selected layer or on the page.
