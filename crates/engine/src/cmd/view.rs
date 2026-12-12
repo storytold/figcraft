@@ -606,7 +606,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "pref.enhancedContrast",
             "Enhanced contrast",
-            "{on?}  the Light and Dark themes (and System's choice of them) draw text, controls and dividers with stronger contrast; off by default; kept at once → {on}",
+            "{on?}  the Light and Dark themes (and System's choice of them) draw text, controls and dividers with stronger contrast; off by default; the app keeps it at once (a headless session, which has no preferences file, for the session) → {on}",
             false,
             |s, p| {
                 s.prefs_unsaved = true;

@@ -229,6 +229,10 @@ impl Tokens {
             tab_bar: Color32::from_rgb(0xF0, 0xF0, 0xF0),
             menu_dim: Color32::from_rgb(0xB3, 0xB3, 0xB3),
             focus: green,
+            // Status text (errors, warnings, "In use") reads 4.5:1 on panels, fields and rows.
+            danger: Color32::from_rgb(0xB4, 0x2D, 0x0A),
+            warning: Color32::from_rgb(0x80, 0x53, 0x00),
+            success: Color32::from_rgb(0x00, 0x70, 0x4A),
             ..Self::light()
         }
     }
@@ -248,6 +252,8 @@ impl Tokens {
             accent_text: Color32::from_rgb(0x5C, 0xF0, 0xC0),
             component: Color32::from_rgb(0xDC, 0x9A, 0xFF),
             menu_dim: Color32::from_rgb(0xB3, 0xB3, 0xB3),
+            danger: Color32::from_rgb(0xFF, 0x9C, 0x87),
+            success: Color32::from_rgb(0x4C, 0xD4, 0x9A),
             ..Self::dark()
         }
     }
@@ -669,6 +675,10 @@ mod tests {
                 ("component text", t.component, &[t.panel, t.hover, t.component_row, t.component_row_child][..]),
                 ("menu text", t.menu_text, &[t.menu, t.menu_hover][..]),
                 ("dim menu text", t.menu_dim, &[t.menu][..]),
+                // Errors, warnings and "In use" notes on the panels and fields they show in.
+                ("error text", t.danger, &[t.panel, t.field, t.hover, t.pressed, t.tab_bar][..]),
+                ("warning text", t.warning, &[t.panel, t.field, t.hover, t.pressed, t.tab_bar][..]),
+                ("success text", t.success, &[t.panel, t.field, t.hover, t.pressed, t.tab_bar][..]),
             ];
             for (name, fg, bgs) in pairs {
                 for bg in bgs {
@@ -704,6 +714,59 @@ mod tests {
             assert!(c(t.text_tertiary).contrast(c(t.panel)) < c(t.text_secondary).contrast(c(t.panel)), "{theme}: dim text dimmer");
             assert!(visuals(t).widgets.inactive.bg_stroke.width > 0.0, "{theme}: egui's controls are outlined at rest");
             assert_eq!(visuals(base).widgets.inactive.bg_stroke, Stroke::NONE);
+        }
+    }
+
+    /// The outline drawn around each field (number field, text field, dropdown) when `t` is applied
+    /// and the pointer is at `pointer`: one entry per field filled with `t.field`, `None` when none
+    /// is drawn.
+    fn field_outlines(t: Tokens, pointer: Option<egui::Pos2>) -> Vec<Option<Color32>> {
+        let ctx = crate::framework::headless_context();
+        apply_with(&ctx, t, true);
+        let mut text = String::new();
+        let mut draw = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                crate::widgets::number_field(ui, egui::Id::unique("x"), crate::widgets::Lead::Text("X"), Some(1.0), "", 80.0, 1.0);
+                crate::widgets::text_input(ui, egui::Id::unique("name"), &mut text, 120.0, "Name");
+                crate::widgets::dropdown(ui, "Fill", 120.0, None);
+            });
+            out.textures_delta.clear();
+            crate::live_tests::flat(&out.shapes)
+        };
+        draw(Vec::new());
+        let shapes = draw(pointer.map(|p| vec![egui::Event::PointerMoved(p)]).unwrap_or_default());
+        let rect = |s: &egui::Shape| match s {
+            egui::Shape::Rect(r) => Some(r.clone()),
+            _ => None,
+        };
+        let fields: Vec<egui::Rect> = shapes.iter().filter_map(rect).filter(|r| r.fill == t.field).map(|r| r.rect).collect();
+        fields.iter().map(|f| shapes.iter().filter_map(rect).find(|r| r.rect == *f && r.stroke.width > 0.0).map(|r| r.stroke.color)).collect()
+    }
+
+    #[test]
+    fn enhanced_contrast_outlines_fields_at_rest_hovered_and_edited() {
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let theme = if t.dark { "dark" } else { "light" };
+            let stands_out = |edge: Color32, state: &str| {
+                for bg in [t.panel, t.field] {
+                    let ratio = c(edge).contrast(c(bg));
+                    assert!(ratio >= 3.0, "{theme}: a {state} field's edge {edge:?} on {bg:?} is {ratio:.2}:1");
+                }
+            };
+            let idle = field_outlines(t, None);
+            assert_eq!(idle.len(), 3, "{theme}: the three fields drawn");
+            for edge in idle {
+                stands_out(edge.unwrap_or_else(|| panic!("{theme}: a field outlined at rest")), "resting");
+            }
+            // The pointer over the first field (the number field, at the top left).
+            let hovered = field_outlines(t, Some(egui::pos2(60.0, 12.0)));
+            stands_out(hovered[0].expect("the hovered field outlined"), "hovered");
+            assert_ne!(hovered[0], hovered[1], "{theme}: hovering shows");
+            for editing in [false, true] {
+                stands_out(crate::widgets::field_edge(&t, editing, !editing).expect("an edge"), "edited");
+            }
+            // Without enhanced contrast a field at rest is only its fill, as before.
+            assert!(field_outlines(Tokens::new(t.dark, false), None).iter().all(Option::is_none), "{theme}: plain fields unoutlined");
         }
     }
 

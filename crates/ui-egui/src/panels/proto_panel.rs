@@ -2,7 +2,7 @@
 //! behaviour, overlay settings and prototype settings. Every edit runs a `proto.*` command or
 //! `node.set`.
 
-use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use figcraft_color::Paint;
 use figcraft_doc::proto::{
     Action, ConditionalBlock, Direction, Easing, GAMEPAD_BUTTONS, GAMEPAD_NAMES, Interaction, KeyMods, Overflow, OverlayAnchor, OverlayPosition,
@@ -814,8 +814,8 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: 
                 let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
                 let id = capture_id().with("field");
                 ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
+                crate::widgets::paint_field_edge(ui, r, &t, cap, resp.hovered());
                 if cap {
-                    ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, ACCENT), StrokeKind::Inside);
                     ui.memory_mut(|m| m.request_focus(id));
                     let _ = ui.interact(r, id, Sense::focusable_noninteractive());
                     let pressed = ui.input(|i| {
@@ -833,8 +833,6 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: 
                             patch(app, node, k, json!({"trigger": {"type": ty, "key": combo}}));
                         }
                     }
-                } else if resp.hovered() {
-                    ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
                 }
                 ui.painter().text(
                     pos2(r.min.x + 8.0, r.center().y),

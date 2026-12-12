@@ -478,7 +478,10 @@ impl FigApp {
                         // Wrapped at a readable width (the area alone would wrap at a sliver).
                         let width = (screen.width() - 64.0).clamp(120.0, 480.0);
                         let galley = ui.painter().layout(msg.clone(), theme::regular(12.0), egui::Color32::WHITE, width);
-                        crate::a11y::live_status(&ui.label(galley), &msg);
+                        // Painted rather than a label, so the live region's name is the only one.
+                        let (r, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+                        ui.painter().galley(r.min, galley, egui::Color32::WHITE);
+                        crate::a11y::live_status(&resp, &msg);
                     });
             });
     }

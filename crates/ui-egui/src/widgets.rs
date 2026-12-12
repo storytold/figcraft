@@ -709,11 +709,7 @@ fn number_field_impl(
     let lead_resp = ui.interact(lead_rect, id.with("lead"), Sense::CLICK | Sense::DRAG);
     let hovered = field_resp.hovered() || lead_resp.hovered() || editing.is_some();
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
-    if editing.is_some() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
-    } else if hovered {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
-    }
+    paint_field_edge(ui, rect, &t, editing.is_some(), hovered);
     paint_number_field_lead(ui, &lead, lead_rect, rect, lead_w, &lead_resp, &t);
     if lead_resp.hovered() || lead_resp.dragged() || (alt_now && editing.is_none() && field_resp.hovered()) || (alt_scrub && field_resp.dragged()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -907,6 +903,26 @@ fn number_field_impl(
 
 /// The width a text label takes at the start of a field `field_w` wide: the label as drawn plus
 /// its padding, leaving the value room for a few characters (a longer label ends in an ellipsis).
+/// The edge colour of a shared field or dropdown: the focus colour while it is edited or has the
+/// keyboard, the hover edge under the pointer, and at rest none, or with enhanced contrast a
+/// divider that stands 3:1 apart from the panel and the field.
+pub(crate) fn field_edge(t: &Tokens, editing: bool, hovered: bool) -> Option<Color32> {
+    if editing {
+        Some(if t.contrast { t.focus } else { crate::theme::ACCENT })
+    } else if hovered {
+        Some(t.field_hover_border)
+    } else {
+        t.contrast.then_some(t.border)
+    }
+}
+
+/// Outline `rect`, a shared field or dropdown, with its [`field_edge`].
+pub(crate) fn paint_field_edge(ui: &Ui, rect: Rect, t: &Tokens, editing: bool, hovered: bool) {
+    if let Some(c) = field_edge(t, editing, hovered) {
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, c), StrokeKind::Inside);
+    }
+}
+
 pub(crate) fn text_lead_width(ui: &Ui, label: &str, field_w: f32) -> f32 {
     let text = ui.painter().layout_no_wrap(label.to_string(), regular(11.0), Color32::PLACEHOLDER).size().x;
     (12.0 + text).min(field_w - 32.0).max(24.0)
@@ -920,9 +936,7 @@ pub fn bound_field(ui: &mut Ui, id: Id, lead: Lead, rect: Rect, name: &str) -> O
     let resp = ui.interact(rect, id.with("bound"), Sense::click());
     a11y::combo(&resp, lead.name(), name, false);
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
-    if resp.hovered() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
-    }
+    paint_field_edge(ui, rect, &t, false, resp.hovered());
     let lead_w = match lead {
         Lead::None | Lead::Named(_) => 4.0,
         Lead::Text(s) => {
@@ -1093,11 +1107,7 @@ fn text_field_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, placeholder: &str
     let shown = if secret { std::borrow::Cow::Owned("•".repeat(value.chars().count())) } else { std::borrow::Cow::Borrowed(value) };
     a11y::text(&resp, name, &shown);
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
-    if editing.is_some() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
-    } else if resp.hovered() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
-    }
+    paint_field_edge(ui, rect, &t, editing.is_some(), resp.hovered());
     let started = editing.is_none() && resp.clicked();
     if started {
         editing = Some(value.to_string());
@@ -1187,9 +1197,7 @@ pub(crate) fn search_box(ui: &mut Ui, field: Rect, id: Id, text: &mut String, hi
     let editor = flip_rect(rtl, field, Rect::from_min_max(pos2(field.min.x + 16.0, field.min.y), field.max));
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
     let r = field_editor_aligned(ui, editor, id, text, hint, false, align);
-    if r.has_focus() {
-        ui.painter().rect_stroke(field, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
-    }
+    paint_field_edge(ui, field, &t, r.has_focus(), false);
     r
 }
 
@@ -1201,11 +1209,7 @@ pub fn text_input(ui: &mut Ui, id: Id, text: &mut String, width: f32, hint: &str
     let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
     let r = field_editor(ui, rect, id, text, hint, false);
-    if r.has_focus() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
-    } else if ui.rect_contains_pointer(rect) {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
-    }
+    paint_field_edge(ui, rect, &t, r.has_focus(), ui.rect_contains_pointer(rect));
     r
 }
 
@@ -1370,9 +1374,7 @@ fn dropdown_frame(ui: &mut Ui, label: &str, width: f32, rtl: bool) -> (Rect, Res
     let (rect, resp) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::click());
     a11y::combo(&resp, "", label, a11y::menu_open(&resp));
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
-    if resp.hovered() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
-    }
+    paint_field_edge(ui, rect, &t, false, resp.hovered());
     let chevron = pos2(flip_x(rtl, rect, rect.max.x - 10.0), rect.center().y);
     icons::paint(ui.painter(), Rect::from_center_size(chevron, vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
     (rect, resp)

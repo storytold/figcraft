@@ -1,7 +1,7 @@
 use super::glyphs::{LeadGlyph, paint_lead};
 use super::{
-    Align2, CornerRadius, FIELD_H, FieldEdit, FigApp, Id, LetterSpacing, LineHeight, MIXED, NodeId, Rect, Sense, Stroke, StrokeKind, Tokens, Ui,
-    Value, VariableType, commit_text, json, live, pos2, regular, tr, trim_num, vec2, widgets,
+    Align2, CornerRadius, FIELD_H, FieldEdit, FigApp, Id, LetterSpacing, LineHeight, MIXED, NodeId, Rect, Sense, Tokens, Ui, Value, VariableType,
+    commit_text, json, live, pos2, regular, tr, trim_num, vec2, widgets,
 };
 
 /// Line height, letter spacing or paragraph spacing: property, field id, glyph and tooltip.
@@ -102,11 +102,7 @@ fn lead_field(ui: &mut Ui, id: Id, glyph: LeadGlyph, value: &str, width: f32, ti
     let resp = ui.interact(rect, id.with("click"), crate::widgets::field_sense(editing.is_some())).on_hover_text(tip);
     crate::a11y::text(&resp, tip, value);
     ui.painter().rect_filled(rect, CornerRadius::same(5), t.field);
-    if editing.is_some() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, crate::theme::ACCENT), StrokeKind::Inside);
-    } else if resp.hovered() {
-        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t.field_hover_border), StrokeKind::Inside);
-    }
+    crate::widgets::paint_field_edge(ui, rect, &t, editing.is_some(), resp.hovered());
     paint_lead(ui.painter(), lead, glyph, t.icon_secondary);
     let started = editing.is_none() && resp.clicked();
     if started {
